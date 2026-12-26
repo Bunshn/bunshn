@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -29,6 +29,9 @@ pub const STEERED: &str = "steer";
 /// Before the number of a handoff (`HandedOver::id`) in the `message_id` of the system message that
 /// says an agent got the conversation. Its text says the same in plain words (appended, v16).
 pub const HANDOFF: &str = "handoff:";
+/// Before the number of a card (`NoteCard::id`) in the `message_id` of the system message that says
+/// what an agent did with a note. Its text says the same in plain words (appended, v26).
+pub const NOTE: &str = "note:";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -1022,6 +1025,134 @@ pub struct Timeline {
     pub plan_after_message_id: Option<i64>,
     /// The handoffs that its messages name (`HANDOFF`; appended, v16).
     pub handoffs: Vec<HandedOver>,
+    /// The cards about notes that its messages name (`NOTE`; appended, v26).
+    pub notes: Vec<NoteCard>,
+}
+
+// Memory (v26).
+
+/// Longest title and text of a note, in characters, and how many files it can be about.
+pub const MAX_NOTE_TITLE: usize = 120;
+pub const MAX_NOTE_TEXT: usize = 2_000;
+pub const MAX_NOTE_FILES: usize = 10;
+
+/// Whom a note is for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteScope {
+    /// About the user: every agent, in every project.
+    You,
+    Project(ProjectId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteState {
+    /// Agents use it.
+    Active,
+    /// An agent wrote it, and the user has yet to say yes. No other agent sees it.
+    Waiting,
+    /// `Request::RestoreNote` brings it back, for 30 days.
+    Deleted,
+}
+
+/// What was learned earlier and later agents should know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: i64,
+    pub scope: NoteScope,
+    pub title: String,
+    pub text: String,
+    /// Paths in the project, or full ones in its other folders.
+    pub files: Vec<String>,
+    pub state: NoteState,
+    pub pinned: bool,
+    /// The user wrote or edited it: an agent's change waits for their yes.
+    pub yours: bool,
+    /// The thread whose agent wrote it as it is now, and its harness; `None`: the user did.
+    pub by: Option<ThreadId>,
+    pub harness: Option<Provider>,
+    pub created_at: i64,
+    pub changed_at: i64,
+    /// When an agent last read it, and how often agents have.
+    pub used_at: Option<i64>,
+    pub uses: u32,
+    /// Goes up with every change.
+    pub version: u64,
+    /// Those of `files` that are gone.
+    pub missing: Vec<String>,
+    /// Agents start with its title, if there is room.
+    pub listed: bool,
+    /// What an agent wants to do with it and the user has yet to say yes to.
+    pub waits: Option<NoteCard>,
+    /// As it was before, newest first.
+    pub older: Vec<NoteVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteVersion {
+    pub version: u64,
+    pub title: String,
+    pub text: String,
+    pub files: Vec<String>,
+    /// As in `Note::by`.
+    pub by: Option<ThreadId>,
+    pub at: i64,
+}
+
+/// `Response::Notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notes {
+    pub notes: Vec<Note>,
+    /// Memory is on at all, and for this project.
+    pub on: bool,
+    pub project_on: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteAct {
+    Added,
+    Changed,
+    Deleted,
+}
+
+/// Why an agent's note waits for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteWaits {
+    /// Text from the web can be in it.
+    Web,
+    /// It is about the user.
+    AboutYou,
+    /// The user wrote, edited or pinned the note.
+    Yours,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardState {
+    /// In use. `Request::KeepNote` with `keep: false` undoes it.
+    Applied,
+    /// Not in use until `Request::KeepNote`.
+    Waiting,
+    /// The user undid or discarded it.
+    Declined,
+    /// The note has changed since: nothing is left to decide here.
+    Past,
+}
+
+/// What an agent did with a note, or wants to do, as its thread's chat shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCard {
+    pub id: i64,
+    pub note: i64,
+    pub scope: NoteScope,
+    pub act: NoteAct,
+    pub state: CardState,
+    /// Set when it waits, or did.
+    pub why: Option<NoteWaits>,
+    /// The note as the agent wrote it; as it was, when it deleted it.
+    pub title: String,
+    pub text: String,
+    pub files: Vec<String>,
+    /// The note's version that `Request::SaveNote` names to change it from here.
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1854,6 +1985,43 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
+    // Memory (appended, v26).
+    /// All notes of one scope, with those deleted in the last 30 days. Responds `Notes`.
+    ListNotes(NoteScope),
+    /// The user writes a note: a new one, or `id`, which must still be at version `base`. What
+    /// waited there is settled by it. Responds `Note`.
+    SaveNote {
+        id: Option<i64>,
+        scope: NoteScope,
+        title: String,
+        text: String,
+        files: Vec<String>,
+        base: u64,
+    },
+    DeleteNote {
+        id: i64,
+    },
+    /// Bring a deleted note back, or an earlier version of one (`NoteVersion::version`).
+    /// Responds `Note`.
+    RestoreNote {
+        id: i64,
+        version: Option<u64>,
+    },
+    /// The user's answer to a card (`NoteCard::id`): keep what waits, or discard it; without
+    /// `keep`, undo what was applied. Fails when the note has changed since.
+    KeepNote {
+        card: i64,
+        keep: bool,
+    },
+    PinNote {
+        id: i64,
+        pinned: bool,
+    },
+    /// Memory on or off, for one project or (`None`) altogether.
+    SetMemory {
+        project_id: Option<ProjectId>,
+        on: bool,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2234,6 +2402,13 @@ impl Request {
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
             | Request::Follow { .. }
+            | Request::ListNotes(_)
+            | Request::SaveNote { .. }
+            | Request::DeleteNote { .. }
+            | Request::RestoreNote { .. }
+            | Request::KeepNote { .. }
+            | Request::PinNote { .. }
+            | Request::SetMemory { .. }
             | Request::ListClients => None,
         }
     }
@@ -2366,6 +2541,9 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
+    // Memory (appended, v26).
+    Notes(Notes),
+    Note(Note),
 }
 
 /// What `Request::Search` found.
@@ -2692,6 +2870,13 @@ pub enum Event {
     StashesChanged {
         project_id: ProjectId,
         stashes: Vec<Stash>,
+    },
+    /// An agent did something with a note, or what became of it changed: the card with this id is
+    /// new, or replaces the one there was. A new one comes right before the `MessageAppended`
+    /// that says so in words (appended, v26).
+    NoteChanged {
+        thread_id: ThreadId,
+        card: NoteCard,
     },
 }
 

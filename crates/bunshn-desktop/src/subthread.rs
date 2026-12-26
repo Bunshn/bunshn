@@ -760,6 +760,7 @@ impl BunshnApp {
                 .child(text.clone())
                 .into_any_element(),
             (Some(Item::HandedOver { info, .. }), _) => self.render_handed_over(&t.id, info, cx),
+            (Some(Item::Note { card, .. }), _) => self.render_note(&t.id, card, cx),
             (Some(Item::Tool(tool)), _) => {
                 let d = describe(
                     &tool.name,

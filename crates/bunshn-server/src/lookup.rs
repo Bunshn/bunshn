@@ -7,8 +7,8 @@
 use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, Message, Response, Role, STEERED, Thread, ThreadId,
-    ThreadOrigin, split_attachments,
+    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Response, Role, STEERED, Thread,
+    ThreadId, ThreadOrigin, split_attachments,
 };
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ use crate::{
     mcp::{Scope, TEXT_MAX},
     search,
     shared::clean_text,
-    store::{Store, lock},
+    store::{Store, internal, lock},
 };
 
 /// Characters of an answer, and what of them is for the text.
@@ -75,8 +75,8 @@ fn count(n: usize, what: &str) -> String {
 }
 
 /// Whether text from the web can be in `t`: its agent, or one below it that reports to it, read
-/// the web or a thread that had, or used a tool that is not its harness's own. A fork has what it
-/// was forked from.
+/// the web or a thread that had, or used a tool that is not its harness's own, or one that had sent
+/// it a prompt ([`Store::pass_web`]). A fork has what it was forked from.
 pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     let mut look = vec![t];
     let mut seen = HashSet::new();
@@ -116,7 +116,33 @@ fn is_web(name: &str) -> bool {
 }
 
 impl Store {
+    /// Text from the web can be in the thread from now on, whatever becomes of where it came from.
+    pub(crate) fn mark_web(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        let sql = "UPDATE threads SET web = 1 WHERE id = ?1";
+        self.db()
+            .execute(sql, [&thread.0])
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// The agent of `from` sends `to` a prompt: what it has from the web can be in it.
+    pub(crate) fn pass_web(&self, from: &ThreadId, to: &ThreadId) -> Result<(), ProtoError> {
+        let threads = self.threads()?;
+        // One that is gone cannot tell any more.
+        let from = threads.iter().find(|t| t.id == *from);
+        if from.is_none_or(|t| used_web(self, &threads, t)) {
+            self.mark_web(to)?;
+        }
+        Ok(())
+    }
+
     fn called_web(&self, thread: &ThreadId) -> bool {
+        let marked = "SELECT web FROM threads WHERE id = ?1";
+        let marked = self.db().query_row(marked, [&thread.0], |r| r.get(0));
+        // Not known is not a no.
+        if marked.unwrap_or(true) {
+            return true;
+        }
         // The answer of a look-up says it at its start, which is what is kept.
         let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%'
                    FROM tool_calls WHERE thread_id = ?1";

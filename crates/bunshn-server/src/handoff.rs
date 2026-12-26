@@ -714,7 +714,9 @@ impl Store {
                 cwd: ctx.cwd.clone(),
                 ..now
             })?;
-            let sql = "UPDATE threads SET session_id = NULL, timers = NULL WHERE id = ?1";
+            // The notes went with the session.
+            let sql = "UPDATE threads SET session_id = NULL, timers = NULL, notes_told = NULL
+                       WHERE id = ?1";
             self.db().execute(sql, [&thread.0]).map_err(internal)
         });
         if let Err(e) = lost {
@@ -1068,7 +1070,12 @@ fn carry_now(
         (h, false) => format!("{h}\n\n{text}"),
     };
     lock(store).hand_over(ctx, turn, command, g.pending, handoff)?;
-    Ok(full)
+    if command {
+        return Ok(full);
+    }
+    // Only when the session was lost since the prompt was put together.
+    let notes = crate::notes::before_prompt(store, ctx, turn)?;
+    Ok(notes.unwrap_or_default() + &full)
 }
 
 #[cfg(test)]

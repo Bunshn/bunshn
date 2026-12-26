@@ -39,6 +39,9 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
+| `memory_read` | The notes from earlier work ([Memory](#memory)): one, a search, or all titles. Listed only while memory is on, as are the next two |
+| `memory_write` | Saves a note, or replaces one: that needs the `version` the agent read |
+| `memory_delete` | Deletes a note; the user can undo it |
 | `show` | Shows the user one place beside the chat: a `file` of the workspace, at a `line`; with `diff: true`, what this turn changed, once it has ended; a scratchpad `page`; or the terminal of a `command` |
 | `run_command` | Runs a command on a terminal that the user can watch, type in and stop ([Commands](#commands)). Returns its number and, after `wait_seconds` (default 10, at most 600), how it is and its last lines |
 | `read_command` | How a command is and its last lines, at once or after `wait_seconds`; without `id`, the list |
@@ -58,7 +61,7 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
-Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
+Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
 
 ### Look-ups
 
@@ -170,6 +173,26 @@ Further limits:
 
 - `agent_tools_spawn_wait_message_and_automate` runs the real shim against the fake Claude.
 - `real_claude_agent_tools`, `real_opencode_agent_tools` and `real_grok_agent_tools` (ignored) have a real agent (haiku, glm-5.3-flash, grok-4.7-build-fast) spawn a child, wait on it and report back. Grok asks approval for every tool call (`use_tool`, summary `bunshn__<tool>`), read-only ones included.
+
+## Memory
+
+`notes.rs`; off until `Request::SetMemory` (`ON_BY_DEFAULT`), because the page with the switch is not there yet. A note is a title that says the fact (120 characters), a text (2,000) and up to 10 files; at most 200 for a project and 50 about the user, those that wait included.
+
+Who may do what (`notes::Scopes`, `Store::must_wait`):
+
+| Thread | Reads | Writes |
+|---|---|---|
+| In a project, any access but Off; its side chats too | that project's notes, and those about the user | both |
+| With no project, and the orchestrator | those about the user | proposals about the user |
+| Access Off, or memory off (altogether, or for the project) | nothing: no list, no tools | nothing |
+
+- **No thread reads or writes another project's notes**, whatever its access. An agent sees a note that waits only if it is its own, and then only to replace or withdraw it.
+- **Used at once**, with a card and Undo: a project note of a thread that has no text from the web.
+- **Waits for the user's Keep**, and until then the old text stays: anything by a thread that text from the web can have reached; notes about the user; a change or deletion of a note that the user wrote, edited or pinned.
+- **Text from the web** (`lookup::used_web`): the thread's own calls of the web or a shared tool, what it read of a thread that had, its sub-threads that report to it, what a fork or side chat was made from, and a prompt from a thread or automation that had it (`Store::pass_web`). `threads.web` keeps the mark when the other thread is deleted. Not seen: a shell that reaches the web, and what goes by way of files or the scratchpad.
+- **The list** (`before_prompt`) goes in front of the first prompt of a session, at most 4,000 characters of titles between random marks, pinned ones first, then the most used; again after `/clear`, a compaction, a lost session or a change of harness, and after a turn that failed. Later prompts carry only what changed. Notes unused for 90 days and those whose file is gone are left out, but found by `memory_read`.
+- What looks like a key is refused (`shared::written_key`), and the keys of shared tools become `[secret]`. A new title that says nearly the same as another is refused, with the other's text.
+- For the sync to come, each note has a lasting id, counts its changes per server, and leaves a marker without text 30 days after it was deleted.
 
 ## Approvals and stalls
 

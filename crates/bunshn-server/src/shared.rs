@@ -189,6 +189,42 @@ const SECRET_STARTS: [&str; 10] = [
     "eyJ",
 ];
 
+/// Whether `text` seems to have a key or a password written out in it.
+pub(crate) fn written_key(text: &str) -> bool {
+    let long = |v: &str| v.len() >= 16 && v.bytes().any(|b| b.is_ascii_digit());
+    let known = |v: &str| SECRET_STARTS.iter().any(|s| v.starts_with(s.trim_end())) && long(v);
+    let quotes = |c: char| "\"'`,;()[]{}<>".contains(c);
+    let mut before = "";
+    for word in text.split_whitespace().map(|w| w.trim_matches(quotes)) {
+        let bearer = before.eq_ignore_ascii_case("bearer") && long(word);
+        let login = word.split_once("://").is_some_and(|(_, rest)| {
+            let host = rest.split('/').next().unwrap_or_default();
+            let user = host.rsplit_once('@').and_then(|(u, _)| u.split_once(':'));
+            user.is_some_and(|(_, p)| !p.is_empty() && !p.starts_with(['$', '<', '{', '*']))
+        });
+        // `API_KEY=...`; what a name alone stands for, such as `KEY=value`, is no key.
+        let mut parts = word
+            .split(['=', ':', '&', '?'])
+            .map(|p| p.trim_matches(quotes));
+        let mut name = parts.next().unwrap_or_default();
+        let mut named = known(name);
+        for value in parts {
+            let digits = value.bytes().any(|b| b.is_ascii_digit());
+            named |= known(value)
+                || (secret_name(name)
+                    && value.len() >= 8
+                    && digits
+                    && !value.starts_with(['$', '%', '/', '.']));
+            name = value;
+        }
+        if bearer || login || named {
+            return true;
+        }
+        before = word;
+    }
+    text.contains("PRIVATE KEY-----")
+}
+
 /// The name of a secret that is written out in a command or an address, if there is one.
 fn written_secret(def: &Def) -> Option<String> {
     let bad = |name: &str, value: &str| {
@@ -1892,6 +1928,33 @@ mod tests {
         assert_eq!(codex["a"].command, ["node", "s"]);
         assert_eq!(codex["b"].keys["Authorization"], "Bearer ${TOK}");
         assert_eq!(codex["b"].keys["X"], "${Y}");
+    }
+
+    #[test]
+    fn a_note_with_a_key_is_known() {
+        for text in [
+            "use ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+            "the key is `sk-proj-abcdef0123456789`.",
+            "export API_KEY=abcd1234",
+            "\"password\":\"hunter2hunter2\"",
+            "Authorization: Bearer abcdef0123456789abcdef",
+            "postgres://app:s3cret@db.local/app",
+            "https://a.dev/x?user=1&token=abc123def456",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        ] {
+            assert!(written_key(text), "{text}");
+        }
+        for text in [
+            "Tests need Postgres on port 5433",
+            "The API key is in the variable API_KEY, see .env.example",
+            "Set TOKEN=$GITHUB_TOKEN before the build",
+            "sk-learn is not used; https://a.dev/docs?page=12",
+            "token: 40 requests a minute for each key",
+            "postgres://app:$PASSWORD@db.local",
+            "src/key.rs:120 and max_tokens=4096",
+        ] {
+            assert!(!written_key(text), "{text}");
+        }
     }
 
     #[test]

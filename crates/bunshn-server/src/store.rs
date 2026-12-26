@@ -361,6 +361,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 once text from the web can be in the thread (`lookup::used_web`).
+    ("threads", "web", "INTEGER NOT NULL DEFAULT 0"),
+    // `notes::Told` as JSON; NULL while the agent's session knows no notes.
+    ("threads", "notes_told", "TEXT"),
+    // 0 when the user switched memory off for the project.
+    ("projects", "memory", "INTEGER NOT NULL DEFAULT 1"),
 ];
 
 /// A message box's key in `unsent`.
@@ -540,7 +546,7 @@ pub fn provider_name(p: Provider) -> &'static str {
     }
 }
 
-fn provider_to_i(p: Provider) -> i64 {
+pub(crate) fn provider_to_i(p: Provider) -> i64 {
     match p {
         Provider::ClaudeCode => 0,
         Provider::OpenCode => 1,
@@ -549,7 +555,7 @@ fn provider_to_i(p: Provider) -> i64 {
     }
 }
 
-fn provider_from_i(i: i64) -> Provider {
+pub(crate) fn provider_from_i(i: i64) -> Provider {
     match i {
         1 => Provider::OpenCode,
         2 => Provider::Codex,
@@ -664,6 +670,7 @@ impl Store {
         db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::devices::SCHEMA)?;
+        db.execute_batch(crate::notes::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -1366,6 +1373,20 @@ impl Store {
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
+            Request::ListNotes(scope) => self.list_notes(&scope),
+            Request::SaveNote {
+                id,
+                scope,
+                title,
+                text,
+                files,
+                base,
+            } => self.save_note(id, scope, (title, text, files), base),
+            Request::DeleteNote { id } => self.delete_note(id),
+            Request::RestoreNote { id, version } => self.restore_note(id, version),
+            Request::KeepNote { card, keep } => self.keep_note(card, keep),
+            Request::PinNote { id, pinned } => self.pin_note(id, pinned),
+            Request::SetMemory { project_id, on } => self.set_memory(project_id, on),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
@@ -2078,6 +2099,7 @@ impl Store {
         Ok((
             Timeline {
                 handoffs: self.handoffs_of(&messages)?,
+                notes: self.note_cards_of(&messages)?,
                 messages,
                 tool_calls,
                 approvals,
@@ -2362,11 +2384,13 @@ impl Store {
             return Err(bad("the checkout is being rewound, removed or merged"));
         }
         if ctx.session_id.is_none() {
+            crate::notes::forget(&self.db, thread_id).map_err(internal)?;
             self.no_session(&ctx)?;
         } else if ctx.thread.handoff.is_none() && self.compacted(&ctx)? {
             let notes = ctx.rewind_note.take().into_iter();
             let notes = notes.chain([READ_BACK.to_owned()]);
             ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
+            crate::notes::forget(&self.db, thread_id).map_err(internal)?;
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
@@ -3825,7 +3849,18 @@ impl Store {
             })
             .map(|a| a.id)
             .collect();
+        // What a sub-thread brought in from the web stays with the thread that it reported to.
+        let threads = self.threads()?;
+        for t in threads.iter().filter(|t| !doomed.ids.contains(&t.id)) {
+            let above =
+                |d: &&Thread| doomed.ids.contains(&d.id) && d.parent_id.as_ref() == Some(&t.id);
+            if threads.iter().any(|d| above(&d)) && crate::lookup::used_web(self, &threads, t) {
+                self.mark_web(&t.id)?;
+            }
+        }
         let res = self.mutate(|tx, events| {
+            crate::notes::deleted(tx, &doomed.ids, doomed.project.as_ref().map(|p| &p.id))
+                .map_err(internal)?;
             for id in &doomed.ids {
                 for table in [
                     "messages",
@@ -5140,6 +5175,9 @@ pub(crate) fn record(
         } => {
             crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
                 .map_err(internal)?;
+            if !ok {
+                crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
+            }
             tx.execute(
                 "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
                 params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],

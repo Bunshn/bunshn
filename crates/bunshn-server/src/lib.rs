@@ -26,6 +26,7 @@ mod limits;
 mod lookup;
 mod lsp;
 pub mod mcp;
+mod notes;
 mod oauth;
 mod opencode;
 mod opencode_http;
@@ -360,8 +361,8 @@ impl Core {
         let text = if compact || command {
             text
         } else {
+            let mut before = notes::in_front(&self.store, &ctx, &turn_id).await;
             let mut store = lock(&self.store);
-            let mut before = String::new();
             if let Some(mut rule) = mcp::delegate_rule(&store, &thread_id) {
                 // Codex shows the instructions only once it looks its tools up, and Grok is
                 // not known to show them. A session that started before the mode has none.
@@ -373,7 +374,7 @@ impl Core {
                 {
                     rule = mcp::delegate_reminder(rule);
                 }
-                before = format!("[Bunshn:{rule}]\n\n");
+                before += &format!("[Bunshn:{rule}]\n\n");
             }
             let steering = store.steering(&thread_id);
             if !steering.is_empty() {

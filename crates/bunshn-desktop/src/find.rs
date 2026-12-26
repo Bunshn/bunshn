@@ -744,6 +744,7 @@ mod tests {
                 plan: None,
                 plan_after_message_id: None,
                 handoffs: Vec::new(),
+                notes: Vec::new(),
             };
             app.tl = TimelineState::from_page(page, false, 0);
             app.loading = false;

@@ -15902,3 +15902,163 @@ async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
     assert!(m.on_remote() && m.worktree.exists());
     m.server.shutdown().await;
 }
+
+// ---- memory (src/notes.rs) ----
+
+/// Off until the user switches it on. Then an agent saves a note through the real shim, the chat
+/// has its card, and later sessions of any harness start with its title.
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_reach_the_agents_of_later_sessions() {
+    use bunshn_protocol::{CardState, NoteAct, NoteScope};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let hello = serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}});
+    let said = mcp.rpc("initialize", hello.clone()).await;
+    let none = serde_json::json!({});
+    let listed = mcp.rpc("tools/list", none.clone()).await.to_string();
+    assert!(!said.to_string().contains("memory_") && !listed.contains("memory_"));
+    let note = serde_json::json!({"title": "Tests need Postgres on 5433", "text": "not 5432"});
+    let off = mcp.tool("memory_write", note.clone()).await.unwrap_err();
+    assert!(off.contains("memory is off"), "{off}");
+
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: true,
+    })
+    .await;
+    let said = mcp.rpc("initialize", hello).await.to_string();
+    let listed = mcp.rpc("tools/list", none).await.to_string();
+    assert!(said.contains("memory_write") && listed.contains("memory_delete"));
+    let done = mcp.tool("memory_write", note).await.unwrap();
+    assert_eq!(done["state"], "done");
+    let tl = rig.timeline().await;
+    let card = tl.notes.last().unwrap();
+    assert_eq!((card.act, card.state), (NoteAct::Added, CardState::Applied));
+    // For a client that draws no card.
+    let words = tl
+        .messages
+        .iter()
+        .rfind(|m| m.role == Role::System)
+        .unwrap();
+    assert!(
+        words.text.ends_with("not 5432") && words.text.contains(" saved: "),
+        "{}",
+        words.text
+    );
+
+    let title = "Tests need Postgres on 5433";
+    let count = |log: &str| log.matches(&format!(": {title}")).count();
+    let (first, scope) = (
+        rig.thread.clone(),
+        NoteScope::Project(rig.project.id.clone()),
+    );
+    for provider in [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::Grok,
+        Provider::OpenCode,
+    ] {
+        rig.thread = rig.new_thread("Later").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        let before = count(&told(&rig, provider));
+        // Once in a session, and never before a slash command.
+        for (prompt, times) in [
+            ("/something [text]", 0),
+            ("one [text]", 1),
+            ("two [text]", 1),
+        ] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let now = count(&told(&rig, provider)) - before;
+            assert_eq!(now, times, "{provider:?} {prompt}");
+        }
+        assert!(
+            rig.timeline()
+                .await
+                .messages
+                .iter()
+                .all(|m| !m.text.contains(title))
+        );
+        // A new session knows nothing of it.
+        let thread_id = rig.thread.clone();
+        rig.call(Request::ClearContext { thread_id }).await;
+        rig.prompt("three [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert_eq!(count(&told(&rig, provider)) - before, 2, "{provider:?}");
+    }
+
+    // Undo tells a session that has it.
+    let undo = Request::KeepNote {
+        card: card.id,
+        keep: false,
+    };
+    rig.call(undo).await;
+    rig.turn("[text]").await;
+    assert!(told(&rig, Provider::OpenCode).contains(": withdrawn"));
+    rig.thread = first;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.notes.last().unwrap().state, CardState::Declined);
+    assert!(
+        tl.messages
+            .iter()
+            .any(|m| m.text.contains("saved, then undone"))
+    );
+    let Response::Notes(notes) = rig.call(Request::ListNotes(scope)).await else {
+        panic!("notes")
+    };
+    assert!(notes.on && notes.project_on && notes.notes.len() == 1);
+    server.shutdown().await;
+}
+
+/// The harness no longer has the session, which only its start shows: the notes go in again with
+/// the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_gets_the_notes_again() {
+    use bunshn_protocol::NoteScope;
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.call(Request::SetMemory {
+            project_id: None,
+            on: true,
+        })
+        .await;
+        rig.call(Request::SaveNote {
+            id: None,
+            scope: NoteScope::You,
+            title: "Likes short answers".into(),
+            text: String::new(),
+            files: Vec::new(),
+            base: 0,
+        })
+        .await;
+        rig.prompt("one [text]").await;
+        rig.wait_idle_after_turn().await;
+        let thread = rig.thread.clone();
+        drop(rig);
+        server.shutdown().await;
+        for forget in ["fake-forget", "fake-claude-forget"] {
+            std::fs::write(dir.join(forget), "").unwrap();
+        }
+        let server = start_all(&data).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+        rig.prompt("two [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        let last = log.rsplit("is gone").next().unwrap();
+        assert!(last.contains("two [text]"), "{provider:?}: {log}");
+        let lists = log.matches("Likes short answers (about the user)").count();
+        assert_eq!(lists, 2, "{provider:?}: {log}");
+        server.shutdown().await;
+    }
+}

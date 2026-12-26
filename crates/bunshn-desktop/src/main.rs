@@ -40,6 +40,7 @@ mod mac;
 mod menus;
 mod modelpick;
 mod net;
+mod notes;
 mod notify;
 mod open_in;
 mod overview;
@@ -1627,6 +1628,7 @@ impl BunshnApp {
                     | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
                     | Event::HandedOver { thread_id, .. }
+                    | Event::NoteChanged { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
