@@ -151,7 +151,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.unread_at`, inside the snapshot lists, and `MessageTo::Answer`, inside `Welcome.unsent`). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.handoff` and `Thread.unread_at`, inside the snapshot lists, and `MessageTo::Answer`, inside `Welcome.unsent`). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -182,7 +182,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `Orchestrator` | `Thread` | `ThreadCreated` on first ask only |
 | `RenameThread{thread_id, title}` | `Ok` | `ThreadUpdated` |
 | `SetThreadOptions{thread_id, model, permission_mode}` | `Ok` | `ThreadUpdated` |
-| `SetThreadProvider{thread_id, provider, model}` | `Ok` | `MessageAppended` ("Switched to X") and `ThreadUpdated`; same provider: as `SetThreadOptions`. Refused while not Idle |
+| `SetThreadProvider{thread_id, provider, model}` | `Ok` | `ThreadUpdated`; with nothing said yet also `MessageAppended` ("Switched to X"). Otherwise `Thread.handoff` is set: the new agent gets the conversation with the next message (see "Handoff"). Going back before that finds the old session; same provider: as `SetThreadOptions`. Refused while not Idle |
 | `SetThreadAgent{thread_id, agent}` | `Ok` | `ThreadUpdated` |
 | `SetThreadEffort{thread_id, effort}` | `Ok` | `ThreadUpdated` |
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
@@ -247,6 +247,8 @@ The server keeps a message's files in `<data>/attachments/<thread>/` until the t
 A prompt whose trimmed text is exactly `/clear` (from either request) reaches no harness: the thread's agent ends, its session is forgotten, and `MessageAppended` (System, "Context cleared") and `ThreadUpdated` follow. No turn starts; queued prompts behind it are sent at once. `SendPrompt` still refuses it while a turn runs.
 
 A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when a Codex question follows the turn). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
+
+**Handoff** (v16). An agent that has no session of its thread gets the conversation as text in front of the next message: `HandoffReason::Harness` (the thread went to another harness), `SessionLost` (the harness no longer has the session), `Fork`, or `Folder` (its worktree was removed). `Thread.handoff` says why, from the moment that is known until the agent has answered: a turn that fails before that keeps it, and the next one carries it again. A lost session is mostly found out during the turn, so `Thread.handoff` may never show it. `Timeline.handoffs` has the `HandedOver` of each message whose `message_id` starts with `HANDOFF`; `messages` is 0 when the agent started empty. The server writes the text from its log (`handoff.rs`), at most 60,000 characters, or a tenth of the model's context if that is less.
 
 A turn can begin without a request, when Claude goes on by itself: the `MessageAppended` (User) before its `TurnStarted` is then `[Bunshn] ` and the reason. The `ToolCallFinished` of a call that started a background agent comes when that agent ends, which can be in a later turn.
 
@@ -362,6 +364,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RemoveDevice{id}` | `Clients` | none. Unpairs the device with that `ClientInfo.device`: its token stops working and its connections close with `UNAUTHORIZED`. Local token only, as above |
 | `ReadAttached{to, at}` | `Image` (the file's bytes, whatever kind it is) | none. A file attached to the message box `to`, `at` as in `SetUnsent`: an upload or a file of a message, nothing else. For its picture on another device, and to take it along to another server (v14) |
 | `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 10 MiB |
+| `PreviewHandoff{thread_id}` | `Handoff` | none. What the agent would get with the next message; an error unless `Thread.handoff` is set. Asks git for the changed files, so it runs out of band (v16) |
+| `SetHandoff{thread_id, empty}` | `Ok` | `ThreadUpdated`. Whether the agent takes the conversation along or starts empty. Idle threads only (v16) |
+| `GetHandoff{thread_id, id}` | `Handoff` | none. What an agent got, byte for byte (v16) |
 
 ### Events
 
@@ -390,6 +395,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `AutomationSaved(Automation)` | Created, edited or run. |
 | `AutomationDeleted{id}` | Removed. |
 | `QueueChanged{thread_id, prompts}` | The thread's whole queue, oldest first. |
+| `HandedOver{thread_id, handoff}` | An agent got the conversation from Bunshn (v16). Comes after the user's message, and right before a `MessageAppended` (System, `message_id` = `HANDOFF` + its id) that says the same in words. |
 
 ### Ephemeral events
 

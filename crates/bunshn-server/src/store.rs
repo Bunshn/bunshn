@@ -26,12 +26,13 @@ use tokio::sync::{broadcast, mpsc};
 use crate::attachments;
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
+use crate::handoff::Pending;
 use crate::limits::ChildSetup;
 
 pub type SeqEvent = (u64, Event);
 
 /// (turn_id, before commit, after commit, reverted)
-type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
+pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 /// A client further behind than this gets a snapshot instead of a replay.
 const MAX_REPLAY: u64 = 5_000;
@@ -237,6 +238,10 @@ CREATE TABLE IF NOT EXISTS scratch(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
     version INTEGER NOT NULL, by_thread TEXT, mark INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS scratch_thread ON scratch(thread_id);
+CREATE TABLE IF NOT EXISTS handoffs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, info TEXT NOT NULL,
+    json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fork_base(thread_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -293,6 +298,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "report_due", "INTEGER"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
+    // `handoff::Pending` as JSON while the agent has yet to get the conversation.
+    ("threads", "handoff", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
@@ -352,10 +359,6 @@ fn effort_from_i(i: i64) -> Option<Effort> {
 const MAX_DEPTH: usize = 3;
 /// Children of one thread that may be working or waiting at once.
 const MAX_BUSY_CHILDREN: usize = 8;
-/// A fork's copy of the conversation is cut to about this many bytes (oldest first)...
-const FORK_SEED_MAX: usize = 60_000;
-/// ...and each message in it to this many.
-const FORK_MESSAGE_MAX: usize = 4_000;
 /// The child's reply quoted in a report to its parent.
 const REPORT_MAX: usize = 1_500;
 /// Days a settled thread waits before it is archived, until a client sets it.
@@ -559,14 +562,18 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         tools: r
             .get::<_, Option<String>>(24)?
             .map(|t| serde_json::from_str(&t).unwrap_or_default()),
-        unread_at: r.get(25)?,
+        handoff: r
+            .get::<_, Option<String>>(25)?
+            .and_then(|p| Pending::read(&p))
+            .map(|p| p.reason),
+        unread_at: r.get(26)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools, unread_at";
+     pinned_at, tools, handoff, unread_at";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
@@ -1183,13 +1190,15 @@ impl Store {
                 title,
             } => {
                 let ctx = self.ctx(&thread_id)?;
-                let seed = self.fork_seed(&ctx.thread, before_user_message)?;
+                let base = self.fork_base(&ctx.thread, before_user_message)?;
                 let title = if title.trim().is_empty() {
                     format!("{} (fork)", ctx.thread.title)
                 } else {
                     title
                 };
-                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed, None, false)
+                let made =
+                    self.child_thread(&thread_id, ThreadOrigin::Fork, title, None, None, false)?;
+                self.forked(made, base)
             }
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
             Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
@@ -1198,6 +1207,8 @@ impl Store {
                 before,
                 limit,
             } => self.get_timeline_page(thread_id, before, limit),
+            Request::SetHandoff { thread_id, empty } => self.set_handoff(&thread_id, empty),
+            Request::GetHandoff { thread_id, id } => self.get_handoff(&thread_id, id),
             Request::SetThreadOptions {
                 thread_id,
                 model,
@@ -1355,12 +1366,13 @@ impl Store {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::PreviewHandoff { .. }
             | Request::Run { .. } => Err(bad("request needs the server core")),
         }
     }
 
     /// Run `f` in a transaction, then broadcast the events it appended.
-    fn mutate<T>(
+    pub(crate) fn mutate<T>(
         &mut self,
         f: impl FnOnce(&Transaction<'_>, &mut Vec<SeqEvent>) -> Result<T, ProtoError>,
     ) -> Result<T, ProtoError> {
@@ -1558,12 +1570,10 @@ impl Store {
              agent carries on with the work. Answer the user only. Do not take the work up, and \
              change nothing.";
         let parent = self.ctx(parent_id)?.thread;
-        let seed = match self.fork_seed(&parent, None)? {
-            Some(seed) => format!("{seed}\n\n{TASK}"),
-            None => TASK.to_owned(),
-        };
+        let base = self.fork_base(&parent, None)?;
         let origin = ThreadOrigin::Side;
-        let made = self.child_thread(parent_id, origin, title, Some(seed), None, false)?;
+        let made = self.child_thread(parent_id, origin, title, Some(TASK.into()), None, false)?;
+        let made = self.forked(made, base)?;
         let Response::Thread(child) = made else {
             return Err(internal("child_thread returned no thread"));
         };
@@ -1578,63 +1588,6 @@ impl Store {
             touch(tx, events, &child.id)
         })?;
         Ok(Response::Thread(self.ctx(&child.id)?.thread))
-    }
-
-    /// The conversation of `thread` before its `before`-th user message, as text for a
-    /// fork's first prompt; `None` when there is none. Long messages are cut, and the oldest are dropped past `FORK_SEED_MAX`.
-    fn fork_seed(
-        &self,
-        thread: &Thread,
-        before: Option<u32>,
-    ) -> Result<Option<String>, ProtoError> {
-        let mut lines: Vec<String> = Vec::new();
-        let mut users = 0;
-        for m in self.messages(&thread.id)? {
-            if m.role == Role::User && m.message_id.as_deref() != Some(STEERED) {
-                if before == Some(users) {
-                    break;
-                }
-                users += 1;
-            }
-            let who = match m.role {
-                Role::User => "User",
-                Role::Assistant => "Assistant",
-                Role::System => {
-                    // The agent of this thread does not know what came before either.
-                    if m.text == CONTEXT_CLEARED {
-                        lines.clear();
-                    }
-                    continue;
-                }
-            };
-            lines.push(format!("{who}: {}", clip(&m.text, FORK_MESSAGE_MAX)));
-        }
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let mut size = 0;
-        let keep = lines
-            .iter()
-            .rev()
-            .take_while(|l| {
-                size += l.len() + 2;
-                size <= FORK_SEED_MAX
-            })
-            .count();
-        let dropped = lines.len() - keep;
-        let mut seed = format!(
-            "Context: this conversation is a fork of the thread \u{201c}{}\u{201d}. \
-             The conversation so far{}:\n\n",
-            thread.title,
-            if dropped > 0 {
-                format!(" (the first {dropped} messages left out)")
-            } else {
-                String::new()
-            }
-        );
-        seed.push_str(&lines[dropped..].join("\n\n"));
-        seed.push_str("\n\n(End of the earlier conversation. The new message follows.)");
-        Ok(Some(seed))
     }
 
     /// `parent`'s agent sends `child` work: if it is `parent`'s sub-thread, its replies are
@@ -1826,7 +1779,7 @@ impl Store {
             .ok_or_else(|| not_found(what))
     }
 
-    fn messages(&self, thread_id: &ThreadId) -> Result<Vec<Message>, ProtoError> {
+    pub(crate) fn messages(&self, thread_id: &ThreadId) -> Result<Vec<Message>, ProtoError> {
         self.db
             .prepare(
                 "SELECT id, role, text, created_at, message_id FROM messages
@@ -1986,6 +1939,7 @@ impl Store {
         });
         Ok((
             Timeline {
+                handoffs: self.handoffs_of(&messages)?,
                 messages,
                 tool_calls,
                 approvals,
@@ -2121,6 +2075,7 @@ impl Store {
         // A side chat on Grok has no list; every other harness holds it to one.
         let reads = ctx.thread.origin == Some(ThreadOrigin::Side)
             && crate::limits::fits(provider, Some(&[])).is_ok();
+        let switch = self.switch(&ctx, provider)?;
         self.mutate(|tx, events| {
             tx.execute(
                 "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, timers = NULL,
@@ -2128,6 +2083,11 @@ impl Store {
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
+            if switch.apply(tx, &thread_id).map_err(internal)? {
+                // The chat says it once the agent gets the conversation, or need not.
+                touch(tx, events, &thread_id)?;
+                return Ok(Response::Ok);
+            }
             let note = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::System,
@@ -2147,7 +2107,8 @@ impl Store {
         }
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL
+                "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
+                                    handoff = NULL
                  WHERE id = ?1",
                 [&thread_id.0],
             )
@@ -2178,13 +2139,13 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.unread_at, p.path,
+                        t.pinned_at, t.tools, t.handoff, t.unread_at, p.path,
                         t.session_id, t.rewind_note, p.folders
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(26)?;
+                    let project_path: String = r.get(27)?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2211,10 +2172,10 @@ impl Store {
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(29)?),
-                        session_id: r.get(27)?,
+                        folders: folder_list(&r.get::<_, String>(30)?),
+                        session_id: r.get(28)?,
                         asked: String::new(),
-                        rewind_note: r.get(28)?,
+                        rewind_note: r.get(29)?,
                     })
                 },
             )
@@ -2257,6 +2218,9 @@ impl Store {
         });
         if in_held_checkout {
             return Err(bad("the checkout is being rewound, removed or merged"));
+        }
+        if ctx.session_id.is_none() {
+            self.no_session(&ctx)?;
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
@@ -2554,7 +2518,10 @@ impl Store {
     }
 
     /// (turn_id, before, after, reverted) of the thread's turns, oldest first.
-    fn turn_commits(&self, thread_id: &ThreadId) -> Result<Vec<TurnCommits>, ProtoError> {
+    pub(crate) fn turn_commits(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<TurnCommits>, ProtoError> {
         self.db
             .prepare(
                 "SELECT turn_id, before_commit, after_commit, reverted FROM turns
@@ -2820,7 +2787,14 @@ impl Store {
                 ));
             }
         }
+        let pending = match worktree {
+            None => self.moved(&ctx)?,
+            Some(_) => None,
+        };
         self.mutate(|tx, events| {
+            if let Some(p) = &pending {
+                p.write(tx, thread_id).map_err(internal)?;
+            }
             let (path, branch) = worktree.unzip();
             tx.execute(
                 "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
@@ -2934,17 +2908,16 @@ impl Store {
     }
 
     pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
+        // Listing its agents or models can start a session before any prompt does.
+        if let Ok(ctx) = self.ctx(thread_id)
+            && ctx.session_id.is_none()
+            && let Err(e) = self.no_session(&ctx)
+        {
+            eprintln!("handoff: {}", e.message);
+        }
         self.db.execute(
             "UPDATE threads SET session_id = ?2 WHERE id = ?1",
             params![thread_id.0, session_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_session_id(&mut self, thread_id: &ThreadId) -> Result<()> {
-        self.db.execute(
-            "UPDATE threads SET session_id = NULL, timers = NULL WHERE id = ?1",
-            params![thread_id.0],
         )?;
         Ok(())
     }
@@ -3014,6 +2987,12 @@ impl Store {
             }
         };
         Some(launch.spec(&self.data_dir, token))
+    }
+
+    /// The keys of shared tools, which no agent may see.
+    pub fn shared_secrets(&self) -> Vec<String> {
+        let mcp = self.mcp.as_ref();
+        mcp.map_or_else(Vec::new, |m| crate::shared::secrets(&m.defs))
     }
 
     pub fn mcp_thread(&self, token: &str) -> Option<ThreadId> {
@@ -3309,6 +3288,8 @@ impl Store {
                     "queue_hold",
                     "unsent",
                     "scratch",
+                    "handoffs",
+                    "fork_base",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -4265,6 +4246,7 @@ fn insert_thread_row(
         effort: None,
         pinned_at: None,
         tools: None,
+        handoff: None,
         unread_at: None,
     };
     tx.execute(
@@ -4298,7 +4280,7 @@ fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoErro
 }
 
 /// Bump `updated_at` and broadcast the thread.
-fn touch(
+pub(crate) fn touch(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     id: &ThreadId,
@@ -4360,7 +4342,7 @@ fn turn_row(r: &rusqlite::Row<'_>, thread_id: ThreadId) -> rusqlite::Result<Turn
 }
 
 /// Update the tables that mirror `event`, then append it to the log.
-fn record(
+pub(crate) fn record(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     event: Event,
@@ -4461,7 +4443,15 @@ fn record(
             )
             .map_err(internal)?;
         }
-        Event::TurnCompleted { thread_id, .. } => {
+        Event::TurnCompleted {
+            thread_id,
+            turn_id,
+            ok,
+            error,
+            usage,
+        } => {
+            crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
+                .map_err(internal)?;
             tx.execute(
                 "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
                 params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],

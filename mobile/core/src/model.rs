@@ -677,6 +677,7 @@ pub mod tests {
             settled_at: None,
             effort: None,
             tools: None,
+            handoff: None,
         }
     }
 

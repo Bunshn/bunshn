@@ -1751,6 +1751,7 @@ mod tests {
             effort: None,
             pinned_at: None,
             tools: None,
+            handoff: None,
             unread_at: None,
         }
     }
