@@ -60,7 +60,7 @@ impl Phone {
     }
 
     /// Android ends the app, after it was left.
-    fn stop(self) -> PathBuf {
+    pub fn stop(self) -> PathBuf {
         self.core.save();
         self.settled();
         lock(&self.core.inner).store = None;

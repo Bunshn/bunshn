@@ -88,9 +88,10 @@ import uniffi.bunshn_mobile_core.CommandIs
 import uniffi.bunshn_mobile_core.Line
 import uniffi.bunshn_mobile_core.Output
 
-/** What the agent of a thread runs, and the desktop's terminal: to read, and to stop. */
+/** What the agent of a thread runs, and the desktop's terminal: to read, and to stop. `start` is the one
+ * to begin with. */
 @Composable
-fun Commands(app: App, chat: Chat, online: Boolean, version: Int, onClose: () -> Unit) =
+fun Commands(app: App, chat: Chat, start: Long, online: Boolean, version: Int, onClose: () -> Unit) =
     // Output may hold keys: in no screenshot, and not in the list of recent apps.
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
         val id = chat.threadId
@@ -100,11 +101,16 @@ fun Commands(app: App, chat: Chat, online: Boolean, version: Int, onClose: () ->
         // How long one runs is said in minutes.
         var tick by remember { mutableIntStateOf(0) }
         val all = remember(version, tick) { app.core.commands(id) }
-        var pick by rememberSaveable { mutableStateOf<Long?>(null) }
+        var pick by rememberSaveable { mutableStateOf<Long?>(start) }
         val here = all.list.find { it.run.toLong() == pick } ?: all.list.firstOrNull()
         val run = here?.run
         // It stays when another one starts.
-        LaunchedEffect(run) { pick = run?.toLong() }
+        var gone by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(run, all.known) {
+            // The list of before may not have it yet.
+            if (all.known && start != ANY && all.list.none { it.run.toLong() == start }) gone = true
+            if (all.known) pick = run?.toLong()
+        }
         LaunchedEffect(all.running > 0u) {
             if (all.running > 0u) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
@@ -180,6 +186,7 @@ fun Commands(app: App, chat: Chat, online: Boolean, version: Int, onClose: () ->
                         Text(its.title, Modifier.bringIntoViewRequester(view).widthIn(max = 200.dp), fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+                if (gone) Box(Modifier.padding(14.dp, 6.dp)) { Note(R.drawable.terminal, "That command is no longer in the list") }
                 if (error.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(error) }
                 if (!online) Box(Modifier.padding(14.dp, 6.dp)) {
                     val seen = here?.seenAt?.let { "Last seen ${clock(LocalContext.current, it)}" }

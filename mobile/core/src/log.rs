@@ -14,6 +14,7 @@ use bunshn_protocol::{
 
 use crate::model::{DiagramKind, blocks, diagram};
 use crate::now_ms;
+use crate::places::Lead;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -76,6 +77,8 @@ pub struct Step {
     pub ok: Option<bool>,
     /// A sub-thread's card or the plan shows what it does.
     pub on_card: bool,
+    /// Where it leads, once it has ended well.
+    pub lead: Option<Box<Lead>>,
 }
 
 impl Step {
@@ -106,6 +109,7 @@ impl Step {
                 Some("wait_thread") => at.names_kid(input),
                 _ => name.eq_ignore_ascii_case("todowrite"),
             },
+            lead: None,
         }
     }
 
@@ -119,6 +123,8 @@ impl Step {
                 self.target += " (other thread)";
             }
         }
+        let lead = Lead::new(&self.name, &self.input, output, at.root());
+        self.lead = lead.filter(|_| ok).map(Box::new);
         self.ok = Some(ok);
         self.output = output.to_owned();
         self.finished_at = Some(finished_at);

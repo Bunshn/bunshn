@@ -113,6 +113,9 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             Choice("Text size", SIZES, prefs.textScale) { prefs.textScale = it }
             Choice("Group threads", GROUPS, prefs.group) { prefs.group = it }
             Choice("Agent's work", DETAILS, prefs.detail) { prefs.detail = it }
+            Toggle("Open what the agent shows", prefs.openShown, "At once, while you read its chat. Off: a strip says what there is") {
+                prefs.openShown = it
+            }
 
             Gap()
             Toggle("Notify when a turn ends", prefs.notifyFinished, "Questions always notify") {

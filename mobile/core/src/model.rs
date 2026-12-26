@@ -16,6 +16,8 @@ use crate::Link;
 use crate::attach::{Staged, Wait};
 use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
+use crate::pads::Pads;
+use crate::places::Pointed;
 use crate::runs::Commands;
 use crate::setup::Offers;
 use crate::strip::{Open, Reach};
@@ -70,6 +72,9 @@ pub struct State {
     pub refilled: u32,
     pub git: Git,
     pub commands: Commands,
+    pub pads: Pads,
+    /// The place that an agent showed last, until the user has opened it or put it away.
+    pub pointed: Option<Pointed>,
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,
@@ -269,6 +274,7 @@ impl State {
                 self.threads.retain(|t| t.id != thread_id);
                 self.asks.remove(&thread_id);
                 self.unasked.remove(&thread_id);
+                self.forget_pads();
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::QueueChanged { thread_id, prompts } => {
@@ -366,7 +372,7 @@ pub fn blocks(text: &str) -> Vec<String> {
 
 /// A markdown table as a list, one item per row: "**first cell**: header: cell; …". A phone is
 /// too narrow for most tables. Other blocks pass through.
-fn table(block: &str) -> String {
+pub fn table(block: &str) -> String {
     let cells = |line: &str| -> Vec<String> {
         line.trim()
             .trim_matches('|')

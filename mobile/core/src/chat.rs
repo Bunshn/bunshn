@@ -10,8 +10,10 @@ use bunshn_protocol::{
 };
 
 use crate::attach::{self, Attached};
-use crate::log::{Log, Place, Row};
+use crate::log::{Log, Place, Row, Step};
 use crate::model::{self, State};
+use crate::places::{Lead, Spot};
+use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
 use crate::{Hold, Inner, Link, Status, key, now_ms};
@@ -100,6 +102,14 @@ pub enum Item {
         files: u32,
         additions: u32,
         deletions: u32,
+    },
+    /// Something an agent showed, started or wrote on. `is` says how a command is.
+    Place {
+        spot: Spot,
+        title: String,
+        /// "Running · 12 min · its last line", "Line 12", "Scratchpad · 2 of 4 tasks done".
+        line: String,
+        is: CommandIs,
     },
     SubThread {
         card: Card,
@@ -332,12 +342,15 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
+        // The turn whose cards are added.
+        let placed = std::cell::Cell::new(0);
         let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
             if let Some(item) = item {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
+                    Item::Place { spot, .. } => format!("place {} {spot:?}", placed.get()),
                     _ => number.to_string(),
                 };
                 let shown = Shown {
@@ -355,8 +368,26 @@ impl Inner {
         let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         let mut turn = log.users_before;
+        let mut leads: Vec<&Lead> = Vec::new();
+        // What a turn led to, at its end.
+        let places = |leads: &mut Vec<&Lead>, turn: usize| {
+            placed.set(turn);
+            let its = turn.checked_sub(1).and_then(|n| log.turns.get(n));
+            let cards = self
+                .state
+                .places(leads, its.map(|t| (turn, t)), self.online());
+            leads.clear();
+            (cards, its.is_some_and(|t| t.reverted))
+        };
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
+            if let Row::Step(Step { lead: Some(l), .. }) = row {
+                leads.push(l);
+            }
             if matches!(row, Row::User(_)) {
+                let (cards, undone) = places(&mut leads, turn);
+                for card in cards {
+                    add(Some(card), undone, true, None);
+                }
                 if let Some((item, undone)) = changed(log, turn) {
                     add(Some(item), undone, true, None);
                 }
@@ -391,6 +422,19 @@ impl Inner {
             }
             add(item, undone, matches!(row, Row::Kid(_)), said);
         }
+        // What streams in goes over them, where it stays once it is all there.
+        for text in log.live_rows() {
+            let item = Item::Assistant {
+                text,
+                images: Vec::new(),
+                files: Vec::new(),
+            };
+            add(Some(item), false, false, None);
+        }
+        let (cards, undone) = places(&mut leads, turn);
+        for card in cards {
+            add(Some(card), undone, true, None);
+        }
         if let Some((item, undone)) = changed(log, turn) {
             add(Some(item), undone, true, None);
         }
@@ -399,13 +443,6 @@ impl Inner {
             last(Item::User {
                 text: u.text.clone(),
                 files: u.files.iter().cloned().map(attach::there).collect(),
-            });
-        }
-        for text in log.live_rows() {
-            last(Item::Assistant {
-                text,
-                images: Vec::new(),
-                files: Vec::new(),
             });
         }
         if let Some(e) = &log.failed {
@@ -492,7 +529,7 @@ impl Inner {
 }
 
 /// The turn has ended, and there are files to look at.
-fn changes(t: &TurnInfo) -> bool {
+pub(crate) fn changes(t: &TurnInfo) -> bool {
     t.finished_at.is_some() && t.has_checkpoint && t.files_changed > 0
 }
 

@@ -411,6 +411,8 @@ enum Shell {
 pub struct Commands {
     of: Option<ThreadId>,
     runs: Option<Vec<Run>>,
+    /// This connection was asked for them, for the cards of the chat.
+    asked: bool,
     shell: Shell,
     /// They are on screen, and of them this one, if there is any.
     looking: bool,
@@ -530,26 +532,9 @@ impl Commands {
             let screen = self.screens.iter().find(|(id, _)| *id == run);
             screen.filter(|(_, s)| !s.live).map(|(_, s)| s.seen_at)
         };
-        let command = |r: &Run| {
-            let title = shorten_cmd(&r.command, root);
-            let mut lines = title.trim().lines();
-            let mut title: String = lines.next().unwrap_or_default().chars().take(200).collect();
-            if lines.next().is_some() {
-                title += " \u{2026}";
-            }
-            let (is, line) = match (r.ended_at, r.code) {
-                (None, _) => (CommandIs::Running, running(now_ms() - r.started_at)),
-                (_, None) => (CommandIs::Ended, "Stopped".to_owned()),
-                (_, Some(0)) => (CommandIs::Ended, "Ended with exit code 0".to_owned()),
-                (_, Some(n)) => (CommandIs::Failed, format!("Ended with exit code {n}")),
-            };
-            Command {
-                run: r.id,
-                title,
-                line,
-                is,
-                seen_at: seen_at(r.id),
-            }
+        let command = |r: &Run| Command {
+            seen_at: seen_at(r.id),
+            ..told(r, root)
         };
         let (on, over): (Vec<_>, Vec<_>) = runs.iter().rev().partition(|r| r.ended_at.is_none());
         let mut list: Vec<_> = on.iter().map(|r| command(r)).collect();
@@ -569,6 +554,24 @@ impl Commands {
             running: on.len() as u32,
             list,
         }
+    }
+
+    /// A command of `thread`, for its card in the chat; else whether it is known not to be there.
+    pub fn about(&self, thread: &ThreadId, run: u64, root: &str) -> Result<Command, bool> {
+        let runs = self
+            .runs
+            .as_ref()
+            .filter(|_| self.of.as_ref() == Some(thread));
+        let run = runs.ok_or(false)?.iter().find(|r| r.id == run);
+        let run = run.ok_or(true)?;
+        let mut c = told(run, root);
+        if c.is == CommandIs::Running {
+            let last: String = run.last_line.trim().chars().take(200).collect();
+            if !last.is_empty() {
+                c.line += &format!(" \u{b7} {last}");
+            }
+        }
+        Ok(c)
     }
 
     fn on_screen(&mut self) -> Option<&mut Screen> {
@@ -609,6 +612,33 @@ impl Commands {
             lines: screen.map(|(_, s)| s.lines(look, runs && s.live)),
             screen: screen.is_some_and(|(_, s)| s.whole()),
         }
+    }
+}
+
+/// A command in one line, as its thread's folder at `root` sees it.
+pub fn title(command: &str, root: &str) -> String {
+    let title = shorten_cmd(command, root);
+    let mut lines = title.trim().lines();
+    let mut title: String = lines.next().unwrap_or_default().chars().take(200).collect();
+    if lines.next().is_some() {
+        title += " \u{2026}";
+    }
+    title
+}
+
+fn told(r: &Run, root: &str) -> Command {
+    let (is, line) = match (r.ended_at, r.code) {
+        (None, _) => (CommandIs::Running, running(now_ms() - r.started_at)),
+        (_, None) => (CommandIs::Ended, "Stopped".to_owned()),
+        (_, Some(0)) => (CommandIs::Ended, "Ended with exit code 0".to_owned()),
+        (_, Some(n)) => (CommandIs::Failed, format!("Ended with exit code {n}")),
+    };
+    Command {
+        run: r.id,
+        title: title(&r.command, root),
+        line,
+        is,
+        seen_at: None,
     }
 }
 
@@ -671,9 +701,18 @@ impl Inner {
         self.request(req, Pending::Output(thread, run));
     }
 
+    /// The same, once for each connection.
+    pub(crate) fn ask_runs_once(&mut self, thread: &ThreadId) {
+        self.state.commands.is(thread);
+        if self.online() && !std::mem::replace(&mut self.state.commands.asked, true) {
+            self.ask_runs(thread);
+        }
+    }
+
     /// There is a connection again.
     pub(crate) fn commands_back(&mut self) {
-        let c = &self.state.commands;
+        let c = &mut self.state.commands;
+        c.asked = false;
         let Some(thread) = c.of.clone().filter(|_| c.looking) else {
             return;
         };
@@ -687,6 +726,13 @@ impl Inner {
 
     /// Whether what a command did is news for the list; `None` if it is about something else.
     pub(crate) fn command_event(&mut self, e: &EphemeralEvent) -> Option<bool> {
+        // Its last line comes every second, and only its card in the chat shows that.
+        let card = match e {
+            EphemeralEvent::RunChanged { thread_id, run } => {
+                self.state.shows_run(thread_id, run.id)
+            }
+            _ => false,
+        };
         let c = &mut self.state.commands;
         let (thread_id, news) = match e {
             EphemeralEvent::RunOutput {
@@ -725,11 +771,10 @@ impl Inner {
             (Some((id, None)), Some(runs)) => runs.retain(|r| r.id != id),
             (Some((id, Some(run))), Some(runs)) => match runs.iter_mut().find(|r| r.id == id) {
                 Some(r) => {
-                    // Its last line, which comes every second, does not show.
                     let news = r.ended_at != run.ended_at;
                     *r = run.clone();
                     if !news {
-                        return Some(false);
+                        return Some(card);
                     }
                 }
                 None => runs.push(run.clone()),

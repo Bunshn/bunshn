@@ -12,14 +12,15 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, Thread, ThreadId,
-    ThreadStatus, Timeline, TurnInfo, Unsent,
+    Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage, Thread,
+    ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::computers::write_whole;
 use crate::model::State;
+use crate::places::kept_output;
 use crate::{Core, Inner, Link, Listener, PAGE, Pending, attach, draw_new_diagrams, lock, now_ms};
 
 /// Goes up when these files change their shape. A new protocol may change it too.
@@ -56,8 +57,10 @@ impl Page {
         let mut timeline = timeline.clone();
         for c in &mut timeline.tool_calls {
             // What starting a sub-thread returned is its id: its card stands for the step.
+            // So do the numbers of a page and of a command.
             if bunshn_client::words::own_tool(&c.name) != Some("spawn_thread") {
-                c.output_excerpt = None;
+                let output = c.output_excerpt.take();
+                c.output_excerpt = output.and_then(|out| kept_output(&c.name, &c.input_json, &out));
             }
             c.input_json = short(&c.input_json);
         }
@@ -74,7 +77,7 @@ impl Page {
 }
 
 /// The input of a step without the changes to files that it holds, and without long texts.
-fn short(json: &str) -> String {
+pub fn short(json: &str) -> String {
     fn cut(v: &mut Value) {
         const CHANGE: [&str; 8] = [
             "content",
@@ -93,7 +96,8 @@ fn short(json: &str) -> String {
             }
             Value::Array(all) => all.iter_mut().for_each(cut),
             Value::Object(all) => {
-                all.retain(|name, _| !CHANGE.contains(&&**name));
+                // `"diff": true` is no change: `show` is asked for one with it.
+                all.retain(|name, v| v.is_boolean() || !CHANGE.contains(&&**name));
                 all.values_mut().for_each(cut);
             }
             _ => {}
@@ -134,6 +138,9 @@ struct List {
     /// The texts in the message boxes that the computer has too.
     unsent: Vec<Unsent>,
     chats: HashMap<ThreadId, Entry>,
+    /// The scratchpads, by the thread at the top. Never up to date for certain: `stale`.
+    #[serde(default)]
+    pads: HashMap<ThreadId, Entry>,
 }
 
 impl List {
@@ -164,18 +171,30 @@ fn put(file: &Path, bytes: &[u8]) {
     let _ = write_whole(file, bytes);
 }
 
-/// The ids of threads come from the computer: not every one is a file name.
 fn chat_file(dir: &Path, id: &ThreadId) -> Option<PathBuf> {
+    file(dir, 't', id)
+}
+
+fn pad_file(dir: &Path, id: &ThreadId) -> Option<PathBuf> {
+    file(dir, 's', id)
+}
+
+/// The ids of threads come from the computer: not every one is a file name.
+fn file(dir: &Path, kind: char, id: &ThreadId) -> Option<PathBuf> {
     let safe = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     let fits = (1..=100).contains(&id.0.len()) && id.0.bytes().all(safe);
     // Never the name of `LIST`.
-    fits.then(|| dir.join(format!("t-{}.json", id.0)))
+    fits.then(|| dir.join(format!("{kind}-{}.json", id.0)))
 }
 
 /// The names of the files that a list knows.
-fn chat_files(chats: &HashMap<ThreadId, Entry>) -> HashSet<PathBuf> {
+fn chat_files(
+    chats: &HashMap<ThreadId, Entry>,
+    pads: &HashMap<ThreadId, Entry>,
+) -> HashSet<PathBuf> {
     let files = chats.keys().filter_map(|id| chat_file(Path::new(""), id));
-    files.collect()
+    let pads = pads.keys().filter_map(|id| pad_file(Path::new(""), id));
+    files.chain(pads).collect()
 }
 
 /// Delete what the list does not name: a chat is written at once and the list only later, so the app
@@ -217,6 +236,7 @@ impl Disk {
 /// What comes back from a thread of its own.
 pub enum Back {
     Read(ThreadId, Option<Page>),
+    ReadPad(ThreadId, Option<Vec<ScratchPage>>, i64),
     /// Fetch the chats that are due.
     Fetch,
     /// Write the list.
@@ -235,10 +255,12 @@ pub struct Kept {
     disk: Disk,
     post: Option<Post>,
     chats: HashMap<ThreadId, Entry>,
+    pads: HashMap<ThreadId, Entry>,
     /// The last event that each thread had, of those heard since the app began.
     touched: HashMap<ThreadId, u64>,
     /// Being read from the disk.
     reading: HashSet<ThreadId>,
+    reading_pads: HashSet<ThreadId>,
     /// To be fetched, and whether it is time.
     due: Vec<ThreadId>,
     now: bool,
@@ -288,19 +310,61 @@ impl Kept {
         }
     }
 
+    fn drop_pad(&mut self, id: &ThreadId) {
+        if self.pads.remove(id).is_some()
+            && let Some(file) = pad_file(&self.home(), id)
+        {
+            self.disk.run(move || _ = fs::remove_file(file));
+        }
+    }
+
     /// The oldest go, and beyond the limit those that were not read for longest.
     fn prune(&mut self, now: i64) {
         let old = |e: &Entry| e.stale && now - e.at > AGE;
-        let gone = self.chats.iter().filter(|(_, e)| old(e));
-        let mut gone: Vec<_> = gone.map(|(id, _)| id.clone()).collect();
-        let mut left: Vec<_> = self.chats.iter().filter(|(_, e)| !old(e)).collect();
-        left.sort_by_key(|(_, e)| std::cmp::Reverse(e.read));
+        let chats = self.chats.iter().map(|(id, e)| (false, id, e));
+        let all = chats.chain(self.pads.iter().map(|(id, e)| (true, id, e)));
+        let (gone, mut left): (Vec<_>, Vec<_>) = all.partition(|(.., e)| old(e));
+        left.sort_by_key(|(.., e)| std::cmp::Reverse(e.read));
         let mut size = 0;
-        gone.extend(left.into_iter().filter_map(|(id, e)| {
+        left.retain(|(.., e)| {
             size += e.size;
-            (size > CHATS_MOST).then(|| id.clone())
-        }));
-        gone.iter().for_each(|id| self.drop_chat(id));
+            size > CHATS_MOST
+        });
+        let gone = gone.into_iter().chain(left);
+        let gone: Vec<_> = gone.map(|(pad, id, _)| (pad, id.clone())).collect();
+        for (pad, id) in gone {
+            match pad {
+                true => self.drop_pad(&id),
+                false => self.drop_chat(&id),
+            }
+        }
+    }
+
+    /// The pages of a scratchpad, or `None` when those that are kept are still right.
+    fn put_pad(&mut self, id: ThreadId, pages: Option<Vec<ScratchPage>>) {
+        let Some(file) = pad_file(&self.home(), &id).filter(|_| self.keeps()) else {
+            return;
+        };
+        let now = now_ms();
+        let Some(pages) = pages else {
+            if let Some(e) = self.pads.get_mut(&id) {
+                e.at = now;
+            }
+            return;
+        };
+        let json = serde_json::to_vec(&pages).unwrap_or_default();
+        if pages.is_empty() || json.is_empty() || json.len() > CHAT_MOST {
+            return self.drop_pad(&id);
+        }
+        let entry = Entry {
+            stale: true,
+            at: now,
+            read: now,
+            size: json.len(),
+        };
+        self.pads.insert(id, entry);
+        self.disk.run(move || put(&file, &json));
+        self.prune(now);
     }
 
     /// Something happened in a thread.
@@ -347,7 +411,7 @@ impl Kept {
         }
     }
 
-    fn write_soon(&mut self) {
+    pub fn write_soon(&mut self) {
         if self.keeps() && !std::mem::replace(&mut self.writing, true) {
             self.later(LIST_WAIT, Back::Write);
         }
@@ -358,6 +422,7 @@ impl Kept {
         let gone = if all { root(&self.dir) } else { self.home() };
         self.disk.run(move || _ = fs::remove_dir_all(gone));
         self.chats.clear();
+        self.pads.clear();
         self.due.clear();
         self.blank = true;
     }
@@ -385,13 +450,16 @@ impl Kept {
                 } else if let Some(mut list) = List::read(&home, now) {
                     let old = |e: &Entry| e.stale && now - e.at > AGE;
                     let gone: Vec<_> = list.chats.extract_if(|_, e| old(e)).collect();
-                    for file in gone.iter().filter_map(|(id, _)| chat_file(&home, id)) {
+                    let pads: Vec<_> = list.pads.extract_if(|_, e| old(e)).collect();
+                    let files = gone.iter().filter_map(|(id, _)| chat_file(&home, id));
+                    let more = pads.iter().filter_map(|(id, _)| pad_file(&home, id));
+                    for file in files.chain(more) {
                         let _ = fs::remove_file(file);
                     }
-                    if !gone.is_empty() {
+                    if !gone.is_empty() || !pads.is_empty() {
                         list.write(&home);
                     }
-                    drop_orphans(&home, &chat_files(&list.chats));
+                    drop_orphans(&home, &chat_files(&list.chats, &list.pads));
                 }
             }
         });
@@ -436,9 +504,9 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
         return;
     };
     (me.kept.heard, me.kept.at) = (list.heard, list.at);
-    me.kept.chats = list.chats;
+    (me.kept.chats, me.kept.pads) = (list.chats, list.pads);
     me.kept.prune(now);
-    let (home, named) = (me.kept.home(), chat_files(&me.kept.chats));
+    let (home, named) = (me.kept.home(), chat_files(&me.kept.chats, &me.kept.pads));
     me.kept.disk.run(move || drop_orphans(&home, &named));
     let state = &mut me.state;
     (state.projects, state.threads) = (list.projects, list.threads);
@@ -463,7 +531,17 @@ fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what
     match what {
         Back::Read(id, page) => {
             me.kept_read(id, page);
+            me.see_places();
             draw_new_diagrams(me, inner, listener);
+            drop(guard);
+            listener.changed();
+        }
+        Back::ReadPad(top, pages, at) => {
+            me.kept.reading_pads.remove(&top);
+            match pages {
+                Some(pages) => me.state.pads.read(&top, pages, at),
+                None => me.kept.drop_pad(&top),
+            }
             drop(guard);
             listener.changed();
         }
@@ -498,6 +576,9 @@ impl Inner {
         }
         if self.state.conn == Link::Online && !kept.catching {
             kept.at = now_ms();
+            for (top, pages) in self.state.pads.take_changed() {
+                kept.put_pad(top, pages);
+            }
         }
         let mut threads = self.state.threads.clone();
         for (id, was) in &kept.was {
@@ -516,6 +597,7 @@ impl Inner {
             queued: self.state.queued.clone(),
             unsent: texts.filter(theirs).collect(),
             chats: kept.chats.clone(),
+            pads: kept.pads.clone(),
         };
         let home = kept.home();
         kept.disk.run(move || list.write(&home));
@@ -543,6 +625,32 @@ impl Inner {
         }
         kept.write_soon();
         all
+    }
+
+    /// Read what is kept of the pages that a thread shares, if anything is.
+    pub fn read_kept_pad(&mut self, top: &ThreadId) {
+        let kept = &mut self.kept;
+        let (Some(e), Some(post)) = (kept.pads.get_mut(top), kept.post.clone()) else {
+            return;
+        };
+        e.read = now_ms();
+        let at = e.at;
+        if let Some(file) = pad_file(&kept.home(), top)
+            && kept.reading_pads.insert(top.clone())
+        {
+            let top = top.clone();
+            kept.disk.run(move || {
+                let pages = fs::read(file).ok();
+                let pages = pages.and_then(|json| serde_json::from_slice(&json).ok());
+                post(Back::ReadPad(top, pages, at));
+            });
+        }
+        kept.write_soon();
+    }
+
+    /// What is kept of the pages of a thread is about to be here.
+    pub fn reads_pad(&self, top: &ThreadId) -> bool {
+        self.kept.reading_pads.contains(top)
     }
 
     fn kept_read(&mut self, id: ThreadId, page: Option<Page>) {
@@ -660,6 +768,7 @@ impl Inner {
         }
         if let Event::ThreadDeleted { thread_id } = e {
             self.kept.drop_chat(thread_id);
+            self.kept.drop_pad(thread_id);
             self.kept.touched.remove(thread_id);
             return;
         }
@@ -727,6 +836,10 @@ impl Inner {
         let gone = |id: &&ThreadId| self.state.thread(id).is_none();
         let gone: Vec<_> = self.kept.chats.keys().filter(gone).cloned().collect();
         gone.iter().for_each(|id| self.kept.drop_chat(id));
+        let gone = |id: &&ThreadId| self.state.thread(id).is_none();
+        let gone: Vec<_> = self.kept.pads.keys().filter(gone).cloned().collect();
+        gone.iter().for_each(|id| self.kept.drop_pad(id));
+        self.state.forget_pads();
         self.kept.write_soon();
     }
 
@@ -775,6 +888,8 @@ impl Inner {
         (now.store, now.off) = (was.store, was.off);
         (now.unsent, now.saved) = (was.unsent, was.saved);
         (now.staged, now.waits) = (was.staged, was.waits);
+        now.pads = was.pads;
+        now.pads.drop_saved();
         self.kept.at = 0;
         self.start_over();
     }
@@ -829,6 +944,7 @@ impl State {
         self.listed = false;
         self.asks.clear();
         self.unasked.clear();
+        self.pads.drop_saved();
     }
 }
 
@@ -908,7 +1024,10 @@ impl Core {
         let me = lock(&self.inner);
         let store = attach::store(&self.dir, &id);
         let here = me.computer == id
-            && (me.state.only_here() || !me.until_online.is_empty() || me.hold.is_some());
+            && (me.state.only_here()
+                || me.state.pads.unsaved()
+                || !me.until_online.is_empty()
+                || me.hold.is_some());
         let typed = me.here.0.texts.iter().any(|t| t.env == id);
         here || typed || attach::holds(&store)
     }
@@ -929,5 +1048,6 @@ impl Kept {
         self.at -= by;
         self.swept -= by;
         self.chats.values_mut().for_each(|e| e.at -= by);
+        self.pads.values_mut().for_each(|e| e.at -= by);
     }
 }

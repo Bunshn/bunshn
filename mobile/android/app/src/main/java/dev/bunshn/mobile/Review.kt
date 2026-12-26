@@ -114,15 +114,15 @@ fun ChangedRow(item: Item.Changed, away: String, onOpen: () -> Unit) = Column {
  * The files that a turn changed, or, with `turn` "", those of the thread and its repository, and what
  * git can do with them. Each opens to its lines, which wrap: a phone shows about 45 characters, so
  * with a sideways scroll most lines would have to be dragged to be read, and the list already scrolls
- * the other way. `onLost` says what no longer happens as this was closed.
+ * the other way. It begins at `file`, if there is one. `onLost` says what no longer happens as this was closed.
  */
 @Composable
 fun Changes(
-    app: App, chat: Chat, turn: String, title: String, online: Boolean, version: Int, onLost: (String) -> Unit, onClose: () -> Unit,
+    app: App, chat: Chat, turn: String, title: String, file: String?, online: Boolean, version: Int, onLost: (String) -> Unit, onClose: () -> Unit,
 ) =
     Full(title, onClose) {
         if (turn.isNotEmpty()) {
-            FileList(app, Scope.Turn(turn), online, 0)
+            FileList(app, Scope.Turn(turn), online, 0, file)
             return@Full
         }
         val id = chat.threadId
@@ -217,19 +217,25 @@ fun Changes(
         if (sheet == "pr") PrSheet(app, chat, online, work) { sheets("") }
     }
 
-/** The changed files of `scope`, read again when `stamp` changes, with `top` over them. */
+/** What is over the files in their list. */
+private const val HEADS = 2
+
+/** The changed files of `scope`, read again when `stamp` changes, with `top` over them, at `start` first. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, top: @Composable () -> Unit = {}) {
+private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, start: String? = null, top: @Composable () -> Unit = {}) {
     var files by remember { mutableStateOf<List<FileChange>?>(null) }
     var error by remember { mutableStateOf("") }
     var open by rememberSaveable { mutableStateOf(listOf<String>()) }
+    // Where `start` is among them.
+    var begin by remember { mutableIntStateOf(-1) }
     LaunchedEffect(online, stamp) {
         if (!online) return@LaunchedEffect
         try {
             // It can be megabytes: not read on the UI thread.
             val got = withContext(Dispatchers.Default) { app.core.changes(scope) }
             if (files == null && got.size == 1) open = listOf(got[0].path)
+            if (files == null) begin = got.indexOfFirst { it.path == start }
             files = got
             error = ""
         } catch (e: CancellationException) {
@@ -239,6 +245,14 @@ private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, top: @
         }
     }
     val list = rememberLazyListState()
+    // Only once: after that the user is somewhere else.
+    var begun by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(begin) {
+        val at = begin.takeIf { it >= 0 && !begun } ?: return@LaunchedEffect
+        begun = true
+        open = listOf(start.orEmpty())
+        list.scrollToItem(HEADS + at)
+    }
     val coroutines = rememberCoroutineScope()
     val shown = files
     val style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
@@ -251,6 +265,7 @@ private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, top: @
             else if (shown == null && error.isEmpty()) Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) { Spinner(24.dp) }
             else if (shown == null) Box(Modifier.padding(14.dp)) { ErrorNote(error) }
             else if (shown.isEmpty()) FrameNote("No changes")
+            else if (start != null && shown.none { it.path == start }) FrameNote("${start} is not among these changes")
             else if (shown.size > 1) Row(
                 Modifier.padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(10.dp),
             ) {
@@ -261,7 +276,7 @@ private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, top: @
                 Counts(shown.sumOf { it.additions }, shown.sumOf { it.deletions })
             }
         }
-        var at = 2
+        var at = HEADS
         for (file in shown.orEmpty()) {
             val its = file.path in open
             val head = at

@@ -8,6 +8,7 @@ import android.net.Uri
 import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +67,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Picture
 
 /** What a reply points to, opened over the chat: an image or a file. */
 object Peek {
@@ -72,6 +75,17 @@ object Peek {
     var thread = ""
     var image by mutableStateOf<String?>(null)
     var file by mutableStateOf<String?>(null)
+
+    /** The line of `file` that is shown, from 1. */
+    var line: Int? = null
+
+    fun at(path: String, line: Int?) {
+        if (IMAGE.containsMatchIn(path)) image = path
+        else {
+            this.line = line
+            file = path
+        }
+    }
 }
 
 private val IMAGE = Regex("\\.(png|jpe?g|gif|webp|bmp|svg)$", RegexOption.IGNORE_CASE)
@@ -87,6 +101,9 @@ private fun name(path: String) =
     path.substringAfterLast('\n').substringAfterLast('/').substringAfterLast('\\')
 
 private const val ATTACHED = "attached:"
+
+/** Before the source of a diagram that is drawn, as [Peek.image]. */
+const val DRAWN = "drawn:"
 
 /** A file of a message box or of a sent message, as [Peek.image] and the pictures below take it. */
 fun source(file: Attached) = "$ATTACHED${file.id}\n${file.name}"
@@ -125,6 +142,11 @@ private fun key(src: String, most: Int) = "${Peek.thread}\n$most\n$src"
 
 /** `most`: the pixels of its longest side, about. */
 private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
+    // Not kept: it is drawn anew for another theme.
+    if (src.startsWith(DRAWN)) return withContext(Dispatchers.Default) {
+        val png = (app.core.picture(src.removePrefix(DRAWN)) as? Picture.Ready)?.png ?: error("Not drawn yet")
+        BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("Not an image the phone can draw")
+    }
     val key = key(src, most)
     bitmaps.get(key)?.let { return it }
     if (src.startsWith(ATTACHED)) {
@@ -260,8 +282,11 @@ fun Attached(app: App, images: List<String>, files: List<String>) {
 /** The open image or file, each over the whole screen. */
 @Composable
 fun Peeks(app: App) {
-    Peek.image?.let { src -> Full(name(src), { Peek.image = null }) { Zoom(app, src) } }
-    Peek.file?.let { path -> Full(name(path).substringBefore(':'), { Peek.file = null }) { FileText(app, path) } }
+    Peek.image?.let { src -> Full(if (src.startsWith(DRAWN)) "Diagram" else name(src), { Peek.image = null }) { Zoom(app, src) } }
+    Peek.file?.let { path -> Full(name(path).substringBefore(':'), {
+        Peek.file = null
+        Peek.line = null
+    }) { FileText(app, path, Peek.line) } }
 }
 
 @Composable
@@ -339,14 +364,20 @@ private fun Zoom(app: App, src: String) {
 }
 
 @Composable
-private fun FileText(app: App, path: String) {
+private fun FileText(app: App, path: String, at: Int?) {
     var lines by remember(path) { mutableStateOf<List<String>?>(null) }
     var note by remember(path) { mutableStateOf("Loading…") }
+    var over by remember(path) { mutableStateOf("") }
+    val list = rememberLazyListState()
     LaunchedEffect(path) {
         try {
             val file = app.core.file(path)
             lines = file.text.lines()
             note = if (file.truncated) "Only the start of this large file is shown." else ""
+            val count = lines.orEmpty().size
+            if (at != null && at > count) over = "Line $at is not there any more: the file has $count lines now."
+            // Some lines before it stay in sight.
+            if (at != null) list.scrollToItem((minOf(at, count) - 4).coerceAtLeast(0))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -355,9 +386,11 @@ private fun FileText(app: App, path: String) {
     }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val code = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp)) {
+    val mark = news(app.prefs).copy(alpha = .16f)
+    if (over.isNotEmpty() && note.isEmpty()) FrameNote(over)
+    LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(12.dp)) {
         itemsIndexed(lines.orEmpty()) { i, line ->
-            Row {
+            Row(if (i + 1 == at) Modifier.fillMaxWidth().background(mark) else Modifier) {
                 Text("${i + 1}", Modifier.width(40.dp).padding(end = 8.dp), color = muted, style = code, textAlign = TextAlign.End)
                 Text(line, style = code)
             }

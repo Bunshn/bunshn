@@ -16,6 +16,8 @@ mod list;
 mod log;
 mod model;
 mod net;
+mod pads;
+mod places;
 mod review;
 mod runs;
 mod scan;
@@ -319,6 +321,11 @@ enum Pending {
     /// The commands of a thread, and what one of them (0: the desktop's terminal) has written.
     Runs(ThreadId),
     Output(ThreadId, u64),
+    /// The pages of a scratchpad: which of those here it answers for, and which one could not be
+    /// saved, and why.
+    Pages(ThreadId, Vec<i64>, Option<(i64, String)>),
+    /// A page that is saved.
+    Page(ThreadId, i64),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -357,6 +364,8 @@ struct Inner {
     followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
     /// The open chat is on the screen.
     looking: bool,
+    /// Counts the places that agents have shown.
+    pointed: u32,
     /// `save` will run within a second.
     saving: bool,
     /// What no computer has yet, on the phone's own disk; `None` in tests.
@@ -437,6 +446,7 @@ impl Inner {
     /// them is there at once.
     fn load(&mut self, again: bool) {
         self.learn_model();
+        self.see_places();
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
             self.follow();
             return;
@@ -534,6 +544,7 @@ impl Inner {
     fn save(&mut self) {
         self.saving = false;
         self.keep_here();
+        self.save_pads();
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
@@ -1148,6 +1159,8 @@ fn on_net(
                     me.kept_listed();
                 }
                 me.state.unsent_listed(unsent);
+                // Before what is typed on them is saved: whether the last save arrived shows then.
+                me.pads_back();
                 me.save();
                 // It may have been changed.
                 me.state.offers = Offers::default();
@@ -1156,6 +1169,7 @@ fn on_net(
             }
             NetMsg::Offline(link) => {
                 me.state.commands.pause();
+                me.pads_away();
                 me.kept_offline(&link);
                 me.state.conn = link;
                 // Too old to talk to is when an update matters most.
@@ -1230,7 +1244,8 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(e) => {
-                let news = me.command_event(&e);
+                let news = me.command_event(&e).or_else(|| me.pad_event(&e));
+                let news = news.or_else(|| me.place_shown(&e));
                 if !news.unwrap_or_else(|| me.state.apply_ephemeral(e)) {
                     return;
                 }
@@ -1307,6 +1322,10 @@ fn on_net(
                         me.state.commands.opened(&thread, run, reply);
                         me.follow();
                     }
+                    (Pending::Pages(top, asked, why), reply) => {
+                        me.have_pages(top, asked, why, reply);
+                    }
+                    (Pending::Page(top, id), reply) => me.page_saved(top, id, reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.on_log(&thread, |log, _| log.turns(&turns));
                     }
@@ -1354,6 +1373,7 @@ fn on_net(
         me.settle();
         upload(inner, me);
         me.read();
+        me.see_places();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1489,24 +1509,35 @@ fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<d
         _ => None,
     });
     for (kind, src) in new.collect::<Vec<_>>() {
-        me.state.diagrams.insert(src.clone(), Diagram::Pending);
-        let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
-        std::thread::spawn(move || {
-            let image = match diagram::render(kind, &src, &look) {
-                Ok(png) => Diagram::Ready(png),
-                Err(e) => Diagram::Failed(e),
-            };
-            // Only if its chat is still open, and the theme is the same.
-            let mut me = lock(&inner);
-            if me.look == look
-                && let Some(slot) = me.state.diagrams.get_mut(&src)
-            {
-                *slot = image;
-            }
-            drop(me);
-            listener.changed();
-        });
+        draw_diagram(me, inner, listener, kind, src);
     }
+}
+
+/// Draw one that is not in `State::diagrams`, on a thread of its own.
+fn draw_diagram(
+    me: &mut Inner,
+    inner: &Arc<Mutex<Inner>>,
+    listener: &Arc<dyn Listener>,
+    kind: DiagramKind,
+    src: String,
+) {
+    me.state.diagrams.insert(src.clone(), Diagram::Pending);
+    let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
+    std::thread::spawn(move || {
+        let image = match diagram::render(kind, &src, &look) {
+            Ok(png) => Diagram::Ready(png),
+            Err(e) => Diagram::Failed(e),
+        };
+        // Only if its chat is still open, and the theme is the same.
+        let mut me = lock(&inner);
+        if me.look == look
+            && let Some(slot) = me.state.diagrams.get_mut(&src)
+        {
+            *slot = image;
+        }
+        drop(me);
+        listener.changed();
+    });
 }
 
 #[uniffi::export]
@@ -2510,6 +2541,7 @@ mod tests {
 
     mod git;
     mod kept;
+    mod pads;
     mod runs;
 
     #[test]
