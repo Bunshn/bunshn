@@ -4,7 +4,6 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -20,19 +19,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,7 +35,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,7 +50,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -181,7 +174,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         }
     }
     if (switching) Sheet({ switching = false }) { close ->
-        for (its in computers) Pickable(its.name, its.current, if (its.address != its.name) its.address else "") {
+        for (its in computers) Pickable(its.name, its.current, its.hint()) {
             app.switchTo(its.id)
             close()
         }
@@ -215,39 +208,25 @@ private fun BoxScope.Menu(
     app: App, row: ListItem.Thread, online: Boolean, onClose: () -> Unit, onRename: () -> Unit, onDelete: (String) -> Unit,
 ) {
     val menu = app.core.menu(row.id) ?: return
-    val colours = MaterialTheme.colorScheme
-    // A menu has a window of its own, with the phone's text size and not the app's.
-    val density = LocalDensity.current
     Box(Modifier.matchParentSize().wrapContentWidth(Alignment.End)) {
-        DropdownMenu(
-            true, onClose, Modifier.width(190.dp), DpOffset((-14).dp, 0.dp), shape = RoundedCornerShape(14.dp),
-            containerColor = colours.surfaceContainer, border = BorderStroke(1.dp, colours.outlineVariant),
-        ) {
-            val item = @Composable { icon: Int, text: String, act: () -> Unit ->
-                DropdownMenuItem(
-                    { Text(text, style = MaterialTheme.typography.bodyLarge) },
-                    {
-                        onClose()
-                        act()
-                    },
-                    leadingIcon = { Icon(painterResource(icon), null, Modifier.size(18.dp)) }, enabled = online,
-                )
+        HoldMenu(online, onClose, DpOffset((-14).dp, 0.dp)) { item ->
+            menu.pinned?.let { on ->
+                item(R.drawable.pin, if (on) "Unpin" else "Pin") { app.core.pin(row.id, !on) }
             }
-            CompositionLocalProvider(LocalDensity provides density) {
-                menu.pinned?.let { on ->
-                    item(R.drawable.pin, if (on) "Unpin" else "Pin") { app.core.pin(row.id, !on) }
-                }
-                menu.settled?.let { on ->
-                    val icon = if (on) R.drawable.circle else R.drawable.circle_check
-                    item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
-                }
-                item(R.drawable.pencil, "Rename", onRename)
-                menu.archived?.let { on ->
-                    val icon = if (on) R.drawable.archive_restore else R.drawable.archive
-                    item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
-                }
-                menu.delete?.let { what -> item(R.drawable.trash, "Delete") { onDelete(what) } }
+            menu.settled?.let { on ->
+                val icon = if (on) R.drawable.circle else R.drawable.circle_check
+                item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
             }
+            item(R.drawable.pencil, "Rename", onRename)
+            if (menu.branch) {
+                item(R.drawable.list_tree, "New sub-thread") { app.core.subThread(row.id) }
+                item(R.drawable.git_fork, "Fork thread") { app.core.fork(row.id) }
+            }
+            menu.archived?.let { on ->
+                val icon = if (on) R.drawable.archive_restore else R.drawable.archive
+                item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
+            }
+            menu.delete?.let { what -> item(R.drawable.trash, "Delete") { onDelete(what) } }
         }
     }
 }

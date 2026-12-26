@@ -48,6 +48,9 @@ const PING_ID: u64 = u64::MAX;
 const CONNECT: Duration = Duration::from_secs(8);
 const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 
+/// The longest wait between attempts to connect to the computer in use, in seconds.
+pub const MOST: u64 = 60;
+
 /// The other end did not answer: connect again at once.
 #[derive(Debug)]
 struct Silent;
@@ -68,14 +71,20 @@ pub struct Net {
 }
 
 impl Net {
-    /// While `down`, the phone has no network and nothing is tried until a `wake`.
+    /// While `down`, the phone has no network and nothing is tried until a `wake`. `most`: the
+    /// longest wait, in seconds, between attempts to connect. `token`: the one that is saved, as
+    /// an earlier connection may get a new one when this one has begun.
     pub fn start(
         pairing: Pairing,
+        token: impl Fn() -> Option<String> + Send + 'static,
         down: Arc<AtomicBool>,
+        most: u64,
         sink: impl Fn(NetMsg) + Send + 'static,
     ) -> Self {
         let (net, rx, woken) = Self::queue();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &down, &sink)));
+        std::thread::spawn(move || {
+            smol::block_on(run(pairing, &token, rx, woken, &down, most, &sink));
+        });
         net
     }
 
@@ -104,15 +113,18 @@ impl Net {
 
 async fn run(
     mut pairing: Pairing,
+    token: &dyn Fn() -> Option<String>,
     requests: Receiver<(u64, Request)>,
     woken: Receiver<()>,
     down: &AtomicBool,
+    most: u64,
     sink: &dyn Fn(NetMsg),
 ) {
     let mut last_seq = None;
     // In a row, without a connection.
     let mut tries = 0;
     loop {
+        renew(&mut pairing, token);
         let talk = async {
             // The phone's idle time is too long to wait for a computer that is not there.
             let late = async {
@@ -134,19 +146,14 @@ async fn run(
         if pairing.token.starts_with(PAIR_CODE_PREFIX) {
             return sink(NetMsg::PairFailed(link));
         }
-        // A refusal stays until the user has done something about it.
-        let least = if matches!(link, Link::Offline { .. }) {
-            0
-        } else {
-            30
-        };
+        let wait = wait(&link, tries, most);
         sink(NetMsg::Offline(link));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
         let waited = if silent {
             Ok(true)
         } else {
-            rest(back_off(tries).max(least), &woken, down).await
+            rest(wait, &woken, down).await
         };
         match waited {
             Ok(true) => tries = 0,
@@ -157,22 +164,48 @@ async fn run(
     }
 }
 
+/// Take the token that is saved. A pairing code is swapped for one first.
+fn renew(pairing: &mut Pairing, token: &dyn Fn() -> Option<String>) {
+    if !pairing.token.starts_with(PAIR_CODE_PREFIX)
+        && let Some(token) = token()
+    {
+        pairing.token = token;
+    }
+}
+
+/// The seconds until the next attempt after so many `tries`; `None`: until the user is back.
+fn wait(link: &Link, tries: u32, most: u64) -> Option<u64> {
+    let wait = back_off(tries, most);
+    match link {
+        // It will not know this phone the next time either, until the user pairs again.
+        Link::Unknown => None,
+        // The right one may be back at any time, or the phone on the right network.
+        Link::Offline { .. } | Link::Other => Some(wait),
+        // A refusal stays until one of the two is updated.
+        _ => Some(wait.max(30)),
+    }
+}
+
 /// Wait before the next attempt, without a network until there is one. True if the user came
 /// back to the app, or the network did, meanwhile.
-async fn rest(secs: u64, woken: &Receiver<()>, down: &AtomicBool) -> Result<bool, RecvError> {
+async fn rest(
+    secs: Option<u64>,
+    woken: &Receiver<()>,
+    down: &AtomicBool,
+) -> Result<bool, RecvError> {
     let over = async {
-        if down.load(Ordering::Relaxed) {
-            smol::future::pending::<()>().await;
-        }
-        smol::Timer::after(Duration::from_secs(secs)).await;
+        match secs.filter(|_| !down.load(Ordering::Relaxed)) {
+            Some(secs) => smol::Timer::after(Duration::from_secs(secs)).await,
+            None => smol::future::pending().await,
+        };
         Ok(false)
     };
     smol::future::or(async { woken.recv().await.map(|()| true) }, over).await
 }
 
-/// The seconds to wait after so many failed `tries`: longer each time, up to a minute.
-fn back_off(tries: u32) -> u64 {
-    (2 << tries.min(5)).min(60)
+/// The seconds to wait after so many failed `tries`: longer each time, up to `most`.
+fn back_off(tries: u32, most: u64) -> u64 {
+    (2 << tries.min(20)).min(most)
 }
 
 /// `ClientMsg::Update` on a connection of its own, whatever protocol the computer speaks.
@@ -200,7 +233,8 @@ fn lost(e: &anyhow::Error) -> Link {
     match e.downcast_ref::<Refused>() {
         Some(refused) if refused.app_is_old() => Link::OldApp,
         Some(_) => Link::OldComputer,
-        None if e.is::<Unauthorized>() || e.is::<OtherServer>() => Link::Unknown,
+        None if e.is::<Unauthorized>() => Link::Unknown,
+        None if e.is::<OtherServer>() => Link::Other,
         None => Link::Offline {
             why: format!("{e:#}"),
         },
@@ -339,15 +373,32 @@ mod tests {
         assert_eq!(refused(7, 6), Link::OldApp);
         assert_eq!(refused(5, 6), Link::OldComputer);
         assert_eq!(lost(&Unauthorized.into()), Link::Unknown);
-        assert_eq!(lost(&OtherServer.into()), Link::Unknown);
+        assert_eq!(lost(&OtherServer.into()), Link::Other);
         let why = "timed out".to_owned();
         assert_eq!(lost(&anyhow::anyhow!("timed out")), Link::Offline { why });
     }
 
     #[test]
-    fn each_wait_is_longer_up_to_a_minute() {
-        let waits: Vec<_> = (0..8).map(back_off).collect();
-        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+    fn each_wait_is_longer_up_to_a_limit() {
+        let waits = |most| -> Vec<_> { (0..8).map(|n| back_off(n, most)).collect() };
+        assert_eq!(waits(MOST), [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(waits(100), [2, 4, 8, 16, 32, 64, 100, 100]);
+    }
+
+    #[test]
+    fn a_computer_that_does_not_know_the_phone_is_left_alone() {
+        assert_eq!(wait(&Link::Unknown, 0, MOST), None);
+        // Another one at its address says nothing about the right one.
+        assert_eq!(wait(&Link::Other, 0, MOST), Some(2));
+        assert_eq!(wait(&Link::Other, 9, 600), Some(600));
+        assert_eq!(wait(&Link::OldComputer, 0, 600), Some(30));
+        assert_eq!(wait(&Link::Offline { why: "".into() }, 0, MOST), Some(2));
+        let down = AtomicBool::new(false);
+        let (net, _requests, woken) = Net::queue();
+        let (rested, ()) = smol::block_on(smol::future::zip(rest(None, &woken, &down), async {
+            net.wake();
+        }));
+        assert_eq!(rested, Ok(true));
     }
 
     fn nowhere() -> Pairing {
@@ -474,10 +525,47 @@ mod tests {
     }
 
     #[test]
+    fn each_attempt_has_the_token_that_is_saved() {
+        let attempts = |token: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let its = Pairing {
+                token: token.into(),
+                ..nowhere()
+            };
+            let (asked, read) = std::sync::mpsc::channel();
+            let saved = move || {
+                let _ = asked.send(());
+                Some("newer".to_owned())
+            };
+            let net = Net::start(its, saved, Default::default(), MOST, move |msg| {
+                let _ = tx.send(msg);
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            net.wake();
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+            read.try_iter().count()
+        };
+        assert_eq!(attempts("t"), 2);
+        // A code is swapped for a token first, whatever was saved for the computer.
+        assert_eq!(attempts("pair-x"), 0);
+        let mut its = nowhere();
+        renew(&mut its, &|| Some("newer".into()));
+        assert_eq!(its.token, "newer");
+        renew(&mut its, &|| None);
+        assert_eq!(its.token, "newer");
+    }
+
+    #[test]
     fn nothing_is_tried_without_a_network() {
         let (tx, rx) = std::sync::mpsc::channel();
         let down = Arc::new(AtomicBool::new(true));
-        let net = Net::start(nowhere(), down.clone(), move |msg| tx.send(msg).unwrap());
+        let net = Net::start(
+            nowhere(),
+            || None,
+            down.clone(),
+            MOST,
+            move |msg| tx.send(msg).unwrap(),
+        );
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // Past the two seconds to the second attempt.
@@ -490,9 +578,13 @@ mod tests {
     #[test]
     fn a_wait_ends_when_the_user_or_the_handle_says_so() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let net = Net::start(nowhere(), Default::default(), move |msg| {
-            tx.send(msg).unwrap()
-        });
+        let net = Net::start(
+            nowhere(),
+            || None,
+            Default::default(),
+            MOST,
+            move |msg| tx.send(msg).unwrap(),
+        );
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // The next attempt is two seconds away.

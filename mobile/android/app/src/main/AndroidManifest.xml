@@ -48,6 +48,7 @@
                 <deny-permission android:name="android.permission.INTERNET" />
             </process>
         </processes>
+        <receiver android:name=".AnswerAlert" android:exported="false" />
         <receiver android:name=".InstallStatus" android:exported="false" />
         <receiver android:name=".Replaced" android:exported="false">
             <intent-filter>

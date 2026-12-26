@@ -12,6 +12,7 @@ use bunshn_protocol::{
 use crate::Link;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
+use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DiagramKind {
@@ -42,6 +43,12 @@ pub struct State {
     trail: Vec<ThreadId>,
     /// The chats of the open thread, of those on the trail, and of the sub-threads of all these.
     pub logs: HashMap<ThreadId, Log>,
+    /// What the agents of all threads wait for, the oldest first.
+    pub asks: HashMap<ThreadId, Asks>,
+    /// The threads that wait for the user without a word here of what they ask.
+    pub unasked: HashMap<ThreadId, Unasked>,
+    /// The computer has sent its list of threads.
+    pub listed: bool,
     /// Diagram images, by source.
     pub diagrams: HashMap<String, Diagram>,
     /// What is typed for each thread but not sent, and what the server has of it.
@@ -71,15 +78,20 @@ impl State {
         self.logs.get(&self.open_thread()?.id)
     }
 
-    /// Put a chat on screen. A sub-thread's opens over its parent's: Back returns there.
+    /// Put a chat on screen. That of a sub-thread, or of a new one, opens over its parent's: Back
+    /// returns there.
     pub fn show(&mut self, to: MessageTo) {
         let parent = match &to {
             MessageTo::Thread(id) => self.thread(id).and_then(|t| t.parent_id.clone()),
-            _ => None,
+            MessageTo::Child(_) => to.thread().cloned(),
+            MessageTo::New(_) => None,
         };
-        match parent.filter(|p| self.is_open(p)) {
-            Some(parent) => self.trail.push(parent),
-            None => self.close(),
+        // A new one that is made now takes its own place.
+        let made = matches!(&self.open, Some(MessageTo::Child(_)));
+        match parent {
+            Some(parent) if self.is_open(&parent) => self.trail.push(parent),
+            Some(parent) if made && self.trail.last() == Some(&parent) => {}
+            _ => self.close(),
         }
         self.looked_at = None;
         self.open = Some(to);
@@ -205,6 +217,8 @@ impl State {
             }
             Event::ThreadDeleted { thread_id } => {
                 self.threads.retain(|t| t.id != thread_id);
+                self.asks.remove(&thread_id);
+                self.unasked.remove(&thread_id);
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::QueueChanged { thread_id, prompts } => {
@@ -219,6 +233,7 @@ impl State {
                     }
                 }
                 if let Some(id) = log::of(&e).cloned() {
+                    self.note_ask(&id, &e);
                     self.on_log(&id, |log, at| log.apply(e, at));
                 }
             }
@@ -245,6 +260,12 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// The open chat is that of this thread, or has its card.
+    pub fn on_screen(&self, id: &ThreadId) -> bool {
+        let parent = self.thread(id).and_then(|t| t.parent_id.as_ref());
+        self.is_open(id) || parent.is_some_and(|p| self.is_open(p))
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {

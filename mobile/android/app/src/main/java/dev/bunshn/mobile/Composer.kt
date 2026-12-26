@@ -23,7 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.CompletionKind
 import uniffi.bunshn_mobile_core.Hold
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Queued
@@ -218,6 +223,52 @@ private fun Recording(dictation: Dictation, onDone: () -> Unit) {
 
 private val BIG = 72.dp
 
+/** What the harness has for the `/`, `$` or `@` word at the cursor. `onPick` gets the new text, and
+ * where the cursor goes in it. */
+@Composable
+private fun Completions(app: App, draft: String, cursor: Int, onPick: (String, Int) -> Unit) {
+    val word = remember(draft, cursor) { app.core.completing(draft, cursor.toUInt()) } ?: return
+    LaunchedEffect(word.start) { app.core.askCommands() }
+    val version = app.changes()
+    val now = remember(draft, cursor, version) { app.core.completing(draft, cursor.toUInt()) } ?: return
+    if (now.items.isEmpty() && !now.loading) return
+    val colours = MaterialTheme.colorScheme
+    Surface(
+        Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), colours.surfaceContainer,
+        border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        val style = MaterialTheme.typography.bodyMedium
+        if (now.items.isEmpty()) {
+            Text("Loading…", Modifier.padding(horizontal = 14.dp, vertical = 11.dp), colours.onSurfaceVariant, style = style)
+        } else LazyColumn(Modifier.heightIn(max = 190.dp)) {
+            items(now.items) { its ->
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                        val put = its.text + " "
+                        // A space that is there already is not doubled.
+                        val rest = draft.substring(now.end.toInt()).removePrefix(" ")
+                        val start = now.start.toInt()
+                        onPick(draft.substring(0, start) + put + rest, start + put.length)
+                    }.height(42.dp).padding(horizontal = 14.dp),
+                    Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+                ) {
+                    val icon = when (its.kind) {
+                        CompletionKind.COMMAND -> R.drawable.terminal
+                        CompletionKind.SKILL -> R.drawable.sparkles
+                        CompletionKind.AGENT -> R.drawable.bot
+                    }
+                    Icon(painterResource(icon), null, Modifier.size(16.dp), tint = colours.onSurfaceVariant)
+                    Text(its.text, Modifier.widthIn(max = 220.dp), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (its.about.isNotEmpty()) Text(
+                        its.about, Modifier.weight(1f), colours.onSurfaceVariant, style = style,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 fun Composer(
@@ -238,6 +289,9 @@ fun Composer(
     var wanted by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    var cursor by remember { mutableIntStateOf(0) }
+    // A text that was completed, and where the cursor goes in it.
+    var completed by remember { mutableStateOf("" to 0) }
     // Dictated text shows up for a check before it is sent.
     val filled = draft.isNotBlank() || chat.files.isNotEmpty()
     LaunchedEffect(draft, chat.files) { if (filled) typing = true }
@@ -287,6 +341,11 @@ fun Composer(
         chat.setup?.let { Choices(app, it, chat.project, online) }
         // While the mic is on, a text that the words will follow stays in sight.
         val box = typing && (!recording || filled)
+        if (box && !recording) Completions(app, draft, cursor) { text, at ->
+            completed = text to at
+            cursor = at
+            onDraft(text)
+        }
         Column {
             Queue(app, chat.queued, online, alone = !box)
             if (box) Surface(
@@ -297,7 +356,8 @@ fun Composer(
                     Files(app, chat.files)
                     Typing(
                         draft, onDraft, "Message", Modifier.padding(start = 12.dp).fillMaxWidth().focusRequester(focus),
-                        Modifier.heightIn(min = 44.dp), maxLines = 10,
+                        Modifier.heightIn(min = 44.dp), maxLines = 10, onCursor = { cursor = it },
+                        caret = { if (it == completed.first) completed.second else it.length },
                     )
                     if (!recording) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton({

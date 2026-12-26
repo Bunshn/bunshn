@@ -40,6 +40,8 @@ pub struct Menu {
     pub archived: Option<bool>,
     /// What goes with it when it is deleted. `None`: it stays, or is busy.
     pub delete: Option<String>,
+    /// It can have a new sub-thread, and be forked.
+    pub branch: bool,
 }
 
 /// When it was pinned. An archived thread has no place to keep.
@@ -189,6 +191,7 @@ impl State {
             settled: (!main && !t.archived).then_some(t.settled_at.is_some()),
             archived: (t.archived || goes).then_some(t.archived),
             delete: goes.then(|| deleted_with(&self.threads, id)),
+            branch: !t.archived,
         })
     }
 

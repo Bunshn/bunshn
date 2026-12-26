@@ -14,6 +14,29 @@ pub fn fmt_secs(s: i64) -> String {
     }
 }
 
+/// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
+pub fn tokens(n: u64) -> String {
+    let short = |v: f64, unit: &str| {
+        let s = format!("{v:.1}");
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    if n >= 1_000_000 {
+        short(n as f64 / 1e6, "M")
+    } else if n >= 1000 {
+        short(n as f64 / 1000.0, "k")
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn cost(usd: f64) -> String {
+    if usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// A command line as the user types it: words, with quotes around those that have spaces.
 pub fn command_words(line: &str) -> Vec<String> {
     let (mut out, mut word, mut quote) = (Vec::new(), None::<String>, None);
@@ -812,7 +835,15 @@ pub fn permit(
         "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch" => {
             p.glyph = "file-pen";
             p.texts = changes(&mut rest, summary);
+            // The lines alone would read as if they were added to what is there.
+            let whole = v["edit_mode"].is_null() || v["edit_mode"] == "replace";
+            let none = p.texts.iter().all(|t| t.lines.is_empty());
             p.title = match p.texts.len() {
+                0 | 1 if none && v["content"] == "" => "Make this file empty?".to_owned(),
+                0 | 1 if v["content"].is_string() => "Replace the whole file?".to_owned(),
+                0 | 1 if none && whole && v["new_source"] == "" => {
+                    "Make this cell empty?".to_owned()
+                }
                 0 | 1 => "Edit file?".to_owned(),
                 n => format!("Edit {n} files?"),
             };
@@ -1168,6 +1199,15 @@ pub const REWRITE_CONCISE: &str = "Rewrite this dictated text to be concise and 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_counts() {
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(18_870), "18.9k");
+        assert_eq!(tokens(200_000), "200k");
+        assert_eq!(tokens(1_048_576), "1M");
+        assert_eq!(tokens(1_250_000), "1.2M");
+    }
 
     #[test]
     fn a_refused_start_does_not_read_as_started() {
@@ -1546,6 +1586,31 @@ mod tests {
             "Edit file?\n\n\na.js\n let i = 0;\n--- old\n+++i; bad()\n+@@ -1 +1 @@\n+done();\n \
              \u{22ef}\n-x\n+y"
         );
+    }
+
+    #[test]
+    fn an_edit_that_leaves_nothing_of_a_file_says_so() {
+        let title = |name, input: Value| permit(name, "", &input.to_string(), &str::to_owned).title;
+        let write = |text| {
+            title(
+                "Write",
+                serde_json::json!({"file_path": "a", "content": text}),
+            )
+        };
+        assert_eq!(write(""), "Make this file empty?");
+        for text in ["x", "\n", " "] {
+            assert_eq!(write(text), "Replace the whole file?");
+        }
+        let edit = serde_json::json!({"file_path": "a", "old_string": "", "new_string": "x"});
+        assert_eq!(title("Edit", edit), "Edit file?");
+        let cell = |mode| {
+            let input = serde_json::json!({
+                "notebook_path": "a", "new_source": "", "edit_mode": mode,
+            });
+            title("NotebookEdit", input)
+        };
+        assert_eq!(cell("replace"), "Make this cell empty?");
+        assert_eq!(cell("delete"), "Edit file?");
     }
 
     #[test]

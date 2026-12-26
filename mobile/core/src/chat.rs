@@ -4,13 +4,14 @@ use bunshn_client::words::{
     Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
 };
 use bunshn_protocol::{
-    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, TurnInfo,
-    Workspace,
+    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, ThreadStatus,
+    TurnInfo, Workspace,
 };
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
 use crate::setup::{Runs, Setup};
+use crate::usage::Used;
 use crate::{Hold, Inner, Status, key, now_ms};
 
 /// How much of an agent's work the chat shows, with the desktop's names.
@@ -106,6 +107,8 @@ pub enum Item {
     /// The last turn did not end well.
     Failed {
         why: String,
+        /// Its message can be sent again: `Core::retry`.
+        again: bool,
     },
 }
 
@@ -189,6 +192,17 @@ pub struct Shown {
     pub item: Item,
     /// Its turn was rewound: what it did to the files is undone.
     pub undone: bool,
+    /// Of a message of the user that something can be done with.
+    pub said: Option<Said>,
+}
+
+/// What can be done with a message of the user, while its thread does not work.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq)]
+pub struct Said {
+    /// For `Core::edit_from` and `Core::fork_from`.
+    pub nth: u32,
+    /// What its turn did to the files can be undone.
+    pub edit: bool,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -223,6 +237,8 @@ pub struct Chat {
     pub tasks: Vec<Task>,
     /// Messages that wait for the end of the turn, oldest first.
     pub queued: Vec<Queued>,
+    /// What it has used so far.
+    pub used: Option<Used>,
     /// How many turns changed files and were not rewound. While there is one, `Core::changes` has
     /// what the whole thread changed.
     pub changes: u32,
@@ -309,7 +325,7 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
-        let mut add = |item: Option<Item>, undone: bool, moves: bool| {
+        let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
             if let Some(item) = item {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
@@ -317,18 +333,25 @@ impl Inner {
                     Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
                     _ => number.to_string(),
                 };
-                push(&mut items, Shown { key, item, undone });
+                let shown = Shown {
+                    key,
+                    item,
+                    undone,
+                    said,
+                };
+                push(&mut items, shown);
             }
             // Cards have no number: they move, and the other rows keep theirs. The files of a turn
             // come in behind its rows later on.
             number += i64::from(!moves);
         };
+        let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         let mut turn = log.users_before;
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
             if matches!(row, Row::User(_)) {
                 if let Some((item, undone)) = changed(log, turn) {
-                    add(Some(item), undone, true);
+                    add(Some(item), undone, true, None);
                 }
                 turn += 1;
             }
@@ -349,12 +372,22 @@ impl Inner {
                 }
                 _ => self.state.item(row, log),
             };
-            add(item, undone, matches!(row, Row::Kid(_)));
+            let mut said = None;
+            if let Row::User(_) = row {
+                let nth = turn - 1;
+                let its = log.said(nth).and_then(|(_, turn)| turn);
+                // What a sub-thread reports was not said by the user.
+                said = matches!(item, Some(Item::User { .. }) if idle).then(|| Said {
+                    nth: nth as u32,
+                    edit: its.is_some_and(|t| t.has_checkpoint && !t.reverted),
+                });
+            }
+            add(item, undone, matches!(row, Row::Kid(_)), said);
         }
         if let Some((item, undone)) = changed(log, turn) {
-            add(Some(item), undone, true);
+            add(Some(item), undone, true, None);
         }
-        let mut last = |item| add(Some(item), false, false);
+        let mut last = |item| add(Some(item), false, false, None);
         if let Some(u) = starting {
             let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
             let text = bunshn_protocol::with_attachments(&names, &u.text);
@@ -370,7 +403,8 @@ impl Inner {
         }
         if let Some(e) = &log.failed {
             let why = error_text(e);
-            last(Item::Failed { why });
+            let again = idle && log.last_said().is_some();
+            last(Item::Failed { why, again });
         }
         for a in &log.asks {
             let ask = Ask::new(a, &self.state.place(&a.thread_id));
@@ -422,6 +456,7 @@ impl Inner {
             },
             tasks: log.open_plan().iter().map(task).collect(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
+            used: log.used(),
             changes: log
                 .turns
                 .iter()
@@ -575,7 +610,7 @@ impl State {
 }
 
 impl Ask {
-    fn new(a: &Approval, at: &Place) -> Self {
+    pub fn new(a: &Approval, at: &Place) -> Self {
         let label = |id: &str| at.label(id);
         let permit = match a.questions.is_empty() {
             true => permit(&a.tool_name, &a.input_summary, &a.input_json, &label),
@@ -611,6 +646,33 @@ pub fn keys(a: &Approval, typed: Vec<String>) -> Vec<(String, Secret)> {
     let typed = typed.iter().map(|t| Secret(t.trim().to_owned()));
     let all = names.into_iter().zip(typed);
     all.filter(|(_, key)| !key.0.is_empty()).collect()
+}
+
+/// Whether what a permission allows is one line: a command, say, that does not go on in another.
+pub fn one_line(a: &Approval) -> bool {
+    let p = permit(
+        &a.tool_name,
+        &a.input_summary,
+        &a.input_json,
+        &str::to_owned,
+    );
+    p.texts.iter().map(|t| t.lines.len()).sum::<usize>() <= 1
+}
+
+/// Whether a permission may put a new text in the place of a whole file, or of a cell: what goes is
+/// not shown. So it is for an input that cannot be read.
+pub fn replaces(a: &Approval) -> bool {
+    let input = serde_json::from_str::<serde_json::Value>(&a.input_json);
+    input.map_or(true, |v| {
+        ["content", "new_source"].iter().any(|k| v.get(k).is_some())
+    })
+}
+
+/// Whether a permission is to change a file without a word of how.
+pub fn unsaid(a: &Approval) -> bool {
+    let p = permit(&a.tool_name, "", &a.input_json, &str::to_owned);
+    let unsaid = |t: &Text| t.kind == TextKind::File && t.lines.is_empty();
+    p.texts.iter().any(unsaid)
 }
 
 /// What a permission allows, line by line. What is short comes first, so that no long text
@@ -779,6 +841,7 @@ mod run_tests {
                 acts: vec![act],
             },
             undone: false,
+            said: None,
         }
     }
 
@@ -788,6 +851,7 @@ mod run_tests {
             key: "n".into(),
             item: Item::Note { text: "n".into() },
             undone: false,
+            said: None,
         };
         let mut items = Vec::new();
         for next in [

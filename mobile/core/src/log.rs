@@ -6,8 +6,8 @@ use bunshn_client::words::{
     UNFINISHED, describe, error_text, fmt_secs, is_report, one_line, own_tool,
 };
 use bunshn_protocol::{
-    Approval, Event, PlanEntry, PlanStatus, Project, Role, Thread, ThreadId, Timeline, TurnInfo,
-    Workspace,
+    Approval, CONTEXT_CLEARED, Event, PlanEntry, PlanStatus, Project, Role, Thread, ThreadId,
+    Timeline, TurnInfo, Usage, Workspace,
 };
 
 use crate::model::{DiagramKind, blocks, diagram};
@@ -197,8 +197,6 @@ pub struct Log {
     pub failed: Option<String>,
     /// The last reply of the latest turn.
     reply: String,
-    /// The latest turn, as the server has it.
-    last: Option<TurnInfo>,
     /// When the user last wrote, Unix milliseconds; 0 if that is not known.
     pub since: i64,
 }
@@ -227,7 +225,6 @@ impl Log {
             earlier: first(&t, more),
             since: last(Role::User).map_or(0, |m| m.created_at),
             reply: reply.map_or(String::new(), |m| m.text.clone()),
-            last: self.last.take(),
             asks: t.approvals,
             plan: t.plan.unwrap_or_default(),
             users_before: users_before as usize,
@@ -263,8 +260,7 @@ impl Log {
     /// each changed.
     pub fn turns(&mut self, turns: &[TurnInfo]) {
         self.turns = turns.to_vec();
-        self.last = turns.last().cloned();
-        if turns.last().is_none_or(|t| t.ok != Some(false)) {
+        if self.turns.last().is_none_or(|t| t.ok != Some(false)) {
             self.failed = None;
         } else if self.failed.is_none() {
             self.failed = Some(UNFINISHED.to_owned());
@@ -282,6 +278,7 @@ impl Log {
         ) {
             self.end_thought();
         }
+        note_ask(&mut self.asks, &e);
         match e {
             Event::MessageAppended {
                 role,
@@ -326,35 +323,6 @@ impl Log {
                 if let Some(Row::Step(s)) = self.rows.iter_mut().rev().find(its) {
                     s.finish(ok, &output_excerpt, now_ms(), at);
                 }
-            }
-            Event::ApprovalRequested {
-                thread_id,
-                approval_id,
-                tool_name,
-                input_summary,
-                input_json,
-                call_id,
-            } => self.asks.push(Approval {
-                approval_id,
-                thread_id,
-                call_id,
-                tool_name,
-                input_summary,
-                input_json,
-                questions: Vec::new(),
-            }),
-            Event::QuestionAsked {
-                approval_id,
-                questions,
-                ..
-            } => {
-                let mut asks = self.asks.iter_mut();
-                if let Some(a) = asks.find(|a| a.approval_id == approval_id) {
-                    a.questions = questions;
-                }
-            }
-            Event::ApprovalResolved { approval_id, .. } => {
-                self.asks.retain(|a| a.approval_id != approval_id);
             }
             Event::PlanUpdated { entries, .. } => self.plan = entries,
             Event::TurnStarted { .. } => {
@@ -407,6 +375,40 @@ impl Log {
         }
     }
 
+    /// The `nth` message of the user, counted from the thread's first, as it was sent, and the turn
+    /// it began.
+    pub fn said(&self, nth: usize) -> Option<(&str, Option<&TurnInfo>)> {
+        let mut users = self.rows.iter().filter_map(|r| match r {
+            Row::User(text) => Some(&**text),
+            _ => None,
+        });
+        let text = users.nth(nth.checked_sub(self.users_before)?)?;
+        Some((text, self.turns.get(nth)))
+    }
+
+    /// The last message of the user, as it was sent.
+    pub fn last_said(&self) -> Option<&str> {
+        self.rows.iter().rev().find_map(|r| match r {
+            Row::User(text) => Some(&**text),
+            _ => None,
+        })
+    }
+
+    /// What each turn used, where the harness said.
+    pub fn usages(&self) -> impl DoubleEndedIterator<Item = &Usage> {
+        self.turns.iter().filter_map(|t| t.usage.as_ref())
+    }
+
+    /// The agent knows of no conversation: nothing was said since it was cleared.
+    pub fn cleared(&self) -> bool {
+        let last = self.rows.iter().rev().find_map(|r| match r {
+            Row::User(_) => Some(false),
+            Row::Note(text) if text == CONTEXT_CLEARED => Some(true),
+            _ => None,
+        });
+        last == Some(true)
+    }
+
     /// More of a streaming reply.
     pub fn stream(&mut self, message_id: String, text: &str) {
         self.end_thought();
@@ -443,7 +445,7 @@ impl Log {
     /// When the latest turn began, if that is not when the thread did.
     pub fn moved_to(&self) -> Option<i64> {
         let later = self.turns.len() > 1;
-        self.last.as_ref().filter(|_| later).map(|t| t.started_at)
+        self.turns.last().filter(|_| later).map(|t| t.started_at)
     }
 
     /// Put a sub-thread's card where its latest turn began, `when` by the server's clock. One
@@ -475,7 +477,7 @@ impl Log {
     pub fn when(&self, running: bool, now: i64) -> String {
         let turns = self.turns.len();
         let number = (turns > 1).then(|| format!("Turn {turns}"));
-        let took = self.last.as_ref().and_then(|t| {
+        let took = self.turns.last().and_then(|t| {
             // A turn that does not match the thread's state is about to be asked for again.
             let end = match (running, t.finished_at) {
                 (true, None) => now,
@@ -490,7 +492,7 @@ impl Log {
     }
 
     pub fn went_well(&self) -> bool {
-        self.last.as_ref().is_some_and(|t| t.ok == Some(true))
+        self.turns.last().is_some_and(|t| t.ok == Some(true))
     }
 
     /// Where the latest turn's rows begin; `None` when its prompt is before the loaded page.
@@ -597,6 +599,41 @@ pub fn step(row: &Row) -> Option<&Step> {
     match row {
         Row::Step(s) => Some(s),
         _ => None,
+    }
+}
+
+/// Keep `asks`, what a thread's agent waits for, up to date with what happens in the thread.
+pub fn note_ask(asks: &mut Vec<Approval>, e: &Event) {
+    match e {
+        Event::ApprovalRequested {
+            thread_id,
+            approval_id,
+            tool_name,
+            input_summary,
+            input_json,
+            call_id,
+        } => asks.push(Approval {
+            approval_id: approval_id.clone(),
+            thread_id: thread_id.clone(),
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            input_summary: input_summary.clone(),
+            input_json: input_json.clone(),
+            questions: Vec::new(),
+        }),
+        Event::QuestionAsked {
+            approval_id,
+            questions,
+            ..
+        } => {
+            if let Some(a) = asks.iter_mut().find(|a| a.approval_id == *approval_id) {
+                a.questions.clone_from(questions);
+            }
+        }
+        Event::ApprovalResolved { approval_id, .. } => {
+            asks.retain(|a| a.approval_id != *approval_id);
+        }
+        _ => {}
     }
 }
 

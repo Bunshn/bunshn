@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,6 +24,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -56,10 +59,12 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
 
 /** An agent is working. */
@@ -99,6 +104,19 @@ fun ErrorNote(why: String) {
     if (why.isNotEmpty()) Note(R.drawable.circle_alert, why, MaterialTheme.colorScheme.error)
 }
 
+/** Under the name of a computer: its address, and what is wrong with it. */
+fun ComputerInfo.hint(offline: String? = "Offline"): String {
+    val wrong = when (link) {
+        is Link.Offline -> offline
+        Link.OldApp -> "Has a newer Bunshn: update this app"
+        Link.OldComputer -> "Update Bunshn on it"
+        Link.Unknown -> "No longer knows this phone: pair it again"
+        Link.Other -> "Another Bunshn answers at its address"
+        else -> null
+    }
+    return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
+}
+
 /** What is wrong with the connection, if anything. */
 @Composable
 fun LinkNote(app: App, link: Link) {
@@ -114,6 +132,11 @@ fun LinkNote(app: App, link: Link) {
 
         Link.OldComputer -> Note(R.drawable.laptop, "Update Bunshn on your computer")
         Link.Unknown -> Note(R.drawable.smartphone, "Your computer no longer knows this phone") {
+            Primary("Pair again", true) { app.addComputer() }
+        }
+
+        // On another network this passes. With a new certificate, the computer has to be paired again.
+        Link.Other -> Note(R.drawable.cloud_off, "Another Bunshn answers at your computer's address") {
             Primary("Pair again", true) { app.addComputer() }
         }
 
@@ -198,17 +221,19 @@ fun Field(
 fun Typing(
     text: String, onText: (String) -> Unit, hint: String, modifier: Modifier, box: Modifier,
     size: TextUnit = 16.sp, at: Alignment = Alignment.TopStart, maxLines: Int = Int.MAX_VALUE,
-    secret: Boolean = false,
+    secret: Boolean = false, onCursor: (Int) -> Unit = {}, caret: (String) -> Int = { it.length },
 ) {
     val colours = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodyLarge.copy(fontSize = size, color = colours.onSurface)
-    // The cursor starts behind the text, also when that comes from elsewhere.
-    val fresh = TextFieldValue(text, TextRange(text.length))
+    // The cursor starts behind the text, also when that comes from elsewhere, unless `caret` knows
+    // better.
+    val fresh = TextFieldValue(text, TextRange(caret(text)))
     var typed by remember { mutableStateOf(fresh) }
     BasicTextField(
         if (typed.text == text) typed else fresh,
         {
             typed = it
+            onCursor(it.selection.end)
             if (it.text != text) onText(it.text)
         },
         modifier, textStyle = style, cursorBrush = SolidColor(colours.primary), maxLines = maxLines,
@@ -219,6 +244,34 @@ fun Typing(
         Box(box, contentAlignment = at) {
             if (text.isEmpty()) Text(hint, color = colours.onSurfaceVariant, style = style)
             field()
+        }
+    }
+}
+
+/** What can be done with something that is held. `items` draws each with the function it gets. */
+@Composable
+fun HoldMenu(
+    online: Boolean, onClose: () -> Unit, offset: DpOffset = DpOffset.Zero,
+    items: @Composable (item: @Composable (icon: Int, text: String, act: () -> Unit) -> Unit) -> Unit,
+) {
+    val colours = MaterialTheme.colorScheme
+    // A menu has a window of its own, with the phone's text size and not the app's.
+    val density = LocalDensity.current
+    DropdownMenu(
+        true, onClose, Modifier.width(190.dp), offset, shape = RoundedCornerShape(14.dp),
+        containerColor = colours.surfaceContainer, border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        CompositionLocalProvider(LocalDensity provides density) {
+            items { icon, text, act ->
+                DropdownMenuItem(
+                    { Text(text, style = MaterialTheme.typography.bodyLarge) },
+                    {
+                        onClose()
+                        act()
+                    },
+                    leadingIcon = { Icon(painterResource(icon), null, Modifier.size(18.dp)) }, enabled = online,
+                )
+            }
         }
     }
 }

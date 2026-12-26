@@ -6,10 +6,11 @@ use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
     harness_key, harness_name, matches, mode_label, model_list,
 };
+use bunshn_client::complete::{self, word_at};
 use bunshn_client::unsent::{all, both};
 use bunshn_protocol::{
-    ChildOf, HarnessInfo, MessageTo, ModelInfo, PermissionMode, ProjectId, Provider, Request,
-    Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
+    ChildOf, CommandInfo, CommandKind, HarnessInfo, MessageTo, ModelInfo, PermissionMode,
+    ProjectId, Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
 };
 use serde_json::{from_str, to_string};
 
@@ -85,6 +86,34 @@ pub struct Offers {
     defaults: Vec<(Provider, Option<ModelInfo>, Option<String>)>,
     /// Of the repository a thread is in.
     branches: Option<(ThreadId, Vec<String>)>,
+    /// What each harness can complete in a project.
+    commands: Vec<(ProjectId, Provider, Vec<CommandInfo>)>,
+}
+
+/// The word that is being completed in a message box: `start..end` of it, in UTF-16 units, makes
+/// room for `Completion::text` and a space.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Completing {
+    pub start: u32,
+    pub end: u32,
+    pub items: Vec<Completion>,
+    /// The computer is still asking the harness what there is.
+    pub loading: bool,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Completion {
+    /// With its sign: "/review", "$pdf", "@agent-explore".
+    pub text: String,
+    pub about: String,
+    pub kind: CompletionKind,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum CompletionKind {
+    Command,
+    Skill,
+    Agent,
 }
 
 /// Puts an answer into the offers.
@@ -103,6 +132,20 @@ fn like(t: &Thread) -> ThreadSetup {
 }
 
 impl Offers {
+    fn commands(&self, project: &ProjectId, p: Provider) -> Option<&[CommandInfo]> {
+        let its = |(of, by, _): &&(ProjectId, Provider, _)| of == project && *by == p;
+        self.commands.iter().find(its).map(|(.., list)| &list[..])
+    }
+
+    /// `None`: the harness could not be asked. What it said before stays.
+    pub fn learn_commands(&mut self, of: ProjectId, p: Provider, list: Option<Vec<CommandInfo>>) {
+        if let Some(list) = list {
+            self.commands
+                .retain(|(project, by, _)| *project != of || *by != p);
+            self.commands.push((of, p, list));
+        }
+    }
+
     fn missing(&self, p: Provider) -> bool {
         let its = |h: &HarnessInfo| h.provider == p && h.version.is_some();
         let list = self.harnesses.as_ref();
@@ -449,6 +492,65 @@ impl State {
 }
 
 impl Inner {
+    /// The project and the harness that say what the open message box can complete.
+    fn completes(&self) -> Option<(ProjectId, Provider)> {
+        let to = self.state.open.as_ref()?;
+        Some((self.state.project_of(to)?.clone(), self.state.provider(to)?))
+    }
+
+    fn asked_commands(&self, of: &ProjectId, p: Provider) -> bool {
+        let same = |w: &Pending| matches!(w, Pending::Commands(o, by) if o == of && *by == p);
+        self.pending.values().any(same)
+    }
+
+    pub fn completing(&self, text: &str, cursor: u32) -> Option<Completing> {
+        // To bytes and back.
+        let mut units = 0;
+        let mut at = text.char_indices().find_map(|(i, c)| {
+            let here = units >= cursor;
+            units += c.len_utf16() as u32;
+            here.then_some(i)
+        });
+        let at = *at.get_or_insert(text.len());
+        let (start, sign, query) = word_at(text, at)?;
+        let (project, p) = self.completes()?;
+        let list = self.state.offers.commands(&project, p);
+        let item = |c: &CommandInfo| Completion {
+            text: c.text.clone(),
+            about: c.description.clone().unwrap_or_default(),
+            kind: match c.kind {
+                CommandKind::Command => CompletionKind::Command,
+                CommandKind::Skill => CompletionKind::Skill,
+                CommandKind::Agent => CompletionKind::Agent,
+            },
+        };
+        let units = |to: usize| text[..to].encode_utf16().count() as u32;
+        Some(Completing {
+            start: units(start),
+            end: units(at),
+            items: complete::matches(list.unwrap_or_default(), sign, query)
+                .into_iter()
+                .map(item)
+                .collect(),
+            loading: list.is_none() && self.asked_commands(&project, p),
+        })
+    }
+
+    /// Ask each time a word is begun: the computer answers from what it knows, and looks again.
+    pub fn learn_commands(&mut self) {
+        if let Some((project_id, provider)) = self.completes()
+            && self.state.conn == Link::Online
+            && !self.asked_commands(&project_id, provider)
+        {
+            let what = Pending::Commands(project_id.clone(), provider);
+            let req = Request::ListCommands {
+                project_id,
+                provider,
+            };
+            self.request(req, what);
+        }
+    }
+
     /// Ask the computer for something to choose from, once per connection.
     fn learn(&mut self, req: Request, take: impl FnOnce(&mut Offers, Response) + Send + 'static) {
         if self.state.conn == Link::Online && !self.state.offers.asked.contains(&req) {
