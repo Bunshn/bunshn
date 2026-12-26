@@ -30,6 +30,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -174,18 +175,22 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
         bottomBar = {
-            Composer(
-                app, chat, draft, link,
-                app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
-                onDraft = {
-                    draft = it
-                    core.typed(it)
-                },
-                onSend = {
-                    core.send()
-                    sent += 1
-                },
-            )
+            val strip = remember(version) { core.strip() }
+            Column {
+                strip?.let { AskStrip(app, it) }
+                Composer(
+                    app, chat, draft, link,
+                    app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
+                    onDraft = {
+                        draft = it
+                        core.typed(it)
+                    },
+                    onSend = {
+                        core.send()
+                        sent += 1
+                    },
+                )
+            }
         },
     ) { inner ->
         if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
@@ -196,6 +201,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
     diff?.let { (turn, title) -> Changes(app, turn, title, online, chat.changes) { diff = null } }
     step?.let { StepSheet(app, it, version) { step = null } }
+    AskSheet(app, version)
 }
 
 /** Opens what the agent did: a step by its id, or the files of a turn. */
@@ -485,8 +491,9 @@ private fun SubThread(app: App, card: Card, online: Boolean) {
                     Icon(painterResource(icon), what, Modifier.size(16.dp), tint = tint)
                 }
                 when {
-                    card.status == Status.WORKING -> Spinner()
                     card.status == Status.NEEDS_YOU -> Dot()
+                    card.asking > 0u -> Ring(card.asking, false)
+                    card.status == Status.WORKING -> Spinner()
                     card.failed -> mark(R.drawable.circle_x, "Failed", colours.error)
                     !card.done -> mark(R.drawable.circle, null, colours.onSurfaceVariant)
                     else -> mark(R.drawable.circle_check, "Done", colours.secondary)
@@ -500,6 +507,21 @@ private fun SubThread(app: App, card: Card, online: Boolean) {
             }
             Outcome(card)
             card.ask?.let { AskBox(app, it, online, Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) }
+            if (card.asking > 0u) {
+                HorizontalDivider(color = colours.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth().clickable(onClickLabel = "Answer", role = Role.Button) { app.core.showAsk(card.threadId) }
+                        .heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                    Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+                ) {
+                    Dot()
+                    Text(buildAnnotatedString {
+                        withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append(card.below) }
+                        withStyle(SpanStyle(colours.onSurfaceVariant)) { append(" needs you") }
+                    }, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text("Answer", color = colours.primary, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
         }
     }
 }
@@ -572,33 +594,46 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
-            if (ask.lines.isNotEmpty()) Allows(ask.lines)
-            if (ask.questions.isNotEmpty()) Questions(app, ask, online)
-            else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
-            else Instead(app, ask.id, online) {
-                Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-                FilledTonalButton(
-                    { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
-                    border = BorderStroke(1.dp, colours.outlineVariant), contentPadding = PADDING,
-                ) { Text("Always allow") }
-                Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
-            }
+            Answers(app, ask, online)
         }
+    }
+}
+
+/** What an agent asks, without its title, and what can be answered. Once it is `over` nothing can,
+ * but what was typed stays. `picked` and `said`: an answer to begin with. */
+@Composable
+fun Answers(
+    app: App, ask: Ask, online: Boolean, over: Boolean = false, picked: List<List<String>> = emptyList(),
+    said: List<String> = emptyList(),
+) {
+    if (ask.lines.isNotEmpty()) Allows(ask.lines)
+    if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, picked, said)
+    else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
+    else Instead(app, ask.id, online, over, said.firstOrNull() ?: "") {
+        Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
+        FilledTonalButton(
+            { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), contentPadding = PADDING,
+        ) { Text("Always allow") }
+        Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }
 
 /** Under what an agent asks: `answers`, and a field for what it should do instead. With something in
  * that, the answer is a no with those words. */
 @Composable
-private fun Instead(app: App, id: String, online: Boolean, answers: @Composable RowScope.() -> Unit) {
-    var typed by rememberSaveable(id) { mutableStateOf("") }
+private fun Instead(
+    app: App, id: String, online: Boolean, over: Boolean, said: String, answers: @Composable RowScope.() -> Unit,
+) {
+    var typed by rememberSaveable(id) { mutableStateOf(said) }
     val type = { text: String ->
         typed = text
         app.typing(id, text.isNotBlank())
     }
+    if (over && typed.isBlank()) return
     if (typed.isBlank()) Actions(answers)
     Field(typed, type, "Or say what to do instead", Modifier.fillMaxWidth())
-    if (typed.isNotBlank()) Actions {
+    if (typed.isNotBlank() && !over) Actions {
         Primary("Deny and send", online) {
             app.answering -= id
             app.core.deny(id, typed)
@@ -609,10 +644,11 @@ private fun Instead(app: App, id: String, online: Boolean, answers: @Composable 
 
 /** The keys a tool needs. They are only in memory here, and gone with the card. */
 @Composable
-private fun Keys(app: App, ask: Ask, online: Boolean) {
+private fun Keys(app: App, ask: Ask, online: Boolean, over: Boolean) {
     var typed by remember(ask.id) { mutableStateOf(ask.keys.map { "" }) }
     // What is typed here goes with the card, also when it is only scrolled away.
     DisposableEffect(ask.id) { onDispose { app.answering -= ask.id } }
+    if (over) return
     ask.keys.forEachIndexed { at, name ->
         Field(
             typed[at], {
@@ -675,10 +711,14 @@ private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) 
 
 /** Each question with its options and a field for an answer of one's own. */
 @Composable
-private fun Questions(app: App, ask: Ask, online: Boolean) {
+private fun Questions(
+    app: App, ask: Ask, online: Boolean, over: Boolean, before: List<List<String>>, said: List<String>,
+) {
     // Also kept while they are scrolled away.
-    var picked by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { listOf<String>() }) }
-    var typed by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { "" }) }
+    var picked by rememberSaveable(ask.id) {
+        mutableStateOf(ask.questions.indices.map { before.getOrElse(it) { listOf<String>() } })
+    }
+    var typed by rememberSaveable(ask.id) { mutableStateOf(ask.questions.indices.map { said.getOrElse(it) { "" } }) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     fun <T> List<T>.with(at: Int, value: T) = mapIndexed { i, old -> if (i == at) value else old }
     ask.questions.forEachIndexed { at, question ->
@@ -716,7 +756,7 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
             )
         }
     }
-    Actions {
+    if (!over) Actions {
         Primary("Submit", online && (picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })) {
             app.answering -= ask.id
             app.core.reply(ask.id, picked, typed)

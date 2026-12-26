@@ -68,6 +68,17 @@ impl<'a> Tree<'a> {
         out
     }
 
+    /// How many threads wait of those listed with a project: its own, and what is below them.
+    pub fn asking_in(&self, project: &ProjectId) -> u32 {
+        let its = |t: &&&Thread| {
+            waits(t)
+                && self
+                    .top(&t.id)
+                    .is_some_and(|top| top.project_id == *project)
+        };
+        self.0.values().filter(its).count() as u32
+    }
+
     /// The names from the top to `id`, itself last; only those below `from`, if it is one of them.
     /// A thread in another project than the one above it has that project's name before its own.
     pub fn path(
@@ -374,6 +385,7 @@ mod tests {
         assert_eq!(marks[&id("main")], 2);
         assert_eq!(marks[&id("emulator")], 1);
         assert!(!marks.contains_key(&id("other")));
+        assert_eq!(tree.asking_in(&ProjectId("p".into())), 3);
         assert_eq!(tree.top(&id("side")).unwrap().id, id("main"));
         assert_eq!(tree.top(&id("other")).unwrap().id, id("other"));
     }

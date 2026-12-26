@@ -1,17 +1,20 @@
 //! What the app shows, built from the server's snapshot, timeline and events. No UI or network
 //! code here, so it is tested on its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
+use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
-    QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    ApprovalId, ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId,
+    Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::Link;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
+use crate::strip::{Open, Reach};
 use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +62,16 @@ pub struct State {
     pub offers: Offers,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
+    /// The projects whose requests show in no thread above the one that asks.
+    pub off: HashSet<ProjectId>,
+    /// The request of a thread further down that is read in a sheet.
+    pub reading: Option<Open>,
+    /// A notification was tapped: what to open once the threads are here.
+    pub wanted: Option<Asked>,
+    /// The requests whose answer is on its way.
+    pub answering: HashSet<ApprovalId>,
+    /// The thread that was last given an answer, and when.
+    pub answered: Option<(ThreadId, Instant)>,
 }
 
 impl State {
@@ -78,11 +91,16 @@ impl State {
         self.logs.get(&self.open_thread()?.id)
     }
 
-    /// Put a chat on screen. That of a sub-thread, or of a new one, opens over its parent's: Back
-    /// returns there.
+    /// Put a chat on screen. That of a thread below the open one, or of a new one, opens over it:
+    /// Back returns there.
     pub fn show(&mut self, to: MessageTo) {
+        self.reading = None;
         let parent = match &to {
-            MessageTo::Thread(id) => self.thread(id).and_then(|t| t.parent_id.clone()),
+            MessageTo::Thread(id) => {
+                let above = Tree::new(&self.threads).above(id);
+                let open = above.iter().find(|t| self.is_open(&t.id));
+                open.or(above.first()).map(|t| t.id.clone())
+            }
             MessageTo::Child(_) => to.thread().cloned(),
             MessageTo::New(_) => None,
         };
@@ -100,6 +118,7 @@ impl State {
     /// To the thread list.
     fn close(&mut self) {
         self.open = None;
+        self.reading = None;
         self.trail.clear();
         self.logs.clear();
         self.diagrams.clear();
@@ -107,6 +126,7 @@ impl State {
 
     /// To the chat that this one was opened from, else to the thread list.
     pub fn back(&mut self) {
+        self.reading = None;
         self.looked_at = None;
         while let Some(id) = self.trail.pop() {
             if self.thread(&id).is_some() {
@@ -193,6 +213,12 @@ impl State {
     /// Apply a logged event. Thread and project changes always apply; what happens in a thread only
     /// if its chat is loaded.
     pub fn apply_event(&mut self, e: Event) {
+        if let Some(open) = &mut self.reading {
+            open.read.hear(&e);
+        }
+        if let Event::ApprovalResolved { approval_id, .. } = &e {
+            self.answering.remove(approval_id);
+        }
         match e {
             Event::ProjectAdded(p) | Event::ProjectUpdated(p) => {
                 match self.projects.iter_mut().find(|x| x.id == p.id) {
@@ -263,10 +289,9 @@ impl State {
         }
     }
 
-    /// The open chat is that of this thread, or has its card.
+    /// The open chat shows what this thread asks.
     pub fn on_screen(&self, id: &ThreadId) -> bool {
-        let parent = self.thread(id).and_then(|t| t.parent_id.as_ref());
-        self.is_open(id) || parent.is_some_and(|p| self.is_open(p))
+        self.reach(id) != Reach::Notify
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {

@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 
+use bunshn_client::asks::waits;
 use bunshn_client::words::deleted_with;
 use bunshn_protocol::{MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent};
 
@@ -107,13 +108,16 @@ impl State {
     /// The threads that keep their place at the top, the new ones that are not sent yet, then the
     /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
     /// otherwise only counted. With `by_project`, all of that for each project that has threads.
-    /// Settled threads leave the list, unless one under them is not settled. They and then the
+    /// Settled threads leave the list, unless they or one under them ask something, or one under
+    /// them is not settled. They and then the
     /// archived ones come last, only with `settled` and `archived`: without it, their heading says
     /// that there are any.
     pub fn list(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListRow<'_>> {
         let all = self.listed();
         let open = |t: &&Thread| {
-            t.settled_at.is_none() || all.desc(t).iter().any(|k| k.settled_at.is_none())
+            // One that asks something is not done, whatever the user said before.
+            let stays = |t: &Thread| t.settled_at.is_none() || waits(t);
+            stays(t) || all.desc(t).into_iter().any(stays)
         };
         let (kept, done): (Vec<_>, Vec<_>) = all.0.iter().copied().partition(open);
         let forest = Forest(kept);

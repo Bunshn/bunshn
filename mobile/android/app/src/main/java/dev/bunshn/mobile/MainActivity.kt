@@ -64,14 +64,14 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
-    /** A `bunshn://pair` link offers to pair; a notification opens its thread. */
+    /** A `bunshn://pair` link offers to pair; a notification opens its thread, or what it asks. */
     private fun handle(intent: Intent) {
         intent.data?.takeIf { it.scheme != App.OPEN }?.toString()?.let {
             if (pairAddress(it) != null) app.offered = it
             else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
         }
-        val (computer, thread) = listOf(App.COMPUTER, App.THREAD).map(intent::getStringExtra)
-        if (computer != null || thread != null) app.openThread(computer, thread)
+        val (computer, thread, ask) = listOf(App.COMPUTER, App.THREAD, App.ASK).map(intent::getStringExtra)
+        if (computer != null || thread != null) app.openThread(computer, thread, ask)
     }
 
     override fun onStart() {
