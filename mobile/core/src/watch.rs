@@ -671,7 +671,10 @@ impl Watch {
                 }
                 (None, _) => Vec::new(),
             },
-            NetMsg::Ephemeral(_) | NetMsg::Paired(_) | NetMsg::PairFailed(_) => Vec::new(),
+            NetMsg::Ephemeral(_)
+            | NetMsg::Paired(_)
+            | NetMsg::PairFailed(_)
+            | NetMsg::Progress(..) => Vec::new(),
         };
         if lists {
             self.state.trim();

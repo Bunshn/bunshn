@@ -341,7 +341,14 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
             Surface(
                 Modifier.padding(start = 48.dp), shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface,
-            ) { Held(app, said, online) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) } }
+            ) {
+                Held(app, said, online) {
+                    Column {
+                        SentFiles(app, item.files)
+                        if (item.text.isNotBlank()) Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+                    }
+                }
+            }
         }
 
         is Item.Report -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

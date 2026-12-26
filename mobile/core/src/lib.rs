@@ -4,6 +4,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod attach;
 mod chat;
 mod code;
 mod computers;
@@ -31,14 +32,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use attach::{At, Picked};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
-use bunshn_client::unsent::{message_request, unattached};
+use bunshn_client::unsent::{both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode,
-    Event, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProjectId, ProtoError,
-    Provider, QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, TurnId, Unsent,
-    UpdateAsk,
+    Event, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId,
+    ThreadStatus, TurnId, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -274,6 +276,8 @@ enum Pending {
     Answer,
     /// A no that says what to do instead: that goes into the message box if the no does not arrive.
     Denied(Unsent),
+    /// A staged file, as the original or smaller.
+    Upload(u64, bool),
     /// What a thread asks (`State::asked`).
     Asks(ThreadId),
     /// What there is to complete in a message box.
@@ -457,6 +461,26 @@ impl Inner {
                 self.request(req, Pending::Other);
             }
         }
+        self.state.keep_texts();
+    }
+
+    /// Send what waits for its files, if they are there; let go of files that are sent.
+    fn settle(&mut self) {
+        let waits: Vec<_> = self.state.waits.keys().cloned().collect();
+        for to in waits {
+            match self.state.still_waits(&to).map(|w| w.cut) {
+                Some(cut) if self.state.conn == Link::Online => self.send(&to, cut),
+                Some(_) => {}
+                None => _ = self.state.waits.remove(&to),
+            }
+        }
+        let held = self.pending.values().flat_map(|p| match p {
+            Pending::Sent(u) | Pending::Unqueued(u) => &u.files[..],
+            _ => &[],
+        });
+        let held: Vec<_> = held.cloned().collect();
+        self.state.tidy(&held);
+        self.state.keep_texts();
     }
 
     /// The first message of a new thread, while it is on its way.
@@ -469,17 +493,33 @@ impl Inner {
 
     /// Send what is typed for a thread; the first message of a new one makes it, and while an
     /// agent works the message waits for the end of its turn. If that fails or the reply is lost,
-    /// the text goes back into its box.
-    fn send(&mut self, to: &MessageTo) {
+    /// the text goes back into its box. It waits for its files, without those shared after `cut`.
+    fn send(&mut self, to: &MessageTo, cut: u64) {
+        // While a new thread starts, its next message waits in the box.
+        if self.state.conn != Link::Online || self.starting(to).is_some() {
+            return;
+        }
+        self.state.waits.remove(to);
+        match self.state.ready(to, cut) {
+            Ok(()) => {}
+            Err(None) => return self.state.wait(to, cut),
+            Err(Some(why)) => {
+                self.error = why;
+                return;
+            }
+        }
         let mut u = self.state.typed(to);
         u.text = u.text.trim().to_owned();
-        // While a new thread starts, its next message waits in the box.
-        if u.is_empty() || self.state.conn != Link::Online || self.starting(to).is_some() {
+        let left = self.state.split(&mut u, cut);
+        if u.is_empty() {
             return;
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save();
-        self.state.put(Unsent::nothing(to.clone()));
+        self.state.put(Unsent {
+            files: left,
+            ..Unsent::nothing(to.clone())
+        });
         self.post(u);
     }
 
@@ -521,15 +561,15 @@ impl Inner {
         self.save();
     }
 
-    /// Put dictated words behind what is in a message box. With `send`, and nothing else in the
-    /// box, send them at once.
-    fn said(&mut self, to: &MessageTo, words: &str, send: bool) {
+    /// Put dictated words behind what is in a message box. With `send`, and no other text in the
+    /// box, send them at once with the files there: not with those shared after `cut`.
+    fn said(&mut self, to: &MessageTo, words: &str, send: bool, cut: u64) {
         if words.is_empty() {
             return;
         }
         let now = self.state.typed(to);
         let typed = now.text;
-        let alone = typed.trim().is_empty() && now.files.is_empty();
+        let alone = typed.trim().is_empty();
         self.state.put(Unsent {
             to: to.clone(),
             text: if typed.trim().is_empty() {
@@ -541,7 +581,7 @@ impl Inner {
             files: now.files,
         });
         if send && alone {
-            self.send(to);
+            self.send(to, cut);
         }
         self.save();
     }
@@ -556,6 +596,7 @@ impl Inner {
                 Pending::Sent(u) => self.sent(u, None),
                 // Twice is better than lost.
                 Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
+                Pending::Upload(id, _) => self.state.restage(id, |s| s.at = At::Waiting),
                 _ => {}
             }
         }
@@ -637,6 +678,7 @@ fn connect(
     me.disconnect();
     me.computer = id_of(&pairing);
     me.address = computers::host(&pairing.addr).to_owned();
+    me.state.open_store(attach::store(dir, &me.computer));
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
     let sink = {
@@ -652,6 +694,54 @@ fn connect(
 impl Core {
     fn open_child(&self, child: ChildOf) {
         lock(&self.inner).open(MessageTo::Child(child));
+        self.listener.changed();
+    }
+
+    /// Keep picked files for a message box, and send them to the computer.
+    fn stage(&self, computer: &str, to: MessageTo, files: &[Picked], shared: bool) {
+        let store = attach::store(&self.dir, computer);
+        let mut wrong = Vec::new();
+        for file in files {
+            let room = |me: &Inner| me.computer != computer || me.state.has_room(&to);
+            if !room(&lock(&self.inner)) {
+                wrong.push(format!("A message takes at most {MAX_ATTACHMENTS} files."));
+                break;
+            }
+            match attach::stage(&store, &to, file, shared) {
+                Ok(staged) => {
+                    let mut me = lock(&self.inner);
+                    if me.computer == computer {
+                        me.state.staged.push(staged);
+                        // A new thread is in the list with its files alone too.
+                        let nothing = Unsent::nothing(to.clone());
+                        me.state.unsent.entry(to.clone()).or_insert(nothing);
+                    }
+                }
+                Err(why) => wrong.push(why),
+            }
+        }
+        // Kept or refused, the copies made for this are done with.
+        for file in files.iter().flat_map(|f| [&f.path, &f.smaller]) {
+            let _ = std::fs::remove_file(file);
+        }
+        let mut me = lock(&self.inner);
+        me.error = wrong.join("\n");
+        upload(&self.inner, &mut me);
+        drop(me);
+        self.listener.changed();
+    }
+
+    /// Do something with a file that was picked here.
+    fn staged(&self, id: &str, act: impl FnOnce(&mut State, u64)) {
+        let mut me = lock(&self.inner);
+        if let Some(id) = me.state.staged_by(id).map(|s| s.id) {
+            act(&mut me.state, id);
+            me.error.clear();
+            me.settle();
+            me.save();
+            upload(&self.inner, &mut me);
+        }
+        drop(me);
         self.listener.changed();
     }
 
@@ -916,6 +1006,16 @@ fn on_net(
                     return;
                 }
             }
+            NetMsg::Progress(id, sent) => {
+                if let Some(Pending::Upload(id, _)) = me.pending.get(&id) {
+                    let going = |s: &&mut attach::Staged| s.id == *id;
+                    if let Some(s) = me.state.staged.iter_mut().find(going) {
+                        s.at = At::Going(sent.min(s.goes().1));
+                    }
+                }
+                drop(guard);
+                return listener.changed();
+            }
             NetMsg::Response(id, result) => {
                 match (me.pending.remove(&id).unwrap_or(Pending::Other), result) {
                     (Pending::Reply(tx), result) => {
@@ -948,6 +1048,20 @@ fn on_net(
                             log.prepend(&timeline, more, users_before, at);
                         }
                     }),
+                    (Pending::Upload(id, original), Ok(Response::Uploaded(at))) => {
+                        me.state.uploaded(id, original, at);
+                        me.save();
+                    }
+                    (Pending::Upload(id, _), reply) => {
+                        let why = reply
+                            .err()
+                            .map_or("Unexpected answer".to_owned(), |e| e.message);
+                        me.state.restage(id, |s| {
+                            me.error =
+                                format!("“{}” did not get to your computer: {why}", s.goes().0);
+                            s.at = At::Failed(why);
+                        });
+                    }
                     (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
                     (Pending::Offer(_), Err(_)) => {}
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
@@ -981,6 +1095,8 @@ fn on_net(
                 me.request(watch::open_asks(id.clone()), Pending::Asks(id));
             }
         }
+        me.settle();
+        upload(inner, me);
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -988,6 +1104,38 @@ fn on_net(
     };
     listener.changed();
     tell.tell(listener, computer);
+}
+
+/// Send the next picked file, if there is one: one at a time, so that other requests get their turn.
+fn upload(inner: &Arc<Mutex<Inner>>, me: &mut Inner) {
+    let Some(s) = me.state.next_upload().cloned() else {
+        return;
+    };
+    me.state.restage(s.id, |s| s.at = At::Going(0));
+    let (inner, conn, file) = (inner.clone(), me.conn, s.file(&me.state.store));
+    std::thread::spawn(move || {
+        let bytes = std::fs::read(file);
+        let mut me = lock(&inner);
+        let going = |x: &attach::Staged| x.id == s.id && matches!(x.at, At::Going(_));
+        if me.conn != conn || !me.state.staged.iter().any(going) {
+            return;
+        }
+        match bytes {
+            Ok(_) if me.state.conn != Link::Online => {
+                me.state.restage(s.id, |s| s.at = At::Waiting);
+            }
+            Ok(bytes) => {
+                let (to, name) = (s.to.clone(), s.goes().0);
+                let req = Request::Upload { to, name, bytes };
+                me.request(req, Pending::Upload(s.id, s.original));
+            }
+            Err(e) => {
+                me.state.restage(s.id, |s| s.at = At::Failed(e.to_string()));
+                me.settle();
+                upload(&inner, &mut me);
+            }
+        }
+    });
 }
 
 /// Ask the computer about its update, and again while it is at it.
@@ -1309,6 +1457,7 @@ impl Core {
                 return;
             }
             me.computers.remove(&id);
+            let _ = std::fs::remove_dir_all(attach::store(&self.dir, &id));
             me.watches.remove(&id);
             me.told.remove(&id);
             me.pair_error.clear();
@@ -1342,7 +1491,8 @@ impl Core {
                 text: match u.text.trim().lines().next() {
                     Some(line) => line.to_owned(),
                     None => {
-                        let names: Vec<_> = u.files.iter().map(|f| f.name.as_str()).collect();
+                        let files = me.state.attached(&u.to);
+                        let names: Vec<_> = files.into_iter().map(|f| f.name).collect();
                         names.join(", ")
                     }
                 },
@@ -1513,8 +1663,66 @@ impl Core {
         to.map_or(String::new(), |to| me.state.typed(to).text)
     }
 
+    /// Attach files to the message box of the chat `key` on `computer`, which may be another one
+    /// than is open by now.
+    pub fn attach(&self, computer: String, key: String, files: Vec<Picked>) {
+        if let Ok(to) = serde_json::from_str(&key) {
+            self.stage(&computer, to, &files, false);
+        }
+    }
+
+    /// Put what another app shared into a message box, as `attach` does, for the user to send.
+    /// Nothing here sends, nor makes what was about to go take it along.
+    pub fn share(&self, computer: String, key: String, files: Vec<Picked>, text: String) {
+        let Ok(to) = serde_json::from_str::<MessageTo>(&key) else {
+            return;
+        };
+        let mut me = lock(&self.inner);
+        if !text.trim().is_empty() && me.computer == computer {
+            // Behind what is typed, and that does not go by itself any more.
+            me.state.waits.remove(&to);
+            let now = me.state.typed(&to);
+            let setup = me.state.setup(&to);
+            me.state.put(Unsent {
+                text: both(&now.text, text.trim()),
+                setup,
+                ..now
+            });
+            me.save();
+        }
+        drop(me);
+        self.stage(&computer, to, &files, true);
+    }
+
+    /// Send a photo that was picked here in its own size, or smaller.
+    pub fn pick_size(&self, id: String, original: bool) {
+        self.staged(&id, |state, id| state.pick_size(id, original));
+    }
+
+    /// Try once more to get a file to the computer.
+    pub fn attach_again(&self, id: String) {
+        self.staged(&id, |state, id| {
+            state.restage(id, |s| {
+                if matches!(s.at, At::Failed(_)) {
+                    s.at = At::Waiting;
+                }
+            });
+        });
+    }
+
+    /// Keep the message that waits for its files in the box.
+    pub fn hold_back(&self) {
+        let mut me = lock(&self.inner);
+        if let Some(to) = me.state.open.clone() {
+            me.state.waits.remove(&to);
+        }
+        drop(me);
+        self.listener.changed();
+    }
+
     /// Take a file (`Chat::files`) out of the open chat's message box.
     pub fn detach(&self, id: String) {
+        self.staged(&id, |state, id| state.unstage(id));
         let mut me = lock(&self.inner);
         if let (Some(to), Ok(at)) = (me.state.open.clone(), serde_json::from_str(&id)) {
             me.state.detach(&to, &at);
@@ -1553,7 +1761,8 @@ impl Core {
                 Pending::Sent(_) | Pending::Answer | Pending::Unqueued(_) | Pending::Denied(_)
             )
         };
-        me.pending.values().any(on_way) || me.state.only_here()
+        let waits = !me.state.waits.is_empty();
+        me.pending.values().any(on_way) || waits || !me.state.texts_only_here().is_empty()
     }
 
     /// Get the messages before the first one shown.
@@ -1628,7 +1837,7 @@ impl Core {
     pub fn send(&self) {
         let mut me = lock(&self.inner);
         if let Some(to) = me.state.open.clone() {
-            me.send(&to);
+            me.send(&to, attach::tick());
         }
         drop(me);
         self.listener.changed();
@@ -1819,7 +2028,7 @@ impl Core {
     }
 
     /// Write what was said into the open chat's message box, also if another chat is open by
-    /// the time it is there. With `send`, and nothing else in the box, it is sent at once.
+    /// the time it is there. With `send`, and no other text in the box, it is sent at once.
     /// `pcm`: mono 16 kHz 16-bit little-endian samples.
     pub async fn dictate(
         &self,
@@ -1828,9 +2037,9 @@ impl Core {
         custom: String,
         send: bool,
     ) -> Result<(), CoreError> {
-        let (to, on) = {
+        let (to, on, cut) = {
             let me = lock(&self.inner);
-            (me.state.open.clone(), me.computer.clone())
+            (me.state.open.clone(), me.computer.clone(), attach::tick())
         };
         let to = to.ok_or_else(|| failed("No thread is open"))?;
         let said = self.transcribe(&to, &on, pcm, polish, &custom).await?;
@@ -1840,10 +2049,31 @@ impl Core {
             if me.computer != on {
                 return Err(failed(ELSEWHERE));
             }
-            me.said(&to, said.trim(), send);
+            me.said(&to, said.trim(), send, cut);
         }
         self.listener.changed();
         Ok(())
+    }
+
+    /// The bytes of a file in the open chat's message box, or of one that was sent there
+    /// (`Attached::id`); of a photo picked here, as it will go.
+    pub async fn attachment(&self, id: String) -> Result<Vec<u8>, CoreError> {
+        let (here, to) = {
+            let me = lock(&self.inner);
+            let here = me.state.staged_by(&id).map(|s| s.file(&me.state.store));
+            (here, me.state.open.clone())
+        };
+        if let Some(file) = here {
+            let bytes = smol::unblock(|| std::fs::read(file)).await;
+            return bytes.map_err(|e| failed(e.to_string()));
+        }
+        let (Some(to), Ok(at)) = (to, serde_json::from_str(&id)) else {
+            return Err(failed("That file is gone"));
+        };
+        match self.ask(Request::ReadAttached { to, at }).await? {
+            Response::Image(bytes) => Ok(bytes),
+            _ => Err(failed("Unexpected answer")),
+        }
     }
 
     /// An image on the server that a reply of the open thread points to, as PNG, JPEG, GIF,
@@ -2071,6 +2301,8 @@ mod tests {
                 me.computer = "aa".repeat(32);
                 me.computers.current = Some(me.computer.clone());
                 me.room = PHONE;
+                let store = attach::store(&core.dir, &me.computer);
+                me.state.open_store(store);
             }
             let phone = Phone {
                 core,
@@ -2149,7 +2381,8 @@ mod tests {
     }
 
     fn user(text: &str) -> Item {
-        Item::User { text: text.into() }
+        let (files, text) = attach::sent_files(text);
+        Item::User { text, files }
     }
 
     fn gone() -> NetMsg {
@@ -2378,7 +2611,16 @@ mod tests {
             text: full.clone(),
             message_id: None,
         }));
-        assert_eq!(phone.items(), [user("\u{1f4ce} shot.png, b.txt\nlook")]);
+        let said = phone.items();
+        assert_eq!(said, [user(&full)]);
+        let Item::User { text, files } = &said[0] else {
+            panic!("{said:?}");
+        };
+        let files: Vec<_> = files.iter().map(|f| (&*f.name, f.picture)).collect();
+        assert_eq!(
+            (&**text, files),
+            ("look", vec![("shot.png", true), ("b.txt", false)])
+        );
         let waits = QueuedPrompt {
             thread_id: tid("a"),
             id: 1,
@@ -2606,6 +2848,389 @@ mod tests {
             (names(), core.text()),
             (vec!["b.txt".to_owned()], "then this".to_owned())
         );
+    }
+
+    impl Phone {
+        /// A file in the app's cache, and of a photo a smaller one with a location in it.
+        fn picked(&self, name: &str, size: usize, photo: bool) -> Picked {
+            let path = self.core.dir.join(format!("cache {name}"));
+            std::fs::write(&path, vec![b'o'; size]).unwrap();
+            let smaller = path.with_extension("small");
+            std::fs::write(&smaller, attach::tests::located(20)).unwrap();
+            let text = |p: PathBuf| p.to_str().unwrap().to_owned();
+            Picked {
+                name: name.into(),
+                path: text(path),
+                size: size as u64,
+                smaller: if photo { text(smaller) } else { String::new() },
+                no_location: false,
+            }
+        }
+
+        fn attach(&self, files: Vec<Picked>) {
+            let computer = lock(&self.core.inner).computer.clone();
+            self.core.attach(computer, self.chat().key, files);
+        }
+
+        /// The next upload: files are read on a thread of their own.
+        fn upload(&self) -> (u64, String, Vec<u8>) {
+            let next = async {
+                loop {
+                    if let (id, Request::Upload { name, bytes, .. }) =
+                        self.requests.recv().await.unwrap()
+                    {
+                        return (id, name, bytes);
+                    }
+                }
+            };
+            let late = async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                panic!("no upload");
+            };
+            smol::block_on(smol::future::or(next, late))
+        }
+
+        fn uploaded(&self, id: u64, at: &str) {
+            self.hear(NetMsg::Response(id, Ok(Response::Uploaded(at.into()))));
+        }
+
+        fn lines(&self) -> Vec<(String, String)> {
+            let files = self.chat().files.into_iter();
+            files.map(|f| (f.name, f.line)).collect()
+        }
+
+        /// What it sent of messages since the last look; the server takes them.
+        fn sent(&self) -> Vec<Request> {
+            let sends = |r: &Request| {
+                matches!(
+                    r,
+                    Request::SendPrompt { .. }
+                        | Request::SendWithFiles { .. }
+                        | Request::QueuePrompt { .. }
+                        | Request::StartThread(_)
+                        | Request::StartWithFiles { .. }
+                        | Request::SteerPrompt { .. }
+                )
+            };
+            let mut sent = Vec::new();
+            while let Ok((id, req)) = self.requests.try_recv() {
+                if sends(&req) {
+                    self.hear(NetMsg::Response(id, Ok(Response::Ok)));
+                    sent.push(req);
+                }
+            }
+            sent
+        }
+
+        fn dictate(&self, send: bool, meanwhile: impl FnOnce()) {
+            let words = self
+                .core
+                .dictate(vec![0; 4], Polish::Verbatim, String::new(), send);
+            let server = async {
+                loop {
+                    let (id, req) = self.requests.recv().await.unwrap();
+                    if matches!(req, Request::Transcribe { .. }) {
+                        meanwhile();
+                        let heard = Response::Text("the words".into());
+                        return self.hear(NetMsg::Response(id, Ok(heard)));
+                    }
+                }
+            };
+            smol::block_on(smol::future::zip(words, server)).0.unwrap();
+        }
+    }
+
+    fn with_files(text: &str, files: &[&str]) -> Request {
+        Request::SendWithFiles {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            thread_id: tid("a"),
+            text: text.into(),
+            queue: false,
+        }
+    }
+
+    #[test]
+    fn picked_files_wait_for_the_computer_also_over_a_restart() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.hear(gone());
+        phone.core.typed("both of".into());
+        phone.core.save();
+        phone.attach(vec![
+            phone.picked("a.log", 3_400_000, false),
+            phone.picked("b.txt", 2, false),
+        ]);
+        let waits = "Waits for computer".to_owned();
+        assert_eq!(
+            phone.lines(),
+            [("a.log".into(), waits.clone()), ("b.txt".into(), waits)]
+        );
+
+        // Android ends the app: the files and the text are there when it is back.
+        let (dir, computer) = (
+            phone.core.dir.clone(),
+            lock(&phone.core.inner).computer.clone(),
+        );
+        let again = Phone::new(vec![]);
+        again.hear(gone());
+        lock(&again.core.inner)
+            .state
+            .open_store(attach::store(&dir, &computer));
+        again.core.open("a".into());
+        assert_eq!(again.core.text(), "both of");
+        again.hear(NetMsg::Online(None, vec![]));
+
+        // One at a time, and then they are in the message, for every device.
+        let (id, name, bytes) = again.upload();
+        assert_eq!((&*name, bytes.len()), ("a.log", 3_400_000));
+        again.hear(NetMsg::Progress(id, 1_200_000));
+        assert_eq!(again.lines()[0].1, "Sending 1.2 of 3.4 MB");
+        assert_eq!(again.lines()[1].1, "Waiting");
+        // Lost on the way, it goes again.
+        again.hear(gone());
+        again.hear(NetMsg::Online(None, vec![]));
+        let (id, name, _) = again.upload();
+        assert_eq!(name, "a.log");
+        again.uploaded(id, "one");
+        let (id, name, _) = again.upload();
+        assert_eq!(name, "b.txt");
+        again.uploaded(id, "two");
+        assert_eq!(
+            again.lines(),
+            [
+                ("a.log".into(), String::new()),
+                ("b.txt".into(), String::new())
+            ]
+        );
+        let saved = again.asked().0;
+        let Some(Request::SetUnsent(u)) = saved.last() else {
+            panic!("{saved:?}");
+        };
+        let at = |f: &bunshn_protocol::UnsentFile| f.at.clone();
+        let upload = |id: &str| bunshn_protocol::FileAt::Upload(id.into());
+        assert_eq!(
+            u.files.iter().map(at).collect::<Vec<_>>(),
+            [upload("one"), upload("two")]
+        );
+
+        // Sent, nothing of them is left on the phone.
+        again.core.send();
+        let (asked, id) = again.asked();
+        assert_eq!(asked, [with_files("both of", &["one", "two"])]);
+        let left = || attach::load(&attach::store(&dir, &computer)).len();
+        assert_eq!(left(), 2);
+        again.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert_eq!(left(), 0);
+    }
+
+    #[test]
+    fn dictation_takes_the_files_along_as_the_setting_says() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        core.open("a".into());
+        phone.attach(vec![phone.picked("a.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        // The words are there first: they wait for the file.
+        phone.dictate(true, || {});
+        assert_eq!(phone.sent(), []);
+        assert_eq!(phone.chat().waits, "Goes when the files are there");
+        phone.uploaded(id, "one");
+        assert_eq!(phone.sent(), [with_files("the words", &["one"])]);
+        assert!(phone.chat().waits.is_empty() && phone.chat().files.is_empty());
+
+        // The setting is off, or there is typed text: they stay side by side.
+        phone.attach(vec![phone.picked("b.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        phone.uploaded(id, "two");
+        phone.dictate(false, || {});
+        assert_eq!((phone.sent(), core.text()), (vec![], "the words".into()));
+        phone.dictate(true, || {});
+        assert_eq!(
+            (phone.sent(), core.text()),
+            (vec![], "the words the words".into())
+        );
+        core.typed(String::new());
+        phone.dictate(true, || {});
+        assert_eq!(phone.sent(), [with_files("the words", &["two"])]);
+
+        // What is typed while it waits, or a file that does not arrive, keeps the message here.
+        phone.attach(vec![phone.picked("c.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        phone.dictate(true, || {});
+        core.typed("the words, but".into());
+        phone.uploaded(id, "three");
+        assert_eq!(phone.sent(), []);
+        core.typed(String::new());
+        phone.attach(vec![phone.picked("d.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        phone.dictate(true, || {});
+        let (code, message) = (ErrorCode::BadRequest, "disk full".to_owned());
+        phone.hear(NetMsg::Response(id, Err(ProtoError { code, message })));
+        assert_eq!((phone.sent(), phone.chat().waits), (vec![], String::new()));
+        assert!(phone.chat().error.contains("disk full"));
+        let failed = phone.chat().files.into_iter().find(|f| f.failed).unwrap();
+        core.attach_again(failed.id);
+        let (id, ..) = phone.upload();
+        phone.uploaded(id, "four");
+        assert_eq!(phone.sent(), []);
+        core.send();
+        assert_eq!(phone.sent(), [with_files("the words", &["three", "four"])]);
+    }
+
+    #[test]
+    fn a_message_said_offline_goes_with_its_files_when_the_computer_is_back() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.attach(vec![phone.picked("a.log", 5, false)]);
+        phone.upload();
+        phone.dictate(true, || {});
+        phone.hear(gone());
+        assert_eq!(phone.chat().waits, "Goes when your computer is back");
+        phone.hear(NetMsg::Online(None, vec![]));
+        let (id, ..) = phone.upload();
+        assert_eq!(phone.sent(), []);
+        phone.uploaded(id, "one");
+        assert_eq!(phone.sent(), [with_files("the words", &["one"])]);
+    }
+
+    #[test]
+    fn what_another_app_shares_only_fills_the_draft() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        core.open("a".into());
+        let share = |name: &str, text: &str| {
+            let computer = lock(&core.inner).computer.clone();
+            let files = vec![phone.picked(name, 5, false)];
+            core.share(computer, phone.chat().key, files, text.into());
+        };
+
+        // While words are being written down that go at once, it stays for the next message.
+        phone.attach(vec![phone.picked("mine.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        phone.uploaded(id, "mine");
+        phone.dictate(true, || {
+            share("shared.log", "");
+            let (id, ..) = phone.upload();
+            phone.uploaded(id, "shared");
+        });
+        assert_eq!(phone.sent(), [with_files("the words", &["mine"])]);
+        assert_eq!(phone.lines(), [("shared.log".into(), String::new())]);
+
+        // Also while a message waits for its files; and shared words keep that here.
+        phone.attach(vec![phone.picked("slow.log", 5, false)]);
+        let (id, ..) = phone.upload();
+        core.typed("look".into());
+        core.send();
+        assert!(!phone.chat().waits.is_empty());
+        share("more.log", "a link");
+        assert_eq!(
+            (phone.chat().waits, core.text()),
+            (String::new(), "look\na link".into())
+        );
+        phone.uploaded(id, "slow");
+        let (id, ..) = phone.upload();
+        phone.uploaded(id, "more");
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(phone.sent(), []);
+        // Only the user sends it.
+        core.send();
+        assert_eq!(
+            phone.sent(),
+            [with_files("look\na link", &["shared", "slow", "more"])]
+        );
+    }
+
+    #[test]
+    fn a_photo_goes_smaller_without_its_location_or_as_it_is() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.attach(vec![phone.picked("a.heic", 6_200_000, true)]);
+        let (id, name, bytes) = phone.upload();
+        assert_eq!(name, "a.jpg");
+        assert!(!bytes.windows(3).any(|w| w == b"GPS"));
+        phone.uploaded(id, "small");
+        let photo = || phone.chat().files.remove(0);
+        let size = photo().photo.unwrap();
+        assert_eq!(size.smaller_is, "0.1 MB · without its location");
+        assert_eq!(
+            size.original_is,
+            "6.2 MB · keeps its location. The agent gets it as a file"
+        );
+
+        let picked = phone.picked("b.jpg", 9, true);
+        phone.attach(vec![Picked {
+            no_location: true,
+            ..picked
+        }]);
+        let other = phone.chat().files.remove(1);
+        assert_eq!(other.photo.unwrap().original_is, "0.1 MB · has no location");
+        phone.core.detach(other.id);
+
+        // Nothing of the copies stays in the cache.
+        let left = std::fs::read_dir(&phone.core.dir).unwrap().flatten();
+        let left: Vec<_> = left.map(|f| f.file_name()).collect();
+        assert!(
+            !left
+                .iter()
+                .any(|f| f.to_string_lossy().starts_with("cache ")),
+            "{left:?}"
+        );
+
+        // The original is every byte of it, and takes the place of the other.
+        phone.core.pick_size(photo().id, true);
+        phone.core.send();
+        let (id, name, bytes) = phone.upload();
+        assert_eq!((&*name, bytes), ("a.heic", vec![b'o'; 6_200_000]));
+        assert_eq!(phone.chat().files.len(), 1);
+        // Back to the smaller one while that is on its way.
+        phone.core.pick_size(photo().id, false);
+        phone.uploaded(id, "large");
+        let (id, name, _) = phone.upload();
+        assert_eq!(name, "a.jpg");
+        assert_eq!(phone.sent(), []);
+        phone.uploaded(id, "small again");
+        assert_eq!(phone.sent(), [with_files("", &["small again"])]);
+    }
+
+    #[test]
+    fn what_cannot_go_is_refused_at_once() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        core.open("a".into());
+        let big = Picked {
+            path: String::new(),
+            ..phone.picked("clip.mp4", 1, false)
+        };
+        phone.attach(vec![Picked {
+            size: 34_000_000,
+            ..big.clone()
+        }]);
+        assert_eq!(
+            phone.chat().error,
+            "“clip.mp4” is 34.0 MB. A file can be at most 10 MB."
+        );
+        phone.attach(vec![phone.picked("clip.mp4", 11 << 20, false)]);
+        assert!(phone.chat().error.contains("11.5 MB"));
+        assert!(phone.chat().files.is_empty());
+        // Of a large photo only the smaller one goes.
+        phone.attach(vec![phone.picked("pano.jpg", 11 << 20, true)]);
+        let pano = phone.chat().files.remove(0);
+        assert_eq!(pano.photo.unwrap().original_is, "");
+        core.pick_size(pano.id.clone(), true);
+        assert!(!phone.chat().files[0].photo.as_ref().unwrap().original);
+        core.detach(pano.id);
+        let store = attach::store(&core.dir, &lock(&core.inner).computer);
+        assert!(phone.chat().files.is_empty() && attach::load(&store).is_empty());
+
+        let many = (0..11).map(|i| phone.picked(&format!("{i}"), 1, false));
+        phone.attach(many.collect());
+        assert_eq!(phone.chat().files.len(), 10);
+        assert_eq!(phone.chat().error, "A message takes at most 10 files.");
+        // The computer is forgotten, with all that waits for it.
+        let id = lock(&core.inner).computer.clone();
+        core.forget(id);
+        assert!(!store.exists());
     }
 
     #[test]
@@ -3214,7 +3839,7 @@ mod tests {
         }
         let rows = || -> Vec<String> {
             let item = |s: crate::chat::Shown| match s.item {
-                Item::User { text } => format!("{text}@{}", s.key),
+                Item::User { text, .. } => format!("{text}@{}", s.key),
                 Item::SubThread { .. } => "card".into(),
                 _ => "?".into(),
             };

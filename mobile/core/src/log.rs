@@ -510,7 +510,7 @@ impl Log {
     pub fn asked(&self) -> String {
         match self.turn_at().and_then(|at| self.rows.get(at)) {
             Some(Row::User(text)) => {
-                let text = crate::chat::shown(text, " ");
+                let text = crate::chat::shown(text);
                 let words: Vec<_> = text.split_whitespace().take(60).collect();
                 words.join(" ")
             }
