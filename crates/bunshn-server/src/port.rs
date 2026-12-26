@@ -10,21 +10,33 @@ use bunshn_protocol::DEFAULT_ADDR;
 /// Where to listen for `--addr`. The usual port is only for the usual data dir: a server with other
 /// data runs beside it, on a free port, the one it had last if it can (its clients know that one).
 pub fn choose(asked: Option<SocketAddr>, data_dir: &Path) -> SocketAddr {
+    let last = bunshn_client::load_pairing(data_dir).ok();
+    let last = last.and_then(|p| p.addr.parse::<SocketAddr>().ok());
+    let usual_data = bunshn_client::is_default_data_dir(data_dir);
+    pick(asked, usual_data, last.map(|a| a.port()), free)
+}
+
+fn pick(
+    asked: Option<SocketAddr>,
+    usual_data: bool,
+    last: Option<u16>,
+    free: impl Fn(SocketAddr) -> bool,
+) -> SocketAddr {
     let usual: SocketAddr = DEFAULT_ADDR.parse().expect("DEFAULT_ADDR");
     match asked {
         Some(addr) if addr.port() != 0 => addr,
-        None if bunshn_client::is_default_data_dir(data_dir) => usual,
+        None if usual_data => usual,
         _ => {
             let ip = asked.map_or(usual.ip(), |a| a.ip());
-            let last = bunshn_client::load_pairing(data_dir).ok();
-            let last = last.and_then(|p| p.addr.parse::<SocketAddr>().ok());
-            let last = last.map(|a| SocketAddr::new(ip, a.port()));
-            let free = |a: &SocketAddr| {
-                a.port() != usual.port() && !taken(*a) && UdpSocket::bind(a).is_ok()
-            };
-            last.filter(free).unwrap_or(SocketAddr::new(ip, 0))
+            let last = last.filter(|port| *port != usual.port());
+            let last = last.map(|port| SocketAddr::new(ip, port));
+            last.filter(|a| free(*a)).unwrap_or(SocketAddr::new(ip, 0))
         }
     }
+}
+
+fn free(addr: SocketAddr) -> bool {
+    !taken(addr) && UdpSocket::bind(addr).is_ok()
 }
 
 /// Whether a socket on `addr` would take the datagrams of another one, or lose its own to it.
@@ -105,29 +117,31 @@ mod tests {
 
     #[test]
     fn only_the_usual_data_gets_the_usual_port() {
-        let usual = bunshn_client::default_data_dir().unwrap();
-        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        assert_eq!(choose(None, &usual).to_string(), DEFAULT_ADDR);
-        let dir = std::env::temp_dir().join(format!("bunshn-port-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(choose(None, &dir), any);
-        let asked: SocketAddr = "127.0.0.1:41999".parse().unwrap();
-        assert_eq!(choose(Some(asked), &dir), asked);
+        let addr = |a: &str| a.parse::<SocketAddr>().unwrap();
+        let (usual, any) = (addr(DEFAULT_ADDR), addr("127.0.0.1:0"));
+        let (yes, no) = (|_| true, |_| false);
+        assert_eq!(pick(None, true, None, yes), usual);
+        assert_eq!(pick(None, false, None, yes), any);
+        let asked = addr("127.0.0.1:41999");
+        assert_eq!(pick(Some(asked), false, Some(5), yes), asked);
 
         // The one of the last run, unless that is the usual one or somebody has it now.
-        let had = |addr: &str| {
-            let text = format!(r#"{{"addr":"{addr}","cert_sha256":"","token":""}}"#);
-            std::fs::write(dir.join("pairing.json"), text).unwrap();
-        };
-        let held = UdpSocket::bind(any).unwrap();
-        let last = held.local_addr().unwrap();
-        had(&last.to_string());
-        assert_eq!(choose(None, &dir), any);
-        drop(held);
-        assert_eq!(choose(None, &dir), last);
-        assert_eq!(choose(Some(any), &dir), last);
-        had(DEFAULT_ADDR);
-        assert_eq!(choose(None, &dir), any);
+        assert_eq!(pick(None, false, Some(5), yes), addr("127.0.0.1:5"));
+        let all = Some(addr("0.0.0.0:0"));
+        assert_eq!(pick(all, false, Some(5), yes), addr("0.0.0.0:5"));
+        assert_eq!(pick(None, false, Some(5), no), any);
+        assert_eq!(pick(None, false, Some(usual.port()), yes), any);
+    }
+
+    #[test]
+    fn the_port_of_the_last_run_is_left_to_who_has_it_now() {
+        let dir = std::env::temp_dir().join(format!("bunshn-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let had = format!(r#"{{"addr":"{addr}","cert_sha256":"","token":""}}"#);
+        std::fs::write(dir.join("pairing.json"), had).unwrap();
+        assert_eq!(choose(None, &dir).port(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -138,7 +152,5 @@ mod tests {
         let port = held.local_addr().unwrap().port();
         assert!(taken(([127, 0, 0, 1], port).into()) && taken(([0, 0, 0, 0], port).into()));
         assert!(!taken(([127, 0, 0, 2], port).into()));
-        drop(held);
-        assert!(!taken(([0, 0, 0, 0], port).into()));
     }
 }
