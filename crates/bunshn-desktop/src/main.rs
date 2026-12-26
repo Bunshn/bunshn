@@ -31,6 +31,8 @@ mod image_gallery;
 mod keymap;
 mod layout;
 mod linked_image;
+#[cfg(any(target_os = "macos", test))]
+mod mac;
 mod menus;
 mod modelpick;
 mod net;
@@ -302,6 +304,9 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     updates: updater::Updates,
+    /// Whether Bunshn may quit is being asked.
+    #[cfg(any(target_os = "macos", test))]
+    quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
     /// What the other computers' servers said about their updates.
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
 }
@@ -576,6 +581,8 @@ impl BunshnApp {
             term_redraw_pending: false,
             dictation: Default::default(),
             updates: Default::default(),
+            #[cfg(any(target_os = "macos", test))]
+            quit_asked: Default::default(),
             server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
@@ -2255,6 +2262,8 @@ fn main() {
             keymap::bind(cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            #[cfg(target_os = "macos")]
+            mac::install(weak.clone(), window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {

@@ -232,6 +232,28 @@ impl BunshnApp {
             });
             return;
         }
+        let Some(work) = self.work_here() else {
+            return restart(window, cx);
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            alert
+                .title("Restart Bunshn now?")
+                .description(format!(
+                    "{work}. A restart ends that. If you wait, the next start of Bunshn installs \
+                     the update."
+                ))
+                .confirm()
+                .ok_text("Restart")
+                .cancel_text("Later")
+                .on_ok(|_, window, cx| {
+                    restart(window, cx);
+                    true
+                })
+        });
+    }
+
+    /// What the end of this app and its server ends, in words.
+    pub(crate) fn work_here(&self) -> Option<String> {
         let here = |id| {
             self.project_env
                 .get(id)
@@ -256,25 +278,7 @@ impl BunshnApp {
             n => Some(format!("{n} attached file(s) have not reached the server")),
         };
         let work: Vec<_> = work.into_iter().chain(files).collect();
-        if work.is_empty() {
-            return restart(window, cx);
-        }
-        let work = work.join(". ");
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            alert
-                .title("Restart Bunshn now?")
-                .description(format!(
-                    "{work}. A restart ends that. If you wait, the next start of Bunshn installs \
-                     the update."
-                ))
-                .confirm()
-                .ok_text("Restart")
-                .cancel_text("Later")
-                .on_ok(|_, window, cx| {
-                    restart(window, cx);
-                    true
-                })
-        });
+        (!work.is_empty()).then(|| work.join(". "))
     }
 }
 
