@@ -103,16 +103,22 @@ class App : Application(), Listener {
         core.switchTo(computer)
     }
 
-    /** Open the thread of a notification, on its computer. */
-    fun openThread(computer: String?, thread: String) {
+    /** Open the thread of a notification, on its computer; without one, that computer. */
+    fun openThread(computer: String?, thread: String?) {
         if (computer != null) {
+            // Android takes the notification away too, but later, and its place is free now.
+            if (thread != null) synchronized(this) {
+                val its = up().filter { "${it.tag}/".startsWith("$computer/$thread/") }
+                for (note in its) cancel(note.id, note.tag)
+                waiting(computer)
+            }
             val its = core.computers().find { it.id == computer } ?: return
             if (!its.current && busy()) return
             core.switchTo(computer)
             pairing = false
             sent = false
         }
-        if (!held()) core.open(thread)
+        if (thread != null && !held()) core.open(thread)
     }
 
     /** While the mic is on, the open thread must stay: the words go there. */
@@ -156,8 +162,10 @@ class App : Application(), Listener {
 
     fun openApp(computer: String? = null, thread: String? = null): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).putExtra(COMPUTER, computer).putExtra(THREAD, thread)
+        // Tells the notifications apart: none must open the thread of another.
+        if (computer != null) intent.setData(Uri.fromParts(OPEN, "$computer/${thread ?: ""}", null))
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        return PendingIntent.getActivity(this, listOf(computer, thread).hashCode(), intent, flags)
+        return PendingIntent.getActivity(this, 0, intent, flags)
     }
 
     override fun changed() {
@@ -178,7 +186,7 @@ class App : Application(), Listener {
         val its = up().filter { it.tag.startsWith("${alert.computer}/") }
         if (its.none { it.id == id && it.tag == tag }) {
             val (asking, over) = its.partition { it.id == NEEDS_YOU }
-            when (core.place(asking.size.toUInt(), over.size.toUInt(), alert.needsYou)) {
+            when (core.place(alert.computer, alert.threadId, asking.size.toUInt(), over.size.toUInt(), alert.needsYou)) {
                 Place.BESIDE -> {}
                 Place.INSTEAD -> over.minBy { it.at }.let { cancel(it.id, it.tag) }
                 Place.MORE -> {
@@ -203,28 +211,36 @@ class App : Application(), Listener {
         post(id, tag, note)
     }
 
-    private class Up(val id: Int, val tag: String, val at: Long)
+    private data class Up(val id: Int, val tag: String, val at: Long)
 
-    /** What was put up in the last seconds: Android lists it a little later. */
-    private val fresh = mutableListOf<Up>()
+    /** What was put up (true) or taken away in the last seconds: Android lists that a little later. */
+    private val fresh = mutableMapOf<Pair<Int, String>, Pair<Boolean, Long>>()
+
+    /** When a notification last came or went, which may have moved the others under the finger. */
+    @Volatile
+    private var moved = -MOVED
 
     /** The notifications about threads that are up. */
     private fun up(): List<Up> {
         val now = System.currentTimeMillis()
-        fresh.removeAll { now - it.at > 5000 }
+        fresh.values.removeAll { now - it.second > 5000 }
         val shown = getSystemService(NotificationManager::class.java).activeNotifications
             .filter { it.tag != null && (it.id == NEEDS_YOU || it.id == FINISHED) }
             .map { Up(it.id, it.tag, it.postTime) }
-        return (shown + fresh).distinctBy { it.id to it.tag }
+        val new = fresh.filterValues { it.first }.map { (its, of) -> Up(its.first, its.second, of.second) }
+        return shown.filter { (it.id to it.tag) !in fresh } + new
     }
 
     private fun post(id: Int, tag: String, note: Notification.Builder) {
-        if (id != MORE) fresh += Up(id, tag, System.currentTimeMillis())
+        if (id == NEEDS_YOU) note.setDeleteIntent(swiped(tag))
+        if (id != MORE) fresh[id to tag] = true to System.currentTimeMillis()
+        moved = SystemClock.elapsedRealtime()
         getSystemService(NotificationManager::class.java).notify(tag, id, note.build())
     }
 
     private fun cancel(id: Int, tag: String) {
-        fresh.removeAll { it.id == id && it.tag == tag }
+        if (up().any { it.id == id && it.tag == tag }) moved = SystemClock.elapsedRealtime()
+        if (id != MORE) fresh[id to tag] = false to System.currentTimeMillis()
         getSystemService(NotificationManager::class.java).cancel(tag, id)
     }
 
@@ -276,9 +292,26 @@ class App : Application(), Listener {
         return action.build()
     }
 
+    /** Says that the user has swiped a notification away. */
+    private fun swiped(tag: String): PendingIntent {
+        val intent = Intent(this, AnswerAlert::class.java).setData(Uri.fromParts("swiped", tag, null))
+            .putExtra(COMPUTER, tag.substringBefore('/')).putExtra(SWIPED, tag)
+        return PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
     /** Answer what a notification asks. It is gone at once, and back if that did not work. */
     suspend fun answerAlert(intent: Intent) {
+        val tapped = SystemClock.elapsedRealtime()
         val computer = intent.getStringExtra(COMPUTER) ?: return
+        intent.getStringExtra(SWIPED)?.let { tag ->
+            // There is room for one that had none.
+            return synchronized(this) {
+                fresh[NEEDS_YOU to tag] = false to System.currentTimeMillis()
+                waiting(computer)
+            }
+        }
+        // It came up under the finger, or was moved there: nobody has read it.
+        val unread = tapped - maxOf(moved, intent.getLongExtra(AT, 0)) < MOVED
         val key = intent.getStringExtra(KEY) ?: return
         val ask = intent.getStringExtra(ASK) ?: return
         // Whoever finds the phone locked cannot answer. Where Android has it unlocked first, it says so
@@ -290,8 +323,10 @@ class App : Application(), Listener {
             Toast.makeText(this, "Unlock the phone to answer", Toast.LENGTH_SHORT).show()
             return
         }
-        // It came up under the finger: nobody has read it.
-        if (SystemClock.elapsedRealtime() - intent.getLongExtra(AT, 0) < 1000) return
+        if (unread) {
+            Toast.makeText(this, "Not sent, as this had just moved: tap again", Toast.LENGTH_SHORT).show()
+            return
+        }
         val tag = "$computer/$key"
         synchronized(this) { cancel(NEEDS_YOU, tag) }
         // No update in the middle of it.
@@ -312,14 +347,17 @@ class App : Application(), Listener {
         }
     }
 
-    /** Withdraws what no longer asks anything. */
+    /** Withdraws what no longer asks anything, and shows what there is room for now. */
     @Synchronized
     override fun waiting(computer: String) {
         val asking = up().filter { it.id == NEEDS_YOU }.map { it.tag }
         val its = asking.filter { it.startsWith("$computer/") }.map { it.removePrefix("$computer/") }
-        val old = core.outdated(computer, its)
-        for (key in old) cancel(NEEDS_YOU, "$computer/$key")
-        if (old.size == its.size) cancel(MORE, computer)
+        val more = getSystemService(NotificationManager::class.java).activeNotifications
+            .any { it.id == MORE && it.tag == computer }
+        val review = core.review(computer, its, more)
+        for (key in review.gone) cancel(NEEDS_YOU, "$computer/$key")
+        if (!review.more) cancel(MORE, computer)
+        review.alerts.forEach(::attention)
     }
 
     companion object {
@@ -327,6 +365,13 @@ class App : Application(), Listener {
         const val LINK = "link"
         const val THREAD = "thread"
         const val COMPUTER = "computer"
+
+        /** The scheme of what a notification opens. */
+        const val OPEN = "open"
+        private const val SWIPED = "swiped"
+
+        /** Milliseconds in which nobody reads what has come up or moved. */
+        private const val MOVED = 1000L
         private const val TITLE = "title"
         private const val ASK = "ask"
         private const val KEY = "key"

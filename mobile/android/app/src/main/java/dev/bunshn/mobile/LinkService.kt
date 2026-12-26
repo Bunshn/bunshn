@@ -35,7 +35,7 @@ class LinkService : Service() {
     }
 }
 
-/** Allow or Deny was tapped on a notification. */
+/** Allow or Deny was tapped on a notification, or it was swiped away. */
 class AnswerAlert : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as App

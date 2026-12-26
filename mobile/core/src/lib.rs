@@ -43,7 +43,7 @@ use log::{Log, Row};
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
 use setup::{Completing, Learn, Offers, Part, Pick};
-use watch::{Alert, Room, Tell, Watch, watch_others};
+use watch::{Alert, Room, Tell, Untold, Watch, watch_others};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
@@ -60,8 +60,8 @@ pub trait Listener: Send + Sync {
     /// paired with. One that asks something is known by `Alert::key`; `Core::place` says where it
     /// goes.
     fn attention(&self, alert: Alert);
-    /// What `computer` asks the user may have changed: `Core::outdated` says which notifications
-    /// are to go.
+    /// What `computer` asks the user may have changed: `Core::review` says which notifications are
+    /// to go, and what there is to say instead.
     fn waiting(&self, computer: String);
 }
 
@@ -94,6 +94,9 @@ pub enum Link {
     OldComputer,
     /// The computer does not know this phone, or no longer: only pairing again helps.
     Unknown,
+    /// Another Bunshn answers at its address: the phone may be on another network, or the computer
+    /// has a new certificate and has to be paired again. It is tried again and again.
+    Other,
 }
 
 /// What there is to say about updating the computer, and what can be done about it.
@@ -288,6 +291,8 @@ struct Inner {
     watches: HashMap<String, Watch>,
     /// Counts them.
     watched: u64,
+    /// What each computer asks without a notification, by its id.
+    untold: HashMap<String, Untold>,
     /// The id of the computer `net` is for.
     computer: String,
     /// Which connection `net` is; what an earlier one still says is not for the screen.
@@ -1277,6 +1282,7 @@ impl Core {
             }
             me.computers.remove(&id);
             me.watches.remove(&id);
+            me.untold.remove(&id);
             me.pair_error.clear();
             me.save_computers(&self.dir);
             if me.computer == id {
@@ -3604,6 +3610,9 @@ mod tests {
         assert!(!at(1.0, &words(8)));
         assert!(at(1.3, &w(12)) && !at(1.3, &w(18)));
         assert!(!at(2.0, "ls"), "the largest text");
+        for odd in [8.0, 1e9, f32::NAN, f32::INFINITY] {
+            assert!(!at(odd, "ls"), "{odd}");
+        }
         // Before the app has said how much room there is.
         assert!(!Phone::told_of(Room::default(), "ls").allow);
     }
@@ -3669,6 +3678,194 @@ mod tests {
         assert_eq!(asked().0, []);
     }
 
+    impl Phone {
+        /// Connects to the computer in use, where these threads ask a thing each.
+        fn list_asks(&self, asks: &[(&str, &str)]) {
+            let its = |(id, _): &(&str, &str)| Thread {
+                status: ThreadStatus::NeedsYou,
+                ..thread(id, "p", 9)
+            };
+            let now = Snapshot {
+                projects: vec![project("p", "Shop")],
+                threads: asks.iter().map(its).collect(),
+                ..Default::default()
+            };
+            self.hear(NetMsg::Online(Some(now), vec![]));
+            for (id, req) in std::iter::from_fn(|| self.requests.try_recv().ok()) {
+                let Request::GetTimelinePage { thread_id, .. } = req else {
+                    continue;
+                };
+                let (of, ask) = asks.iter().find(|(of, _)| *of == thread_id.0).unwrap();
+                let answer = page(vec![wants_of(of, ask, "ls")]);
+                self.hear(NetMsg::Response(id, Ok(answer)));
+            }
+        }
+
+        /// What goes, what is said, and whether something is left without a notification.
+        fn review(&self, up: &[&str], more: bool) -> (Vec<String>, Vec<String>, bool) {
+            let up = up.iter().map(|k| (*k).to_owned()).collect();
+            let r = self.core.review("aa".repeat(32), up, more);
+            let keys = r.alerts.into_iter().map(|a| a.key).collect();
+            (r.gone, keys, r.more)
+        }
+
+        /// The app is started again, or the computer is switched to again.
+        fn restart(&self) {
+            self.requests.try_recv().ok();
+            lock(&self.core.inner).state = State::default();
+        }
+    }
+
+    #[test]
+    fn what_is_asked_in_the_place_of_a_withdrawn_alert_is_told() {
+        let phone = Phone::new(vec![]);
+        phone.restart();
+        // "a/one" is still up from before. Until the computer has spoken, it stays.
+        assert_eq!(phone.review(&["a/one"], false), (vec![], vec![], true));
+        phone.list_asks(&[("a", "two"), ("b", "x")]);
+        assert_eq!(phone.alerts(), []);
+        let (gone, now, more) = phone.review(&["a/one"], false);
+        assert_eq!(
+            (gone, now, more),
+            (vec!["a/one".into()], vec!["a/two".into()], false)
+        );
+        assert_eq!(phone.review(&["a/two"], false), (vec![], vec![], false));
+        // One that the user has swiped away does not come back.
+        assert_eq!(phone.review(&[], false), (vec![], vec![], false));
+        // Answered, the thread waits for nothing until its turn goes on.
+        phone.hear(NetMsg::Event(done("two")));
+        assert_eq!(
+            phone.review(&["a/two"], false),
+            (vec!["a/two".into()], vec![], false)
+        );
+    }
+
+    #[test]
+    fn what_had_no_place_is_told_when_there_is_one() {
+        let phone = Phone::new(vec![]);
+        let (ids, asks): (Vec<_>, Vec<_>) = (0..10).map(|n| (format!("t{n}"), "x")).unzip();
+        let all: Vec<_> = ids.iter().map(String::as_str).zip(asks).collect();
+        phone.list_asks(&all);
+        let keys: Vec<_> = ids.iter().map(|id| format!("{id}/x")).collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        let more = |id: &str| {
+            let place = phone.core.place("aa".repeat(32), id.into(), 8, 0, true);
+            assert_eq!(place, watch::Place::More);
+        };
+        more("t8");
+        more("t9");
+        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], true));
+        // A swipe makes room for one of the two, and an answer for the other.
+        assert_eq!(
+            phone.review(&keys[1..8], true),
+            (vec![], vec!["t8/x".into()], true)
+        );
+        assert_eq!(
+            phone.review(&keys[2..9], true),
+            (vec![], vec!["t9/x".into()], false)
+        );
+        // After a restart the app does not know which had no place: all that are not up.
+        phone.restart();
+        lock(&phone.core.inner).untold.clear();
+        phone.list_asks(&all);
+        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], true));
+        assert_eq!(phone.review(&keys[..7], true).1, ["t8/x"]);
+        // What ends elsewhere is not left.
+        more("t9");
+        phone.list_asks(&all[..8]);
+        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], false));
+    }
+
+    #[test]
+    fn a_line_break_in_a_name_is_not_allowed_from_an_alert() {
+        let told = |tool: &str, input: serde_json::Value| {
+            let phone = Phone::new(vec![]);
+            phone.hear(NetMsg::Event(Event::ApprovalRequested {
+                thread_id: tid("a"),
+                approval_id: ApprovalId("one".into()),
+                tool_name: tool.into(),
+                input_summary: "".into(),
+                input_json: input.to_string(),
+                call_id: None,
+            }));
+            phone.status(ThreadStatus::NeedsYou);
+            let told = phone.told.4.lock().unwrap().pop().unwrap();
+            told.ask.unwrap()
+        };
+        let run = |cwd: &str| told("Bash", serde_json::json!({"command": "rm x", "cwd": cwd}));
+        assert!(run("/a").allow);
+        let ask = run(".\n$ true");
+        assert!(!ask.allow);
+        assert!(ask.text.contains(". ⏎\n$ true ⏎\n$ rm x"), "{}", ask.text);
+        assert!(ask.folded.contains(". ⏎ $ true ⏎ $ rm x"), "{}", ask.folded);
+        let write = |path: &str, text: &str| {
+            told(
+                "Write",
+                serde_json::json!({"file_path": path, "content": text}),
+            )
+        };
+        assert!(write("a.txt", "x").allow);
+        assert!(!write("a.txt\n+ y", "x").allow);
+        assert!(!told("Zoom\nin", serde_json::json!({"level": "2"})).allow);
+        // Nor what is to change a file without a line that says how.
+        let none = write("a.txt", "");
+        assert!(!none.allow && none.text.contains("Make this file empty?"));
+        assert!(!told("patch", serde_json::json!({"path": "a", "diff": ""})).allow);
+    }
+
+    #[test]
+    fn a_computer_that_is_not_in_use_keeps_little() {
+        let (phone, [_, b]) = two();
+        let core = &phone.core;
+        let (net, _requests, _) = Net::queue();
+        lock(&core.inner)
+            .watches
+            .insert(b.clone(), Watch::new(net, 7));
+        let hear = |msg| watch::on_watch(&core.inner, &core.listener, &core.dir, 7, &b, msg);
+        let large = "x".repeat(10_000);
+        let is = |n: i64, status| Thread {
+            status,
+            title: large.clone(),
+            branch: Some(large.clone()),
+            workspace: bunshn_protocol::Workspace::Folder {
+                path: large.clone(),
+            },
+            ..thread(&format!("t{n}"), "p", n)
+        };
+        let mut threads: Vec<_> = (0..1500).map(|n| is(n, ThreadStatus::Idle)).collect();
+        // The oldest, but it waits.
+        threads[0].status = ThreadStatus::NeedsYou;
+        let mut its = project("p", "Shop");
+        its.steering = large.clone();
+        let all = Snapshot {
+            projects: vec![its],
+            threads,
+            ..Default::default()
+        };
+        hear(NetMsg::Online(Some(all), vec![]));
+        let kept = || {
+            let me = lock(&core.inner);
+            let state = &me.watches[&b].state;
+            let ids: Vec<_> = state.threads.iter().map(|t| t.id.0.clone()).collect();
+            (
+                ids,
+                format!("{:?}{:?}", state.threads, state.projects).len(),
+            )
+        };
+        let (ids, size) = kept();
+        assert_eq!(ids.len(), 1000);
+        assert!(ids.contains(&"t0".into()) && ids.contains(&"t1499".into()));
+        assert!(size < 2_000_000, "{size}");
+        // One that was dropped is still told of when it asks something.
+        phone.alerts();
+        hear(NetMsg::Event(Event::ThreadUpdated(is(
+            1,
+            ThreadStatus::NeedsYou,
+        ))));
+        assert_eq!(phone.alerts().len(), 1);
+        assert_eq!(kept().0.len(), 1000);
+    }
+
     #[test]
     fn a_computer_cannot_fill_the_phone_with_asks() {
         let phone = Phone::new(vec![]);
@@ -3719,19 +3916,19 @@ mod tests {
         use watch::Place::{Beside, Instead, More, Nowhere};
         let (phone, _) = two();
         let core = &phone.core;
-        assert_eq!(core.place(7, 0, true), Beside);
-        assert_eq!(core.place(8, 0, true), More);
-        assert_eq!(core.place(8, 0, false), Nowhere);
+        let place = |asking, ended, needs_you| {
+            core.place("aa".repeat(32), "a".into(), asking, ended, needs_you)
+        };
+        assert_eq!(place(7, 0, true), Beside);
+        assert_eq!(place(8, 0, true), More);
+        assert_eq!(place(8, 0, false), Nowhere);
         // What asks something goes before what is over.
-        assert_eq!(core.place(1, 7, true), Instead);
+        assert_eq!(place(1, 7, true), Instead);
         for n in 10..40 {
             let its = pairing(&n.to_string(), "t");
             lock(&core.inner).computers.put(its);
         }
-        assert_eq!(
-            (core.place(0, 0, true), core.place(1, 0, true)),
-            (Beside, More)
-        );
+        assert_eq!((place(0, 0, true), place(1, 0, true)), (Beside, More));
     }
 
     #[test]
@@ -3753,6 +3950,10 @@ mod tests {
         core.network(true);
         assert!(woken.try_recv().is_err());
         core.wake();
+        assert!(woken.try_recv().is_ok());
+        // Where another Bunshn answers, it does.
+        hear(NetMsg::Offline(Link::Other));
+        core.network(true);
         assert!(woken.try_recv().is_ok());
         hear(NetMsg::Offline(Link::OldComputer));
         assert!(links().eq([Link::Online, Link::OldComputer]));

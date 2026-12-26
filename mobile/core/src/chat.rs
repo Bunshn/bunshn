@@ -575,9 +575,14 @@ pub fn one_line(a: &Approval) -> bool {
         &a.input_json,
         &str::to_owned,
     );
-    let broken = |text: &str| text.contains('\n');
-    let lines = p.texts.iter().map(|t| t.lines.len()).sum::<usize>();
-    lines <= 1 && !broken(&p.target) && !p.short.iter().any(|(k, v)| broken(k) || broken(v))
+    p.texts.iter().map(|t| t.lines.len()).sum::<usize>() <= 1
+}
+
+/// Whether a permission is to change a file without a word of how.
+pub fn unsaid(a: &Approval) -> bool {
+    let p = permit(&a.tool_name, "", &a.input_json, &str::to_owned);
+    let unsaid = |t: &Text| t.kind == TextKind::File && t.lines.is_empty();
+    p.texts.iter().any(unsaid)
 }
 
 /// What a permission allows, line by line. What is short comes first, so that no long text

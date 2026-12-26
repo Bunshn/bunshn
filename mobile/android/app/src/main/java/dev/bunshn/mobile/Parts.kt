@@ -111,6 +111,7 @@ fun ComputerInfo.hint(offline: String? = "Offline"): String {
         Link.OldApp -> "Has a newer Bunshn: update this app"
         Link.OldComputer -> "Update Bunshn on it"
         Link.Unknown -> "No longer knows this phone: pair it again"
+        Link.Other -> "Another Bunshn answers at its address"
         else -> null
     }
     return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
@@ -131,6 +132,11 @@ fun LinkNote(app: App, link: Link) {
 
         Link.OldComputer -> Note(R.drawable.laptop, "Update Bunshn on your computer")
         Link.Unknown -> Note(R.drawable.smartphone, "Your computer no longer knows this phone") {
+            Primary("Pair again", true) { app.addComputer() }
+        }
+
+        // On another network this passes. With a new certificate, the computer has to be paired again.
+        Link.Other -> Note(R.drawable.cloud_off, "Another Bunshn answers at your computer's address") {
             Primary("Pair again", true) { app.addComputer() }
         }
 

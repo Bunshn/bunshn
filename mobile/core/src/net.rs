@@ -179,7 +179,8 @@ fn wait(link: &Link, tries: u32, most: u64) -> Option<u64> {
     match link {
         // It will not know this phone the next time either, until the user pairs again.
         Link::Unknown => None,
-        Link::Offline { .. } => Some(wait),
+        // The right one may be back at any time, or the phone on the right network.
+        Link::Offline { .. } | Link::Other => Some(wait),
         // A refusal stays until one of the two is updated.
         _ => Some(wait.max(30)),
     }
@@ -232,7 +233,8 @@ fn lost(e: &anyhow::Error) -> Link {
     match e.downcast_ref::<Refused>() {
         Some(refused) if refused.app_is_old() => Link::OldApp,
         Some(_) => Link::OldComputer,
-        None if e.is::<Unauthorized>() || e.is::<OtherServer>() => Link::Unknown,
+        None if e.is::<Unauthorized>() => Link::Unknown,
+        None if e.is::<OtherServer>() => Link::Other,
         None => Link::Offline {
             why: format!("{e:#}"),
         },
@@ -371,7 +373,7 @@ mod tests {
         assert_eq!(refused(7, 6), Link::OldApp);
         assert_eq!(refused(5, 6), Link::OldComputer);
         assert_eq!(lost(&Unauthorized.into()), Link::Unknown);
-        assert_eq!(lost(&OtherServer.into()), Link::Unknown);
+        assert_eq!(lost(&OtherServer.into()), Link::Other);
         let why = "timed out".to_owned();
         assert_eq!(lost(&anyhow::anyhow!("timed out")), Link::Offline { why });
     }
@@ -386,6 +388,9 @@ mod tests {
     #[test]
     fn a_computer_that_does_not_know_the_phone_is_left_alone() {
         assert_eq!(wait(&Link::Unknown, 0, MOST), None);
+        // Another one at its address says nothing about the right one.
+        assert_eq!(wait(&Link::Other, 0, MOST), Some(2));
+        assert_eq!(wait(&Link::Other, 9, 600), Some(600));
         assert_eq!(wait(&Link::OldComputer, 0, 600), Some(30));
         assert_eq!(wait(&Link::Offline { why: "".into() }, 0, MOST), Some(2));
         let down = AtomicBool::new(false);

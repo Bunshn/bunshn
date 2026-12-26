@@ -2,7 +2,7 @@
 //! of those has a connection of its own that keeps only its list of threads and what they ask.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -13,11 +13,11 @@ use std::{
 
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
-    ThreadId, ThreadStatus,
+    ThreadId, ThreadStatus, Workspace,
 };
 use smol::channel::{Sender, bounded};
 
-use crate::chat::{Ask, one_line};
+use crate::chat::{Ask, one_line, unsaid};
 use crate::computers::id as id_of;
 use crate::log;
 use crate::model::State;
@@ -36,6 +36,8 @@ const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 /// Asks kept of one thread, and the threads they are kept of.
 const ASKS: usize = 8;
 const THREADS: usize = 100;
+/// Threads, and projects, kept of a computer that is not on screen.
+const LIST: usize = 1000;
 /// Bytes of an ask. A notification has room for far less.
 const INPUT: usize = 4096;
 /// Bytes of an id.
@@ -65,6 +67,26 @@ pub struct Alert {
     /// It asks something; otherwise its turn ended.
     pub needs_you: bool,
     pub ask: Option<AlertAsk>,
+}
+
+/// What is to change about the notifications of a computer.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Review {
+    /// The keys of those that no longer hold.
+    pub gone: Vec<String>,
+    /// What to say now, once those are gone.
+    pub alerts: Vec<Alert>,
+    /// Something still waits that has no notification: the one for all such stays.
+    pub more: bool,
+}
+
+/// The threads of a computer that ask something and had no place for a notification
+/// (`Place::More`). It outlives the connection.
+#[derive(Debug, Default)]
+pub struct Untold {
+    threads: HashSet<ThreadId>,
+    /// The notifications from before this process have been looked at.
+    seen: bool,
 }
 
 /// What an agent asks, as far as a notification can show it.
@@ -167,7 +189,7 @@ impl Room {
         // Android cuts by the row at the usual size, and by height at a larger one, where the title
         // and the buttons take more of it.
         let most = match self.scale > 1.0 {
-            true => (7.0 / self.scale) as usize - 1,
+            true => ((7.0 / self.scale) as usize).saturating_sub(1),
             false => 7,
         };
         let rows = lines.iter().map(|l| self.rows(l));
@@ -412,6 +434,49 @@ impl State {
         !self.listed || self.waiting().iter().any(same)
     }
 
+    /// Keep no more than alerts need, of a computer that is not on screen. What waits for the user
+    /// stays before what works, and that before what is over.
+    fn trim(&mut self) {
+        self.queued.clear();
+        self.threads.retain(|t| {
+            let ids = [
+                Some(&t.id.0),
+                Some(&t.project_id.0),
+                t.parent_id.as_ref().map(|p| &p.0),
+            ];
+            ids.into_iter().flatten().all(|id| id.len() <= ID)
+        });
+        if self.threads.len() > LIST {
+            self.threads.sort_by_key(|t| {
+                let last = match t.status {
+                    ThreadStatus::NeedsYou => 0,
+                    ThreadStatus::Working => 1,
+                    ThreadStatus::Idle => 2,
+                };
+                (last, std::cmp::Reverse(t.updated_at))
+            });
+            self.threads.truncate(LIST);
+        }
+        for t in &mut self.threads {
+            t.title = start(&t.title, TITLE);
+            (t.model, t.branch, t.agent) = (None, None, None);
+            (t.origin, t.pr, t.tools) = (None, None, None);
+            if let Workspace::Worktree { path, .. } | Workspace::Folder { path } = &t.workspace {
+                let path = start(path, TEXT);
+                t.workspace = Workspace::Folder { path };
+            }
+        }
+        self.projects.retain(|p| p.id.0.len() <= ID);
+        self.projects.truncate(LIST);
+        for p in &mut self.projects {
+            p.path = start(&p.path, TEXT);
+            (p.name, p.steering, p.folders) = Default::default();
+            p.default_thread_id.0.clear();
+        }
+        self.projects.shrink_to_fit();
+        self.threads.shrink_to_fit();
+    }
+
     fn alert(&self, room: Room, (id, needs_you): (ThreadId, bool)) -> Option<Alert> {
         let t = self.thread(&id).filter(|_| id.0.len() <= ID)?;
         let first = self.first_ask(&id).filter(|_| needs_you);
@@ -435,11 +500,16 @@ impl State {
             let all: Vec<_> = title.into_iter().chain(lines).chain(questions).collect();
             // Nor one without the key it wants. Of several lines a folded notification makes one,
             // which may read as something else.
-            let allow = deny && shown.keys.is_empty() && one_line(a) && room.fits(&all);
-            let row = start(&all.join(" ⏎ "), TEXT);
+            // A folder or a file may have a line break in its name too.
+            let one = one_line(a) && !all.iter().any(|l| l.contains('\n'));
+            let allow = deny && shown.keys.is_empty() && one && !unsaid(a) && room.fits(&all);
+            let all = all.join("\n");
+            let row = start(&all.replace('\n', " ⏎ "), TEXT);
             // The screen breaks lines too, without a mark.
-            let end = if one_line(a) || !deny { "\n" } else { " ⏎\n" };
-            let text = start(&all.join(end), TEXT);
+            let text = match one || !deny {
+                true => start(&all, TEXT),
+                false => start(&all.replace('\n', " ⏎\n"), TEXT),
+            };
             let folded = match allow && room.rows(&row) > 1 {
                 true => "Asks to do something: expand to read it".into(),
                 false => row,
@@ -491,16 +561,8 @@ impl Tell {
         before: &[Waits],
         always: bool,
     ) -> Self {
-        let name = me.computers.get(computer).map(|c| c.name.clone());
-        let name = name.filter(|_| me.computers.list.len() > 1);
-        let whole = |a: Alert| Alert {
-            computer: computer.to_owned(),
-            computer_name: name.clone().unwrap_or_default(),
-            ..a
-        };
-        let alerts = news.into_iter().filter_map(|n| state.alert(me.room, n));
         Tell {
-            alerts: alerts.map(whole).collect(),
+            alerts: me.alerts(state, computer, news),
             waiting: always || state.waiting() != before,
         }
     }
@@ -556,6 +618,12 @@ impl Watch {
     }
 
     fn hear(&mut self, msg: NetMsg) -> Vec<(ThreadId, bool)> {
+        let lists = match &msg {
+            NetMsg::Online(snapshot, _) => snapshot.is_some(),
+            // The rest is about one thread, and none of it is kept but what it asks.
+            NetMsg::Event(e) => log::of(e).is_none(),
+            _ => false,
+        };
         let news = match msg {
             NetMsg::Online(snapshot, _) => {
                 self.state.conn = Link::Online;
@@ -587,6 +655,9 @@ impl Watch {
             },
             NetMsg::Ephemeral(_) | NetMsg::Paired(_) | NetMsg::PairFailed(_) => Vec::new(),
         };
+        if lists {
+            self.state.trim();
+        }
         for id in self.state.take_unasked() {
             self.request(open_asks(id.clone()), Asked::Asks(id));
         }
@@ -595,6 +666,70 @@ impl Watch {
 }
 
 impl Inner {
+    /// What a computer's news say.
+    fn alerts(&self, state: &State, computer: &str, news: Vec<(ThreadId, bool)>) -> Vec<Alert> {
+        let name = self.computers.get(computer).map(|c| c.name.clone());
+        let name = name.filter(|_| self.computers.list.len() > 1);
+        let whole = |a: Alert| Alert {
+            computer: computer.to_owned(),
+            computer_name: name.clone().unwrap_or_default(),
+            ..a
+        };
+        let alerts = news.into_iter().filter_map(|n| state.alert(self.room, n));
+        alerts.map(whole).collect()
+    }
+
+    /// The notifications that one computer may have up.
+    fn notes(&self) -> usize {
+        (ALL_NOTES / self.computers.list.len().max(1)).clamp(1, NOTES)
+    }
+
+    /// See `Core::review`.
+    fn review(&self, computer: &str, up: Vec<String>, more: bool, untold: &mut Untold) -> Review {
+        let state = self.state_of(computer);
+        // Until it has said what it asks, all stays.
+        if state.is_some_and(|s| !s.listed) {
+            let (gone, alerts, more) = (vec![], vec![], true);
+            return Review { gone, alerts, more };
+        }
+        let waiting = state.map_or_else(Vec::new, State::waiting);
+        let (up, gone): (Vec<_>, Vec<_>) =
+            (up.into_iter()).partition(|key| state.is_some_and(|s| s.holds(key)));
+        let of = |keys: &[String], w: &Waits| {
+            let its = key(&w.thread, None);
+            keys.iter().any(|k| k.starts_with(&its))
+        };
+        untold
+            .threads
+            .retain(|id| waiting.iter().any(|w| w.thread == *id));
+        // Which they were is not known from before: any that is not up.
+        if !std::mem::replace(&mut untold.seen, true) && more {
+            let left = waiting.iter().filter(|w| !of(&up, w));
+            untold.threads.extend(left.map(|w| w.thread.clone()));
+        }
+        // One that has just been answered still waits for a moment, for nothing.
+        let asks = |w: &&Waits| w.known && w.ask.is_some() && !of(&up, w);
+        let (next, others): (Vec<_>, Vec<_>) =
+            waiting.iter().filter(asks).partition(|w| of(&gone, w));
+        let free = self.notes().saturating_sub(up.len() + next.len());
+        let others = others
+            .into_iter()
+            .filter(|w| untold.threads.contains(&w.thread));
+        let now: Vec<_> = next.into_iter().chain(others.take(free)).collect();
+        let news = now
+            .into_iter()
+            .map(|w| (w.thread.clone(), true))
+            .collect::<Vec<_>>();
+        for (id, _) in &news {
+            untold.threads.remove(id);
+        }
+        Review {
+            gone,
+            alerts: state.map_or_else(Vec::new, |s| self.alerts(s, computer, news)),
+            more: !untold.threads.is_empty(),
+        }
+    }
+
     /// What is known of a computer, on screen or not.
     fn state_of(&self, computer: &str) -> Option<&State> {
         match self.computer == computer && self.net.is_some() {
@@ -699,7 +834,9 @@ impl Core {
     /// The width of the screen in dp and how much larger than usual the phone's text is: what a
     /// notification has room for. Until this is said, none can be allowed from there.
     pub fn notes_have(&self, width: f32, scale: f32) {
-        lock(&self.inner).room = Room { width, scale };
+        let known = width.is_finite() && scale.is_finite();
+        let room = Room { width, scale };
+        lock(&self.inner).room = if known { room } else { Room::default() };
     }
 
     /// Of the notifications `keys` that a computer has up because it asks something (`Alert::key`),
@@ -711,17 +848,43 @@ impl Core {
         keys.into_iter().filter(|key| !holds(key)).collect()
     }
 
-    /// Where one more notification of a computer goes, that has so many up which ask something
-    /// (`asking`) and which say a turn `ended`.
-    pub fn place(&self, asking: u32, ended: u32, needs_you: bool) -> Place {
-        let computers = lock(&self.inner).computers.list.len().max(1);
-        let most = (ALL_NOTES / computers).clamp(1, NOTES);
-        match (asking + ended) as usize {
-            up if up < most => Place::Beside,
+    /// What is to change about the notifications of a computer: `up` are the keys of those that ask
+    /// something, `more` says that the one of `Place::More` is up. For when `Listener::waiting`
+    /// says so, and when the user has taken one away.
+    pub fn review(&self, computer: String, up: Vec<String>, more: bool) -> Review {
+        let mut me = lock(&self.inner);
+        let mut untold = me.untold.remove(&computer).unwrap_or_default();
+        let review = me.review(&computer, up, more, &mut untold);
+        if me.computers.get(&computer).is_some() {
+            me.untold.insert(computer, untold);
+        }
+        review
+    }
+
+    /// Where one more notification goes, about `thread_id` on a computer that has so many up which
+    /// ask something (`asking`) and which say a turn `ended`.
+    pub fn place(
+        &self,
+        computer: String,
+        thread_id: String,
+        asking: u32,
+        ended: u32,
+        needs_you: bool,
+    ) -> Place {
+        let mut me = lock(&self.inner);
+        let place = match (asking + ended) as usize {
+            up if up < me.notes() => Place::Beside,
             _ if ended > 0 => Place::Instead,
             _ if needs_you => Place::More,
             _ => Place::Nowhere,
+        };
+        let (thread, untold) = (ThreadId(thread_id), me.untold.entry(computer).or_default());
+        // `review` finds it a place.
+        match place {
+            Place::More => drop(untold.threads.insert(thread)),
+            _ => drop(untold.threads.remove(&thread)),
         }
+        place
     }
 
     /// Answer from a notification what an agent asks (`AlertAsk::id`), on whichever computer it is.
