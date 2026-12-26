@@ -143,6 +143,10 @@ Whoever may write to the repository can still:
 - create, edit and delete releases, mark one "latest", and replace the files of a published one;
 - push other branches, open pull requests, and run, cancel or re-run workflows.
 
+To remove a release or tag that you did not make (admin): look at it first (`gh release view TAG`),
+then `gh release delete TAG --yes`, `git push --delete origin TAG`, and `git tag -d TAG` where it was
+fetched.
+
 They cannot sign. Installed desktops, `install.ps1` and `install.sh` take only what is signed; a
 download by hand checks nothing. `gh attestation verify` (below) does. An old release that is marked
 "latest" is still signed, so a first install would take it.
