@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use bunshn_client::words::{UNFINISHED, describe, error_text, fmt_secs, one_line, shorten};
+use bunshn_client::words::{
+    UNFINISHED, describe, ended_verb, error_text, fmt_secs, one_line, shorten,
+};
 use bunshn_protocol::{
     ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
@@ -442,11 +444,7 @@ impl BunshnApp {
             }
             (status, Some(tl)) => result_line(tl, status == ThreadStatus::Working, |tool| {
                 let d = step(tool);
-                let verb = if tool.ok.is_none() {
-                    d.verb_run
-                } else {
-                    d.verb
-                };
+                let verb = tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
                 format!("{verb} {}", d.target)
             }),
             (_, None) => Default::default(),
@@ -699,11 +697,11 @@ impl BunshnApp {
                         13.,
                         if failed { pal.error_fg } else { pal.muted_fg },
                     ))
-                    .child(div().flex_none().child(if tool.ok.is_none() {
-                        d.verb_run
-                    } else {
-                        d.verb
-                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok))),
+                    )
                     .child(mono(d.target, 12.).min_w_0().truncate())
                     .into_any_element()
             }

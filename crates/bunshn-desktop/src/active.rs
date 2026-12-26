@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use bunshn_client::words::{describe, one_line, shorten};
+use bunshn_client::words::{describe, ended_verb, one_line, shorten};
 use bunshn_protocol::{ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Sizable as _,
@@ -282,11 +282,7 @@ impl BunshnApp {
                     let d = describe(&tool.name, &tool.summary, &tool.input_json, &root, &|id| {
                         self.thread_label(id)
                     });
-                    let verb = if tool.ok.is_none() {
-                        d.verb_run
-                    } else {
-                        d.verb
-                    };
+                    let verb = tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
                     format!("{verb} {}", d.target)
                 })
                 .0
