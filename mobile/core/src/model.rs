@@ -14,7 +14,7 @@ use bunshn_protocol::{
 use crate::Link;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
-use crate::strip::{Open, Reach};
+use crate::strip::{Open, Reach, Said};
 use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +70,8 @@ pub struct State {
     pub wanted: Option<Asked>,
     /// The requests whose answer is on its way.
     pub answering: HashSet<ApprovalId>,
+    /// What was said to requests whose answer did not arrive, and why, until they are read again.
+    pub unheard: HashMap<ApprovalId, (Said, String)>,
     /// The thread that was last given an answer, and when.
     pub answered: Option<(ThreadId, Instant)>,
 }
@@ -218,6 +220,7 @@ impl State {
         }
         if let Event::ApprovalResolved { approval_id, .. } = &e {
             self.answering.remove(approval_id);
+            self.unheard.remove(approval_id);
         }
         match e {
             Event::ProjectAdded(p) | Event::ProjectUpdated(p) => {

@@ -87,7 +87,7 @@ fun AskStrip(app: App, strip: Strip) {
 /** What a thread below the open one asks: all of it, to be answered here. */
 @Composable
 fun AskSheet(app: App, version: Int) {
-    // Its buttons come on by themselves, a moment after an answer.
+    // Its buttons come on by themselves, a moment after it came up.
     var moment by remember { mutableIntStateOf(0) }
     val sheet = remember(version, moment) { app.core.sheet() } ?: return
     LaunchedEffect(sheet) {
@@ -117,6 +117,7 @@ fun AskSheet(app: App, version: Int) {
         }, style = small)
         HorizontalDivider(Modifier.padding(vertical = 12.dp), color = colours.outlineVariant)
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), Arrangement.spacedBy(10.dp)) {
+            if (sheet.failed.isNotEmpty()) ErrorNote(sheet.failed)
             if (sheet.why.isNotEmpty() && sheet.over.isEmpty()) ErrorNote(sheet.why)
             if (ask == null) {
                 if (sheet.over.isEmpty()) Row(

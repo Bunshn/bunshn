@@ -444,6 +444,7 @@ impl BunshnApp {
         };
         div()
             .id(("waiting", key))
+            .debug_selector(|| format!("waiting-{}", t.id.0))
             .flex()
             .items_center()
             .gap(px(8.))

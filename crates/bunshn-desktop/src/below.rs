@@ -66,6 +66,8 @@ pub(crate) struct Open {
     say: Option<Entity<InputState>>,
     /// Its answer is on the way.
     sent: bool,
+    /// A click brought it up, and may have been the first of two.
+    clicked: bool,
     scroll: ScrollHandle,
 }
 
@@ -77,6 +79,7 @@ impl Open {
             tl: TimelineState::default(),
             say: None,
             sent: false,
+            clicked: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -86,7 +89,7 @@ impl Open {
         if !self.read.unread() {
             return;
         }
-        self.read.loaded(all);
+        self.read.loaded(all, Instant::now());
         if let Some(a) = self.read.ask.as_ref().filter(|_| self.tl.items.is_empty()) {
             self.tl.items = vec![Item::Approval(ApprovalItem::from(a.clone()))];
         }
@@ -267,6 +270,7 @@ impl BunshnApp {
                 asks.known = true;
                 if let Some(open) = open {
                     open.loaded(&timeline.approvals);
+                    Self::after_quiet(cx);
                 }
             }
             // The next event asks again.
@@ -340,10 +344,7 @@ impl BunshnApp {
 
     /// Read a request above the message box.
     pub(crate) fn show_ask(&mut self, asked: Asked, cx: &mut Context<Self>) {
-        self.read_ask(Reading::new(asked), cx);
-    }
-
-    fn read_ask(&mut self, read: Reading, cx: &mut Context<Self>) {
+        let read = Reading::new(asked, Instant::now());
         // An answer on its way may come back.
         let busy = self.below.open.as_ref().is_some_and(|o| o.sent);
         let Some(of) = self.selected.clone().filter(|_| !busy) else {
@@ -354,20 +355,38 @@ impl BunshnApp {
         }
         self.below.open = Some(Open::new(of, read));
         self.below_sync(cx);
+        Self::after_quiet(cx);
         cx.notify();
+    }
+
+    /// Draw again when the buttons come on.
+    fn after_quiet(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QUIET).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
+    /// The same, by a click.
+    fn click_ask(&mut self, asked: Asked, cx: &mut Context<Self>) {
+        self.show_ask(asked, cx);
+        if let Some(open) = &mut self.below.open {
+            open.clicked = true;
+        }
     }
 
     /// Read what waits longest below `id`: the open thread, or one of its sub-threads.
     pub(crate) fn show_first(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
         if let Some(asked) = self.asks_below(id).into_iter().next() {
-            self.show_ask(asked, cx);
+            self.click_ask(asked, cx);
         }
     }
 
     /// Read what a thread below the open one asks first.
     pub(crate) fn show_first_of(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
         let first = self.first_line(id).map(|l| l.id.clone());
-        self.show_ask((id.clone(), first), cx);
+        self.click_ask((id.clone(), first), cx);
     }
 
     /// What the card of a sub-thread says of the threads below it: who asks first, and how many
@@ -444,13 +463,13 @@ impl BunshnApp {
     /// now.
     pub(crate) fn may_answer(&self, id: &ApprovalId) -> bool {
         let now = Instant::now();
+        let last = self.below.answered.as_ref();
+        let soon = last.is_some_and(|(last, at)| last != id && now < *at + QUIET);
         let open = self.below.open.as_ref();
         if let Some(open) = open.filter(|o| o.read.id.as_ref() == Some(id)) {
-            return !open.sent && open.read.open(now).is_some();
+            return !soon && !open.sent && open.read.open(now).is_some();
         }
-        self.is_own(id)
-            || !(self.below.answered.as_ref())
-                .is_some_and(|(last, at)| last != id && now < *at + QUIET)
+        self.is_own(id) || !soon
     }
 
     /// The open thread asks it itself.
@@ -478,11 +497,7 @@ impl BunshnApp {
     fn note_answer(&mut self, id: &ApprovalId, cx: &mut Context<Self>) -> bool {
         if !self.is_own(id) {
             self.below.answered = Some((id.clone(), Instant::now()));
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(QUIET).await;
-                this.update(cx, |_, cx| cx.notify()).ok();
-            })
-            .detach();
+            Self::after_quiet(cx);
         }
         let open = self.below.open.as_mut();
         let open = open.filter(|o| o.read.id.as_ref() == Some(id));
@@ -508,12 +523,7 @@ impl BunshnApp {
                 self.below.open = None;
                 let mut line = self.asks_here().into_iter();
                 if let Some(next) = line.find(|(_, next)| next.as_ref() != Some(id)) {
-                    self.read_ask(Reading::next(next, Instant::now()), cx);
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(QUIET).await;
-                        this.update(cx, |_, cx| cx.notify()).ok();
-                    })
-                    .detach();
+                    self.show_ask(next, cx);
                 }
             }
             failed => {
@@ -728,6 +738,15 @@ impl BunshnApp {
         Some(
             div()
                 .id("ask-open")
+                .debug_selector(|| "ask-open".into())
+                // The second press of a double click on a row is not meant for what came up there.
+                .capture_any_mouse_down(cx.listener(|app, ev: &MouseDownEvent, _, cx| {
+                    let open = app.below.open.as_ref().filter(|o| o.clicked);
+                    let quiet = open.and_then(|o| o.read.quiet(Instant::now()));
+                    if ev.click_count > 1 && quiet.is_some() {
+                        cx.stop_propagation();
+                    }
+                }))
                 .flex()
                 .flex_col()
                 .max_h(px(max))
@@ -921,6 +940,33 @@ mod tests {
             self.app.update(cx, |app, cx| app.allow(ask(n), cx));
         }
 
+        /// Request `n` has just come up: a press answers nothing until it was there for a second.
+        fn rests(&mut self, n: u32, cx: &mut VisualTestContext) {
+            assert_eq!(self.read(cx), Some((ask(n), false)));
+            self.allow(n, cx);
+            assert!(self.serve(cx).is_empty());
+            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            assert_eq!(self.read(cx), Some((ask(n), true)));
+        }
+
+        fn click(
+            &self,
+            at: gpui_kit::Point<gpui_kit::Pixels>,
+            n: usize,
+            cx: &mut VisualTestContext,
+        ) {
+            cx.simulate_event(gpui_kit::MouseDownEvent {
+                position: at,
+                click_count: n,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui_kit::MouseUpEvent {
+                position: at,
+                click_count: n,
+                ..Default::default()
+            });
+        }
+
         fn draw(&self, cx: &mut VisualTestContext) {
             self.app.update(cx, |_, cx| cx.notify());
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -963,7 +1009,7 @@ mod tests {
         rig.allow(1, cx);
         rig.draw(cx);
         assert!(rig.serve(cx).is_empty());
-        assert_eq!(rig.read(cx), Some((ask(1), true)));
+        rig.rests(1, cx);
         rig.draw(cx);
 
         // A request that comes later does not take its place.
@@ -999,12 +1045,103 @@ mod tests {
         answers[0].reply.try_send(Ok(Response::Ok)).unwrap();
         rig.serve(cx);
         // The next one is there, and a second press answers nothing.
-        assert_eq!(rig.read(cx), Some((ask(2), false)));
-        rig.allow(2, cx);
-        assert!(rig.serve(cx).is_empty());
         rig.draw(cx);
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
-        assert_eq!(rig.read(cx), Some((ask(2), true)));
+        rig.rests(2, cx);
+        rig.end(cx);
+    }
+
+    /// However a request comes up, a press that was meant for something else does not answer it.
+    #[gpui_kit::test]
+    fn the_arrows_bring_up_nothing_to_press_yet(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.show_first(&id(1), cx));
+        rig.serve(cx);
+        rig.rests(1, cx);
+        for (back, n) in [(false, 2), (true, 1)] {
+            rig.app.update(cx, |app, cx| app.step_ask(back, cx));
+            rig.serve(cx);
+            rig.rests(n, cx);
+        }
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_shortcut_brings_up_nothing_to_press_yet(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        for n in [1, 2] {
+            rig.app
+                .update_in(cx, |app, window, cx| app.next_needing(window, cx));
+            rig.serve(cx);
+            rig.rests(n, cx);
+        }
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_notification_brings_up_nothing_to_press_yet(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update_in(cx, |app, window, cx| {
+            app.go_to_ask((id(4), Some(ask(2))), window, cx)
+        });
+        rig.serve(cx);
+        rig.rests(2, cx);
+        rig.end(cx);
+    }
+
+    /// An answer on a card holds back the request above the message box too.
+    #[gpui_kit::test]
+    fn an_answer_on_a_card_holds_the_strip_back(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.show_first(&id(1), cx));
+        rig.serve(cx);
+        rig.rests(1, cx);
+        rig.allow(2, cx);
+        let sent = rig.serve(cx);
+        assert_eq!(sent.len(), 1);
+        rig.held.extend(sent);
+        rig.rests(1, cx);
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_a_row_only_opens_it(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.draw(cx);
+        let row = cx.debug_bounds("waiting-t3").expect("a row").center();
+        rig.click(row, 1, cx);
+        rig.serve(cx);
+        rig.draw(cx);
+        assert_eq!(rig.read(cx), Some((ask(1), false)));
+        let card = cx.debug_bounds("ask-open").expect("the request");
+        assert!(card.contains(&row), "it is where the row was");
+        let step = |from, to, by: f32| {
+            let (from, to) = (f32::from(from), f32::from(to));
+            (0..((to - from) / by) as i32).map(move |n| from + by * (n as f32 + 0.5))
+        };
+        let spots: Vec<_> = step(card.top(), card.bottom(), 12.)
+            .flat_map(|y| step(card.left(), card.right(), 14.).map(move |x| (x, y)))
+            .map(|(x, y)| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y)))
+            .collect();
+        // Wherever its second press lands.
+        for at in &spots {
+            rig.click(*at, 2, cx);
+        }
+        assert!(rig.serve(cx).is_empty());
+        let open = rig.app.read_with(cx, |app, _| app.selected.clone());
+        assert_eq!(open, Some(id(1)));
+        rig.rests(1, cx);
+        // One of them is the button.
+        rig.draw(cx);
+        let sent = spots.iter().rev().find_map(|at| {
+            rig.click(*at, 1, cx);
+            rig.serve(cx).pop()
+        });
+        rig.held.extend([sent.expect("a press answers it now")]);
         rig.end(cx);
     }
 
@@ -1014,6 +1151,7 @@ mod tests {
         rig.serve(cx);
         rig.app.update(cx, |app, cx| app.show_first(&id(1), cx));
         rig.serve(cx);
+        rig.rests(1, cx);
         rig.draw(cx);
         let say = rig.app.read_with(cx, |app, _| {
             let open = app.below.open.as_ref().unwrap();
@@ -1074,7 +1212,7 @@ mod tests {
         // "Next".
         rig.app.update(cx, |app, cx| app.step_ask(false, cx));
         rig.serve(cx);
-        assert_eq!(rig.read(cx), Some((ask(2), true)));
+        rig.rests(2, cx);
         rig.end(cx);
     }
 

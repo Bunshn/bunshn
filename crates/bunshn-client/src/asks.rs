@@ -193,11 +193,12 @@ pub struct Reading {
     pub why: String,
     /// `ask` is what the server has, on this connection.
     fresh: bool,
-    quiet: Option<Instant>,
+    /// Its buttons are off until then: a press may still be meant for what was in their place.
+    quiet: Instant,
 }
 
 impl Reading {
-    pub fn new((thread, id): Asked) -> Self {
+    pub fn new((thread, id): Asked, now: Instant) -> Self {
         Self {
             thread,
             id,
@@ -205,21 +206,13 @@ impl Reading {
             over: None,
             why: String::new(),
             fresh: false,
-            quiet: None,
+            quiet: now + QUIET,
         }
     }
 
-    /// It comes up by itself, after an answer.
-    pub fn next(asked: Asked, now: Instant) -> Self {
-        Self {
-            quiet: Some(now + QUIET),
-            ..Self::new(asked)
-        }
-    }
-
-    /// How long its buttons still stay off for the answer before it.
+    /// How long its buttons still stay off.
     pub fn quiet(&self, now: Instant) -> Option<Duration> {
-        let left = self.quiet?.saturating_duration_since(now);
+        let left = self.quiet.saturating_duration_since(now);
         (!left.is_zero()).then_some(left)
     }
 
@@ -230,7 +223,7 @@ impl Reading {
     }
 
     /// All that its thread asks, from the server.
-    pub fn loaded(&mut self, all: &[Approval]) {
+    pub fn loaded(&mut self, all: &[Approval], now: Instant) {
         if self.over.is_some() {
             return;
         }
@@ -240,6 +233,9 @@ impl Reading {
         };
         match ask {
             Some(a) => {
+                if self.ask.as_ref() != Some(a) {
+                    self.quiet = now + QUIET;
+                }
                 self.id = Some(a.approval_id.clone());
                 self.ask = Some(a.clone());
                 self.fresh = true;
@@ -485,26 +481,34 @@ mod tests {
     #[test]
     fn nothing_is_answered_unread() {
         let now = Instant::now();
-        let mut r = Reading::next((id("t"), Some(ApprovalId(OLD.into()))), now);
+        let mut r = Reading::new((id("t"), Some(ApprovalId(OLD.into()))), now);
         let later = now + QUIET;
         assert!(r.open(later).is_none(), "not loaded");
-        r.loaded(&[ask(NEW), ask(OLD)]);
+        r.loaded(&[ask(NEW), ask(OLD)], now);
         assert!(r.open(now).is_none(), "a second press");
         assert_eq!(r.open(later).unwrap().approval_id.0, OLD);
         r.stale();
         assert!(r.open(later).is_none() && r.unread(), "no connection");
-        r.loaded(&[ask(NEW)]);
+        r.loaded(&[ask(OLD)], later);
+        assert!(r.open(later).is_some(), "the same as before");
+        let mut other = ask(OLD);
+        other.input_summary = "something else".into();
+        r.loaded(&[other], later);
+        assert!(r.open(later).is_none(), "it says something else now");
+        r.loaded(&[ask(NEW)], later);
         assert_eq!(r.over, Some(Over::Moot), "never the next one instead");
-        let mut first = Reading::new((id("t"), None));
-        first.loaded(&[ask(NEW), ask(OLD)]);
-        assert_eq!(first.open(now).unwrap().approval_id.0, OLD);
+        let mut first = Reading::new((id("t"), None), now);
+        // It took a while.
+        first.loaded(&[ask(NEW), ask(OLD)], later);
+        assert!(first.open(later).is_none(), "it has just come up");
+        assert_eq!(first.open(later + QUIET).unwrap().approval_id.0, OLD);
     }
 
     #[test]
     fn it_says_what_became_of_it_elsewhere() {
         let read = || {
-            let mut r = Reading::new((id("t"), None));
-            r.loaded(&[ask(OLD)]);
+            let mut r = Reading::new((id("t"), None), Instant::now());
+            r.loaded(&[ask(OLD)], Instant::now());
             r
         };
         let after = |events: &[Event]| {

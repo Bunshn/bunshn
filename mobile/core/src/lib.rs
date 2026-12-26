@@ -2016,10 +2016,11 @@ mod tests {
     use crate::computers::tests::{folder, pairing};
     use crate::model::tests::{msg, project, thread, tid};
     use crate::strip::{Reach, Sheet};
-    use bunshn_client::asks::Reading;
+    use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
         ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
     };
+    use std::time::Instant;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
@@ -4532,14 +4533,26 @@ mod tests {
             self.core.sheet().unwrap()
         }
 
+        /// Request `id` has just come up: a press answers nothing until it was there for a second.
+        fn rests(&self, id: &str) {
+            let sheet = self.sheet();
+            assert!(sheet.loaded && !sheet.live && sheet.quiet > 0);
+            assert_eq!(sheet.id, id);
+            self.core.answer(id.into(), Answer::Once);
+            assert_eq!(self.asked().0, []);
+            self.rest();
+            assert!(self.sheet().live);
+        }
+
         /// The buttons of the sheet are on again.
         fn rest(&self) {
             let mut me = lock(&self.core.inner);
             let open = me.state.reading.as_mut().unwrap();
             let read = &open.read;
-            let mut rested = Reading::new((read.thread.clone(), read.id.clone()));
+            let then = Instant::now().checked_sub(asks::QUIET).unwrap();
+            let mut rested = Reading::new((read.thread.clone(), read.id.clone()), then);
             if let Some(a) = &read.ask {
-                rested.loaded(std::slice::from_ref(a));
+                rested.loaded(std::slice::from_ref(a), then);
             }
             open.read = rested;
         }
@@ -4587,8 +4600,8 @@ mod tests {
         assert_eq!(asked, [read]);
         let all = page(vec![wants_of("emu", "1", "adb install app.apk")]);
         phone.hear(NetMsg::Response(id, Ok(all)));
+        phone.rests("1");
         let sheet = phone.sheet();
-        assert!(sheet.live);
         assert_eq!(
             (sheet.at, sheet.count, sheet.next),
             (1, 3, vec!["desk".to_owned()])
@@ -4616,16 +4629,12 @@ mod tests {
         let core = &phone.core;
         core.show_ask(None);
         phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
         core.answer("1".into(), Answer::Once);
         let id = phone.asked().1;
         let all = [("2", "make"), ("3", "make all")].map(|(id, c)| wants_of("desk", id, c));
         phone.hear(NetMsg::Response(id, Ok(page(all.to_vec()))));
-        let sheet = phone.sheet();
-        assert!(sheet.loaded && !sheet.live && sheet.quiet > 0);
-        core.answer("2".into(), Answer::Once);
-        assert_eq!(phone.asked().0, []);
-        phone.rest();
-        assert!(phone.sheet().live);
+        phone.rests("2");
         core.answer("2".into(), Answer::Once);
         assert_eq!(phone.asked().0.len(), 2);
 
@@ -4638,6 +4647,43 @@ mod tests {
         lock(&phone.core.inner).state.answered = None;
         phone.core.answer("3".into(), Answer::Once);
         assert_eq!(phone.asked().0.len(), 1);
+    }
+
+    #[test]
+    fn the_arrows_bring_up_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+        let desk = [("2", "make"), ("3", "make all")];
+        core.next_ask(false);
+        phone.say("desk", &desk);
+        phone.rests("2");
+        core.next_ask(true);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+    }
+
+    #[test]
+    fn the_strip_brings_up_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        for _ in 0..2 {
+            core.show_ask(None);
+            phone.say("emu", &[("1", "adb install")]);
+            phone.rests("1");
+            // Closed, and opened again.
+            core.close_ask();
+        }
+    }
+
+    #[test]
+    fn a_notification_brings_up_nothing_to_press_yet() {
+        let phone = deep();
+        phone.core.open_ask("emu".into(), "1".into());
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
     }
 
     #[test]
@@ -4676,12 +4722,27 @@ mod tests {
         let core = &phone.core;
         core.show_ask(None);
         phone.say("emu", &[("1", "adb install")]);
+        phone.rest();
         core.deny("1".into(), " use the other one ".into());
         // The first of two requests: what the next one says is asked for too.
-        let id = phone.asked().1 - 1;
+        let read = phone.asked().1;
+        let desk = [("2", "make"), ("3", "make all")].map(|(id, c)| wants_of("desk", id, c));
+        phone.hear(NetMsg::Response(read, Ok(page(desk.to_vec()))));
+        phone.rest();
         let (code, message) = (ErrorCode::Internal, "disk full".to_owned());
-        phone.hear(NetMsg::Response(id, Err(ProtoError { code, message })));
+        phone.hear(NetMsg::Response(
+            read - 1,
+            Err(ProtoError { code, message }),
+        ));
+        // The next one is read by now: it stays as it is, and says so.
         let sheet = phone.sheet();
+        assert_eq!((&*sheet.id, &*sheet.why, sheet.at), ("2", "", 2));
+        assert!(sheet.live && sheet.failed.contains("emu"));
+        assert!(sheet.failed.ends_with("disk full"));
+        // The words are with the request they were for.
+        core.next_ask(true);
+        let sheet = phone.sheet();
+        assert_eq!(sheet.failed, "");
         assert_eq!((&*sheet.id, &*sheet.why), ("1", "disk full"));
         assert_eq!(sheet.typed, ["use the other one"]);
         assert!(!sheet.live, "it is loaded again first");
@@ -4691,6 +4752,10 @@ mod tests {
         // The same with the connection. Then it turns out that it was answered after all.
         phone.asked();
         phone.hear(gone());
+        let sheet = phone.sheet();
+        assert_eq!(sheet.id, "2");
+        assert!(!sheet.live && sheet.failed.contains("connection"));
+        core.next_ask(true);
         let sheet = phone.sheet();
         assert_eq!(sheet.id, "1");
         assert!(!sheet.live && sheet.why.contains("connection"));

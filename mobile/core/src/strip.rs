@@ -41,6 +41,8 @@ pub struct Sheet {
     pub over: String,
     /// Why the answer to it did not arrive, or it did not load.
     pub why: String,
+    /// The answer to another request did not arrive, "" if none failed.
+    pub failed: String,
     /// What was picked and typed for the answer that did not arrive.
     pub picked: Vec<Vec<String>>,
     pub typed: Vec<String>,
@@ -74,6 +76,8 @@ pub struct Said {
 pub struct Open {
     pub read: Reading,
     said: Said,
+    /// The answer to another one did not arrive.
+    failed: String,
     /// The computer is asked what it says, on this connection.
     sent: bool,
 }
@@ -83,6 +87,7 @@ impl From<Reading> for Open {
         Open {
             read,
             said: Said::default(),
+            failed: String::new(),
             sent: false,
         }
     }
@@ -192,6 +197,7 @@ impl State {
             quiet: r.quiet(now).map_or(0, |left| left.as_millis() as u32 + 1),
             over: r.over.map_or("", |o| o.words()).to_owned(),
             why: r.why.clone(),
+            failed: open.failed.clone(),
             picked: open.said.picked.clone(),
             typed: open.said.typed.clone(),
             at: at.map_or(0, |at| at as u32 + 1),
@@ -234,16 +240,34 @@ impl State {
         if !self.is_open(&top) {
             self.show(MessageTo::Thread(top.clone()));
         }
-        self.reading = (top != thread).then(|| Reading::new((thread, id)).into());
+        self.reading = None;
+        if top != thread {
+            self.read_ask((thread, id), Instant::now());
+        }
+    }
+
+    /// Bring a request up in the sheet, with what was said to it if that did not arrive.
+    fn read_ask(&mut self, asked: Asked, now: Instant) {
+        let kept = asked.1.as_ref().and_then(|id| self.unheard.remove(id));
+        let mut open = Open::from(Reading::new(asked, now));
+        if let Some((said, why)) = kept {
+            open.said = said;
+            open.read.why = why;
+        }
+        self.reading = Some(open);
     }
 
     /// The sheet's request is answered: the next one comes up, if there is one.
     fn advance(&mut self, now: Instant) {
         let next = self.open_line().into_iter().next();
-        self.reading = next.map(|asked| Reading::next(asked, now).into());
+        self.reading = None;
+        if let Some(asked) = next {
+            self.read_ask(asked, now);
+        }
     }
 
-    /// An answer did not arrive: its request comes back as it was, where it can be seen.
+    /// An answer did not arrive: its request comes back as it was, where it can be seen. It does not
+    /// take the place of another one that is read by now, which only says so.
     pub fn put_back(&mut self, asked: Asked, said: Said, why: &str) {
         if let Some(id) = &asked.1 {
             self.answering.remove(id);
@@ -260,13 +284,17 @@ impl State {
             }
             return;
         }
-        let mut read = Reading::next(asked, Instant::now());
-        read.why = why.to_owned();
-        self.reading = Some(Open {
-            read,
-            said,
-            sent: false,
-        });
+        if let Some(id) = &asked.1 {
+            self.unheard.insert(id.clone(), (said, why.to_owned()));
+        }
+        let who = self.thread(&asked.0).map_or(String::new(), name);
+        match &mut self.reading {
+            Some(open) if open.read.id != asked.1 => {
+                open.failed =
+                    format!("Your answer to \u{201c}{who}\u{201d} may not have arrived. {why}");
+            }
+            _ => self.read_ask(asked, Instant::now()),
+        }
     }
 }
 
@@ -294,7 +322,9 @@ impl Inner {
             return;
         }
         match reply {
-            Ok(Response::TimelinePage { timeline, .. }) => open.read.loaded(&timeline.approvals),
+            Ok(Response::TimelinePage { timeline, .. }) => {
+                open.read.loaded(&timeline.approvals, Instant::now())
+            }
             Err(e) if e.code == ErrorCode::NotFound => open.read.moot(),
             Err(e) => open.read.why = e.message,
             Ok(_) => open.read.why = "Unexpected answer".to_owned(),
@@ -383,7 +413,10 @@ impl Core {
             Some(id) => me.state.line(&ThreadId(id)),
             None => me.state.open_line(),
         };
-        me.state.reading = line.into_iter().next().map(|a| Reading::new(a).into());
+        me.state.reading = None;
+        if let Some(asked) = line.into_iter().next() {
+            me.state.read_ask(asked, Instant::now());
+        }
         me.read();
         drop(me);
         self.listener.changed();
@@ -403,7 +436,7 @@ impl Core {
             (at, false) => Some(at),
         };
         if let Some(asked) = to.and_then(|to| line.get(to)) {
-            me.state.reading = Some(Reading::new(asked.clone()).into());
+            me.state.read_ask(asked.clone(), Instant::now());
             me.read();
         }
         drop(me);
