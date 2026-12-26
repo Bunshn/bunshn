@@ -34,7 +34,7 @@ jobs:
       # No build cache: it would push the Windows and Linux ones out of GitHub's 10 GB.
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       # Each step runs even if one before it failed, so that one run shows all there is to mend.
-      # They take about 8 minutes.
+      # The tests take about 8 minutes.
       - if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: cargo test --workspace --locked --no-fail-fast
