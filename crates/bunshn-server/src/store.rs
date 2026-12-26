@@ -12,13 +12,13 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
-    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
-    Usage, Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
+    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH,
+    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
+    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
+    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -69,6 +69,11 @@ pub struct Store {
     held_projects: std::collections::HashSet<ProjectId>,
 }
 
+/// What the prompt after a compaction begins with.
+const READ_BACK: &str = "Note: your context was compacted. Bunshn still has this whole thread: \
+                         read_thread without a thread_id reads its earlier messages, with tools: \
+                         true also what the tools gave back, and search_threads finds a place in it.";
+
 /// What a provider adapter needs to run a turn.
 #[derive(Debug, Clone)]
 pub struct ThreadCtx {
@@ -85,6 +90,8 @@ pub struct ThreadCtx {
     pub folders: Vec<String>,
     /// The provider's own session id, once the first turn has started.
     pub session_id: Option<String>,
+    /// The folder that session is in; not `cwd` when the thread has moved since.
+    pub session_dir: String,
     /// The prompt as the user wrote it, without what the server puts before it: only the files it
     /// names go along as images.
     pub asked: String,
@@ -298,6 +305,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
+    // The folder `session_id` is in; NULL is the thread's own.
+    ("threads", "session_dir", "TEXT"),
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
     // `Project.folders` as a JSON list.
@@ -1322,6 +1331,8 @@ impl Store {
             | Request::TerminalInput { .. }
             | Request::ResizeTerminal { .. }
             | Request::CloseTerminal { .. }
+            | Request::WatchTerminal { .. }
+            | Request::Follow { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
@@ -2154,7 +2165,8 @@ impl Store {
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
                         t.pinned_at, t.tools, t.handoff, p.path,
-                        t.session_id, t.rewind_note, p.folders
+                        t.session_id, t.rewind_note, p.folders,
+                        t.session_dir
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
@@ -2173,14 +2185,14 @@ impl Store {
                                 .to_string_lossy()
                                 .into_owned()
                         });
+                    let cwd = match &thread.workspace {
+                        Workspace::Worktree { path, .. } | Workspace::Folder { path } => path,
+                        Workspace::Main => &project_path,
+                    };
                     Ok(ThreadCtx {
                         parent_attachments,
-                        cwd: match &thread.workspace {
-                            Workspace::Worktree { path, .. } | Workspace::Folder { path } => {
-                                path.clone()
-                            }
-                            Workspace::Main => project_path.clone(),
-                        },
+                        session_dir: r.get::<_, Option<_>>(30)?.unwrap_or_else(|| cwd.clone()),
+                        cwd: cwd.clone(),
                         attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
                             .into_owned(),
@@ -2218,7 +2230,7 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
-        let ctx = self.ctx(thread_id)?;
+        let mut ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
         }
@@ -2235,6 +2247,10 @@ impl Store {
         }
         if ctx.session_id.is_none() {
             self.no_session(&ctx)?;
+        } else if ctx.thread.handoff.is_none() && self.compacted(&ctx)? {
+            let notes = ctx.rewind_note.take().into_iter();
+            let notes = notes.chain([READ_BACK.to_owned()]);
+            ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
@@ -2273,6 +2289,18 @@ impl Store {
         let mut fresh = self.ctx(thread_id)?;
         fresh.rewind_note = ctx.rewind_note;
         Ok((fresh, turn_id))
+    }
+
+    /// The harness has compacted the conversation since the last prompt, and the agent can look
+    /// up what it lost. Grok does not say when it does.
+    fn compacted(&mut self, ctx: &ThreadCtx) -> Result<bool, ProtoError> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM messages
+                       WHERE thread_id = ?1 AND role = 2 AND text = ?2 AND id >
+                         (SELECT COALESCE(MAX(id), 0) FROM messages
+                          WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?3))";
+        let since = params![ctx.thread.id.0, COMPACTED, STEERED];
+        let since = self.db.query_row(sql, since, |r| r.get::<_, bool>(0));
+        Ok(since.map_err(internal)? && self.mcp_server(&ctx.thread).is_some())
     }
 
     /// The running turn took `text`, a message of the user's.
@@ -3048,11 +3076,13 @@ impl Store {
     }
 
     /// Move an Idle thread without turns into a worktree (`Some`), or back to the main checkout
-    /// (`None`, which also drops the provider session since it was tied to the old directory).
+    /// (`None`). There it keeps its provider session, which its harness takes along at the next
+    /// turn at the latest; `followed` says that it already has.
     pub fn set_workspace(
         &mut self,
         thread_id: &ThreadId,
         worktree: Option<(&str, &str)>,
+        followed: bool,
     ) -> Result<Thread, ProtoError> {
         let ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
@@ -3068,10 +3098,12 @@ impl Store {
                 ));
             }
         }
+        let keep = worktree.is_none() && ctx.session_id.is_some();
         let pending = match worktree {
-            None => self.moved(&ctx)?,
-            Some(_) => None,
+            None if !keep => self.moved(&ctx)?,
+            _ => None,
         };
+        let whole = keep && ctx.thread.handoff.is_none();
         self.mutate(|tx, events| {
             if let Some(p) = &pending {
                 p.write(tx, thread_id).map_err(internal)?;
@@ -3080,15 +3112,37 @@ impl Store {
             tx.execute(
                 "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
                                     switched = 0,
-                                    session_id = NULL, timers = NULL WHERE id = ?1",
-                params![thread_id.0, path, branch],
+                                    session_id = iif(?4, session_id, NULL),
+                                    timers = iif(?4, timers, NULL), session_dir = ?5
+                 WHERE id = ?1",
+                params![
+                    thread_id.0,
+                    path,
+                    branch,
+                    keep,
+                    keep.then_some(&ctx.session_dir)
+                ],
             )
             .map_err(internal)?;
+            if whole {
+                let now = format!("Note: this thread now works in {}.", ctx.project_path);
+                let note = ctx.rewind_note.iter().cloned().chain([now]);
+                let note = note.collect::<Vec<_>>().join("\n");
+                tx.execute(
+                    "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+                    params![thread_id.0, note],
+                )
+                .map_err(internal)?;
+            }
             if worktree.is_none() {
+                let mut text = "Worktree removed; continuing in the main checkout".to_owned();
+                if whole && followed {
+                    text += &format!(". {} keeps its whole session", ctx.thread.provider.agent());
+                }
                 let note = Event::MessageAppended {
                     thread_id: thread_id.clone(),
                     role: Role::System,
-                    text: "Worktree removed; continuing in the main checkout".to_owned(),
+                    text,
                     message_id: None,
                 };
                 record(tx, events, note)?;
@@ -3189,7 +3243,13 @@ impl Store {
         })
     }
 
-    pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
+    /// The thread's session is `session_id`, open in the folder `dir`.
+    pub fn set_session_id(
+        &mut self,
+        thread_id: &ThreadId,
+        session_id: &str,
+        dir: &str,
+    ) -> Result<()> {
         // Listing its agents or models can start a session before any prompt does.
         if let Ok(ctx) = self.ctx(thread_id)
             && ctx.session_id.is_none()
@@ -3198,8 +3258,8 @@ impl Store {
             eprintln!("handoff: {}", e.message);
         }
         self.db.execute(
-            "UPDATE threads SET session_id = ?2 WHERE id = ?1",
-            params![thread_id.0, session_id],
+            "UPDATE threads SET session_id = ?2, session_dir = ?3 WHERE id = ?1",
+            params![thread_id.0, session_id, dir],
         )?;
         Ok(())
     }
@@ -4008,20 +4068,30 @@ impl Store {
         Ok(n)
     }
 
+    /// The message that started the latest turn of a thread.
+    pub fn last_prompt(&self, thread_id: &ThreadId) -> Result<Option<i64>, ProtoError> {
+        let last = "SELECT MAX(id) FROM messages
+                    WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?2";
+        (self.db)
+            .query_row(last, params![thread_id.0, STEERED], |r| r.get(0))
+            .map_err(internal)
+    }
+
     /// The last `n` messages of a thread.
     pub fn recent_messages(
         &self,
         thread_id: &ThreadId,
+        before: i64,
         n: usize,
     ) -> Result<Vec<Message>, ProtoError> {
         let mut last: Vec<Message> = self
             .db
             .prepare(
                 "SELECT id, role, text, created_at, message_id FROM messages
-                 WHERE thread_id = ?1 ORDER BY id DESC LIMIT ?2",
+                 WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
             )
             .and_then(|mut s| {
-                s.query_map(params![thread_id.0, n as i64], |r| {
+                s.query_map(params![thread_id.0, before, n as i64], |r| {
                     message_row(r, thread_id)
                 })?
                 .collect()
@@ -5036,7 +5106,7 @@ mod tests {
             .unwrap();
         }
         let texts = |n| -> Vec<String> {
-            s.recent_messages(&t, n)
+            s.recent_messages(&t, i64::MAX, n)
                 .unwrap()
                 .into_iter()
                 .map(|m| m.text)

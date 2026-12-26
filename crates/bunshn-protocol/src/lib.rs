@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -300,9 +300,10 @@ impl Thread {
 pub enum AgentAccess {
     /// No Bunshn tools.
     Off,
-    /// Its own descendants: spawn children, message, interrupt and wait on them.
+    /// Its own descendants: spawn children, message, interrupt and wait on them. It may also read
+    /// the other threads of its project.
     Tree,
-    /// Any thread in its project.
+    /// Any thread in its project; of a thread without one, as [`Self::Tree`].
     Project,
     /// Any thread in any project, and children in other projects.
     All,
@@ -507,7 +508,7 @@ pub struct Snapshot {
     pub automations: Vec<Automation>,
     /// Every thread's queued prompts, oldest first.
     pub queued: Vec<QueuedPrompt>,
-    /// Every stash there is, oldest first (appended, v17).
+    /// Every stash there is, oldest first (appended, v18).
     pub stashes: Vec<Stash>,
 }
 
@@ -694,6 +695,15 @@ pub enum RunOp {
     Stop,
     /// Take one that has ended off the list.
     Remove,
+    /// As `Open`, to read only: the terminal keeps its size (appended, v17).
+    Watch,
+}
+
+/// A terminal of a thread: its shell, or that of one of its agent's commands (`Run::id`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalOf {
+    pub thread_id: ThreadId,
+    pub run: Option<u64>,
 }
 
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
@@ -1534,7 +1544,22 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
-    // Branches and stashes (appended together, v17).
+    /// Which live events this connection wants from now on; each one replaces the one before. Of
+    /// `threads`: streamed text and reasoning, and `RunChanged` and `RunRemoved`. Of `terminals`:
+    /// their output. Everything else still comes. Until its first `Follow`, a connection gets all.
+    /// Responds `Ok` (appended, v17).
+    Follow {
+        threads: Vec<ThreadId>,
+        terminals: Vec<TerminalOf>,
+    },
+    /// Read the thread's terminal as it is: this neither starts nor resizes it. A client that
+    /// watches must not answer what programs ask their terminal. Responds `RunOpened`, or
+    /// `BadRequest` when none is open; `TerminalOutput` goes on from there, for a connection that
+    /// follows it (appended, v17).
+    WatchTerminal {
+        thread_id: ThreadId,
+    },
+    // Branches and stashes (appended together, v18).
     /// The branches the thread's checkout can switch to, and how far it is from its remote and
     /// its base, as of the last fetch. Responds `BranchList`.
     ListBranchesDetailed {
@@ -1864,6 +1889,7 @@ impl Request {
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
             | Request::CloseTerminal { thread_id, .. }
+            | Request::WatchTerminal { thread_id }
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
@@ -1952,6 +1978,7 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::Follow { .. }
             | Request::ListClients => None,
         }
     }
@@ -2071,7 +2098,7 @@ pub enum Response {
     Paths(Vec<String>),
     /// (appended, v16)
     Handoff(Handoff),
-    /// Appended, v17, as `Sync`.
+    /// Appended, v18, as `Sync`.
     BranchList(BranchList),
     Sync(SyncOutcome),
 }
@@ -2386,7 +2413,7 @@ pub enum Event {
         thread_id: ThreadId,
         handoff: HandedOver,
     },
-    /// All stashes of a project now, oldest first (appended, v17).
+    /// All stashes of a project now, oldest first (appended, v18).
     StashesChanged {
         project_id: ProjectId,
         stashes: Vec<Stash>,

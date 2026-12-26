@@ -116,9 +116,8 @@ struct Live {
     /// Its columns and rows.
     size: (u16, u16),
     screen: Screen,
-    /// Somebody has opened it.
-    /// shortcut: from then on every client gets what it writes, until it ends; when that costs a
-    /// phone too much, let clients say that they have closed it.
+    /// Somebody has opened it: from then on every client gets what it writes, until it ends, but
+    /// for those that `Request::Follow` other things.
     watched: bool,
     /// It is off the list; clients hear no more of it.
     removed: bool,
@@ -573,11 +572,13 @@ impl Runs {
                 }
                 self.drop_from_lists(&entry);
             }
-            RunOp::Open { cols, rows } => {
+            RunOp::Open { .. } | RunOp::Watch => {
                 let mut l = lock(&entry.live);
                 l.watched = true;
                 let was = l.size;
-                l.resize(cols, rows);
+                if let RunOp::Open { cols, rows } = op {
+                    l.resize(cols, rows);
+                }
                 return Ok(Response::RunOpened {
                     scrollback: l.out.bytes(),
                     end: l.out.end,
@@ -627,7 +628,9 @@ impl Runs {
 
 impl Live {
     fn resize(&mut self, cols: u16, rows: u16) {
-        let Some(pty) = &self.pty else { return };
+        let Some(pty) = &mut self.pty else {
+            return;
+        };
         let size = terminal::size(cols, rows);
         if pty.resize(size).is_ok()
             && let Screen::Live(s) = &mut self.screen

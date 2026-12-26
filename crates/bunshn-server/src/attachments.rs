@@ -352,6 +352,21 @@ pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Adopt
     }
 }
 
+/// The thread whose attached file `path` is, if it is one that this module keeps.
+pub fn owner(data_dir: &Path, path: &Path) -> Option<ThreadId> {
+    let parts: Vec<_> = path
+        .strip_prefix(root(data_dir))
+        .ok()?
+        .components()
+        .collect();
+    let plain = parts.iter().all(|c| matches!(c, Component::Normal(_)));
+    let name = |i: usize| parts.get(i).and_then(|c| c.as_os_str().to_str());
+    let kept = plain && parts.len() == 3 && name(1).is_some_and(is_id);
+    // A link could lead anywhere.
+    let file = || path.symlink_metadata().is_ok_and(|m| m.is_file());
+    (kept && file()).then(|| ThreadId(name(0).unwrap_or_default().to_owned()))
+}
+
 /// The paths a message names already (one that is edited and sent again), as `thread`'s: a fork
 /// gets its own copy of its parent's files, which its agent may not read.
 pub fn bring(data_dir: &Path, thread: &ThreadId, paths: &[&str]) -> Result<Vec<String>, String> {

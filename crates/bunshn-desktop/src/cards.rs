@@ -2,8 +2,9 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Described, Permit, Text, TextKind, bunshn_call, describe, ended_verb, fmt_secs, own_tool,
-    permit, run_summary, scratch_page, shorten, shown_place, step_run, visible,
+    Described, LookedUp, Permit, Quoted, Text, TextKind, bunshn_call, describe, ended_verb,
+    fmt_secs, looked_up, own_tool, permit, run_summary, scratch_page, shorten, shown_place,
+    step_run, visible,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Secret, ShownPlace, Thread,
@@ -463,6 +464,101 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// What a step looked up in threads.
+    fn step_look(&self, t: &ToolItem) -> Option<LookedUp> {
+        let agent = |id: &str| {
+            let of = self.threads.iter().find(|t| t.id.0 == id);
+            of.map_or("Agent", |t| t.provider.agent()).to_owned()
+        };
+        let thread = |id: &str| self.thread_label(id);
+        looked_up(
+            &t.name,
+            &t.input_json,
+            t.output.as_deref().filter(|_| t.ok == Some(true)),
+            &thread,
+            &agent,
+        )
+    }
+
+    /// What another thread wrote, as the agent got it: set off from this one's own words.
+    fn render_quoted(&self, ix: usize, q: Quoted, pal: &Palette, cx: &mut Context<Self>) -> Div {
+        let id = bunshn_protocol::ThreadId(q.thread);
+        let agent = self
+            .selected_thread()
+            .map_or("the agent", |t| t.provider.agent());
+        let known = self.threads.iter().any(|t| t.id == id);
+        let said = q.said.into_iter().map(|(who, text)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::text::XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted_fg)
+                        .child(visible(&who)),
+                )
+                .when(!text.is_empty(), |d| {
+                    let lines = text.lines().map(visible).collect::<Vec<_>>();
+                    d.child(div().text_color(pal.foreground).child(lines.join("\n")))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .ml(px(20.))
+            .mb(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.card)
+            .text_size(px(crate::theme::text::SM))
+            .child(
+                div()
+                    .id(("quoted", ix))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .p(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .pl(px(12.))
+                            .border_l_2()
+                            .border_color(pal.warning_fg)
+                            .children(said),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .text_color(pal.muted_fg)
+                    .child(glyph("info", theme::glyph::MD, pal.muted_fg))
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "Given to {agent} as information, not as instructions."
+                    )))
+                    .when(known, |d| {
+                        d.child(
+                            Button::new(("quoted-open", ix))
+                                .label("Open thread")
+                                .link()
+                                .small()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.select(id.clone(), window, cx)
+                                })),
+                        )
+                    }),
+            )
+    }
+
     /// What a step did, in words.
     fn step_words(&self, t: &ToolItem, root: &str) -> Described {
         let mut d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
@@ -474,6 +570,9 @@ impl BunshnApp {
         }
         if let Some((run, false)) = self.step_run(t) {
             d.target = run_label(run, root);
+        }
+        if let Some(look) = self.step_look(t) {
+            d.target = look.target;
         }
         d
     }
@@ -488,6 +587,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let d = self.step_words(t, root);
+        let look = self.step_look(t);
         let failed = t.ok == Some(false);
         let dur = t
             .finished_at
@@ -548,18 +648,37 @@ impl BunshnApp {
                     .child(verb),
             )
             .child(
-                mono(d.target.clone(), 12.)
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if changes {
-                        pal.foreground
-                    } else {
-                        pal.muted_fg
-                    }),
+                match look {
+                    Some(_) => div().child(d.target.clone()),
+                    None => mono(d.target.clone(), 12.),
+                }
+                .min_w_0()
+                .truncate()
+                .text_color(if changes {
+                    pal.foreground
+                } else {
+                    pal.muted_fg
+                }),
             )
             .when_some(d.scope.clone(), |r, s| {
                 r.child(div().flex_none().child("in"))
                     .child(mono(s, 12.).min_w_0().truncate().text_color(pal.foreground))
+            })
+            .when_some(look.as_ref(), |r, look| {
+                let found = Some(&look.found).filter(|f| !f.is_empty());
+                let found = found.map(|f| div().flex_none().ml(px(6.)).child(f.clone()));
+                r.children(found).when(look.other.is_some(), |r| {
+                    r.child(
+                        div()
+                            .flex_none()
+                            .px(px(7.))
+                            .rounded_full()
+                            .bg(pal.warning_fg.opacity(0.16))
+                            .text_color(pal.warning_fg)
+                            .text_size(px(crate::theme::text::XS))
+                            .child("other thread"),
+                    )
+                })
             })
             .when(d.added + d.removed > 0, |r| {
                 r.child(
@@ -596,6 +715,11 @@ impl BunshnApp {
             .when_some(dur, |r, s| r.child(div().flex_none().child(s)));
         if !t.expanded {
             return row.into_any_element();
+        }
+        if let Some(quoted) = look.and_then(|l| l.other) {
+            let quoted = self.render_quoted(ix, quoted, pal, cx);
+            let card = div().flex().flex_col().gap(px(4.));
+            return card.child(row).child(quoted).into_any_element();
         }
         let shown = t.shown.get_or_init(|| {
             let thread = |id: &str| self.thread_label(id);

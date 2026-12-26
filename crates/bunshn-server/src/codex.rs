@@ -307,6 +307,7 @@ impl CodexAdapter {
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
         // Open already: nothing to work out, or to ask Codex for.
         if let Some(id) = &ctx.session_id
+            && ctx.session_dir == ctx.cwd
             && lock(&proc.loaded).contains(id)
         {
             return Ok(id.clone());
@@ -365,14 +366,14 @@ impl CodexAdapter {
             r["excludeTurns"] = json!(true);
             match proc.rpc.request("thread/resume", r).await {
                 Ok(_) => {
-                    lock(&proc.loaded).insert(id.clone());
+                    self.opened(proc, ctx, id);
                     return Ok(id.clone());
                 }
                 Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
                 // Codex no longer has the thread: start over.
                 Err(e) => {
                     eprintln!("codex: resume {id} failed ({e}); starting a new thread");
-                    lock(&self.0.store).lost_session(&ctx.thread.id);
+                    lock(&self.0.store).lost_session(ctx);
                 }
             }
         }
@@ -385,11 +386,15 @@ impl CodexAdapter {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))?
             .to_owned();
-        lock(&proc.loaded).insert(id.clone());
-        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &id) {
+        self.opened(proc, ctx, &id);
+        Ok(id)
+    }
+
+    fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str) {
+        lock(&proc.loaded).insert(id.to_owned());
+        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, id, &ctx.cwd) {
             eprintln!("codex: failed to store thread id: {e}");
         }
-        Ok(id)
     }
 
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
@@ -1466,6 +1471,14 @@ impl ProviderAdapter for CodexAdapter {
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
         lock(&self.0.approvals).contains_key(approval_id)
+    }
+
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        let opened = async {
+            let proc = self.ensure_proc().await?;
+            self.open_thread(&proc, ctx).await.map(drop)
+        };
+        crate::provider::start(|| false, opened).await
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {

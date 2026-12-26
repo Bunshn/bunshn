@@ -8,11 +8,12 @@ use bunshn_protocol::{
     TurnInfo, Workspace,
 };
 
+use crate::attach::{self, Attached};
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
-use crate::{Hold, Inner, Status, key, now_ms};
+use crate::{Hold, Inner, Link, Status, key, now_ms};
 
 /// How much of an agent's work the chat shows, with the desktop's names.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
@@ -42,6 +43,7 @@ pub struct Act {
 pub enum Item {
     User {
         text: String,
+        files: Vec<Attached>,
     },
     /// Markdown, and what it points to: `Core::image` loads an image that is not a web
     /// address, `Core::file` a file.
@@ -244,13 +246,9 @@ pub struct Chat {
     pub changes: u32,
     /// What is attached to the message in the box, on any device.
     pub files: Vec<Attached>,
-}
-
-/// A file that goes with the next message. `Core::detach` takes it out.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Attached {
-    pub id: String,
-    pub name: String,
+    /// The message in the box goes by itself once this is over, "" if it does not.
+    /// `Core::hold_back` keeps it.
+    pub waits: String,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -258,14 +256,6 @@ pub struct Attached {
 pub struct Queued {
     pub id: i64,
     pub text: String,
-}
-
-fn attached(files: Vec<bunshn_protocol::UnsentFile>) -> Vec<Attached> {
-    let file = |f: bunshn_protocol::UnsentFile| Attached {
-        id: serde_json::to_string(&f.at).unwrap_or_default(),
-        name: f.name,
-    };
-    files.into_iter().map(file).collect()
 }
 
 /// One task of the agent's plan.
@@ -389,10 +379,10 @@ impl Inner {
         }
         let mut last = |item| add(Some(item), false, false, None);
         if let Some(u) = starting {
-            let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
-            let text = bunshn_protocol::with_attachments(&names, &u.text);
-            let text = shown(&text, "\n");
-            last(Item::User { text });
+            last(Item::User {
+                text: u.text.clone(),
+                files: u.files.iter().cloned().map(attach::there).collect(),
+            });
         }
         for text in log.live_rows() {
             last(Item::Assistant {
@@ -421,7 +411,7 @@ impl Inner {
         let waits = |p: &&QueuedPrompt| t.is_some_and(|t| t.id == p.thread_id);
         let queued = |p: &QueuedPrompt| Queued {
             id: p.id,
-            text: shown(&p.text, " "),
+            text: shown(&p.text),
         };
         let task = |e: &bunshn_protocol::PlanEntry| Task {
             text: e.content.clone(),
@@ -462,7 +452,13 @@ impl Inner {
                 .iter()
                 .filter(|t| changes(t) && !t.reverted)
                 .count() as u32,
-            files: attached(self.state.typed(to).files),
+            files: self.state.attached(to),
+            waits: match self.state.still_waits(to) {
+                Some(_) if self.state.conn == Link::Online => "Goes when the files are there",
+                Some(_) => "Goes when your computer is back",
+                None => "",
+            }
+            .to_owned(),
         })
     }
 
@@ -496,8 +492,8 @@ fn changed(log: &Log, n: usize) -> Option<(Item, bool)> {
 }
 
 /// A user's message as read: the names of its files instead of the block that lists their paths,
-/// then `between`, then the words.
-pub(crate) fn shown(text: &str, between: &str) -> String {
+/// then the words.
+pub(crate) fn shown(text: &str) -> String {
     // A sub-thread's report stands as its heading where only a line fits.
     if let Some(report) = ChildReport::parse(text) {
         return report.heading();
@@ -511,7 +507,7 @@ pub(crate) fn shown(text: &str, between: &str) -> String {
     let files = format!("\u{1f4ce} {}", names.join(", "));
     match &*words {
         "" => files,
-        words => format!("{files}{between}{words}"),
+        words => format!("{files} {words}"),
     }
 }
 
@@ -533,9 +529,10 @@ impl State {
                         thread_id: self.thread(&id).map(|t| t.id.0.clone()),
                     }
                 }
-                None => Item::User {
-                    text: shown(text, "\n"),
-                },
+                None => {
+                    let (files, text) = attach::sent_files(text);
+                    Item::User { text, files }
+                }
             },
             Row::Assistant(text) => match model::html(text) {
                 Some(src) => Item::Html {
