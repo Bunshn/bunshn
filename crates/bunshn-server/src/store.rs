@@ -1527,6 +1527,35 @@ impl Store {
             .is_ok()
     }
 
+    /// Whether `child` has more to do before the parent's agent has its reply: a prompt of an
+    /// agent's or a report waits, or a sub-thread of its own still owes it one.
+    pub fn more_asked(&self, child: &ThreadId) -> bool {
+        self.db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM prompt_queue WHERE thread_id = ?1 AND NOT user)
+                 OR EXISTS (SELECT 1 FROM threads WHERE parent_id = ?1 AND owes_reply = 1
+                            AND origin IN (?2, ?3))",
+                params![
+                    child.0,
+                    origin_to_i(ThreadOrigin::Spawn),
+                    origin_to_i(ThreadOrigin::Agent)
+                ],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// The parent has the reply it asked for.
+    pub fn reply_paid(&self, child: &ThreadId) {
+        let paid = self.db.execute(
+            "UPDATE threads SET owes_reply = 0 WHERE id = ?1",
+            [&child.0],
+        );
+        if let Err(e) = paid {
+            eprintln!("auto-continue: {e}");
+        }
+    }
+
     /// The automation runner's receiver of turn ends and approval requests; taken once.
     pub fn take_ends(&mut self) -> Option<mpsc::UnboundedReceiver<Event>> {
         self.ends_rx.take()

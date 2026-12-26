@@ -9533,6 +9533,46 @@ async fn an_ordinary_parent_gets_no_report_unasked() {
     server.shutdown().await;
 }
 
+/// The reply to work the parent's agent asked for goes to it once: a turn the user starts
+/// afterwards is theirs. Work asked for while the child is at work is replied to as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_reply_is_sent_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let watcher = after_report(&mut rig, &child).await;
+    let ask = |text: &str| serde_json::json!({"thread_id": child.0, "text": text});
+    rig.events.clear();
+    mcp.tool("send_message", ask("[allow]")).await.unwrap();
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    mcp.tool("send_message", ask("[text]")).await.unwrap();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    for _ in 0..2 {
+        turn_of(&mut rig, &watcher).await;
+        rig.events.clear();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let reports = |prompts: Vec<String>| {
+        let all = prompts.into_iter();
+        all.filter(|p| p.starts_with("[Bunshn] Child thread"))
+            .count()
+    };
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    turn_of(&mut rig, &watcher).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    server.shutdown().await;
+}
+
 /// What `wait_thread` returns is not sent to the main thread a second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_main_thread_gets_the_reply_once() {
