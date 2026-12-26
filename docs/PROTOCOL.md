@@ -50,7 +50,7 @@ enum ServerMsg {
 
 1. The client sends `Hello` as its first frame. The server waits up to 10 s for it, counted from the first packet. Until the token is checked a connection may send 4 KiB, and at most 64 connections may be at this point (this machine's own are always let in). There is never more than the one stream, and no datagrams.
 2. The server checks, in this order:
-   - not a `Hello`, or no frame in time: close code `BAD_HELLO` (3), reason `expected hello`;
+   - not a `Hello`: close code `BAD_HELLO` (3), reason `expected hello`; no frame in time (10 s): `HELLO_LATE` (5);
    - `protocol_version != PROTOCOL_VERSION`: close code `VERSION_MISMATCH` (2), reason from `version_mismatch()`, e.g. "Server speaks protocol 3, this app 2: update this app". Version comes first, so an old client with a stale token is told to update, not to re-pair;
    - the token is none of: the local token (`pairing.json`, new each server start, from loopback only), an unused pairing code (`PAIR_CODE_PREFIX`, 5 minutes, one connection) or a paired device's unexpired token: close code `UNAUTHORIZED` (1), reason `bad token`. Tokens compare in constant time; device tokens are stored hashed. A client on another machine sends `PairToken` after every hello and keeps the answer.
 3. The server sends `Welcome`. `seq` is the event log head. Then either:
@@ -86,8 +86,9 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 0 | none | Normal close (`bye`, `shutdown`, `probe`). |
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
-| 3 | `BAD_HELLO` | First frame missing, late or neither `Hello` nor `Update`; or a second `Hello`. |
+| 3 | `BAD_HELLO` | First frame neither `Hello` nor `Update`; or a second `Hello`. |
 | 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text and scratchpad pages, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
+| 5 | `HELLO_LATE` | No first frame in time; the client may try again. Since protocol 16; `BAD_HELLO` before. |
 
 ## Connect and a turn with an approval
 

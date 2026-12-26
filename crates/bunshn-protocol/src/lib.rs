@@ -61,6 +61,8 @@ pub mod close {
     pub const VERSION_MISMATCH: u32 = 2;
     pub const BAD_HELLO: u32 = 3;
     pub const LAGGED: u32 = 4;
+    /// No hello in time; before protocol 16 that was `BAD_HELLO` too.
+    pub const HELLO_LATE: u32 = 5;
 }
 
 /// Why a server of protocol `server` refuses a client of protocol `client`, in words for the

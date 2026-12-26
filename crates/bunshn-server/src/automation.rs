@@ -102,6 +102,10 @@ impl Auto {
         }
     }
 
+    pub fn is_waited_on(&self, thread: &ThreadId) -> bool {
+        self.waits.lock().expect("waits").contains_key(thread)
+    }
+
     /// `wait_thread` returned the reply of `turn`. Call while still [`Self::waiting`].
     pub fn collect(&self, by: Waiter, thread: &ThreadId, turn: TurnId) {
         let mut c = self.collected.lock().expect("collected");

@@ -1557,6 +1557,11 @@ impl Server {
         self.core.end_unused(before).await;
     }
 
+    /// Whether an agent waits for `thread` in `wait_thread`; for tests, which act once it does.
+    pub fn is_waited_on(&self, thread: &ThreadId) -> bool {
+        self.core.auto.is_waited_on(thread)
+    }
+
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
         self.core.auto.stop();
@@ -1706,7 +1711,12 @@ async fn serve_connection(
                 drop(stranger);
                 return update::answer(&core, &conn, send, ask).await;
             }
-            _ => {
+            // Not the same as a wrong one: the client, or this computer, was only slow.
+            Err(_) => {
+                conn.close(close::HELLO_LATE.into(), b"the connection was too slow");
+                return Ok(());
+            }
+            Ok(_) => {
                 conn.close(close::BAD_HELLO.into(), b"expected hello");
                 return Ok(());
             }
