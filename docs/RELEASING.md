@@ -166,7 +166,10 @@ gh attestation verify FILE -R Bunshn/bunshn \
 | `bunshn-X.Y.Z-linux-x86_64.tar.gz`, `.deb` | `packaging/linux/package.sh` (`dpkg-deb`) |
 | `bunshn-mobile-X.Y.Z-arm64.apk` | `mobile/scripts/android.sh`, signed in `sign-apk` |
 
-Both take a folder with the two programs and `licences/`, so they also run on your machine. A test
+macOS has no download yet. `macos.yml` makes one to try, `bunshn-0.0.0-dev-macos-aarch64.zip`, as an
+artifact of its run: `Bunshn.app` with an ad hoc signature (`packaging/macos/package.sh`).
+
+The scripts take a folder with the two programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
 The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui changes.
 `scripts/install.ps1` and `install.sh` download from a release and check the SHA-256 GitHub gives for

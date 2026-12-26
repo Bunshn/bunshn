@@ -40,6 +40,7 @@ OpenCode is shown over HTTP. Over ACP (`opencode acp`) it shares Grok's cells fo
 | Reasoning | thinking summaries | reasoning deltas (unverified live) | reasoning deltas (unverified live) | `agent_thought_chunk` |
 | Usage and cost | per turn; cost from cumulative total | tokens only, cost 0 | tokens and cost per step | `_meta.usage`, cost in ticks |
 | Context bar | yes | yes | yes | no |
+| Plan limits (`plan.rs`) | control `get_usage` | `account/rateLimits/read` | `GET /api/experimental/usage/limits` | `x.ai/billing` (untried) |
 | Message into a running turn | `user` line | `turn/steer` | `POST …/prompt` with `delivery: "steer"` | none: Bunshn interrupts, then sends (OpenCode over ACP: first in the queue) |
 | Interrupt | control `interrupt` | `turn/interrupt` | `POST …/interrupt` | `session/cancel` |
 | Still running 5 s later | process killed | turn abandoned, process kept | server killed | process killed |

@@ -8,7 +8,6 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::Command,
     sync::{Mutex, PoisonError},
     time::Duration,
 };
@@ -19,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    checkpoint::{run_tail, run_with},
+    checkpoint::{run_tail, run_with, system_curl},
     git, vault,
 };
 
@@ -380,8 +379,8 @@ pub(crate) fn http(
     auth: Option<&Account>,
     body: Body,
 ) -> Option<(u16, Value)> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-K", "-"]).current_dir(cwd);
+    let mut cmd = system_curl().ok()?;
+    cmd.current_dir(cwd);
     let out = run_with(
         cmd,
         Some(curl_config(url, auth, &body).as_bytes()),
@@ -410,8 +409,8 @@ pub(crate) fn fetch_end(
         let cfg = curl_config(&url, auth, &Body::Get)
             .replace("Accept: application/json", "Accept: */*")
             .replace("\\n%{http_code}", "\\n%{redirect_url}\\n%{http_code}");
-        let mut cmd = Command::new("curl");
-        cmd.args(["-K", "-"]).current_dir(cwd);
+        let mut cmd = system_curl().ok()?;
+        cmd.current_dir(cwd);
         // The address of a storage is long.
         let limit = Duration::from_secs(45);
         let out = run_tail(cmd, Some(cfg.as_bytes()), limit, max + 8192).ok()?;

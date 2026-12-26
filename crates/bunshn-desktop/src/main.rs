@@ -7,6 +7,7 @@ mod add_tool;
 mod ask;
 mod attach;
 mod automations;
+mod below;
 mod branchmenu;
 mod cards;
 mod children;
@@ -31,11 +32,16 @@ mod html;
 mod image_gallery;
 mod keymap;
 mod layout;
+mod limits;
+mod limitstop;
 mod linked_image;
+#[cfg(any(target_os = "macos", test))]
+mod mac;
 mod menus;
 mod modelpick;
 mod net;
 mod notify;
+mod open_in;
 mod overview;
 mod pairphone;
 mod palette;
@@ -153,14 +159,18 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The threads that a usage limit stops.
+    stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
     flow: flow::Flow,
     active: active::Strip,
+    below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
+    limits: limits::Limits,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
     error: Option<String>,
@@ -238,6 +248,7 @@ struct BunshnApp {
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
     review: review::Review,
+    open_in: open_in::OpenIn,
     offers: panel::Offers,
     takeover: takeover::Takeover,
     pull: pull::Pull,
@@ -312,6 +323,9 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     updates: updater::Updates,
+    /// Whether Bunshn may quit is being asked.
+    #[cfg(any(target_os = "macos", test))]
+    quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
     /// What the other computers' servers said about their updates.
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
 }
@@ -354,6 +368,7 @@ impl BunshnApp {
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
                 this.complete_typed(cx);
+                this.limits_look(cx);
             }
             match ev {
                 InputEvent::PressEnter {
@@ -476,6 +491,10 @@ impl BunshnApp {
         })
         .detach();
         let find = find::Find::new(window, cx);
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.limits_front(window.is_window_active(), cx)
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -494,6 +513,7 @@ impl BunshnApp {
                 let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
+                    app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
                         v.status == ThreadStatus::Working
@@ -531,7 +551,8 @@ impl BunshnApp {
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let unsent_dir = data_dir.clone();
+        let mut app = Self {
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
@@ -545,6 +566,7 @@ impl BunshnApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            open_in: Default::default(),
             offers: Default::default(),
             takeover: Default::default(),
             pull: Default::default(),
@@ -591,6 +613,8 @@ impl BunshnApp {
             term_redraw_pending: false,
             dictation: Default::default(),
             updates: Default::default(),
+            #[cfg(any(target_os = "macos", test))]
+            quit_asked: Default::default(),
             server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
@@ -620,6 +644,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
@@ -628,8 +653,10 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             active: Default::default(),
+            below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
+            limits: limits::Limits::new(window.is_window_active()),
             loading: false,
             error: None,
             input,
@@ -673,7 +700,12 @@ impl BunshnApp {
             },
             tl_rows: Vec::new(),
             asked: Default::default(),
+        };
+        // Tests have folders of their own.
+        if !cfg!(test) {
+            app.load_unsent(&unsent_dir);
         }
+        app
     }
 
     /// Scroll to the newest content and follow it as it grows, until the user scrolls up.
@@ -969,7 +1001,6 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
-        self.seen(&id);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -992,6 +1023,7 @@ impl BunshnApp {
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
         self.pull_sync(cx);
+        self.below_sync(cx);
         cx.notify();
     }
 
@@ -1376,6 +1408,11 @@ impl BunshnApp {
             // A removed environment's last words.
             return;
         }
+        match &ev {
+            NetEvent::Event(ev) => self.below_hears(ev),
+            NetEvent::Status(_) | NetEvent::Snapshot(_) => self.below_unknown(&env_id),
+            _ => {}
+        }
         match ev {
             NetEvent::Version(v) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1399,6 +1436,7 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
+                    self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
@@ -1431,11 +1469,17 @@ impl BunshnApp {
                 threads,
                 automations,
                 queued,
+                limited,
+                auto_resume,
                 stashes,
             }) => {
                 self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
+                self.put_stops(&ids, limited);
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = auto_resume;
+                }
                 for p in queued {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
                 }
@@ -1458,11 +1502,8 @@ impl BunshnApp {
             // A remote ask: only the app that started the server that says so restarts.
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
-                    match self.files_only_here() {
-                        0 => updater::restart(window, cx),
-                        // It would lose them: ask.
-                        _ => self.restart_to_update(window, cx),
-                    }
+                    self.updates.asked = Some(std::time::Instant::now());
+                    self.restart_if_asked(window, cx);
                 }
             }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
@@ -1479,6 +1520,9 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
                 return self.run_changed(thread_id, run, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::PlanLimitsChanged(l)) => {
+                return self.limits_got(&env_id, l, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
                 return self.run_removed(thread_id, id, window, cx);
@@ -1511,6 +1555,14 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
+            }
+            NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
+                self.stop_changed(thread_id, stop);
+            }
+            NetEvent::Event(Event::AutoResumeChanged { on }) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = on;
+                }
             }
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
                 self.queue_changed(thread_id, prompts, window, cx);
@@ -1606,6 +1658,10 @@ impl BunshnApp {
                     self.overview_queue(cx);
                 }
                 if matches!(ev, Event::TurnCompleted { .. }) {
+                    let ran = self.threads.iter().find(|t| t.id == thread_id);
+                    if let Some(p) = ran.map(|t| t.provider) {
+                        self.limits_ask(&env_id, p, false, false, cx);
+                    }
                     if self.selected.as_ref() == Some(&thread_id) {
                         self.fetch_tools(thread_id.clone(), false, cx);
                     }
@@ -1619,8 +1675,11 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                if let Event::ApprovalResolved { approval_id, .. } = &ev {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.texts.remove(&begun);
+                }
                 self.notify_event(&ev, window, cx);
-                self.note_unseen(&ev);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1640,6 +1699,7 @@ impl BunshnApp {
                 }
             }
         }
+        self.below_sync(cx);
         cx.notify();
     }
 }
@@ -1668,6 +1728,8 @@ fn start_env(
         cmds: cmd_tx,
         harnesses: None,
         defaults: Vec::new(),
+        limits: Vec::new(),
+        auto_resume: false,
     }
 }
 
@@ -1694,6 +1756,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_read(window);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
@@ -1710,7 +1773,12 @@ impl Render for BunshnApp {
                 );
             });
         }
-        if let Some(e) = self.settings_err.take() {
+        for e in self
+            .settings_err
+            .take()
+            .into_iter()
+            .chain(self.unsent.note.take())
+        {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),
@@ -1740,6 +1808,7 @@ impl Render for BunshnApp {
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
+        self.ensure_say(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
@@ -1973,7 +2042,8 @@ impl Render for BunshnApp {
             .children(status_bar)
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
-            .children(viewer);
+            .children(viewer)
+            .children(self.render_open_in());
         keymap::handlers(root, cx)
     }
 }
@@ -2097,6 +2167,7 @@ impl BunshnApp {
             Key::Find => self.open_find(window, cx),
             Key::NextNeeding => self.next_needing(window, cx),
             Key::SideChat => self.ask_aside(window, cx),
+            Key::OpenEditor => self.open_editor(window, cx),
         }
     }
 
@@ -2223,10 +2294,13 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                         tray::remove();
                         cx.update(|_, cx| cx.quit()).ok();
                     }
-                    // A notification balloon was clicked: show its thread.
-                    tray::TrayEvent::Open(id) => {
-                        view.update_in(cx, |app, window, cx| app.open_thread(id, window, cx))
-                            .ok();
+                    // A notification balloon was clicked: show its request, or its thread.
+                    tray::TrayEvent::Open(id, ask) => {
+                        view.update_in(cx, |app, window, cx| match ask {
+                            Some(ask) => app.go_to_ask((id, Some(ask)), window, cx),
+                            None => app.open_thread(id, window, cx),
+                        })
+                        .ok();
                     }
                 }
             }
@@ -2289,6 +2363,8 @@ fn main() {
             keymap::bind(cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            #[cfg(target_os = "macos")]
+            mac::install(weak.clone(), window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {

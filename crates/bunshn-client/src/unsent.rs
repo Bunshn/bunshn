@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use bunshn_protocol::{
-    FileAt, MAX_UNSENT, MAX_UNSENT_FILES, MessageTo, Request, Unsent, UnsentFile,
+    FileAt, HalfAnswer, MAX_UNSENT, MAX_UNSENT_FILES, MessageTo, Request, Unsent, UnsentFile,
     split_attachments, with_attachments,
 };
 
@@ -45,6 +45,27 @@ impl Saved {
     /// that it has it.
     pub fn only_here(&self, now: &Unsent) -> bool {
         !now.is_empty() && self.kept.get(&now.to) != Some(now)
+    }
+
+    /// What to keep of a box on this device's own disk (`here.rs`), where `now` is in it, and what
+    /// its server had before. `away`: that server cannot be told now, or was not when this was
+    /// typed; else only what it is slow to answer for is kept.
+    pub fn keep(&self, mut now: Unsent, away: bool) -> Option<(Unsent, Unsent)> {
+        let had = self.kept.get(&now.to).cloned();
+        let had = had.unwrap_or_else(|| Unsent::nothing(now.to.clone()));
+        let on_way = self.on_way.get(&now.to).and_then(|w| w.back());
+        let slow = on_way.is_some();
+        if now.is_empty() && self.sending.contains_key(&now.to) {
+            // The message may not have left this device either.
+            now = on_way?.clone();
+        }
+        let big = now.text.len() > MAX_UNSENT;
+        ((away || slow) && now != had && !big).then_some((now, had))
+    }
+
+    /// What a server `had` of a box when the last run of this app ended.
+    pub fn restore(&mut self, had: Unsent) {
+        self.kept.insert(had.to.clone(), had);
     }
 
     /// The text of a box is on its way to a thread. Call `sent` when the answer is there, or
@@ -103,6 +124,8 @@ impl Saved {
             None
         } else if extends(&theirs, now) {
             Some(theirs)
+        } else if let MessageTo::Answer(..) = now.to {
+            Some(answer(now.to.clone(), &answers(&theirs, &answers_in(now))))
         } else {
             // Changed in both places: keep both.
             let text = match (&theirs.text, &now.text) {
@@ -117,6 +140,38 @@ impl Saved {
             })
         }
     }
+}
+
+/// What is filled in on an agent's question, as its box keeps it (`MessageTo::Answer`).
+pub fn answer(to: MessageTo, half: &[HalfAnswer]) -> Unsent {
+    let some = half.iter().any(|h| *h != HalfAnswer::default());
+    let text = some.then(|| serde_json::to_string(half).unwrap_or_default());
+    Unsent {
+        text: text.unwrap_or_default(),
+        ..Unsent::nothing(to)
+    }
+}
+
+/// The other way round: one for each question that has any; the rest have nothing.
+pub fn answers_in(u: &Unsent) -> Vec<HalfAnswer> {
+    serde_json::from_str(&u.text).unwrap_or_default()
+}
+
+/// An answer begun in two places: `ours` where a question has both, and all that was typed.
+fn answers(theirs: &Unsent, ours: &[HalfAnswer]) -> Vec<HalfAnswer> {
+    let mut all = answers_in(theirs);
+    all.resize(all.len().max(ours.len()), HalfAnswer::default());
+    for (its, ours) in all.iter_mut().zip(ours) {
+        if !ours.picks.is_empty() {
+            its.picks.clone_from(&ours.picks);
+        }
+        if ours.typed.starts_with(&its.typed) {
+            its.typed.clone_from(&ours.typed);
+        } else if !its.typed.starts_with(&ours.typed) {
+            its.typed = both(&its.typed, &ours.typed);
+        }
+    }
+    all
 }
 
 /// `new` has all of `old`, and maybe more.
@@ -235,6 +290,40 @@ mod tests {
         assert_eq!(meet("", "here", "there").as_deref(), Some("there\nhere"));
     }
 
+    #[test]
+    fn what_the_last_run_left_meets_what_the_server_has() {
+        let mut s = Saved::default();
+        s.arrived(&text(""), text("half"), true);
+        let kept = |now: &str| Some((text(now), text("half")));
+        assert_eq!(s.keep(text("half a"), false), None);
+        assert_eq!(s.keep(text("half"), true), None);
+        assert_eq!(s.keep(text("half a"), true), kept("half a"));
+        assert_eq!(s.keep(text(""), true), kept(""));
+        s.save(text("half a"));
+        assert_eq!(s.keep(text("half a b"), false), kept("half a b"));
+        // Sent, and nobody has said yet that it arrived.
+        s.sending(&text("").to);
+        assert_eq!(s.keep(text(""), false), kept("half a"));
+        s.arrived(&text(""), text("half a"), false);
+        assert_eq!(s.keep(text(""), true), None);
+        let next = |now: &str, theirs: Vec<Unsent>| {
+            let mut s = Saved::default();
+            s.restore(text("half"));
+            let list = s.listed(theirs, |_| true);
+            let put = list
+                .into_iter()
+                .find_map(|u| s.arrived(&text(now), u, true));
+            (put.map(|u| u.text), s.save(text(now)).is_some())
+        };
+        // Typed, or deleted, without a connection: the server gets it.
+        assert_eq!(next("half a", vec![text("half")]), (None, true));
+        assert_eq!(next("", vec![text("half")]), (None, true));
+        assert_eq!(next("half a", vec![]), (None, true));
+        // Changed on both sides.
+        let both = next("here", vec![text("there")]).0;
+        assert_eq!(both.as_deref(), Some("there\nhere"));
+    }
+
     fn file(id: &str) -> UnsentFile {
         UnsentFile {
             at: FileAt::Upload(id.into()),
@@ -295,6 +384,32 @@ mod tests {
             message_request(&u, false),
             Request::SendPrompt { text, .. } if text == named
         ));
+    }
+
+    #[test]
+    fn an_answer_begun_in_two_places_has_both() {
+        let to = MessageTo::Answer(
+            bunshn_protocol::ThreadId("t".into()),
+            bunshn_protocol::ApprovalId("a".into()),
+        );
+        let half = |picks: &[&str], typed: &str| HalfAnswer {
+            picks: picks.iter().map(|p| (*p).to_owned()).collect(),
+            typed: typed.to_owned(),
+        };
+        let nothing = answer(to.clone(), &[half(&[], ""), half(&[], "")]);
+        assert!(nothing.is_empty() && answers_in(&nothing).is_empty());
+        let meet = |now: &[HalfAnswer], theirs: &[HalfAnswer]| {
+            let mut s = Saved::default();
+            let now = answer(to.clone(), now);
+            let put = s.arrived(&now, answer(to.clone(), theirs), true);
+            put.map(|u| answers_in(&u))
+        };
+        let ours = [half(&["A"], "here"), half(&[], "")];
+        assert_eq!(meet(&ours, &[]), None);
+        assert_eq!(meet(&[], &ours), Some(ours.to_vec()));
+        let theirs = [half(&["B"], "there"), half(&["C", "D"], "")];
+        let all = [half(&["A"], "there\nhere"), half(&["C", "D"], "")];
+        assert_eq!(meet(&ours, &theirs), Some(all.to_vec()));
     }
 
     #[test]

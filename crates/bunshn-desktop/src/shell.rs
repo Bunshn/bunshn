@@ -2,7 +2,12 @@
 
 pub(crate) use bunshn_client::words::cost;
 use bunshn_protocol::{Thread, ThreadOrigin};
-use gpui_kit::component::{Sizable as _, Size, input::Input, status_bar::StatusBar};
+use gpui_kit::component::{
+    Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    input::Input,
+    status_bar::StatusBar,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -38,6 +43,23 @@ impl BunshnApp {
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
         let branch = thread.and_then(|t| self.branch_of(t));
+        // The project's name opens the thread's folder elsewhere.
+        let opens = thread.and(project_row).map(|_| {
+            let name = project.clone().unwrap_or_else(|| "default".into());
+            let glyph = icon("folder-git-2")
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(pal.muted_fg);
+            let button = Button::new("header-project")
+                .ghost()
+                .small()
+                .icon(glyph)
+                .label(name)
+                .text_color(pal.muted_fg)
+                .tooltip("Open in");
+            self.open_in_button(button, |_, _| Default::default(), cx)
+        });
+        let default_tag = is_default && (opens.is_none() || project.is_some());
+        let project = project.filter(|_| opens.is_none());
         let chip = |glyph: Option<&str>, text: String| {
             div()
                 .flex_none()
@@ -62,8 +84,8 @@ impl BunshnApp {
         // a long title left nothing to drag by.
         let named = chrome::drag_region(div())
             .flex()
-            // A branch button follows the chips; the space then comes after it.
-            .when(branch.is_none(), |d| d.flex_1())
+            // The project's and the branch's button follow the chips; the space then comes after them.
+            .when(opens.is_none() && branch.is_none(), |d| d.flex_1())
             .h_full()
             .min_w_0()
             // Not while renaming: it would cut the field's focus ring.
@@ -126,9 +148,9 @@ impl BunshnApp {
                     .into_any_element()
             })
             // Same chip as project and branch, so the header row reads as one set.
-            .when(is_default, |d| d.child(chip(None, "default".into())))
+            .when(default_tag, |d| d.child(chip(None, "default".into())))
             .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
-        // Beside the drag area: a press in there is the title bar's.
+        // Both beside the drag area: a press in there is the title bar's.
         let branch = branch.map(|b| {
             let glyph = "git-branch";
             self.render_branch_label(crate::branchmenu::Place::Header, glyph, b, cx)
@@ -146,9 +168,11 @@ impl BunshnApp {
                 d.pl_2().child(self.render_sidebar_toggle(cx))
             })
             .child(named)
-            .when_some(branch, |d, b| {
+            .when(opens.is_some() || branch.is_some(), |d| {
                 let rest = chrome::drag_region(div()).debug_selector(|| "drag-rest".into());
-                d.child(b).child(rest.flex_1().h_full())
+                d.children(opens)
+                    .children(branch)
+                    .child(rest.flex_1().h_full())
             })
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {

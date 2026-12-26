@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::env::EnvId;
-use crate::keymap::KEYMAP;
+use crate::keymap::{Cmd as Key, KEYMAP, OTHER_ENTER, hint};
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
@@ -122,6 +122,7 @@ pub struct PrefSelects {
     pub(crate) steering: crate::projects::Steering,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
+    own_editor: Entity<InputState>,
     /// The server's git settings, once it has answered.
     git: Option<bunshn_protocol::GitSettings>,
     /// The git hosts and who is signed in to each.
@@ -349,6 +350,27 @@ impl PrefSelects {
             })
             .detach();
         }
+        let own_editor = cx.new(|cx| {
+            let example = if cfg!(windows) {
+                r"C:\Tools\editor.exe {file}:{line}"
+            } else {
+                "/usr/bin/editor {file}:{line}"
+            };
+            InputState::new(window, cx)
+                .default_value(app.own_editor.clone())
+                .placeholder(example)
+        });
+        cx.subscribe(&own_editor, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let typed = input.read(cx).value().trim().to_owned();
+                if typed != this.settings.own_editor {
+                    this.settings.own_editor = typed;
+                    this.save_settings();
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         Self {
             inbox,
             group,
@@ -362,6 +384,7 @@ impl PrefSelects {
             steering,
             git_dir,
             git_prefix,
+            own_editor,
             git: None,
             forges: Vec::new(),
             git_asked: false,
@@ -669,6 +692,7 @@ impl BunshnApp {
                     crate::keymap::Cmd::Find => "Find in thread",
                     crate::keymap::Cmd::NextNeeding => "Next thread that needs you",
                     crate::keymap::Cmd::SideChat => "Side chat about this thread",
+                    crate::keymap::Cmd::OpenEditor => "Open in the last used editor",
                 };
                 row(pal, name, None, kbd(pal, label))
             })
@@ -678,7 +702,7 @@ impl BunshnApp {
     fn page_keys(&self, pal: &Palette) -> AnyElement {
         let fixed = [
             ("Send the message", "Enter"),
-            ("Steer instead of queue, or the other way", "Ctrl+Enter"),
+            ("Steer instead of queue, or the other way", OTHER_ENTER),
             ("New line", "Shift+Enter"),
             ("Earlier prompts (empty composer)", "Up"),
             ("Allow the pending approval (empty composer)", "Enter"),
@@ -1321,8 +1345,8 @@ impl BunshnApp {
             |a, v, _, _| a.settings.sidebar_open = v,
         );
         let mut rows = vec![
-            row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
-            row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
+            row(pal, "Sidebar", hint(Key::ToggleSidebar), sidebar),
+            row(pal, "Details panel", hint(Key::ToggleDetails), details),
         ];
         if cfg!(windows) {
             let close = RadioGroup::horizontal("close-action")
@@ -1383,6 +1407,22 @@ impl BunshnApp {
                 cx.notify();
             }));
         rows.push(row(pal, "Archive settled threads", None, auto));
+        let own = div()
+            .w(px(340.))
+            .font_family(theme::mono())
+            .child(Input::new(&self.prefs.own_editor).small());
+        rows.push(row(
+            pal,
+            "Another editor",
+            crate::open_in::own_problem(&self.settings.own_editor),
+            own,
+        ));
+        rows.push(row(
+            pal,
+            "Always go on after a reset",
+            Some("Threads that a usage limit stopped, when it resets within a day"),
+            self.always_switch("always-go-on-pref", None, cx),
+        ));
         div()
             .mt(px(22.))
             .child(card(pal, rows))
@@ -1822,10 +1862,10 @@ impl BunshnApp {
                     row(
                         pal,
                         "Steer the running turn",
-                        Some(
+                        Some(&format!(
                             "Enter gives a working agent your message at once instead of queuing \
-                             it. Ctrl+Enter does the other. Grok is stopped first",
-                        ),
+                             it. {OTHER_ENTER} does the other. Grok is stopped first"
+                        )),
                         steer,
                     ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),

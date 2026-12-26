@@ -30,8 +30,11 @@ use windows_sys::Win32::{
 /// What the tray asks of the app.
 pub enum TrayEvent {
     Quit,
-    /// A notification balloon was clicked: open this thread.
-    Open(bunshn_protocol::ThreadId),
+    /// A notification balloon was clicked: open this thread, or what it asks.
+    Open(
+        bunshn_protocol::ThreadId,
+        Option<bunshn_protocol::ApprovalId>,
+    ),
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -129,17 +132,26 @@ pub fn remove() {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-/// The thread the last balloon names, opened when it is clicked.
-static BALLOON: std::sync::Mutex<Option<bunshn_protocol::ThreadId>> = std::sync::Mutex::new(None);
+/// The thread the last balloon names, and what it asks, opened when it is clicked.
+type Told = (
+    bunshn_protocol::ThreadId,
+    Option<bunshn_protocol::ApprovalId>,
+);
+static BALLOON: std::sync::Mutex<Option<Told>> = std::sync::Mutex::new(None);
 
 /// Show a notification balloon (a toast on Windows 10 and later) from the tray icon, and
 /// flash the taskbar button while the window is not in front.
-pub fn balloon(title: &str, text: &str, thread: bunshn_protocol::ThreadId) {
+pub fn balloon(
+    title: &str,
+    text: &str,
+    thread: bunshn_protocol::ThreadId,
+    ask: Option<bunshn_protocol::ApprovalId>,
+) {
     let hwnd = TRAY.load(Ordering::SeqCst);
     if hwnd.is_null() {
         return;
     }
-    *BALLOON.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+    *BALLOON.lock().unwrap_or_else(|e| e.into_inner()) = Some((thread, ask));
     let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
@@ -274,8 +286,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main(),
             NIN_BALLOONUSERCLICK => {
                 show_main();
-                if let Some(id) = BALLOON.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    send(TrayEvent::Open(id));
+                if let Some((id, ask)) = BALLOON.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    send(TrayEvent::Open(id, ask));
                 }
             }
             WM_RBUTTONUP | WM_CONTEXTMENU => {

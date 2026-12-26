@@ -1,9 +1,9 @@
 //! The computers the phone is paired with, kept in `computers.json`. A computer is known by its
 //! certificate, so pairing one again replaces its address and token.
 
-use std::{fs, io, io::Write as _, path::Path};
+use std::{collections::HashSet, fs, io, io::Write as _, path::Path};
 
-use bunshn_protocol::Pairing;
+use bunshn_protocol::{Pairing, ProjectId};
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "computers.json";
@@ -15,6 +15,9 @@ pub struct Computer {
     pub name: String,
     #[serde(flatten)]
     pub pairing: Pairing,
+    /// The projects whose requests show in no thread above the one that asks.
+    #[serde(default)]
+    pub quiet: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -96,7 +99,11 @@ impl Computers {
             Some(c) => c.pairing = pairing,
             None => {
                 let name = host(&pairing.addr).to_owned();
-                self.list.push(Computer { name, pairing });
+                self.list.push(Computer {
+                    name,
+                    pairing,
+                    quiet: Vec::new(),
+                });
             }
         }
     }
@@ -116,6 +123,23 @@ impl Computers {
                 name.to_owned()
             };
         }
+    }
+
+    /// See `Computer::quiet`. False if the computer is not in the list.
+    pub fn keep_quiet(&mut self, of: &str, project: &str, quiet: bool) -> bool {
+        let Some(c) = self.get_mut(of) else {
+            return false;
+        };
+        c.quiet.retain(|p| p != project);
+        if quiet {
+            c.quiet.push(project.to_owned());
+        }
+        true
+    }
+
+    pub fn quiet(&self, of: &str) -> HashSet<ProjectId> {
+        let its = self.get(of).map_or(&[][..], |c| &c.quiet);
+        its.iter().map(|p| ProjectId(p.clone())).collect()
     }
 
     pub fn remove(&mut self, of: &str) {

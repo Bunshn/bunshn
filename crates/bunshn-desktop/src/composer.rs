@@ -379,13 +379,26 @@ impl BunshnApp {
         let host_name = self.current_env().cfg.name.clone();
         // Environment and project are fixed once the thread exists: the header names the project.
         let (show_host, show_project) = (!view.started, view.draft && !view.started);
-        let needed = if show_host { fit(&host_name) } else { 0. }
+        let [ring_w, name_w, bar_w] = self.marks_width(view);
+        let needed = ring_w
+            + if show_host { fit(&host_name) } else { 0. }
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_label(view.mode))
             + if queue.is_some() { 188. } else { 100. };
         let card = self.chat_w - 24.;
+        // Where it is narrow the ring's name goes first, then the context bar; the ring stays.
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
+        let used = if compact {
+            let menus = [true, show_host, show_project, true];
+            let menus = menus.iter().filter(|m| **m).count() as f32 * 30.;
+            menus + pick_w.min((card - 260.).max(120.)) + 110. + ring_w
+        } else {
+            needed
+        };
+        let show_bar = used + bar_w <= card;
+        // The widths above are generous; without this the name would go while there is room for it.
+        let show_name = show_bar && used + bar_w + name_w <= card + 40.;
         let new_worktree = self.new_worktree();
         let ws_label = if new_worktree {
             crate::git::NEW_WORKTREE
@@ -466,6 +479,7 @@ impl BunshnApp {
                     cx,
                 ))
                 .child(div().flex_1())
+                .child(self.render_marks(view, show_name, show_bar, cx))
                 .child(self.render_dictate(cx))
                 .children(queue)
                 .child(action)
@@ -500,6 +514,7 @@ impl BunshnApp {
                     Select::new(&self.mode_sel).disabled(!live || view.starting()),
                 ))
                 .child(div().flex_1())
+                .child(self.render_marks(view, show_name, show_bar, cx))
                 .child(self.render_dictate(cx))
                 .children(queue)
                 .child(action)
