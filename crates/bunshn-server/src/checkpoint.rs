@@ -20,12 +20,15 @@ use bunshn_protocol::{
     ThreadId, ThreadStatus, TurnId,
 };
 
-use crate::store::{Store, ThreadCtx, bad, internal, lock};
+use crate::{
+    review,
+    store::{Store, ThreadCtx, bad, internal, lock},
+};
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Git output kept per command; the rest is discarded.
-const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// What snapshots leave out: `.git` (without a slash, so a worktree's `.git` file too), and the
 /// file Claude holds while it has a timer.
 const EXCLUDE: &str = ".git\n.claude/scheduled_tasks.lock\n";
@@ -36,7 +39,7 @@ const FOLDER: &str = "folder ";
 /// Stands in a nested repository for one moment, in the index only (see [`Repo::enter_nested`]).
 const SEED: &str = ".bunshn-seed";
 const MAX_FILE_LINES: usize = 2000;
-const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 const IDENT: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "Bunshn"),
@@ -683,6 +686,77 @@ impl Checkpoints {
         Ok(())
     }
 
+    /// Undo `hunk` of the diff from the first of the snapshots `from` to `to`, keeping what changed
+    /// in the file since. Refused where both touch the same lines. `path` and `old_path` as in
+    /// [`Self::diff`]. What is discarded is kept, see `Repo::keep`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revert_hunk(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        from: &[String],
+        to: &str,
+        path: &str,
+        old_path: &str,
+        hunk: &Hunk,
+    ) -> Result<()> {
+        let folder = target.folder_of(path);
+        let inside = |path: &str| {
+            let of = target.folder_of(path);
+            if of.as_ref().map(|(n, _)| *n) != folder.as_ref().map(|(n, _)| *n) {
+                bail!("{path} is in another folder");
+            }
+            clean_path(of.as_ref().map_or(path, |(_, rel)| rel))
+        };
+        let (rel, old_rel) = (inside(path)?, inside(old_path)?);
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let first = from.first().context("no snapshot")?;
+        let (n, repo, from, to) = match &folder {
+            None => (0, self.repo(target)?, first.clone(), to.to_owned()),
+            Some((n, _)) => {
+                let name = &target.folders[*n];
+                let repo = self.folder_repo(target, *n)?;
+                let from = Self::first_with(&repo, from, name)?;
+                let to = repo.folders_of(to)?.remove(name);
+                let (from, to) = from.zip(to).context("no snapshot of this folder")?;
+                (n + 1, repo, from, to)
+            }
+        };
+        let at = |commit: &str, path: &str| -> Result<Option<Vec<u8>>> {
+            let tree = ["ls-tree", "--full-tree", "--name-only", commit, "--", path];
+            if repo.ok(&tree)?.is_empty() {
+                return Ok(None);
+            }
+            let blob = format!("{commit}:{path}");
+            review::whole(repo.git(&["cat-file", "blob", &blob], None)?).map(Some)
+        };
+        let (old, new) = (at(&from, &old_rel)?, at(&to, &rel)?);
+        let now = review::read(&repo.work_tree, &rel)?;
+        if now.is_some() != new.is_some() {
+            bail!("the file was added or deleted again since; revert the whole file instead");
+        }
+        let text = review::undo(
+            now.as_deref().unwrap_or_default(),
+            old.as_deref().unwrap_or_default(),
+            new.as_deref().unwrap_or_default(),
+            hunk,
+        )?;
+        repo.keep(thread_id, n)?;
+        match now {
+            Some(now) => review::write(&repo.work_tree, &rel, &now, &text, old.is_none()),
+            // A deleted file is one hunk. This way it comes back with its mode.
+            None => repo.ok(&["checkout", &from, "--", &rel]).map(drop),
+        }
+    }
+
+    /// Keep the thread's work tree as it is, about to be changed, see `Repo::keep`.
+    fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.repo(target)?.keep(thread_id, 0).map(drop)
+    }
+
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
     /// changed: they are restored or deleted. Other files, changed by the user or by other
     /// threads in the same checkout, and ignored files are not touched. The state being
@@ -803,7 +877,7 @@ impl Checkpoints {
 }
 
 /// Delete a project file and any directories it leaves empty (never the project root).
-fn remove_file(root: &Path, rel: &str) -> Result<()> {
+pub(crate) fn remove_file(root: &Path, rel: &str) -> Result<()> {
     let full = root.join(rel);
     match std::fs::remove_file(&full) {
         Ok(()) => {}
@@ -821,7 +895,7 @@ fn remove_file(root: &Path, rel: &str) -> Result<()> {
 }
 
 /// Combine `git diff --name-status -z` with the unified patch of the same range (same order).
-fn parse_diff(name_status: &[u8], patch: &str, budget: &mut usize) -> Vec<FileDiff> {
+pub(crate) fn parse_diff(name_status: &[u8], patch: &str, budget: &mut usize) -> Vec<FileDiff> {
     let mut files = Vec::new();
     let mut tokens = name_status
         .split(|b| *b == 0)
@@ -995,12 +1069,36 @@ fn range(
     lock(store).range(thread_id, scope)
 }
 
+/// The thread's checkout, for a scope that git knows and not the checkpoints.
+fn checkout(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+) -> Result<Option<Target>, ProtoError> {
+    if !matches!(scope, DiffScope::Uncommitted | DiffScope::Base(_)) {
+        return Ok(None);
+    }
+    let target = lock(store).ctx(thread_id)?.target();
+    if !crate::git::is_repo(&target.path) {
+        return Err(bad("this project is not a git repository"));
+    }
+    Ok(Some(target))
+}
+
+fn refused(e: anyhow::Error) -> ProtoError {
+    bad(format!("{e:#}"))
+}
+
 pub fn get_diff(
     store: &Mutex<Store>,
     cp: &Checkpoints,
     thread_id: &ThreadId,
     scope: &DiffScope,
 ) -> Result<Response, ProtoError> {
+    if let Some(target) = checkout(store, thread_id, scope)? {
+        let files = review::diff(&target.path, scope).map_err(refused)?;
+        return Ok(Response::Diff(files));
+    }
     let r = range(store, thread_id, scope)?;
     Ok(Response::Diff(
         cp.diff(&r.target, &r.from, &r.to).map_err(internal)?,
@@ -1014,6 +1112,14 @@ pub fn revert_file(
     scope: &DiffScope,
     path: &str,
 ) -> Result<Response, ProtoError> {
+    if let Some(target) = checkout(store, thread_id, scope)? {
+        let rel = clean_path(path).map_err(|e| bad(e.to_string()))?;
+        return held(store, thread_id, || {
+            cp.keep(&target, thread_id).map_err(internal)?;
+            review::revert_file(&target.path, scope, &rel).map_err(refused)
+        })
+        .and_then(|()| reverted(store, thread_id, rel));
+    }
     let r = range(store, thread_id, scope)?;
     let folder = r.target.folder_of(path);
     let rel = clean_path(folder.as_ref().map_or(path, |(_, rel)| rel));
@@ -1022,21 +1128,61 @@ pub fn revert_file(
         None => rel,
         Some((n, _)) => format!("{}/{rel}", crate::files::slashed(&r.target.folders[n])),
     };
-    // Not under a running agent, which could be editing the same file.
+    held(store, thread_id, || {
+        cp.revert_file(&r.target, thread_id, &r.from, &clean)
+            .map_err(internal)
+    })?;
+    reverted(store, thread_id, clean)
+}
+
+/// Do `work` on the thread's files, not under a running agent, which could be editing them.
+fn held(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    work: impl FnOnce() -> Result<(), ProtoError>,
+) -> Result<(), ProtoError> {
     lock(store).hold(thread_id)?;
-    let reverted = cp
-        .revert_file(&r.target, thread_id, &r.from, &clean)
-        .map_err(internal);
+    let done = work();
     lock(store).release(thread_id);
-    reverted?;
-    lock(store).emit(
-        thread_id,
-        None,
-        vec![Event::FilesReverted {
-            thread_id: thread_id.clone(),
-            paths: vec![clean],
-        }],
-    )?;
+    done
+}
+
+fn reverted(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    path: String,
+) -> Result<Response, ProtoError> {
+    let event = Event::FilesReverted {
+        thread_id: thread_id.clone(),
+        paths: vec![path],
+    };
+    lock(store).emit(thread_id, None, vec![event])?;
+    Ok(Response::Ok)
+}
+
+pub fn revert_hunk(
+    store: &Mutex<Store>,
+    cp: &Checkpoints,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+    path: &str,
+    old_path: &str,
+    hunk: &Hunk,
+) -> Result<Response, ProtoError> {
+    if let Some(target) = checkout(store, thread_id, scope)? {
+        let clean = |p| clean_path(p).map_err(|e| bad(e.to_string()));
+        let (rel, old_rel) = (clean(path)?, clean(old_path)?);
+        held(store, thread_id, || {
+            cp.keep(&target, thread_id).map_err(internal)?;
+            review::revert_hunk(&target.path, scope, &rel, &old_rel, hunk).map_err(refused)
+        })?;
+        return Ok(Response::Ok);
+    }
+    let r = range(store, thread_id, scope)?;
+    held(store, thread_id, || {
+        cp.revert_hunk(&r.target, thread_id, &r.from, &r.to, path, old_path, hunk)
+            .map_err(refused)
+    })?;
     Ok(Response::Ok)
 }
 
@@ -1397,6 +1543,59 @@ mod tests {
         lock();
         cp.forget_thread("p", "th").unwrap();
         assert_eq!(repo.ok(&["for-each-ref"]).unwrap(), "");
+    }
+
+    /// In the project and in its other folder: one hunk of an older turn goes, what came after it
+    /// stays, and nothing is written where both changed the same lines.
+    #[test]
+    fn a_hunk_of_a_turn_is_undone_under_later_changes() {
+        let (data, proj, other) = (tmp("data"), tmp("proj"), tmp("other"));
+        let cp = Checkpoints::new(&data);
+        let folder = other.to_string_lossy().into_owned();
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+            folders: vec![folder.clone()],
+        };
+        let text = |five: &str, twenty: &str| -> String {
+            (1..=30)
+                .map(|n| match n {
+                    5 => format!("{five}\n"),
+                    20 => format!("{twenty}\n"),
+                    n => format!("line {n}\n"),
+                })
+                .collect()
+        };
+        for dir in [&proj, &other] {
+            write(dir, "a.txt", &text("line 5", "line 20"));
+        }
+        let a = [snap(&cp, &t, "a")];
+        for dir in [&proj, &other] {
+            write(dir, "a.txt", &text("five", "twenty"));
+            write(dir, "new.txt", "new\n");
+        }
+        let b = snap(&cp, &t, "b");
+        let files = cp.diff(&t, &a, &b).unwrap();
+        let undo = |path: &str, n: usize| {
+            let f = files.iter().find(|f| f.path == path).unwrap();
+            let th = ThreadId("th".into());
+            cp.revert_hunk(&t, &th, &a, &b, &f.path, &f.path, &f.hunks[n])
+        };
+        let slashed = crate::files::slashed(&folder);
+        for (dir, path) in [(&proj, String::new()), (&other, format!("{slashed}/"))] {
+            let read = || std::fs::read_to_string(dir.join("a.txt")).unwrap();
+            let later = format!("later\n{}", text("five", "20"));
+            write(dir, "a.txt", &later);
+            assert!(undo(&format!("{path}a.txt"), 1).is_err());
+            assert_eq!(read(), later);
+            undo(&format!("{path}a.txt"), 0).unwrap();
+            assert_eq!(read(), format!("later\n{}", text("line 5", "20")));
+            undo(&format!("{path}new.txt"), 0).unwrap();
+            assert!(!dir.join("new.txt").exists());
+            assert!(undo(&format!("{path}new.txt"), 0).is_err());
+        }
     }
 
     #[test]

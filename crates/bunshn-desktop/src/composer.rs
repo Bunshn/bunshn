@@ -560,6 +560,7 @@ impl BunshnApp {
             .border_color(pal.border)
             .children(self.render_complete(cx))
             .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
+            .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
                 self.paste_area(to.clone(), Textarea::new(&self.input), cx)
                     .appearance(false)
@@ -598,8 +599,8 @@ impl BunshnApp {
                     let (files, text) = bunshn_protocol::split_attachments(&p.text);
                     // A sub-thread's report waits under its heading, as the chat shows it.
                     let text = match ChildReport::parse(&p.text) {
-                        Some(report) => report.heading().into(),
-                        None => text,
+                        Some(report) => report.heading(),
+                        None => bunshn_client::review::brief(&text),
                     };
                     let first = text.lines().next().unwrap_or_default();
                     let mut label: String = first.chars().take(48).collect();

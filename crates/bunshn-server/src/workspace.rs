@@ -20,7 +20,7 @@ use crate::{
     checkpoint::clean_path,
     forge,
     git::{self, ApiOutcome},
-    polish,
+    polish, review,
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -319,6 +319,22 @@ impl Core {
                         })
                         .transpose()?;
                     git::commit(&cwd, &message, paths.as_deref()).map_err(git_err)?;
+                    refresh(store, &thread_id)?;
+                    Ok(Response::Ok)
+                })
+                .await
+            }
+            Request::CommitHunks {
+                thread_id,
+                message,
+                mut files,
+            } => {
+                self.blocking_ok(move |store| {
+                    let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    for f in &mut files {
+                        f.path = clean_path(&f.path).map_err(git_err)?;
+                    }
+                    review::commit_hunks(&cwd, &message, &files).map_err(git_err)?;
                     refresh(store, &thread_id)?;
                     Ok(Response::Ok)
                 })

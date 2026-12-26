@@ -13,12 +13,12 @@ use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
 use crate::checkpoint::{Output, run_with};
 
-const LOCAL: Duration = Duration::from_secs(60);
-const NETWORK: Duration = Duration::from_secs(120);
+pub(crate) const LOCAL: Duration = Duration::from_secs(60);
+pub(crate) const NETWORK: Duration = Duration::from_secs(120);
 const WORKTREE_ADD: Duration = Duration::from_secs(300);
 const MAX_DIRTY: usize = 5000;
 
-fn command(cwd: &Path, args: &[&str]) -> Command {
+pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
@@ -139,7 +139,7 @@ pub fn sanitize_url(url: &str) -> String {
     }
 }
 
-fn default_branch(cwd: &Path) -> Option<String> {
+pub(crate) fn default_branch(cwd: &Path) -> Option<String> {
     if let Ok(head) = ok(
         cwd,
         &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],

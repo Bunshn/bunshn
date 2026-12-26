@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 10`.
+Current version: `PROTOCOL_VERSION = 11`.
 
 ## Transports
 
@@ -128,8 +128,8 @@ sequenceDiagram
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
   - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
-  - in order among themselves in one thread: `Commit`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
-  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`;
+  - in order among themselves in one thread: `Commit`, `CommitHunks`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RevertHunk`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -151,7 +151,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -221,6 +221,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `GetTurns{thread_id}` | `Turns` | none |
 | `GetDiff{thread_id, scope}` | `Diff` | none |
 | `RevertFile{thread_id, scope, path}` | `Ok` | `FilesReverted` |
+| `RevertHunk{thread_id, scope, path, old_path, hunk}` | `Ok` | `GitStatusChanged` in a git repository. `hunk` and `old_path` come unchanged from the `Diff` of that scope. Refused if the file has changed since; with a turn or the whole thread, later changes elsewhere in the file stay, and it is refused if they touch the same lines. |
 | `RewindToTurn{thread_id, turn_id}` | `Ok` | `ThreadRewound`. Refused while Working |
 | `ClearContext{thread_id}` | `Ok` | `MessageAppended` (System, the text `CONTEXT_CLEARED`), `ThreadUpdated`. The messages stay; the agent's next turn starts a new session. Idle threads only |
 | `RestartAgent{thread_id}` | `Ok` | none. Ends the agent's process; the next turn starts it again in the same session, with its MCP servers. Idle threads only |
@@ -263,10 +264,29 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `CreateWorktree{thread_id, base}` | `Thread` | `ThreadUpdated`, `GitStatusChanged`. Idle threads with no turns only |
 | `RemoveWorktree{thread_id, delete_branch, force}` | `Ok` (error if the branch was kept) | `MessageAppended` (System note), `ThreadUpdated`, `GitStatusChanged` |
 | `Commit{thread_id, message, paths}` | `Ok` | `GitStatusChanged` (`ThreadUpdated` if the branch changed) |
+| `CommitHunks{thread_id, message, files}` | `Ok` | as `Commit`. `CommitFile{path, hunks}`: `None` is the whole file, else hunks from `GetDiff{Uncommitted}`. The files on disk stay as they are; what else is staged stays staged. Refused if a file has changed since, and during a merge. |
 | `MergeIntoParent{thread_id}` | `Merge(Merged{commit, files} \| NothingToMerge \| Conflicts(files))` | `GitStatusChanged` for the sub-thread and its parent after a merge. `git merge` of the sub-thread's branch into what its parent has checked out. An error when either checkout has a working thread, the sub-thread has uncommitted changes, the parent is detached, merging or rebasing, or git refuses; nothing is changed then (v10) |
 | `Push{thread_id}` | `Ok` | `GitStatusChanged` |
 | `CreatePullRequest{thread_id, title, body, base, draft}` | `PullRequest{url, number}` | `PullRequestCreated`, `ThreadUpdated`; none when the reply is only a compare link to open |
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
+
+Scopes of `GetDiff`, `RevertFile` and `RevertHunk`: `Turn(turn_id)` and `Thread` compare checkpoints and need no git repository. `Uncommitted` compares the files with `HEAD`, untracked ones included, and `Base(branch)` with the point where the branch left `branch` (`None`: the default branch). These two cover only the thread's own checkout, and a file reverted in them is no longer in the diff.
+
+Comments on lines are not a message of their own: they are a block at the end of a prompt's text (and of `Unsent.text`), written and read by `bunshn_client::review`. A client that does not know it shows it as text.
+
+```text
+What the user typed
+
+<review-comments>
+<comment file="src/a.rs" lines="12-13">
+> -old
+> +new
+Why this?
+</comment>
+</review-comments>
+```
+
+`side="old"` after `lines` says that the numbers are of the file before the change. Lines of a comment's text that begin with `>` or `\`, or that are a closing tag, have a `\` before them.
 
 ### Files, code and language servers
 

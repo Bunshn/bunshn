@@ -119,7 +119,9 @@ impl BunshnApp {
         if self.has_attached(&typed.to) {
             return self.send(window, cx);
         }
-        match (typed.text.trim().is_empty(), question) {
+        // Comments alone answer nothing: they wait for the next message.
+        let nothing = self.input.read(cx).value().trim().is_empty();
+        match (nothing, question) {
             (true, true) => self.submit_question(id, cx),
             (true, false) => self.allow(id, cx),
             (false, _) => self.deny_with(id, typed, window, cx),

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
+use bunshn_client::review::{join, split};
 use bunshn_client::unsent::{Saved, both};
 use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, Unsent};
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
@@ -47,7 +48,8 @@ impl BunshnApp {
             let left = self.unsent.texts.get(to).cloned();
             return left.unwrap_or_else(|| Unsent::nothing(to.clone()));
         };
-        let text = b.read(cx).value().to_string();
+        // Comments on lines are a part of the message.
+        let text = join(&b.read(cx).value(), self.review.of(to));
         let main = self.unsent.to.as_ref() == Some(to) && !text.is_empty();
         Unsent {
             to: to.clone(),
@@ -92,17 +94,20 @@ impl BunshnApp {
     /// Put a text in its message box, or aside until that opens.
     pub(crate) fn put_typed(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.box_for(&u.to).cloned() else {
+            self.review.put(&u.to, Vec::new());
             self.unsent.texts.insert(u.to.clone(), u);
             return;
         };
         self.unsent.texts.remove(&u.to);
+        let (text, comments) = split(&u.text);
+        self.review.put(&u.to, comments);
         if self.unsent.to.as_ref() == Some(&u.to) {
             // An open completion popup points into the old text.
             self.complete = None;
         }
         b.update(cx, |i, cx| {
-            let end = u.text.len();
-            i.set_value(u.text, window, cx);
+            let end = text.len();
+            i.set_value(text, window, cx);
             i.set_selected_range(end..end, cx);
         });
     }
@@ -133,6 +138,8 @@ impl BunshnApp {
             window.push_notification(note.id::<Dictation>(), cx);
             return None;
         }
+        // A comment that is being written stays with its thread.
+        self.keep_comment(cx);
         let left = self.unsent.to.as_ref().map(|old| self.typed(old, cx));
         self.unsent.to = Some(to);
         for u in left.into_iter().chain([next.clone()]) {
@@ -144,11 +151,15 @@ impl BunshnApp {
     /// The text of the main message box goes to `to` instead, after what was left there.
     pub(crate) fn readdress(&mut self, to: MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let there = self.typed(&to, cx);
+        self.keep_comment(cx);
         if let Some(old) = self.unsent.to.clone().filter(|old| *old != to) {
             self.move_attached(&old, &to);
         }
         let old = self.unsent.to.replace(to);
         if let Some(old) = old.filter(|old| *old != there.to) {
+            let comments = self.review.of(&old).to_vec();
+            self.review.put(&old, Vec::new());
+            self.review.put(&there.to, comments);
             self.unsent.texts.insert(old.clone(), Unsent::nothing(old));
             if !there.text.is_empty() {
                 self.restore(there, window, cx);
@@ -218,6 +229,7 @@ impl BunshnApp {
 
     /// Save at quit; done once the servers have everything.
     pub(crate) fn save_unsent_at_quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
+        self.keep_comment(cx);
         self.save_unsent(cx);
         let mut replies = std::mem::take(&mut self.unsent.replies);
         for (env, _, _, req) in self.unsaved_pads() {

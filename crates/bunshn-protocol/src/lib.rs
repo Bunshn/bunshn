@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -798,7 +798,7 @@ pub enum Request {
     GetTurns {
         thread_id: ThreadId,
     },
-    /// Structured diff of a turn (before to after) or of the whole thread.
+    /// Structured diff of a turn (before to after), of the whole thread, or from git.
     GetDiff {
         thread_id: ThreadId,
         scope: DiffScope,
@@ -1325,6 +1325,33 @@ pub enum Request {
     MergeIntoParent {
         thread_id: ThreadId,
     },
+    /// Undo one hunk of a `Diff` in the work tree. Refused, with nothing changed, when the hunk is
+    /// not in that scope's diff any more or its lines have changed since. Broadcast as
+    /// `GitStatusChanged` in a git repository; responds `Ok`.
+    RevertHunk {
+        thread_id: ThreadId,
+        scope: DiffScope,
+        /// `FileDiff::path` and `old_path`.
+        path: String,
+        old_path: Option<String>,
+        /// As the diff gave it, with all its lines.
+        hunk: Hunk,
+    },
+    /// Like `Commit` with paths, with only some hunks of some files. What is not picked stays
+    /// uncommitted in the work tree. Refused when a picked hunk has changed since its diff.
+    CommitHunks {
+        thread_id: ThreadId,
+        message: String,
+        files: Vec<CommitFile>,
+    },
+}
+
+/// What `Request::CommitHunks` takes of one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitFile {
+    pub path: String,
+    /// Hunks of its `DiffScope::Uncommitted` diff; `None` for the whole file.
+    pub hunks: Option<Vec<Hunk>>,
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1466,6 +1493,8 @@ impl Request {
             | Request::GetTurns { thread_id, .. }
             | Request::GetDiff { thread_id, .. }
             | Request::RevertFile { thread_id, .. }
+            | Request::RevertHunk { thread_id, .. }
+            | Request::CommitHunks { thread_id, .. }
             | Request::RewindToTurn { thread_id, .. }
             | Request::CreateWorktree { thread_id, .. }
             | Request::GetGitStatus { thread_id, .. }
@@ -2130,6 +2159,12 @@ pub enum DiffScope {
     Turn(TurnId),
     /// All changes: the first live turn's before to the latest live turn's after.
     Thread,
+    /// The last commit to the work tree as it is now, new files included. This and `Base` need a
+    /// git repository, and cover the thread's own checkout, not the project's other folders.
+    Uncommitted,
+    /// Where the checked-out branch left this one, to the work tree as it is now. `None`: the
+    /// repository's default branch.
+    Base(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

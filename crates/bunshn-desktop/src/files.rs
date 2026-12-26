@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use bunshn_client::review::Comment;
 use bunshn_protocol::{
     CodeSymbol, DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId,
 };
@@ -547,8 +548,8 @@ impl BunshnApp {
                     .clone();
                 let wrap = app.settings.wrap_code;
                 let mut changed = None;
-                // The user may be typing while an agent shows a file.
-                let focus = !app.offers.by_agent;
+                // The user may be typing while an agent shows a file, or a comment on this one.
+                let focus = !app.offers.by_agent && !app.review.writing();
                 let Some(v) = app.viewing(&id, &path) else {
                     return;
                 };
@@ -830,6 +831,32 @@ impl BunshnApp {
     }
 
     /// Show the viewed markup file drawn or as source, and open its kind that way from now on.
+    fn comment_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, e)) = self
+            .files
+            .view()
+            .and_then(|v| Some((v.path.clone(), v.editor.clone()?)))
+        else {
+            return;
+        };
+        let e = e.read(cx);
+        let picked = e.selected_range();
+        let [from, to] = [picked.start, picked.end].map(|at| e.text().offset_to_position(at));
+        // A selection that ends at the start of a line leaves that line out.
+        let part = u32::from(to.line > from.line && to.character == 0);
+        let (first, last) = (from.line, to.line - part);
+        let (skip, count) = (first as usize, (last - first + 1) as usize);
+        let text = e.value();
+        let code = text.lines().skip(skip).take(count);
+        let c = Comment::new(
+            &path,
+            first + 1..=last + 1,
+            false,
+            code.map(str::to_owned).collect(),
+        );
+        self.start_comment(c, window, cx);
+    }
+
     fn files_toggle_source(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.files.view_mut() else {
             return;
@@ -895,6 +922,22 @@ impl BunshnApp {
     }
 
     pub(crate) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_tree_and_file(cx)),
+            )
+            .children(self.render_comment_dock(&pal, cx))
+            .into_any_element()
+    }
+
+    fn render_tree_and_file(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         if let Some(e) = &self.files.error {
             return div()
@@ -1180,6 +1223,16 @@ impl BunshnApp {
             .when_some(view.filter(|_| !drawn), |d, v| {
                 d.child(language_note(&pal, v))
                     .child(self.render_wrap_toggle(cx))
+            })
+            .when(!drawn && view.is_some_and(|v| v.editor.is_some()), |d| {
+                d.child(
+                    Button::new("files-comment")
+                        .icon(icon("message-square-plus"))
+                        .ghost()
+                        .small()
+                        .tooltip("Comment on the selected lines")
+                        .on_click(cx.listener(|app, _, window, cx| app.comment_file(window, cx))),
+                )
             })
             .when(view.is_some_and(|v| Markup::of(&v.path).is_some()), |d| {
                 d.child(
