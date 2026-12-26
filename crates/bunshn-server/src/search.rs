@@ -274,12 +274,12 @@ fn about(db: &Connection, terms: &[Term], out: &mut SearchResults) -> Result<()>
         ];
         if !terms
             .iter()
-            .all(|t| parts.iter().any(|(_, text)| t.is_in(text)))
+            .all(|t| parts.iter().any(|(_, text)| t.is_in_name(text)))
         {
             continue;
         }
         let best = parts.iter().min_by_key(|(part, text)| {
-            let missing = terms.iter().filter(|t| !t.is_in(text)).count();
+            let missing = terms.iter().filter(|t| !t.is_in_name(text)).count();
             (missing, *part)
         });
         let Some((part, text)) = best else { continue };
@@ -489,6 +489,25 @@ mod tests {
             .unwrap();
         assert_eq!(r.find("lexer"), []);
         assert_eq!(r.find("tokens"), [hit(&a, &["Tokens"])]);
+    }
+
+    #[test]
+    fn a_title_is_found_by_its_words_in_any_order() {
+        let mut r = Rig::new();
+        let t = r.thread("Explain the entry point");
+        r.thread("Explain the exit");
+        for query in [
+            "entry point",
+            "point entry",
+            "entr poi",
+            "entry-point",
+            "Entry, point",
+        ] {
+            let found = threads(r.store.db(), query).unwrap().threads;
+            let found: Vec<_> = found.iter().map(|f| &f.thread_id).collect();
+            assert_eq!(found, [&t], "{query}");
+        }
+        assert_eq!(r.find("\"point entry\""), []);
     }
 
     #[test]

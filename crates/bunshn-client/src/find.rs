@@ -108,6 +108,23 @@ impl Term {
         self.matches(text).next().is_some()
     }
 
+    /// Whether a name, such as a title, has it. The signs between its words are not held against
+    /// it: `entry-point` finds "Entry point".
+    pub fn is_in_name(&self, text: &str) -> bool {
+        if self.is_in(text) || self.ends_word {
+            return self.is_in(text);
+        }
+        let all = self.text();
+        let said = all.trim_end_matches([',', '.', ';', ':', '!', '?']);
+        let words: Vec<_> = said
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|w| Term::new(w, true, false))
+            .collect();
+        // Of `#12` and `c++` the signs count.
+        let plain = words.len() > 1 || said.chars().all(char::is_alphanumeric);
+        plain && !words.is_empty() && words.iter().all(|w| w.is_in(text))
+    }
+
     fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         let first = self.text[0];
         let mut at = 0;
@@ -369,6 +386,37 @@ mod tests {
         assert_eq!(found("get", "get_timeline(target)"), ["get"]);
         assert_eq!(found("straße ÉCOLE", "STRAßE école"), ["STRAßE", "école"]);
         assert!(terms(" \"\" ").is_empty());
+    }
+
+    #[test]
+    fn a_name_is_found_whatever_the_signs_in_it() {
+        let named = |query: &str, name: &str| {
+            let terms = terms(query);
+            terms.iter().all(|t| t.anywhere().is_in_name(name))
+        };
+        let title = "Explain the entry point";
+        for query in [
+            "entry point",
+            "point entry",
+            "ntry poi",
+            "entry-point",
+            "the/entry",
+            "entry, point",
+        ] {
+            assert!(named(query, title), "{query}");
+        }
+        assert!(named("entry point", "Entry-point, again"));
+        for query in [
+            "entry points",
+            "\"point entry\"",
+            "\"entry-point\"",
+            "exit-point",
+        ] {
+            assert!(!named(query, title), "{query}");
+        }
+        // One word with a sign is no less than that.
+        assert!(!named("#12", "12 fixes") && named("#12", "#12 Faster lexer"));
+        assert!(!named("c++", "Clean up"));
     }
 
     #[test]
