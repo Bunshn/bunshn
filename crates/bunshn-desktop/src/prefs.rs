@@ -667,6 +667,8 @@ impl BunshnApp {
                     crate::keymap::Cmd::Stop => "Stop the running turn",
                     crate::keymap::Cmd::PickModel => "Pick harness and model",
                     crate::keymap::Cmd::Find => "Find in thread",
+                    crate::keymap::Cmd::NextNeeding => "Next thread that needs you",
+                    crate::keymap::Cmd::SideChat => "Side chat about this thread",
                 };
                 row(pal, name, None, kbd(pal, label))
             })
@@ -676,7 +678,9 @@ impl BunshnApp {
     fn page_keys(&self, pal: &Palette) -> AnyElement {
         let fixed = [
             ("Send the message", "Enter"),
+            ("Steer instead of queue, or the other way", "Ctrl+Enter"),
             ("New line", "Shift+Enter"),
+            ("Earlier prompts (empty composer)", "Up"),
             ("Allow the pending approval (empty composer)", "Enter"),
             ("Deny the pending approval", "Esc"),
             ("Close the palette, settings or search", "Esc"),
@@ -1623,6 +1627,12 @@ impl BunshnApp {
             cx,
             |a, v, _, _| a.settings.show_timestamps = v,
         );
+        let steer = self.switch(
+            "set-steer",
+            self.settings.steer_by_default,
+            cx,
+            |a, v, _, _| a.settings.steer_by_default = v,
+        );
         let density = RadioGroup::horizontal("density")
             .child(Radio::new("d-compact").label("Compact"))
             .child(Radio::new("d-comfy").label("Comfortable"))
@@ -1807,6 +1817,15 @@ impl BunshnApp {
                         "Agent's work",
                         Some(self.settings.chat_detail.describe()),
                         chat_detail,
+                    ),
+                    row(
+                        pal,
+                        "Steer the running turn",
+                        Some(
+                            "Enter gives a working agent your message at once instead of queuing \
+                             it. Ctrl+Enter does the other. Grok is stopped first",
+                        ),
+                        steer,
                     ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
                     row(pal, "Reply font", None, pick(&self.prefs.reply_font, 220.)),

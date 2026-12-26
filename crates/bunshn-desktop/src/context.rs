@@ -174,7 +174,7 @@ impl BunshnApp {
         let kids: Vec<&Thread> = self
             .threads
             .iter()
-            .filter(|k| k.parent_id.as_ref() == Some(&t.id))
+            .filter(|k| k.parent_id.as_ref() == Some(&t.id) && !crate::flow::is_side(k))
             .collect();
         if !kids.is_empty() {
             let rows =

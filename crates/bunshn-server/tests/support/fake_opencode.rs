@@ -6,6 +6,8 @@
 //! - `[write]`: a `write` tool that asks for an `edit` permission; rejected ends interrupted
 //! - `[child]`: a subagent session whose tool asks for permission
 //! - `[hang]`: runs until `/interrupt`
+//! - `[steer]`: runs until a message steers it, which comes just as the execution ends and starts
+//!   the next one, as OpenCode does
 //! - `[fail]`: the step fails with "model exploded"
 //! - `[crash]`: exits with "boom" on stderr
 //! - `[die]`: streams "working", then exits silently
@@ -40,6 +42,9 @@ struct Fake {
     /// The permission reply being waited for.
     reply: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
     interrupt: Notify,
+    /// The id of a message that steers `[steer]`.
+    steer: Mutex<String>,
+    steered: Notify,
     late_reply: AtomicBool,
 }
 
@@ -124,6 +129,21 @@ impl Fake {
                 "session.execution.interrupted",
                 json!({"sessionID": s, "reason": "user"}),
             );
+            return;
+        }
+        if text.contains("[steer]") {
+            say("working");
+            self.steered.notified().await;
+            let id = self.steer.lock().unwrap().clone();
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.emit("session.execution.started", json!({"sessionID": s}));
+            self.emit(
+                "session.inbox.delivered",
+                json!({"sessionID": s, "inboxID": id}),
+            );
+            say("STEERED");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
             return;
         }
         if text.contains("[fail]") {
@@ -325,9 +345,18 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         ("POST", ["session", id, "prompt"]) => {
             log(&format!("prompt {id} {body}"));
             respond(&mut s, 200, &json!({"data": {"id": "msg_u"}})).await;
+            if body["delivery"] == "steer" {
+                *fake.steer.lock().unwrap() = body["id"].as_str().unwrap_or_default().to_owned();
+                fake.steered.notify_one();
+                return;
+            }
             let text = body["text"].as_str().unwrap_or_default().to_owned();
             let (f, id) = (fake.clone(), (*id).to_owned());
             tokio::spawn(async move { f.run(id, text).await });
+        }
+        ("DELETE", ["session", _, "inbox", item]) => {
+            log(&format!("cancel {item}"));
+            respond(&mut s, 200, &json!({"data": true})).await
         }
         ("POST", ["session", id, "interrupt"]) => {
             log(&format!("interrupt {id}"));
@@ -408,6 +437,8 @@ async fn main() {
         reply: Mutex::new(None),
         late_reply: AtomicBool::new(false),
         interrupt: Notify::new(),
+        steer: Mutex::default(),
+        steered: Notify::new(),
     });
     while let Ok((stream, _)) = listener.accept().await {
         tokio::spawn(serve(fake.clone(), stream));

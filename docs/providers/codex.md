@@ -82,6 +82,10 @@ Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `declin
 
 If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives up on that turn only, since the process serves other threads: it sends `turn/interrupt` once more, declines the turn's open approvals, ends the turn as interrupted and drops whatever Codex still sends for it. The process is not killed.
 
+## Steer
+
+`turn/steer {threadId, input, expectedTurnId}` gives the running turn a message (checked with 0.180.0). An error (the turn just ended, or cannot be steered) puts it first in Bunshn's queue.
+
 ## Open issues
 
 - A typed deny reply reaches the model only after the turn it was typed in (see Approvals).
@@ -90,7 +94,7 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 
 ## Not used
 
-`turn/steer`, `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.
+`thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.
 
 ## One-shot calls
 

@@ -1,0 +1,845 @@
+//! The flow around the message box: whether a message steers the running turn or waits, the
+//! queue's chips, side chats, the prompts sent before (Up and Down), and the next thread that
+//! needs the user.
+
+use bunshn_client::review::{Comment, brief, join, split};
+use bunshn_protocol::{
+    ChildOf, ChildReport, CommandInfo, CommandKind, Event, MessageTo, QueuedPrompt, Request,
+    Response, Role, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    split_attachments,
+};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::{Escape, InputEvent, Textarea, TextareaState},
+    notification::Notification,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::sidebar::icon;
+use crate::timeline::Item;
+use crate::{BunshnApp, View};
+
+pub(crate) const PLACEHOLDER: &str =
+    "Ask anything, / for commands, @ for files and agents, $ for skills";
+
+#[derive(Default)]
+pub(crate) struct Flow {
+    /// The prompt that Up brought back: the key of its message, and its text.
+    recalled: Option<(u64, String)>,
+    /// The queued prompt being edited, and its field.
+    editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
+    /// Threads whose turn ended while they were not on screen, oldest first.
+    unseen: Vec<ThreadId>,
+    /// What the message box says while it is empty.
+    placeholder: String,
+}
+
+/// What a message does to a thread that works.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Busy {
+    /// The running turn takes it.
+    Steer,
+    /// The turn is stopped, then it goes: the harness takes nothing into a running turn.
+    StopAndSend,
+    Queue,
+}
+
+impl Busy {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Steer => "Steer",
+            Self::StopAndSend => "Stop & send",
+            Self::Queue => "Queue",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Queue => "list-end",
+            _ => "corner-down-right",
+        }
+    }
+
+    fn does(self) -> &'static str {
+        match self {
+            Self::Steer => "steer the running turn",
+            Self::StopAndSend => "stop the turn and send",
+            Self::Queue => "queue",
+        }
+    }
+}
+
+/// What Enter does (`other`: with Ctrl) while `t` works.
+fn busy_send(t: &Thread, steer_by_default: bool, other: bool) -> Busy {
+    match (steer_by_default != other, t.provider.steers()) {
+        (false, _) => Busy::Queue,
+        (true, true) => Busy::Steer,
+        (true, false) => Busy::StopAndSend,
+    }
+}
+
+/// What `/btw` or `/side` asks; `None` when the prompt is something else.
+pub(crate) fn side_question(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let word = text.split_whitespace().next()?;
+    ["/btw", "/side"]
+        .contains(&word)
+        .then(|| text[word.len()..].trim())
+}
+
+/// `/btw` as the popup of commands lists it. Bunshn's own: the harness never sees it.
+pub(crate) fn btw() -> &'static CommandInfo {
+    static BTW: std::sync::LazyLock<CommandInfo> = std::sync::LazyLock::new(|| CommandInfo {
+        name: "btw".into(),
+        description: Some("Ask about this thread in a side chat, also /side".into()),
+        kind: CommandKind::Command,
+        text: "/btw".into(),
+    });
+    &BTW
+}
+
+/// What the user typed of a queued prompt, and the comments on lines that go with it.
+fn typed_in(p: &QueuedPrompt) -> (String, Vec<Comment>) {
+    split(&split_attachments(&p.text).1)
+}
+
+/// The user's own words of a message; `None` for what an agent or Bunshn wrote in their place.
+/// Its comments on lines stay where they were said.
+fn own_words(item: &Item) -> Option<(u64, String)> {
+    let Item::Msg {
+        role: Role::User,
+        text,
+        key,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let said = split(&split_attachments(text).1).0;
+    let own =
+        !said.is_empty() && !text.starts_with("[Bunshn") && ChildReport::parse(text).is_none();
+    own.then_some((*key, said))
+}
+
+/// The prompt before (`older`) or after the one with key `from`; from the newest without one.
+fn neighbour(items: &[Item], from: Option<u64>, older: bool) -> Option<(u64, String)> {
+    let mut sent: Vec<(u64, String)> = items.iter().filter_map(own_words).collect();
+    // The same prompt sent twice in a row is one step.
+    sent.dedup_by(|b, a| a.1 == b.1 && Some(b.0) != from);
+    let at = match from {
+        Some(key) => sent.iter().position(|(k, _)| *k == key)?,
+        None => sent.len(),
+    };
+    let to = if older { at.checked_sub(1)? } else { at + 1 };
+    (to < sent.len()).then(|| sent.swap_remove(to))
+}
+
+/// Where the shortcut goes next: through `needs`, then `unseen`, then round again.
+fn next_up(needs: &[ThreadId], unseen: &[ThreadId], open: Option<&ThreadId>) -> Option<ThreadId> {
+    let all: Vec<&ThreadId> = needs.iter().chain(unseen).collect();
+    let at = all.iter().position(|id| Some(*id) == open);
+    let from = at.map_or(0, |i| i + 1);
+    let mut round = (0..all.len()).map(|i| all[(from + i) % all.len()]);
+    round.find(|id| Some(*id) != open).cloned()
+}
+
+pub(crate) fn is_side(t: &Thread) -> bool {
+    t.origin == Some(ThreadOrigin::Side)
+}
+
+impl BunshnApp {
+    /// What Enter does now in the box of `id` (`other`: with Ctrl); `None` when it just sends.
+    pub(crate) fn busy_action(&self, id: &ThreadId, typed: &str, other: bool) -> Option<Busy> {
+        let t = self.threads.iter().find(|t| &t.id == id)?;
+        if t.status == ThreadStatus::Idle || side_question(typed).is_some() {
+            return None;
+        }
+        // The server queues it too.
+        if typed.starts_with('/') {
+            return Some(Busy::Queue);
+        }
+        Some(busy_send(t, self.settings.steer_by_default, other))
+    }
+
+    /// The button beside Stop: what a message does while the turn runs.
+    pub(crate) fn render_busy_send(&self, off: bool, cx: &mut Context<Self>) -> Option<Button> {
+        let id = self.selected.as_ref()?;
+        let typed = self.input.read(cx).value();
+        let button = |glyph, label, tip: String| {
+            Button::new("queue")
+                .ghost()
+                .icon(icon(glyph))
+                .label(label)
+                .rounded(px(999.))
+                .tooltip(tip)
+                .disabled(off)
+                .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
+        };
+        if side_question(&typed).is_some() {
+            return Some(button("message-circle", "Side chat", "Enter".to_owned()));
+        }
+        let does = self.busy_action(id, &typed, false)?;
+        let other = self.busy_action(id, &typed, true)?;
+        // While an approval waits, Enter answers it.
+        let enter = match self.tl.pending_approval().is_some() {
+            true => does.label().to_owned(),
+            false => "Enter".to_owned(),
+        };
+        let tip = match does == other {
+            true => enter,
+            false => format!("{enter}. Ctrl+Enter: {}", other.does()),
+        };
+        Some(button(does.glyph(), does.label(), tip))
+    }
+
+    /// Say in the empty message box what Enter and Ctrl+Enter do while the turn runs.
+    pub(crate) fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter answers an approval that waits.
+        let asks = self.draft.is_some() || self.tl.pending_approval().is_some();
+        let busy = self.selected.as_ref().filter(|_| !asks);
+        let acts = busy.and_then(|id| {
+            let act = |other| self.busy_action(id, "", other);
+            act(false).zip(act(true))
+        });
+        let says = match acts {
+            Some((enter, other)) => {
+                let mut says = format!("Enter to {}, Ctrl+Enter to {}", enter.does(), other.does());
+                // Not twice the same long words.
+                if other == Busy::StopAndSend {
+                    says = says.replace("the turn", "it");
+                }
+                says
+            }
+            None => PLACEHOLDER.to_owned(),
+        };
+        if self.flow.placeholder == says {
+            return;
+        }
+        self.flow.placeholder.clone_from(&says);
+        let input = self.input.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            input.update(cx, |i, cx| i.set_placeholder(says, window, cx));
+        });
+    }
+
+    // Side chats.
+
+    pub(crate) fn can_ask_aside(&self) -> bool {
+        self.draft.is_none() && self.selected_thread().is_some_and(|t| !is_side(t))
+    }
+
+    /// The shortcut: ask what is typed in a side chat, or begin such a question.
+    pub(crate) fn ask_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone().filter(|_| self.draft.is_none()) else {
+            return;
+        };
+        self.view = View::Chat;
+        let to = MessageTo::Thread(id.clone());
+        let mut u = self.typed(&to, cx);
+        if side_question(&u.text).is_none() {
+            u.text = format!("/btw {}", u.text.trim());
+            let asked = u.text.trim() != "/btw";
+            self.put_typed(u, window, cx);
+            if asked {
+                return self.send(window, cx);
+            }
+        } else if side_question(&u.text) != Some("") {
+            return self.send(window, cx);
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    /// `/btw …` in the box of a thread: ask in a side chat, which opens beside it. False when `u`
+    /// is another prompt. One without a question stays in its box.
+    pub(crate) fn send_aside(
+        &mut self,
+        u: &Unsent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let MessageTo::Thread(id) = &u.to else {
+            return false;
+        };
+        let Some(question) = side_question(&u.text) else {
+            return false;
+        };
+        let Some(t) = self.threads.iter().find(|t| &t.id == id).cloned() else {
+            return false;
+        };
+        if question.is_empty() {
+            return true;
+        }
+        if is_side(&t) {
+            let note = Notification::info("This is a side chat already: just ask");
+            window.push_notification(note, cx);
+            return true;
+        }
+        let start = Unsent {
+            to: MessageTo::Child(ChildOf::Side(id.clone())),
+            text: question.to_owned(),
+            setup: Some(ThreadSetup {
+                provider: t.provider,
+                model: t.model,
+                permission_mode: t.permission_mode,
+                effort: t.effort,
+                worktree: false,
+                base: None,
+            }),
+        };
+        self.put_typed(Unsent::nothing(u.to.clone()), window, cx);
+        let files = self.take_attached(&u.to);
+        let req = match files.is_empty() {
+            true => Request::StartThread(start),
+            false => Request::StartWithFiles {
+                files: files.ids(),
+                start,
+            },
+        };
+        let (reply, lost) = (self.dispatch(req), u.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = match reply {
+                Some(rx) => rx.recv().await.ok(),
+                None => None,
+            };
+            this.update_in(cx, |app, window, cx| match reply {
+                Some(Ok(Response::Thread(side))) => {
+                    let (id, parent) = (side.id.clone(), side.parent_id.clone());
+                    if !app.threads.iter().any(|t| t.id == id) {
+                        app.threads.push(side);
+                    }
+                    app.load_kids(cx);
+                    // Unless the user has moved on; its card is in the thread.
+                    if app.selected == parent && app.view == View::Chat {
+                        app.open_kid_panel(id, window, cx);
+                    }
+                    cx.notify();
+                }
+                other => {
+                    if let Some(Err(e)) = &other {
+                        let note = Notification::error(format!("Could not ask aside: {e}"));
+                        window.push_notification(note, cx);
+                    } else {
+                        app.on_reply(other, cx);
+                    }
+                    app.give_attached(&lost.to, files);
+                    app.restore(lost, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    // Prompts sent before.
+
+    /// Up (`older`) or Down in the message box. False when the key is the box's own: something
+    /// else is typed there, or the cursor has lines to go.
+    pub(crate) fn recall(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Comments that wait are a draft too.
+        let Some(to) = (self.unsent.to.clone()).filter(|to| self.review.of(to).is_empty()) else {
+            return false;
+        };
+        let (typed, cursor) = {
+            let i = self.input.read(cx);
+            (i.value().to_string(), i.cursor())
+        };
+        let from = match &self.flow.recalled {
+            Some((key, text)) if *text == typed && !typed.is_empty() => Some(*key),
+            _ if typed.is_empty() && older => None,
+            _ => return false,
+        };
+        let (above, below) = typed.split_at_checked(cursor).unwrap_or((&typed, ""));
+        if (if older { above } else { below }).contains('\n') {
+            return false;
+        }
+        match neighbour(&self.tl.items, from, older) {
+            Some((key, text)) => {
+                self.put_typed(
+                    Unsent {
+                        text: text.clone(),
+                        ..Unsent::nothing(to)
+                    },
+                    window,
+                    cx,
+                );
+                self.flow.recalled = Some((key, text));
+            }
+            // The page before has more of them.
+            None if older => self.load_earlier(cx),
+            None => {
+                self.flow.recalled = None;
+                self.put_typed(Unsent::nothing(to), window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    // The next thread that needs the user.
+
+    pub(crate) fn note_unseen(&mut self, ev: &Event) {
+        match ev {
+            Event::TurnCompleted { thread_id, .. } => {
+                let open = self.view == View::Chat && self.selected.as_ref() == Some(thread_id);
+                // The others report to their parent, or show in its chat.
+                let own = |t: &&Thread| matches!(t.origin, None | Some(ThreadOrigin::Fork));
+                let mut its = self.threads.iter().filter(|t| &t.id == thread_id);
+                if !open && its.any(|t| own(&t)) && !self.flow.unseen.contains(thread_id) {
+                    self.flow.unseen.push(thread_id.clone());
+                }
+            }
+            Event::TurnStarted { thread_id, .. } => self.seen(thread_id),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn seen(&mut self, id: &ThreadId) {
+        self.flow.unseen.retain(|x| x != id);
+    }
+
+    pub(crate) fn next_needing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let threads = &self.threads;
+        (self.flow.unseen).retain(|id| threads.iter().any(|t| &t.id == id));
+        let mut needs: Vec<&Thread> = threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::NeedsYou)
+            .collect();
+        needs.sort_by_key(|t| t.updated_at);
+        let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
+        let open = self.selected.as_ref().filter(|_| self.view == View::Chat);
+        match next_up(&needs, &self.flow.unseen, open) {
+            Some(id) => self.open_thread(id, window, cx),
+            None => {
+                let note = Notification::info("No other thread needs you");
+                window.push_notification(note, cx);
+            }
+        }
+    }
+
+    // The queue.
+
+    /// A thread's queued prompts as chips, in the order they go: click one to edit it.
+    pub(crate) fn render_queued(&self, id: &ThreadId, cx: &mut Context<Self>) -> Option<Div> {
+        let list = self.queued.get(id).filter(|l| !l.is_empty())?;
+        let busy = self
+            .threads
+            .iter()
+            .find(|t| &t.id == id)
+            .filter(|t| t.status != ThreadStatus::Idle);
+        let mut chips = Vec::with_capacity(list.len());
+        for (i, p) in list.iter().enumerate() {
+            let editing = self.flow.editing.as_ref();
+            chips.push(
+                match editing.filter(|(e, _)| e.id == p.id && &e.thread_id == id) {
+                    Some((_, input)) => self.render_queue_edit(input, cx),
+                    None => {
+                        let before = i.checked_sub(1).map(|i| list[i].id);
+                        self.render_queue_chip(p, before, busy, cx)
+                    }
+                },
+            );
+        }
+        Some(div().flex().flex_wrap().gap(px(4.)).children(chips))
+    }
+
+    fn render_queue_chip(
+        &self,
+        p: &QueuedPrompt,
+        before: Option<i64>,
+        busy: Option<&Thread>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = crate::theme::palette(cx);
+        let (files, text) = split_attachments(&p.text);
+        // A sub-thread's report waits under its heading, as the chat shows it.
+        let text = match ChildReport::parse(&p.text) {
+            Some(report) => report.heading(),
+            None => brief(&text),
+        };
+        let first = text.lines().next().unwrap_or_default();
+        let mut label: String = first.chars().take(48).collect();
+        let cut = label.len() < text.len();
+        if !files.is_empty() {
+            let s = if files.len() == 1 { "" } else { "s" };
+            label = format!("{label} +{} file{s}", files.len());
+        }
+        let label = if cut { format!("{label}…") } else { label };
+        let button = |name: &'static str, glyph: &str, tip: &'static str| {
+            Button::new((name, p.id as u64))
+                .ghost()
+                .xsmall()
+                .icon(icon(glyph))
+                .tooltip(tip)
+        };
+        // A slash command only runs between turns.
+        let now = match busy {
+            Some(_) if p.text.starts_with('/') => None,
+            Some(t) if !t.provider.steers() => Some("Stop the turn and send now"),
+            _ => Some("Send now"),
+        };
+        let (thread_id, id) = (p.thread_id.clone(), p.id);
+        let fire = |make: fn(ThreadId, i64, Option<i64>) -> Request| {
+            let thread_id = thread_id.clone();
+            cx.listener(move |app: &mut Self, _: &ClickEvent, _, cx| {
+                app.fire(make(thread_id.clone(), id, before), cx)
+            })
+        };
+        let send = now.map(|tip| {
+            let send = fire(|thread_id, id, _| Request::SendQueuedNow { thread_id, id });
+            button("queued-now", "corner-down-right", tip).on_click(send)
+        });
+        let earlier = before.map(|_| {
+            let earlier = fire(|thread_id, id, before| Request::MoveQueuedPrompt {
+                thread_id,
+                id,
+                before,
+            });
+            button("queued-up", "arrow-left", "Move earlier").on_click(earlier)
+        });
+        let cancel = fire(|thread_id, id, _| Request::CancelQueuedPrompt { thread_id, id });
+        let edit = p.clone();
+        div()
+            .flex()
+            .items_center()
+            .max_w(px(360.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.card)
+            .child(
+                Button::new(("queued", p.id as u64))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("list-end"))
+                    .label(label)
+                    // What an agent or an automation sent keeps its words.
+                    .when(p.user, |b| {
+                        b.tooltip("Edit queued prompt").on_click(cx.listener(
+                            move |app, _, window, cx| app.edit_queued(edit.clone(), window, cx),
+                        ))
+                    }),
+            )
+            .children(earlier)
+            .children(send)
+            .child(button("queued-x", "x", "Cancel queued prompt").on_click(cancel))
+            .into_any_element()
+    }
+
+    /// The field in place of the chip of the prompt being edited.
+    fn render_queue_edit(
+        &self,
+        input: &Entity<TextareaState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = crate::theme::palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .w_full()
+            .px(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.card)
+            .on_action(cx.listener(|app, _: &Escape, window, cx| {
+                app.flow.editing = None;
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Textarea::new(input).appearance(false).bordered(false)),
+            )
+            .child(
+                Button::new("queued-save")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("check"))
+                    .tooltip("Save")
+                    .on_click(cx.listener(|app, _, window, cx| app.save_queued(window, cx))),
+            )
+            .child(
+                Button::new("queued-leave")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("x"))
+                    .tooltip("Leave it as it was")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.flow.editing = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn edit_queued(&mut self, p: QueuedPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        let text = typed_in(&p).0;
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .default_value(text)
+        });
+        cx.subscribe_in(&input, window, |app, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                app.save_queued(window, cx);
+            }
+        })
+        .detach();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.flow.editing = Some((p, input));
+        cx.notify();
+    }
+
+    fn save_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, input)) = &self.flow.editing else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_owned();
+        let (was, comments) = typed_in(p);
+        if text.is_empty() && comments.is_empty() {
+            return;
+        }
+        let same = text == was;
+        let text = join(&text, &comments);
+        let p = p.clone();
+        self.flow.editing = None;
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+        if same {
+            return;
+        }
+        let req = Request::EditQueuedPrompt {
+            thread_id: p.thread_id.clone(),
+            id: p.id,
+            text: text.clone(),
+        };
+        let lost = crate::unsent::message(p.thread_id, text);
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(_)) => {}
+            // It went out meanwhile: what was written is not lost.
+            other => {
+                app.on_reply(other, cx);
+                app.restore(lost, window, cx);
+            }
+        });
+    }
+
+    /// The queue of `id` changed. A prompt that went out while it was edited leaves the edit in
+    /// the message box.
+    pub(crate) fn queue_changed(
+        &mut self,
+        id: ThreadId,
+        prompts: Vec<QueuedPrompt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gone = |p: &QueuedPrompt| p.thread_id == id && !prompts.iter().any(|q| q.id == p.id);
+        if self.flow.editing.as_ref().is_some_and(|(p, _)| gone(p))
+            && let Some((p, input)) = self.flow.editing.take()
+        {
+            let text = input.read(cx).value().to_string();
+            if text.trim() != typed_in(&p).0.trim() {
+                self.restore(crate::unsent::message(id.clone(), text), window, cx);
+            }
+        }
+        if prompts.is_empty() {
+            self.queued.remove(&id);
+        } else {
+            self.queued.insert(id, prompts);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::{MessageTo, QueuedPrompt, Role, ThreadId, Unsent};
+    use gpui_kit::{App, TestAppContext};
+
+    use super::{Busy, busy_send, next_up, side_question};
+    use crate::BunshnApp;
+    use crate::drawn::{app, project, working};
+    use crate::timeline::Item;
+
+    fn tid(id: &str) -> ThreadId {
+        ThreadId(id.into())
+    }
+
+    #[test]
+    fn what_enter_does_follows_the_setting_the_key_and_the_harness() {
+        use bunshn_protocol::Provider;
+        let mut t = working(1);
+        t.provider = Provider::Codex;
+        assert_eq!(busy_send(&t, false, false), Busy::Queue);
+        assert_eq!(busy_send(&t, false, true), Busy::Steer);
+        assert_eq!(busy_send(&t, true, false), Busy::Steer);
+        assert_eq!(busy_send(&t, true, true), Busy::Queue);
+        t.provider = Provider::Grok;
+        assert_eq!(busy_send(&t, true, false), Busy::StopAndSend);
+        assert_eq!(busy_send(&t, false, false), Busy::Queue);
+    }
+
+    #[test]
+    fn side_questions_are_told_from_other_prompts() {
+        assert_eq!(side_question("/btw why?"), Some("why?"));
+        assert_eq!(side_question(" /side\nwhy?\nnow "), Some("why?\nnow"));
+        assert_eq!(side_question("/btw"), Some(""));
+        assert_eq!(side_question("/btwx why?"), None);
+        assert_eq!(side_question("ask /btw"), None);
+    }
+
+    #[test]
+    fn the_shortcut_goes_round_what_needs_the_user_first() {
+        let (needs, unseen) = ([tid("a"), tid("b")], [tid("c")]);
+        let next = |open: &str| next_up(&needs, &unseen, Some(&tid(open))).unwrap().0;
+        assert_eq!(next("x"), "a");
+        assert_eq!(next("a"), "b");
+        assert_eq!(next("b"), "c");
+        assert_eq!(next("c"), "a");
+        assert_eq!(next_up(&[tid("a")], &[], Some(&tid("a"))), None);
+        assert_eq!(next_up(&[], &[], None), None);
+    }
+
+    #[gpui_kit::test]
+    fn up_and_down_walk_the_prompts_and_leave_a_draft(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1)];
+            let to = MessageTo::Thread(app.threads[0].id.clone());
+            app.selected = Some(app.threads[0].id.clone());
+            app.unsent.to = Some(to.clone());
+            let said = |role, text: &str| Item::message(role, text.into(), 0);
+            app.tl.items = vec![
+                said(Role::User, "one"),
+                said(Role::Assistant, "reply"),
+                said(Role::User, "[Bunshn] A timer went off."),
+                said(Role::User, "two"),
+                said(Role::User, "two"),
+            ];
+            let typed = |app: &BunshnApp, cx: &App| app.input.read(cx).value().to_string();
+            assert!(!app.recall(false, window, cx), "nothing to go forward from");
+            let mut walk = |older| {
+                assert!(app.recall(older, window, cx));
+                typed(app, cx)
+            };
+            assert_eq!([walk(true), walk(true), walk(true)], ["two", "one", "one"]);
+            assert_eq!([walk(false), walk(false)], ["two", ""]);
+
+            // A draft, also one made from a recalled prompt, is the user's.
+            let draft = |text: &str| Unsent {
+                text: text.into(),
+                ..Unsent::nothing(to.clone())
+            };
+            app.put_typed(draft("mine"), window, cx);
+            assert!(!app.recall(true, window, cx));
+            app.put_typed(draft(""), window, cx);
+            assert!(app.recall(true, window, cx));
+            app.put_typed(draft("two and more"), window, cx);
+            assert!(!app.recall(true, window, cx) && !app.recall(false, window, cx));
+            assert_eq!(typed(app, cx), "two and more");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_of_a_prompt_that_went_out_is_kept(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1)];
+            let id = app.threads[0].id.clone();
+            app.selected = Some(id.clone());
+            app.unsent.to = Some(MessageTo::Thread(id.clone()));
+            let p = QueuedPrompt {
+                thread_id: id.clone(),
+                id: 7,
+                text: "old".into(),
+                user: true,
+            };
+            app.queue_changed(id.clone(), vec![p.clone()], window, cx);
+            app.edit_queued(p, window, cx);
+            let input = app.flow.editing.as_ref().unwrap().1.clone();
+            input.update(cx, |i, cx| i.set_value("new words", window, cx));
+            app.queue_changed(id, Vec::new(), window, cx);
+            assert!(app.flow.editing.is_none() && app.queued.is_empty());
+            assert_eq!(app.input.read(cx).value(), "new words");
+        });
+    }
+
+    /// A prompt with a comment on a line of a diff.
+    fn commented(typed: &str) -> (String, bunshn_client::review::Comment) {
+        use bunshn_client::review::{Comment, join};
+        let mut c = Comment::new("a.rs", 1..=1, false, vec!["+code".into()]);
+        c.text = "Why?".into();
+        (join(typed, std::slice::from_ref(&c)), c)
+    }
+
+    #[gpui_kit::test]
+    fn earlier_prompts_come_without_their_comments_and_leave_waiting_ones(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1)];
+            let to = MessageTo::Thread(app.threads[0].id.clone());
+            app.selected = Some(app.threads[0].id.clone());
+            app.unsent.to = Some(to.clone());
+            let (said, c) = commented("two");
+            let sent = |text: &str| Item::message(Role::User, text.into(), 0);
+            app.tl.items = vec![sent("one"), sent(&said), sent(&commented("").0)];
+            let typed = |app: &BunshnApp, cx: &App| app.input.read(cx).value().to_string();
+            for want in ["two", "one"] {
+                assert!(app.recall(true, window, cx));
+                assert_eq!(typed(app, cx), want);
+                assert!(app.review.of(&to).is_empty());
+            }
+            app.put_typed(Unsent::nothing(to.clone()), window, cx);
+            app.review.put(&to, vec![c.clone()]);
+            assert!(!app.recall(true, window, cx));
+            assert_eq!(app.review.of(&to), [c]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_queued_prompt_is_edited_without_its_comments_in_sight(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1)];
+            let id = app.threads[0].id.clone();
+            app.selected = Some(id.clone());
+            app.unsent.to = Some(MessageTo::Thread(id.clone()));
+            let (text, c) = commented("old");
+            let p = QueuedPrompt {
+                thread_id: id.clone(),
+                id: 7,
+                text,
+                user: true,
+            };
+            assert_eq!(super::typed_in(&p), ("old".into(), vec![c]));
+            app.queue_changed(id.clone(), vec![p.clone()], window, cx);
+            app.edit_queued(p, window, cx);
+            let input = app.flow.editing.as_ref().unwrap().1.clone();
+            assert_eq!(input.read(cx).value(), "old");
+            // It goes out as it was: nothing comes back to the message box.
+            app.queue_changed(id, Vec::new(), window, cx);
+            assert_eq!(app.input.read(cx).value(), "");
+        });
+    }
+}

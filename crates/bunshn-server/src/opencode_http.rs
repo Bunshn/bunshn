@@ -59,6 +59,10 @@ struct St {
     children: HashSet<String>,
     seen: VecDeque<String>,
     turn: Option<TurnId>,
+    /// A step of the turn has started, so its prompt was read: the next one steers.
+    stepped: bool,
+    /// Messages that steer the turn and that the agent has not read yet, by their id.
+    steers: Vec<String>,
     /// The turn compacts the conversation.
     compacting: bool,
     interrupting: bool,
@@ -241,7 +245,21 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
 
 /// Where and what to post for a prompt: `/name rest` naming a known command runs it, and
 /// `@subagent` and `$skill` mentions go along as attachments, as the TUI sends them.
-async fn prompt_body(s: &Session, sid: &str, text: String) -> (String, Value) {
+async fn prompt_body(s: &Session, ctx: &ThreadCtx, sid: &str, text: String) -> (String, Value) {
+    let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
+    let (path, mut body) = text_body(s, sid, text).await;
+    if !images.is_empty() && path.ends_with("/prompt") {
+        let file = |i: &crate::attachments::Image| {
+            let data = crate::http::base64(&i.bytes);
+            json!({"uri": format!("data:{};base64,{data}", i.mime), "name": i.name})
+        };
+        body["files"] = json!(images.iter().map(file).collect::<Vec<_>>());
+    }
+    (path, body)
+}
+
+/// [`prompt_body`] without the images.
+async fn text_body(s: &Session, sid: &str, text: String) -> (String, Value) {
     let list = async |path: &str, key: &str| -> Vec<String> {
         let v = s.call("GET", path, None).await.unwrap_or_default();
         v["data"]
@@ -792,6 +810,8 @@ impl OpenCodeHttp {
         let (sid, subagent) = {
             let mut st = s.state();
             st.turn = Some(turn_id.clone());
+            st.stepped = false;
+            st.steers.clear();
             st.compacting = is_compact(&text);
             st.error = None;
             let sub = st
@@ -811,16 +831,7 @@ impl OpenCodeHttp {
         let (path, body) = if compact {
             (format!("/api/session/{sid}/compact"), json!({}))
         } else {
-            let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
-            let (path, mut body) = prompt_body(&s, &sid, text).await;
-            if !images.is_empty() && path.ends_with("/prompt") {
-                let file = |i: &crate::attachments::Image| {
-                    let data = crate::http::base64(&i.bytes);
-                    json!({"uri": format!("data:{};base64,{data}", i.mime), "name": i.name})
-                };
-                body["files"] = json!(images.iter().map(file).collect::<Vec<_>>());
-            }
-            (path, body)
+            prompt_body(&s, &ctx, &sid, text).await
         };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
@@ -1078,7 +1089,11 @@ impl OpenCodeHttp {
                 st.cost += d["cost"].as_f64().unwrap_or(0.0);
                 st.context = Some(input + n(&t["output"]));
             }
+            "session.inbox.delivered" if is_root => {
+                st.steers.retain(|id| d["inboxID"] != **id);
+            }
             "session.step.started" if is_root => {
+                st.stepped = true;
                 if let (Some(p), Some(m)) =
                     (d["model"]["providerID"].as_str(), d["model"]["id"].as_str())
                 {
@@ -1133,6 +1148,23 @@ impl OpenCodeHttp {
                 return;
             }
             "session.execution.succeeded" if is_root => {
+                // A message that came just as it ended starts it again. Should it ever not, the
+                // turn still ends.
+                if !st.steers.is_empty() && !st.interrupting {
+                    let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+                    let grace = lock(&self.0.store).stop_grace;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(grace).await;
+                        let st = s.state();
+                        if st.turn == turn && !st.steers.is_empty() {
+                            drop(st);
+                            this.finish_turn(&s, "succeeded", None);
+                        }
+                    });
+                    drop(st);
+                    self.emit(thread_id, None, events);
+                    return;
+                }
                 drop(st);
                 self.emit(thread_id, None, events);
                 self.finish_turn(s, "succeeded", None);
@@ -1287,19 +1319,44 @@ impl ProviderAdapter for OpenCodeHttp {
         tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
     }
 
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) else {
+            return false;
+        };
+        let sid = s.sid();
+        let (path, mut body) = prompt_body(&s, ctx, &sid, text.to_owned()).await;
+        let id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        body["id"] = json!(id);
+        body["delivery"] = json!("steer");
+        {
+            let mut st = s.state();
+            if st.turn.is_none() || !st.stepped || st.compacting || st.interrupting {
+                return false;
+            }
+            st.steers.push(id.clone());
+        }
+        let sent = s.call("POST", &path, Some(&body)).await;
+        if let Err(e) = &sent {
+            eprintln!("{NAME}: steering: {e:#}");
+            s.state().steers.retain(|x| *x != id);
+        }
+        sent.is_ok()
+    }
+
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         let session = self.thread_state(thread_id, |t| {
             t.interrupt_requested |= t.starting;
             t.session.clone().filter(|_| !t.starting)
         });
         let Some(s) = session else { return Ok(()) };
-        {
+        let steers = {
             let mut st = s.state();
             if st.turn.is_none() {
                 return Ok(());
             }
             st.interrupting = true;
-        }
+            std::mem::take(&mut st.steers)
+        };
         let sid = s.sid();
         // The kill timer starts first: a wedged server may never answer the interrupt.
         let killer = s.clone();
@@ -1312,6 +1369,11 @@ impl ProviderAdapter for OpenCodeHttp {
                 killer.kill();
             }
         });
+        // Else it goes on with them.
+        for id in steers {
+            let path = format!("/api/session/{sid}/inbox/{id}");
+            let _ = tokio::time::timeout(grace, s.call("DELETE", &path, None)).await;
+        }
         let path = format!("/api/session/{sid}/interrupt");
         match tokio::time::timeout(grace, s.call("POST", &path, None)).await {
             Ok(Ok(_)) => {}

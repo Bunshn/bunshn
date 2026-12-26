@@ -374,6 +374,26 @@ impl Core {
         }
     }
 
+    /// Stop the thread's running turn, also one whose agent does not have its prompt yet.
+    async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
+        if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
+            *stopped = true;
+            return Ok(());
+        }
+        self.interrupt(thread_id, provider).await
+    }
+
+    /// Give the user's `text` to the running turn. False when its harness did not take it.
+    async fn steer_turn(&self, ctx: &store::ThreadCtx, text: &str) -> bool {
+        match ctx.thread.provider {
+            Provider::ClaudeCode => self.claude.steer(ctx, text).await,
+            Provider::OpenCode => self.opencode.steer(ctx, text).await,
+            Provider::Codex => self.codex.steer(ctx, text).await,
+            Provider::Grok => self.grok.steer(ctx, text).await,
+        }
+    }
+
     async fn interrupt(&self, thread_id: &ThreadId, provider: Provider) -> Result<(), ProtoError> {
         match provider {
             Provider::ClaudeCode => self.claude.interrupt(thread_id).await,
@@ -534,6 +554,32 @@ impl Core {
                 self.queue_user_prompt(&thread_id, text).await?;
                 Ok(Response::Ok)
             }
+            Request::SteerPrompt {
+                thread_id,
+                text,
+                files,
+            } => {
+                if text.starts_with('/') {
+                    return self.send_with_files(files, thread_id, text, true).await;
+                }
+                let _held = attachments::hold(&files).map_err(bad)?;
+                let (full, made) = self.attach(&thread_id, &files, &text)?;
+                let done = self.steer(&thread_id, full, true).await;
+                let data_dir = lock(&self.store).data_dir().to_path_buf();
+                match &done {
+                    Ok(()) => attachments::discard(&data_dir, &files),
+                    Err(_) => attachments::give_back(&data_dir, &thread_id, &made),
+                }
+                done.map(|()| Response::Ok)
+            }
+            Request::SendQueuedNow { thread_id, id } => {
+                let p = lock(&self.store).take_queued(&thread_id, id)?;
+                let sent = self.steer(&thread_id, p.text.clone(), p.user).await;
+                if sent.is_err() {
+                    lock(&self.store).requeue(&p)?;
+                }
+                sent.map(|()| Response::Ok)
+            }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
@@ -616,12 +662,7 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::Interrupt { thread_id } => {
-                let ctx = lock(&self.store).ctx(&thread_id)?;
-                if let Some(stopped) = lock(&self.starting).get_mut(&thread_id) {
-                    *stopped = true;
-                    return Ok(Response::Ok);
-                }
-                self.interrupt(&thread_id, ctx.thread.provider).await?;
+                self.stop_turn(&thread_id).await?;
                 Ok(Response::Ok)
             }
             Request::AnswerApproval {
@@ -1881,6 +1922,11 @@ fn lane(req: &Request) -> Lane {
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }
         | Request::SendWithFiles { .. }
+        | Request::SteerPrompt { .. }
+        | Request::SendQueuedNow { .. }
+        // In order with the prompts they are about.
+        | Request::EditQueuedPrompt { .. }
+        | Request::MoveQueuedPrompt { .. }
         | Request::Interrupt { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }

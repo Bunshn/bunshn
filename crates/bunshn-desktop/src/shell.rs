@@ -85,6 +85,7 @@ impl BunshnApp {
                         ThreadOrigin::Fork => "git-fork",
                         ThreadOrigin::Spawn => "split",
                         ThreadOrigin::Agent => "bot",
+                        ThreadOrigin::Side => "message-circle",
                     })
                     .with_size(Size::Size(px(crate::theme::glyph::MD)))
                     .text_color(pal.foreground),

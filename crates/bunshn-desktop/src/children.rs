@@ -75,6 +75,7 @@ impl BunshnApp {
             None => "New thread".to_owned(),
             Some(ChildOf::Spawn(p)) => format!("New sub-thread of {}", name(p)),
             Some(ChildOf::Fork(p, _)) => format!("Fork of {}", name(p)),
+            Some(ChildOf::Side(p)) => format!("Side chat about {}", name(p)),
         }
     }
 }

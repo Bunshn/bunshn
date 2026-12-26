@@ -6,8 +6,8 @@ use bunshn_client::words::{
     UNFINISHED, describe, error_text, fmt_secs, is_report, one_line, own_tool,
 };
 use bunshn_protocol::{
-    Approval, Event, PlanEntry, PlanStatus, Project, Role, Thread, ThreadId, Timeline, TurnInfo,
-    Workspace,
+    Approval, Event, Message, PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId,
+    Timeline, TurnInfo, Workspace,
 };
 
 use crate::model::{DiagramKind, blocks, diagram};
@@ -16,6 +16,8 @@ use crate::now_ms;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     User(String),
+    /// Of the user too, for a turn that ran already: it began none.
+    Steer(String),
     Assistant(String),
     /// A closed Mermaid or SVG fence of a finished reply; `State::diagrams` has the image.
     Diagram {
@@ -216,7 +218,8 @@ impl Log {
     /// The newest page of the thread. `more`: the server has earlier messages, `users_before` of
     /// them the user's.
     pub fn load(&mut self, t: Timeline, more: bool, users_before: u32, at: &Place) {
-        let last = |role| t.messages.iter().rev().find(|m| m.role == role);
+        let begins = |m: &&Message| m.role == Role::User && !steers(m.message_id.as_deref());
+        let asked = t.messages.iter().rev().find(begins);
         let mut turn = t.messages.iter().rev().take_while(|m| m.role != Role::User);
         let reply = turn.find(|m| m.role == Role::Assistant);
         let kids: Vec<_> = at.kids().into_iter().map(|k| (k.created_at, k)).collect();
@@ -225,7 +228,7 @@ impl Log {
             rows,
             times,
             earlier: first(&t, more),
-            since: last(Role::User).map_or(0, |m| m.created_at),
+            since: asked.map_or(0, |m| m.created_at),
             reply: reply.map_or(String::new(), |m| m.text.clone()),
             last: self.last.take(),
             asks: t.approvals,
@@ -292,7 +295,9 @@ impl Log {
                 if self.live.as_ref().map(|(id, _)| id) == message_id.as_ref() {
                     self.live = None;
                 }
+                let steers = steers(message_id.as_deref());
                 match role {
+                    Role::User if steers => {}
                     Role::User => self.since = now_ms(),
                     Role::Assistant => self.reply.clone_from(&text),
                     Role::System => {}
@@ -300,7 +305,7 @@ impl Log {
                 if role == Role::User {
                     self.reply.clear();
                 }
-                self.rows.extend(message(role, text, at));
+                self.rows.extend(message(role, text, steers, at));
             }
             Event::ToolCallStarted {
                 call_id,
@@ -640,7 +645,8 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<(i64, Row)> {
     };
     steps(0, &mut add);
     for m in &t.messages {
-        add(m.created_at, message(m.role, m.text.clone(), at));
+        let steers = steers(m.message_id.as_deref());
+        add(m.created_at, message(m.role, m.text.clone(), steers, at));
         steps(m.id, &mut add);
     }
     add(i64::MAX, Vec::new());
@@ -652,8 +658,14 @@ fn first(t: &Timeline, more: bool) -> Option<i64> {
     t.messages.first().map(|m| m.id).filter(|_| more)
 }
 
-fn message(role: Role, text: String, at: &Place) -> Vec<Row> {
+/// Whether a message of the user with this id steered a turn instead of starting one.
+fn steers(message_id: Option<&str>) -> bool {
+    message_id == Some(STEERED)
+}
+
+fn message(role: Role, text: String, steers: bool, at: &Place) -> Vec<Row> {
     match role {
+        Role::User if steers => vec![Row::Steer(text)],
         Role::User => vec![Row::User(text)],
         Role::Assistant => {
             let row = |b: String| match diagram(&b) {
@@ -715,7 +727,7 @@ pub mod tests {
         /// Its rows, one word or sentence for each.
         fn shows(&self) -> Vec<String> {
             let words = |r: &Row| match r {
-                Row::User(t) | Row::Assistant(t) => t.clone(),
+                Row::User(t) | Row::Steer(t) | Row::Assistant(t) => t.clone(),
                 Row::Diagram { .. } => "diagram".to_owned(),
                 Row::Note(t) => format!("note: {t}"),
                 Row::Step(s) if s.on_card => format!("({})", s.words()),
@@ -725,6 +737,37 @@ pub mod tests {
             };
             self.log.rows.iter().map(words).collect()
         }
+    }
+
+    #[test]
+    fn a_steer_begins_no_turn() {
+        let steer = || Message {
+            message_id: Some(STEERED.into()),
+            ..msg(2, Role::User, "steer")
+        };
+        let page = Timeline {
+            messages: vec![
+                msg(1, Role::User, "one"),
+                steer(),
+                msg(3, Role::User, "two"),
+            ],
+            ..Default::default()
+        };
+        let mut chat = Chat::new();
+        chat.log.turns(&[false, true].map(|r| turn(Some(true), r)));
+        chat.with(|log, at| log.load(page, false, 0, at));
+        chat.log.rows.retain(|r| !matches!(r, Row::Kid(_)));
+        chat.log.turns(&[false, true].map(|r| turn(Some(true), r)));
+        assert_eq!(chat.log.undone(), [false, false, true]);
+        assert_eq!(chat.log.asked(), "two");
+        chat.hear(vec![Event::MessageAppended {
+            thread_id: tid("t"),
+            role: Role::User,
+            text: "now".into(),
+            message_id: Some(STEERED.into()),
+        }]);
+        assert_eq!(chat.log.undone().last(), Some(&true));
+        assert_eq!(chat.log.asked(), "two");
     }
 
     pub fn say(role: Role, text: &str) -> Event {

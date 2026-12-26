@@ -1514,6 +1514,7 @@ impl BunshnApp {
         let what = match &u.to {
             MessageTo::Child(ChildOf::Spawn(_)) => "sub-thread",
             MessageTo::Child(ChildOf::Fork(..)) => "fork",
+            MessageTo::Child(ChildOf::Side(_)) => "side chat",
             _ => "thread",
         };
         div()

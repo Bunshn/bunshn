@@ -112,6 +112,7 @@ impl State {
         match to {
             MessageTo::Child(ChildOf::Spawn(_)) => format!("New sub-thread of {title}"),
             MessageTo::Child(ChildOf::Fork(..)) => format!("Fork of {title}"),
+            MessageTo::Child(ChildOf::Side(_)) => format!("Side chat about {title}"),
             _ => title.to_owned(),
         }
     }
@@ -478,7 +479,7 @@ pub fn work(rows: &[Row]) -> Vec<bool> {
         .iter()
         .rev()
         .map(|row| match row {
-            Row::User(_) => {
+            Row::User(_) | Row::Steer(_) => {
                 tool_follows = false;
                 false
             }

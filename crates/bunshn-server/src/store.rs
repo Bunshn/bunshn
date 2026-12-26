@@ -15,8 +15,8 @@ use bunshn_protocol::{
     EphemeralEvent, ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
     MAX_STEERING, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
     PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role,
-    ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
+    STEERED, ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
+    Timeline, ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -270,6 +270,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "effort", "INTEGER"),
     // 1 when the user queued the prompt (`Request::QueuePrompt`).
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
+    // Its place, once the queue was reordered; NULL is the order they came in (`seq`).
+    ("prompt_queue", "ord", "INTEGER"),
     // An agent question approval's `Vec<Question>` (postcard).
     ("approvals", "questions", "BLOB"),
     // Unix ms the user pinned the thread; NULL when not pinned.
@@ -422,6 +424,7 @@ fn origin_to_i(o: ThreadOrigin) -> i64 {
         ThreadOrigin::Fork => 0,
         ThreadOrigin::Spawn => 1,
         ThreadOrigin::Agent => 2,
+        ThreadOrigin::Side => 3,
     }
 }
 
@@ -430,6 +433,7 @@ fn origin_from_i(i: i64) -> Option<ThreadOrigin> {
         0 => Some(ThreadOrigin::Fork),
         1 => Some(ThreadOrigin::Spawn),
         2 => Some(ThreadOrigin::Agent),
+        3 => Some(ThreadOrigin::Side),
         _ => None,
     }
 }
@@ -841,7 +845,8 @@ impl Store {
         let thread = u.to.thread();
         match &u.to {
             MessageTo::New(p) => self.exists("project", &p.0),
-            MessageTo::Thread(t) | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _)) => {
+            MessageTo::Thread(t)
+            | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _) | ChildOf::Side(t)) => {
                 self.thread_exists(t)
             }
         }?;
@@ -1202,9 +1207,25 @@ impl Store {
             Request::CancelQueuedPrompt { thread_id, id } => {
                 self.cancel_queued(&thread_id, id).map(|()| Response::Ok)
             }
+            Request::EditQueuedPrompt {
+                thread_id,
+                id,
+                text,
+            } => self
+                .edit_queued(&thread_id, id, &text)
+                .map(|()| Response::Ok),
+            Request::MoveQueuedPrompt {
+                thread_id,
+                id,
+                before,
+            } => self
+                .move_queued(&thread_id, id, before)
+                .map(|()| Response::Ok),
             Request::SendPrompt { .. }
             | Request::StartThread(_)
             | Request::QueuePrompt { .. }
+            | Request::SteerPrompt { .. }
+            | Request::SendQueuedNow { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
             | Request::AnswerQuestion { .. }
@@ -1396,14 +1417,26 @@ impl Store {
                 .map_err(internal)?
                 .ok_or_else(|| not_found("project"))?;
         }
-        if self.depth(parent_id)? + 1 >= MAX_DEPTH {
+        // A side chat is no work handed on: it may hang on any thread but another one, and does
+        // not count among the busy ones.
+        let side = origin == ThreadOrigin::Side;
+        if side && parent.origin == Some(ThreadOrigin::Side) {
+            return Err(bad("a side chat cannot have one of its own"));
+        }
+        if !side && self.depth(parent_id)? + 1 >= MAX_DEPTH {
             return Err(bad("threads nest at most 3 levels deep"));
         }
         let live = self
             .db
             .query_row(
-                "SELECT COUNT(*) FROM threads WHERE parent_id = ?1 AND status != ?2",
-                params![parent_id.0, status_to_i(ThreadStatus::Idle)],
+                "SELECT COUNT(*) FROM threads WHERE parent_id = ?1 AND status != ?2
+                 AND (origin IS ?3) = ?4",
+                params![
+                    parent_id.0,
+                    status_to_i(ThreadStatus::Idle),
+                    origin_to_i(ThreadOrigin::Side),
+                    side
+                ],
                 |r| r.get::<_, i64>(0),
             )
             .map_err(internal)?;
@@ -1412,6 +1445,7 @@ impl Store {
         }
         let what = match origin {
             ThreadOrigin::Fork => "Forked from",
+            ThreadOrigin::Side => "Side chat about",
             _ => "Started from",
         };
         let started = format!("{what} \u{201c}{}\u{201d}", parent.title);
@@ -1457,6 +1491,39 @@ impl Store {
         })
     }
 
+    /// A side chat of `parent_id` on `provider`: it knows the conversation so far, and only reads.
+    pub fn side_chat(
+        &mut self,
+        parent_id: &ThreadId,
+        title: String,
+        provider: Provider,
+    ) -> Result<Response, ProtoError> {
+        const TASK: &str = "This is a side chat: the user asks about that conversation while its \
+             agent carries on with the work. Answer the user only. Do not take the work up, and \
+             change nothing.";
+        let parent = self.ctx(parent_id)?.thread;
+        let seed = match self.fork_seed(&parent, None)? {
+            Some(seed) => format!("{seed}\n\n{TASK}"),
+            None => TASK.to_owned(),
+        };
+        let origin = ThreadOrigin::Side;
+        let made = self.child_thread(parent_id, origin, title, Some(seed), None, false)?;
+        let Response::Thread(child) = made else {
+            return Err(internal("child_thread returned no thread"));
+        };
+        // Grok cannot be held to a list of tools: its plan mode is what only reads.
+        let tools = crate::limits::fits(provider, Some(&[])).is_ok();
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET tools = ?2, agent = NULL WHERE id = ?1",
+                params![child.id.0, tools.then_some("[]")],
+            )
+            .map_err(internal)?;
+            touch(tx, events, &child.id)
+        })?;
+        Ok(Response::Thread(self.ctx(&child.id)?.thread))
+    }
+
     /// The conversation of `thread` before its `before`-th user message, as text for a
     /// fork's first prompt; `None` when there is none. Long messages are cut, and the oldest are dropped past `FORK_SEED_MAX`.
     fn fork_seed(
@@ -1467,7 +1534,7 @@ impl Store {
         let mut lines: Vec<String> = Vec::new();
         let mut users = 0;
         for m in self.messages(&thread.id)? {
-            if m.role == Role::User {
+            if m.role == Role::User && m.message_id.as_deref() != Some(STEERED) {
                 if before == Some(users) {
                     break;
                 }
@@ -1781,8 +1848,9 @@ impl Store {
         let users_before: u32 = if more {
             self.db
                 .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND role = ?2 AND id < ?3",
-                    params![thread_id.0, role_to_i(Role::User), lo],
+                    "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND role = ?2 AND id < ?3
+                     AND message_id IS NOT ?4",
+                    params![thread_id.0, role_to_i(Role::User), lo, STEERED],
                     |r| r.get(0),
                 )
                 .map_err(internal)?
@@ -2168,6 +2236,21 @@ impl Store {
         let mut fresh = self.ctx(thread_id)?;
         fresh.rewind_note = ctx.rewind_note;
         Ok((fresh, turn_id))
+    }
+
+    /// The running turn took `text`, a message of the user's.
+    pub fn steered(&mut self, thread_id: &ThreadId, text: &str) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let user = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::User,
+                text: text.to_owned(),
+                message_id: Some(STEERED.to_owned()),
+            };
+            record(tx, events, user)
+        })?;
+        self.sent(MessageTo::Thread(thread_id.clone()), text);
+        Ok(())
     }
 
     /// A turn the agent began by itself. `why` stands in for the prompt: the apps pair each turn
@@ -3768,19 +3851,111 @@ impl Store {
         Ok(())
     }
 
-    /// Put a popped prompt back where it was, at the front.
+    /// Put a popped prompt back, at the front.
     pub fn requeue(&mut self, p: &QueuedPrompt) -> Result<(), ProtoError> {
+        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user)
+    }
+
+    /// Queue `text` for `thread` ahead of the rest.
+    pub fn queue_first(
+        &mut self,
+        thread: &ThreadId,
+        text: &str,
+        user: bool,
+    ) -> Result<(), ProtoError> {
+        self.put_first(thread, None, text, user)?;
+        self.sent(MessageTo::Thread(thread.clone()), text);
+        Ok(())
+    }
+
+    fn put_first(
+        &mut self,
+        thread: &ThreadId,
+        id: Option<i64>,
+        text: &str,
+        user: bool,
+    ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "INSERT INTO prompt_queue(seq, thread_id, text, user) VALUES (?1, ?2, ?3, ?4)",
-                params![p.id, p.thread_id.0, p.text, p.user],
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, ord) VALUES (?1, ?2, ?3, ?4,
+                 (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
+                params![id, thread.0, text, user],
             )
             .map_err(internal)?;
-            queue_changed(tx, events, &p.thread_id)
+            queue_changed(tx, events, thread)
         })
     }
 
-    /// Take `thread`'s oldest queued prompt, skipping the user's while the queue is held.
+    /// Take the queued prompt `id` of `thread` out, wherever it stands.
+    pub fn take_queued(&mut self, thread: &ThreadId, id: i64) -> Result<QueuedPrompt, ProtoError> {
+        let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
+        let p =
+            (queue.into_iter().find(|p| p.id == id)).ok_or_else(|| not_found("queued prompt"))?;
+        self.cancel_queued(thread, id)?;
+        Ok(p)
+    }
+
+    /// Only of the user's own: what an agent or an automation sent is not theirs to put words in.
+    fn edit_queued(&mut self, thread: &ThreadId, id: i64, text: &str) -> Result<(), ProtoError> {
+        if text.trim().is_empty() {
+            return Err(bad("a queued prompt cannot be empty"));
+        }
+        self.mutate(|tx, events| {
+            let queue = queue_of(tx, Some(thread)).map_err(internal)?;
+            let p =
+                (queue.iter().find(|p| p.id == id)).ok_or_else(|| not_found("queued prompt"))?;
+            if !p.user {
+                return Err(bad("only your own prompts can be edited"));
+            }
+            // The files it names were checked when it was queued: they stay as they are.
+            let files = bunshn_protocol::split_attachments(&p.text).0;
+            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+            let text = bunshn_protocol::split_attachments(text).1;
+            let text = bunshn_protocol::with_attachments(&files, &text);
+            tx.execute(
+                "UPDATE prompt_queue SET text = ?2 WHERE seq = ?1",
+                params![id, text],
+            )
+            .map_err(internal)?;
+            queue_changed(tx, events, thread)
+        })
+    }
+
+    /// Put the queued prompt `id` before the one `before`, or last.
+    fn move_queued(
+        &mut self,
+        thread: &ThreadId,
+        id: i64,
+        before: Option<i64>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let queue = queue_of(tx, Some(thread)).map_err(internal)?;
+            let mut ids: Vec<i64> = queue.iter().map(|p| p.id).collect();
+            let at = |ids: &[i64], id| {
+                (ids.iter().position(|i| *i == id)).ok_or_else(|| not_found("queued prompt"))
+            };
+            let from = at(&ids, id)?;
+            ids.remove(from);
+            let to = before.map_or(Ok(ids.len()), |b| at(&ids, b))?;
+            ids.insert(to, id);
+            // They share the places they have, so one that comes later still goes behind them.
+            let mut places: Vec<i64> = tx
+                .prepare("SELECT COALESCE(ord, seq) FROM prompt_queue WHERE thread_id = ?1")
+                .and_then(|mut q| q.query_map([&thread.0], |r| r.get(0))?.collect())
+                .map_err(internal)?;
+            places.sort_unstable();
+            for (id, place) in ids.iter().zip(places) {
+                tx.execute(
+                    "UPDATE prompt_queue SET ord = ?2 WHERE seq = ?1",
+                    [*id, place],
+                )
+                .map_err(internal)?;
+            }
+            queue_changed(tx, events, thread)
+        })
+    }
+
+    /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
     pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
@@ -4208,11 +4383,11 @@ fn append(
     Ok(())
 }
 
-/// Queued prompts, oldest first: `thread`'s, or every thread's.
+/// Queued prompts, next first: `thread`'s, or every thread's.
 fn queue_of(db: &Connection, thread: Option<&ThreadId>) -> rusqlite::Result<Vec<QueuedPrompt>> {
     db.prepare_cached(
         "SELECT seq, thread_id, text, user FROM prompt_queue
-         WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY seq",
+         WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY COALESCE(ord, seq), seq",
     )?
     .query_map([thread.map(|t| &t.0)], |r| {
         Ok(QueuedPrompt {

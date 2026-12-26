@@ -1054,7 +1054,7 @@ impl BunshnApp {
                     let c = tone(&pal, l.provider);
                     let xc = x(l.created_at);
                     let mut path = PathBuilder::stroke(px(1.6));
-                    if origin == ThreadOrigin::Fork {
+                    if matches!(origin, ThreadOrigin::Fork | ThreadOrigin::Side) {
                         path = path.dash_array(&[px(5.), px(3.)]);
                     }
                     path.move_to(point(xc - px(14.), y(*py)));
@@ -1792,6 +1792,7 @@ impl BunshnApp {
                     ThreadOrigin::Fork => "fork",
                     ThreadOrigin::Spawn => "spawned",
                     ThreadOrigin::Agent => "started by an agent",
+                    ThreadOrigin::Side => "side chat",
                 }
                 .into(),
                 None,

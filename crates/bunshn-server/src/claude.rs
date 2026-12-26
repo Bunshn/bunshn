@@ -71,6 +71,8 @@ struct SessionState {
     replying: bool,
     /// Our prompt waits behind a reply Claude began by itself, whose `result` is not ours.
     behind: bool,
+    /// Messages that steer the turn and that Claude has not read yet, by their uuid.
+    steers: Vec<String>,
     /// What Claude started works in the background: an agent, or anything at all.
     agents: bool,
     /// What each of those is, in Claude's words.
@@ -651,6 +653,13 @@ impl ClaudeAdapter {
                 {
                     st.behind = v["state"] == "queued";
                 }
+                if v["state"] != "queued"
+                    && let Some(i) = st.steers.iter().position(|id| v["command_uuid"] == **id)
+                {
+                    st.steers.swap_remove(i);
+                    // One that came during the last words of the reply has a reply of its own.
+                    st.replying |= v["state"] == "started" && st.turn.is_some();
+                }
             }
             Some("system") if v["subtype"] == "init" => {
                 {
@@ -1031,6 +1040,23 @@ impl ClaudeAdapter {
         {
             self.emit(&s.thread_id, None, vec![note(&s.thread_id, why)]);
         }
+        // Claude reads what it was sent during this reply next, and replies to that. Should it
+        // ever not, the turn still ends.
+        if ok && !st.steers.is_empty() {
+            st.replying = true;
+            let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            let grace = lock(&self.0.store).stop_grace;
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                let mut st = s.state();
+                if st.turn == turn && !st.steers.is_empty() && !st.interrupting {
+                    st.steers.clear();
+                    st.replying = false;
+                    this.end_turn(&s, st, None);
+                }
+            });
+            return;
+        }
         // The turn goes on with its agents, unless a prompt waits for it to end.
         if ok && st.agents && !(st.only_waits() && lock(&self.0.store).has_queued(&s.thread_id)) {
             return;
@@ -1216,6 +1242,24 @@ impl ProviderAdapter for ClaudeAdapter {
         }
     }
 
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        let session = lock(&self.0.threads)
+            .get(&ctx.thread.id)
+            .and_then(|t| t.session.clone());
+        let Some(s) = session else { return false };
+        let id = uuid::Uuid::new_v4().to_string();
+        let message = user_message(ctx, &id, text);
+        let mut st = s.state();
+        let compact = st.prompt.as_deref().is_some_and(is_compact);
+        // Before the session is up, a failed resume would lose it.
+        if st.turn.is_none() || !st.started || !st.replying || st.interrupting || compact {
+            return false;
+        }
+        st.steers.push(id);
+        s.send(message);
+        true
+    }
+
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         let session = lock(&self.0.threads)
             .get(thread_id)
@@ -1229,6 +1273,14 @@ impl ProviderAdapter for ClaudeAdapter {
         }
         st.interrupting = true;
         let turn = st.turn.clone();
+        // Else Claude goes on with it once it has stopped.
+        for id in std::mem::take(&mut st.steers) {
+            session.send(json!({
+                "type": "control_request",
+                "request_id": format!("bunshn-cancel-{id}"),
+                "request": {"subtype": "cancel_async_message", "message_uuid": id}
+            }));
+        }
         drop(st);
         session.send(json!({
             "type": "control_request",
@@ -1328,6 +1380,18 @@ impl ProviderAdapter for ClaudeAdapter {
 /// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
 /// says what became of it (`command_lifecycle`).
 fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
+    let message = user_message(ctx, &turn_id.0, &text);
+    {
+        let mut st = s.state();
+        st.open(turn_id);
+        st.replying = true;
+        st.prompt = Some(text);
+    }
+    s.send(message);
+}
+
+/// `text` as Claude reads it from its input, named `uuid`.
+fn user_message(ctx: &ThreadCtx, uuid: &str, text: &str) -> Value {
     // Attached images go along as image blocks. A slash command only works as plain text.
     let images = match text.starts_with('/') {
         true => Vec::new(),
@@ -1344,15 +1408,7 @@ fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
         blocks.push(json!({"type": "text", "text": text}));
         json!(blocks)
     };
-    let message = json!({"type": "user", "uuid": turn_id.0,
-        "message": {"role": "user", "content": content}});
-    {
-        let mut st = s.state();
-        st.open(turn_id);
-        st.replying = true;
-        st.prompt = Some(text);
-    }
-    s.send(message);
+    json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}})
 }
 
 /// The permission rule that lets Claude read what lies in `dir`, without asking and without

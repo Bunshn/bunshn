@@ -215,10 +215,19 @@ sub-threads in any project. It cannot be archived or deleted.
   you have not sent are gone when you close the app. They are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
-- **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
-  prompts show as chips above the composer: click one to edit it, × to cancel. They run in
+- **Queue or steer while a turn runs:** Enter queues the prompt, Ctrl+Enter gives it to the
+  running turn at once. Settings > Appearance > Steer the running turn swaps the two; the button beside
+  Stop says what Enter does. Grok takes nothing into a running turn: it is stopped, then gets the
+  message.
+- **The queue** shows as chips above the composer: click one to edit it there, the arrows move it
+  earlier or send it now, × cancels it. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that
   Claude started still work, a prompt does not wait: it goes at once.
+- **Side chat:** `/btw` (or `/side`) and a question, or Ctrl+Shift+B, asks about this thread
+  without adding to it or interrupting it. The answer opens beside the chat; its card stays in the
+  chat, and you can ask on there.
+- **Earlier prompts:** Up in an empty message box brings back what you sent in this thread, Down
+  goes forward.
 - **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
 - **Unsent text** stays with its thread, also after you close the app, and shows on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
@@ -542,6 +551,8 @@ with Cmd.
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
+| Ctrl+Shift+N | Next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
+| Ctrl+Shift+B | Side chat about this thread |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 
@@ -550,6 +561,8 @@ In context:
 | Where | Key | Action |
 |---|---|---|
 | Composer | Enter / Shift+Enter | send (or queue) / new line |
+| Composer, turn running | Ctrl+Enter | steer the turn (or queue, if Enter steers) |
+| Composer, empty | Up / Down | earlier / later prompts of this thread |
 | Composer, approval pending | Enter (empty) | allow once, or submit a question's answers |
 | Composer, approval pending | type, then Enter | deny with feedback |
 | Chat or composer, approval pending | Esc | deny |

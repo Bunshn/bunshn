@@ -106,6 +106,8 @@ stdout: `{"type":"control_response","response":{"subtype":"success","request_id"
 
 While only background agents work, an interrupt stops those: `task_notification` with `status: "stopped"`, an empty `background_tasks_changed`, the `control_response`, and **no `result`**.
 
+**Steer** (checked with 2.1.358): another `user` line, with a `uuid`, written while a turn runs is read between two steps of that turn. If the turn ends before it was read, Claude answers it in one more `result`, so Bunshn keeps the turn open until it is. Before an interrupt, Bunshn takes unread ones back with `{"subtype":"cancel_async_message","message_uuid":…}`; else Claude would answer them after it.
+
 If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the process; the turn ends as interrupted and the next turn resumes the session in a new process.
 
 ## Result
