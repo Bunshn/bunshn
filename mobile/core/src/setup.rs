@@ -23,7 +23,7 @@ use crate::{Inner, Link, Pending};
 pub struct Setup {
     /// It may go to another project: it is not for a certain thread.
     pub movable: bool,
-    /// "claude", "opencode", "codex" or "grok".
+    /// "claude", "opencode", "codex", "grok" or "antigravity".
     pub harness: String,
     /// "Claude Code · Opus 5.5 · High".
     pub agent: String,
@@ -374,7 +374,15 @@ impl State {
                 EFFORTS.iter().map(one).collect()
             }
             Part::Mode => {
-                let one = |(name, m): &(&str, _)| pick(to_string(m), name, *m == s.permission_mode);
+                let one = |(name, m): &(&str, _)| {
+                    let label =
+                        if s.provider == Provider::Antigravity && *m == PermissionMode::Default {
+                            "Default (edits workspace files)"
+                        } else {
+                            name
+                        };
+                    pick(to_string(m), label, *m == s.permission_mode)
+                };
                 MODES.iter().map(one).collect()
             }
             Part::Checkout => {
@@ -737,7 +745,7 @@ mod tests {
             };
             [of(|p| p.on), of(|p| p.listed), of(|p| p.free)]
         };
-        let all = "claude opencode codex grok";
+        let all = "claude opencode codex grok antigravity";
         assert_eq!(harnesses(&s), ["codex", "codex", all]);
         // A look at another one changes nothing.
         assert_eq!(s.change(Part::Harness, "claude"), None);

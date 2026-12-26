@@ -63,6 +63,7 @@ mod tests {
             Some("2.1.5")
         );
         assert_eq!(parse_version("opencode v0.4.12").as_deref(), Some("0.4.12"));
+        assert_eq!(parse_version("1.5.18\n").as_deref(), Some("1.5.18"));
         assert_eq!(parse_version("no digits"), None);
     }
 }

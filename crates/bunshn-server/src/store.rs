@@ -413,14 +413,20 @@ fn only_reads(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "read"
+            | "read_file"
             | "view"
             | "grep"
+            | "grep_search"
             | "glob"
             | "search"
+            | "search_web"
             | "find"
+            | "find_by_name"
             | "list"
+            | "list_dir"
             | "ls"
             | "fetch"
+            | "read_url_content"
             | "think"
             | "webfetch"
             | "websearch"
@@ -524,6 +530,7 @@ pub fn provider_name(p: Provider) -> &'static str {
         Provider::OpenCode => "OpenCode",
         Provider::Codex => "Codex",
         Provider::Grok => "Grok Build",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
@@ -533,6 +540,7 @@ fn provider_to_i(p: Provider) -> i64 {
         Provider::OpenCode => 1,
         Provider::Codex => 2,
         Provider::Grok => 3,
+        Provider::Antigravity => 4,
     }
 }
 
@@ -541,6 +549,7 @@ fn provider_from_i(i: i64) -> Provider {
         1 => Provider::OpenCode,
         2 => Provider::Codex,
         3 => Provider::Grok,
+        4 => Provider::Antigravity,
         _ => Provider::ClaudeCode,
     }
 }

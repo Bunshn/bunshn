@@ -369,7 +369,8 @@ fn full<'a>(read: &'a AccountLimits, model: Option<&str>, now: i64) -> Option<&'
 
 impl Core {
     /// A turn of `thread` failed: find out what the harness did not say of the limit that stopped
-    /// it. Grok says nothing that is known, so there the account is asked whether it was one.
+    /// it. Grok and Antigravity do not report structured limit stops on ACP errors, so their
+    /// accounts are asked whether a limit is full.
     pub(crate) async fn limit_facts(&self, thread: &ThreadId) {
         let (stop, t) = {
             let st = lock(&self.store);
@@ -378,13 +379,23 @@ impl Core {
         };
         let ask = match &stop {
             Some(s) => s.resets_at.is_none(),
-            None => t.provider == Provider::Grok,
+            None => matches!(t.provider, Provider::Grok | Provider::Antigravity),
         };
         if !ask {
             return;
         }
-        let read = self.plan_limits(t.provider, true, stop.is_some()).await;
-        let Some(w) = full(&read, t.model.as_deref(), now_ms()) else {
+        let start = stop.is_some()
+            || (t.provider == Provider::Antigravity && self.antigravity.running().is_some());
+        let read = self.plan_limits(t.provider, true, start).await;
+        let default_model = if t.model.is_none() {
+            self.defaults
+                .cached(t.provider)
+                .and_then(|(m, _)| m.map(|m| m.id))
+        } else {
+            None
+        };
+        let model = t.model.as_deref().or(default_model.as_deref());
+        let Some(w) = full(&read, model, now_ms()) else {
             return;
         };
         let mut st = lock(&self.store);
@@ -429,6 +440,14 @@ impl Core {
 
     async fn resume(&self, thread: &ThreadId, provider: Provider, model: Option<&str>) {
         let read = self.plan_limits(provider, true, true).await;
+        let default_model = if model.is_none() {
+            self.defaults
+                .cached(provider)
+                .and_then(|(m, _)| m.map(|m| m.id))
+        } else {
+            None
+        };
+        let model = model.or(default_model.as_deref());
         // Unknown: only sending shows whether it works.
         if let Some(w) = full(&read, model, now_ms()) {
             match lock(&self.store).still_limited(thread, w) {

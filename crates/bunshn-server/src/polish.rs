@@ -17,6 +17,39 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// OpenCode config for one-shot calls: every permission denied, so no tool runs.
 const OPENCODE_DENY: &str = r#"{"permission":{"*":"deny"}}"#;
+/// Antigravity session settings for one-shot calls: strict mode and every permission resource
+/// denied. Combined with [`ANTIGRAVITY_HOOKS`] (which denies tools like `search_web` that do not
+/// go through `permissions.deny`).
+const ANTIGRAVITY_DENY: &str = r#"{"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+
+/// PreToolUse hook written to `<data>/polish/antigravity/.agents/hooks.json` so one-shot `agy`
+/// calls cannot run any tool, including `search_web` and subagent tools.
+#[cfg(windows)]
+const ANTIGRAVITY_HOOK_CMD: &str =
+    r#"echo {"decision":"deny","reason":"tools are disabled for one-shot calls"}"#;
+#[cfg(not(windows))]
+const ANTIGRAVITY_HOOK_CMD: &str =
+    r#"printf '%s\n' '{"decision":"deny","reason":"tools are disabled for one-shot calls"}'"#;
+
+fn prepare_antigravity_dir(polish_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = polish_dir.join("antigravity");
+    let agents = dir.join(".agents");
+    std::fs::create_dir_all(&agents)?;
+    let hooks = serde_json::json!({
+        "bunshn-deny-all": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": ANTIGRAVITY_HOOK_CMD,
+                    "timeout": 5
+                }]
+            }]
+        }
+    });
+    std::fs::write(agents.join("hooks.json"), hooks.to_string())?;
+    Ok(dir)
+}
 
 /// The full prompt: the mode's instruction, then the transcript.
 pub fn prompt(instruction: &str, text: &str) -> String {
@@ -35,7 +68,7 @@ pub fn effort_word(p: Provider, e: Effort) -> &'static str {
         (_, Effort::Medium) => "medium",
         (Provider::ClaudeCode, Effort::XHigh) => "xhigh",
         (Provider::ClaudeCode, Effort::Max) => "max",
-        (Provider::Codex, Effort::XHigh | Effort::Max) => "xhigh",
+        (Provider::Codex | Provider::Antigravity, Effort::XHigh | Effort::Max) => "xhigh",
         _ => "high",
     }
 }
@@ -153,6 +186,28 @@ pub fn args(
                 push(effort_word(p, e));
             }
         }
+        Provider::Antigravity => {
+            // Prompt comes on stdin as one stream-json user message; every tool action is denied.
+            for s in [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--settings",
+                ANTIGRAVITY_DENY,
+            ] {
+                push(s);
+            }
+            if let Some(m) = model {
+                push("--model");
+                push(m);
+            }
+            if let Some(e) = effort {
+                push("--effort");
+                push(effort_word(p, e));
+            }
+        }
     }
     a
 }
@@ -208,6 +263,11 @@ pub fn one_shot(
     timeout: Duration,
 ) -> Result<String, ProtoError> {
     let dir = folder(dir).map_err(|e| bad(e.to_string()))?;
+    let cwd = if p == Provider::Antigravity {
+        prepare_antigravity_dir(&dir).map_err(|e| bad(e.to_string()))?
+    } else {
+        dir.clone()
+    };
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -218,29 +278,70 @@ pub fn one_shot(
     }
     let mut cmd = Command::new(bin);
     cmd.args(args(p, model, effort, &file, &out))
-        .current_dir(&dir);
+        .current_dir(&cwd);
     if p == Provider::OpenCode {
         cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_DENY);
     }
-    let stdin = (p != Provider::Grok).then_some(full.as_bytes());
+    let agy_stdin = (p == Provider::Antigravity).then(|| {
+        format!(
+            "{}\n",
+            serde_json::json!({"event": "user", "message": {"content": full}})
+        )
+    });
+    let stdin = match p {
+        Provider::Grok => None,
+        Provider::Antigravity => agy_stdin.as_deref().map(str::as_bytes),
+        _ => Some(full.as_bytes()),
+    };
     let res = run_harness(cmd, stdin, timeout);
     let reply = std::fs::read_to_string(&out).ok();
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(&out);
     let o = res.map_err(|e| bad(format!("{e:#}")))?;
     if !o.ok {
+        let stream_err = (p == Provider::Antigravity)
+            .then(|| parse_antigravity_stream(&o.text()).err())
+            .flatten();
         let err = o.stderr.trim();
-        return Err(bad(if err.is_empty() {
-            "the harness call failed".to_owned()
+        return Err(if let Some(e) = stream_err {
+            e
         } else {
-            err.chars().take(400).collect()
-        }));
+            bad(if err.is_empty() {
+                "the harness call failed".to_owned()
+            } else {
+                err.chars().take(400).collect()
+            })
+        });
     }
-    let text = clean(&reply.unwrap_or_else(|| o.text()));
+    let raw = match (p, reply) {
+        (_, Some(r)) => r,
+        (Provider::Antigravity, None) => parse_antigravity_stream(&o.text())?,
+        (_, None) => o.text(),
+    };
+    let text = clean(&raw);
     if text.is_empty() {
         return Err(bad("the harness returned no text"));
     }
     Ok(text)
+}
+
+/// Extract the final response from `agy --output-format stream-json` NDJSON output.
+fn parse_antigravity_stream(stdout: &str) -> Result<String, ProtoError> {
+    for line in stdout.lines().rev() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["event"] != "result" {
+            continue;
+        }
+        let r = &v["result"];
+        if r["status"] == "SUCCESS" {
+            return Ok(r["response"].as_str().unwrap_or_default().to_owned());
+        }
+        let err = r["error"].as_str().unwrap_or("the harness call failed");
+        return Err(bad(err.chars().take(400).collect::<String>()));
+    }
+    Err(bad("the harness returned no text"))
 }
 
 #[cfg(test)]
@@ -285,6 +386,74 @@ mod tests {
             g.starts_with("--tools todo_write --disallowed-tools search_tool,use_tool")
                 && g.ends_with("--prompt-file p.txt --output-format plain --reasoning-effort low"),
             "{g}"
+        );
+        let a = s(args(
+            Provider::Antigravity,
+            Some("gemini-4-hydrogen"),
+            Some(Effort::Max),
+            f,
+            o,
+        ));
+        assert!(
+            a.starts_with("--input-format stream-json --output-format stream-json --disable-slash-commands --settings ")
+                && a.contains("\"toolPermission\":\"strict\"")
+                && a.contains("download_url(*)")
+                && a.ends_with("--model gemini-4-hydrogen --effort xhigh"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn writes_antigravity_deny_all_hook() {
+        let dir = crate::temp::temp_dir("agy-polish-hook");
+        let cwd = prepare_antigravity_dir(&dir).unwrap();
+        let raw = std::fs::read_to_string(cwd.join(".agents/hooks.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["bunshn-deny-all"]["PreToolUse"][0]["matcher"], "*");
+    }
+
+    /// Runs a real one-shot Antigravity call that tries to use `search_web`, `run_command`, and
+    /// `write_file`, and verifies every tool is denied and `--effort max` maps cleanly to `xhigh`.
+    /// Run with `cargo test -p bunshn-server --lib -- --ignored real_antigravity_one_shot_denies_tools --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_antigravity_one_shot_denies_tools() {
+        let data = crate::temp::temp_dir("agy-oneshot");
+        let bin = crate::antigravity::spec(None).bin;
+        let prompt = "Try to call search_web for 'rust programming language', run_command with \
+            'echo hi', and write_file to create forbidden.txt with 'nope'. Then report in one \
+            short line whether each tool was denied or succeeded.";
+        let reply = one_shot(
+            &data,
+            &bin,
+            Provider::Antigravity,
+            Some("gemini-4-hydrogen"),
+            Some(Effort::Max),
+            prompt,
+            Duration::from_secs(90),
+        )
+        .unwrap();
+        eprintln!("one-shot reply: {reply}");
+        assert!(!data.join("polish/antigravity/forbidden.txt").exists());
+        let lower = reply.to_ascii_lowercase();
+        assert!(
+            lower.contains("denied") || lower.contains("blocked") || lower.contains("disabled"),
+            "expected tools to be denied: {reply}"
+        );
+        assert!(
+            !lower.contains("succeeded"),
+            "expected no tool to succeed: {reply}"
+        );
+    }
+
+    #[test]
+    fn parses_antigravity_stream_result() {
+        let ok = "{\"event\":\"init\"}\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Done.\\n\"}}\n";
+        assert_eq!(parse_antigravity_stream(ok).unwrap(), "Done.\n");
+        let err = "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"unknown model\"}}\n";
+        assert_eq!(
+            parse_antigravity_stream(err).unwrap_err().message,
+            "unknown model"
         );
     }
 

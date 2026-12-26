@@ -45,6 +45,7 @@ pub fn fits(provider: Provider, tools: Option<&[String]>) -> Result<(), String> 
             Err("Codex cannot tell edit and shell apart: give both of them or neither".into())
         }
         Provider::Grok => Err("Grok cannot be held to a list of tools".into()),
+        Provider::Antigravity => Err("Antigravity cannot be held to a list of tools".into()),
     }
 }
 
@@ -239,5 +240,7 @@ pub(crate) mod tests {
         assert!(fits(Provider::Codex, Some(&[])).is_ok());
         assert!(fits(Provider::Grok, Some(&[])).is_err());
         assert!(fits(Provider::Grok, None).is_ok());
+        assert!(fits(Provider::Antigravity, Some(&[])).is_err());
+        assert!(fits(Provider::Antigravity, None).is_ok());
     }
 }

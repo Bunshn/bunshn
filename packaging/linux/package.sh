@@ -44,6 +44,6 @@ Section: devel
 Priority: optional
 Homepage: https://github.com/Bunshn/bunshn
 Description: Native client and server for coding agents
- Runs Claude Code, Codex, OpenCode and Grok from one desktop window.
+ Runs Claude Code, Codex, OpenCode, Grok and Antigravity from one desktop window.
 CONTROL
 dpkg-deb --root-owner-group --build "$root" "$dir.deb"

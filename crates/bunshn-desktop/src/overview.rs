@@ -144,7 +144,7 @@ pub(crate) struct OverviewState {
 
 pub(crate) use crate::timeline::now_ms;
 
-/// The colour of a harness throughout the Overview (Catppuccin peach, teal, blue, mauve).
+/// The colour of a harness throughout the Overview (Catppuccin peach, teal, blue, mauve, green).
 fn tone(pal: &Palette, p: Provider) -> Hsla {
     let dark = pal.background.l < 0.5;
     let hex = match (p, dark) {
@@ -156,15 +156,18 @@ fn tone(pal: &Palette, p: Provider) -> Hsla {
         (Provider::OpenCode, false) => 0x1E66F5,
         (Provider::Grok, true) => 0xCBA6F7,
         (Provider::Grok, false) => 0x8839EF,
+        (Provider::Antigravity, true) => 0xA6E3A1,
+        (Provider::Antigravity, false) => 0x40A02B,
     };
     rgb(hex).into()
 }
 
-const PROVIDERS: [Provider; 4] = [
+const PROVIDERS: [Provider; 5] = [
     Provider::ClaudeCode,
     Provider::Codex,
     Provider::OpenCode,
     Provider::Grok,
+    Provider::Antigravity,
 ];
 
 /// A thread's numbers over the period.

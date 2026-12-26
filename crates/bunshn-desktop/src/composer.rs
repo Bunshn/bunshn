@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
+use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, mode_note, model_list};
 use bunshn_protocol::{
     AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
     ThreadStatus,
@@ -472,7 +472,10 @@ impl BunshnApp {
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",
-                    format!("Permissions: {}", mode_label(view.mode)),
+                    match mode_note(view.provider, view.mode) {
+                        Some(note) => format!("Permissions: {} — {note}", mode_label(view.mode)),
+                        None => format!("Permissions: {}", mode_label(view.mode)),
+                    },
                     mode_items,
                     !live || view.starting(),
                     pick_mode,
@@ -507,12 +510,18 @@ impl BunshnApp {
                     ))
                 })
                 .child(self.render_model_pick(view, false, pick_w, cx))
-                .child(ghost(
-                    "shield-check",
-                    fit(mode_label(view.mode)),
-                    200.,
-                    Select::new(&self.mode_sel).disabled(!live || view.starting()),
-                ))
+                .child(
+                    ghost(
+                        "shield-check",
+                        fit(mode_label(view.mode)),
+                        200.,
+                        Select::new(&self.mode_sel).disabled(!live || view.starting()),
+                    )
+                    .id("mode-select")
+                    .when_some(mode_note(view.provider, view.mode), |d, note| {
+                        d.tooltip(crate::panel::tip(note.to_owned()))
+                    }),
+                )
                 .child(div().flex_1())
                 .child(self.render_marks(view, show_name, show_bar, cx))
                 .child(self.render_dictate(cx))

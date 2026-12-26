@@ -569,7 +569,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     let readable = json!({"type": "string", "description": "Thread id. Default: your own thread."});
     let project_settings = json!({
         "one_main_thread": {"type": "boolean", "description": "Keep a single pinned main thread, whose agent starts a sub-thread for each piece of work."},
-        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Harness of the project's main thread. Another one starts a new session there."},
+        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Harness of the project's main thread. Another one starts a new session there."},
         "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
         "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
         "steering": {"type": "string", "description": "The user's standing instructions, given to every thread of the project before each prompt that is not a slash command. Replaces the old text; \"\" removes it. Set it only when the user asks."},
@@ -634,13 +634,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
-                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
+                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
-                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks, accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
+                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks (Antigravity edits workspace files without asking), accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
                 "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. At most yours. Default: tree."},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok cannot be limited. Default: yours."},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok and Antigravity cannot be limited. Default: yours."},
             }, "required": ["prompt"]},
         }),
         json!({
@@ -1551,6 +1551,7 @@ fn harness_str(p: Provider) -> &'static str {
         Provider::OpenCode => "opencode",
         Provider::Codex => "codex",
         Provider::Grok => "grok",
+        Provider::Antigravity => "antigravity",
     }
 }
 
@@ -1826,6 +1827,7 @@ fn arg_harness(args: &Value) -> Result<Option<Provider>, String> {
         Some("opencode") => Provider::OpenCode,
         Some("codex") => Provider::Codex,
         Some("grok") => Provider::Grok,
+        Some("antigravity") => Provider::Antigravity,
         Some(o) => return Err(format!("unknown harness {o}")),
     }))
 }

@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -128,6 +128,7 @@ pub enum Provider {
     OpenCode,
     Codex,
     Grok,
+    Antigravity,
 }
 
 impl Provider {
@@ -144,6 +145,7 @@ impl Provider {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
         }
     }
 }

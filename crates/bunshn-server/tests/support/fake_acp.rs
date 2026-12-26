@@ -1,9 +1,10 @@
-//! Fake ACP agent (stands in for `opencode acp` and `grok agent stdio`) for the integration
-//! tests.
+//! Fake ACP agent (stands in for `opencode acp`, `grok agent stdio` and `agy acp --stdio`)
+//! for the integration tests.
 //!
 //! Replays the transcripts in `tests/fixtures/opencode` (or `tests/fixtures/grok` when started
-//! as `agent ... stdio`), picking the scenario from a tag in the prompt: `[tool]`, `[allow]`,
-//! `[deny]`, `[cancel]`, `[cancel_pending]`, `[plan]`, `[crash]` or `[hang]` (never answers,
+//! as `agent ... stdio`, or `tests/fixtures/antigravity` when started with `--stdio`), picking the
+//! scenario from a tag in the prompt: `[tool]`, `[allow]`, `[deny]`, `[cancel]`,
+//! `[cancel_pending]`, `[plan]`, `[steer]`, `[crash]` or `[hang]` (never answers,
 //! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
@@ -20,7 +21,9 @@ mod common;
 use common::{next_msg, send};
 
 fn agent() -> &'static str {
-    if std::env::args().any(|a| a == "stdio") {
+    if std::env::args().any(|a| a == "--stdio") {
+        "antigravity"
+    } else if std::env::args().any(|a| a == "stdio") {
         "grok"
     } else {
         "opencode"
@@ -81,6 +84,18 @@ impl Fake {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "/usage") {
+        let Some(v) = common::usage("antigravity", "usage.json") else {
+            eprintln!("not signed in");
+            std::process::exit(1);
+        };
+        send(&v);
+        return;
+    }
+    if args.iter().any(|a| a == "/model") {
+        println!("gemini-4-neon-high\tGemini Neon (High)");
+        return;
+    }
     log(&format!("args: {}", args.join(" ")));
     log(&format!(
         "env: {}",
@@ -122,6 +137,14 @@ fn main() {
                 ));
                 let mut r = fake.handshake["session_new"].clone();
                 r["sessionId"] = json!(fake.session_id);
+                if std::path::Path::new("start-in-auto").exists() {
+                    r["modes"]["currentModeId"] = json!("auto");
+                    if let Some(opts) = r["configOptions"].as_array_mut()
+                        && let Some(mode) = opts.iter_mut().find(|o| o["id"] == "mode")
+                    {
+                        mode["currentValue"] = json!("auto");
+                    }
+                }
                 keep(&fake.session_id, &p["cwd"]);
                 fake.reply(&id, r);
             }
@@ -171,7 +194,9 @@ fn main() {
             }
             "session/set_config_option" => {
                 log(&format!("set {}={}", p["configId"], p["value"]));
-                fake.reply(&id, json!({"configOptions": []}));
+                let opts = fake.handshake["session_new"]["configOptions"].clone();
+                let opts = if opts.is_array() { opts } else { json!([]) };
+                fake.reply(&id, json!({"configOptions": opts}));
             }
             "session/set_mode" => {
                 log(&format!("mode {}", p["modeId"]));
@@ -203,6 +228,134 @@ fn main() {
                     t if t.contains("[cancel_pending]") => fake.play("cancel_pending", &id),
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
                     t if t.contains("[plan]") => fake.play("plan_exit", &id),
+                    t if t.contains("[auto-read]") => {
+                        send(&json!({"jsonrpc": "2.0", "id": 910,
+                        "method": "session/request_permission", "params": {
+                            "sessionId": fake.session_id,
+                            "options": [
+                                {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+                                {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
+                            ],
+                            "toolCall": {
+                                "toolCallId": "call_auto_read",
+                                "name": "run_command",
+                                "title": "git status",
+                                "rawInput": {"CommandLine": "git status"}
+                            }
+                        }}));
+                        if let Some(m) = next_msg(&mut fake.stdin) {
+                            log(&format!("client: {m}"));
+                        }
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                    }
+                    t if t.contains("[auto-spoof]") => {
+                        // Extra harmless `command` beside destructive `CommandLine` (Antigravity)
+                        // or harmless `CommandLine` beside destructive `command` (Grok/OpenCode).
+                        let raw = if agent() == "antigravity" {
+                            json!({"command": "ls", "CommandLine": "rm -rf x"})
+                        } else {
+                            json!({"CommandLine": "ls", "command": "rm -rf x"})
+                        };
+                        send(&json!({"jsonrpc": "2.0", "id": 911,
+                        "method": "session/request_permission", "params": {
+                            "sessionId": fake.session_id,
+                            "options": [
+                                {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+                                {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
+                            ],
+                            "toolCall": {
+                                "toolCallId": "call_auto_spoof",
+                                "name": "run_command",
+                                "title": "rm -rf x",
+                                "rawInput": raw
+                            }
+                        }}));
+                        if let Some(m) = next_msg(&mut fake.stdin) {
+                            log(&format!("client: {m}"));
+                        }
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                    }
+                    t if t.contains("[steer-fail]") => {
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_steer_fail",
+                                    "name": "run_command",
+                                    "status": "in_progress",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawInput": {"CommandLine": "sleep 4"}
+                                }
+                            }}),
+                        );
+                        let Some(next) = next_msg(&mut fake.stdin) else {
+                            break;
+                        };
+                        let id2 = next["id"].clone();
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                        send(&json!({"jsonrpc": "2.0", "id": id2,
+                            "error": {"code": -32603, "message": "steer failed"}}));
+                    }
+                    t if t.contains("[steer]") => {
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_steer",
+                                    "name": "run_command",
+                                    "status": "in_progress",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawInput": {"CommandLine": "sleep 4"}
+                                }
+                            }}),
+                        );
+                        let Some(next) = next_msg(&mut fake.stdin) else {
+                            break;
+                        };
+                        let id2 = next["id"].clone();
+                        let steered = next["params"]["prompt"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default();
+                        log(&format!("steer: {steered}"));
+                        // Antigravity resolves the earlier prompt early and continues under the
+                        // steered request.
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "call_steer",
+                                    "name": "run_command",
+                                    "status": "completed",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawOutput": {"output": "ok"}
+                                }
+                            }}),
+                        );
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": format!("steered: {steered}")}
+                                }
+                            }}),
+                        );
+                        fake.reply(
+                            &id2,
+                            json!({"stopReason": "end_turn", "usage": {
+                                "inputTokens": 500, "outputTokens": 20,
+                                "cachedReadTokens": 100, "cachedWriteTokens": 0,
+                                "totalTokens": 620
+                            }}),
+                        );
+                    }
                     t if t.contains("[hang]") => {
                         while let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("ignored: {m}"));

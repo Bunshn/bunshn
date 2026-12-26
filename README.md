@@ -6,14 +6,14 @@
 
 ---
 
-Start threads with Claude Code, Codex, OpenCode or Grok Build, watch them work, approve what they do, and review every change, on your machine
+Start threads with Claude Code, Codex, OpenCode, Grok Build or Antigravity, watch them work, approve what they do, and review every change, on your machine
 or on another one over the network. There is an [Android app](mobile/README.md) as a companion.
 
 Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast and stays light on memory and CPU.
 
 ## What it does
 
-- **Every agent in one place:** Claude Code, Codex, OpenCode and Grok Build side by side, with
+- **Every agent in one place:** Claude Code, Codex, OpenCode, Grok Build and Antigravity side by side, with
   streamed replies, tool calls, approvals, stop and resume. Switch harness or model mid-thread.
 - **Review every change:** a checkpoint per turn, unified or split diffs, revert a file or
   rewind a whole thread.
@@ -39,8 +39,9 @@ too, but is not tested.
 
 1. Install [git](https://git-scm.com/install/windows) and at least one agent, and sign in to it:
    [Claude Code](https://code.claude.com/docs/en/setup),
-   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/) or
-   [Grok Build](https://docs.grok.com/build/overview).
+   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/),
+   [Grok Build](https://docs.grok.com/build/overview) or
+   [Antigravity](https://antigravity.google/docs/getting-started?tab=cli).
 2. Install Bunshn, in PowerShell:
 
    ```powershell
@@ -103,7 +104,7 @@ window zoom.
    the Visual Studio C++ Build Tools with the Windows SDK, plus CMake.
 2. `cargo build --release`
 3. Run `target/release/bunshn-desktop`. It starts `bunshn-server` from the same folder when none
-   is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`)
+   is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`, `agy`)
    and `git` on `PATH`.
 
 Or hand it to a coding agent:

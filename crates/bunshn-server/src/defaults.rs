@@ -1,7 +1,7 @@
 //! What each harness runs when no model or effort is picked (`Request::HarnessDefault`), asked
 //! of the harness itself: Claude's `initialize` and `get_settings` control requests, Codex
 //! `config/read` then `model/list`, a short-lived `opencode serve`'s `/api/model/default`,
-//! `grok models` plus Grok's model cache. Cached for a while.
+//! `grok models` plus Grok's model cache, and `agy -p /model`. Cached for a while.
 
 use std::{
     collections::HashMap,
@@ -256,12 +256,65 @@ pub fn parse_codex(config: &Value, list: &Value) -> Default {
     (Some(model), effort)
 }
 
+/// Antigravity: `agy -p /model` prints `<slug>\t<Display Name>` for the active default model.
+pub async fn antigravity(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let mut cmd = command(bin, dir);
+    cmd.args(["-p", "/model"]);
+    let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
+    Ok(parse_antigravity(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_antigravity(out: &str) -> Default {
+    let Some((raw_id, raw_name)) = out.lines().find_map(|l| l.trim().split_once('\t')) else {
+        return (None, None);
+    };
+    let (raw_id, raw_name) = (raw_id.trim(), raw_name.trim());
+    if raw_id.is_empty() {
+        return (None, None);
+    }
+    const EFFORTS: [(&str, &[&str]); 5] = [
+        ("low", &[" (Low)"]),
+        ("medium", &[" (Medium)"]),
+        ("high", &[" (High)"]),
+        ("xhigh", &[" (XHigh)", " (Extra)"]),
+        ("max", &[" (Max)"]),
+    ];
+    for (effort, labels) in EFFORTS {
+        let slug_suffix = format!("-{effort}");
+        if let Some(id) = raw_id.strip_suffix(&slug_suffix) {
+            let name = labels
+                .iter()
+                .find_map(|l| raw_name.strip_suffix(l))
+                .unwrap_or(raw_name);
+            return (
+                Some(ModelInfo {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                }),
+                Some(effort.to_owned()),
+            );
+        }
+    }
+    (
+        Some(ModelInfo {
+            id: raw_id.to_owned(),
+            name: if raw_name.is_empty() {
+                raw_id.to_owned()
+            } else {
+                raw_name.to_owned()
+            },
+        }),
+        None,
+    )
+}
+
 pub(crate) fn key(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "claude",
         Provider::OpenCode => "opencode",
         Provider::Codex => "codex",
         Provider::Grok => "grok",
+        Provider::Antigravity => "antigravity",
     }
 }
 
@@ -308,6 +361,25 @@ mod tests {
             (m.unwrap().name.as_str(), e.as_deref()),
             ("A", Some("ultra"))
         );
+
+        let (m, e) = parse_antigravity("gemini-4-neon-high\tGemini Neon (High)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e.as_deref()),
+            ("gemini-4-neon", "Gemini Neon", Some("high"))
+        );
+        let (m, e) = parse_antigravity("gemini-4-neon-xhigh\tGemini Neon (XHigh)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e.as_deref()),
+            ("gemini-4-neon", "Gemini Neon", Some("xhigh"))
+        );
+        let (m, e) = parse_antigravity("gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", None)
+        );
     }
 }
 
@@ -318,9 +390,15 @@ mod real {
     #[ignore]
     async fn real_defaults() {
         let dir = crate::temp::temp_dir("defaults");
-        let (claude, grok, opencode) = ("claude".into(), "grok".into(), "opencode".into());
+        let (claude, grok, opencode, agy) = (
+            "claude".into(),
+            "grok".into(),
+            "opencode".into(),
+            "agy".into(),
+        );
         println!("claude {:?}", super::claude(&claude, &dir).await);
         println!("grok {:?}", super::grok(&grok, &dir).await);
         println!("opencode {:?}", super::opencode(&opencode, &dir).await);
+        println!("antigravity {:?}", super::antigravity(&agy, &dir).await);
     }
 }

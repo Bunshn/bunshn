@@ -17,7 +17,14 @@ flowchart LR
 
 ## 1. Protocol
 
-Append `Foo` at the end of `Provider` in `crates/bunshn-protocol/src/lib.rs`. Postcard encodes variants by position, so never insert it earlier. Appending is not a breaking change, so `PROTOCOL_VERSION` stays as it is.
+Append `Foo` at the end of `Provider` in `crates/bunshn-protocol/src/lib.rs`. Postcard encodes variants by position, so never insert it earlier.
+
+Because `Provider` appears on every thread in the `Welcome` snapshot and in `ListHarnesses`, an older client cannot decode replies once `Foo` exists. Adding a harness therefore requires a protocol bump:
+
+1. Bump `PROTOCOL_VERSION` in `crates/bunshn-protocol/src/lib.rs`.
+2. Update the current version and version list in `docs/PROTOCOL.md`.
+3. Regenerate `crates/bunshn-protocol/tests/golden.txt` with `BUNSHN_UPDATE_GOLDEN=1 cargo test -p bunshn-protocol --test golden` and verify only expected lines changed.
+4. Use a `feat!:` commit so semantic-release bumps the version for desktop and mobile together.
 
 Most `match`es on `Provider` are exhaustive, so `cargo build --workspace` lists nearly every place to extend. These will **not** fail to compile, so check them by hand:
 
@@ -169,7 +176,7 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 
 ## Checklist
 
-- [ ] `Provider::Foo` appended last in `bunshn-protocol`
+- [ ] `Provider::Foo` appended last in `bunshn-protocol`, `PROTOCOL_VERSION` bumped, `docs/PROTOCOL.md` updated, `tests/golden.txt` regenerated, and `feat!:` commit used
 - [ ] `foo.rs` with an `AcpSpec`, or an adapter implementing `ProviderAdapter`
 - [ ] `Config.foo_bin`, `BUNSHN_FOO_BIN` via `resolve_program`, `main.rs` sets `None`
 - [ ] `Core` field, every `Provider` match in `lib.rs`, `(Provider::Foo, bin)` in `bins`
@@ -186,5 +193,5 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 - [ ] `drive.rs` `--provider foo`
 - [ ] Fake binary, fixtures, integration tests, ignored `real_foo_smoke` and `real_foo_agent_tools`
 - [ ] `real_defaults` and `real_commands` cases
-- [ ] `docs/providers/foo.md`, a `docs/STATUS.md` line
+- [ ] `docs/providers/foo.md`, a `docs/STATUS.md` line, and `.github/ISSUE_TEMPLATE/bug.yml` option
 - [ ] `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`

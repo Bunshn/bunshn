@@ -26,6 +26,7 @@ fn config(data_dir: &Path) -> Config {
         opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
+        antigravity_bin: None,
         forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
@@ -40,7 +41,7 @@ fn config(data_dir: &Path) -> Config {
     }
 }
 
-/// Fake OpenCode (over ACP), Codex and Grok; `claude_bin` as given.
+/// Fake OpenCode (over ACP), Codex, Grok and Antigravity; `claude_bin` as given.
 fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
     Config {
         claude_bin,
@@ -48,6 +49,7 @@ fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
         opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        antigravity_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         ..config(data_dir)
     }
 }
@@ -2885,6 +2887,7 @@ async fn opencode_failures_complete_the_turn() {
         opencode_bin: Some(dir.join("no-such-opencode")),
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-antigravity")),
         ..config(&data)
     })
     .await
@@ -4052,6 +4055,407 @@ async fn real_codex_smoke() {
 #[ignore]
 async fn real_grok_smoke() {
     real_provider_smoke(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+// ---- Antigravity through the generic ACP adapter, against fake-acp (tests/fixtures/antigravity) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_turns_approvals_steer_and_mcp() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // Antigravity's ACP `mode` option lists permission modes, not agents.
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Agents")
+    };
+    assert!(agents.is_empty() && current.is_none());
+
+    // Live models come from the session's `model` config option.
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Models")
+    };
+    assert!(models.iter().any(|m| m.id == "gemini-4-neon"));
+    assert_eq!(current.as_deref(), Some("gemini-4-hydrogen"));
+
+    // Text turn: synthesised message id, token usage and context window from `usage_update`.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (12940, 30));
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(11970), Some(1_048_576))
+    );
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, "PONG");
+    let log = rig.acp_log();
+    assert!(log.contains("args: acp --stdio"), "{log}");
+    assert!(log.contains(r#"set "model"="gemini-4-hydrogen""#), "{log}");
+
+    // Shell command approval (allowed once), with output from `rawOutput.output`.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
+            if tool_name == "run_command" && input_summary == "echo bunshn"),
+        "{req:?}"
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"allow""#));
+
+    // Denied command: `rawOutput` string reaches `ToolCallFinished`, and the reply queues next.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("skip it"))
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"deny""#));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ToolCallFinished { ok: false, output_excerpt, .. }
+            if output_excerpt.contains("user denied permission")
+    )));
+    rig.wait_reply_turn("skip it").await;
+
+    // Read-only Bunshn MCP tool (`mcp_bunshn_list_threads`) is auto-approved without prompting.
+    rig.prompt("[tool]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    // Mid-turn steering sends a concurrent `session/prompt` and finishes cleanly with its reply.
+    rig.prompt("[steer]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    let r = rig
+        .call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "include STEERED_OK".into(),
+            files: Vec::new(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.contains("steered: include STEERED_OK"))
+    );
+    assert!(rig.acp_log().contains("steer: include STEERED_OK"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_bypass_cancel_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gemini-4-hydrogen".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.call(Request::SetThreadEffort {
+        thread_id: rig.thread.clone(),
+        effort: Some(Effort::Low),
+    })
+    .await;
+
+    // Cancel a running command: `tool_call` already started it as `in_progress`.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = rig.acp_log();
+    assert!(
+        log.contains("args: acp --stdio --dangerously-skip-permissions"),
+        "{log}"
+    );
+    assert!(log.contains(r#"set "thought_level"="low""#), "{log}");
+    assert!(log.contains("session/cancel"), "{log}");
+
+    // `/compact` succeeds and emits the compacted note.
+    rig.prompt("/compact").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::MessageAppended { role: Role::System, text, .. } if text == bunshn_protocol::COMPACTED
+    )));
+
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server: session loads and replayed history is not recorded as new events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains("load ses_fake"));
+    assert_eq!(assistant_texts(&rig).len(), 1);
+    server.shutdown().await;
+}
+
+/// Default, AcceptEdits, Plan, Auto and Bypass modes: checks the ACP `mode` option set on the
+/// session, verifies `--dangerously-skip-permissions` appears only in Bypass and disappears on
+/// leaving Bypass, and confirms Auto inspects only the agent's own command field (`CommandLine`
+/// for Antigravity, `command` for Grok).
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_modes_bypass_and_auto_command_field() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    let set_mode = |rig: &Rig, permission_mode: PermissionMode| Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gemini-4-hydrogen".into()),
+        permission_mode,
+    };
+    let last_args = |rig: &Rig| -> String {
+        rig.acp_log()
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("args: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // When `agy` starts in `auto` (its default on sandboxed personal accounts), Bunshn's Default
+    // mode still explicitly switches the session to `mode="default"`, without the bypass flag.
+    std::fs::write(dir.join("start-in-auto"), "").unwrap();
+    for (mode, expected) in [
+        (PermissionMode::Default, r#"set "mode"="default""#),
+        (PermissionMode::AcceptEdits, r#"set "mode"="accept-edits""#),
+        (PermissionMode::Plan, r#"set "mode"="plan""#),
+    ] {
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        rig.prompt("[text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let args = last_args(&rig);
+        assert!(
+            !args.contains("--dangerously-skip-permissions"),
+            "{mode:?}: {args}"
+        );
+        assert!(
+            rig.acp_log().contains(expected),
+            "{mode:?}: {}",
+            rig.acp_log()
+        );
+    }
+    std::fs::remove_file(dir.join("start-in-auto")).unwrap();
+
+    // Auto sets `mode="auto"`, omits the bypass flag, auto-approves a read-only `CommandLine`,
+    // and still asks when a harmless `command` tries to spoof a destructive `CommandLine`.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Auto)).await,
+        Response::Ok
+    );
+    rig.prompt("[auto-read]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+    assert!(rig.acp_log().contains(r#"set "mode"="auto""#));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    rig.prompt("[auto-spoof]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+
+    // Bypass adds `--dangerously-skip-permissions`, and leaving Bypass removes it again.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::BypassPermissions))
+            .await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Default)).await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    // Grok in Auto ignores a harmless `CommandLine` when its own `command` field is destructive.
+    let grok = new_thread(&mut rig, "grok-auto").await;
+    assert_eq!(
+        rig.call(Request::SetThreadProvider {
+            thread_id: grok.clone(),
+            provider: Provider::Grok,
+            model: Some("grok-4.5".into()),
+        })
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        rig.call(Request::SetThreadOptions {
+            thread_id: grok.clone(),
+            model: Some("grok-4.5".into()),
+            permission_mode: PermissionMode::Auto,
+        })
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        rig.call(Request::SendPrompt {
+            thread_id: grok.clone(),
+            text: "[auto-spoof]".into(),
+        })
+        .await,
+        Response::Ok
+    );
+    let req = rig
+        .wait_event(
+            |e| matches!(e, Event::ApprovalRequested { thread_id, .. } if *thread_id == grok),
+        )
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig
+        .wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == grok))
+        .await;
+    assert_eq!(completed(&done), (true, None));
+
+    server.shutdown().await;
+}
+
+/// Steering edge cases: a failing steered `session/prompt` fails the turn with its error, and a
+/// message steered just as a fast turn finishes still runs cleanly as the next turn rather than
+/// running outside any turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_steer_failure_and_turn_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // A steered `session/prompt` that fails surfaces its error as the turn's failure.
+    rig.prompt("[steer-fail]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    assert_eq!(
+        rig.call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "boom".into(),
+            files: Vec::new(),
+        })
+        .await,
+        Response::Ok
+    );
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("steer failed".into())));
+
+    // A `SteerPrompt` sent right as a fast turn ends is never left orphaned outside a turn:
+    // either it steers the turn or runs cleanly as the next turn, ending Idle.
+    rig.prompt("[text]").await;
+    assert_eq!(
+        rig.call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "[text] follow-up".into(),
+            files: Vec::new(),
+        })
+        .await,
+        Response::Ok
+    );
+    // Wait until every prompt has finished and the thread is back to Idle.
+    let thread = rig.thread.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let t = rig.snapshot_thread(&thread).await;
+        let seen_follow = rig.acp_log().contains("prompt: [text] follow-up")
+            || rig.acp_log().contains("steer: [text] follow-up");
+        if t.status == ThreadStatus::Idle && seen_follow {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "thread did not settle: status={:?}, log={}",
+            t.status,
+            rig.acp_log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.shutdown().await;
+}
+
+/// Needs the real `agy` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_antigravity_smoke`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_antigravity_smoke() {
+    real_provider_smoke(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// A text turn, a command approval (allowed), and a resume after a server restart.
@@ -6274,7 +6678,8 @@ async fn harnesses_are_listed_with_the_server_binaries() {
             Provider::ClaudeCode,
             Provider::OpenCode,
             Provider::Codex,
-            Provider::Grok
+            Provider::Grok,
+            Provider::Antigravity,
         ]
     );
     // The configured executables are what is reported (the fakes, here).
@@ -6756,6 +7161,10 @@ async fn agent_tools_limit_a_child() {
             "Codex",
         ),
         (serde_json::json!({"tools": [], "harness": "grok"}), "Grok"),
+        (
+            serde_json::json!({"tools": [], "harness": "antigravity"}),
+            "Antigravity",
+        ),
     ] {
         let err = mcp.tool("spawn_thread", spawn(bad)).await.unwrap_err();
         assert!(err.contains(why), "{err}");
@@ -7089,6 +7498,13 @@ async fn real_opencode_agent_tools() {
 #[ignore = "runs the real grok CLI"]
 async fn real_grok_agent_tools() {
     real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// The same with real Antigravity CLI (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real agy CLI"]
+async fn real_antigravity_agent_tools() {
+    real_agent_tools(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// Real children that may only read write no file, though their mode is Bypass; those with `edit`
@@ -10436,6 +10852,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
         Provider::Codex,
         Provider::OpenCode,
         Provider::Grok,
+        Provider::Antigravity,
     ] {
         let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
         let more = std::fs::canonicalize(&more).unwrap();
@@ -10473,6 +10890,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
                 format!("{}/*\":\"allow", more.replace('\\', "/")),
             ),
             Provider::Grok => ("fake-acp.log", format!("--add-dir {more} agent")),
+            Provider::Antigravity => ("fake-acp.log", format!("--add-dir {more} acp --stdio")),
         };
         let seen = |rig: &Rig| {
             let log = std::fs::read_to_string(rig.dir.join(log)).unwrap();
@@ -11693,6 +12111,7 @@ async fn attachments_reach_every_harness() {
         (Provider::Codex, "gpt-6"),
         (Provider::OpenCode, "opencode-go/glm-5.3-flash"),
         (Provider::Grok, "grok-4.7-build-fast"),
+        (Provider::Antigravity, "gemini-4-hydrogen"),
     ] {
         rig.call(Request::SetThreadProvider {
             thread_id: rig.thread.clone(),
@@ -11712,7 +12131,9 @@ async fn attachments_reach_every_harness() {
             assert!(log.contains(r#"part: "image" "image/png""#), "{log}");
             let log = plain(log).replace('\\', "/");
             let granted = match provider {
-                Provider::Grok => format!("--add-dir {}", data.to_string_lossy()),
+                Provider::Grok | Provider::Antigravity => {
+                    format!("--add-dir {}", data.to_string_lossy())
+                }
                 _ => format!("{folder}/*\":\"allow\""),
             };
             assert!(
@@ -12829,7 +13250,7 @@ fn told(rig: &Rig, provider: Provider) -> String {
     match provider {
         Provider::ClaudeCode => rig.fake_log(),
         Provider::Codex => rig.codex_log(),
-        Provider::Grok => rig.acp_log(),
+        Provider::Grok | Provider::Antigravity => rig.acp_log(),
         Provider::OpenCode => http_log(rig),
     }
 }
@@ -12888,7 +13309,10 @@ async fn lost_session(provider: Provider) {
     }
     let server = start_all(&data).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
-    if matches!(provider, Provider::OpenCode | Provider::Grok) {
+    if matches!(
+        provider,
+        Provider::OpenCode | Provider::Grok | Provider::Antigravity
+    ) {
         let thread_id = rig.thread.clone();
         rig.call(Request::ListModels { thread_id }).await;
         let reason = thread_now(&rig).await.handoff;
@@ -12943,6 +13367,11 @@ async fn a_lost_session_starts_with_the_conversation_grok() {
     lost_session(Provider::Grok).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_antigravity() {
+    lost_session(Provider::Antigravity).await;
+}
+
 /// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What
 /// the harness was told since, and the note about the removal.
 async fn turn_then_no_worktree(
@@ -12993,6 +13422,7 @@ async fn a_session_follows_its_thread_out_of_a_worktree() {
             Provider::Codex => "resume ",
             Provider::OpenCode => "move ses_",
             Provider::Grok => "fork ",
+            Provider::Antigravity => unreachable!("Antigravity hands over on move"),
         };
         assert!(log.contains(did), "{provider:?}: {log}");
         assert!(log.contains("this thread now works in"), "{log}");
@@ -13040,9 +13470,10 @@ async fn a_session_that_cannot_follow_is_handed_over() {
         (Provider::Codex, "fake-forget"),
         (Provider::OpenCode, "fake-stays"),
         (Provider::Grok, "fake-forget"),
+        (Provider::Antigravity, "fake-forget"),
     ];
-    let [a, b, c, d] = cases.map(one);
-    tokio::join!(a, b, c, d);
+    let [a, b, c, d, e] = cases.map(one);
+    tokio::join!(a, b, c, d, e);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13227,6 +13658,7 @@ async fn plan_limits_of_each_harness() {
         (Provider::Codex, "1d", 920),
         (Provider::OpenCode, "budget", 15),
         (Provider::Grok, "week", 425),
+        (Provider::Antigravity, "5h Gemini", 64),
     ] {
         let l = plan_limits(&mut rig, provider, false).await;
         assert_eq!(
@@ -13718,6 +14150,35 @@ async fn a_limit_of_each_harness() {
     send(&mut rig, &grok, "[limit]").await;
     let s = next_stop(&mut rig, &grok).await.unwrap();
     assert_eq!(s.name, "7-day");
+
+    let agy = new_thread(&mut rig, "antigravity").await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: agy.clone(),
+        provider: Provider::Antigravity,
+        model: Some("gemini-4-hydrogen".into()),
+    })
+    .await;
+    send(&mut rig, &agy, "[limit]").await;
+    turn_of(&mut rig, &agy).await;
+    rig.settle().await;
+    let none =
+        |e: &Event| matches!(e, Event::LimitStopChanged { thread_id, .. } if *thread_id == agy);
+    assert_eq!(rig.count(none), 0, "that was no limit");
+    let full = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "description": "Models within this group: Gemini Hydrogen",
+             "buckets": [{"id": "gemini-weekly", "window": "weekly",
+                          "remaining_fraction": 0.0, "reset_time": "2099-12-30T15:07:43Z"}]},
+            {"name": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5",
+             "buckets": [{"id": "3p-weekly", "window": "weekly",
+                          "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}]}
+        ]}}
+    });
+    std::fs::write(data.join("polish/usage.json"), full.to_string()).unwrap();
+    send(&mut rig, &agy, "[limit]").await;
+    let s = next_stop(&mut rig, &agy).await.unwrap();
+    assert_eq!(s.name, "7-day Gemini");
     server.shutdown().await;
 }
 

@@ -544,6 +544,7 @@ impl BunshnApp {
             };
             let mut notes: Vec<AnyElement> = Vec::new();
             let mut rows: Vec<AnyElement> = Vec::new();
+            let mut skipped: Vec<&str> = Vec::new();
             for w in windows {
                 let r = reading.expect("it has windows");
                 let gone = r.passed(w, at);
@@ -556,8 +557,11 @@ impl BunshnApp {
                 }
                 if !counts {
                     let only = w.long.split_once(", ").map_or(w.long.as_str(), |(_, m)| m);
-                    let s = format!("{only} does not count for this thread.");
-                    notes.push(sub(s).into_any_element());
+                    if !skipped.contains(&only) {
+                        skipped.push(only);
+                        let s = format!("{only} does not count for this thread.");
+                        notes.push(sub(s).into_any_element());
+                    }
                 }
             }
             let mut body = body.children(rows);

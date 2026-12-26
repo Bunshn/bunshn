@@ -229,6 +229,7 @@ impl Core {
         left.extend(self.codex.left_at_work());
         left.extend(self.opencode.left_at_work());
         left.extend(self.grok.left_at_work());
+        left.extend(self.antigravity.left_at_work());
         holds.extend(left.into_iter().map(|l| {
             let whose = l.thread.map_or_else(|| "Codex".to_owned(), |id| name(&id));
             format!("{whose} left {} running", short(&l.what, 40))
