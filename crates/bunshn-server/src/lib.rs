@@ -27,6 +27,7 @@ pub mod mcp;
 mod oauth;
 mod opencode;
 mod opencode_http;
+mod plan;
 mod polish;
 mod provider;
 mod review;
@@ -118,6 +119,8 @@ pub struct Timeouts {
     pub stop_grace: Duration,
     /// How long a connection has to say hello.
     pub hello: Duration,
+    /// How soon a harness is asked again for the limits of its plan when the user wants that.
+    pub limits_again: Duration,
 }
 
 impl Default for Timeouts {
@@ -126,6 +129,7 @@ impl Default for Timeouts {
             report_hold: Duration::from_secs(10 * 60),
             stop_grace: acp_adapter::CANCEL_GRACE,
             hello: HELLO_TIMEOUT,
+            limits_again: Duration::from_secs(10),
         }
     }
 }
@@ -167,6 +171,7 @@ struct Core {
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
+    plans: plan::Plans,
     commands: Arc<commands::Commands>,
     updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
@@ -810,6 +815,13 @@ impl Core {
                 self.defaults.store(provider, m.clone());
                 Ok(reply(m))
             }
+            Request::PlanLimits {
+                provider,
+                again,
+                start,
+            } => Ok(Response::PlanLimits(
+                self.plan_limits(provider, again, start).await,
+            )),
             Request::ListCommands {
                 project_id,
                 provider,
@@ -1478,6 +1490,7 @@ impl Server {
             starting: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
+            plans: Default::default(),
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
@@ -1926,6 +1939,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        | Request::PlanLimits { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
         | Request::PreviewHandoff { .. }

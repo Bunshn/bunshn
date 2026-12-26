@@ -85,6 +85,14 @@ pub enum OpenCode {
 }
 
 impl OpenCode {
+    /// The server of some thread, if one runs.
+    pub fn running(&self) -> Option<crate::http::Endpoint> {
+        match self {
+            Self::Http(a) => a.running(),
+            Self::Acp(_) => None,
+        }
+    }
+
     pub async fn list_agents(
         &self,
         ctx: &ThreadCtx,

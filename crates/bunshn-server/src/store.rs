@@ -13,12 +13,12 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage,
-    Wait, Workspace,
+    EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow, MAX_FRAME, MAX_SCRATCH,
+    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
+    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
+    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -232,6 +232,9 @@ CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS limit_readings(
+    provider TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, used INTEGER NOT NULL,
+    resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -1129,6 +1132,49 @@ impl Store {
         })
     }
 
+    /// Keep a reading of an account's limits, for eight days, and say when each will be full at
+    /// the pace so far: only once a tenth of its window has passed and it was read three times.
+    pub fn pace(
+        &self,
+        provider: Provider,
+        windows: &mut [LimitWindow],
+        now: i64,
+    ) -> anyhow::Result<()> {
+        /// Harnesses give the time of the same reset with some seconds of difference.
+        const SAME: i64 = 5 * 60_000;
+        let key = crate::defaults::key(provider);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM limit_readings WHERE at < ?1",
+            [now - 8 * 86_400_000],
+        )?;
+        for w in windows {
+            tx.execute(
+                "INSERT INTO limit_readings(provider, name, at, used, resets_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![key, w.short, now, w.used, w.resets_at],
+            )?;
+            let (Some(resets), Some(minutes)) = (w.resets_at, w.minutes) else {
+                continue;
+            };
+            let read: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
+                params![key, w.short, resets, SAME],
+                |r| r.get(0),
+            )?;
+            let length = i64::from(minutes) * 60_000;
+            let start = resets - length;
+            let passed = now - start;
+            if read >= 3 && w.used > 0 && !w.full && passed * 10 >= length {
+                let full = start + passed.saturating_mul(1000) / i64::from(w.used);
+                w.full_at = (full > now && full < resets).then_some(full);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
         let _ = self.eph.send(event);
@@ -1305,6 +1351,7 @@ impl Store {
             | Request::CloseTerminal { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }

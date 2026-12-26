@@ -178,6 +178,11 @@ fn main() {
                 }
             }
             "session/cancel" => log("cancel (idle)"),
+            "_x.ai/billing" => fake.reply(
+                &id,
+                json!({"config": {"creditUsagePercent": 42.5, "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2099-12-30T20:00:00Z"}}}),
+            ),
             _ if !id.is_null() => {
                 send(&json!({"jsonrpc": "2.0", "id": id,
                                   "error": {"code": -32601, "message": "Method not found"}}));

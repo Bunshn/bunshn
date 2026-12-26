@@ -402,6 +402,13 @@ impl OpenCodeHttp {
         }
     }
 
+    /// The server of some thread, if one runs.
+    pub fn running(&self) -> Option<Endpoint> {
+        let threads = lock(&self.0.threads);
+        let s = threads.values().find_map(|t| t.session.as_ref())?;
+        Some(s.ep.clone())
+    }
+
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
         f(lock(&self.0.threads).entry(id.clone()).or_default())
     }

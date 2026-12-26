@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
-    MAX_STEERING, MAX_UNSENT, MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry,
-    PlanStatus, PrState, Project, ProjectId, Provider, Request, Response, Role, STEERED,
-    ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
-    Unsent, Workspace,
+    AccountLimits, ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope,
+    Effort, EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff,
+    HandoffReason, LimitState, MAX_STEERING, MAX_UNSENT, MergeOutcome, MessageTo, Pairing,
+    PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
+    Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin,
+    ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -12625,5 +12625,137 @@ async fn a_fork_in_another_harness_keeps_what_it_began_with() {
     rig.prompt("theirs [text]").await;
     rig.wait_idle_after_turn().await;
     assert!(rig.acp_log().contains(&h.text), "{}", rig.acp_log());
+    server.shutdown().await;
+}
+
+// ---- Limits of a plan ----
+
+async fn plan_limits(rig: &mut Rig, provider: Provider, start: bool) -> AccountLimits {
+    let again = true;
+    let ask = Request::PlanLimits {
+        provider,
+        again,
+        start,
+    };
+    let Response::PlanLimits(l) = rig.call(ask).await else {
+        panic!("expected limits")
+    };
+    assert_eq!(l.provider, provider);
+    l
+}
+
+fn limit_names(l: &AccountLimits) -> Vec<(String, u32)> {
+    let LimitState::Known(w) = &l.state else {
+        panic!("{l:?}")
+    };
+    w.iter().map(|w| (w.short.clone(), w.used)).collect()
+}
+
+/// Each harness is asked by a process of its own, only when a client wants that, and one that
+/// fails leaves no old number behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_limits_of_each_harness() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.opencode_acp = false;
+    config.timeouts.limits_again = Duration::ZERO;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let there = data.join("polish");
+    let mut asked = 0;
+    for (provider, name, used) in [
+        (Provider::ClaudeCode, "7d", 144),
+        (Provider::Codex, "1d", 920),
+        (Provider::OpenCode, "budget", 15),
+        (Provider::Grok, "week", 425),
+    ] {
+        let l = plan_limits(&mut rig, provider, false).await;
+        assert_eq!(
+            (l.state, l.read_at),
+            (LimitState::Unknown(String::new()), 0)
+        );
+
+        let l = plan_limits(&mut rig, provider, true).await;
+        assert_eq!(limit_names(&l)[0], (name.to_owned(), used));
+        assert!(l.read_at > 0 && l.now >= l.read_at);
+        if provider == Provider::Grok {
+            continue; // Its stand-in has no other answer.
+        }
+        asked += 1;
+        // Without `again` it is answered from memory.
+        let ask = Request::PlanLimits {
+            provider,
+            again: false,
+            start: true,
+        };
+        rig.call(ask).await;
+        let log = std::fs::read_to_string(there.join("fake-usage.log")).unwrap();
+        assert_eq!(log.lines().count(), asked, "{provider:?}");
+
+        std::fs::write(there.join("usage.json"), "refuse").unwrap();
+        let l = plan_limits(&mut rig, provider, true).await;
+        asked += 1;
+        assert!(
+            matches!(&l.state, LimitState::Unknown(why) if !why.is_empty()),
+            "{l:?}"
+        );
+        std::fs::remove_file(there.join("usage.json")).unwrap();
+    }
+    server.shutdown().await;
+}
+
+/// A Claude that runs for a thread is asked instead of a new one, and that does not keep it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_agent_tells_its_limits() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.timeouts.limits_again = Duration::ZERO;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let l = plan_limits(&mut rig, Provider::ClaudeCode, false).await;
+    assert_eq!(limit_names(&l)[0], ("7d".to_owned(), 144));
+    assert!(!data.join("polish/fake-usage.log").exists());
+    server.end_unused_agents(Duration::from_secs(1)).await;
+    rig.turn("[text]").await;
+    assert_eq!(rig.fake_log().matches("args:").count(), 2);
+    server.shutdown().await;
+}
+
+/// The pace is told once there are three readings, and only when it ends before the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pace_of_a_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.timeouts.limits_again = Duration::ZERO;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    std::fs::create_dir_all(data.join("polish")).unwrap();
+    // Half of the 5 hours are over.
+    let resets = chrono::Utc::now() + chrono::Duration::minutes(150);
+    let say = |percent: u32| {
+        let u = serde_json::json!({"subscription_type": "max", "rate_limits_available": true,
+            "rate_limits": {"five_hour": {"utilization": percent,
+                "resets_at": resets.to_rfc3339()}}});
+        std::fs::write(data.join("polish/usage.json"), u.to_string()).unwrap();
+    };
+    let full_at = |l: AccountLimits| match l.state {
+        LimitState::Known(w) => w[0].full_at,
+        s => panic!("{s:?}"),
+    };
+    say(75);
+    for _ in 0..2 {
+        let l = plan_limits(&mut rig, Provider::ClaudeCode, true).await;
+        assert_eq!(full_at(l), None);
+    }
+    let l = plan_limits(&mut rig, Provider::ClaudeCode, true).await;
+    // 75% in 150 minutes: full after 200, 50 from now.
+    let left = full_at(l.clone()).unwrap() - l.now;
+    assert!((left - 50 * 60_000).abs() < 60_000, "{left}");
+    say(40);
+    let l = plan_limits(&mut rig, Provider::ClaudeCode, true).await;
+    assert_eq!(full_at(l), None);
     server.shutdown().await;
 }

@@ -32,6 +32,19 @@ pub fn append(path: impl AsRef<Path>, line: &str) {
     writeln!(f, "{line}").unwrap();
 }
 
+/// What a fake says of its plan's limits: `usage.json` where it runs, else the recorded answer.
+/// `None`: the test wants it to refuse.
+#[allow(dead_code)]
+pub fn usage(agent: &str, name: &str) -> Option<Value> {
+    append("fake-usage.log", "asked");
+    let recorded = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(agent)
+        .join(name);
+    let text = fs::read_to_string("usage.json").or_else(|_| fs::read_to_string(recorded));
+    serde_json::from_str(&text.unwrap()).ok()
+}
+
 /// Whether the test wants an agent that never gets ready.
 pub fn hangs() -> bool {
     Path::new("hang-start").exists()

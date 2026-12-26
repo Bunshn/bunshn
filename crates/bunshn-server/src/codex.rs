@@ -241,6 +241,13 @@ impl CodexAdapter {
         Ok(p)
     }
 
+    /// The app-server if one runs. Does not count as use of it, so it is not kept for this.
+    pub async fn running(&self) -> Option<Arc<AcpProcess>> {
+        let slot = self.0.proc.lock().await;
+        let p = slot.as_ref().filter(|p| !p.rpc.is_closed())?;
+        Some(p.rpc.clone())
+    }
+
     /// Ask the app-server for something it has at hand.
     async fn ask(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let answer = self.ensure_proc().await?.rpc.request(method, params);

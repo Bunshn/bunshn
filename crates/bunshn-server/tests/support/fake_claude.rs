@@ -18,7 +18,7 @@
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
 //! session Claude no longer has (as an error result line instead when the file holds
 //! `result`). Started without a session (a probe) it answers `initialize`
-//! control requests from `initialize.ndjson` and nothing else.
+//! control requests from `initialize.ndjson`, and `get_usage` ones, and nothing else.
 
 use std::{
     fs,
@@ -115,6 +115,15 @@ impl Fake {
                 let done = json!({"type": "control_response", "response": {"subtype": "success",
                     "request_id": v["request_id"], "response": {"mode": v["request"]["mode"]}}});
                 self.emit(&[done.to_string(), status_line()]);
+                continue;
+            }
+            if v["request"]["subtype"] == "get_usage" {
+                let id = &v["request_id"];
+                let r = match common::usage("claude", "usage.json") {
+                    Some(u) => json!({"subtype": "success", "request_id": id, "response": u}),
+                    None => json!({"subtype": "error", "request_id": id, "error": "no usage"}),
+                };
+                self.emit(&[json!({"type": "control_response", "response": r}).to_string()]);
                 continue;
             }
             if v["type"] == kind {

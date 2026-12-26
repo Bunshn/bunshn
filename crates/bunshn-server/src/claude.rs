@@ -311,9 +311,13 @@ impl ClaudeAdapter {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                s.state().heard = now_ms();
                 match serde_json::from_str::<Value>(&line) {
-                    Ok(v) => this.handle_line(&s, &v),
+                    // Not a sign of life of the thread: it would keep the process.
+                    Ok(v) if is_usage(&v) => this.handle_line(&s, &v),
+                    Ok(v) => {
+                        s.state().heard = now_ms();
+                        this.handle_line(&s, &v);
+                    }
                     Err(e) => eprintln!("claude: unparseable line ({e}): {line:.120}"),
                 }
             }
@@ -351,6 +355,25 @@ impl ClaudeAdapter {
             .map_err(|_| anyhow::anyhow!("Claude did not say which tools it has"))?
             .map_err(|_| anyhow::anyhow!("Claude stopped"))?;
         Ok(parse_tool_servers(&answer["response"]))
+    }
+
+    /// `get_usage` of a Claude that runs for some thread; `None` when none does. It costs
+    /// nothing, and a working Claude answers too.
+    pub async fn usage(&self) -> Option<anyhow::Result<Value>> {
+        let (tx, answer) = oneshot::channel();
+        {
+            let threads = lock(&self.0.threads);
+            let s = threads.values().find_map(|t| t.session.as_ref())?;
+            let id = format!("{USAGE}{}", uuid::Uuid::new_v4());
+            s.state().asks.insert(id.clone(), tx);
+            s.send(json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": "get_usage"}}));
+        }
+        Some(match tokio::time::timeout(ASK_TIMEOUT, answer).await {
+            Ok(Ok(r)) => crate::plan::claude_answer(&r),
+            Ok(Err(_)) => Err(anyhow::anyhow!("Claude Code stopped")),
+            Err(_) => Err(anyhow::anyhow!("no answer")),
+        })
     }
 
     fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
@@ -1467,6 +1490,14 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         error: s["error"].as_str().map(str::to_owned),
     })
     .collect()
+}
+
+/// Begins the id of our `get_usage` requests.
+const USAGE: &str = "bunshn-usage-";
+
+fn is_usage(v: &Value) -> bool {
+    let id = v["response"]["request_id"].as_str();
+    v["type"] == "control_response" && id.is_some_and(|id| id.starts_with(USAGE))
 }
 
 fn allow_response(request_id: &str, input: &Value) -> Value {

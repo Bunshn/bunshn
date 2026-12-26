@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -1532,6 +1532,15 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// How much of its plan the account of this harness has used. The server asks the harness when
+    /// its last reading is older than five minutes, or with `again` (at most every ten seconds).
+    /// Without `start` it asks only a harness that runs already, and else answers with what it
+    /// has. Responds `PlanLimits`, also when the harness could not say (appended, v17).
+    PlanLimits {
+        provider: Provider,
+        again: bool,
+        start: bool,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1756,6 +1765,7 @@ impl Request {
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -1905,6 +1915,8 @@ pub enum Response {
     Paths(Vec<String>),
     /// (appended, v16)
     Handoff(Handoff),
+    /// (appended, v17)
+    PlanLimits(AccountLimits),
 }
 
 /// What `Request::Search` found.
@@ -2301,6 +2313,51 @@ pub enum EphemeralEvent {
     /// A remote ask updates this computer: the desktop app that started the server restarts.
     /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
     RestartToUpdate,
+    /// A harness was asked how much of its plan is used (appended, v17).
+    PlanLimitsChanged(AccountLimits),
+}
+
+/// How much of its plan the account that a harness is signed in to has used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    pub provider: Provider,
+    /// The harness's name for the plan ("max").
+    pub plan: Option<String>,
+    pub state: LimitState,
+    /// When the harness was asked, in Unix ms of the server's clock; 0 when it never was.
+    pub read_at: i64,
+    /// The server's clock when it sent this, for a client whose clock differs.
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitState {
+    /// The harness did not say, and why; empty when it was not asked yet.
+    Unknown(String),
+    /// There is no plan to use up: an API key, or a provider of the user's own.
+    None,
+    Known(Vec<LimitWindow>),
+}
+
+/// One limit of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// "5h", "7d Fable".
+    pub short: String,
+    /// "5-hour", "7 days, Fable".
+    pub long: String,
+    /// Used, in tenths of a percent. Can be over 1000.
+    pub used: u32,
+    /// The harness says that it is used up.
+    pub full: bool,
+    pub resets_at: Option<i64>,
+    /// How long the window is, when that is known.
+    pub minutes: Option<u32>,
+    /// The models it counts for, as the harness names them; one that ends with `/` stands for
+    /// all models of that provider. Empty: every model.
+    pub models: Vec<String>,
+    /// When it will be full at the pace so far, if that is before the reset.
+    pub full_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

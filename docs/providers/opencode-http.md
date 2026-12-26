@@ -89,6 +89,10 @@ Questions: none (OpenCode has no question request here).
 - Completions (`commands.rs`): a short-lived `opencode serve` in the project folder: `/api/command` as `/name`, `/api/skill` as `$id`, subagents from `/api/agent` as `@name`.
 - Dictation rewrite (`polish.rs`): `opencode run --standalone [-m provider/model[#variant]]` with `OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}`, prompt on stdin, run in `<data>/polish`. A variant needs a model; its word is `low`, `medium` or `high`.
 
+## Plan limits
+
+`GET /api/experimental/usage/limits` (2.6.7, tried live): `data: null` when OpenCode is not signed in to its Console, else `budgets: [{limit, spent, coverage: "all" | "models", models, resetsAt}]` in dollars and, with the Go plan, `go: {rolling, weekly, monthly}` with `{percent, limited, resetsAt}` (from the schema, not seen). They count for models of `opencode/` and `opencode-go/` only. A thread's server is asked, else a short-lived one (about 2 s). Recorded in `tests/fixtures/opencode/usage_limits.json`.
+
 ## Known open issues
 
 - Whether the model sees a reject `message` before the run ends was not checked.

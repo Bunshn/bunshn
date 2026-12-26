@@ -286,6 +286,12 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 {"id": "explorer", "name": "explorer", "mode": "subagent", "hidden": false}]});
             respond(&mut s, 200, &agents).await
         }
+        ("GET", ["experimental", "usage", "limits"]) => {
+            match common::usage("opencode", "usage_limits.json") {
+                Some(u) => respond(&mut s, 200, &u).await,
+                None => respond(&mut s, 500, &json!({"error": "no usage"})).await,
+            }
+        }
         ("GET", ["mcp"]) => {
             let list = json!({"data": [
                 {"name": "bad", "status": {"status": "failed", "error": "Connection closed"}},

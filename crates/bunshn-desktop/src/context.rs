@@ -228,6 +228,23 @@ impl BunshnApp {
             let summary = summary.unwrap_or_default();
             c = c.child(self.card("context", "Context", summary, true, body, cx));
         }
+        let cost = self.render_cost(t, cx);
+        if let Some(view) = self.cview() {
+            let plan = self.render_limits(&view, true, cx);
+            let summary = [cost.as_ref().map(|c| c.0.clone()), self.plan_summary(&view)];
+            let summary: Vec<String> = summary.into_iter().flatten().collect();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .when_some(cost, |d, (_, cost)| {
+                    d.child(cost)
+                        .child(div().mx(px(-12.)).h(px(1.)).bg(pal.border))
+                })
+                .child(plan)
+                .into_any_element();
+            c = c.child(self.card("usage", "Usage", summary.join(" · "), false, body, cx));
+        }
         let starting = self.tools.starting.as_ref() == Some(&t.id);
         let servers = self.tools.list.iter().enumerate().map(|(ix, s)| {
             let lead = match s.state {
@@ -267,9 +284,6 @@ impl BunshnApp {
             .into_any_element();
         let summary = tools_summary(&self.tools.list);
         c = c.child(self.card("tools", "Tools", summary, true, body, cx));
-        if let Some((summary, body)) = self.render_cost(t, cx) {
-            c = c.child(self.card("usage", "Usage", summary, false, body, cx));
-        }
         let provider = crate::providers::label(t.provider);
         let summary = match self.branch_of(t) {
             Some(b) => format!("{provider} · {b}"),
@@ -337,12 +351,14 @@ impl BunshnApp {
         let pal = palette(cx);
         let open = open_by_default != self.settings.cards_flipped.iter().any(|k| k == key);
         div()
+            .relative()
             .flex()
             .flex_col()
             .rounded(px(8.))
             .bg(pal.card)
             .border_1()
             .border_color(pal.border)
+            .children(self.card_reveal(key))
             .child(
                 div()
                     .id(key)
@@ -380,6 +396,9 @@ impl BunshnApp {
                             None => flipped.push(key.to_owned()),
                         }
                         app.save_settings();
+                        if key == "usage" {
+                            app.limits_look(cx);
+                        }
                         cx.notify();
                     })),
             )

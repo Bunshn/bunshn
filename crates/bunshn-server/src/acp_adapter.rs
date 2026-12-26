@@ -417,6 +417,13 @@ impl AcpAdapter {
     }
 
     /// The models the thread's session offers (see `list_agents`).
+    /// The agent of some thread, if one runs.
+    pub fn running(&self) -> Option<Arc<AcpProcess>> {
+        let threads = lock(&self.0.threads);
+        let mut open = threads.values().filter_map(|t| t.session.as_ref());
+        open.find_map(|s| s.proc.get().filter(|p| !p.is_closed()).cloned())
+    }
+
     pub async fn list_models(
         &self,
         ctx: &ThreadCtx,
