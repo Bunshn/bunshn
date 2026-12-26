@@ -9,6 +9,8 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -26,6 +28,13 @@ import uniffi.bunshn_mobile_core.Listener
 class App : Application(), Listener {
     lateinit var core: Core
     lateinit var prefs: Prefs
+    lateinit var update: AppUpdate
+
+    /** Replies being read aloud. */
+    var speaking = 0
+
+    /** Cards with an answer typed and not sent. */
+    val answering = mutableSetOf<String>()
 
     /** Goes up whenever the core has something new to show. */
     val version = MutableStateFlow(0)
@@ -55,6 +64,10 @@ class App : Application(), Listener {
 
     /** A pairing was begun and has not ended. */
     var sent by mutableStateOf(false)
+
+    fun typing(card: String, something: Boolean) {
+        if (something) answering += card else answering -= card
+    }
 
     /** Another computer must not get what is being dictated: no switch or unpair until it is written. */
     fun busy(): Boolean {
@@ -119,6 +132,7 @@ class App : Application(), Listener {
                 override fun onLost(network: Network) = core.network(false)
             },
         )
+        update = AppUpdate(this)
         keepLink()
     }
 
@@ -136,6 +150,8 @@ class App : Application(), Listener {
 
     override fun changed() {
         version.value += 1
+        // An install may have waited for what has just ended. Called from the core's threads.
+        if (!visible) Handler(Looper.getMainLooper()).post { if (::update.isInitialized) update.later() }
     }
 
     override fun attention(computer: String, threadId: String, title: String, needsYou: Boolean) {

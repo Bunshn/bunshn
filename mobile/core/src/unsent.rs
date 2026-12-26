@@ -47,6 +47,12 @@ impl State {
         saves.collect()
     }
 
+    /// Something typed that the server does not have.
+    pub fn only_here(&self) -> bool {
+        let texts = self.unsent.keys().map(|to| self.typed(to));
+        texts.into_iter().any(|u| self.saved.only_here(&u))
+    }
+
     /// The server has a new text for a message box, from this phone or another device. `apart`:
     /// said at a connect.
     pub fn unsent_changed(&mut self, theirs: Unsent, apart: bool) {

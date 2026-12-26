@@ -308,6 +308,7 @@ dependencies = [
  "mermaid-rs-renderer",
  "qrcode",
  "resvg",
+ "ring",
  "rqrr",
  "serde",
  "serde_json",

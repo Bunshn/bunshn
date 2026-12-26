@@ -150,6 +150,13 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
             }
 
             Gap()
+            Setting("Version ${app.update.installed}", hint = app.update.line()) { app.update.Button() }
+            Toggle("Update automatically", prefs.autoUpdate, "Off: it only says when there is one") {
+                prefs.autoUpdate = it
+                if (it) app.update.carryOn()
+            }
+
+            Gap()
             Setting("Licences", Modifier.clickable { licences = true }) {}
         }
     }

@@ -124,12 +124,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         val finished = before != Status.IDLE && chat.status == Status.IDLE
         before = chat.status
         if (finished && speakOn && !listening) {
+            app.speaking++
             try {
                 for (text in core.speakable()) play(core.speak(text))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 error = why(e)
+            } finally {
+                app.speaking--
+                app.update.later()
             }
         }
     }
@@ -544,7 +548,10 @@ private fun Keys(app: App, ask: Ask, online: Boolean) {
     var typed by remember(ask.id) { mutableStateOf(ask.keys.map { "" }) }
     ask.keys.forEachIndexed { at, name ->
         Field(
-            typed[at], { typed = typed.mapIndexed { i, old -> if (i == at) it else old } }, name,
+            typed[at], {
+                typed = typed.mapIndexed { i, old -> if (i == at) it else old }
+                app.typing(ask.id, typed.any { text -> text.isNotBlank() })
+            }, name,
             Modifier.fillMaxWidth(), secret = true,
         )
     }
@@ -553,7 +560,10 @@ private fun Keys(app: App, ask: Ask, online: Boolean) {
         style = MaterialTheme.typography.bodyMedium,
     )
     Actions {
-        Primary("Allow once", online) { app.core.allowWithKeys(ask.id, typed) }
+        Primary("Allow once", online) {
+            app.answering -= ask.id
+            app.core.allowWithKeys(ask.id, typed)
+        }
         Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }
@@ -630,13 +640,17 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
         }
         if (question.other) {
             Field(
-                typed[at], { typed = typed.with(at, it) }, if (question.options.isEmpty()) "Answer" else "Other",
+                typed[at], {
+                    typed = typed.with(at, it)
+                    app.typing(ask.id, typed.any { text -> text.isNotBlank() })
+                }, if (question.options.isEmpty()) "Answer" else "Other",
                 Modifier.fillMaxWidth(),
             )
         }
     }
     Actions {
         Primary("Submit", online && (picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })) {
+            app.answering -= ask.id
             app.core.reply(ask.id, picked, typed)
         }
         Quiet("Decline", online) { app.core.answer(ask.id, Answer.NO) }

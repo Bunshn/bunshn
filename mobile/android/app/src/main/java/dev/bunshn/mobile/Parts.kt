@@ -42,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -104,9 +103,10 @@ fun LinkNote(app: App, link: Link) {
     when (link) {
         is Link.Offline -> Note(R.drawable.cloud_off, "Offline")
         Link.OldApp -> {
-            val web = LocalUriHandler.current
-            Note(R.drawable.smartphone, "Your computer has a newer Bunshn") {
-                Primary("Update", true) { web.openUri("https://bunshn.dev/#mobile") }
+            val update = app.update
+            val idle = update.step == AppUpdate.Step.IDLE
+            Note(R.drawable.smartphone, if (idle) "Your computer has a newer Bunshn" else update.line()) {
+                if (idle) Primary("Update", true) { update.tooOld() } else update.Button()
             }
         }
 

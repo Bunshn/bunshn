@@ -15,8 +15,7 @@ Two products come from this repository, each with its own version, tags and note
 | `dev` | test builds, `-dev.N` (GitHub pre-releases) | desktop installs of a test build, by themselves |
 | `main` | releases | everyone, at once, and desktop installs of a release by themselves: there is no draft |
 
-The phone app does not update itself: its "Update" button, shown when the computer is newer, opens
-<https://bunshn.dev/#mobile>, and the APK is installed by hand.
+The phone app updates itself too ("Phone app").
 
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
@@ -257,7 +256,14 @@ runner; the log then says so. A run that only passes when run again is marked wi
 
 Android refuses an update whose `versionCode` is not higher, so that is the number of commits of the
 whole repository. Never count only those of `mobile/`. Should the app move to a repository of its own
-again, add at least 1000, or phones refuse the update.
+again, add at least 1000, or phones refuse the update. The count rises along each line, not across
+them: a stable build can have the number of a test build, or a lower one.
+
+The app looks for `mobile-v*` releases when it is opened (at most every 4 hours), stays on its line as
+Bunshn does, and takes only an APK with GitHub's SHA-256, the same package and certificate and a
+higher `versionCode` (`mobile/core/src/update.rs`, `AppUpdate.kt`). It installs while it is in the
+background and holds nothing, or on "Install". The first builds with this must be installed by hand.
+To try it: a debug build takes an address from its file `update-feed` in place of GitHub.
 
 ### Signing key
 

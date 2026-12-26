@@ -27,6 +27,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in. If the computer cannot write them down yet (no connection, or it is still downloading the speech model), the phone keeps the recording and tries again.
 - When something is wrong, one note says what to do: update the phone, update the computer or pair again. The technical reason is in the settings, under the computer's address.
 - Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
+- Updates itself from the releases on GitHub: it downloads a new version on Wi-Fi (on mobile data when you tap) and installs it while you are not using the app, or when you tap Install. Android asks once for the permission to install apps. "Update automatically" in the settings turns this off.
 - Settings: the desktop's themes and palettes, fonts (agent replies in Noto Serif), text size, grouping, notifications and voice.
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).

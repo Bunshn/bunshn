@@ -15,6 +15,7 @@ mod net;
 mod scan;
 mod setup;
 mod unsent;
+mod update;
 
 use std::{
     collections::HashMap,
@@ -1419,6 +1420,14 @@ impl Core {
     /// Give the server what is typed now, not in a second: the app may be about to stop.
     pub fn save(&self) {
         lock(&self.inner).save();
+    }
+
+    /// Whether something typed would be lost if the app stopped now. Saves what it can first.
+    pub fn holds_text(&self) -> bool {
+        let mut me = lock(&self.inner);
+        me.save();
+        let on_way = |p: &Pending| matches!(p, Pending::Sent(_) | Pending::Unqueued(_));
+        me.pending.values().any(on_way) || me.state.only_here()
     }
 
     /// Get the messages before the first one shown.

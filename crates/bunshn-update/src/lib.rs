@@ -11,7 +11,7 @@
 //! (of `package` and `ready`).
 
 use std::{
-    fmt, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -49,45 +49,7 @@ const PARTS: [&str; 3] = [SERVER, "licences", DESKTOP];
 
 // ---- versions ----
 
-/// `X.Y.Z` of the stable line, or `X.Y.Z-dev.N` of the dev line. Nothing else is a release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Version {
-    number: [u32; 3],
-    dev: Option<u32>,
-}
-
-impl Version {
-    pub fn parse(s: &str) -> Option<Self> {
-        let num = |s: &str| {
-            let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            digits.then(|| s.parse().ok()).flatten()
-        };
-        let (number, dev) = match s.split_once('-') {
-            Some((n, pre)) => (n, Some(num(pre.strip_prefix("dev.")?)?)),
-            None => (s, None),
-        };
-        let mut parts = number.split('.').map(num);
-        let number = [parts.next()??, parts.next()??, parts.next()??];
-        parts.next().is_none().then_some(Self { number, dev })
-    }
-
-    pub fn is_dev(self) -> bool {
-        self.dev.is_some()
-    }
-
-    /// Newer, and of the same line: an install never changes its line by itself.
-    pub fn follows(self, current: Self) -> bool {
-        self.is_dev() == current.is_dev() && (self.number, self.dev) > (current.number, current.dev)
-    }
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c] = self.number;
-        write!(f, "{a}.{b}.{c}")?;
-        self.dev.map_or(Ok(()), |n| write!(f, "-dev.{n}"))
-    }
-}
+pub use bunshn_protocol::Version;
 
 /// The version of this build, unless it is a local one or has no key to check updates with.
 pub fn current() -> Option<Version> {
@@ -103,10 +65,7 @@ fn newest(current: Version, answer: &[u8]) -> Result<Option<Version>> {
         one => std::slice::from_ref(one),
     };
     let tags = list.iter().filter_map(|r| r["tag_name"].as_str());
-    Ok(tags
-        .filter_map(|t| Version::parse(t.strip_prefix('v')?))
-        .filter(|v| v.follows(current))
-        .max_by_key(|v| (v.number, v.dev)))
+    Ok(current.newest(tags.filter_map(|t| t.strip_prefix('v'))))
 }
 
 /// What a restart ends: "2 agents are working, 1 command is running".

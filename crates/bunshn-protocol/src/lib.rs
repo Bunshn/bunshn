@@ -7,12 +7,14 @@
 
 mod frame;
 mod report;
+mod version;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
     read_payload, response_id, welcome_protocol, write_frame,
 };
 pub use report::ChildReport;
+pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 

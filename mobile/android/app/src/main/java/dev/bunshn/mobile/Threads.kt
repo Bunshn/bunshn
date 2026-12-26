@@ -116,6 +116,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
             ) {
                 LinkNote(app, link)
                 update?.let { UpdateLine(app, it) }
+                if (link != Link.OldApp) app.update.Notice()
                 ErrorNote(error)
                 Row(
                     Modifier.fillMaxWidth(),

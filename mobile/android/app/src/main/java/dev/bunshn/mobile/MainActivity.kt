@@ -77,6 +77,12 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         app.visible = true
         app.core.wake()
+        app.update.opened()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.update.resumed()
     }
 
     override fun onStop() {
@@ -85,6 +91,7 @@ class MainActivity : ComponentActivity() {
             // Android mutes the mic of an app that is not on screen: keep what was said so far.
             app.dictation.finish(send = false)
             app.core.save()
+            app.update.later()
         }
         super.onStop()
     }
@@ -137,6 +144,7 @@ private fun Root(app: App) {
             ThreadsScreen(app, link, version) { settings = true }
         }
     }
+    app.update.Dialogs()
     // Any web page can open such a link, and the server hears what is dictated: ask first.
     app.offered?.let { offered ->
         AlertDialog(

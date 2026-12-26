@@ -37,6 +37,12 @@ impl Saved {
         Some(Request::SetUnsent(now))
     }
 
+    /// Whether `now`, typed in its box, would be lost with this process: its server has not said
+    /// that it has it.
+    pub fn only_here(&self, now: &Unsent) -> bool {
+        !now.text.is_empty() && self.kept.get(&now.to) != Some(now)
+    }
+
     /// The text of a box is on its way to a thread. Call `sent` when the answer is there, or
     /// will not come.
     pub fn sending(&mut self, to: &MessageTo) {
@@ -119,6 +125,16 @@ mod tests {
             text: text.to_owned(),
             ..Unsent::nothing(MessageTo::New(ProjectId("p".into())))
         }
+    }
+
+    #[test]
+    fn a_text_is_only_here_until_its_server_has_said_so() {
+        let mut s = Saved::default();
+        assert!(!s.only_here(&text("")));
+        s.save(text("half"));
+        assert!(s.only_here(&text("half")));
+        s.arrived(&text("half"), text("half"), false);
+        assert!(!s.only_here(&text("half")));
     }
 
     #[test]

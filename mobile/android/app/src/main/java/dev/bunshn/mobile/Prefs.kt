@@ -99,6 +99,9 @@ class Prefs(context: Context) {
     /** The switch that `detail` took the place of. */
     private var showWork by Saved("showWork", false)
 
+    /** Download and install new versions of the app without being asked. */
+    var autoUpdate by Saved("autoUpdate", true)
+
     /** The thread list: "none" (one list) or "projects". */
     var group by Saved("group", "none")
 
