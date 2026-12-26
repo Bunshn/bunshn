@@ -49,7 +49,7 @@ const PARTS: [&str; 3] = [SERVER, "licences", DESKTOP];
 
 // ---- versions ----
 
-pub use bunshn_protocol::{UNSENT_HERE, Version};
+pub use bunshn_protocol::{UNSENT_HERE, UNSENT_UNDONE, Version};
 
 /// The version of this build, unless it is a local one or has no key to check updates with.
 pub fn current() -> Option<Version> {
@@ -820,7 +820,36 @@ fn put_back(data: &Path) -> io::Result<()> {
     for (path, name) in plain_files(&from)? {
         fs::copy(path, data.join(name))?;
     }
+    if from.join(UNSENT_HERE).is_dir() {
+        set_unsent_aside(&from, data)?;
+    }
     copy_unsent(&from, data)
+}
+
+/// Keep what was typed or attached while the new version was on trial, for the user: only that
+/// version is sure to read it.
+fn set_unsent_aside(backup: &Path, data: &Path) -> io::Result<()> {
+    let (old, now) = (backup.join(UNSENT_HERE), data.join(UNSENT_HERE));
+    if !now.is_dir() {
+        return Ok(());
+    }
+    let mut new = false;
+    for (path, name) in plain_files(&now)? {
+        let old = old.join(name);
+        new |= !old.is_file() || fs::read(path)? != fs::read(old)?;
+    }
+    if !new {
+        return Ok(());
+    }
+    let aside = bunshn_protocol::unsent_aside(data);
+    // First, so that no folder is set aside without a word.
+    let mut told = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join(UNSENT_UNDONE))?;
+    let name = aside.file_name().unwrap_or_default().to_string_lossy();
+    io::Write::write_all(&mut told, format!("{name}\n").as_bytes())?;
+    rename(&now, &aside)
 }
 
 // ---- starts ----
@@ -1239,6 +1268,34 @@ mod tests {
             // Not tried again at the next start.
             assert!(!i.ready() && i.here.bad().unwrap().0 == v("0.6.0"));
         }
+    }
+
+    #[test]
+    fn what_was_typed_on_trial_is_set_aside() {
+        let i = Install::new("typed");
+        for n in 1..=2 {
+            i.keep(&i.package).unwrap();
+            let end = i.swap(&|_| {
+                i.migrate();
+                ends_at_once()
+            });
+            assert!(matches!(end.unwrap(), Swapped::Back(_)));
+            i.is_as_before();
+            let aside = i.data.join(format!("unsent-here-unread-{n}"));
+            assert_eq!(fs::read_to_string(aside.join("b")).unwrap(), "new");
+        }
+        let told = || fs::read_to_string(i.data.join(UNSENT_UNDONE)).unwrap();
+        assert_eq!(told(), "unsent-here-unread-1\nunsent-here-unread-2\n");
+
+        // Nothing new in it, also when an undo that was cut off runs again: nothing to keep.
+        back_up(&i.data).unwrap();
+        fs::remove_file(i.data.join(UNSENT_HERE).join("a")).unwrap();
+        put_back(&i.data).unwrap();
+        put_back(&i.data).unwrap();
+        assert!(!i.data.join("unsent-here-unread-3").exists());
+        assert_eq!(told().lines().count(), 2);
+        fs::remove_dir_all(i.data.join(BACKUP)).unwrap();
+        i.is_as_before();
     }
 
     /// It may hold the database of the new version open.

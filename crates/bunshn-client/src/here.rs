@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_protocol::{MessageTo, UNSENT_HERE, Unsent};
+use bunshn_protocol::{MessageTo, UNSENT_HERE, UNSENT_UNDONE, Unsent, unsent_aside};
 use serde_json::Value;
 
 /// The most bytes of attached files that are kept. More than that stays in memory only.
@@ -21,6 +21,9 @@ const MAX_FILES: u64 = 256 << 20;
 /// The same for the texts; one of them has at most `MAX_UNSENT`.
 const MAX_TEXTS: usize = 8 << 20;
 const LIST: &str = "list.json";
+/// To the user, when there is no `Store`.
+const NOT_KEPT: &str = "Until you start Bunshn again, drafts are not being kept on this device: \
+                        what you type or attach without a connection is lost when you close it.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Text {
@@ -78,7 +81,7 @@ pub struct Opened {
     /// `None`: another copy of the app has the folder, or it cannot be used. Nothing is kept then.
     pub store: Option<Store>,
     pub here: Here,
-    /// For the user: something could not be read, and where it is.
+    /// For the user: something was set aside, and where it is, or nothing is kept.
     pub note: Option<String>,
 }
 
@@ -136,21 +139,38 @@ fn read_list(dir: &Path) -> io::Result<Read> {
 }
 
 /// Only one copy of the app writes in the folder. Waits a moment for one that is ending.
-fn lock(data_dir: &Path) -> Option<fs::File> {
-    fs::create_dir_all(data_dir).ok()?;
-    let file = fs::File::create(data_dir.join(format!("{UNSENT_HERE}.lock"))).ok()?;
+fn lock(data_dir: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(data_dir)?;
+    let file = fs::File::create(data_dir.join(format!("{UNSENT_HERE}.lock")))?;
     for _ in 0..10 {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Ok(file),
             Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
             // A system without locks, such as an older Android, runs an app once.
             Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                return Some(file);
+                return Ok(file);
             }
-            Err(_) => return None,
+            Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
-    None
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
+/// What undoing an update set aside, to be told once.
+fn undone(data_dir: &Path) -> Option<String> {
+    let told = data_dir.join(UNSENT_UNDONE);
+    let names = fs::read_to_string(&told).ok()?;
+    let _ = fs::remove_file(told);
+    let mut names: Vec<_> = names.lines().collect();
+    names.dedup();
+    names.retain(|n| !n.is_empty() && data_dir.join(n).is_dir());
+    (!names.is_empty()).then(|| {
+        format!(
+            "An update was undone. What you had typed or attached with the new version and was \
+             not sent is kept in Bunshn's data, in: {}.",
+            names.join(", ")
+        )
+    })
 }
 
 /// Put the folder aside as it is, with what cannot be read, and go on with the rest of it.
@@ -162,8 +182,7 @@ fn set_aside(dir: &Path, here: &Here) -> io::Result<PathBuf> {
         fs::copy(dir.join(&f.id), new.join(&f.id))?;
     }
     write_list(&new, here)?;
-    let mut names = (1..).map(|n| dir.with_file_name(format!("{UNSENT_HERE}-unread-{n}")));
-    let aside = names.find(|p| !p.exists()).ok_or(io::ErrorKind::Other)?;
+    let aside = unsent_aside(dir.parent().ok_or(io::ErrorKind::NotFound)?);
     fs::rename(dir, &aside)?;
     fs::rename(new, dir)?;
     Ok(aside)
@@ -172,8 +191,21 @@ fn set_aside(dir: &Path, here: &Here) -> io::Result<PathBuf> {
 impl Store {
     /// What the last run left in the app's folder. Nothing that could not be read is deleted.
     pub fn open(data_dir: &Path) -> Opened {
-        let Some(lock) = lock(data_dir) else {
-            return Opened::default();
+        let lock = match lock(data_dir) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let why = match e.kind() {
+                    io::ErrorKind::WouldBlock => {
+                        "Another copy of Bunshn is open with the same data. What you typed or \
+                         attached before without a connection shows only there."
+                    }
+                    _ => "Bunshn cannot write in its data folder.",
+                };
+                return Opened {
+                    note: Some(format!("{why} {NOT_KEPT}")),
+                    ..Opened::default()
+                };
+            }
         };
         let dir = data_dir.join(UNSENT_HERE);
         if !dir.exists() {
@@ -194,7 +226,7 @@ impl Store {
             sizes: HashMap::new(),
             whole: false,
         });
-        let mut note = None;
+        let mut note = undone(data_dir);
         if whole {
             // What the list does not name was removed, or is half written.
             for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -210,12 +242,15 @@ impl Store {
                 Ok(aside) => {
                     let aside = aside.file_name().unwrap_or_default().to_string_lossy();
                     let more = format!("It is kept in the folder {aside} of Bunshn's data.");
-                    note = Some(format!("{what} {more}"));
+                    let before = note.map(|n| n + " ").unwrap_or_default();
+                    note = Some(format!("{before}{what} {more}"));
                 }
                 // Left alone, for the next start to try again.
                 Err(_) => {
+                    let before = note.map(|n| n + " ").unwrap_or_default();
+                    let again = "The next start tries again.";
                     return Opened {
-                        note: Some(format!("{what} It tries again at the next start.")),
+                        note: Some(format!("{before}{what} {NOT_KEPT} {again}")),
                         ..Opened::default()
                     };
                 }
@@ -501,12 +536,43 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_set_aside_stays_and_the_user_knows_nothing_is_kept() {
+        let data = folder("no-room");
+        let dir = data.join(UNSENT_HERE);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LIST), "[").unwrap();
+        // A file where the readable rest would go.
+        fs::write(dir.with_extension("new"), "").unwrap();
+        let found = Store::open(&data);
+        assert!(found.store.is_none() && found.note.unwrap().contains(NOT_KEPT));
+        assert_eq!(fs::read_to_string(dir.join(LIST)).unwrap(), "[");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn what_an_undone_update_set_aside_is_told_once() {
+        let data = folder("undone");
+        let aside = unsent_aside(&data);
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(data.join(UNSENT_UNDONE), "unsent-here-unread-1\n").unwrap();
+        let found = Store::open(&data);
+        assert!(found.store.is_some() && found.note.unwrap().contains("unsent-here-unread-1"));
+        drop(found.store);
+        let (store, _) = open(&data);
+        assert!(aside.is_dir());
+        drop(store);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn a_second_copy_of_the_app_leaves_the_folder_alone() {
         let data = folder("twice");
         let (store, _) = open(&data);
         let one = store.keep(b"one").unwrap();
         let second = Store::open(&data);
         assert!(second.store.is_none() && second.here == Here::default());
+        let note = second.note.unwrap();
+        assert!(note.contains("Another copy") && note.contains(NOT_KEPT));
         assert_eq!(store.read(&one).unwrap(), b"one");
         drop(store);
         let (store, _) = open(&data);

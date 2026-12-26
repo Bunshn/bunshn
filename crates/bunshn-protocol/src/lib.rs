@@ -39,6 +39,21 @@ pub const SERVER_LOCK: &str = "server.lock";
 /// The folder in a client's data dir with what no server has yet (`bunshn_client::here`). An
 /// update keeps a copy of it, as of the database.
 pub const UNSENT_HERE: &str = "unsent-here";
+/// Beside it: the names of the folders that undoing an update set aside, one a line, until the
+/// client has told the user.
+pub const UNSENT_UNDONE: &str = "unsent-here.undone";
+
+/// Where `UNSENT_HERE` goes when it must make room and nothing may be lost: a name that is free.
+pub fn unsent_aside(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let mut n = 1;
+    loop {
+        let aside = data_dir.join(format!("{UNSENT_HERE}-unread-{n}"));
+        if !aside.exists() {
+            return aside;
+        }
+        n += 1;
+    }
+}
 
 /// Application close codes used when the server rejects a connection.
 pub mod close {
