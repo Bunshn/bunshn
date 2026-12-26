@@ -11,6 +11,7 @@ use bunshn_protocol::{
 
 use crate::Link;
 use crate::attach::{Staged, Wait};
+use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
 use crate::watch::{Asks, Unasked};
@@ -64,6 +65,7 @@ pub struct State {
     pub kept_texts: Vec<Unsent>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    pub git: Git,
     pub offers: Offers,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,

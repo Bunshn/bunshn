@@ -29,6 +29,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -183,6 +184,16 @@ val PADDING = PaddingValues(horizontal = 13.dp)
 @Composable
 fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
     Button(onClick, Modifier.height(BUTTON), enabled, BOX, contentPadding = PADDING) { Text(text) }
+
+/** What else can be done. */
+@Composable
+fun Secondary(text: String, enabled: Boolean, icon: Int? = null, onClick: () -> Unit) = FilledTonalButton(
+    onClick, Modifier.height(BUTTON), enabled, BOX, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    contentPadding = PADDING,
+) {
+    if (icon != null) Icon(painterResource(icon), null, Modifier.padding(end = 8.dp).size(16.dp))
+    Text(text)
+}
 
 /** A sheet from the bottom of the screen; its content can close it. */
 @OptIn(ExperimentalMaterial3Api::class)

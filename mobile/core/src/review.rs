@@ -17,6 +17,8 @@ const KEPT: usize = 4096;
 pub struct FileChange {
     /// Tells the files apart.
     pub path: String,
+    /// What a commit of it names: also where a renamed file was, or that would stay.
+    pub paths: Vec<String>,
     pub name: String,
     /// The folder it is in, "" for the top one; for a renamed file, where it was.
     pub about: String,
@@ -110,6 +112,7 @@ impl FileChange {
             deletions: f.deletions,
             rows,
             note: note.to_owned(),
+            paths: [&f.path].into_iter().chain(&f.old_path).cloned().collect(),
             path: f.path,
         }
     }
@@ -309,6 +312,10 @@ mod tests {
         assert_eq!(
             (&*shown.name, &*shown.about),
             ("new.css", "was site/old.css")
+        );
+        assert_eq!(
+            shown.paths,
+            ["/work/site/css/new.css", "/work/site/old.css"]
         );
         assert!(!shown.note.is_empty());
         f.binary = true;

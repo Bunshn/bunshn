@@ -92,7 +92,11 @@ private const val ATTACHED = "attached:"
 fun source(file: Attached) = "$ATTACHED${file.id}\n${file.name}"
 
 /** What to tell the user about `e`. */
-fun why(e: Exception) = (e as? CoreException.Failed)?.why ?: e.message ?: "Failed"
+fun why(e: Exception) = when (e) {
+    is CoreException.Failed -> e.why
+    is CoreException.Behind -> e.why
+    else -> e.message ?: "Failed"
+}
 
 /** A link in a reply: web addresses go to the browser, paths open here. */
 fun open(context: Context, uri: String) {

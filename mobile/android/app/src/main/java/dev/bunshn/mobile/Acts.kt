@@ -142,7 +142,8 @@ fun ThreadSheet(app: App, chat: Chat, online: Boolean, onChanges: () -> Unit, on
         }
     }
     HorizontalDivider(color = colours.outlineVariant)
-    if (chat.changes > 0u) {
+    // In a repository there is more than what the turns did.
+    if (chat.changes > 0u || chat.branch.isNotEmpty()) {
         SheetLine(R.drawable.file_diff, "Changes", opens = true) {
             onChanges()
             close()

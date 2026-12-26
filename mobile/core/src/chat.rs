@@ -91,7 +91,7 @@ pub enum Item {
         heading: String,
         text: String,
     },
-    /// The files a finished turn changed; `Core::changes(turn_id)` has them.
+    /// The files a finished turn changed; `Core::changes` has them.
     Changed {
         turn_id: String,
         /// "Turn 3".

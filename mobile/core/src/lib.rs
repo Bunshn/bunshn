@@ -10,6 +10,7 @@ mod code;
 mod computers;
 mod diagram;
 mod folders;
+mod git;
 mod kept;
 mod list;
 mod log;
@@ -38,10 +39,10 @@ use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode,
-    Event, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId,
-    ThreadStatus, TurnId, Unsent, UpdateAsk,
+    Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
+    MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProjectId,
+    ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
+    UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -49,13 +50,15 @@ use list::{ListRow, Menu};
 use log::{Log, Row};
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
-use review::{FileChange, StepView};
+use review::StepView;
 use setup::{Completing, Learn, Offers, Part, Pick};
 use watch::{Alert, Room, Tell, Told, Watch, watch_others};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
 const PAGE: u32 = 100;
+/// Why there is no answer to what was asked: it may have been done.
+const LOST: &str = "Connection lost";
 /// Why words are not written down when the phone has moved on.
 const ELSEWHERE: &str = "That was said for another computer";
 
@@ -244,12 +247,18 @@ pub struct Audio {
 
 #[derive(uniffi::Error, Debug)]
 pub enum CoreError {
-    Failed { why: String },
+    Failed {
+        why: String,
+    },
+    /// The remote has commits that are not on the computer.
+    Behind {
+        why: String,
+    },
 }
 
 impl std::fmt::Display for CoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let CoreError::Failed { why } = self;
+        let (CoreError::Failed { why } | CoreError::Behind { why }) = self;
         f.write_str(why)
     }
 }
@@ -898,7 +907,7 @@ impl Core {
             me.request(req, Pending::Reply(tx));
         }
         // The sender is dropped when the connection goes.
-        rx.recv().await.unwrap_or_else(|_| lost("Connection lost"))
+        rx.recv().await.unwrap_or_else(|_| lost(LOST))
     }
 }
 
@@ -1031,6 +1040,7 @@ fn on_net(
                     me.ask_turns(thread_id.clone());
                 }
                 me.kept_event(&e);
+                me.state.git_heard(&e);
                 news.extend(me.state.hear(e));
                 // What went on before the app was started is not news.
                 if !me.state.listed {
@@ -2193,32 +2203,6 @@ impl Core {
         }
     }
 
-    /// The files that a turn of the open thread changed, or all of its turns.
-    pub async fn changes(&self, turn_id: Option<String>) -> Result<Vec<FileChange>, CoreError> {
-        let (thread_id, folders) = {
-            let me = lock(&self.inner);
-            let t = me
-                .state
-                .open_thread()
-                .ok_or_else(|| failed("No thread is open"))?;
-            let mut projects = me.state.projects.iter();
-            let project = projects.find(|p| p.id == t.project_id);
-            let folders = project.map_or(Vec::new(), |p| p.folders.clone());
-            (t.id.clone(), folders)
-        };
-        let scope = match turn_id {
-            Some(id) => DiffScope::Turn(TurnId(id)),
-            None => DiffScope::Thread,
-        };
-        match self.ask(Request::GetDiff { thread_id, scope }).await? {
-            Response::Diff(files) => {
-                let file = |f| FileChange::new(f, &folders);
-                Ok(files.into_iter().map(file).collect())
-            }
-            _ => Err(failed("Unexpected answer")),
-        }
-    }
-
     /// Text to speech on the server.
     pub async fn speak(&self, text: String) -> Result<Audio, CoreError> {
         let voice = VOICE.to_owned();
@@ -2285,9 +2269,11 @@ mod tests {
     use crate::computers::tests::{folder, pairing};
     use crate::model::tests::{msg, project, thread, tid};
     use bunshn_protocol::{
-        ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
+        DiffScope, ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
+        TurnId,
     };
 
+    mod git;
     mod kept;
 
     #[test]
@@ -3613,8 +3599,8 @@ mod tests {
         assert_eq!(phone.core.step("d".into()), None);
 
         // The files of the turn.
-        let ask = |turn: Option<&str>| {
-            let answer = phone.core.changes(turn.map(Into::into));
+        let ask = |scope: crate::git::Scope| {
+            let answer = phone.core.changes(scope);
             let serve = async {
                 let (id, req) = phone.requests.recv().await.unwrap();
                 phone.hear(NetMsg::Response(id, Ok(Response::Diff(vec![]))));
@@ -3628,8 +3614,9 @@ mod tests {
             thread_id: tid("a"),
             scope,
         };
-        assert_eq!(ask(Some("x")), diff(DiffScope::Turn(TurnId("x".into()))));
-        assert_eq!(ask(None), diff(DiffScope::Thread));
+        let turn = crate::git::Scope::Turn { id: "x".into() };
+        assert_eq!(ask(turn), diff(DiffScope::Turn(TurnId("x".into()))));
+        assert_eq!(ask(crate::git::Scope::Thread), diff(DiffScope::Thread));
     }
 
     #[test]

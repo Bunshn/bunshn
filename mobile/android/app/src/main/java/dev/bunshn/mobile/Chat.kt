@@ -203,7 +203,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             Messages(app, chat, online, version, sent, Look(away, { step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
         }
     }
-    diff?.let { (turn, title) -> Changes(app, turn, title, online, chat.changes) { diff = null } }
+    diff?.let { (turn, title) -> Changes(app, chat, turn, title, online, version) { diff = null } }
     step?.let { StepSheet(app, it, version, online) { step = null } }
 }
 
@@ -594,10 +594,7 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
             else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
             else Instead(app, ask.id, online) {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-                FilledTonalButton(
-                    { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
-                    border = BorderStroke(1.dp, colours.outlineVariant), contentPadding = PADDING,
-                ) { Text("Always allow") }
+                Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
                 Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
             }
         }
