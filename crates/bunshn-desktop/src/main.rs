@@ -57,6 +57,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod subthread;
+mod takeover;
 mod terminal;
 mod theme;
 mod timeline;
@@ -238,6 +239,7 @@ struct BunshnApp {
     diff: diff::DiffPanel,
     review: review::Review,
     offers: panel::Offers,
+    takeover: takeover::Takeover,
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
@@ -541,6 +543,7 @@ impl BunshnApp {
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
             offers: Default::default(),
+            takeover: Default::default(),
             pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
@@ -982,6 +985,7 @@ impl BunshnApp {
         self.pad_sync(window, cx);
         self.runs_sync(cx);
         self.tools_sync(cx);
+        self.takeover_sync(window, cx);
         cx.notify();
     }
 
@@ -1485,6 +1489,7 @@ impl BunshnApp {
                 self.load_kids(cx);
                 if is_selected {
                     self.sync_selects(window, cx);
+                    self.takeover_sync(window, cx);
                 }
             }
             NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
@@ -1548,9 +1553,13 @@ impl BunshnApp {
                     | Event::ApprovalResolved { thread_id, .. }
                     | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
+                    | Event::HandedOver { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                if let Event::HandedOver { handoff, .. } = &ev {
+                    self.handed_over(&thread_id, handoff.id, window, cx);
+                }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
                     let sum = self.usage_sum.entry(thread_id.clone()).or_insert((

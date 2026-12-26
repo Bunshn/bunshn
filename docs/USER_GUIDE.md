@@ -203,7 +203,11 @@ sub-threads in any project. It cannot be archived or deleted.
   harness with search, an Effort row (Default, Low, Medium, High, Extra high, Max) and Agent
   and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
   Up/Down/Enter/Esc move through it.
-- **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
+- **Switching harness** mid-thread takes the conversation along. A strip above the message box
+  says what goes to whom; **View** opens the text, and **…** has "Start empty". Until you send,
+  picking the old harness again takes it back. A line in the chat says what the new agent got.
+  The same happens when a harness no longer has the session of a thread (Claude Code deletes
+  old ones after 30 days).
 - **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
 - **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the

@@ -743,6 +743,7 @@ mod tests {
                 approvals: Vec::new(),
                 plan: None,
                 plan_after_message_id: None,
+                handoffs: Vec::new(),
             };
             app.tl = TimelineState::from_page(page, false, 0);
             app.loading = false;

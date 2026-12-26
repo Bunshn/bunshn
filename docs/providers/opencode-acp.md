@@ -95,9 +95,9 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `k
 
 ## Resume
 
-`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Bunshn ignores all updates while a load is in flight. Bunshn stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails with an agent error (agent forgot the session), or the agent does not advertise `loadSession`, it starts a new session and the earlier context is lost. Verified end to end against the real agent (it remembered a word across processes).
+`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Bunshn ignores all updates while a load is in flight. Bunshn stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails with an agent error (agent forgot the session), or the agent does not advertise `loadSession`, it starts a new session, and the prompt has the conversation from Bunshn's log in front (`handoff.rs`). Verified end to end against the real agent (it remembered a word across processes).
 
-Switching a thread's harness clears the stored session id and records a "Switched to X" system message; context does not carry over.
+Switching a thread's harness starts a new session, whose first prompt has the conversation from Bunshn's log in front (`handoff.rs`).
 
 ## Known open issues
 

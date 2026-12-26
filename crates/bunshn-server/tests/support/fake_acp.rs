@@ -115,6 +115,11 @@ fn main() {
                 r["sessionId"] = json!(fake.session_id);
                 fake.reply(&id, r);
             }
+            "session/load" if common::forgets(".") => {
+                log("forgot");
+                send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32603, "message": "Session not found"}}));
+            }
             "session/load" => {
                 fake.session_id = p["sessionId"].as_str().unwrap_or_default().to_owned();
                 log(&format!("load {}", fake.session_id));

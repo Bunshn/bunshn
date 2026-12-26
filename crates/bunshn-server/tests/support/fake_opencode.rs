@@ -325,7 +325,7 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         }
         ("GET", ["session", id]) => {
             let known = std::fs::read_to_string("fake-opencode.sessions").unwrap_or_default();
-            if known.lines().any(|l| l == *id) {
+            if known.lines().any(|l| l == *id) && !common::forgets(".") {
                 log(&format!("resume {id}"));
                 let model = json!({"providerID": "opencode-go", "id": "glm-5.3-flash"});
                 respond(

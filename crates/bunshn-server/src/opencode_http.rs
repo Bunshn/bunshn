@@ -564,6 +564,9 @@ impl OpenCodeHttp {
                 Err(e) => eprintln!("{NAME}: session {id} not resumable: {e:#}"),
             }
         }
+        if ctx.session_id.is_some() && opened.is_none() {
+            lock(&self.0.store).lost_session(&ctx.thread.id);
+        }
         let current_agent = opened
             .as_ref()
             .and_then(|o| o["agent"].as_str())
@@ -788,6 +791,10 @@ impl OpenCodeHttp {
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         let started = self.ensure_session(&ctx).await;
+        let text = match started {
+            Ok(_) => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
+            Err(_) => text,
+        };
         let interrupted = self.thread_state(&thread_id, |t| {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)

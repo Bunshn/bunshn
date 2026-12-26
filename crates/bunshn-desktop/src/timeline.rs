@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, PlanEntry, Question, Role,
-    STEERED, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HandedOver,
+    PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -135,6 +135,13 @@ pub enum Item {
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
+    /// The agent got the conversation with the user message after it.
+    HandedOver {
+        info: HandedOver,
+        at: i64,
+        /// That message is on an earlier page.
+        early: bool,
+    },
 }
 
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -179,6 +186,7 @@ impl Item {
             Self::Msg { key, .. } => *key,
             Self::Tool(t) => hash(&t.call_id),
             Self::Approval(a) => hash(&a.id.0),
+            Self::HandedOver { info, .. } => hash(&format!("handoff {}", info.id)),
         }
     }
 }
@@ -301,6 +309,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     let msg = |r: &Row| match r {
         Row::User(a, _) | Row::Item(a) => match tl.items.get(a.ix) {
             Some(Item::Msg { role, text, at, .. }) => Some((*role, text.as_str(), *at)),
+            Some(Item::HandedOver { at, .. }) => Some((Role::System, "", *at)),
             _ => None,
         },
         _ => None,
@@ -536,9 +545,14 @@ fn pared(
             };
             let links = |changed| Row::Links(at(from), at(end - 1), changed);
             let muted = chunk[0].muted;
+            let next = |a: At| matches!(tl.items[a.ix], Item::HandedOver { .. });
             let tail = out[start..]
                 .iter()
-                .position(|r| matches!(r.row, Row::Changed(_) | Row::Working(_) | Row::Error))
+                .position(|r| match r.row {
+                    Row::Changed(_) | Row::Working(_) | Row::Error => true,
+                    Row::Item(a) => next(a),
+                    _ => false,
+                })
                 .map(|i| start + i);
             match tail.map(|i| (i, out[i].row)) {
                 Some((i, Row::Changed(t))) => out[i].row = links(Some(t)),
@@ -607,6 +621,11 @@ fn is_cleared(i: &Item) -> bool {
     matches!(i, Item::Msg { role: Role::System, text, .. } if text == CONTEXT_CLEARED)
 }
 
+/// The number of the handoff that a message says in words.
+fn handoff_id(message_id: &str) -> Option<i64> {
+    message_id.strip_prefix(HANDOFF)?.parse().ok()
+}
+
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
     for (i, c) in t.tool_calls.iter().enumerate() {
         if !placed[i] && c.after_message_id == after {
@@ -637,7 +656,13 @@ impl TimelineState {
             st.plan_at = Some(0);
         }
         place(&mut st, &t, &mut placed, 0);
-        for m in &t.messages {
+        for (n, m) in t.messages.iter().enumerate() {
+            let number = m.message_id.as_deref().and_then(handoff_id);
+            if let Some(info) = t.handoffs.iter().find(|h| Some(h.id) == number) {
+                st.put_handed_over(info.clone(), m.created_at, n == 0);
+                place(&mut st, &t, &mut placed, m.id);
+                continue;
+            }
             let mut item = Item::named(
                 m.role,
                 m.text.clone(),
@@ -701,6 +726,10 @@ impl TimelineState {
         };
         let mut earlier = Self::from_page(page, more, users_before);
         let n = earlier.items.len();
+        let early = matches!(
+            self.items.first(),
+            Some(Item::HandedOver { early: true, .. })
+        );
         self.plan_at = if plan_after.zip(old_first).is_some_and(|(p, f)| p < f) {
             earlier.plan_at
         } else {
@@ -709,11 +738,24 @@ impl TimelineState {
         for t in &mut self.thinking {
             t.at += n;
         }
+        if early && let Item::HandedOver { info, at, .. } = self.items.remove(0) {
+            earlier.put_handed_over(info, at, false);
+        }
         earlier.items.append(&mut self.items);
         self.items = earlier.items;
         self.more = more;
         self.first_id = earlier.first_id.or(old_first);
         self.users_before = earlier.users_before;
+    }
+
+    /// Its message has just begun its turn: the line goes before that.
+    fn put_handed_over(&mut self, info: HandedOver, at: i64, early: bool) {
+        let end = self.items.len();
+        let ix = self.items.iter().rposition(Item::is_user).unwrap_or(end);
+        self.items.insert(ix, Item::HandedOver { info, at, early });
+        for i in (self.thinking.iter_mut().map(|t| &mut t.at)).chain(&mut self.plan_at) {
+            *i += usize::from(*i > ix);
+        }
     }
 
     fn add_approval(&mut self, a: ApprovalItem) {
@@ -802,6 +844,10 @@ impl TimelineState {
             self.end_thinking();
         }
         match ev {
+            Event::HandedOver { handoff, .. } => self.put_handed_over(handoff, now_ms(), false),
+            // The same in words.
+            Event::MessageAppended { message_id, .. }
+                if message_id.as_deref().and_then(handoff_id).is_some() => {}
             Event::MessageAppended {
                 role,
                 text,
@@ -971,6 +1017,15 @@ impl TimelineState {
                     cur = turn(user_n);
                     rows.push(Row::User(at(ix), user_n));
                     user_n += 1;
+                }
+                // It belongs to the message below: what the turn above changed goes first.
+                Item::HandedOver { .. } if items.get(ix + 1).is_some_and(Item::is_user) => {
+                    if let Some(t) = changed(cur) {
+                        rows.push(Row::Changed(t));
+                    }
+                    muted.resize(rows.len(), reverted(cur));
+                    cur = None;
+                    rows.push(Row::Item(at(ix)));
                 }
                 item => {
                     if is_cleared(item) {
@@ -1376,6 +1431,10 @@ impl BunshnApp {
                         self.rich_text(format!("note{}", a.key), message.markdown(body), &pal, cx)
                     })
                     .into_any_element(),
+                Some(Item::HandedOver { info, .. }) => match &self.selected {
+                    Some(id) => self.render_handed_over(id, info, cx),
+                    None => div().into_any_element(),
+                },
                 Some(item) if is_cleared(item) => {
                     let line = || div().flex_1().h(px(1.)).bg(pal.border);
                     div()
@@ -1679,7 +1738,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bunshn_protocol::{Approval, Message, ThreadId, ToolCall};
+    use bunshn_protocol::{Approval, Message, Provider, ThreadId, ToolCall};
 
     #[core::prelude::v1::test]
     fn clock_times() {
@@ -1744,6 +1803,7 @@ mod tests {
             }],
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         let seq: Vec<String> = st
             .items
@@ -1752,10 +1812,82 @@ mod tests {
                 Item::Msg { text, .. } => text.clone(),
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m5", "a", "b", "ap:ap", "m9", "c"]);
         assert!(st.pending_approval().is_some());
+    }
+
+    #[core::prelude::v1::test]
+    fn a_handoff_stands_over_the_message_it_went_with() {
+        let info = |id| HandedOver {
+            id,
+            from: Provider::ClaudeCode,
+            to: Provider::Codex,
+            reason: bunshn_protocol::HandoffReason::Harness,
+            messages: 2,
+            tokens: 9,
+        };
+        let asks = |id| Message {
+            role: Role::User,
+            ..msg(id)
+        };
+        let marks = |id| Message {
+            role: Role::System,
+            message_id: Some(format!("{HANDOFF}7")),
+            ..msg(id)
+        };
+        let page = |messages: Vec<Message>, handoffs| Timeline {
+            messages,
+            tool_calls: vec![call("a", 4)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs,
+        };
+        let seen = |st: &TimelineState| -> Vec<String> {
+            let name = |i: &Item| match i {
+                Item::Msg { text, .. } => text.clone(),
+                Item::Tool(t) => t.call_id.clone(),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Approval(_) => String::new(),
+            };
+            st.items.iter().map(name).collect()
+        };
+        let all = vec![asks(1), msg(2), asks(3), marks(4), msg(5)];
+        let whole = ["m1", "m2", "over:7", "m3", "a", "m5"];
+        let st = TimelineState::from_timeline(page(all.clone(), vec![info(7)]));
+        assert_eq!(seen(&st), whole);
+        // What the turn above changed stays with that turn.
+        let turns = [turn(2, false), turn(0, false)];
+        let rows: Vec<Row> = st.rows(&turns, false).iter().map(|r| r.row).collect();
+        assert_eq!(rows[2], Row::Changed(0));
+        assert!(matches!(rows[3], Row::Item(a) if a.ix == 2));
+        assert!(matches!(rows[4], Row::User(a, 1) if a.ix == 3));
+
+        // Its message may be on an earlier page.
+        let mut st = TimelineState::from_page(page(all[3..].to_vec(), vec![info(7)]), true, 2);
+        assert_eq!(seen(&st), ["over:7", "a", "m5"]);
+        let mut first = page(all[..3].to_vec(), Vec::new());
+        first.tool_calls.clear();
+        st.prepend(first, false, 0);
+        assert_eq!(seen(&st), whole);
+
+        // Live, the words that follow say nothing more.
+        let mut st = TimelineState::from_timeline(page(all[..3].to_vec(), Vec::new()));
+        let thread_id = ThreadId("t".into());
+        st.apply(Event::HandedOver {
+            thread_id: thread_id.clone(),
+            handoff: info(7),
+        });
+        st.apply(Event::MessageAppended {
+            thread_id,
+            role: Role::System,
+            text: "Codex took over".into(),
+            message_id: Some(format!("{HANDOFF}7")),
+        });
+        assert_eq!(seen(&st), ["m1", "m2", "over:7", "m3", "a"]);
     }
 
     #[core::prelude::v1::test]
@@ -1838,6 +1970,7 @@ mod tests {
             plan: Some(Vec::new()),
             // The plan followed message 2, which only the older page holds.
             plan_after_message_id: Some(2),
+            handoffs: Vec::new(),
         };
         let mut st =
             TimelineState::from_page(page(vec![msg(5), msg(9)], vec![call("c", 5)]), true, 3);
@@ -1853,6 +1986,7 @@ mod tests {
                 Item::Msg { text, .. } => text.clone(),
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m1", "m2", "m5", "c", "m9"]);
@@ -1931,6 +2065,7 @@ mod tests {
                     status: bunshn_protocol::PlanStatus::Pending,
                 }]),
                 plan_after_message_id: Some(2),
+                handoffs: Vec::new(),
             },
             true,
             0,
@@ -1984,6 +2119,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         assert!(st.cleared());
         assert_eq!(shape(&st.rows(&[], false)), ["~user0#0", "~item1", "item2"]);
@@ -2016,6 +2152,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         for (ix, ok) in [(2, false), (4, true), (8, true)] {
             let Item::Tool(t) = &mut st.items[ix] else {
@@ -2166,6 +2303,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         st.items.push(Item::Approval(ApprovalItem::new(
             ApprovalId("q".into()),
@@ -2187,6 +2325,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
         st.items
@@ -2228,6 +2367,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         });
         st.live = Some(Live {
             message_id: "8".into(),
@@ -2310,6 +2450,7 @@ mod tests {
                 status: bunshn_protocol::PlanStatus::Pending,
             }]),
             plan_after_message_id: Some(1),
+            handoffs: Vec::new(),
         });
         let kids = [kid("a", 15, "A")];
         // The first turn has both cards. In the next one they are far up, so its steps stay.
@@ -2375,6 +2516,7 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
         };
         let mut st = TimelineState::from_page(page(vec![user(5), msg(6)]), true, 1);
         let old = st.rows(&[], false);
@@ -2404,6 +2546,7 @@ mod tests {
                 approvals: Vec::new(),
                 plan: None,
                 plan_after_message_id: None,
+                handoffs: Vec::new(),
             },
             false,
             0,

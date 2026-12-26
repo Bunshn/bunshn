@@ -61,7 +61,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] **Stop** (button or **Ctrl+.**) mid-turn ends the turn within ~5 s, even if the harness ignores it.
 - [ ] The **Session** tab's Usage card (click to open) shows cost per turn and (except Grok) the **context bar** ("Context 18.9k / 1M").
 - [ ] Restart the server mid-thread; the desktop reconnects within ~10 s and the next prompt **resumes** the same conversation.
-- [ ] Switch harness mid-thread from the picker: a "Switched to …" note, and the next turn runs on the new harness.
+- [ ] Switch harness mid-thread from the picker: a strip above the message box says what goes along, the next turn runs on the new harness and knows the earlier turns, and "View" on the line in the chat opens what it got.
 - [ ] Claude / OpenCode / Grok: the picker's **Agent** row lists the harness's agents (OpenCode also a **Subagent** row of `@name`s) and switching works.
 - [ ] **Thinking row**: with a reasoning model, a collapsed "Thinking… Ns" row appears and becomes "Thought for Ns"; a click opens the text. It does not animate, and it is gone after a reload.
 - [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
