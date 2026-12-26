@@ -227,6 +227,27 @@ fn main() {
                 {"name": "good", "runtimeStatus": null, "serverInfo": {"name": "good", "version": "1"},
                  "tools": {"a": {}, "b": {}}, "toolsError": null, "authStatus": "unsupported"}],
                 "nextCursor": null})),
+            // Into the `[hang]` turn, which answers and ends then.
+            "turn/steer" => {
+                let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
+                let cwd = fake.threads.get(&thread).cloned().unwrap_or_default();
+                log(&cwd, &format!("steer {p}"));
+                let turn = fake.hung.remove(&thread).unwrap_or_default();
+                if p["expectedTurnId"] != *turn {
+                    send(&json!({"id": id, "error": {"code": -32600, "message": "no active turn to steer"}}));
+                    continue;
+                }
+                fake.reply(&id, json!({"turnId": turn}));
+                for (method, body) in [
+                    ("item/completed", json!({"turnId": turn,
+                        "item": {"type": "agentMessage", "id": "msg_s", "text": "STEERED"}})),
+                    ("turn/completed", json!({"turn": {"id": turn, "status": "completed", "error": null}})),
+                ] {
+                    let mut params = body;
+                    params["threadId"] = json!(thread);
+                    send(&json!({"method": method, "params": params}));
+                }
+            }
             "turn/interrupt" => {
                 let thread = p["threadId"].as_str().unwrap_or_default();
                 let cwd = fake.threads.get(thread).cloned().unwrap_or_default();

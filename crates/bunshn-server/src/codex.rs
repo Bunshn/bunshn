@@ -446,21 +446,7 @@ impl CodexAdapter {
         self.run(&thread_id, |r| {
             r.mode = ctx.thread.tools.is_none().then_some(mode);
         });
-        let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
-        // Codex reads files anywhere in every sandbox, so attachments need no grant.
-        for image in crate::attachments::images(&ctx.attachments, &ctx.asked) {
-            input.push(json!({"type": "localImage", "path": image.path}));
-        }
-        // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
-        let named = crate::commands::mentions(&text, '$');
-        if !named.is_empty() {
-            let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
-            for (_, _, name) in named {
-                if let Some((c, path)) = skills.iter().find(|(c, _)| c.name == name) {
-                    input.push(json!({"type": "skill", "name": c.name, "path": path}));
-                }
-            }
-        }
+        let input = self.input(&ctx, &text).await;
         let mut p = json!({
             "threadId": codex_thread,
             "input": input,
@@ -501,6 +487,26 @@ impl CodexAdapter {
             // Also on a process exit (-1); only this turn, which `on_exit` may already have ended.
             Err(e) => self.finish_turn(&thread_id, Some(&turn_id), "failed", Some(e.message)),
         }
+    }
+
+    /// `text` as the input of a turn, with the images and skills it names.
+    async fn input(&self, ctx: &ThreadCtx, text: &str) -> Vec<Value> {
+        let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+        // Codex reads files anywhere in every sandbox, so attachments need no grant.
+        for image in crate::attachments::images(&ctx.attachments, &ctx.asked) {
+            input.push(json!({"type": "localImage", "path": image.path}));
+        }
+        // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
+        let named = crate::commands::mentions(text, '$');
+        if !named.is_empty() {
+            let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
+            for (_, _, name) in named {
+                if let Some((c, path)) = skills.iter().find(|(c, _)| c.name == name) {
+                    input.push(json!({"type": "skill", "name": c.name, "path": path}));
+                }
+            }
+        }
+        input
     }
 
     fn send_interrupt(&self, proc: &Arc<Proc>, thread: &str, turn: &str) {
@@ -1394,6 +1400,23 @@ impl ProviderAdapter for CodexAdapter {
         self.run(&ctx.thread.id, |r| r.starting = true);
         let this = self.clone();
         tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
+    }
+
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        let open = self.run(&ctx.thread.id, |r| {
+            let turn = r.codex_thread.clone().zip(r.codex_turn.clone());
+            turn.filter(|_| r.turn.is_some() && !r.compacting && !r.interrupting)
+        });
+        let Some((thread, turn)) = open else {
+            return false;
+        };
+        let Some(proc) = self.0.proc.lock().await.clone() else {
+            return false;
+        };
+        let input = self.input(ctx, text).await;
+        // Codex refuses it once that turn is over.
+        let p = json!({"threadId": thread, "expectedTurnId": turn, "input": input});
+        proc.rpc.request("turn/steer", p).await.is_ok()
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {

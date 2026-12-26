@@ -5,7 +5,7 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, PlanEntry, Question, Role,
-    Timeline, TurnInfo,
+    STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -127,6 +127,8 @@ pub enum Item {
         prepared: MessageCache,
         /// Unique for the app's life (see [`Item::key`]).
         key: u64,
+        /// The user's, for a turn that ran already: it starts none.
+        steered: bool,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
@@ -142,21 +144,32 @@ impl Item {
             at,
             prepared: MessageCache::default(),
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            steered: false,
         }
     }
 
-    /// The item's identity, which survives older pages being put in front of it.
-    /// A message of the user: where a turn starts.
+    /// [`Self::message`] as the server names it.
+    fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
+        let mut item = Self::message(role, text, at);
+        if let Self::Msg { steered, .. } = &mut item {
+            *steered = message_id == Some(STEERED);
+        }
+        item
+    }
+
+    /// A message of the user that starts a turn.
     pub(crate) fn is_user(&self) -> bool {
         matches!(
             self,
             Self::Msg {
                 role: Role::User,
+                steered: false,
                 ..
             }
         )
     }
 
+    /// The item's identity, which survives older pages being put in front of it.
     pub fn key(&self) -> u64 {
         match self {
             Self::Msg { key, .. } => *key,
@@ -615,8 +628,8 @@ impl TimelineState {
         }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
-            st.items
-                .push(Item::message(m.role, m.text.clone(), m.created_at));
+            let id = m.message_id.as_deref();
+            (st.items).push(Item::named(m.role, m.text.clone(), m.created_at, id));
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -703,6 +716,7 @@ impl TimelineState {
             Item::Msg {
                 role: Role::User,
                 text,
+                steered: false,
                 ..
             } => Some(text.as_str()),
             _ => None,
@@ -784,7 +798,8 @@ impl TimelineState {
                     // The final message is parsed under its own key.
                     self.drop_live();
                 }
-                self.items.push(Item::message(role, text, now_ms()));
+                let id = message_id.as_deref();
+                self.items.push(Item::named(role, text, now_ms(), id));
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -930,9 +945,7 @@ impl TimelineState {
                     rows.push(Row::Work(at(start), at(ix - 1), Run::Summary));
                     continue;
                 }
-                Item::Msg {
-                    role: Role::User, ..
-                } => {
+                item if item.is_user() => {
                     if let Some(t) = changed(cur) {
                         rows.push(Row::Changed(t));
                     }
@@ -1031,6 +1044,7 @@ impl TimelineState {
             Item::Msg {
                 role: Role::User,
                 at,
+                steered: false,
                 ..
             } => Some(*at),
             _ => None,
@@ -1065,12 +1079,13 @@ impl TimelineState {
         })
     }
 
-    /// When the current turn began: the last user message.
+    /// When the current turn began: the last user message that started one.
     pub fn working_since(&self) -> Option<i64> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Msg {
                 role: Role::User,
                 at,
+                steered: false,
                 ..
             } => Some(*at),
             _ => None,
@@ -1303,6 +1318,12 @@ impl BunshnApp {
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
+                Some(Item::Msg {
+                    role: Role::User,
+                    text,
+                    at,
+                    ..
+                }) => self.render_steered_msg(a.ix, text, *at, cx),
                 Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
                 // A child thread's report: a heading line, then its reply.
                 Some(Item::Msg {
@@ -1716,6 +1737,30 @@ mod tests {
             .collect();
         assert_eq!(seq, ["z", "m5", "a", "b", "ap:ap", "m9", "c"]);
         assert!(st.pending_approval().is_some());
+    }
+
+    #[core::prelude::v1::test]
+    fn a_steer_is_no_turn_of_its_own() {
+        let said = |text: &str, id: Option<&str>| Event::MessageAppended {
+            thread_id: ThreadId("t".into()),
+            role: Role::User,
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let mut st = TimelineState::default();
+        st.apply(said("go", None));
+        if let Some(Item::Msg { at, .. }) = st.items.last_mut() {
+            *at = 5;
+        }
+        st.apply(said("left", Some(STEERED)));
+        assert_eq!(
+            (st.last_prompt(), st.working_since()),
+            (Some("go"), Some(5))
+        );
+        st.apply(said("next", None));
+        let begins: Vec<bool> = st.items.iter().map(Item::is_user).collect();
+        assert_eq!(begins, [true, false, true]);
+        assert_eq!(st.last_prompt(), Some("next"));
     }
 
     #[core::prelude::v1::test]

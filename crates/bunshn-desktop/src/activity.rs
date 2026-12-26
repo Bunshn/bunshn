@@ -129,6 +129,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 role: Role::User,
                 at,
                 text,
+                steered: false,
                 ..
             } => {
                 let n = if users_before == 0 {
@@ -380,7 +381,9 @@ impl BunshnApp {
         let (mut parent, mut at) = (id, 0);
         loop {
             let kids = self.threads.iter();
-            out.extend(kids.filter(|k| k.parent_id.as_ref() == Some(parent)));
+            // A side chat is no part of the work.
+            let work = kids.filter(|k| !crate::flow::is_side(k));
+            out.extend(work.filter(|k| k.parent_id.as_ref() == Some(parent)));
             let Some(&next) = out.get(at) else {
                 return out;
             };
@@ -1186,6 +1189,7 @@ mod tests {
             at,
             prepared: Default::default(),
             key: 0,
+            steered: false,
         }
     }
 

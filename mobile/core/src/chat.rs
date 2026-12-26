@@ -407,7 +407,7 @@ impl State {
     /// A row of the open chat, unless something else on screen shows it.
     fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
-            Row::User(text) => match ChildReport::parse(text) {
+            Row::User(text) | Row::Steer(text) => match ChildReport::parse(text) {
                 Some(report) => {
                     let r = model::refs(report.reply.unwrap_or_default());
                     let id = ThreadId(report.id.to_owned());

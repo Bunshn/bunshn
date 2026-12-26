@@ -302,6 +302,43 @@ impl Core {
         Ok(())
     }
 
+    /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
+    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
+    /// `user`: they wrote it themselves.
+    pub(crate) async fn steer(
+        &self,
+        thread: &ThreadId,
+        text: String,
+        user: bool,
+    ) -> Result<(), ProtoError> {
+        let (mut ctx, restarting) = {
+            let st = lock(&self.store);
+            st.user_wrote(thread)?;
+            (st.ctx(thread)?, st.restarting)
+        };
+        let working = ctx.thread.status != ThreadStatus::Idle && !restarting;
+        let command = text.starts_with('/');
+        if working && !command {
+            ctx.asked = text.clone();
+            if self.steer_turn(&ctx, &text).await {
+                return lock(&self.store).steered(thread, &text);
+            }
+        }
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_first(thread, &text, user)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        if idle {
+            self.send_queued(thread).await;
+        } else if working && !command && !ctx.thread.provider.steers() {
+            self.stop_turn(thread).await?;
+        }
+        self.claude.make_way(thread);
+        Ok(())
+    }
+
     /// Send `thread`'s next queued prompt, if any (not user prompts held after a failure).
     pub(crate) async fn send_queued(&self, thread_id: &ThreadId) {
         let gate = lock(&self.auto.sending)

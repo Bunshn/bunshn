@@ -41,6 +41,7 @@ opencode serve --hostname 127.0.0.1 --port <free port>
 | Resume | `GET /api/session/{id}` |
 | Switch | `POST /api/session/{id}/agent {agent}`, `POST /api/session/{id}/model {model}` |
 | Prompt | `POST /api/session/{id}/prompt {text, agents?[{name, mention{start, end, text}}], skills?[{id, mention}]}`. It returns once queued. |
+| Steer | the prompt body with an own `id` (`msg_…`) and `delivery: "steer"`: read before the next step of the running execution (checked with 2.6.7). `DELETE /api/session/{id}/inbox/{msg}` takes it back before an interrupt (from the API description, not tried live) |
 | Command | `POST /api/session/{id}/command {name, text}` when the prompt starts with `/name` and `name` is in `GET /api/command` |
 | Interrupt | `POST /api/session/{id}/interrupt` → `{interrupted: true}` |
 | Permission | `POST /api/session/{sid}/permission/{per_id}/reply {decision: once\|always\|reject, message?}` |
@@ -68,6 +69,7 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
 | `session.execution.succeeded` / `interrupted {reason}` / `failed` | `TurnCompleted` (a rejected permission ends `interrupted` and counts as ok) |
 | `session.reasoning.delta {assistantMessageID, delta}` | `ReasoningDelta` (fields assumed like `session.text.delta`, not verified live) |
+| `session.inbox.delivered` | the steered message was read; until then `succeeded` does not end the turn |
 | other `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |
 | todos | none: opencode 2.0.6 has no todo tool or todo event (checked against a real `opencode serve`), so there is no plan |
 

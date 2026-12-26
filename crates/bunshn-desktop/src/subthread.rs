@@ -335,10 +335,15 @@ impl BunshnApp {
         if !self.kids.inputs.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
             let typed = self.unsent.texts.remove(&to).map(|u| u.text);
+            let side = (self.threads.iter()).any(|t| t.id == id && crate::flow::is_side(t));
+            let says = match side {
+                true => "Ask on in this side chat",
+                false => "Message this sub-thread",
+            };
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
-                    .placeholder("Message this sub-thread")
+                    .placeholder(says)
                     .submit_on_enter(true)
                     .default_value(typed.unwrap_or_default())
             });
@@ -346,8 +351,12 @@ impl BunshnApp {
                 &input,
                 window,
                 move |app, _, ev: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { shift: false, .. } = ev {
-                        app.send_typed(&to, window, cx);
+                    if let InputEvent::PressEnter {
+                        shift: false,
+                        secondary,
+                    } = ev
+                    {
+                        app.send_typed(&to, *secondary, window, cx);
                     }
                 },
             )
@@ -459,7 +468,12 @@ impl BunshnApp {
         let steps: Vec<_> = words.iter().map(|d| (d.icon, d.target.as_str())).collect();
         let done = run_summary(&steps);
         let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
-        let when = turn_label(turns, t.status != ThreadStatus::Idle, now_ms());
+        let mut when = turn_label(turns, t.status != ThreadStatus::Idle, now_ms());
+        let side = crate::flow::is_side(t);
+        if side {
+            let more = if when.is_empty() { "" } else { " \u{b7} " };
+            when = format!("Side chat{more}{when}");
+        }
         let failed = t.status == ThreadStatus::Idle && tl.is_some_and(|tl| tl.turn_error.is_some());
         let lead = match t.status {
             ThreadStatus::Working => spinner(&pal, 13.),
@@ -511,7 +525,11 @@ impl BunshnApp {
                     .icon(icon("maximize-2"))
                     .ghost()
                     .xsmall()
-                    .tooltip("Open sub-thread")
+                    .tooltip(if side {
+                        "Open side chat"
+                    } else {
+                        "Open sub-thread"
+                    })
                     .on_click(cx.listener(move |app, _, window, cx| {
                         cx.stop_propagation();
                         app.open_thread(go.clone(), window, cx)
@@ -600,7 +618,9 @@ impl BunshnApp {
                 role: Role::System,
                 text,
                 ..
-            }) => text.starts_with("Started from \u{201c}"),
+            }) => ["Started from \u{201c}", "Side chat about \u{201c}"]
+                .iter()
+                .any(|s| text.starts_with(s)),
             _ => tl.asked(ix) || tl.allowed(ix),
         };
         if implied {

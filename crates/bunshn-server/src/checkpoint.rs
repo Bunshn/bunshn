@@ -1063,6 +1063,10 @@ pub fn rewind(
 /// Snapshot the work tree as it is before the turn. A failure is logged and the turn runs without
 /// a checkpoint.
 pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) {
+    // It only reads: what changes in the folder meanwhile is its parent's work.
+    if ctx.thread.origin == Some(bunshn_protocol::ThreadOrigin::Side) {
+        return;
+    }
     let cp = lock(store).checkpoints();
     match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
         Ok(commit) => lock(store).set_turn_before(turn_id, &commit),

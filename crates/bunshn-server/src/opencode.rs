@@ -126,6 +126,13 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        match self {
+            Self::Http(a) => a.steer(ctx, text).await,
+            Self::Acp(a) => a.steer(ctx, text).await,
+        }
+    }
+
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         match self {
             Self::Http(a) => a.interrupt(thread_id).await,

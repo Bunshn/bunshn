@@ -18,11 +18,14 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
 pub const CONTEXT_CLEARED: &str = "Context cleared";
+/// The `message_id` of a user message that steered a running turn (`SteerPrompt`). It starts no
+/// turn: whoever pairs the n-th user message with the n-th turn skips it (appended, v12).
+pub const STEERED: &str = "steer";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -104,6 +107,14 @@ pub enum Provider {
     Grok,
 }
 
+impl Provider {
+    /// It takes a message into its running turn. One that cannot is stopped, and then gets it
+    /// (`SteerPrompt`).
+    pub fn steers(self) -> bool {
+        self != Self::Grok
+    }
+}
+
 /// Reasoning effort for a harness call or a thread's turns; each harness maps it to its nearest
 /// level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +158,9 @@ pub enum ThreadOrigin {
     Fork,
     Spawn,
     Agent,
+    /// A side chat: a fork that answers the user's question about its parent. It only reads,
+    /// reports nothing and is no delegated work (appended, v12).
+    Side,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,7 +626,8 @@ impl MessageTo {
     /// The thread it is about: the one written to, or the new one's parent.
     pub fn thread(&self) -> Option<&ThreadId> {
         match self {
-            MessageTo::Thread(id) | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _)) => {
+            MessageTo::Thread(id)
+            | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _) | ChildOf::Side(id)) => {
                 Some(id)
             }
             MessageTo::New(_) => None,
@@ -639,6 +654,8 @@ pub enum ChildOf {
     Spawn(ThreadId),
     /// A fork with the parent's conversation before its n-th user message (all when `None`).
     Fork(ThreadId, Option<u32>),
+    /// A side chat with the parent's conversation so far (`ThreadOrigin::Side`; appended, v12).
+    Side(ThreadId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,7 +675,8 @@ pub struct Message {
     pub text: String,
     /// Unix milliseconds.
     pub created_at: i64,
-    /// Provider message id; matches `EphemeralEvent::TextDelta::message_id`. `None` for user messages.
+    /// Provider message id; matches `EphemeralEvent::TextDelta::message_id`. `None` for user
+    /// messages, but `STEERED` for one that steered a turn.
     pub message_id: Option<String>,
 }
 
@@ -1325,6 +1343,35 @@ pub enum Request {
     MergeIntoParent {
         thread_id: ThreadId,
     },
+    /// Give the running turn this message now, with these uploaded files. A harness that cannot
+    /// take one mid-turn (`Provider::steers`) is stopped and gets it next, ahead of the queue. An
+    /// idle thread gets it as `SendPrompt`; a slash command waits in the queue. Responds `Ok`
+    /// (appended, v12).
+    SteerPrompt {
+        thread_id: ThreadId,
+        text: String,
+        files: Vec<String>,
+    },
+    /// Replace the text of a queued prompt the user wrote. `NotFound` if it was sent meanwhile.
+    /// Broadcast as `QueueChanged`; responds `Ok` (appended, v12).
+    EditQueuedPrompt {
+        thread_id: ThreadId,
+        id: i64,
+        text: String,
+    },
+    /// Put a queued prompt before the one with id `before`, or last. Broadcast as `QueueChanged`;
+    /// responds `Ok` (appended, v12).
+    MoveQueuedPrompt {
+        thread_id: ThreadId,
+        id: i64,
+        before: Option<i64>,
+    },
+    /// Send a queued prompt now, ahead of the rest: as `SteerPrompt` does. Responds `Ok`
+    /// (appended, v12).
+    SendQueuedNow {
+        thread_id: ThreadId,
+        id: i64,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1473,6 +1520,10 @@ impl Request {
             | Request::Commit { thread_id, .. }
             | Request::MergeIntoParent { thread_id }
             | Request::SendWithFiles { thread_id, .. }
+            | Request::SteerPrompt { thread_id, .. }
+            | Request::EditQueuedPrompt { thread_id, .. }
+            | Request::MoveQueuedPrompt { thread_id, .. }
+            | Request::SendQueuedNow { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }

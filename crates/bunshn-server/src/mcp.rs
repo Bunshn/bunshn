@@ -20,8 +20,8 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
     MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
-    Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger,
-    Workspace, page_title,
+    Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin,
+    ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1291,6 +1291,10 @@ impl Scope {
 
     /// The caller may read `t` (itself included).
     fn sees(&self, t: &Thread) -> bool {
+        // A side chat is between the user and it.
+        if t.origin == Some(ThreadOrigin::Side) && t.id != self.me.id {
+            return false;
+        }
         match self.access {
             AgentAccess::Off => false,
             AgentAccess::Tree => self.below(t, &self.me.id),

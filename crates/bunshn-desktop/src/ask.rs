@@ -94,6 +94,10 @@ impl BunshnApp {
     pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let last = self.asked.enter.replace(now);
+        // A side question answers nothing here.
+        if crate::flow::side_question(&self.input.read(cx).value()).is_some() {
+            return self.send(window, cx);
+        }
         let Some((id, question)) = self
             .tl
             .pending_approval()

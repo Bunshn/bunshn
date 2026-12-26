@@ -419,10 +419,24 @@ impl BunshnApp {
                     key(Cmd::NewThread),
                     Act::Run(Cmd::NewThread),
                 );
+                cmd(
+                    "Next thread that needs you",
+                    "bell",
+                    key(Cmd::NextNeeding),
+                    Act::Run(Cmd::NextNeeding),
+                );
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
+                    if self.can_ask_aside() {
+                        cmd(
+                            "Side chat about this thread",
+                            "message-circle",
+                            key(Cmd::SideChat),
+                            Act::Run(Cmd::SideChat),
+                        );
+                    }
                     let idle = |t: &&Thread| t.status == ThreadStatus::Idle;
                     if let Some(t) = self.selected_thread().filter(idle) {
                         if !self.turns.is_empty() && !self.tl.cleared() {

@@ -11,8 +11,8 @@ use std::{
 
 use bunshn_protocol::{
     ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MergeOutcome, MessageTo,
-    PrState, ProtoError, Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus,
-    Unsent, Workspace,
+    PermissionMode, PrState, ProtoError, Provider, Request, Response, Thread, ThreadId,
+    ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
 
 use crate::{
@@ -448,6 +448,15 @@ impl Core {
         let setup = u
             .setup
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
+        let mut setup = setup;
+        if let MessageTo::Child(ChildOf::Side(_)) = &u.to {
+            // It reads where its parent works. Grok has no list of tools to hold it to that.
+            setup.worktree = false;
+            setup.permission_mode = match setup.provider {
+                Provider::Grok => PermissionMode::Plan,
+                _ => PermissionMode::Default,
+            };
+        }
         let title = match u.text.trim() {
             "" if !files.is_empty() => crate::store::title_from("Attached files"),
             _ => crate::store::title_from(&u.text),
@@ -484,6 +493,13 @@ impl Core {
                     title,
                 };
                 (made(req)?, true)
+            }
+            MessageTo::Child(ChildOf::Side(parent_id)) => {
+                let made = lock(&self.store).side_chat(&parent_id, title, setup.provider)?;
+                match made {
+                    Response::Thread(t) => (t.id, true),
+                    _ => return Err(internal("no thread was made")),
+                }
             }
         };
         // Only what this request brought: the same files may be an earlier message's already.

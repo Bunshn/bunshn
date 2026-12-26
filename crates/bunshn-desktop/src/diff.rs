@@ -1136,6 +1136,17 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// A message that steered a running turn: there is nothing to edit or fork from.
+    pub(crate) fn render_steered_msg(
+        &self,
+        ix: usize,
+        text: &str,
+        at: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.user_bubble(ix, text, at, false, Vec::new(), cx)
+    }
+
     /// The `n`-th user message with its "Edit from here" and "Fork from here" actions and,
     /// for a reverted turn, a tag.
     pub(crate) fn render_user_msg(
@@ -1147,12 +1158,6 @@ impl BunshnApp {
         turn: Option<&TurnInfo>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pal = palette(cx);
-        let group = SharedString::from(format!("umsg-{ix}"));
-        let time = self
-            .settings
-            .show_timestamps
-            .then(|| crate::timeline::hover_time(at, group.clone(), &pal));
         let reverted = turn.is_some_and(|t| t.reverted);
         let can_edit = turn.is_some_and(|t| t.has_checkpoint && !t.reverted) && self.idle();
         let edit = turn.filter(|_| can_edit).map(|t| {
@@ -1179,6 +1184,25 @@ impl BunshnApp {
                     app.fork_draft(Some(n), Some(prompt.clone()), window, cx)
                 }))
         });
+        let actions = edit.into_iter().chain(fork).collect();
+        self.user_bubble(ix, text, at, reverted, actions, cx)
+    }
+
+    fn user_bubble(
+        &self,
+        ix: usize,
+        text: &str,
+        at: i64,
+        reverted: bool,
+        actions: Vec<Button>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let group = SharedString::from(format!("umsg-{ix}"));
+        let time = self
+            .settings
+            .show_timestamps
+            .then(|| crate::timeline::hover_time(at, group.clone(), &pal));
         let (files, said) = bunshn_protocol::split_attachments(text);
         let line = div()
             .group(group.clone())
@@ -1188,7 +1212,7 @@ impl BunshnApp {
             .gap(px(8.))
             .when(reverted, |d| d.child(reverted_tag(&pal)))
             .children(time)
-            .children(edit.into_iter().chain(fork).map(|b| {
+            .children(actions.into_iter().map(|b| {
                 div()
                     .opacity(0.)
                     .group_hover(group.clone(), |s| s.opacity(1.))

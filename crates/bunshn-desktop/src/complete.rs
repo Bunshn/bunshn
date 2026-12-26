@@ -83,7 +83,17 @@ impl BunshnApp {
         let c = self.complete.as_ref().filter(|c| c.fits(&prompt))?;
         let key = cache_key(self)?;
         match self.cmds.get(&key) {
-            Some(list) => Some((matches(list, c.sigil, &c.query), false)),
+            Some(list) => {
+                let mut hits = matches(list, c.sigil, &c.query);
+                if self.can_ask_aside() {
+                    // Ours, whatever the harness has by that name.
+                    let btw = crate::flow::btw();
+                    hits.retain(|h| h.text != btw.text);
+                    let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
+                    hits.splice(0..0, own);
+                }
+                Some((hits, false))
+            }
             None => Some((Vec::new(), self.cmds_loading.contains(&key))),
         }
     }
@@ -174,6 +184,15 @@ impl BunshnApp {
     fn complete_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.complete_items(cx).map_or(0, |(l, _)| l.len());
         let Some(c) = self.complete.as_mut().filter(|_| n > 0) else {
+            // Without a popup, the arrows bring back what was sent before.
+            let sent = match key {
+                Key::Up => self.recall(true, window, cx),
+                Key::Down => self.recall(false, window, cx),
+                _ => false,
+            };
+            if sent {
+                cx.stop_propagation();
+            }
             return;
         };
         match key {
