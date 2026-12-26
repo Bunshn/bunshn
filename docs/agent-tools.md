@@ -62,7 +62,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 - `permission_mode`: `plan`, `default`, `accept_edits`, `auto` or `bypass`, in that order. Default: the parent's.
 - `access`: `off`, `tree`, `project` or `all` ([Guardrails](#guardrails)).
-- `tools` (`Thread.tools`): all that the child gets beyond tools that read. `edit`, `shell` (also `run_command`) and `web` are the harness's own; the others are Bunshn's by name, `server__tool` and `server__*`. `[]` only reads. Forks and children of the child have the same limits.
+- `tools` (`Thread.tools`): all that the child gets beyond tools that read. `edit`, `shell` (also `run_command`) and `web` are the harness's own; the others are Bunshn's by name, `server__tool` and `server__*`. `[]` only reads. Forks and children of the child have the same limits. A side chat of the user always has `[]`, and does not write on the scratchpad either.
 
 The server holds back Bunshn's and the shared tools, the adapter the harness's own:
 

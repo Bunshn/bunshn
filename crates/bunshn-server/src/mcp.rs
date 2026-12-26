@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::{
     Core,
-    limits::{BUILT_IN, ChildSetup, permits},
+    limits::{BUILT_IN, ChildSetup, permits, upward},
     store::{Store, lock},
 };
 
@@ -330,20 +330,20 @@ pub(crate) async fn handle(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let (access, limits) = caller_may(core, &caller);
+            let (access, me) = caller_may(core, &caller);
             let mut tools = tools(access);
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
-            tools.retain(|t| permits(limits.as_deref(), t["name"].as_str().unwrap_or_default()));
+            tools.retain(|t| may_use(me.as_ref(), t["name"].as_str().unwrap_or_default()));
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("").to_owned();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let shared = name.contains("__") || crate::shared::manages(&name);
-            let (access, limits) = caller_may(core, &caller);
-            let out = if !permits(limits.as_deref(), &name) {
+            let (access, me) = caller_may(core, &caller);
+            let out = if !may_use(me.as_ref(), &name) {
                 Err(format!("this thread was started without {name}"))
             } else if shared && access != AgentAccess::Off {
                 match core
@@ -496,12 +496,24 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
 
 // ---- tools -----------------------------------------------------------------------------------
 
-/// The caller's access and the limits of its tools (`Thread.tools`).
-fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Option<Vec<String>>) {
+/// The caller's access and its thread, which has the limits of its tools.
+fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Option<Thread>) {
     let st = lock(&core.store);
     st.ctx(caller)
-        .map(|c| (st.access(&c.thread), c.thread.tools))
-        .unwrap_or((AgentAccess::Off, Some(Vec::new())))
+        .map(|c| (st.access(&c.thread), Some(c.thread)))
+        .unwrap_or((AgentAccess::Off, None))
+}
+
+fn may_use(me: Option<&Thread>, tool: &str) -> bool {
+    match me {
+        None => permits(Some(&[]), tool),
+        // It only reads, whatever its harness can be held to, and the pages of the scratchpad
+        // are those of the thread it is about.
+        Some(t) if t.origin == Some(ThreadOrigin::Side) => {
+            permits(Some(&[]), tool) && !matches!(tool, "scratchpad_write" | "scratchpad_edit")
+        }
+        Some(t) => permits(t.tools.as_deref(), tool),
+    }
 }
 
 /// Whether `name` may stand in `Thread.tools`. A shared server may be off or gone, and its tools
@@ -1275,24 +1287,14 @@ impl Scope {
 
     /// `t` is `ancestor` or below it.
     fn below(&self, t: &Thread, ancestor: &ThreadId) -> bool {
-        let mut cur = Some(t);
-        for _ in 0..16 {
-            let Some(c) = cur else { return false };
-            if &c.id == ancestor {
-                return true;
-            }
-            cur = c
-                .parent_id
-                .as_ref()
-                .and_then(|p| self.threads.iter().find(|x| &x.id == p));
-        }
-        false
+        upward(&self.threads, t).any(|x| &x.id == ancestor)
     }
 
     /// The caller may read `t` (itself included).
     fn sees(&self, t: &Thread) -> bool {
-        // A side chat is between the user and it.
-        if t.origin == Some(ThreadOrigin::Side) && t.id != self.me.id {
+        // A side chat, with what came of it, is between the user and the agents in there.
+        let mut sides = upward(&self.threads, t).filter(|x| x.origin == Some(ThreadOrigin::Side));
+        if !sides.all(|s| self.below(&self.me, &s.id)) {
             return false;
         }
         match self.access {
@@ -2078,4 +2080,52 @@ fn automation_from(scope: &Scope, args: &Value) -> Result<Automation, String> {
         next_run: None,
         last_error: None,
     })
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+    use crate::limits::tests::family;
+
+    /// Also one on Grok, which has no list of tools.
+    #[test]
+    fn a_side_chat_uses_only_what_reads() {
+        let side = family().into_iter().find(|t| t.id.0 == "side").unwrap();
+        assert_eq!(side.tools, None);
+        for tool in tools(AgentAccess::All) {
+            let name = tool["name"].as_str().unwrap();
+            let reads = FREE_TOOLS.contains(&name)
+                && !name.ends_with("_command")
+                && !name.ends_with("_mcp_server")
+                && name != "remove_project"
+                && !["scratchpad_write", "scratchpad_edit"].contains(&name);
+            assert_eq!(may_use(Some(&side), name), reads, "{name}");
+        }
+        assert!(may_use(Some(&side), "scratchpad_read"));
+        assert!(!may_use(Some(&side), "docs__find"));
+        let parent = &family()[0];
+        assert!(may_use(Some(parent), "scratchpad_write") && may_use(Some(parent), "spawn_thread"));
+    }
+
+    #[test]
+    fn side_chats_and_what_is_below_them_are_seen_only_from_inside() {
+        let sees = |me: &str, id: &str| {
+            let threads = family();
+            let find = |id: &str| threads.iter().find(|t| t.id.0 == id).unwrap().clone();
+            let (me, t) = (find(me), find(id));
+            let access = AgentAccess::All;
+            Scope {
+                me,
+                access,
+                threads,
+            }
+            .sees(&t)
+        };
+        assert!(sees("parent", "grandchild") && sees("child", "parent"));
+        for id in ["side", "side-fork", "side-of-child"] {
+            assert!(!sees("parent", id) && !sees("grandchild", id), "{id}");
+        }
+        assert!(sees("side", "side") && sees("side", "side-fork") && sees("side-fork", "side"));
+        assert!(sees("side", "parent") && !sees("side", "side-of-child"));
+    }
 }

@@ -623,22 +623,14 @@ impl Core {
 }
 
 fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: bool) -> bool {
-    if &t.id == source {
-        return true;
-    }
-    if !children {
-        return false;
-    }
-    let mut cur = t.parent_id.clone();
-    for _ in 0..16 {
-        let Some(p) = cur else { return false };
-        if &p == source {
+    for x in crate::limits::upward(threads, t) {
+        if &x.id == source {
             return true;
         }
-        cur = threads
-            .iter()
-            .find(|x| x.id == p)
-            .and_then(|x| x.parent_id.clone());
+        // What the user asks aside is no work of the thread, and no agent's to hear of.
+        if !children || x.origin == Some(ThreadOrigin::Side) {
+            return false;
+        }
     }
     false
 }
@@ -801,6 +793,20 @@ pub async fn run(core: Arc<Core>) {
 mod tests {
     use super::*;
     use chrono::Timelike as _;
+
+    #[test]
+    fn children_are_not_side_chats_nor_what_is_below_them() {
+        let threads = crate::limits::tests::family();
+        let hits = |id: &str, source: &str, children| {
+            let t = threads.iter().find(|t| t.id.0 == id).unwrap();
+            matches_source(&threads, t, &ThreadId(source.into()), children)
+        };
+        assert!(hits("parent", "parent", false) && !hits("child", "parent", false));
+        assert!(hits("child", "parent", true) && hits("grandchild", "parent", true));
+        assert!(!hits("side", "parent", true));
+        assert!(!hits("side-fork", "parent", true) && !hits("side-of-child", "parent", true));
+        assert!(hits("side-fork", "side-fork", false));
+    }
 
     #[test]
     fn every_adds_minutes() {

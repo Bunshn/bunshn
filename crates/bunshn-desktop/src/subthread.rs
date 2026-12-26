@@ -476,7 +476,7 @@ impl BunshnApp {
         let side = crate::flow::is_side(t);
         if side {
             let more = if when.is_empty() { "" } else { " \u{b7} " };
-            when = format!("Side chat{more}{when}");
+            when = format!("{}{more}{when}", crate::flow::side_label(t));
         }
         let failed = t.status == ThreadStatus::Idle && tl.is_some_and(|tl| tl.turn_error.is_some());
         let lead = match t.status {

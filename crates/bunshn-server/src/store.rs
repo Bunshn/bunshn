@@ -2062,11 +2062,14 @@ impl Store {
         if ctx.thread.provider == provider {
             return self.set_options(thread_id, model, ctx.thread.permission_mode);
         }
+        // A side chat on Grok has no list; every other harness holds it to one.
+        let reads = ctx.thread.origin == Some(ThreadOrigin::Side)
+            && crate::limits::fits(provider, Some(&[])).is_ok();
         self.mutate(|tx, events| {
             tx.execute(
                 "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, timers = NULL,
-                                    agent = NULL WHERE id = ?1",
-                params![thread_id.0, provider_to_i(provider), model],
+                                    agent = NULL, tools = iif(?4, '[]', tools) WHERE id = ?1",
+                params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
             let note = Event::MessageAppended {
@@ -2627,8 +2630,9 @@ impl Store {
         let (c, p) = (self.ctx(child)?.thread, self.ctx(parent)?.thread);
         let inside =
             |t: &Thread, of: &Thread| t.project_id == of.project_id && t.workspace == of.workspace;
-        for t in self.threads()? {
-            if !inside(&t, &c) && !inside(&t, &p) {
+        let threads = self.threads()?;
+        for t in &threads {
+            if !inside(t, &c) && !inside(t, &p) {
                 continue;
             }
             if self.held.contains(&t.id) {
@@ -2637,10 +2641,18 @@ impl Store {
             if t.status == ThreadStatus::Idle || (t.id == p.id && caller == Some(&p.id)) {
                 continue;
             }
+            let side = |t: &Thread| t.origin == Some(ThreadOrigin::Side);
+            let reads = side(t) && t.tools.as_ref().is_some_and(Vec::is_empty);
+            if reads && t.id != p.id {
+                continue;
+            }
             return Err(bad(if t.id == c.id {
                 "the sub-thread is working; merge when its turn is over".to_owned()
             } else if t.id == p.id {
                 "the parent is working; merge when its turn is over".to_owned()
+            } else if crate::limits::upward(&threads, t).any(side) {
+                // Its title is the user's question, which is not for the agent that asks.
+                "a side chat of the user is working in one of the two checkouts".to_owned()
             } else {
                 format!("\"{}\" is working in one of the two checkouts", t.title)
             }));
@@ -3057,12 +3069,24 @@ impl Store {
         }
         let ids = self.subtree(&thread.id)?;
         if archived {
-            for id in &ids {
-                if self.ctx(&ThreadId(id.clone()))?.thread.status != ThreadStatus::Idle {
+            let mut aside = false;
+            let threads = self.threads()?;
+            let busy = |t: &&Thread| t.status != ThreadStatus::Idle && ids.contains(&t.id.0);
+            for t in threads.iter().filter(busy) {
+                // Up to the thread itself, which may be in a side chat.
+                aside = crate::limits::upward(&threads, t)
+                    .take_while(|x| x.id != thread.id)
+                    .any(|x| x.origin == Some(ThreadOrigin::Side));
+                if !aside {
                     return Err(bad(
                         "stop the thread (and its sub-threads) before archiving",
                     ));
                 }
+            }
+            if aside {
+                return Err(bad(
+                    "a side chat of the user is running on this thread: archive it when that is over, or the user stops it",
+                ));
             }
         }
         self.mutate(|tx, events| {
@@ -4804,6 +4828,32 @@ mod tests {
         assert!(has("about ") && !has("a secret text") && !has("secret title"));
         // Nor are its words in the index of the search.
         assert!(!has("quicksilver"));
+    }
+
+    #[test]
+    fn a_side_chat_that_leaves_grok_only_reads() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        for to in [Provider::ClaudeCode, Provider::Codex, Provider::OpenCode] {
+            let made = s.side_chat(&p.default_thread_id, "why?".into(), Provider::Grok);
+            let Ok(Response::Thread(side)) = made else {
+                panic!("thread")
+            };
+            s.set_provider(side.id.clone(), Provider::Grok, None)
+                .unwrap();
+            assert_eq!(s.ctx(&side.id).unwrap().thread.tools, None);
+            s.set_provider(side.id.clone(), to, None).unwrap();
+            let now = s.ctx(&side.id).unwrap().thread;
+            assert_eq!((now.provider, now.tools), (to, Some(Vec::new())));
+        }
+        // Another thread keeps what it has.
+        let id = p.default_thread_id;
+        s.set_provider(id.clone(), Provider::Codex, None).unwrap();
+        assert_eq!(s.ctx(&id).unwrap().thread.tools, None);
     }
 
     #[test]

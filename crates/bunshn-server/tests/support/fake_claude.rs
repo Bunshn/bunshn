@@ -124,6 +124,9 @@ impl Fake {
             if v["type"] == "control_response" {
                 log(&format!("control_response: {}", line.trim()));
             }
+            if v["type"] == "user" {
+                log(&format!("meanwhile: {}", line.trim()));
+            }
             if v["request"]["subtype"] == "mcp_status" {
                 log("mcp_status");
                 // As Claude 2.1.355 answers.

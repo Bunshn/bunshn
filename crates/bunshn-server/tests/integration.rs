@@ -1993,6 +1993,255 @@ async fn the_user_arranges_the_queue() {
     server.shutdown().await;
 }
 
+/// A message sent while the agent waits for an approval is a message: it answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steer_leaves_an_open_approval_open() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    for text in ["yes", "no, go left"] {
+        let req = steer(&rig, text);
+        assert_eq!(rig.call(req).await, Response::Ok);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let tl = rig.timeline().await;
+    let steered = |m: &&bunshn_protocol::Message| m.message_id.as_deref() == Some(STEERED);
+    let texts: Vec<_> = (tl.messages.iter().filter(steered))
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(texts, ["yes", "no, go left"]);
+    // Claude has both as messages, and no answer.
+    let resolved =
+        |rig: &Rig| (rig.events.iter()).any(|(_, e)| matches!(e, Event::ApprovalResolved { .. }));
+    assert!(!resolved(&rig));
+    let log = rig.fake_log();
+    assert!(!log.contains("control_response: "), "{log}");
+    for text in ["yes", "no, go left"] {
+        let sent = |l: &str| l.starts_with("meanwhile: ") && l.contains(text);
+        assert!(log.lines().any(sent), "{log}");
+    }
+
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(resolved(&rig) && rig.fake_log().contains("control_response: "));
+    server.shutdown().await;
+}
+
+async fn side_chat(rig: &mut Rig, of: &ThreadId, text: &str) -> bunshn_protocol::Thread {
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Child(ChildOf::Side(of.clone())),
+        text: text.into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: false,
+            base: None,
+        }),
+    });
+    let Response::Thread(side) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    side
+}
+
+/// An automation on a thread and its children says nothing of a side chat, neither that it asks
+/// nor what it answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn automations_on_children_leave_side_chats_out() {
+    use bunshn_protocol::Trigger::{NeedsApproval, TurnEnded};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (source, children) = (rig.thread.clone(), true);
+    let watcher = rig.new_thread("Watcher").await;
+    let (at, ok) = (source.clone(), None);
+    for (says, trigger) in [
+        (
+            "ended {title}: {result} [text]",
+            TurnEnded {
+                source: at.clone(),
+                children,
+                ok,
+            },
+        ),
+        (
+            "asks {title} [text]",
+            NeedsApproval {
+                source: at,
+                children,
+            },
+        ),
+    ] {
+        let req = automation(&rig, says, trigger, watcher.clone());
+        assert!(matches!(rig.call(req).await, Response::Automation(_)));
+    }
+    let run = async |rig: &mut Rig, id: ThreadId| {
+        let asked = rig
+            .wait_event(
+                |e| matches!(e, Event::ApprovalRequested { thread_id, .. } if *thread_id == id),
+            )
+            .await;
+        rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+            .await;
+        rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id))
+            .await;
+    };
+    let side = side_chat(&mut rig, &source, "quicksilver [allow]").await;
+    run(&mut rig, side.id).await;
+
+    // A child does count, and comes after.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: source,
+            title: "Worker".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = child.id.clone();
+    rig.prompt("[allow]").await;
+    run(&mut rig, child.id).await;
+    rig.thread = watcher.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let told = loop {
+        let told: Vec<_> = (rig.timeline().await.messages.into_iter())
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text)
+            .collect();
+        if told.len() >= 2 {
+            break told;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{told:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].starts_with("asks Worker"), "{told:?}");
+    assert!(told[1].starts_with("ended Worker"), "{told:?}");
+    server.shutdown().await;
+}
+
+/// A side chat reads the scratchpad of the thread it is about, and writes nothing there. Agents
+/// do not find it, nor a fork of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_chat_writes_no_scratchpad_and_stays_out_of_sight() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut of_parent = Mcp::start(&data, &mcp_token(&data, &parent));
+    let page = serde_json::json!({"text": "the plan"});
+    let page = of_parent.tool("scratchpad_write", page).await.unwrap();
+
+    let side = side_chat(&mut rig, &parent, "why? [text]").await;
+    let id = side.id.clone();
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id))
+        .await;
+    let mut of_side = Mcp::start(&data, &mcp_token(&data, &side.id));
+    let list = of_side.rpc("tools/list", serde_json::json!({})).await;
+    let offered = |name: &str| {
+        let tools = list["result"]["tools"].as_array().unwrap();
+        tools.iter().any(|t| t["name"] == name)
+    };
+    assert!(offered("scratchpad_read"));
+    assert!(!offered("scratchpad_write") && !offered("scratchpad_edit"));
+    let new = serde_json::json!({"text": "mine"});
+    assert!(of_side.tool("scratchpad_write", new).await.is_err());
+    let edit =
+        serde_json::json!({"page": page["page"], "old_text": "the plan", "new_text": "mine"});
+    assert!(of_side.tool("scratchpad_edit", edit).await.is_err());
+    let read = serde_json::json!({"page": page["page"]});
+    let text = of_side.say("scratchpad_read", read).await;
+    assert!(text.ends_with("the plan"), "{text}");
+
+    let fork = Request::ForkThread {
+        thread_id: side.id.clone(),
+        before_user_message: None,
+        title: "Fork".into(),
+    };
+    let Response::Thread(fork) = rig.call(fork).await else {
+        panic!("expected thread")
+    };
+    let access = Request::SetAgentAccess {
+        thread_id: parent.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    };
+    rig.call(access).await;
+    let seen = of_parent.tool("list_threads", serde_json::json!({})).await;
+    let seen = seen.unwrap().to_string();
+    assert!(seen.contains(&parent.0));
+    for id in [&side.id, &fork.id] {
+        assert!(!seen.contains(&id.0), "{seen}");
+        let args = serde_json::json!({"thread_id": id.0});
+        assert!(of_parent.tool("read_thread", args).await.is_err());
+    }
+    server.shutdown().await;
+}
+
+/// A side chat only reads, so a merge does not wait for it; archiving does, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_side_chat_lets_a_merge_through() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    commit_file(&dir, ".gitignore", "*.log\n");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "c.txt", "c\n");
+    let side = side_chat(&mut rig, &parent, "quicksilver [slow]").await;
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+
+    // A fork of it may change files: named by what it is, not by the user's words.
+    let fork = Request::ForkThread {
+        thread_id: side.id.clone(),
+        before_user_message: None,
+        title: "quicksilver".into(),
+    };
+    let Response::Thread(fork) = rig.call(fork).await else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id.clone();
+    rig.prompt("[slow]").await;
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(
+        err.contains("a side chat of the user") && !err.contains("quicksilver"),
+        "{err}"
+    );
+
+    let archive = |id: &ThreadId| Request::ArchiveThread {
+        thread_id: id.clone(),
+        archived: true,
+    };
+    let err = rig.try_call(archive(&parent)).await.unwrap_err();
+    assert!(err.message.contains("a side chat of the user"), "{err:?}");
+    for id in [&side.id, &fork.id] {
+        let thread_id = id.clone();
+        rig.call(Request::Interrupt { thread_id }).await;
+        rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if thread_id == id))
+            .await;
+    }
+    assert_eq!(rig.call(archive(&parent)).await, Response::Ok);
+    server.shutdown().await;
+}
+
 /// A side chat knows the conversation, only reads, and says nothing to the thread it is about:
 /// not while that one works, nor when it is done.
 #[tokio::test(flavor = "multi_thread")]

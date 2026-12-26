@@ -4,9 +4,9 @@
 
 use bunshn_client::review::{Comment, brief, join, split};
 use bunshn_protocol::{
-    ChildOf, ChildReport, CommandInfo, CommandKind, Event, MessageTo, QueuedPrompt, Request,
-    Response, Role, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
-    split_attachments,
+    ChildOf, ChildReport, CommandInfo, CommandKind, Event, MessageTo, PermissionMode, Provider,
+    QueuedPrompt, Request, Response, Role, Thread, ThreadId, ThreadOrigin, ThreadSetup,
+    ThreadStatus, Unsent, split_attachments,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -147,6 +147,15 @@ fn next_up(needs: &[ThreadId], unseen: &[ThreadId], open: Option<&ThreadId>) -> 
 
 pub(crate) fn is_side(t: &Thread) -> bool {
     t.origin == Some(ThreadOrigin::Side)
+}
+
+/// What the card of a side chat says it is. Grok cannot be held to reading but by its Plan mode.
+pub(crate) fn side_label(t: &Thread) -> &'static str {
+    match (t.provider, t.permission_mode) {
+        (Provider::Grok, PermissionMode::Plan) => "Side chat in Plan mode",
+        (Provider::Grok, _) => "Side chat that can change files",
+        _ => "Side chat",
+    }
 }
 
 impl BunshnApp {
@@ -690,6 +699,18 @@ mod tests {
         t.provider = Provider::Grok;
         assert_eq!(busy_send(&t, true, false), Busy::StopAndSend);
         assert_eq!(busy_send(&t, false, false), Busy::Queue);
+    }
+
+    #[test]
+    fn a_side_chat_on_grok_says_what_holds_it() {
+        use bunshn_protocol::{PermissionMode, Provider};
+        let mut t = working(1);
+        assert_eq!(super::side_label(&t), "Side chat");
+        t.provider = Provider::Grok;
+        t.permission_mode = PermissionMode::Plan;
+        assert_eq!(super::side_label(&t), "Side chat in Plan mode");
+        t.permission_mode = PermissionMode::Default;
+        assert_eq!(super::side_label(&t), "Side chat that can change files");
     }
 
     #[test]

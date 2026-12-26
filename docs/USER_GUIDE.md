@@ -225,7 +225,8 @@ sub-threads in any project. It cannot be archived or deleted.
   Claude started still work, a prompt does not wait: it goes at once.
 - **Side chat:** `/btw` (or `/side`) and a question, or Ctrl+Shift+B, asks about this thread
   without adding to it or interrupting it. The answer opens beside the chat; its card stays in the
-  chat, and you can ask on there.
+  chat, and you can ask on there. It only reads. On Grok that rests on Plan mode: it cannot edit
+  files, may ask you to run a command, and can change files once you take it out of Plan mode.
 - **Earlier prompts:** Up in an empty message box brings back what you sent in this thread, Down
   goes forward.
 - **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
