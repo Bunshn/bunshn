@@ -15411,6 +15411,83 @@ async fn a_stash_cut_off_half_way_is_undone_or_finished_at_the_next_start() {
     server.shutdown().await;
 }
 
+/// Threads in folders of their own, each a repository, and the project gets another one later:
+/// what was stashed in one of them never goes into another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stash_stays_in_the_folder_of_its_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    rig.project = p.clone();
+    let (one, two) = (rig.new_thread("one").await, rig.new_thread("two").await);
+    let mut own = Vec::new();
+    for t in [&one, &two] {
+        let Workspace::Folder { path } = rig.snapshot_thread(t).await.workspace else {
+            panic!("no folder")
+        };
+        own.push(PathBuf::from(path));
+    }
+    for d in own.iter().chain([&dir]) {
+        dirty_repo(d);
+        branch_with(d, "fix", "a.txt", "fixed\n");
+    }
+    rig.call(Request::SetProjectFolders {
+        project_id: p.id.clone(),
+        folders: vec![dir.to_string_lossy().into_owned()],
+    })
+    .await;
+    let main = rig.new_thread("in the project").await;
+    assert_eq!(rig.snapshot_thread(&main).await.workspace, Workspace::Main);
+    let clean = [exactly(&own[1]), exactly(&dir)];
+
+    // To another branch and back again, in the other two.
+    std::fs::write(own[0].join("a.txt"), "open\n").unwrap();
+    let open = exactly(&own[0]);
+    rig.switch(&one, "fix", true).await.unwrap();
+    let stash = rig.stashes().await.remove(0);
+    let still = rig.snapshot_thread(&one).await;
+    assert!(matches!(still.workspace, Workspace::Folder { .. }));
+    assert_eq!(still.branch.as_deref(), Some("fix"));
+    for t in [&two, &main] {
+        rig.switch(t, "fix", false).await.unwrap();
+        rig.switch(t, "main", false).await.unwrap();
+        let refused = rig.bring_back(t, &stash.id).await.unwrap_err();
+        assert!(refused.contains("another checkout"), "{refused}");
+    }
+    assert_eq!(rig.stashes().await, [stash]);
+    assert_eq!([exactly(&own[1]), exactly(&dir)], clean);
+
+    // The server stopped while it brought the files back.
+    drop(rig);
+    server.shutdown().await;
+    git_in(&own[0], &["switch", "-q", "main"]);
+    in_db(&data, "UPDATE stashes SET state = 2");
+    server = start_offline(&data).await;
+    rig = Rig::new_existing(server.pairing(), &dir, one.clone()).await;
+    assert_eq!(rig.stashes().await, []);
+    assert_eq!(exactly(&own[0]), open);
+    assert_eq!([exactly(&own[1]), exactly(&dir)], clean);
+
+    // As a branch it goes into the repository it is from, also when another thread asks.
+    rig.switch(&one, "fix", true).await.unwrap();
+    let id = rig.stashes().await.remove(0).id;
+    let keep = Request::StashToBranch {
+        thread_id: main,
+        id,
+    };
+    rig.call(keep).await;
+    let has = |d: &Path| git_in(d, &["branch", "--list", "bunshn/stash-main"]).contains("stash");
+    assert_eq!(
+        (has(&own[0]), has(&own[1]), has(&dir)),
+        (true, false, false)
+    );
+    server.shutdown().await;
+}
+
 /// Change the running server's database behind its back.
 fn in_db(data: &Path, sql: &str) {
     let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();

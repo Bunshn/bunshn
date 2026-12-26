@@ -2975,10 +2975,11 @@ impl Store {
         let threads = self.checkout_threads(thread_id)?;
         self.mutate(|tx, events| {
             for t in &threads {
+                // Only a worktree has a `workspace_branch`: not a folder of the thread's own.
                 tx.execute(
                     "UPDATE threads SET branch = ?2,
-                        switched = switched OR (workspace_path IS NOT NULL AND workspace_branch <> ?2),
-                        workspace_branch = CASE WHEN workspace_path IS NULL THEN NULL ELSE ?2 END
+                        switched = switched OR COALESCE(workspace_branch <> ?2, 0),
+                        workspace_branch = CASE WHEN workspace_branch IS NULL THEN NULL ELSE ?2 END
                      WHERE id = ?1",
                     params![t.id.0, branch],
                 )
