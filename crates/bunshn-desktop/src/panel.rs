@@ -644,6 +644,7 @@ impl BunshnApp {
                     .id("panel-body")
                     .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.limits.scroll)
                     .child(if tab == PanelTab::Context {
                         self.render_context(t, cx)
                     } else {

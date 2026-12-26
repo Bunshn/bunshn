@@ -308,6 +308,14 @@ pub(crate) fn run_tail(
     })
 }
 
+/// The system's `curl`, to take its settings on stdin. They hold keys and sign-in details, so never
+/// one that a folder in `PATH` puts before it.
+pub(crate) fn system_curl() -> Result<Command> {
+    let mut cmd = Command::new(bunshn_update::system_program("curl")?);
+    cmd.args(["-K", "-"]);
+    Ok(cmd)
+}
+
 /// [`run_with`] for a harness: nothing it started outlives it.
 pub(crate) fn run_harness(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
     spawn_collect(cmd, stdin, timeout, false, drain)
@@ -1418,7 +1426,10 @@ fn finish_turn(
     ) {
         eprintln!("checkpoint: recording turn: {}", e.message);
     }
-    s.report_to_parent(thread_id, ok);
+    // After a usage limit it may go on by itself (`Core::turn_ended`).
+    if s.limit_stop(thread_id).is_none() {
+        s.report_to_parent(thread_id, ok);
+    }
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {
@@ -1432,6 +1443,11 @@ mod tests {
 
     use super::*;
     use crate::temp::temp_dir as tmp;
+
+    #[test]
+    fn curl_is_not_looked_up_in_path() {
+        assert!(Path::new(system_curl().unwrap().get_program()).is_absolute());
+    }
 
     fn snap(cp: &Checkpoints, t: &Target, which: &str) -> String {
         cp.snapshot(t, &ThreadId("th".into()), &TurnId(which.into()), which)

@@ -1612,6 +1612,7 @@ mod tests {
             pinned_at: None,
             tools: None,
             handoff: None,
+            unread_at: None,
         };
         let tree = |path: &str| Workspace::Worktree {
             path: path.into(),

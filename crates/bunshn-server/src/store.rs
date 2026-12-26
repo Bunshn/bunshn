@@ -13,12 +13,12 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
-    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME,
-    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message,
-    MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
-    ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot,
-    Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall,
-    TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
+    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
+    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -260,6 +260,9 @@ CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS limit_readings(
+    provider TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, used INTEGER NOT NULL,
+    resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -314,12 +317,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "effort", "INTEGER"),
     // 1 when the user queued the prompt (`Request::QueuePrompt`).
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 for the user's answer to a question of the agent: a failed turn does not hold it back.
+    ("prompt_queue", "answer", "INTEGER NOT NULL DEFAULT 0"),
     // Its place, once the queue was reordered; NULL is the order they came in (`seq`).
     ("prompt_queue", "ord", "INTEGER"),
     // An agent question approval's `Vec<Question>` (postcard).
     ("approvals", "questions", "BLOB"),
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
+    ("threads", "unread_at", "INTEGER"),
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
@@ -569,6 +575,8 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 }
 
 fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    let checks: Option<String> = r.get(27)?;
+    let checks = checks.and_then(|c| serde_json::from_str(&c).ok());
     Ok(Thread {
         id: ThreadId(r.get(0)?),
         project_id: ProjectId(r.get(1)?),
@@ -598,11 +606,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
                 Some(2) => PrState::Closed,
                 _ => PrState::Open,
             },
-            checks: r
-                .get::<_, Option<String>>(26)
-                .ok()
-                .flatten()
-                .and_then(|c| serde_json::from_str(&c).ok()),
+            checks,
         }),
         agent: r.get(17)?,
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
@@ -619,13 +623,14 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
             .get::<_, Option<String>>(25)?
             .and_then(|p| Pending::read(&p))
             .map(|p| p.reason),
+        unread_at: r.get(26)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools, handoff, pr_checks";
+     pinned_at, tools, handoff, unread_at, pr_checks";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
@@ -677,6 +682,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         crate::search::set_up(&db)?;
+        crate::resume::set_up(&db)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -731,6 +737,9 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            // The answers begun to them.
+            tx.execute("DELETE FROM unsent WHERE box LIKE '{\"Answer\":%'", [])
+                .map_err(internal)?;
             // MCP tokens of threads deleted before deletion took them along.
             tx.execute(
                 "DELETE FROM config WHERE key LIKE 'mcp:%' AND value NOT IN (SELECT id FROM threads)",
@@ -811,6 +820,8 @@ impl Store {
             threads,
             automations,
             queued,
+            limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
+            auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
         })
     }
@@ -933,6 +944,15 @@ impl Store {
             | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _) | ChildOf::Side(t)) => {
                 self.thread_exists(t)
             }
+            // Emptied after the answer: nothing is wrong with that.
+            MessageTo::Answer(t, _) if u.is_empty() => self.thread_exists(t),
+            MessageTo::Answer(t, a) => self
+                .db
+                .prepare("SELECT 1 FROM approvals WHERE approval_id = ?1 AND thread_id = ?2")
+                .and_then(|mut s| s.exists([&a.0, &t.0]))
+                .map_err(internal)?
+                .then_some(())
+                .ok_or_else(|| not_found("question")),
         }?;
         let key = box_key(&u.to)?;
         let json = serde_json::to_string(&u).map_err(internal)?;
@@ -1184,6 +1204,49 @@ impl Store {
         })
     }
 
+    /// Keep a reading of an account's limits, for eight days, and say when each will be full at
+    /// the pace so far: only once a tenth of its window has passed and it was read three times.
+    pub fn pace(
+        &self,
+        provider: Provider,
+        windows: &mut [LimitWindow],
+        now: i64,
+    ) -> anyhow::Result<()> {
+        /// Harnesses give the time of the same reset with some seconds of difference.
+        const SAME: i64 = 5 * 60_000;
+        let key = crate::defaults::key(provider);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM limit_readings WHERE at < ?1",
+            [now - 8 * 86_400_000],
+        )?;
+        for w in windows {
+            tx.execute(
+                "INSERT INTO limit_readings(provider, name, at, used, resets_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![key, w.short, now, w.used, w.resets_at],
+            )?;
+            let (Some(resets), Some(minutes)) = (w.resets_at, w.minutes) else {
+                continue;
+            };
+            let read: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
+                params![key, w.short, resets, SAME],
+                |r| r.get(0),
+            )?;
+            let length = i64::from(minutes) * 60_000;
+            let start = resets - length;
+            let passed = now - start;
+            if read >= 3 && w.used > 0 && !w.full && passed * 10 >= length {
+                let full = start + passed.saturating_mul(1000) / i64::from(w.used);
+                w.full_at = (full > now && full < resets).then_some(full);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
         let _ = self.eph.send(event);
@@ -1279,6 +1342,7 @@ impl Store {
             } => self.archive_thread(&thread_id, archived),
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
+            Request::MarkRead { thread_id } => self.mark_read(&thread_id),
             Request::SetUnsent(u) => self.set_unsent(u),
             Request::GetScratch { thread_id } => self.scratch(&thread_id).map(Response::Scratch),
             Request::SetScratch {
@@ -1303,6 +1367,14 @@ impl Store {
                 self.set_steering(&project_id, &text)
             }
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
+            Request::ResumeAtReset { thread_id } => {
+                self.plan_resume(&thread_id)?;
+                Ok(Response::Ok)
+            }
+            Request::SetAutoResume { on } => {
+                self.set_auto_resume(on)?;
+                Ok(Response::Ok)
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1362,6 +1434,9 @@ impl Store {
             | Request::Follow { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
+            | Request::CancelResume { .. }
+            | Request::GoOn { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
@@ -1697,6 +1772,11 @@ impl Store {
         if let Err(e) = paid {
             eprintln!("auto-continue: {e}");
         }
+    }
+
+    /// Have the automation runner see `ended`, the end of a turn, once more.
+    pub fn end_again(&self, ended: Event) {
+        let _ = self.ends.send(ended);
     }
 
     /// The automation runner's receiver of turn ends and approval requests; taken once.
@@ -2141,6 +2221,8 @@ impl Store {
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
+            // That limit is the other harness's.
+            crate::resume::clear(tx, events, &thread_id)?;
             if switch.apply(tx, &thread_id).map_err(internal)? {
                 // The chat says it once the agent gets the conversation, or need not.
                 touch(tx, events, &thread_id)?;
@@ -2164,6 +2246,7 @@ impl Store {
             return Err(bad("a turn is already in progress"));
         }
         self.mutate(|tx, events| {
+            crate::resume::clear(tx, events, thread_id)?;
             tx.execute(
                 "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
                                     handoff = NULL
@@ -2197,14 +2280,14 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.handoff, p.path,
+                        t.pinned_at, t.tools, t.handoff, t.unread_at, t.pr_checks, p.path,
                         t.session_id, t.rewind_note, p.folders,
                         t.session_dir
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(26)?;
+                    let project_path: String = r.get(28)?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2224,17 +2307,17 @@ impl Store {
                     };
                     Ok(ThreadCtx {
                         parent_attachments,
-                        session_dir: r.get::<_, Option<_>>(30)?.unwrap_or_else(|| cwd.clone()),
+                        session_dir: r.get::<_, Option<_>>(32)?.unwrap_or_else(|| cwd.clone()),
                         cwd: cwd.clone(),
                         attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(29)?),
-                        session_id: r.get(27)?,
+                        folders: folder_list(&r.get::<_, String>(31)?),
+                        session_id: r.get(29)?,
                         asked: String::new(),
-                        rewind_note: r.get(28)?,
+                        rewind_note: r.get(30)?,
                     })
                 },
             )
@@ -2287,6 +2370,7 @@ impl Store {
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
+            crate::resume::began(tx, events, thread_id, text)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -2455,6 +2539,10 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
+            let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
+            if !tail.iter().any(limited) {
+                crate::resume::clear(tx, events, thread_id)?;
+            }
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
                                   additions = ?6, deletions = ?7, usage = ?8
@@ -3097,6 +3185,7 @@ impl Store {
                 )],
             )
             .map_err(internal)?;
+            crate::resume::clear(tx, events, thread_id)?;
             record(
                 tx,
                 events,
@@ -3588,6 +3677,9 @@ impl Store {
                 )
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                if archived {
+                    crate::resume::clear(tx, events, &id)?;
+                }
             }
             Ok(Response::Ok)
         })
@@ -3745,6 +3837,7 @@ impl Store {
                     "prompt_queue",
                     "auto_turns",
                     "queue_hold",
+                    "limit_stops",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -3836,6 +3929,24 @@ impl Store {
             )
             .optional()
             .is_ok_and(|r| r.is_some())
+    }
+
+    /// The user has seen what the thread's agent did.
+    fn mark_read(&mut self, thread_id: &ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(thread_id)?;
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET unread_at = NULL WHERE id = ?1 AND unread_at IS NOT NULL",
+                    [&thread_id.0],
+                )
+                .map_err(internal)?;
+            if changed > 0 {
+                let read = Event::ThreadUpdated(thread_by_id(tx, thread_id)?);
+                append(tx, events, read)?;
+            }
+            Ok(Response::Ok)
+        })
     }
 
     /// Pin or unpin a thread. Pinning again keeps the first pin time, and so its place.
@@ -4064,6 +4175,9 @@ impl Store {
                     .map_err(internal)?;
                 if changed > 0 {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                }
+                if settled {
+                    crate::resume::clear(tx, events, &id)?;
                 }
             }
             Ok(Response::Ok)
@@ -4384,8 +4498,16 @@ impl Store {
     }
 
     /// Put a popped prompt back, at the front.
-    pub fn requeue(&mut self, p: &QueuedPrompt) -> Result<(), ProtoError> {
-        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user)
+    /// `answer`: as `pop_prompt` said.
+    pub fn requeue(&mut self, p: &QueuedPrompt, answer: bool) -> Result<(), ProtoError> {
+        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user, answer)
+    }
+
+    /// Queue the user's answer to a question of the agent, ahead of the rest.
+    pub fn queue_answer(&mut self, thread: &ThreadId, text: &str) -> Result<(), ProtoError> {
+        self.put_first(thread, None, text, true, true)?;
+        self.sent(MessageTo::Thread(thread.clone()), text);
+        Ok(())
     }
 
     /// Queue `text` for `thread` ahead of the rest.
@@ -4395,7 +4517,7 @@ impl Store {
         text: &str,
         user: bool,
     ) -> Result<(), ProtoError> {
-        self.put_first(thread, None, text, user)?;
+        self.put_first(thread, None, text, user, false)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
     }
@@ -4406,12 +4528,14 @@ impl Store {
         id: Option<i64>,
         text: &str,
         user: bool,
+        answer: bool,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "INSERT INTO prompt_queue(seq, thread_id, text, user, ord) VALUES (?1, ?2, ?3, ?4,
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
                  (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
-                params![id, thread.0, text, user],
+                params![id, thread.0, text, user, answer],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -4488,20 +4612,36 @@ impl Store {
     }
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
-    pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+    /// `users`: only one of the user, whatever is before it. With it, whether it is the user's answer
+    /// to a question: a failed turn does not hold that.
+    pub fn pop_prompt(
+        &mut self,
+        thread: &ThreadId,
+        users: bool,
+    ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
+        // After a usage limit the thread goes on first.
+        if self.resume_planned(thread) {
+            return Ok(None);
+        }
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
+            let answers: Vec<i64> = tx
+                .prepare_cached("SELECT seq FROM prompt_queue WHERE thread_id = ?1 AND answer")
+                .and_then(|mut s| s.query_map([&thread.0], |r| r.get(0))?.collect())
+                .map_err(internal)?;
+            let answer = |p: &QueuedPrompt| answers.contains(&p.id);
             let Some(p) = queue_of(tx, Some(thread))
                 .map_err(internal)?
                 .into_iter()
-                .find(|p| !(held && p.user))
+                .find(|p| if p.user { !held || answer(p) } else { !users })
             else {
                 return Ok(None);
             };
+            let answer = answer(&p);
             tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
-            Ok(Some(p))
+            Ok(Some((p, answer)))
         })
     }
 
@@ -4524,7 +4664,7 @@ impl Store {
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
         self.db
             .prepare_cached(
-                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND
+                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND NOT answer AND
                  EXISTS (SELECT 1 FROM queue_hold h WHERE h.thread_id = q.thread_id))",
             )
             .and_then(|mut s| s.exists([&thread.0]))
@@ -4584,12 +4724,20 @@ impl Store {
     }
 
     /// The user wrote to `thread`: its automatic-turn budget starts again, and prompts held
-    /// after a failed turn run once a turn ends well.
-    pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// after a failed turn run once a turn ends well. What was planned after a usage limit is off.
+    pub fn user_wrote(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        // A harness that waits for the reset itself still does.
+        if self.limit_stop(thread).is_some_and(|s| !s.held) {
+            self.mutate(|tx, events| crate::resume::clear(tx, events, thread))?;
+        }
         self.db
             .execute("DELETE FROM auto_turns WHERE thread_id = ?1", [&thread.0])
             .map_err(internal)?;
         self.hold_queue(thread, false)
+    }
+
+    pub fn auto_spent(&self, thread: &ThreadId) -> bool {
+        (self.auto_turns(thread)).is_ok_and(|n| n.unwrap_or(0) >= MAX_AUTO_TURNS)
     }
 
     /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
@@ -4700,6 +4848,7 @@ fn insert_thread_row(
         pinned_at: None,
         tools: None,
         handoff: None,
+        unread_at: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -4846,6 +4995,9 @@ pub(crate) fn record(
     events: &mut Vec<SeqEvent>,
     event: Event,
 ) -> Result<(), ProtoError> {
+    if let Event::LimitStopChanged { thread_id, stop } = event {
+        return crate::resume::reported(tx, events, &thread_id, stop);
+    }
     match &event {
         Event::MessageAppended {
             thread_id,
@@ -4888,6 +5040,7 @@ pub(crate) fn record(
                 params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
             )
             .map_err(internal)?;
+            crate::resume::progress(tx, thread_id)?;
         }
         Event::ApprovalRequested {
             thread_id,
@@ -4934,7 +5087,38 @@ pub(crate) fn record(
             )
             .map_err(internal)?;
         }
-        Event::ApprovalResolved { approval_id, .. } => {
+        // `set_status` broadcasts both.
+        Event::TurnStarted { thread_id, .. } => {
+            tx.execute(
+                "UPDATE threads SET unread_at = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+        }
+        Event::TurnCompleted {
+            thread_id,
+            turn_id,
+            ok,
+            error,
+            usage,
+        } => {
+            crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
+                .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
+                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalResolved {
+            approval_id,
+            thread_id,
+            ..
+        } => {
+            // The clients drop it with the card.
+            let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+            tx.execute("DELETE FROM unsent WHERE box = ?1", [box_key(&begun)?])
+                .map_err(internal)?;
             tx.execute(
                 "DELETE FROM approvals WHERE approval_id = ?1",
                 [&approval_id.0],
@@ -4946,20 +5130,12 @@ pub(crate) fn record(
             )
             .map_err(internal)?;
         }
-        Event::TurnCompleted {
-            thread_id,
-            turn_id,
-            ok,
-            error,
-            usage,
-        } => crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
-            .map_err(internal)?,
         _ => {}
     }
     append(tx, events, event)
 }
 
-fn append(
+pub(crate) fn append(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     event: Event,
@@ -5056,6 +5232,90 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+    }
+
+    #[test]
+    fn checks_that_stand_as_before_are_no_news() {
+        let dir = crate::temp::temp_dir("checks");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        s.set_pr(&t, "https://example.com/1", Some(1), "One")
+            .unwrap();
+        let checks = CheckCounts {
+            failed: 1,
+            running: 0,
+            passed: 2,
+        };
+        let mut looked = || {
+            s.set_pr_state(&t, PrState::Open, "One", Some(checks))
+                .unwrap();
+            s.head().unwrap()
+        };
+        let first = looked();
+        assert_eq!(looked(), first, "nothing changed");
+        assert_eq!(s.ctx(&t).unwrap().thread.pr.unwrap().checks, Some(checks));
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
+        assert_eq!(pr.checks, Some(checks));
+    }
+
+    #[test]
+    fn a_thread_that_finished_is_unread_until_it_is_looked_at() {
+        let dir = crate::temp::temp_dir("unread");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let fork = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(kid) = fork else {
+            panic!("thread")
+        };
+        let unread = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.unread_at;
+        let run = |s: &mut Store, t: &ThreadId| {
+            let (_, turn) = s.begin_turn(t, "go").unwrap();
+            assert_eq!(unread(s, t), None);
+            let end = Event::TurnCompleted {
+                thread_id: t.clone(),
+                turn_id: turn.clone(),
+                ok: true,
+                error: None,
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            s.finish_turn(t, &turn, true, None, (0, 0, 0), None, idle, vec![end])
+                .unwrap();
+        };
+        run(&mut s, &t);
+        run(&mut s, &kid.id);
+        assert!(unread(&s, &t).is_some());
+        // A sub-thread reports to its parent.
+        assert_eq!(unread(&s, &kid.id), None);
+        // Also after a restart.
+        drop(s);
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let mut events = s.attach(None).unwrap().live;
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        assert!(listed.iter().any(|x| x.id == t && x.unread_at.is_some()));
+        for _ in 0..2 {
+            let thread_id = t.clone();
+            s.handle(Request::MarkRead { thread_id }).unwrap();
+        }
+        assert_eq!(unread(&s, &t), None);
+        // The other devices hear of it, once.
+        let said = events.try_recv().unwrap().1;
+        assert!(matches!(said, Event::ThreadUpdated(x) if x.id == t && x.unread_at.is_none()));
+        assert!(events.try_recv().is_err());
+        run(&mut s, &t);
+        s.begin_turn(&t, "more").unwrap();
+        assert_eq!(unread(&s, &t), None);
     }
 
     #[test]
@@ -6004,18 +6264,18 @@ mod tests {
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         assert!(s.queue_held(&a) && s.has_queued(&a));
-        let two = s.pop_prompt(&a).unwrap().unwrap();
+        let two = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((two.text.as_str(), two.user), ("two", false));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a));
         s.hold_queue(&a, false).unwrap();
         assert!(s.has_queued(&a));
-        let one = s.pop_prompt(&a).unwrap().unwrap();
+        let one = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
-        s.requeue(&one).unwrap();
-        assert_eq!(s.pop_prompt(&a).unwrap(), Some(one));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        s.requeue(&one, false).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some((one, false)));
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);
         assert!(s.cancel_queued(&a, other.id).is_err());

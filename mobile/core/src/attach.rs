@@ -20,8 +20,6 @@ const SEEN: u64 = 3_700_000;
 const META: &str = "meta.json";
 const ORIGINAL: &str = "original";
 const SMALLER: &str = "smaller.jpg";
-/// The texts that the computer does not have yet.
-const TEXTS: &str = "texts.json";
 
 /// A file picked or shared, copied to the app's own cache.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -234,6 +232,29 @@ pub fn there(f: UnsentFile) -> Attached {
 pub fn store(dir: &Path, computer: &str) -> PathBuf {
     let safe = computer.chars().filter(char::is_ascii_alphanumeric);
     dir.join("staged").join(safe.collect::<String>())
+}
+
+/// What a test build of December 2026 kept of the texts that a computer did not have. It is read
+/// once and goes with `drop_old_texts`.
+const OLD_TEXTS: &str = "texts.json";
+
+/// Those texts, and whether all of them could be read. `None` if there are none, or not now.
+pub fn old_texts(store: &Path) -> Option<(Vec<Unsent>, bool)> {
+    let json = fs::read(store.join(OLD_TEXTS)).ok()?;
+    let Ok(all) = serde_json::from_slice::<Vec<serde_json::Value>>(&json) else {
+        return Some((Vec::new(), false));
+    };
+    let count = all.len();
+    let texts = all
+        .into_iter()
+        .filter_map(|u| serde_json::from_value(u).ok());
+    let texts: Vec<Unsent> = texts.collect();
+    let whole = texts.len() == count;
+    Some((texts, whole))
+}
+
+pub fn drop_old_texts(store: &Path) {
+    let _ = fs::remove_file(store.join(OLD_TEXTS));
 }
 
 /// The files that wait for a computer, the oldest first.
@@ -527,38 +548,9 @@ impl State {
         self.waits.retain(|to, _| self.unsent.contains_key(to));
     }
 
-    /// Keep the texts that the computer does not have yet, also if the app is ended.
-    pub fn keep_texts(&mut self) {
-        let only = self.texts_only_here();
-        let file = self.store.join(TEXTS);
-        // With a connection the computer has them in a moment.
-        let soon = self.online() && !only.is_empty();
-        if self.store.as_os_str().is_empty() || self.kept_texts == only || soon {
-            return;
-        }
-        let write = || {
-            fs::create_dir_all(&self.store)?;
-            crate::computers::write_whole(&file, &serde_json::to_vec(&only)?)
-        };
-        let done = match only.is_empty() {
-            true => fs::remove_file(&file),
-            false => write(),
-        };
-        // Tried again with the next change if it did not work.
-        if done.is_ok() {
-            self.kept_texts = only;
-        }
-    }
-
-    /// What an earlier run of the app left for this computer.
+    /// The files that an earlier run of the app left for this computer.
     pub fn open_store(&mut self, store: PathBuf) {
         self.staged = load(&store);
-        let texts = fs::read(store.join(TEXTS)).ok();
-        let texts: Option<Vec<Unsent>> = texts.and_then(|t| serde_json::from_slice(&t).ok());
-        self.kept_texts = texts.unwrap_or_default();
-        for u in self.kept_texts.clone() {
-            self.unsent.insert(u.to.clone(), u);
-        }
         for s in &self.staged {
             let nothing = Unsent::nothing(s.to.clone());
             self.unsent.entry(s.to.clone()).or_insert(nothing);

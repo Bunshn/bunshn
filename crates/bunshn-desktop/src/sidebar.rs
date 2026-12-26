@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use bunshn_client::asks::Tree;
+use bunshn_client::find;
 use bunshn_protocol::{
     ChildOf, MessageTo, PrInfo, Project, ProjectId, Snippet, Thread, ThreadId, ThreadStatus,
     Unsent, Workspace,
@@ -43,7 +45,8 @@ impl Filter {
     fn matches(self, t: &Thread) -> bool {
         let s = t.status;
         match self {
-            Filter::All => t.settled_at.is_none(),
+            // A settled one is back in its place while it asks.
+            Filter::All => t.settled_at.is_none() || s == ThreadStatus::NeedsYou,
             Filter::Working => s == ThreadStatus::Working,
             Filter::NeedsYou => s == ThreadStatus::NeedsYou,
             Filter::Idle => s == ThreadStatus::Idle && t.settled_at.is_none(),
@@ -76,6 +79,8 @@ struct ThreadRow {
     id: ThreadId,
     title: SharedString,
     status: ThreadStatus,
+    /// How many threads below it wait for the user.
+    asks: u32,
     updated_at: i64,
     /// Left padding of the root level.
     base_lp: f32,
@@ -104,7 +109,8 @@ impl ThreadRow {
     fn acts(&self) -> ThreadActs {
         // A project's main thread and the orchestrator are never settled, archived or deleted.
         let free = !self.is_default && !self.orchestrator;
-        let idle = self.status == ThreadStatus::Idle;
+        // Folded, the row stands for those below it.
+        let idle = self.status == ThreadStatus::Idle && !(self.collapsed && self.asks > 0);
         ThreadActs {
             // A pin locks a top-level thread's place at the top.
             pin: (self.depth == 0 && !self.archived).then_some(self.pinned),
@@ -131,6 +137,8 @@ enum Row {
         project: Project,
         open: bool,
         count: usize,
+        /// How many of its threads wait for the user.
+        asks: u32,
         env_chip: bool,
     },
     Thread(Box<ThreadRow>),
@@ -259,6 +267,8 @@ struct Emit<'a> {
     subs: SubThreads,
     /// A filter or search is on: nothing folds, so every match shows.
     open_all: bool,
+    /// How many threads wait below each.
+    marks: &'a HashMap<&'a ThreadId, u32>,
 }
 
 impl Emit<'_> {
@@ -290,8 +300,13 @@ impl Emit<'_> {
                 SubThreads::Folded => !in_path && !self.open_all,
                 SubThreads::Tabs | SubThreads::Chat => true,
             };
-        let status = if collapsed {
-            self.forest.tree_status(t)
+        // What asks below it has its own mark.
+        let below = || {
+            let mut desc = self.forest.desc(t).into_iter();
+            desc.any(|d| d.status == ThreadStatus::Working)
+        };
+        let status = if collapsed && t.status == ThreadStatus::Idle && below() {
+            ThreadStatus::Working
         } else {
             t.status
         };
@@ -299,6 +314,7 @@ impl Emit<'_> {
             id: t.id.clone(),
             title: t.title.clone().into(),
             status,
+            asks: self.marks.get(&t.id).copied().unwrap_or(0),
             updated_at: t.updated_at,
             base_lp: self.base_lp,
             depth,
@@ -383,7 +399,7 @@ impl BunshnApp {
         let mut unsent: Vec<_> = self
             .boxes()
             .into_iter()
-            .filter(|to| !matches!(to, MessageTo::Thread(_)))
+            .filter(|to| !matches!(to, MessageTo::Thread(_) | MessageTo::Answer(..)))
             .map(|to| self.typed(&to, cx))
             .filter(|u| !u.text.trim().is_empty() || !u.files.is_empty())
             .filter_map(|u| Some((self.project_of(&u.to)?.clone(), u)))
@@ -455,18 +471,23 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         .filter(|t| orch.is_some() || !(t.projectless() && t.parent_id.is_none()))
         .collect();
     let forest = Forest::new(&visible, orch.as_ref());
+    let tree = Tree::new(i.threads);
+    let marks = tree.marks();
     let defaults: HashSet<ThreadId> = i
         .projects
         .iter()
         .map(|p| p.default_thread_id.clone())
         .collect();
-    let query = i.query.clone();
-    let filter = i.filter;
+    let (searches, filter) = (!i.query.is_empty(), i.filter);
+    // As the server finds a title.
+    let terms: Vec<_> = find::terms(&i.query).iter().map(|t| t.anywhere()).collect();
     let base = move |t: &Thread| {
-        if query.is_empty() {
-            filter.matches(t)
+        if searches {
+            (filter == Filter::All || filter.matches(t))
+                && !terms.is_empty()
+                && terms.iter().all(|term| term.is_in_name(&t.title))
         } else {
-            (filter == Filter::All || filter.matches(t)) && t.title.to_lowercase().contains(&query)
+            filter.matches(t)
         }
     };
     let mut out = Vec::new();
@@ -488,6 +509,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             selected: i.selected,
             subs: i.subs,
             open_all: !i.query.is_empty() || i.filter != Filter::All,
+            marks: &marks,
         }
         .roots(roots, out)
     };
@@ -621,6 +643,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                     project: p.clone(),
                     open,
                     count,
+                    asks: tree.asking_in(&p.id),
                     // Only worth saying when there is more than one environment.
                     env_chip: !env && i.envs > 1,
                 });
@@ -655,8 +678,9 @@ impl BunshnApp {
                 project,
                 open,
                 count,
+                asks,
                 env_chip,
-            } => self.project_row(&pal, *ix, project, *open, *count, *env_chip, cx),
+            } => self.project_row(&pal, *ix, project, *open, (*count, *asks), *env_chip, cx),
             Row::Thread(t) => self.thread_row(&pal, ix, t, cx),
             Row::Unsent(u, lp) => self.unsent_row(&pal, ix, u.clone(), *lp, cx),
             Row::Found(id) => self.found_row(&pal, ix, id, cx),
@@ -1049,7 +1073,7 @@ impl BunshnApp {
         pix: usize,
         project: &Project,
         open: bool,
-        count: usize,
+        (count, asks): (usize, u32),
         env_chip: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1151,6 +1175,7 @@ impl BunshnApp {
                         )
                     }),
             )
+            .children((asks > 0).then(|| below_mark(pal, asks)))
             .child(
                 div()
                     .text_size(px(crate::theme::text::SM))
@@ -1228,8 +1253,14 @@ impl BunshnApp {
                     app.confirm_delete_thread(did.clone(), window, cx);
                 }))
         });
+        // A request, its own or below it, comes first: it waits for the user.
+        let stopped = (t.status != ThreadStatus::NeedsYou && t.asks == 0)
+            .then(|| self.stop_mark(&t.id, pal))
+            .flatten();
         // What stands at the end of the first line, with the space around it.
         let trailing_w = match (t.status, &t.pr) {
+            _ if stopped.is_some() => 84.,
+            _ if t.asks > 0 => 38.,
             (ThreadStatus::Idle, Some(pr)) if !two_lines => {
                 let digits = pr.number.map_or(0, |n| n.to_string().len() + 1);
                 28. + 7.5 * digits as f32
@@ -1295,8 +1326,12 @@ impl BunshnApp {
         } else {
             pal.foreground
         };
-        // Status sits where the age would be: a spinner, the "needs you" dot, else the age.
-        let trailing: Option<AnyElement> = match t.status {
+        // Status sits where the age would be: the "needs you" dot, how many threads below need
+        // you, a spinner, else the age.
+        let trailing: Option<AnyElement> = stopped.or_else(|| match t.status {
+            ThreadStatus::Working | ThreadStatus::Idle if t.asks > 0 => {
+                Some(below_mark(pal, t.asks).into_any_element())
+            }
             ThreadStatus::Working => Some(spinner(pal, crate::theme::glyph::SM)),
             ThreadStatus::NeedsYou => Some(
                 div()
@@ -1317,7 +1352,7 @@ impl BunshnApp {
                     .child(rel_time(t.updated_at))
                     .into_any_element()
             }),
-        };
+        });
         let line1 = div()
             .flex()
             .items_center()
@@ -1518,7 +1553,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| match u.to.clone() {
                 MessageTo::New(project) => app.start_draft(project, window, cx),
                 MessageTo::Child(child) => app.child_draft(child, None, window, cx),
-                MessageTo::Thread(id) => app.open_thread(id, window, cx),
+                MessageTo::Thread(id) | MessageTo::Answer(id, _) => app.open_thread(id, window, cx),
             }))
             .child(
                 div()
@@ -1597,8 +1632,22 @@ pub fn icon(name: &str) -> Icon {
     Icon::default().path(format!("icons/{name}.svg"))
 }
 
+/// So many threads below a row wait for the user.
+fn below_mark(pal: &Palette, asks: u32) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(crate::theme::text::SM))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.warning_fg)
+        .child(asks.to_string())
+        .child(crate::below::ring(pal))
+}
+
 /// A rounded tile with a letter, tinted with `tone`.
-fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
+pub(crate) fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
     div()
         .flex_none()
         .size(px(size))
@@ -1767,6 +1816,7 @@ mod tests {
             pinned_at: None,
             tools: None,
             handoff: None,
+            unread_at: None,
         }
     }
 
@@ -1857,11 +1907,17 @@ mod tests {
                 project,
                 open,
                 count,
+                asks,
                 env_chip,
                 ..
             } => format!(
-                "[{} {count}{}{}]",
+                "[{} {count}{}{}{}]",
                 project.name,
+                if *asks > 0 {
+                    format!(" ({asks})")
+                } else {
+                    String::new()
+                },
                 if *open { "" } else { " closed" },
                 if *env_chip { " env" } else { "" }
             ),
@@ -1874,6 +1930,9 @@ mod tests {
                 let mut s = format!("{}{}", "  ".repeat(t.depth), t.id.0);
                 if t.collapsed {
                     s += &format!(" +{} {:?}", t.hidden_count, t.status);
+                }
+                if t.asks > 0 {
+                    s += &format!(" ({})", t.asks);
                 }
                 if t.muted {
                     s += " muted";
@@ -1907,7 +1966,7 @@ mod tests {
             inbox_case().lines(),
             [
                 "# Needs you 2",
-                "a",
+                "a (1)",
                 "  a1",
                 "-",
                 "# Working 1",
@@ -1927,11 +1986,11 @@ mod tests {
             c.lines(),
             [
                 "# Needs you 2",
-                "a",
+                "a (1)",
                 "  a1",
                 "-",
                 "# Working 2",
-                "a",
+                "a (1)",
                 "c",
                 "-",
                 "# Recent 1",
@@ -1944,7 +2003,7 @@ mod tests {
     fn inbox_mutes_idle_context_rows() {
         let mut c = inbox_case();
         c.threads[1].status = Idle;
-        assert_eq!(c.lines()[..3], ["# Needs you 2", "a muted", "  a1"]);
+        assert_eq!(c.lines()[..3], ["# Needs you 2", "a (1) muted", "  a1"]);
     }
 
     #[core::prelude::v1::test]
@@ -1952,7 +2011,7 @@ mod tests {
         let mut c = inbox_case();
         c.group = Group::None;
         let kid = |c: &Case| c.lines().contains(&"  a1".to_owned());
-        let folded = |c: &Case| c.lines().contains(&"a +1 NeedsYou".to_owned());
+        let folded = |c: &Case| c.lines().contains(&"a +1 Working (1)".to_owned());
         // Folded: a parent shows a count and its most urgent status until its tree is open.
         c.subs = SubThreads::Folded;
         assert!(folded(&c) && !kid(&c));
@@ -1976,7 +2035,7 @@ mod tests {
     fn collapsed_parent_shows_its_most_urgent_descendant() {
         let mut c = inbox_case();
         c.collapsed.insert(ThreadId("a".into()));
-        assert_eq!(c.lines()[..2], ["# Needs you 2", "a +1 NeedsYou"]);
+        assert_eq!(c.lines()[..2], ["# Needs you 2", "a +1 Working (1)"]);
         // A parent without visible children is never collapsed.
         c.collapsed = HashSet::from([ThreadId("b".into())]);
         assert!(c.lines().contains(&"b".to_owned()));
@@ -2107,12 +2166,55 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn filter_chips() {
-        assert_eq!(filter_case(Filter::All), ["w", "n", "  n1", "i"]);
+        assert_eq!(filter_case(Filter::All), ["w", "n (1)", "  n1", "i"]);
         assert_eq!(filter_case(Filter::Working), ["w"]);
         // The parent stays as context for the matching child.
-        assert_eq!(filter_case(Filter::NeedsYou), ["n", "  n1"]);
-        assert_eq!(filter_case(Filter::Idle), ["n", "i"]);
+        assert_eq!(filter_case(Filter::NeedsYou), ["n (1)", "  n1"]);
+        assert_eq!(filter_case(Filter::Idle), ["n (1)", "i"]);
         assert_eq!(filter_case(Filter::Settled), ["s"]);
+    }
+
+    /// Main has a child that has a child, which asks: every row above says so, folded or not, and
+    /// so does the project.
+    #[core::prelude::v1::test]
+    fn every_row_above_a_waiting_thread_says_so() {
+        let mut c = Case::new(
+            Group::Projects,
+            vec![
+                th("m", "p1", None, Idle, 40),
+                th("k", "p1", Some("m"), Working, 30),
+                th("g", "p1", Some("k"), NeedsYou, 20),
+                th("h", "p1", Some("m"), NeedsYou, 10),
+            ],
+            vec![proj("p1", "m")],
+        );
+        assert_eq!(
+            c.lines(),
+            ["[p1 4 (2)]", "m (2)", "  k (1)", "    g", "  h"]
+        );
+        // Folded, with its own state and what it folds away.
+        c.collapsed = HashSet::from([ThreadId("m".into())]);
+        assert_eq!(c.lines(), ["[p1 4 (2)]", "m +3 Working (2)"]);
+        let folded = c.rows();
+        let Row::Thread(m) = &folded[1] else {
+            panic!("a thread")
+        };
+        assert!(!m.acts().delete);
+        c.collapsed_projects.insert(ProjectId("p1".into()));
+        assert_eq!(c.lines(), ["[p1 4 (2) closed]"]);
+        // Settled ones are back while they ask.
+        c.collapsed.clear();
+        c.collapsed_projects.clear();
+        for t in &mut c.threads {
+            t.settled_at = Some(5);
+        }
+        assert_eq!(
+            c.lines(),
+            ["[p1 2 (2)]", "m (2)", "  k (1)", "    g", "  h"]
+        );
+        c.threads[2].status = Idle;
+        c.threads[3].status = Idle;
+        assert!(!c.lines().iter().any(|l| l.contains('g')));
     }
 
     #[core::prelude::v1::test]
@@ -2137,6 +2239,13 @@ mod tests {
         c.filter = Filter::All;
         c.query = "y".into();
         assert_eq!(c.lines(), ["[p1 0]", "[p2 1]", "y"]);
+        // The words of a title in any order, or parts of them.
+        c.threads[0].title = "Explain the entry point".into();
+        for query in ["entry point", "point entry", "entry-point", "ntry"] {
+            c.query = query.into();
+            let found: Vec<_> = c.lines().into_iter().filter(|l| !l.contains('[')).collect();
+            assert_eq!(found, [c.threads[0].id.0.as_str()], "{query}");
+        }
     }
 
     #[core::prelude::v1::test]

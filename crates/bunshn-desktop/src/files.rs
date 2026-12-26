@@ -113,6 +113,7 @@ use crate::BunshnApp;
 use crate::diagram::Kind;
 use crate::image_gallery::label_pictures;
 use crate::linked_image;
+use crate::open_in::Place;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
@@ -822,6 +823,18 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// The file in the viewer, at its cursor.
+    pub(crate) fn file_place(&self, cx: &App) -> Place {
+        let Some(v) = self.files.view() else {
+            return Place::default();
+        };
+        let at = v.editor.as_ref().map(|e| e.read(cx).cursor_position());
+        Place {
+            path: Some(v.path.clone()),
+            at: Some(at.map_or((1, 1), |p| (p.line + 1, p.character + 1))),
+        }
+    }
+
     /// Scroll the shown page to the heading a `#name` link leads to.
     pub(crate) fn files_heading(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(v) = self.files.view() else { return };
@@ -1045,7 +1058,7 @@ impl BunshnApp {
                 (true, false) => "folder",
                 _ => "file",
             };
-            let p = path.clone();
+            let (p, pointed) = (path.clone(), path.clone());
             out.push(
                 div()
                     .id(SharedString::from(format!("f:{path}")))
@@ -1087,6 +1100,16 @@ impl BunshnApp {
                     .when_some(tone, |d, t| {
                         d.child(div().flex_none().size(px(6.)).rounded_full().bg(t))
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                            let place = Place {
+                                path: Some(pointed.clone()),
+                                at: (!is_dir).then_some((1, 1)),
+                            };
+                            app.open_in_menu(place, None, ev.position, window, cx)
+                        }),
+                    )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if is_dir {
                             app.files_toggle(p.clone(), cx);
@@ -1232,6 +1255,19 @@ impl BunshnApp {
                         .small()
                         .tooltip("Comment on the selected lines")
                         .on_click(cx.listener(|app, _, window, cx| app.comment_file(window, cx))),
+                )
+            })
+            .when(view.is_some(), |d| {
+                d.child(
+                    self.open_in_button(
+                        Button::new("files-open-in")
+                            .icon(icon("square-arrow-out-up-right"))
+                            .ghost()
+                            .small()
+                            .tooltip("Open in"),
+                        |app, cx| app.file_place(cx),
+                        cx,
+                    ),
                 )
             })
             .when(view.is_some_and(|v| Markup::of(&v.path).is_some()), |d| {
