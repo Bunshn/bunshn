@@ -4386,9 +4386,8 @@ async fn antigravity_modes_bypass_and_auto_command_field() {
     server.shutdown().await;
 }
 
-/// Steering edge cases: a failing steered `session/prompt` fails the turn with its error, and a
-/// message steered just as a fast turn finishes still runs cleanly as the next turn rather than
-/// running outside any turn.
+/// A steered `session/prompt` that fails is the turn's failure, and a message sent as a turn ends
+/// is always answered within a turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn antigravity_steer_failure_and_turn_end() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -4417,35 +4416,39 @@ async fn antigravity_steer_failure_and_turn_end() {
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (false, Some("steer failed".into())));
 
-    // A `SteerPrompt` sent right as a fast turn ends is never left orphaned outside a turn:
-    // either it steers the turn or runs cleanly as the next turn, ending Idle.
-    rig.prompt("[text]").await;
-    assert_eq!(
-        rig.call(Request::SteerPrompt {
-            thread_id: rig.thread.clone(),
-            text: "[text] follow-up".into(),
-            files: Vec::new(),
-        })
-        .await,
-        Response::Ok
-    );
-    // Wait until every prompt has finished and the thread is back to Idle.
-    let thread = rig.thread.clone();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let t = rig.snapshot_thread(&thread).await;
-        let seen_follow = rig.acp_log().contains("prompt: [text] follow-up")
-            || rig.acp_log().contains("steer: [text] follow-up");
-        if t.status == ThreadStatus::Idle && seen_follow {
-            break;
+    // Sent around the end of a fast turn, a message either steers it or starts the next one. What
+    // it brings never arrives after the last turn has ended.
+    for round in 0..8 {
+        rig.prompt("[text]").await;
+        // The end comes right after the text.
+        while rig.deltas.is_empty() {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "thread did not settle: status={:?}, log={}",
-            t.status,
-            rig.acp_log()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(round)).await;
+        let steer = Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "[text] more".into(),
+            files: Vec::new(),
+        };
+        assert_eq!(rig.call(steer).await, Response::Ok);
+        // One that comes outside a turn is not kept, so this would wait in vain.
+        while rig.said().matches("PONG").count() < 2 || rig.status() != Some(ThreadStatus::Idle) {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
+        }
+        let last = |pred: fn(&Event) -> bool| rig.events.iter().rposition(|(_, e)| pred(e));
+        let answer = last(|e| {
+            matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        });
+        let end = last(|e| matches!(e, Event::TurnCompleted { ok: true, .. }));
+        assert!(answer < end, "round {round}: an answer outside any turn");
     }
     server.shutdown().await;
 }

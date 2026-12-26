@@ -39,10 +39,11 @@ Antigravity maps each Bunshn permission mode cleanly:
 | Plan | `mode = "plan"` | Agent writes an implementation plan artifact and asks before running commands |
 | Bypass | `--dangerously-skip-permissions` | Approves every tool without prompting |
 
-- Because `agy acp` auto-allows workspace writes in `default` mode and does not accept `--settings`, Bunshn notes this difference in the composer, Details card, mobile mode picker, and `spawn_thread` tool description. Use **Plan** mode when edits must not happen without review.
+- Because `agy acp` auto-allows workspace writes in `default` mode and does not accept `--settings`, both mode pickers (desktop and phone) call it "Default (edits workspace files)", and the Details card and the `spawn_thread` tool description say so too. Google's ACP page says that `default` asks before edits "per your permission settings"; 1.5.18 did not. Use **Plan** mode when edits must not happen without review.
 - `session/request_permission` offers `allow` (`allow_once`) and `deny` (`reject_once`).
 - Denying a tool fails that tool call (`status: "failed"`, error message in `rawOutput`) and ends the turn cleanly with `stopReason: "end_turn"`. Because ACP permission replies have no feedback field, any reply that you type with a deny is queued as the thread's next message.
-- Bunshn's MCP tools arrive as `mcp_bunshn_<tool>` (single underscores). `own_tool` strips that prefix so the adapter answers read-only Bunshn tools (`list_threads`, `read_thread`, and similar) with `allow_once` automatically.
+- Bunshn's MCP tools arrive as `mcp_bunshn_<tool>` (single underscores), and those of a shared server as `mcp_bunshn_<server>__<tool>`. The adapter answers the free ones (`list_threads`, `read_thread`, and similar) with `allow_once`. As `mcp_bunshn_x_a__b` can also be the tool `a__b` of another server named `bunshn_x`, one with `__` counts as Bunshn's only if the server it names is shared through Bunshn (`mcp::own_call`). What the name cannot tell: a server named `bunshn_list` with a tool `threads`.
+- In Auto, Bunshn itself allows a `run_command` whose `CommandLine` only reads. No other tool and no other field counts.
 - `agy acp` does not enforce `--settings` tool denylists per session, so Antigravity cannot be restricted to a per-thread tool allowlist (`limits.rs`). Side chats run in Plan mode, which their card states.
 
 ## Turns, steering, cancel and compact
@@ -64,12 +65,13 @@ Antigravity maps each Bunshn permission mode cleanly:
 
 - **Defaults (`defaults.rs`):** `agy -p /model` prints `<slug>\t<Display Name>` (for example, `gemini-4-neon-high\tGemini Neon (High)`). Bunshn strips the trailing effort suffix so the base model ID and effort level match ACP's `model` and `thought_level` options.
 - **Completions (`commands.rs`):** a short-lived `agy acp --stdio` session runs `initialize` and `session/new` in the project folder and reads `available_commands_update`, offering every slash command and skill as `/name`.
-- **Dictation rewrite and commit messages (`polish.rs`):** runs `agy --input-format stream-json --output-format stream-json --disable-slash-commands --settings <deny-all>` in `<data>/polish/antigravity` with the prompt sent on `stdin` as a single `{"event":"user","message":{"content":...}}` line, never on the command line. `--effort` clamps `Max` to `xhigh` (matching the models' supported effort range). Alongside `--settings` (`toolPermission: "strict"` and `permissions.deny` for file, command, URL, and MCP actions), Bunshn writes `<data>/polish/antigravity/.agents/hooks.json` with a `PreToolUse` hook matching `"*"` that denies every tool — including `search_web` and subagent tools that `permissions.deny` does not cover. The final reply is read from the `result` event.
+- **Dictation rewrite and commit messages (`polish.rs`):** runs `agy --input-format stream-json --output-format stream-json --disable-slash-commands --settings <deny-all>` in `<data>/polish/antigravity` with the prompt sent on `stdin` as a single `{"event":"user","message":{"content":...}}` line, never on the command line. `--effort` clamps `Max` to `xhigh` (matching the models' supported effort range). Alongside `--settings` (`toolPermission: "strict"` and `permissions.deny` for file, command, URL, and MCP actions), Bunshn writes `<data>/polish/antigravity/.agents/hooks.json` with a `PreToolUse` hook matching `"*"` that denies every tool — including `search_web` and subagent tools that `permissions.deny` does not cover. `agy` ignores a hook whose output it cannot read and lets the call through, so a test runs the hook's command and reads its JSON. The final reply is read from the `result` event.
 
 ## Plan limits
 
 - **Query (`plan.rs`):** `agy -p /usage --output-format json` returns the account's quota groups (`command.data.groups`) directly without running a model (`num_turns: 0`).
 - Each bucket reports `remaining_fraction`, `window` (`"5h"` or `"weekly"`), and `reset_time`. Bunshn converts remaining fraction into used percentage, ignores Unix-epoch-zero reset times (`1970-01-01T00:00:00Z`) that mean a window has not started, and scopes multi-group accounts (such as Gemini vs. Claude and GPT) to the models named in each group.
+- What `agy` says of a failure is never shown: clients get Bunshn's own fixed words.
 - Antigravity ACP errors do not carry structured limit-stop events. After a failed turn while the session is still running, Bunshn checks `/usage` and shows the limit-stop card if a matching window is full.
 
 ## Not used

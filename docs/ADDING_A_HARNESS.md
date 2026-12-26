@@ -64,6 +64,11 @@ If Foo speaks the Agent Client Protocol over stdio, write `crates/bunshn-server/
 | `env` | Extra environment from the thread (permission policy) | none | `OPENCODE_CONFIG_CONTENT` with edit/bash/`bunshn_*` rules |
 | `mode` | Session mode for a `PermissionMode` | `plan` or `default` | `plan` in Plan mode only |
 | `after_open` | Notifications sent once the session is open | `_x.ai/yolo_mode_changed` | none |
+| `extra_args` | Arguments after `args` that depend on the thread (Antigravity's Bypass flag) | none | none |
+| `modes_are_agents` | Whether the session's `mode` option lists agents (not permission modes, as Antigravity's does) | yes | yes |
+| `steers` | Whether a second `session/prompt` goes into the running turn (Antigravity) | no | no |
+| `command_key` | The input field with the command that the agent runs; Auto lets one that only reads pass | `command` | `command` |
+| `command_tool` | The one tool whose `command_key` counts, if known (Antigravity: `run_command`) | any | any |
 
 Then add a field `foo: AcpAdapter` to `Core` in `lib.rs`, built with `AcpAdapter::new(store.clone(), foo_spec)`. `list_agents` and `list_models` come for free.
 
@@ -133,7 +138,7 @@ Bunshn's own tools reach the agent as an MCP server: the `bunshn-server mcp` shi
 | `Spec::codex_config()` | Codex's per-thread `config` |
 | inline config | OpenCode HTTP (`opencode_http.rs`, through `OPENCODE_CONFIG_CONTENT`) |
 
-If Foo names MCP tools in a new way, teach `mcp::bunshn_tool` to strip its prefix. The adapters use it to answer approvals for read-only Bunshn tools themselves. Check that Foo's permission policy asks before Bunshn tools unless the thread bypasses permissions.
+If Foo names MCP tools in a new way, teach `own_tool` (`bunshn-client` `words.rs`) to strip its prefix. The adapters answer approvals for read-only Bunshn tools themselves, and find those with `mcp::own_call`, never `own_tool` alone: with one `_` between server and tool, another server named `bunshn_x` looks like ours. Check that Foo's permission policy asks before Bunshn tools unless the thread bypasses permissions.
 
 ## 4. Desktop
 
