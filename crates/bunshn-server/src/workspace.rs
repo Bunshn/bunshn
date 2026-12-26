@@ -858,14 +858,19 @@ fn remove_worktree(
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
         return Err(bad("thread has no worktree"));
     };
+    let switched = lock(store).switched(thread_id)?;
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),
         Path::new(path),
         branch,
-        delete_branch,
+        delete_branch && !switched,
         force,
     )
     .map_err(git_err)?;
+    let kept = match delete_branch && switched {
+        true => Some("this worktree was switched, so the branch may be your own".to_owned()),
+        false => kept,
+    };
     lock(store).set_workspace(thread_id, None, followed)?;
     let _ = refresh(store, thread_id);
     match kept {

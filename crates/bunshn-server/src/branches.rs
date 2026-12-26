@@ -40,6 +40,8 @@ struct Place<'a> {
     /// The top folder of the checkout.
     root: PathBuf,
     vault: Vault,
+    /// How long `git switch` may take.
+    limit: Duration,
 }
 
 impl Core {
@@ -253,6 +255,7 @@ impl Place<'_> {
             ctx,
             root,
             vault,
+            limit: WORKTREE_ADD,
         })
     }
 
@@ -333,8 +336,9 @@ impl Place<'_> {
             }
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = git::run_git(root, &args, WORKTREE_ADD)?;
-        if !out.ok || git::current_branch(root).as_ref() != Some(&name) {
+        let out = git::run_git(root, &args, self.limit);
+        // Git moves to the branch last: once there, all of it is done, whatever git said.
+        if git::current_branch(root).as_ref() != Some(&name) {
             if let Some(s) = away {
                 self.undo(&s)?;
             } else if let (Some(head), Some(target)) = (&head, &target) {
@@ -344,17 +348,23 @@ impl Place<'_> {
                     return Ok(SyncOutcome::Blocked(blocked));
                 }
             }
-            bail!("git switch: {}", out.stderr.trim());
+            bail!("git switch: {}", out?.stderr.trim());
         }
 
         let now = commit_of(root, "HEAD");
-        lock(self.store)
-            .checkout_moved(self.id(), &name, head.as_deref(), now.as_deref(), true)
-            .map_err(plain)?;
+        let noted = lock(self.store).checkout_moved(
+            self.id(),
+            &name,
+            head.as_deref(),
+            now.as_deref(),
+            true,
+        );
+        // The files are out of the checkout, whether the rest could be noted or not.
         if let Some(s) = &away {
             self.keep(s, &[])?;
             self.say_stashed(s);
         }
+        noted.map_err(plain)?;
         let from = here.as_deref().unwrap_or("a detached HEAD");
         self.tell(
             format!("Switched to {name}"),
@@ -378,6 +388,9 @@ impl Place<'_> {
 
     /// A local branch to switch to, if no other checkout has it.
     fn existing(&self, name: String) -> Result<(String, Option<String>, Vec<String>)> {
+        if name.starts_with('-') {
+            bail!("{name} is no name to switch to: git takes it for an option");
+        }
         let target = commit_of(&self.root, &format!("refs/heads/{name}"))
             .with_context(|| format!("there is no branch {name}"))?;
         let list = branches(self.store, &self.ctx, &self.root)?;
@@ -432,6 +445,8 @@ impl Place<'_> {
         refuse_ignored(root, &old, &new)?;
         let changes = differing(root, &old, &new, "")?;
         let blocked = self.in_the_way(|f| !forward || touches(&changes, f))?;
+        // Before anything is put away: from there on, each way out brings it back or keeps it.
+        let commits = count(root, &[&new, "--not", &old])?;
         let mut away = None;
         if !blocked.is_empty() {
             if !stash {
@@ -439,10 +454,15 @@ impl Place<'_> {
             }
             away = self.put_away(Some(&here))?;
         }
-        let commits = count(root, &[&new, "--not", &old])?;
-        let merged = match git::merge_own(root, full) {
-            Ok(MergeOutcome::Merged { commit, files }) => (commit, files),
-            other => {
+        let done = git::merge_own(root, full);
+        let (commit, n) = match (done, commit_of(root, "HEAD")) {
+            (Ok(MergeOutcome::Merged { commit, files }), _) => (commit, files),
+            // Merged, and what failed came after.
+            (Err(_), Some(now)) if now != old && contains(root, &now, &new).unwrap_or(false) => {
+                let files = differing(root, &old, &now, "").map_or(0, |f| f.len() as u32);
+                (now, files)
+            }
+            (other, _) => {
                 if let Some(s) = away {
                     self.undo(&s)?;
                 }
@@ -452,19 +472,20 @@ impl Place<'_> {
                 });
             }
         };
-        let (commit, n) = merged;
-        lock(self.store)
-            .checkout_moved(self.id(), &here, Some(&old), Some(&commit), false)
-            .map_err(plain)?;
+        let noted =
+            lock(self.store).checkout_moved(self.id(), &here, Some(&old), Some(&commit), false);
+        if let Some(s) = &away {
+            self.keep(s, &[])?;
+        }
+        noted.map_err(plain)?;
         let s = if commits == 1 { "" } else { "s" };
         let came = format!("{what}: {commits} commit{s}, {}", files(n));
         let agents = format!("Note: the user updated {here} in this checkout. {came}.");
         self.tell(came, &agents);
-        if let Some(s) = away {
-            self.keep(&s, &[])?;
-            if let Err(e) = self.bring_back(&s) {
-                bail!("{what}, but the stashed files could not be brought back: {e:#}");
-            }
+        if let Some(s) = away
+            && let Err(e) = self.bring_back(&s)
+        {
+            bail!("{what}, but the stashed files could not be brought back: {e:#}");
         }
         Ok(SyncOutcome::Done)
     }
@@ -714,6 +735,13 @@ pub fn settle(store: &Shared, doomed: &Doomed, fate: Option<StashFate>) -> Resul
             Ok(())
         }
         None => {
+            // One left half way is in no list: it has to be there to be asked about.
+            let unfinished = lock(store).unfinished_stashes()?;
+            for (s, _) in unfinished {
+                if doomed.ids.contains(&s.thread_id) {
+                    lock(store).set_stash(&s.id, StashState::Kept, &s.conflicts)?;
+                }
+            }
             let on: Vec<String> = (doomed.stashes.iter())
                 .map(|s| format!("{} on {}", files(s.files), s.branch))
                 .collect();
@@ -732,10 +760,14 @@ pub fn forget(store: &Shared, doomed: &Doomed) {
             eprintln!("stash: files left behind: {e:#}");
         }
     }
-    if let (None, Some(s)) = (&doomed.project, doomed.stashes.first())
-        && let Err(e) = lock(store).tell_stashes(&s.project_id)
-    {
-        eprintln!("stash: {}", e.message);
+    let gone = doomed.project.as_ref().map(|p| &p.id);
+    let told: HashSet<_> = (doomed.stashes.iter().map(|s| &s.project_id))
+        .filter(|p| Some(*p) != gone)
+        .collect();
+    for project in told {
+        if let Err(e) = lock(store).tell_stashes(project) {
+            eprintln!("stash: {}", e.message);
+        }
     }
 }
 
@@ -1012,4 +1044,41 @@ fn fetch_from(cwd: &Path, remote: &str) -> Result<()> {
         w.replace(bare, &git::sanitize_url(bare))
     });
     bail!("{}", words.collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::temp::temp_dir;
+
+    /// Git is killed at its time limit, or does not start: the files come back.
+    #[test]
+    fn a_switch_that_takes_too_long_gives_the_files_back() {
+        let repo = temp_dir("switch-repo");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@localhost"],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+            &["branch", "fix"],
+        ] {
+            git::ok(&repo, args).unwrap();
+        }
+        std::fs::write(repo.join("new.txt"), "open").unwrap();
+        let mut store = Store::open(&temp_dir("switch-data").join("t.db")).unwrap();
+        let path = repo.to_string_lossy().into_owned();
+        let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let store = Arc::new(Mutex::new(store));
+        let ctx = lock(&store).ctx(&p.default_thread_id).unwrap();
+        let mut place = Place::of(&store, ctx).unwrap();
+        place.limit = Duration::ZERO;
+        let e = place.switch(SwitchTo::Local("fix".into()), true);
+        assert!(format!("{:#}", e.unwrap_err()).contains("timed out"));
+        assert_eq!(git::current_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(std::fs::read(repo.join("new.txt")).unwrap(), b"open");
+        assert!(lock(&store).unfinished_stashes().unwrap().is_empty());
+        assert_eq!(lock(&store).stashes(&p.id).unwrap(), []);
+    }
 }

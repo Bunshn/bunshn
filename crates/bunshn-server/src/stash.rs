@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
@@ -211,8 +212,8 @@ pub fn changed(root: &Path) -> Result<Vec<DirtyFile>> {
     Ok(changes(root, false)?.into_iter().map(file).collect())
 }
 
-/// `paths` as the last commit has them.
-fn in_head(root: &Path, paths: &[&str]) -> Result<HashMap<String, Side>> {
+/// `paths` as the commit or tree `of` has them.
+fn in_tree(root: &Path, of: &str, paths: &[&str]) -> Result<HashMap<String, Side>> {
     let mut found = HashMap::new();
     let mut rest = paths;
     while !rest.is_empty() {
@@ -223,11 +224,7 @@ fn in_head(root: &Path, paths: &[&str]) -> Result<HashMap<String, Side>> {
             size < 20_000
         };
         let n = rest.iter().take_while(fits).count().max(1);
-        let args = [
-            &["ls-tree", "-z", "--full-tree", "HEAD", "--"][..],
-            &rest[..n],
-        ]
-        .concat();
+        let args = [&["ls-tree", "-z", "--full-tree", of, "--"][..], &rest[..n]].concat();
         let out = user(root, &args, None, None)?;
         for line in out.stdout.split(|b| *b == 0).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(line);
@@ -303,6 +300,13 @@ fn link(target: &[u8], at: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn link(target: &[u8], at: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_file(String::from_utf8_lossy(target).as_ref(), at)
+}
+
+/// What tells that a file was written to: `None` where there is nothing.
+fn stamp(path: &Path) -> Option<(SystemTime, u64, bool)> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    let at = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    Some((at, m.len(), m.is_file()))
 }
 
 /// Whether anything but `leaving` is in the folder `dir` of `root`.
@@ -658,7 +662,9 @@ impl Vault {
         let kept = self.manifest(id)?.entries;
         let tmp = self.scratch()?;
         let paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
-        let head = in_head(&root, &paths)?;
+        // Before anything is read of them.
+        let stamps: HashMap<&str, _> = paths.iter().map(|p| (*p, stamp(&root.join(p)))).collect();
+        let head = in_tree(&root, "HEAD", &paths)?;
         let now = self.ids(&root, &paths, false)?;
         let dirty: HashSet<String> = changes(&root, true)?.into_iter().map(|e| e.path).collect();
 
@@ -736,15 +742,30 @@ impl Vault {
 
         begin()?;
         let mut touched = Vec::new();
+        let mut changed = None;
+        // The user's editor does not wait for this.
+        let mut same = |e: &Entry| {
+            let now = stamp(&root.join(&e.path));
+            // A folder that stood there is empty by now, or gone.
+            let folder = |s: &Option<(_, _, bool)>| s.is_some_and(|s| !s.2);
+            let was = stamps[e.path.as_str()];
+            if now != was && !(folder(&was) && now.is_none()) {
+                changed = Some(e.path.clone());
+                bail!("{} changed meanwhile", e.path);
+            }
+            Ok(())
+        };
         let mut write = || -> Result<()> {
             for (e, act) in &plan {
                 if matches!(act, Do::Delete) {
+                    same(e)?;
                     touched.push(*e);
                     remove_file(&root, &e.path)?;
                 }
             }
             for (e, act) in &plan {
                 if let Do::Write(from, mode) = act {
+                    same(e)?;
                     touched.push(*e);
                     put(from, &root.join(&e.path), mode)
                         .with_context(|| format!("writing {}", e.path))?;
@@ -763,7 +784,10 @@ impl Vault {
                 .collect();
             Self::reset(&root, &undo.iter().collect::<Vec<_>>())
                 .with_context(|| format!("{e:#}; and the files could not be put back"))?;
-            return Err(e);
+            return match changed {
+                Some(path) => Ok(Back::Conflicts(vec![path])),
+                None => Err(e),
+            };
         }
         Ok(Back::Done)
     }
@@ -776,27 +800,35 @@ impl Vault {
         if staged.is_empty() {
             return Ok(());
         }
-        let ids: String = (staged.iter())
-            .filter_map(|e| Some(format!("{}\n", e.index.as_ref()?.id)))
-            .collect();
-        if !ids.is_empty() {
-            let objects = [
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects",
-            ];
-            let packs = PathBuf::from(git::ok(root, &objects)?).join("pack");
-            std::fs::create_dir_all(&packs)?;
-            let to = plain(&packs.join("pack"));
-            self.git(&["pack-objects", "-q", &to], None, Some(ids.as_bytes()))?;
-        }
+        self.lend(root, &staged)?;
         let lines = index_lines(staged.iter().map(|e| (e.path.as_str(), e.index.as_ref())));
         user(root, &INDEX_INFO, None, Some(&lines)).map(drop)
     }
 
+    /// Copy the staged versions of `staged` into the user's repository.
+    fn lend(&self, root: &Path, staged: &[&Entry]) -> Result<()> {
+        let ids: String = (staged.iter())
+            .filter_map(|e| Some(format!("{}\n", e.index.as_ref()?.id)))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let objects = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ];
+        let packs = PathBuf::from(git::ok(root, &objects)?).join("pack");
+        std::fs::create_dir_all(&packs)?;
+        let to = plain(&packs.join("pack"));
+        self.git(&["pack-objects", "-q", &to], None, Some(ids.as_bytes()))
+            .map(drop)
+    }
+
     /// Make stash `id` a commit on a new branch `name`, or `name-2` and so on, from the commit it
-    /// was taken on. No checkout is touched. Returns the branch.
+    /// was taken on; what was staged comes in a commit before it where it was not the same. No
+    /// checkout is touched. Returns the branch.
     pub fn to_branch(&self, id: &str, cwd: &Path, name: &str, from: &str) -> Result<String> {
         let _one = AT_WORK.lock().unwrap_or_else(|p| p.into_inner());
         let kept = self.manifest(id)?;
@@ -844,13 +876,34 @@ impl Vault {
         }
         let tree = user(&root, &["write-tree"], Some(&index), None)?.text();
 
-        let message = format!("Stashed changes from {from}");
-        let args = ["commit-tree", &tree, "-p", &parent, "-m", &message];
-        let mut cmd = git::command(&root, &args);
-        if git::author(&root).is_none_or(|a| !a.contains('<')) {
-            cmd.envs(IDENT);
+        let commit = |tree: &str, on: &str, message: String| -> Result<String> {
+            let args = ["commit-tree", tree, "-p", on, "-m", &message];
+            let mut cmd = git::command(&root, &args);
+            if git::author(&root).is_none_or(|a| !a.contains('<')) {
+                cmd.envs(IDENT);
+            }
+            Ok(done(run_with(cmd, None, LOCAL)?, "commit-tree")?.text())
+        };
+        let staged: Vec<&Entry> = (kept.entries.iter())
+            .filter(|e| e.index != e.head)
+            .collect();
+        let paths: Vec<&str> = (staged.iter())
+            .filter(|e| e.index.is_some())
+            .map(|e| e.path.as_str())
+            .collect();
+        let work = in_tree(&root, &tree, &paths)?;
+        let lost = |e: &&Entry| e.index.is_some() && e.index.as_ref() != work.get(&e.path);
+        let mut on = parent.clone();
+        if staged.iter().any(lost) {
+            self.lend(&root, &staged)?;
+            let index = tmp.path("staged");
+            user(&root, &["read-tree", &parent], Some(&index), None)?;
+            let lines = index_lines(staged.iter().map(|e| (e.path.as_str(), e.index.as_ref())));
+            user(&root, &INDEX_INFO, Some(&index), Some(&lines))?;
+            let tree = user(&root, &["write-tree"], Some(&index), None)?.text();
+            on = commit(&tree, &parent, format!("Staged changes from {from}"))?;
         }
-        let commit = done(run_with(cmd, None, LOCAL)?, "commit-tree")?.text();
+        let commit = commit(&tree, &on, format!("Stashed changes from {from}"))?;
         let mut last = None;
         for n in 1..100 {
             let name = match n {
@@ -1075,7 +1128,14 @@ mod tests {
 
         let name = r.vault.to_branch("s1", &r.repo, "kept", "main").unwrap();
         assert_eq!(name, "kept");
-        assert_eq!(r.git(&["rev-parse", "kept^"]), took);
+        // One file was staged as it is no more: that version is a commit of its own.
+        assert_eq!(r.git(&["rev-parse", "kept^^"]), took);
+        assert_eq!(r.git(&["show", "kept^:both.txt"]), "staged");
+        assert_eq!(r.git(&["show", "kept:both.txt"]), "staged\nand more");
+        assert_eq!(
+            r.git(&["show", "kept^:mod.txt"]).lines().next(),
+            Some("one")
+        );
         assert_eq!(r.all(), before);
         let again = r.vault.to_branch("s1", &r.repo, "kept", "main").unwrap();
         assert_eq!(again, "kept-2");
@@ -1104,6 +1164,42 @@ mod tests {
             r.read("mod.txt").unwrap(),
             b"THEIRS\ntwo\nthree\nfour\nfive\nsix\nMINE\n"
         );
+    }
+
+    #[test]
+    fn what_was_staged_as_it_is_makes_no_commit_of_its_own() {
+        let r = rig("true");
+        let took = r.git(&["rev-parse", "HEAD"]);
+        r.write("mod.txt", b"staged\r\n");
+        r.git(&["add", "mod.txt"]);
+        r.write("both.txt", b"open\r\n");
+        r.vault.save("s1", &r.repo).unwrap();
+        r.vault.to_branch("s1", &r.repo, "kept", "main").unwrap();
+        assert_eq!(r.git(&["rev-parse", "kept^"]), took);
+    }
+
+    /// An editor saves a file while a stash comes back: it is left alone, and so is the rest.
+    #[test]
+    fn a_file_saved_while_a_stash_comes_back_is_not_written_over() {
+        for path in ["mod.txt", "gone.txt", "new.txt"] {
+            let r = rig("false");
+            r.write("both.txt", b"mine\n");
+            r.write("mod.txt", b"mine\n");
+            r.write("new.txt", b"mine\n");
+            std::fs::remove_file(r.repo.join("gone.txt")).unwrap();
+            r.vault.save("s1", &r.repo).unwrap();
+            assert!(r.vault.clear("s1", &r.repo).unwrap());
+            let mut before = r.all().0;
+            let back = r.vault.restore("s1", &r.repo, || {
+                r.write(path, b"typed meanwhile\n");
+                Ok(())
+            });
+            assert_eq!(back.unwrap(), Back::Conflicts(vec![path.to_owned()]));
+            before.retain(|f| f.0 != path);
+            before.push((path.to_owned(), b"typed meanwhile\n".to_vec()));
+            before.sort();
+            assert_eq!(r.all().0, before, "{path}");
+        }
     }
 
     /// Stopped after some files: the same call finishes it, both ways.

@@ -599,9 +599,14 @@ impl BunshnApp {
             let own = crate::branchmenu::stashes_of(&self.stashes, t);
             own.iter().map(|s| s.files as usize).sum()
         });
+        let branch = t.and_then(|t| match &t.workspace {
+            Workspace::Worktree { branch, .. } => Some(branch.clone()),
+            _ => None,
+        });
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
+            branch: branch.unwrap_or_default(),
             stashed,
             delete_branch,
             force: false,
@@ -1236,6 +1241,8 @@ impl Render for PrView {
 struct RemoveView {
     app: WeakEntity<BunshnApp>,
     thread_id: ThreadId,
+    /// Checked out in the worktree.
+    branch: String,
     /// Files in the thread's stashes, which are not in the worktree.
     stashed: usize,
     delete_branch: bool,
@@ -1303,7 +1310,7 @@ impl Render for RemoveView {
             )
             .child(
                 Checkbox::new("rm-branch")
-                    .label("Delete branch")
+                    .label(format!("Delete branch {}", self.branch))
                     .checked(self.delete_branch)
                     .disabled(busy)
                     .on_click(cx.listener(|v, on: &bool, _, cx| {
