@@ -392,8 +392,7 @@ impl ClaudeAdapter {
         }
         Some(match tokio::time::timeout(ASK_TIMEOUT, answer).await {
             Ok(Ok(r)) => crate::plan::claude_answer(&r),
-            Ok(Err(_)) => Err(anyhow::anyhow!("Claude Code stopped")),
-            Err(_) => Err(anyhow::anyhow!("no answer")),
+            Ok(Err(_)) | Err(_) => Err(crate::plan::NO_ANSWER.into()),
         })
     }
 
