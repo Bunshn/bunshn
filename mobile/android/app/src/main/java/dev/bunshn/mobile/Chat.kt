@@ -580,7 +580,7 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
             if (ask.lines.isNotEmpty()) Allows(ask.lines)
             if (ask.questions.isNotEmpty()) Questions(app, ask, online)
             else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
-            else Instead(app, ask.id, online) {
+            else Instead(app, ask, online) {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
                 FilledTonalButton(
                     { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
@@ -595,11 +595,14 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
 /** Under what an agent asks: `answers`, and a field for what it should do instead. With something in
  * that, the answer is a no with those words. */
 @Composable
-private fun Instead(app: App, id: String, online: Boolean, answers: @Composable RowScope.() -> Unit) {
-    var typed by rememberSaveable(id) { mutableStateOf("") }
+private fun Instead(app: App, ask: Ask, online: Boolean, answers: @Composable RowScope.() -> Unit) {
+    val id = ask.id
+    // The core keeps it, also what another device typed.
+    var typed by remember(id, ask.filled) { mutableStateOf(ask.instead) }
     val type = { text: String ->
         typed = text
         app.typing(id, text.isNotBlank())
+        app.core.fill(id, listOf(emptyList()), listOf(text))
     }
     if (typed.isBlank()) Actions(answers)
     Field(typed, type, "Or say what to do instead", Modifier.fillMaxWidth())

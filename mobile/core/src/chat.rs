@@ -150,7 +150,9 @@ pub struct Ask {
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
-    /// Goes up when `questions` have answers that were not filled in here (`Core::fill`).
+    /// What is typed under a permission, to say with a no (`Core::deny`).
+    pub instead: String,
+    /// Goes up when `questions` or `instead` have what was not filled in here (`Core::fill`).
     pub filled: u32,
 }
 
@@ -619,6 +621,9 @@ impl State {
         let mut ask = Ask::new(a, &self.place(&a.thread_id));
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
         let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
+        if ask.questions.is_empty() {
+            ask.instead = begun.first().map_or(String::new(), |h| h.typed.clone());
+        }
         for (q, half) in ask.questions.iter_mut().zip(begun) {
             (q.picked, q.typed) = (half.picks, half.typed);
         }
@@ -649,6 +654,7 @@ impl Ask {
             title: permit.title,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
+            instead: String::new(),
             filled: 0,
         }
     }

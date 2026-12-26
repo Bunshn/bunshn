@@ -168,3 +168,6 @@ Genuinely open, roughly by weight:
 - Text typed without a connection, or on a slow one, is also kept on the device's own disk until the server has it, and settled with what the server has at the next connect (`bunshn_client::here`, desktop `unsent.rs` `load_unsent`, phone `Inner::keep_here`).
 - A file attached without a connection, or on a slow one, is kept on the computer's disk (at most 256 MiB) until the server has it, and uploaded at the next connect, also after a restart (desktop `attach.rs` `read_chip`).
 - An update restart asked for by another device no longer stops at a question while a file uploads: the file is on the disk and its upload goes on after the restart; one still being read is waited for, 30 s at most (`updater.rs` `asked_restart`).
+- What is kept on the disk without a connection is not deleted when it cannot be read: the folder is set aside as `unsent-here-unread-N` with a notice, and the entries that can be read go on. An update that is undone brings it back too, and only one copy of the app uses it (`bunshn_client::here`, `bunshn-update` `copy_unsent`).
+- A finished thread counts as read only while its chat is on the screen of the window or app in front (desktop `flow.rs` `mark_read`, phone `Core::reading`).
+- What you type under a permission on the phone, to say with a no, is kept and synced like unsent text (`Ask::instead`).

@@ -436,15 +436,22 @@ impl Inner {
         };
         if let Some(a) = self.state.logs.values_mut().find_map(asks) {
             let thread = a.thread_id.clone();
+            let begun = MessageTo::Answer(thread.clone(), id.clone());
             let req = req(id, a);
             let what = match &req {
                 Request::AnswerApproval {
                     message: Some(text),
                     ..
-                } => Pending::Denied(Unsent {
-                    text: text.clone(),
-                    ..Unsent::nothing(MessageTo::Thread(thread))
-                }),
+                } => {
+                    // The words are not on the card any more: they go with this.
+                    self.state
+                        .unsent
+                        .insert(begun.clone(), Unsent::nothing(begun));
+                    Pending::Denied(Unsent {
+                        text: text.clone(),
+                        ..Unsent::nothing(MessageTo::Thread(thread))
+                    })
+                }
                 _ => Pending::Answer,
             };
             self.request(req, what);
@@ -1038,6 +1045,7 @@ fn on_net(
                 me.request(watch::open_asks(id.clone()), Pending::Asks(id));
             }
         }
+        me.read();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1045,7 +1053,6 @@ fn on_net(
     };
     listener.changed();
     tell.tell(listener, computer);
-        me.read();
 }
 
 /// Ask the computer about its update, and again while it is at it.
@@ -1180,6 +1187,7 @@ impl Core {
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
+            me.error = note.unwrap_or_default();
         }
         core
     }
@@ -1193,7 +1201,6 @@ impl Core {
     }
 
     /// What to say about updating the computer, if anything.
-            me.error = note.unwrap_or_default();
     pub fn update_note(&self) -> Option<UpdateNote> {
         let me = lock(&self.inner);
         let known = me.update.as_ref()?;
@@ -1300,13 +1307,6 @@ impl Core {
         me.watches.values().for_each(Watch::wake);
     }
 
-    /// The phone has a network (`up`), or has lost the last one.
-    pub fn network(&self, up: bool) {
-        let me = lock(&self.inner);
-        me.down.store(!up, Ordering::Relaxed);
-        // Also when it is lost: the link is checked at once, not when its idle time is over. One that
-        // does not know this phone will not on another network either.
-        if let Some(net) = &me.net
     /// Whether the open chat is on the screen: not while the app shows its settings, say, or is
     /// behind another one.
     pub fn reading(&self, on: bool) {
@@ -1315,6 +1315,13 @@ impl Core {
         me.read();
     }
 
+    /// The phone has a network (`up`), or has lost the last one.
+    pub fn network(&self, up: bool) {
+        let me = lock(&self.inner);
+        me.down.store(!up, Ordering::Relaxed);
+        // Also when it is lost: the link is checked at once, not when its idle time is over. One that
+        // does not know this phone will not on another network either.
+        if let Some(net) = &me.net
             && me.state.conn != Link::Unknown
         {
             net.wake();
@@ -1570,8 +1577,9 @@ impl Core {
         self.save_soon(&mut me);
     }
 
-    /// The card of an agent's questions has this now, not submitted: for each, the options picked
-    /// and what is typed. Kept as unsent text is.
+    /// The card of what an agent asks has this now, not submitted: for each question the options
+    /// picked and what is typed, or for a permission (`Ask::instead`) no picks and one text. Kept as
+    /// unsent text is.
     pub fn fill(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
         let mut me = lock(&self.inner);
         let mut asks = me.state.logs.values().flat_map(|log| &log.asks);
@@ -3314,6 +3322,7 @@ mod tests {
         assert_eq!(list(&phone)[0].now, text(to("a"), "half a day"));
 
         // The next start, with the same folder.
+        lock(&phone.core.inner).store = None;
         let next = Phone::new(vec![]);
         let _ = std::fs::remove_dir_all(&next.core.dir);
         std::fs::rename(&phone.core.dir, &next.core.dir).unwrap();
@@ -3334,7 +3343,6 @@ mod tests {
             threads: vec![thread("a", "p", 2)],
             ..Default::default()
         };
-        lock(&phone.core.inner).store = None;
         next.hear(NetMsg::Online(Some(snapshot), vec![theirs]));
         next.core.open("a".into());
         assert_eq!(next.core.text(), "half a day");
@@ -3351,6 +3359,7 @@ mod tests {
         // Forgotten, it gets nothing any more.
         next.core.forget("bb".repeat(32));
         assert_eq!(list(&next), []);
+        lock(&next.core.inner).store = None;
     }
 
     #[test]
@@ -3371,7 +3380,6 @@ mod tests {
         assert_eq!(phone.ask(), ask);
         phone.hear(NetMsg::Online(None, vec![]));
         phone.asked();
-        lock(&next.core.inner).store = None;
         assert_eq!(phone.core.asking(), ["ap"]);
         assert!(!phone.core.holds_text());
         phone.core.answer("ap".into(), Answer::Always);
@@ -3525,27 +3533,65 @@ mod tests {
         finished(&phone);
         assert_eq!(read(&phone), 0);
         phone.core.open("a".into());
+        assert_eq!(read(&phone), 0, "it is not on the screen yet");
+        phone.core.reading(true);
         assert_eq!(read(&phone), 1);
         // It finishes again, with the phone in a pocket: the connection stays, and so does "unread",
         // also when the app comes back to its settings.
         phone.core.reading(false);
         finished(&phone);
         phone.core.wake();
+        assert_eq!(read(&phone), 0);
+        phone.core.reading(true);
+        assert_eq!(read(&phone), 1);
+        // And in front of the user.
+        finished(&phone);
         assert_eq!(read(&phone), 1);
     }
-        assert_eq!(read(&phone), 0, "it is not on the screen yet");
-        phone.core.reading(true);
+
+    #[test]
+    fn what_to_do_instead_is_kept_with_the_card() {
+        let phone = waiting(vec![wants("Bash", r#"{"command":"ls"}"#)]);
+        let core = &phone.core;
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let half = |typed: &str| {
+            let half = HalfAnswer {
+                picks: vec![],
+                typed: typed.into(),
+            };
+            unsent_answer(to.clone(), &[half])
+        };
+        phone.asked();
+        core.fill("ap".into(), vec![vec![]], vec!["use git ls-fi".into()]);
+        core.save();
+        assert_eq!(phone.asked().0, [Request::SetUnsent(half("use git ls-fi"))]);
+        assert_eq!(phone.ask().instead, "use git ls-fi");
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(half(
+            "use git ls-fi",
+        ))));
+        // The next start has it from the computer, as another phone does.
+        let before = phone.ask().filled;
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(half(
+            "use git ls-files",
+        ))));
+        assert_eq!(phone.ask().instead, "use git ls-files");
+        assert!(phone.ask().filled > before);
+        // A no that does not arrive gives the words to the message box, once.
+        core.deny("ap".into(), "use git ls-files".into());
+        phone.hear(gone());
+        let state = &lock(&core.inner).state;
+        assert_eq!(
+            state.typed(&MessageTo::Thread(tid("kid"))).text,
+            "use git ls-files"
+        );
+        assert!(state.typed(&to).is_empty());
+    }
 
     #[test]
     fn back_from_a_sub_thread_is_its_parents_chat() {
         let phone = waiting(vec![wants("Bash", "{}")]);
         let core = &phone.core;
         core.open("kid".into());
-        assert_eq!(read(&phone), 0);
-        phone.core.reading(true);
-        assert_eq!(read(&phone), 1);
-        // And in front of the user.
-        finished(&phone);
         assert!(matches!(&phone.items()[..], [Item::Asks { .. }]));
         // Meanwhile the parent's chat goes on, and both are there without asking again.
         let thread_id = tid("a");

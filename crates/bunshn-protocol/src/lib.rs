@@ -660,7 +660,8 @@ pub enum MessageTo {
     Child(ChildOf),
     /// The question of a thread's agent that waits for the user, by its approval: what is picked
     /// and typed on its card but not submitted. `Unsent.text` is then a `Vec<HalfAnswer>` as
-    /// JSON, one for each question, without files and setup. Gone once the question is answered
+    /// JSON, one for each question, or one without picks for a permission: what to say
+    /// with a no. Without files and setup. Gone once the question is answered
     /// (appended, v16).
     Answer(ThreadId, ApprovalId),
 }
