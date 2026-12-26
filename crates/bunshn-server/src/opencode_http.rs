@@ -25,10 +25,7 @@ use tokio::{
 
 use crate::{
     acp_adapter::effort_words,
-    acp_adapter::{
-        OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
-        summarize, truncate,
-    },
+    acp_adapter::{approval_json, changes_input, input_json, pick_mode, summarize},
     checkpoint::fail_turn,
     http::{Endpoint, base64},
     limits::{only_reads, permits},
@@ -1147,7 +1144,7 @@ impl OpenCodeHttp {
                             thread_id: thread_id.clone(),
                             call_id: id.to_owned(),
                             ok: ty == "session.tool.success",
-                            output_excerpt: truncate(&out, OUTPUT_EXCERPT_MAX),
+                            output_excerpt: out,
                         });
                     }
                 }
@@ -1388,7 +1385,7 @@ fn start_tool(st: &mut St, thread_id: &ThreadId, call_id: &str) -> Option<Event>
         thread_id: thread_id.clone(),
         call_id: call_id.to_owned(),
         name: t.name.clone(),
-        input_summary: truncate(&summarize(&t.name, "", &t.input), SUMMARY_MAX),
+        input_summary: summarize(&t.name, "", &t.input),
         input_json: input_json(&t.input),
     })
 }

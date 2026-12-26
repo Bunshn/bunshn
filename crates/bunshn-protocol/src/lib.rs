@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -91,6 +91,8 @@ pub struct ApprovalId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
+    /// Empty for a project without a folder (v25): each of its threads has one of its own
+    /// ([`Workspace::Folder`]). See [`Self::folder`].
     pub path: String,
     pub name: String,
     /// The project's always-present default thread (PLAN §9); empty only for "No project"
@@ -111,6 +113,11 @@ impl Project {
     /// ([`Workspace::Folder`]).
     pub fn main_thread(&self) -> Option<&ThreadId> {
         Some(&self.default_thread_id).filter(|id| !id.0.is_empty())
+    }
+
+    /// The folder its agents start in, if it has one. "No project" has none.
+    pub fn folder(&self) -> Option<&str> {
+        (self.main_thread().is_some() && !self.path.is_empty()).then_some(&self.path)
     }
 }
 
@@ -506,8 +513,8 @@ pub enum Workspace {
     Main,
     /// A git worktree owned by the server (`<data>/worktrees/<project>/<thread>`).
     Worktree { path: String, branch: String },
-    /// The own folder of a thread with no project (`<data>/threads/<thread>`), which its
-    /// sub-threads share. It is deleted with the thread.
+    /// The own folder of a thread with no project, or of one whose project had no folder when it
+    /// started (`<data>/threads/<thread>`), which its sub-threads share. It is deleted with the thread.
     Folder { path: String },
 }
 
@@ -1572,8 +1579,8 @@ pub enum Request {
         keys: Vec<(String, Secret)>,
     },
     /// Set `Project.folders`, in this order. A new one must exist, and no folder may hold another
-    /// one or the project's own. Agents get them with their next turn. Broadcast as
-    /// `ProjectUpdated`; responds `Ok`.
+    /// one or the project's own. Agents get them with their next turn. In a project without a
+    /// folder the first one becomes `Project.path`. Broadcast as `ProjectUpdated`; responds `Ok`.
     SetProjectFolders {
         project_id: ProjectId,
         folders: Vec<String>,
@@ -1853,6 +1860,11 @@ pub enum Request {
     /// It is no draft any more. Responds `PullRequestDetails`.
     MarkPullRequestReady {
         thread_id: ThreadId,
+    },
+    /// A project without a folder. Its threads each work in an empty one of their own. Responds
+    /// `Project`; events as for `AddProject` (appended, v25).
+    NewProject {
+        name: String,
     },
 }
 
@@ -2188,6 +2200,7 @@ impl Request {
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
+            | Request::NewProject { .. }
             | Request::CreateThread { .. }
             | Request::AnswerApproval { .. }
             | Request::ListHarnesses
