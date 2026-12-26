@@ -169,6 +169,7 @@ pub(crate) mod tests {
             effort: None,
             pinned_at: None,
             tools: None,
+            unread_at: None,
         })
         .collect()
     }

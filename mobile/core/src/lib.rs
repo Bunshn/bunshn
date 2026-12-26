@@ -365,6 +365,19 @@ impl Inner {
         self.state.show(to);
         self.error.clear();
         self.load(false);
+        self.read();
+    }
+
+    /// The user looks at the open chat: its thread is not unread any more, on their other devices
+    /// too. Not when an agent finishes while the chat is open: the phone may be in a pocket.
+    fn read(&mut self) {
+        if let Some(t) = self.state.open_thread()
+            && t.unread_at.is_some()
+            && self.state.conn == Link::Online
+        {
+            let thread_id = t.id.clone();
+            self.request(Request::MarkRead { thread_id }, Pending::Other);
+        }
     }
 
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or all
@@ -1210,7 +1223,8 @@ impl Core {
 
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
-        let me = lock(&self.inner);
+        let mut me = lock(&self.inner);
+        me.read();
         if let Some(net) = &me.net {
             net.wake();
         }
@@ -3264,6 +3278,34 @@ mod tests {
             answers: answers.to_vec(),
         };
         assert_eq!(phone.asked().0, [answer]);
+    }
+
+    #[test]
+    fn a_thread_is_read_when_the_user_looks_at_it() {
+        let phone = Phone::new(vec![]);
+        let finished = |phone: &Phone| {
+            let t = Thread {
+                unread_at: Some(5),
+                ..thread("a", "p", 2)
+            };
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+        };
+        let read = |phone: &Phone| {
+            let asked = phone.asked().0.into_iter();
+            asked
+                .filter(|r| matches!(r, Request::MarkRead { .. }))
+                .count()
+        };
+        finished(&phone);
+        assert_eq!(read(&phone), 0);
+        phone.core.open("a".into());
+        assert_eq!(read(&phone), 1);
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(thread("a", "p", 2))));
+        // It finishes again while nobody may be looking.
+        finished(&phone);
+        assert_eq!(read(&phone), 0);
+        phone.core.wake();
+        assert_eq!(read(&phone), 1);
     }
 
     #[test]

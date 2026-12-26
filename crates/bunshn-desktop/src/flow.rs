@@ -4,7 +4,7 @@
 
 use bunshn_client::review::{Comment, brief, join, split};
 use bunshn_protocol::{
-    ChildOf, ChildReport, CommandInfo, CommandKind, Event, MessageTo, PermissionMode, Provider,
+    ChildOf, ChildReport, CommandInfo, CommandKind, MessageTo, PermissionMode, Provider,
     QueuedPrompt, Request, Response, Role, Thread, ThreadId, ThreadOrigin, ThreadSetup,
     ThreadStatus, Unsent, split_attachments,
 };
@@ -30,8 +30,6 @@ pub(crate) struct Flow {
     recalled: Option<(u64, String)>,
     /// The queued prompt being edited, and its field.
     editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
-    /// Threads whose turn ended while they were not on screen, oldest first.
-    unseen: Vec<ThreadId>,
     /// What the message box says while it is empty.
     placeholder: String,
 }
@@ -136,9 +134,9 @@ fn neighbour(items: &[Item], from: Option<u64>, older: bool) -> Option<(u64, Str
     (to < sent.len()).then(|| sent.swap_remove(to))
 }
 
-/// Where the shortcut goes next: through `needs`, then `unseen`, then round again.
-fn next_up(needs: &[ThreadId], unseen: &[ThreadId], open: Option<&ThreadId>) -> Option<ThreadId> {
-    let all: Vec<&ThreadId> = needs.iter().chain(unseen).collect();
+/// Where the shortcut goes next: through `needs`, then `unread`, then round again.
+fn next_up(needs: &[ThreadId], unread: &[ThreadId], open: Option<&ThreadId>) -> Option<ThreadId> {
+    let all: Vec<&ThreadId> = needs.iter().chain(unread).collect();
     let at = all.iter().position(|id| Some(*id) == open);
     let from = at.map_or(0, |i| i + 1);
     let mut round = (0..all.len()).map(|i| all[(from + i) % all.len()]);
@@ -390,29 +388,33 @@ impl BunshnApp {
 
     // The next thread that needs the user.
 
-    pub(crate) fn note_unseen(&mut self, ev: &Event) {
-        match ev {
-            Event::TurnCompleted { thread_id, .. } => {
-                let open = self.view == View::Chat && self.selected.as_ref() == Some(thread_id);
-                // The others report to their parent, or show in its chat.
-                let own = |t: &&Thread| matches!(t.origin, None | Some(ThreadOrigin::Fork));
-                let mut its = self.threads.iter().filter(|t| &t.id == thread_id);
-                if !open && its.any(|t| own(&t)) && !self.flow.unseen.contains(thread_id) {
-                    self.flow.unseen.push(thread_id.clone());
-                }
-            }
-            Event::TurnStarted { thread_id, .. } => self.seen(thread_id),
-            _ => {}
+    /// The chat on screen is read: the server keeps that, for the next start and the user's other
+    /// devices.
+    pub(crate) fn mark_read(&mut self) {
+        let open = self.selected.clone().filter(|_| self.view == View::Chat);
+        let unread = |t: &&mut Thread| Some(&t.id) == open.as_ref() && t.unread_at.is_some();
+        let Some(t) = self.threads.iter_mut().find(unread) else {
+            return;
+        };
+        let (thread_id, project) = (t.id.clone(), t.project_id.clone());
+        let env = self.env_of_project(&project);
+        if env.connected() && env.dispatch(Request::MarkRead { thread_id }).is_some() {
+            // Asked once; the server's word follows.
+            let read = |t: &mut Thread| t.unread_at = None;
+            self.threads
+                .iter_mut()
+                .filter(|t| Some(&t.id) == open.as_ref())
+                .for_each(read);
         }
-    }
-
-    pub(crate) fn seen(&mut self, id: &ThreadId) {
-        self.flow.unseen.retain(|x| x != id);
     }
 
     pub(crate) fn next_needing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let threads = &self.threads;
-        (self.flow.unseen).retain(|id| threads.iter().any(|t| &t.id == id));
+        let done = |t: &&Thread| t.archived || t.settled_at.is_some();
+        let unread = threads.iter().filter(|t| t.unread_at.is_some() && !done(t));
+        let mut unread: Vec<&Thread> = unread.collect();
+        unread.sort_by_key(|t| t.unread_at);
+        let unread: Vec<ThreadId> = unread.into_iter().map(|t| t.id.clone()).collect();
         let mut needs: Vec<&Thread> = threads
             .iter()
             .filter(|t| t.status == ThreadStatus::NeedsYou)
@@ -420,7 +422,7 @@ impl BunshnApp {
         needs.sort_by_key(|t| t.updated_at);
         let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
         let open = self.selected.as_ref().filter(|_| self.view == View::Chat);
-        match next_up(&needs, &self.flow.unseen, open) {
+        match next_up(&needs, &unread, open) {
             Some(id) => self.open_thread(id, window, cx),
             None => {
                 let note = Notification::info("No other thread needs you");
@@ -669,7 +671,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{MessageTo, QueuedPrompt, Role, ThreadId, Unsent};
+    use bunshn_protocol::{MessageTo, QueuedPrompt, Request, Role, ThreadId, ThreadStatus, Unsent};
     use gpui_kit::{App, TestAppContext};
 
     use super::{Busy, busy_send, next_up, side_question};
@@ -718,14 +720,47 @@ mod tests {
 
     #[test]
     fn the_shortcut_goes_round_what_needs_the_user_first() {
-        let (needs, unseen) = ([tid("a"), tid("b")], [tid("c")]);
-        let next = |open: &str| next_up(&needs, &unseen, Some(&tid(open))).unwrap().0;
+        let (needs, unread) = ([tid("a"), tid("b")], [tid("c")]);
+        let next = |open: &str| next_up(&needs, &unread, Some(&tid(open))).unwrap().0;
         assert_eq!(next("x"), "a");
         assert_eq!(next("a"), "b");
         assert_eq!(next("b"), "c");
         assert_eq!(next("c"), "a");
         assert_eq!(next_up(&[tid("a")], &[], Some(&tid("a"))), None);
         assert_eq!(next_up(&[], &[], None), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_thread_that_finished_before_this_start_is_next_and_then_read(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.put_project(env.clone(), project("p", "t1"));
+            // As the server lists them at a start.
+            let mut threads: Vec<_> = (1..5).map(working).collect();
+            threads
+                .iter_mut()
+                .for_each(|t| t.status = ThreadStatus::Idle);
+            (threads[1].unread_at, threads[2].unread_at) = (Some(20), Some(10));
+            (threads[3].unread_at, threads[3].settled_at) = (Some(1), Some(2));
+            app.threads = threads;
+            app.select(ThreadId("t1".into()), window, cx);
+            for next in ["t3", "t2"] {
+                app.next_needing(window, cx);
+                app.mark_read();
+                app.mark_read();
+                assert_eq!(app.selected.as_ref().unwrap().0, next);
+            }
+        });
+        let asked = std::iter::from_fn(|| asked.try_recv().ok().map(|c| c.req));
+        let read = asked.filter_map(|r| match r {
+            Request::MarkRead { thread_id } => Some(thread_id.0),
+            _ => None,
+        });
+        assert_eq!(read.collect::<Vec<_>>(), ["t3", "t2"]);
     }
 
     #[gpui_kit::test]

@@ -279,6 +279,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("approvals", "questions", "BLOB"),
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
+    ("threads", "unread_at", "INTEGER"),
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
@@ -558,13 +559,14 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         tools: r
             .get::<_, Option<String>>(24)?
             .map(|t| serde_json::from_str(&t).unwrap_or_default()),
+        unread_at: r.get(25)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools";
+     pinned_at, tools, unread_at";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
@@ -1213,6 +1215,7 @@ impl Store {
             } => self.archive_thread(&thread_id, archived),
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
+            Request::MarkRead { thread_id } => self.mark_read(&thread_id),
             Request::SetUnsent(u) => self.set_unsent(u),
             Request::GetScratch { thread_id } => self.scratch(&thread_id).map(Response::Scratch),
             Request::SetScratch {
@@ -2163,13 +2166,13 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, p.path,
+                        t.pinned_at, t.tools, t.unread_at, p.path,
                         t.session_id, t.rewind_note, p.folders
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(25)?;
+                    let project_path: String = r.get(26)?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2196,10 +2199,10 @@ impl Store {
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(28)?),
-                        session_id: r.get(26)?,
+                        folders: folder_list(&r.get::<_, String>(29)?),
+                        session_id: r.get(27)?,
                         asked: String::new(),
-                        rewind_note: r.get(27)?,
+                        rewind_note: r.get(28)?,
                     })
                 },
             )
@@ -3381,6 +3384,24 @@ impl Store {
             .is_ok_and(|r| r.is_some())
     }
 
+    /// The user has seen what the thread's agent did.
+    fn mark_read(&mut self, thread_id: &ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(thread_id)?;
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET unread_at = NULL WHERE id = ?1 AND unread_at IS NOT NULL",
+                    [&thread_id.0],
+                )
+                .map_err(internal)?;
+            if changed > 0 {
+                let read = Event::ThreadUpdated(thread_by_id(tx, thread_id)?);
+                append(tx, events, read)?;
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     /// Pin or unpin a thread. Pinning again keeps the first pin time, and so its place.
     fn pin_thread(&mut self, thread_id: &ThreadId, pinned: bool) -> Result<Response, ProtoError> {
         self.thread_exists(thread_id)?;
@@ -4232,6 +4253,7 @@ fn insert_thread_row(
         effort: None,
         pinned_at: None,
         tools: None,
+        unread_at: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -4419,6 +4441,21 @@ fn record(
             )
             .map_err(internal)?;
         }
+        // `set_status` broadcasts both.
+        Event::TurnStarted { thread_id, .. } => {
+            tx.execute(
+                "UPDATE threads SET unread_at = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+        }
+        Event::TurnCompleted { thread_id, .. } => {
+            tx.execute(
+                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
+                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
+            )
+            .map_err(internal)?;
+        }
         Event::ApprovalResolved { approval_id, .. } => {
             tx.execute(
                 "DELETE FROM approvals WHERE approval_id = ?1",
@@ -4533,6 +4570,61 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+    }
+
+    #[test]
+    fn a_thread_that_finished_is_unread_until_it_is_looked_at() {
+        let dir = crate::temp::temp_dir("unread");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let fork = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(kid) = fork else {
+            panic!("thread")
+        };
+        let unread = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.unread_at;
+        let run = |s: &mut Store, t: &ThreadId| {
+            let (_, turn) = s.begin_turn(t, "go").unwrap();
+            assert_eq!(unread(s, t), None);
+            let end = Event::TurnCompleted {
+                thread_id: t.clone(),
+                turn_id: turn.clone(),
+                ok: true,
+                error: None,
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            s.finish_turn(t, &turn, true, None, (0, 0, 0), None, idle, vec![end])
+                .unwrap();
+        };
+        run(&mut s, &t);
+        run(&mut s, &kid.id);
+        assert!(unread(&s, &t).is_some());
+        // A sub-thread reports to its parent.
+        assert_eq!(unread(&s, &kid.id), None);
+        // Also after a restart.
+        drop(s);
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let mut events = s.attach(None).unwrap().live;
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        assert!(listed.iter().any(|x| x.id == t && x.unread_at.is_some()));
+        for _ in 0..2 {
+            let thread_id = t.clone();
+            s.handle(Request::MarkRead { thread_id }).unwrap();
+        }
+        assert_eq!(unread(&s, &t), None);
+        // The other devices hear of it, once.
+        let said = events.try_recv().unwrap().1;
+        assert!(matches!(said, Event::ThreadUpdated(x) if x.id == t && x.unread_at.is_none()));
+        assert!(events.try_recv().is_err());
+        run(&mut s, &t);
+        s.begin_turn(&t, "more").unwrap();
+        assert_eq!(unread(&s, &t), None);
     }
 
     #[test]

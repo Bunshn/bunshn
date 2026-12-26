@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -212,6 +212,10 @@ pub struct Thread {
     /// limits: `edit`, `shell`, `web`, a Bunshn tool, `server__tool` or `server__*`. Its children
     /// have them too. `None` is no limit.
     pub tools: Option<Vec<String>>,
+    /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
+    /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
+    /// report to their parent (appended, v16).
+    pub unread_at: Option<i64>,
 }
 
 /// The most characters `Project.steering` holds.
@@ -1449,6 +1453,11 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// The user has the thread on screen: clears `Thread.unread_at` for all their devices.
+    /// Broadcast as `ThreadUpdated` if it was set; responds `Ok` (appended, v16).
+    MarkRead {
+        thread_id: ThreadId,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1642,6 +1651,7 @@ impl Request {
             | Request::QueuePrompt { thread_id, .. }
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
+            | Request::MarkRead { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }

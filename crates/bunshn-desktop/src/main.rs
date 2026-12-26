@@ -954,7 +954,6 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
-        self.seen(&id);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -1586,7 +1585,6 @@ impl BunshnApp {
                     self.overview_queue(cx);
                 }
                 self.notify_event(&ev, window, cx);
-                self.note_unseen(&ev);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1660,6 +1658,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_read();
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {

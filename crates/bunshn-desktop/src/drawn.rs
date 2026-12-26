@@ -57,6 +57,7 @@ pub(crate) fn working(n: i64) -> Thread {
         effort: None,
         pinned_at: None,
         tools: None,
+        unread_at: None,
     }
 }
 
