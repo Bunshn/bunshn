@@ -4,7 +4,7 @@
 
 use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
-    harness_key, harness_name, matches, mode_label, model_list,
+    harness_key, harness_name, matches, mode_label, mode_name, model_list,
 };
 use bunshn_client::complete::{self, word_at};
 use bunshn_client::unsent::{all, both};
@@ -374,14 +374,8 @@ impl State {
                 EFFORTS.iter().map(one).collect()
             }
             Part::Mode => {
-                let one = |(name, m): &(&str, _)| {
-                    let label =
-                        if s.provider == Provider::Antigravity && *m == PermissionMode::Default {
-                            "Default (edits workspace files)"
-                        } else {
-                            name
-                        };
-                    pick(to_string(m), label, *m == s.permission_mode)
+                let one = |(_, m): &(&str, _)| {
+                    pick(to_string(m), mode_name(s.provider, *m), *m == s.permission_mode)
                 };
                 MODES.iter().map(one).collect()
             }

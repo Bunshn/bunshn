@@ -528,25 +528,12 @@ async fn new_antigravity(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> 
     cmd.args(["-p", "/usage", "--output-format", "json"]);
     let out = tokio::time::timeout(TIMEOUT, crate::job::output(cmd))
         .await
-        .map_err(|_| anyhow::anyhow!("no answer"))??;
+        .map_err(|_| NO_ANSWER)?
+        .map_err(|_| NOT_STARTED)?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim();
-        if !msg.is_empty() {
-            anyhow::bail!("{msg}");
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let msg = stdout.trim();
-        anyhow::bail!(
-            "{}",
-            if msg.is_empty() {
-                "Antigravity refused"
-            } else {
-                msg
-            }
-        );
+        return Err(REFUSED.into());
     }
-    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| NO_ANSWER)?;
     Ok(antigravity(&v))
 }
 
@@ -587,11 +574,8 @@ fn agy_group_models(name: &str, description: Option<&str>) -> Vec<String> {
 
 fn antigravity(v: &Value) -> Reading {
     if v["status"].as_str().is_some_and(|s| s != "SUCCESS") {
-        let msg = v["response"]
-            .as_str()
-            .or(v["error"].as_str())
-            .unwrap_or("Antigravity did not say.");
-        return unknown(short(msg));
+        // Its own words of an error are not for the clients.
+        return failed(&REFUSED.into());
     }
     let groups = v["command"]["data"]["groups"].as_array();
     let multi = groups.is_some_and(|g| g.len() > 1);
@@ -870,9 +854,9 @@ mod tests {
         let w = known(antigravity(&v));
         assert_eq!(named(&w), [("5h", "5-hour", 64), ("7d", "7 days", 1000)]);
         assert!(w[0].models.is_empty() && w[1].full);
-        // Non-success status surfaces the message as unknown.
-        let err = json!({"status": "ERROR", "response": "Not signed in"});
-        assert!(why(antigravity(&err)).contains("Not signed in"));
+        // Its own words of an error stay out: they can name an account.
+        let err = json!({"status": "ERROR", "response": "a@b.c is not signed in"});
+        assert_eq!(why(antigravity(&err)), REFUSED.0);
         assert!(why(antigravity(&json!({"status": "SUCCESS"}))).contains("named no limit"));
     }
 

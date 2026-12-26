@@ -409,7 +409,27 @@ mod tests {
         let cwd = prepare_antigravity_dir(&dir).unwrap();
         let raw = std::fs::read_to_string(cwd.join(".agents/hooks.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["bunshn-deny-all"]["PreToolUse"][0]["matcher"], "*");
+        let hook = &v["bunshn-deny-all"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "*");
+        // `agy` lets the call through when it cannot read what a hook says, so run it as `agy`
+        // does: with `cmd.exe` or `sh`.
+        let line = hook["hooks"][0]["command"].as_str().unwrap();
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt as _;
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.raw_arg(format!("/D /S /C \"{line}\""));
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", line]);
+            cmd
+        };
+        let out = cmd.output().unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success() && said["decision"] == "deny", "{said}");
     }
 
     /// Runs a real one-shot Antigravity call that tries to use `search_web`, `run_command`, and
