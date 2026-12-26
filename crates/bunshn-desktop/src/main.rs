@@ -1384,6 +1384,7 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
+                    self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));

@@ -32,6 +32,20 @@ pub(crate) struct UnsentState {
     homes: HashMap<MessageTo, env::EnvId>,
 }
 
+/// A list for the disk, with its number, and the files that go once it is there.
+struct ToWrite {
+    store: Arc<Store>,
+    version: u64,
+    here: Here,
+    gone: Vec<String>,
+}
+
+impl ToWrite {
+    fn write(&self) {
+        self.store.write(self.version, &self.here, &self.gone);
+    }
+}
+
 /// A message for a thread that exists: `text` as one that was sent, which may name files.
 pub(crate) fn message(id: ThreadId, text: String) -> Unsent {
     let (text, files) = unattached(&text);
@@ -266,6 +280,10 @@ impl BunshnApp {
             self.put_files(to, t.now.files.clone());
             self.unsent.texts.insert(to.clone(), t.now.clone());
         }
+        for f in &here.files {
+            self.unsent.homes.insert(f.to.clone(), f.env.clone());
+            self.load_file(f.clone());
+        }
         self.unsent.written.0 = here;
     }
 
@@ -281,11 +299,12 @@ impl BunshnApp {
             let Some(env) = env else {
                 continue;
             };
+            here.files.extend(self.files_here(&to, &env.cfg.id));
             let now = self.typed_all(&to, cx);
             // What is on the disk stays there until the server says that it has it.
             let listed = |t: &Text| t.now.to == to;
             let listed = self.unsent.written.0.texts.iter().any(listed);
-            let away = leaving || listed || !env.connected();
+            let away = leaving || listed || !env.connected() || self.just_uploaded(&to);
             if let Some((now, had)) = self.unsent.saved.keep(now, away) {
                 let env = env.cfg.id.clone();
                 here.texts.push(Text { env, now, had });
@@ -294,23 +313,34 @@ impl BunshnApp {
         here
     }
 
-    /// The list for the disk, if it is not there yet, with its number.
-    fn to_write(&mut self, leaving: bool, cx: &App) -> Option<(Arc<Store>, u64, Here)> {
+    /// The list for the disk, if it is not there yet.
+    fn to_write(&mut self, leaving: bool, cx: &App) -> Option<ToWrite> {
         let store = self.unsent.store.clone()?;
         let here = self.only_here(leaving, cx);
+        for to in self.boxes() {
+            if !here.texts.iter().any(|t| t.now.to == to) {
+                self.text_arrived(&to);
+            }
+        }
+        let gone = self.files_gone(&here.files);
         let (last, version) = &mut self.unsent.written;
-        if here == *last && !store.failed() {
+        if here == *last && gone.is_empty() && !store.failed() {
             return None;
         }
         last.clone_from(&here);
         *version += 1;
-        Some((store, *version, here))
+        Some(ToWrite {
+            store,
+            version: *version,
+            here,
+            gone,
+        })
     }
 
     /// Send each text that its server does not have yet, and keep here what it cannot have now.
     pub(crate) fn save_unsent(&mut self, cx: &App) {
-        if let Some((store, version, here)) = self.to_write(false, cx) {
-            let write = async move { store.write(version, &here, &[]) };
+        if let Some(w) = self.to_write(false, cx) {
+            let write = async move { w.write() };
             cx.background_executor().spawn(write).detach();
         }
         let waiting = |r: &Receiver<Reply>| r.is_empty() && !r.is_closed();
@@ -332,11 +362,12 @@ impl BunshnApp {
         self.keep_comment(cx);
         self.save_unsent(cx);
         // At once: there is not always time for the servers to answer.
-        let left = self.to_write(true, cx).map(|(store, version, mut here)| {
-            store.write(version, &here, &[]);
+        let left = self.to_write(true, cx).map(|mut w| {
+            w.write();
             let away = |t: &Text| !self.env(&t.env).is_some_and(|e| e.connected());
-            here.texts.retain(away);
-            (store, version, here)
+            w.here.texts.retain(away);
+            w.version += 1;
+            w
         });
         let mut replies = std::mem::take(&mut self.unsent.replies);
         for (env, _, _, req) in self.unsaved_pads() {
@@ -348,8 +379,8 @@ impl BunshnApp {
                 all &= matches!(reply.recv().await, Ok(Ok(_)));
             }
             // They have it, and may change it before the next start.
-            if let Some((store, version, here)) = left.filter(|_| all) {
-                store.write(version + 1, &here, &[]);
+            if let Some(w) = left.filter(|_| all) {
+                w.write();
             }
         }
     }
@@ -389,6 +420,7 @@ impl BunshnApp {
                 self.unsent.homes.insert(to, env);
             } else if self.project_of(&to).is_none() {
                 self.unsent.texts.remove(&to);
+                self.drop_files(&to);
             }
         }
         // Answered while this app was away.
@@ -397,6 +429,5 @@ impl BunshnApp {
             t.is_none_or(|t| t.status == ThreadStatus::NeedsYou)
         };
         (self.unsent.texts).retain(|to, _| !matches!(to, MessageTo::Answer(t, _) if !asks(t)));
-        self.upload_waiting(env_id, window, cx);
     }
 }

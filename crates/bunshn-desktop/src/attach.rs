@@ -3,12 +3,13 @@
 //! the server keeps and every device shows; the message that is sent then names them.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use bunshn_client::here;
 use bunshn_protocol::{
     FileAt, MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, Role, ThreadId,
     UnsentFile, split_attachments,
@@ -35,6 +36,8 @@ struct Chip {
     thumb: Option<Arc<Image>>,
     /// Until the server has them.
     bytes: Option<Arc<Vec<u8>>>,
+    /// Their name on this computer's disk (`bunshn_client::here`), until the server has them.
+    disk: Option<String>,
     state: State,
 }
 
@@ -56,6 +59,7 @@ impl Chip {
             size: f.size,
             thumb: None,
             bytes: None,
+            disk: None,
             state: State::At(f.at),
         }
     }
@@ -105,6 +109,8 @@ pub(crate) struct Attachments {
     /// there is none.
     thumbs: HashMap<String, Option<Arc<Image>>>,
     next: u64,
+    /// The files on this computer's disk.
+    disk: HashSet<String>,
 }
 
 /// Its key in `Attachments::thumbs`.
@@ -320,29 +326,34 @@ impl BunshnApp {
             size: 0,
             thumb: None,
             bytes: None,
+            disk: None,
             state: State::Uploading,
         });
         cx.notify();
+        let store = self.unsent.store.clone();
         let read = cx.background_executor().spawn(async move {
             let (name, bytes) = read()?;
             if bytes.len() > MAX_ATTACHMENT {
                 return Err(too_large());
             }
             let thumb = thumbnail(&bytes);
-            Ok((name.into(), thumb, bytes))
+            let disk = store.and_then(|s| s.keep(&bytes));
+            Ok((name.into(), thumb, bytes, disk))
         });
         cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |app, window, cx| {
-                let (name, thumb, bytes) = match read {
+                let (name, thumb, bytes, disk) = match read {
                     Ok(read) => read,
                     Err(why) => return app.chip_state(key, State::Failed(why), cx),
                 };
+                app.attached.disk.extend(disk.clone());
                 if let Some(chip) = app.chip(key) {
                     (chip.name, chip.size, chip.thumb) = (name, bytes.len() as u64, thumb);
-                    chip.bytes = Some(Arc::new(bytes));
+                    (chip.bytes, chip.disk) = (Some(Arc::new(bytes)), disk);
                     app.upload(key, window, cx);
                 }
+                app.save_unsent(cx);
             })
             .ok();
         })
@@ -360,6 +371,10 @@ impl BunshnApp {
         let Some(chip) = self.chip(key) else {
             return;
         };
+        if let (Some(_), None, Some(id)) = (&env, &chip.bytes, chip.disk.clone()) {
+            chip.state = State::Uploading;
+            return self.upload_from_disk(key, id, window, cx);
+        }
         let (Some(env), Some(bytes)) = (env, chip.bytes.clone()) else {
             return self.chip_state(key, State::Waiting, cx);
         };
@@ -379,6 +394,93 @@ impl BunshnApp {
             app.chip_state(key, state, cx);
         });
         cx.notify();
+    }
+
+    /// The same for one of the last run.
+    fn upload_from_disk(
+        &mut self,
+        key: u64,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.unsent.store.clone();
+        let read = cx.background_executor().spawn(async move {
+            let bytes = store?.read(&id).ok()?;
+            Some((thumbnail(&bytes), bytes))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |app, window, cx| {
+                let Some((thumb, bytes)) = read else {
+                    let why = "Attach it again: it could not be read".to_owned();
+                    return app.chip_state(key, State::Failed(why), cx);
+                };
+                if let Some(chip) = app.chip(key) {
+                    (chip.thumb, chip.bytes) = (thumb, Some(Arc::new(bytes)));
+                    app.upload(key, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A file that the last run had not given to a server.
+    pub(crate) fn load_file(&mut self, f: here::File) {
+        self.attached.next += 1;
+        self.attached.disk.insert(f.id.clone());
+        self.attached.boxes.entry(f.to).or_default().push(Chip {
+            key: self.attached.next,
+            name: f.name,
+            size: f.size,
+            thumb: None,
+            bytes: None,
+            disk: Some(f.id),
+            state: State::Waiting,
+        });
+    }
+
+    /// The files in a box that are on this computer's disk and at no server.
+    pub(crate) fn files_here(&self, to: &MessageTo, env: &str) -> Vec<here::File> {
+        let missing = |c: &&Chip| !matches!(c.state, State::At(_));
+        let file = |c: &Chip| {
+            Some(here::File {
+                env: env.to_owned(),
+                to: to.clone(),
+                name: c.name.clone(),
+                size: c.size,
+                id: c.disk.clone()?,
+            })
+        };
+        let chips = self.chips(to).iter().filter(missing);
+        chips.filter_map(file).collect()
+    }
+
+    /// The server of `to` has a file now, but has not said yet that its text names it.
+    pub(crate) fn just_uploaded(&self, to: &MessageTo) -> bool {
+        let new = |c: &Chip| c.disk.is_some() && matches!(c.state, State::At(_));
+        self.chips(to).iter().any(new)
+    }
+
+    /// The box of `to` is as its server has it.
+    pub(crate) fn text_arrived(&mut self, to: &MessageTo) {
+        let chips = self.attached.boxes.get_mut(to).into_iter().flatten();
+        for c in chips.filter(|c| matches!(c.state, State::At(_))) {
+            c.disk = None;
+        }
+    }
+
+    /// The files on the disk that `list` does not name any more: to be deleted.
+    pub(crate) fn files_gone(&mut self, list: &[here::File]) -> Vec<String> {
+        let disk = &mut self.attached.disk;
+        let gone = |id: &String| !list.iter().any(|f| f.id == *id);
+        disk.extract_if(gone).collect()
+    }
+
+    /// What waits in the box of a thread that is gone.
+    pub(crate) fn drop_files(&mut self, to: &MessageTo) {
+        self.attached.boxes.remove(to);
     }
 
     /// A server is connected: give it what waits for it.
@@ -452,6 +554,14 @@ impl BunshnApp {
         chips.filter(only_here).count()
     }
 
+    pub(crate) fn detach(&mut self, to: &MessageTo, key: u64, cx: &mut Context<Self>) {
+        if let Some(chips) = self.attached.boxes.get_mut(to) {
+            chips.retain(|c| c.key != key);
+            self.save_unsent(cx);
+            cx.notify();
+        }
+    }
+
     fn chips(&self, to: &MessageTo) -> &[Chip] {
         self.attached.boxes.get(to).map_or(&[], Vec::as_slice)
     }
@@ -497,8 +607,8 @@ impl BunshnApp {
             for c in &mut moved {
                 if let State::At(at) = &c.state {
                     fetch.push((c.key, at.clone()));
-                    c.state = State::Uploading;
-                } else if c.bytes.is_some() {
+                    (c.state, c.disk) = (State::Uploading, None);
+                } else if c.bytes.is_some() || c.disk.is_some() {
                     // The other server's answer is not for it any more.
                     self.attached.next += 1;
                     c.key = self.attached.next;
@@ -593,11 +703,7 @@ impl BunshnApp {
                         .icon(icon("x"))
                         .tooltip("Remove")
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(chips) = app.attached.boxes.get_mut(&to) {
-                                chips.retain(|c| c.key != key);
-                                app.save_unsent(cx);
-                                cx.notify();
-                            }
+                            app.detach(&to, key, cx);
                         })),
                 )
         };

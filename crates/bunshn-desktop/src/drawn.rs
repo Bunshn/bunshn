@@ -192,6 +192,108 @@ fn text_typed_without_a_connection_outlives_the_app(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_file_that_no_server_has_outlives_the_app(cx: &mut TestAppContext) {
+    use bunshn_protocol::{FileAt, MessageTo, Request, Response, Unsent, UnsentFile};
+    let dir = folder("file-away");
+    let picked = folder("file-away-picked");
+    std::fs::create_dir_all(&picked).unwrap();
+    let file = picked.join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    let kept = || {
+        let all = std::fs::read_dir(dir.join("unsent-here"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        let mut all: Vec<_> = all.map(|f| f.file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    let tick = |app: &Entity<BunshnApp>, cx: &mut VisualTestContext| {
+        app.update(cx, |app, cx| app.save_unsent(cx));
+        cx.run_until_parked();
+    };
+    let attach = |app: &Entity<BunshnApp>, cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| {
+            app.attach_paths(&to, std::slice::from_ref(&file), window, cx)
+        });
+        // It is read on a thread of its own.
+        cx.run_until_parked();
+    };
+    let uploads = |asked: &async_channel::Receiver<crate::net::Cmd>| {
+        let all: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+        let (uploads, other): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|c| matches!(c.req, Request::Upload { .. }));
+        other.into_iter().for_each(|c| std::mem::forget(c.reply));
+        uploads
+    };
+    {
+        let (app, cx) = app(cx);
+        let _asked = start(&app, &dir, cx);
+        connect(&app, vec![], cx);
+        cut_off(&app, cx);
+        attach(&app, cx);
+        attach(&app, cx);
+        assert_eq!(kept(), ["1", "2", "list.json"]);
+        // One is taken out again.
+        app.update(cx, |app, cx| app.detach(&to, 1, cx));
+        cx.run_until_parked();
+        assert_eq!(kept(), ["2", "list.json"]);
+        // Killed, and the file itself is gone too.
+    }
+    std::fs::remove_dir_all(&picked).unwrap();
+    // The next start is on a slow connection, and is killed too.
+    let upload = |asked: &async_channel::Receiver<crate::net::Cmd>| {
+        let mut all = uploads(asked);
+        assert_eq!(all.len(), 1);
+        let up = all.remove(0);
+        let Request::Upload { name, bytes, .. } = &up.req else {
+            unreachable!()
+        };
+        assert_eq!(
+            (name.as_str(), bytes.as_slice()),
+            ("notes.txt", &b"notes"[..])
+        );
+        up
+    };
+    {
+        let (app, cx) = app(cx);
+        let asked = start(&app, &dir, cx);
+        connect(&app, vec![], cx);
+        std::mem::forget(upload(&asked).reply);
+        tick(&app, cx);
+        assert_eq!(kept(), ["2", "list.json"]);
+    }
+    let (app, cx) = app(cx);
+    let asked = start(&app, &dir, cx);
+    connect(&app, vec![], cx);
+    let up = upload(&asked);
+    up.reply
+        .try_send(Ok(Response::Uploaded("one".into())))
+        .unwrap();
+    cx.run_until_parked();
+    // The server has the file, but not yet the text that names it.
+    assert_eq!(kept(), ["list.json"]);
+    let now = Unsent {
+        files: vec![UnsentFile {
+            at: FileAt::Upload("one".into()),
+            name: "notes.txt".into(),
+            size: 5,
+        }],
+        ..Unsent::nothing(to.clone())
+    };
+    let saved = |r: &Request| matches!(r, Request::SetUnsent(u) if *u == now);
+    assert!(asked_for(&asked).iter().any(saved));
+    app.update_in(cx, |app, window, cx| {
+        app.unsent_changed(now.clone(), false, window, cx)
+    });
+    tick(&app, cx);
+    assert!(kept().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
 fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update(cx, |app, cx| {
