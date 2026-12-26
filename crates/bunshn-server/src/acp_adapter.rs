@@ -41,6 +41,9 @@ pub struct AcpSpec {
     pub args: Vec<OsString>,
     /// The option before `args` that names one more folder to work in, if the agent has one.
     pub folder_arg: Option<&'static str>,
+    /// The request that copies a session to another folder, for an agent that finds one only in
+    /// its own. Without it a thread that moves starts a new session.
+    pub fork: Option<&'static str>,
     /// Extra environment for the process, derived from the thread (permission policy).
     pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
     /// The agent's session mode for a Bunshn permission mode, set through the `mode` config option
@@ -137,6 +140,7 @@ struct Session {
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     folders: Vec<String>,
+    cwd: String,
     /// The agent takes images in prompts (`promptCapabilities.image`).
     images: std::sync::atomic::AtomicBool,
     proc: OnceLock<Arc<AcpProcess>>,
@@ -211,6 +215,40 @@ impl AcpAdapter {
         f(lock(&self.0.threads).entry(id.clone()).or_default())
     }
 
+    /// The id of a copy of session `id` in the thread's folder.
+    async fn copy_session(
+        &self,
+        proc: &AcpProcess,
+        ctx: &ThreadCtx,
+        id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let name = self.0.spec.name;
+        // The agent looks the session up by its folder as it was given then.
+        let from = json!({
+            "sourceSessionId": id,
+            "sourceCwd": ctx.session_dir,
+            "newCwd": ctx.cwd,
+        });
+        let Some(fork) = self.0.spec.fork else {
+            return Ok(None);
+        };
+        let res = match proc.request(fork, from).await {
+            Ok(res) => res,
+            Err(e) if e.code == -1 => anyhow::bail!("{fork}: {e}"),
+            Err(e) => {
+                eprintln!("{name}: could not copy the session: {e}");
+                return Ok(None);
+            }
+        };
+        let new = [&res, &res["result"]]
+            .into_iter()
+            .find_map(|r| r["newSessionId"].as_str());
+        if new.is_none() {
+            eprintln!("{name}: could not copy the session: {}", res["error"]);
+        }
+        Ok(new.map(str::to_owned))
+    }
+
     /// Start the process, handshake, and open or resume the ACP session.
     async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let spec = &self.0.spec;
@@ -238,6 +276,7 @@ impl AcpAdapter {
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders,
+            cwd: ctx.cwd.clone(),
             images: Default::default(),
             proc: OnceLock::new(),
             state: Mutex::new(SessionState {
@@ -282,10 +321,16 @@ impl AcpAdapter {
                 }
                 p
             };
-            if ctx.session_id.is_some() && !can_load {
-                lock(&self.0.store).lost_session(&ctx.thread.id);
+            let stored = match ctx.session_id.clone().filter(|_| can_load) {
+                Some(id) if ctx.session_dir != ctx.cwd => {
+                    self.copy_session(&proc, ctx, &id).await?
+                }
+                stored => stored,
+            };
+            if ctx.session_id.is_some() && stored.is_none() {
+                lock(&self.0.store).lost_session(ctx);
             }
-            let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
+            let (session_id, opened) = match stored.as_deref() {
                 Some(id) => {
                     {
                         let mut st = session.state();
@@ -299,7 +344,7 @@ impl AcpAdapter {
                         // The agent forgot the session (e.g. its store was wiped): start over.
                         Err(e) if e.code != -1 => {
                             eprintln!("{}: load failed ({e}); starting over", spec.name);
-                            lock(&self.0.store).lost_session(&ctx.thread.id);
+                            lock(&self.0.store).lost_session(ctx);
                             self.new_session(&proc, params(None)).await?
                         }
                         Err(e) => anyhow::bail!("session/load: {e}"),
@@ -317,7 +362,9 @@ impl AcpAdapter {
                 st.models = models;
                 st.model = ctx.thread.model.clone().or(model_now);
             }
-            if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
+            if let Err(e) =
+                lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id, &ctx.cwd)
+            {
                 eprintln!("{}: failed to store session id: {e}", spec.name);
             }
 
@@ -459,6 +506,7 @@ impl AcpAdapter {
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
                 && s.folders == granted(&self.0.spec, ctx)
+                && s.cwd == ctx.cwd
             {
                 return Ok(s);
             }
@@ -1296,6 +1344,10 @@ impl ProviderAdapter for AcpAdapter {
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
         lock(&self.0.approvals).contains_key(approval_id)
+    }
+
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        self.ensure_session(ctx).await.map(drop)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {

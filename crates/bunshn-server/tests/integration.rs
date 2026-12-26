@@ -12487,6 +12487,108 @@ async fn a_lost_session_starts_with_the_conversation() {
     tokio::join!(a, b, c, d);
 }
 
+/// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What
+/// the harness was told since, and the note about the removal.
+async fn turn_then_no_worktree(
+    provider: Provider,
+    flag: Option<&str>,
+) -> (Server, Rig, String, String) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let (wt, _) = rig.worktree(&thread, None).await;
+    if provider != Provider::ClaudeCode {
+        switch(&mut rig, provider).await;
+    }
+    rig.prompt("zero means never retry [text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    if let Some(flag) = flag {
+        std::fs::write(dir.join(flag), "").unwrap();
+    }
+    let remove = Request::RemoveWorktree {
+        thread_id: thread,
+        delete_branch: true,
+        force: true,
+    };
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
+    let old = wt.to_string_lossy().into_owned();
+    let messages = rig.timeline().await.messages;
+    let note = messages.iter().rfind(|m| m.role == Role::System).unwrap();
+    (server, rig, old, note.text.clone())
+}
+
+/// The harness goes on in the main checkout with the session it had in the worktree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_follows_its_thread_out_of_a_worktree() {
+    let one = async |provider: Provider| {
+        let (server, mut rig, old, note) = turn_then_no_worktree(provider, None).await;
+        let whole = format!("{} keeps its whole session", provider.agent());
+        assert!(note.ends_with(&whole), "{note}");
+        assert_eq!(thread_now(&rig).await.handoff, None, "{provider:?}");
+        rig.prompt("go on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert!(handoffs(&mut rig).await.is_empty(), "{provider:?}");
+        let log = told(&rig, provider);
+        let did = match provider {
+            Provider::ClaudeCode => "--resume",
+            Provider::Codex => "resume ",
+            Provider::OpenCode => "move ses_",
+            Provider::Grok => "fork ",
+        };
+        assert!(log.contains(did), "{provider:?}: {log}");
+        assert!(log.contains("this thread now works in"), "{log}");
+        // Only Grok, which copies it, still has to name the old folder.
+        let named = log.replace("\\\\", "\\").contains(&old);
+        assert_eq!(named, provider == Provider::Grok, "{provider:?}: {log}");
+        // It stays there.
+        rig.prompt("and on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        assert_eq!(log.matches("this thread now works in").count(), 1);
+        server.shutdown().await;
+    };
+    let harnesses = [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::OpenCode,
+        Provider::Grok,
+    ];
+    let [a, b, c, d] = harnesses.map(one);
+    tokio::join!(a, b, c, d);
+}
+
+/// An OpenCode that stays in the old folder is caught, and so is a harness that finds nothing in
+/// the new one: the next prompt has the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_follow_is_handed_over() {
+    let one = async |(provider, flag): (Provider, &str)| {
+        let (server, mut rig, _, note) = turn_then_no_worktree(provider, Some(flag)).await;
+        if provider != Provider::ClaudeCode {
+            assert!(note.ends_with("main checkout"), "{provider:?}: {note}");
+            let waits = thread_now(&rig).await.handoff;
+            assert_eq!(waits, Some(HandoffReason::Folder), "{provider:?}");
+        }
+        rig.prompt("go on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let got = handoffs(&mut rig).await;
+        assert_eq!(got.len(), 1, "{provider:?}");
+        assert_eq!(got[0].info.reason, HandoffReason::Folder, "{provider:?}");
+        assert!(told(&rig, provider).contains("User: zero means never retry"));
+        server.shutdown().await;
+    };
+    let cases = [
+        (Provider::ClaudeCode, "fake-claude-forget"),
+        (Provider::Codex, "fake-forget"),
+        (Provider::OpenCode, "fake-stays"),
+        (Provider::Grok, "fake-forget"),
+    ];
+    let [a, b, c, d] = cases.map(one);
+    tokio::join!(a, b, c, d);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_harness_switch_carries_the_conversation() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

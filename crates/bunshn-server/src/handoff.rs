@@ -52,6 +52,7 @@ pub struct Pending {
 pub struct Old {
     provider: Provider,
     session_id: Option<String>,
+    session_dir: Option<String>,
     timers: Option<String>,
     model: Option<String>,
     agent: Option<String>,
@@ -112,14 +113,16 @@ impl Switch {
                 let pending = pending.map(|p| serde_json::to_string(p).expect("plain data"));
                 tx.execute(
                     "UPDATE threads SET session_id = ?2, timers = ?3, model = COALESCE(model, ?4),
-                                        agent = ?5, handoff = ?6 WHERE id = ?1",
+                                        agent = ?5, handoff = ?6, session_dir = ?7
+                     WHERE id = ?1",
                     params![
                         thread.0,
                         old.session_id,
                         old.timers,
                         old.model,
                         old.agent,
-                        pending
+                        pending,
+                        old.session_dir
                     ],
                 )?;
                 Ok(!told)
@@ -665,6 +668,7 @@ impl Store {
                 Some(Box::new(Old {
                     provider: now,
                     session_id: ctx.session_id.clone(),
+                    session_dir: Some(ctx.session_dir.clone()),
                     timers,
                     model: ctx.thread.model.clone(),
                     agent: ctx.thread.agent.clone(),
@@ -694,10 +698,14 @@ impl Store {
     }
 
     /// The harness no longer has the thread's session: its agent gets the conversation with the
-    /// next prompt that goes through [`carry`].
-    pub fn lost_session(&mut self, thread: &ThreadId) {
-        let lost = self.ctx(thread).and_then(|ctx| {
-            self.no_session(&ctx)?;
+    /// next prompt that goes through [`carry`]. `ctx` has the folder it was to go on in.
+    pub fn lost_session(&mut self, ctx: &ThreadCtx) {
+        let thread = &ctx.thread.id;
+        let lost = self.ctx(thread).and_then(|now| {
+            self.no_session(&ThreadCtx {
+                cwd: ctx.cwd.clone(),
+                ..now
+            })?;
             let sql = "UPDATE threads SET session_id = NULL, timers = NULL WHERE id = ?1";
             self.db().execute(sql, [&thread.0]).map_err(internal)
         });
@@ -717,8 +725,14 @@ impl Store {
         if !past.entries.iter().any(answered) {
             return Ok(());
         }
+        let moved = ctx.session_id.is_some() && ctx.session_dir != ctx.cwd;
+        let reason = if moved {
+            HandoffReason::Folder
+        } else {
+            HandoffReason::SessionLost
+        };
         self.mutate(|tx, events| {
-            let pending = Pending::new(ctx.thread.provider, HandoffReason::SessionLost);
+            let pending = Pending::new(ctx.thread.provider, reason);
             pending.write(tx, id).map_err(internal)?;
             touch(tx, events, id)
         })

@@ -19,6 +19,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         // A local agent per thread, never a shared leader process.
         args: vec!["agent".into(), "--no-leader".into(), "stdio".into()],
         folder_arg: Some("--add-dir"),
+        fork: Some("_x.ai/session/fork"),
         env: |_| Vec::new(),
         mode,
         after_open,
