@@ -149,8 +149,12 @@ flowchart TD
 - **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
   with the conversation so far.
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
-  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its own
-  sub-threads (default), Threads in this project (default for default threads) or All threads.
+  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its
+  sub-threads, and reads its project (default), Threads in this project (default for default
+  threads) or All threads.
+  With the default, an agent can also read the other threads of its project, but not write to them.
+  The chat marks such a step “other thread”: the text goes to the agent as information, not as
+  instructions.
 - **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
   shows that turn: its number and time, what was asked, what was done, then the running step, the
   reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
@@ -435,7 +439,7 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
 | Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
-| Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+| Remove worktree… | the thread returns to the main checkout, and its agent keeps the conversation. Options: Delete branch, Force (discards uncommitted changes) |
 
 **Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
 `post-merge` and the rest): hooks kept in the repository would be those of the branch being

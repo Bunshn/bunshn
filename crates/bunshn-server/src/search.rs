@@ -165,6 +165,18 @@ pub fn open(file: &Path) -> Result<Connection> {
 
 /// The threads that `query` finds.
 pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
+    threads_in(db, query, &|_| true, &|_| i64::MAX, &|_| ())
+}
+
+/// Of the threads that `may` be found, those that `query` finds in messages before `before`.
+/// Every text goes through `clean` first: a key that an excerpt cuts would not be found in it.
+pub fn threads_in(
+    db: &Connection,
+    query: &str,
+    may: &dyn Fn(&ThreadId) -> bool,
+    before: &dyn Fn(&ThreadId) -> i64,
+    clean: &dyn Fn(&mut String),
+) -> Result<SearchResults> {
     let terms = find::terms(query);
     let mut out = SearchResults {
         indexing: indexed_from(db)? > 0,
@@ -173,7 +185,7 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
     if terms.is_empty() {
         return Ok(out);
     }
-    about(db, &terms, &mut out)?;
+    about(db, &terms, may, clean, &mut out)?;
     // The index knows words. What is between them is compared below.
     let words: Vec<String> = terms
         .iter()
@@ -195,26 +207,32 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
     let mut rows = hits.query([words.join(" AND ")])?;
     let mut scanned = 0;
     while let Some(r) = rows.next()? {
+        let (id, thread): (i64, String) = (r.get(0)?, r.get(1)?);
+        let thread = ThreadId(thread);
+        // First, so that what may not be found does not count.
+        if id >= before(&thread) || !may(&thread) {
+            continue;
+        }
         scanned += 1;
         if scanned > MAX_SCAN {
             out.more = true;
             break;
         }
-        let (id, thread): (i64, String) = (r.get(0)?, r.get(1)?);
-        let known = at.get(&thread).copied();
+        let known = at.get(&thread.0).copied();
         if known.is_some_and(|i| out.threads[i].messages.len() == PER_THREAD) {
             continue;
         }
         let found = message
             .query_row([id], |r| {
                 let role = role(r.get(0)?);
-                let message = r.get_ref(2)?.as_str()?;
-                let text = find::shown(role, message);
+                let mut message: String = r.get(2)?;
+                clean(&mut message);
+                let text = find::shown(role, &message);
                 Ok(terms.iter().all(|t| t.is_in(&text)).then(|| MessageHit {
                     id,
                     role,
                     created_at: r.get(1).unwrap_or_default(),
-                    snippet: find::message_snippet(role, message, &terms),
+                    snippet: find::message_snippet(role, &message, &terms),
                 }))
             })
             .optional()?
@@ -227,9 +245,9 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
                 break;
             }
             None => {
-                at.insert(thread.clone(), out.threads.len());
+                at.insert(thread.0.clone(), out.threads.len());
                 out.threads.push(ThreadHits {
-                    thread_id: ThreadId(thread),
+                    thread_id: thread,
                     about: None,
                     messages: Vec::new(),
                 });
@@ -252,7 +270,13 @@ fn role(stored: i64) -> Role {
 
 /// The threads whose title, pull request, branch and project have every term, the best part first
 /// and then the latest used.
-fn about(db: &Connection, terms: &[Term], out: &mut SearchResults) -> Result<()> {
+fn about(
+    db: &Connection,
+    terms: &[Term],
+    may: &dyn Fn(&ThreadId) -> bool,
+    clean: &dyn Fn(&mut String),
+    out: &mut SearchResults,
+) -> Result<()> {
     let terms: Vec<Term> = terms.iter().map(Term::anywhere).collect();
     // The projects that stand for none have no name to find.
     let mut stmt = db.prepare(
@@ -263,15 +287,19 @@ fn about(db: &Connection, terms: &[Term], out: &mut SearchResults) -> Result<()>
     let mut rows = stmt.query([ORCHESTRATOR_PROJECT])?;
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
+        if !may(&ThreadId(r.get(0)?)) {
+            continue;
+        }
         let number: Option<i64> = r.get(2)?;
         let pr: String = r.get(3)?;
         let pr = number.map_or(pr.clone(), |n| format!("#{n} {pr}"));
-        let parts = [
+        let mut parts = [
             (ThreadPart::Title, r.get(1)?),
             (ThreadPart::PullRequest, pr),
             (ThreadPart::Branch, r.get(4)?),
             (ThreadPart::Project, r.get(5)?),
         ];
+        parts.iter_mut().for_each(|(_, text)| clean(text));
         if !terms
             .iter()
             .all(|t| parts.iter().any(|(_, text)| t.is_in_name(text)))
@@ -449,6 +477,28 @@ mod tests {
         for odd in ["", "\"", "-> ()", "a\" OR \"b", "NEAR(", "*", "text:loop"] {
             assert_eq!(r.find(odd), [], "{odd}");
         }
+    }
+
+    /// An agent that searches learns nothing of threads it may not read, also not that there is
+    /// more, and they do not use up its search.
+    #[test]
+    fn messages_that_may_not_be_found_do_not_count() {
+        let mut r = Rig::new();
+        let (mine, hidden) = (r.thread("Mine"), r.thread("Hidden"));
+        r.say(&mine, Role::User, "the needle");
+        let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?2)
+                    INSERT INTO messages (thread_id, role, text, created_at)
+                    SELECT ?1, 0, 'needle', 0 FROM n";
+        let db = r.store.db();
+        db.execute(many, params![hidden.0, MAX_SCAN as i64])
+            .unwrap();
+        let find = |may: &dyn Fn(&ThreadId) -> bool| {
+            let found = threads_in(db, "needle", may, &|_| i64::MAX, &|_| ()).unwrap();
+            let ids: Vec<_> = found.threads.into_iter().map(|t| t.thread_id).collect();
+            (ids, found.more)
+        };
+        assert_eq!(find(&|t| *t == mine), (vec![mine.clone()], false));
+        assert_eq!(find(&|_| true), (vec![hidden.clone()], true));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! What the app shows, built from the server's snapshot, timeline and events. No UI or network
 //! code here, so it is tested on its own.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
@@ -10,6 +10,7 @@ use bunshn_protocol::{
 };
 
 use crate::Link;
+use crate::attach::{Staged, Wait};
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
 use crate::watch::{Asks, Unasked};
@@ -54,6 +55,11 @@ pub struct State {
     /// What is typed for each thread but not sent, and what the server has of it.
     pub unsent: HashMap<MessageTo, Unsent>,
     pub saved: Saved,
+    /// Files picked here, until the message they are for is sent; `store` has them on disk.
+    pub staged: Vec<Staged>,
+    pub store: PathBuf,
+    /// The messages that go once their files are there.
+    pub waits: HashMap<MessageTo, Wait>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
     /// Goes up when the card of a question gets answers that were not filled in on it.
@@ -187,6 +193,7 @@ impl State {
     /// Something is gone for good: drop what is typed for it, and close its chat.
     fn forget(&mut self, gone: impl Fn(&MessageTo) -> bool) {
         self.unsent.retain(|to, _| !gone(to));
+        self.waits.retain(|to, _| !gone(to));
         if self.open.as_ref().is_some_and(gone) {
             self.close();
         }

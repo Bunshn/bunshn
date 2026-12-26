@@ -45,6 +45,11 @@ pub trait ProviderAdapter {
     /// turn starts a new one.
     async fn end_session(&self, thread_id: &ThreadId);
 
+    /// Take the idle thread's session along to `ctx.cwd` from `ctx.session_dir`. A harness that
+    /// cannot follow starts a new one, which gets the conversation (`Store::lost_session`). On an
+    /// error it is where it was, and the next turn tries again.
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()>;
+
     /// Stop the agents nobody has used since `before` (Unix ms); each holds hundreds of MB.
     /// The next turn resumes them.
     async fn end_unused(&self, before: i64);

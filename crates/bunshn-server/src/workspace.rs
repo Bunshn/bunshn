@@ -381,9 +381,13 @@ impl Core {
                 self.terminals.close(&thread_id);
                 self.lsp.close_root(Path::new(&path)).await;
                 self.end_session(&thread_id).await;
+                // While the old folder is still there.
+                let followed = self.move_session(&thread_id).await;
                 let id = thread_id.clone();
                 let res = self
-                    .blocking_ok(move |store| remove_worktree(store, &id, delete_branch, force))
+                    .blocking_ok(move |store| {
+                        remove_worktree(store, &id, delete_branch, force, followed)
+                    })
                     .await;
                 lock(&self.store).release(&thread_id);
                 res
@@ -655,7 +659,8 @@ fn create_worktree(
     let (path, branch) =
         git::add_worktree(&project, &root, &prefix, &ctx.thread.title, base).map_err(git_err)?;
     let path_str = path.to_string_lossy();
-    let moved = lock(store).set_workspace(thread_id, Some((path_str.as_ref(), branch.as_str())));
+    let moved =
+        lock(store).set_workspace(thread_id, Some((path_str.as_ref(), branch.as_str())), false);
     let thread: Thread = match moved {
         Ok(t) => t,
         Err(e) => {
@@ -819,6 +824,7 @@ fn remove_worktree(
     thread_id: &ThreadId,
     delete_branch: bool,
     force: bool,
+    followed: bool,
 ) -> Result<Response, ProtoError> {
     let ctx = ctx(store, thread_id)?;
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
@@ -832,7 +838,7 @@ fn remove_worktree(
         force,
     )
     .map_err(git_err)?;
-    lock(store).set_workspace(thread_id, None)?;
+    lock(store).set_workspace(thread_id, None, followed)?;
     let _ = refresh(store, thread_id);
     match kept {
         None => Ok(Response::Ok),
