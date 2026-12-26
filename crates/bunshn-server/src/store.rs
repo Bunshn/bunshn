@@ -3541,6 +3541,12 @@ impl Store {
         Some(launch.spec(&self.data_dir, token))
     }
 
+    /// The MCP servers whose tools come with Bunshn's.
+    pub fn shared_servers(&self) -> Vec<String> {
+        let mcp = self.mcp.as_ref();
+        mcp.map_or_else(Vec::new, |m| crate::shared::names(&m.defs))
+    }
+
     /// The keys of shared tools, which no agent may see.
     pub fn shared_secrets(&self) -> Vec<String> {
         let mcp = self.mcp.as_ref();

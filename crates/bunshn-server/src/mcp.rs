@@ -100,6 +100,16 @@ pub fn is_free_tool(tool: &str) -> bool {
     FREE_TOOLS.contains(&tool) || tool.contains("__")
 }
 
+/// The tool of Bunshn's that a harness's call `name` is. Where a harness joins server and tool with
+/// one `_`, `mcp_bunshn_x_a__b` can also be the tool `a__b` of another server named `bunshn_x`: it
+/// is Bunshn's only if the server it names is one of `shared`, those whose tools come with Bunshn's.
+pub fn own_call<'a>(name: &'a str, shared: &[String]) -> Option<&'a str> {
+    bunshn_client::words::own_tool(name).filter(|tool| {
+        tool.split_once("__")
+            .is_none_or(|(server, _)| shared.iter().any(|s| s == server))
+    })
+}
+
 const WAIT_DEFAULT: u64 = 50;
 const WAIT_MAX: u64 = 600;
 /// Characters of a message `wait_thread` and a page of `read_thread` return.
@@ -2223,6 +2233,21 @@ mod side_tests {
         "remove_mcp_server",
         "remove_project",
     ];
+
+    #[test]
+    fn a_tool_of_another_server_is_not_bunshns() {
+        let shared = ["web".to_owned()];
+        let free = |name: &str| own_call(name, &shared).is_some_and(is_free_tool);
+        for prefix in ["mcp_bunshn_", "bunshn_", "bunshn__", "mcp__bunshn__"] {
+            assert!(free(&format!("{prefix}list_threads")), "{prefix}");
+            assert!(free(&format!("{prefix}web__add")), "{prefix}");
+            assert!(!free(&format!("{prefix}spawn_thread")), "{prefix}");
+            // The tool `a__b` of a server named `bunshn_x`.
+            assert!(!free(&format!("{prefix}x_a__b")), "{prefix}");
+            assert!(!free(&format!("{prefix}x_web__add")), "{prefix}");
+        }
+        assert!(!free("mcp_other_list_threads"));
+    }
 
     #[test]
     fn every_free_tool_is_decided_on_for_side_chats() {

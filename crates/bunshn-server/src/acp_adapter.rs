@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 };
 
-use bunshn_client::words::{own_tool, used_tool};
+use bunshn_client::words::used_tool;
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
@@ -59,9 +59,11 @@ pub struct AcpSpec {
     pub modes_are_agents: bool,
     /// Whether a concurrent `session/prompt` steers the running turn instead of needing a stop.
     pub steers: bool,
-    /// The `rawInput` field holding the shell command that this agent actually runs (checked in
-    /// Auto mode so extra fields cannot spoof a read-only command).
+    /// The `rawInput` field with the shell command that this agent runs: in Auto only this one
+    /// tells whether a command just reads.
     pub command_key: &'static str,
+    /// The only tool whose `command_key` is a command, if the agent's name for it is known.
+    pub command_tool: Option<&'static str>,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
@@ -943,6 +945,7 @@ impl AcpAdapter {
             })
             .collect();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let shared = lock(&self.0.store).shared_servers();
         let mut st = s.state();
         if !st.tools.contains_key(&call_id) {
             st.tools.insert(
@@ -960,12 +963,10 @@ impl AcpAdapter {
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
-        let bunshn = own_tool(&tool.name);
-        // Grok and Antigravity have a reviewer for Auto; OpenCode has none. Check only the
-        // command field that this agent actually runs so extra fields cannot spoof a read-only
-        // command.
-        let reads = st.mode == PermissionMode::Auto
-            && is_read_only_command(&tool.input, self.0.spec.command_key);
+        let bunshn = crate::mcp::own_call(&tool.name, &shared);
+        // Grok and Antigravity have a reviewer for Auto; OpenCode has none.
+        let reads =
+            st.mode == PermissionMode::Auto && reads_only(&self.0.spec, &tool.name, &tool.input);
         let free = reads || bunshn.is_some_and(crate::mcp::is_free_tool);
         let mut input = tool.input.clone();
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
@@ -1247,9 +1248,11 @@ fn finish_tool(
     })
 }
 
-/// Whether `input[command_key]` holds a read-only shell command.
-fn is_read_only_command(input: &Value, command_key: &str) -> bool {
-    input[command_key].as_str().is_some_and(only_reads)
+/// Whether the call `tool` runs a command that only reads. Other fields and other tools, such as
+/// those of an MCP server, can say anything.
+fn reads_only(spec: &AcpSpec, tool: &str, input: &Value) -> bool {
+    spec.command_tool.is_none_or(|t| t == tool)
+        && input[spec.command_key].as_str().is_some_and(only_reads)
 }
 
 fn tool_output(u: &Value) -> String {
@@ -1648,19 +1651,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_checks_only_the_agents_command_field() {
-        let spoof_agy = json!({"command": "ls", "CommandLine": "rm -rf x"});
-        assert!(!is_read_only_command(&spoof_agy, "CommandLine"));
-        assert!(is_read_only_command(&spoof_agy, "command"));
-
-        let spoof_grok = json!({"CommandLine": "ls", "command": "rm -rf x"});
-        assert!(!is_read_only_command(&spoof_grok, "command"));
-        assert!(is_read_only_command(&spoof_grok, "CommandLine"));
-
-        assert!(is_read_only_command(
-            &json!({"CommandLine": "git status"}),
-            "CommandLine"
-        ));
+    fn auto_checks_only_the_command_the_agent_runs() {
+        let (agy, grok) = (crate::antigravity::spec(None), crate::grok::spec(None));
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert!(!reads_only(&agy, "run_command", &spoof));
+        assert!(reads_only(&grok, "run_terminal_command", &spoof));
+        let spoof = json!({"CommandLine": "ls", "command": "rm -rf x"});
+        assert!(reads_only(&agy, "run_command", &spoof));
+        assert!(!reads_only(&grok, "run_terminal_command", &spoof));
+        assert!(!reads_only(&agy, "run_command", &json!({"command": "ls"})));
+        // A tool of an MCP server with a field of that name.
+        let mcp = json!({"CommandLine": "ls"});
+        assert!(!reads_only(&agy, "mcp_other_run", &mcp));
     }
 
     #[test]

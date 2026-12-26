@@ -27,6 +27,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         modes_are_agents: false,
         steers: true,
         command_key: "CommandLine",
+        command_tool: Some("run_command"),
         after_open: |_| Vec::new(),
     }
 }

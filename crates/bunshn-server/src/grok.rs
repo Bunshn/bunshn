@@ -26,6 +26,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         modes_are_agents: true,
         steers: false,
         command_key: "command",
+        command_tool: None,
         after_open,
     }
 }
