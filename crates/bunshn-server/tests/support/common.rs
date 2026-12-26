@@ -43,6 +43,25 @@ pub fn forgets(cwd: &str) -> bool {
     Path::new(cwd).join("fake-forget").exists()
 }
 
+/// A file that a fake keeps for all worktrees of the repository it runs in, as the real ones do in
+/// the user's home.
+#[allow(dead_code)]
+pub fn shared(name: &str) -> PathBuf {
+    let main = fs::read_to_string(".git").ok().and_then(|link| {
+        let dir = PathBuf::from(link.strip_prefix("gitdir: ")?.trim());
+        Some(dir.ancestors().nth(3)?.to_owned())
+    });
+    main.unwrap_or_default().join(name)
+}
+
+/// The folder of session `id` in the `shared` file at `path`: the latest `id<tab>folder` line.
+#[allow(dead_code)]
+pub fn session_dir(path: &Path, id: &str) -> Option<String> {
+    let known = fs::read_to_string(path).unwrap_or_default();
+    let of = |l: &str| l.split_once('\t').filter(|l| l.0 == id).map(|l| l.1.into());
+    known.lines().rev().find_map(of)
+}
+
 /// Stay for ever, and say so in the log for as long as this process lives.
 pub fn hang(log: &str) -> ! {
     loop {

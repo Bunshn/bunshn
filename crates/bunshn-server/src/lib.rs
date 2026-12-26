@@ -22,6 +22,7 @@ mod http;
 mod identity;
 mod job;
 mod limits;
+mod lookup;
 mod lsp;
 pub mod mcp;
 mod oauth;
@@ -311,7 +312,12 @@ impl Core {
         let command = text.starts_with('/');
         ctx.asked = text.clone();
         let text = match &ctx.rewind_note {
-            Some(note) if !compact => format!("{note}\n\n{text}"),
+            // It waits for a prompt that can carry it.
+            Some(note) if command => {
+                lock(&self.store).keep_rewind_note(&thread_id, Some(note));
+                text
+            }
+            Some(note) => format!("{note}\n\n{text}"),
             _ => text,
         };
         // Every prompt but a compact or a slash command carries the delegate rule and the
@@ -1321,6 +1327,27 @@ impl Core {
         self.opencode.end_session(id).await;
         self.codex.end_session(id).await;
         self.grok.end_session(id).await;
+    }
+
+    /// Take the thread's session, if it has one, along to the project's own folder, where the
+    /// thread is about to go. False when that has to wait for the next turn.
+    async fn move_session(&self, id: &bunshn_protocol::ThreadId) -> bool {
+        let Ok(mut ctx) = lock(&self.store).ctx(id) else {
+            return false;
+        };
+        if ctx.session_id.is_none() {
+            return false;
+        }
+        ctx.cwd = ctx.project_path.clone();
+        let moved = match ctx.thread.provider {
+            Provider::ClaudeCode => self.claude.move_session(&ctx).await,
+            Provider::OpenCode => self.opencode.move_session(&ctx).await,
+            Provider::Codex => self.codex.move_session(&ctx).await,
+            Provider::Grok => self.grok.move_session(&ctx).await,
+        };
+        moved
+            .inspect_err(|e| eprintln!("moving a session: {e:#}"))
+            .is_ok()
     }
 
     /// See `ProviderAdapter::end_unused`.
