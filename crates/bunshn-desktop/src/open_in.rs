@@ -539,7 +539,7 @@ type Act = Box<dyn Fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>)>;
 struct Entry {
     lead: Lead,
     label: SharedString,
-    key: Option<&'static str>,
+    key: Option<String>,
     off: bool,
     act: Act,
 }
@@ -566,8 +566,8 @@ impl Entry {
         }
     }
 
-    fn key(mut self, cmd: Cmd) -> Self {
-        self.key = hint(cmd);
+    fn key(mut self, cmd: Cmd, cx: &App) -> Self {
+        self.key = hint(cmd, cx);
         self
     }
 
@@ -604,7 +604,7 @@ impl Entry {
                 .when(off, |d| d.opacity(0.5))
                 .child(lead)
                 .child(div().flex_1().child(label.clone()))
-                .when_some(key, |d, key| {
+                .when_some(key.clone(), |d, key| {
                     d.child(
                         div()
                             .pl(px(16.))
@@ -713,7 +713,7 @@ impl BunshnApp {
             )],
         };
         if !self.on_this_computer() {
-            let mut there = self.elsewhere(place);
+            let mut there = self.elsewhere(place, cx);
             there.entries.extend(last.entries);
             let machine = Some((self.current_env().cfg.name.clone(), base));
             return self.show_menu(at, on, vec![first, there], machine, window, cx);
@@ -730,7 +730,7 @@ impl BunshnApp {
                     return;
                 }
                 let sections = match target {
-                    Some(t) => vec![first, app.programs(t), last],
+                    Some(t) => vec![first, app.programs(t, cx), last],
                     None => vec![first, last],
                 };
                 app.show_menu(at, on, sections, None, window, cx)
@@ -739,7 +739,7 @@ impl BunshnApp {
     }
 
     /// Bunshn's own viewer and terminal, for files on another machine.
-    fn elsewhere(&self, place: Place) -> Section {
+    fn elsewhere(&self, place: Place, cx: &App) -> Section {
         let show = Entry::new(
             Lead::Icon("folder-tree"),
             "Show in Files",
@@ -752,7 +752,10 @@ impl BunshnApp {
         );
         Section {
             title: None,
-            entries: vec![show.key(Cmd::OpenEditor), shell.key(Cmd::ToggleTerminal)],
+            entries: vec![
+                show.key(Cmd::OpenEditor, cx),
+                shell.key(Cmd::ToggleTerminal, cx),
+            ],
         }
     }
 
@@ -767,7 +770,7 @@ impl BunshnApp {
     }
 
     /// The programs that can open `t`.
-    fn programs(&self, t: Target) -> Section {
+    fn programs(&self, t: Target, cx: &App) -> Section {
         let name = t.path.file_name().unwrap_or(t.path.as_os_str());
         let name = name.to_string_lossy();
         let title = match t.at {
@@ -788,7 +791,7 @@ impl BunshnApp {
             .map(|(ix, p)| {
                 let e = start(Lead::Letter(ix), p.name.clone(), How::Editor(p.clone()));
                 if Some(ix) == used {
-                    e.key(Cmd::OpenEditor)
+                    e.key(Cmd::OpenEditor, cx)
                 } else {
                     e
                 }
@@ -1434,7 +1437,7 @@ mod tests {
                 file: true,
                 at: Some((20, 1)),
             };
-            let s = app.programs(t);
+            let s = app.programs(t, cx);
             assert_eq!(s.title.as_deref(), Some("Open settings.rs at line 20 in"));
             let at = point(px(300.), px(60.));
             app.show_menu(at, Some((0, 0, 0)), vec![s], None, window, cx);

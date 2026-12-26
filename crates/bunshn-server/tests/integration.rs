@@ -14283,7 +14283,7 @@ async fn plan_limits_of_each_harness() {
         let l = plan_limits(&mut rig, provider, true).await;
         asked += 1;
         assert!(
-            matches!(&l.state, LimitState::Unknown(why) if !why.is_empty()),
+            matches!(&l.state, LimitState::Unknown(why) if !why.is_empty() && !why.contains('@')),
             "{l:?}"
         );
         std::fs::remove_file(there.join("usage.json")).unwrap();
@@ -14529,6 +14529,18 @@ async fn always_goes_on_after_a_reset_within_a_day() {
     rig.wait_event(|e| matches!(e, Event::AutoResumeChanged { on: true }))
         .await;
     assert!(next_stop(&mut rig, &id).await.unwrap().resume_at.is_some());
+
+    // Turned on again, it leaves alone what the user cancelled.
+    let cancel = Request::CancelResume {
+        thread_id: id.clone(),
+    };
+    rig.call(cancel).await;
+    assert_eq!(next_stop(&mut rig, &id).await.unwrap().resume_at, None);
+    rig.call(always(false)).await;
+    rig.call(always(true)).await;
+    let (_, _, w) = connect(server.pairing(), None).await.unwrap();
+    let stops = w.snapshot.unwrap().limited;
+    assert_eq!((stops.len(), stops[0].resume_at), (1, None));
 
     let later = new_thread(&mut rig, "later").await;
     send(&mut rig, &later, "[text]").await;
@@ -14816,12 +14828,72 @@ async fn sending_on_ends_a_planned_wait_but_resets_no_thread_below() {
     server.shutdown().await;
 }
 
-/// "Use another harness": the thread itself goes on there.
+/// Grok's account takes its time to say that a limit failed the turn. The user wrote meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_answer_does_not_stop_a_thread_that_moved_on() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(limits_config(&data)).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "grok-build").await;
+    let id = rig.thread.clone();
+    let hold = dir.join("hold-billing");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("[limit]").await;
+    assert!(!completed(&rig.wait_idle_after_turn().await).0);
+    rig.prompt("[text]").await;
+    assert!(completed(&rig.wait_idle_after_turn().await).0);
+    std::fs::remove_file(&hold).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.settle().await;
+    let stopped = |e: &Event| matches!(e, Event::LimitStopChanged { .. });
+    assert_eq!(rig.count(stopped), 0);
+    // It is one when nothing happened since.
+    rig.prompt("[limit]").await;
+    assert!(next_stop(&mut rig, &id).await.is_some());
+    server.shutdown().await;
+}
+
+/// A plan whose time comes while Codex waits for an answer leaves the question open.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_on_does_not_close_a_question() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(limits_config(&data)).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let id = rig.thread.clone();
+    rig.prompt("[ask]").await;
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "INSERT INTO limit_stops(thread_id, name, resume_at, held, tries, open, at)
+         VALUES (?1, '5-hour', ?2, 0, 0, 1, 0)",
+        rusqlite::params![id.0, chrono::Utc::now().timestamp_millis()],
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(rig.timeline().await.approvals.len(), 1);
+    assert_eq!(resumed(&mut rig, &id).await, 0);
+    server.shutdown().await;
+}
+
+/// "Use another harness": the thread itself goes on there, with what it may do.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_harness_goes_on_with_a_limited_thread() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let (server, mut rig) = limits_rig(&data, &dir).await;
     let id = rig.thread.clone();
+    rig.call(Request::SetThreadOptions {
+        thread_id: id.clone(),
+        model: None,
+        permission_mode: PermissionMode::Plan,
+    })
+    .await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: id.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Off),
+    })
+    .await;
     limited(&dir, 3600);
     rig.prompt("[text] first").await;
     next_stop(&mut rig, &id).await.unwrap();
@@ -14832,7 +14904,15 @@ async fn another_harness_goes_on_with_a_limited_thread() {
     .await;
     assert_eq!(next_stop(&mut rig, &id).await, None);
     turn_of(&mut rig, &id).await;
-    assert_eq!(rig.snapshot_thread(&id).await.provider, Provider::Codex);
+    let t = rig.snapshot_thread(&id).await;
+    assert_eq!(t.provider, Provider::Codex);
+    assert_eq!(
+        (t.permission_mode, t.agent_access),
+        (
+            PermissionMode::Plan,
+            Some(bunshn_protocol::AgentAccess::Off)
+        )
+    );
     assert_eq!(resumed(&mut rig, &id).await, 1);
     server.shutdown().await;
 }

@@ -459,7 +459,7 @@ impl Core {
             eprintln!("automation: holding the queue: {}", e.message);
         }
         if !ok && error.as_deref() != Some("interrupted") {
-            self.limit_facts(thread_id).await;
+            self.limit_facts(thread_id, turn_id).await;
             let mut st = lock(&self.store);
             if st.limit_stop(thread_id).is_some() {
                 // It goes on by itself: whoever waits for it hears of the turn that finishes.

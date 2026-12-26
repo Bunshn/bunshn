@@ -125,6 +125,7 @@ impl BunshnApp {
             } else {
                 div()
                     .id("thread-title")
+                    .debug_selector(|| "thread-title".into())
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -398,6 +399,38 @@ pub fn ellipsize_middle(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::ellipsize_middle;
+    use crate::drawn;
+    use gpui_kit::{TestAppContext, px, size};
+
+    /// As a window gets narrow, the branch in the header is cut before the title is.
+    #[gpui_kit::test]
+    fn the_branch_gets_shorter_before_the_title(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "main"));
+            let mut t = drawn::working(1);
+            t.title = "Tidy up the parser".into();
+            t.branch = Some("feature/a-branch-with-a-rather-long-name".into());
+            app.selected = Some(t.id.clone());
+            app.threads = vec![t];
+            cx.notify();
+        });
+        let mut widths = |w: f32| {
+            cx.simulate_resize(size(px(w), px(700.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            ["thread-title", "branch-label-top-name"]
+                .map(|name| cx.debug_bounds(name).unwrap().size.width)
+        };
+        let [title, branch] = widths(1600.);
+        let narrow = (6..16)
+            .rev()
+            .map(|n| widths(n as f32 * 100.))
+            .find(|w| w[1] < branch - px(40.))
+            .expect("the branch gets shorter");
+        assert_eq!(narrow[0], title);
+    }
 
     #[core::prelude::v1::test]
     fn middle_ellipsis_keeps_ends() {

@@ -22,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::keymap::{Cmd, hint};
+use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
 use crate::settings::{Density, Group, InboxMode, SubThreads};
@@ -802,9 +802,10 @@ impl BunshnApp {
             .ghost()
             // Clear of the macOS traffic lights.
             .ml(px(crate::chrome::reserved_left()))
-            .tooltip(format!(
-                "{verb} sidebar ({})",
-                hint(Cmd::ToggleSidebar).unwrap_or("")
+            .tooltip(with_hint(
+                &format!("{verb} sidebar"),
+                Cmd::ToggleSidebar,
+                cx,
             ))
             .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::ToggleSidebar, window, cx)))
     }
@@ -898,7 +899,7 @@ impl BunshnApp {
                 )
                 .child(label)
                 .child(div().flex_1())
-                .when_some(cmd.and_then(hint), |d, h| {
+                .when_some(cmd.and_then(|c| hint(c, cx)), |d, h| {
                     d.child(
                         div()
                             .text_size(px(crate::theme::text::XS))
@@ -1037,7 +1038,7 @@ impl BunshnApp {
                     .icon(icon("settings"))
                     .ghost()
                     .small()
-                    .tooltip(format!("Settings ({})", hint(Cmd::Settings).unwrap_or("")))
+                    .tooltip(with_hint("Settings", Cmd::Settings, cx))
                     .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Settings, window, cx))),
             );
         div()

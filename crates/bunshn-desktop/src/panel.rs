@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::chrome;
-use crate::keymap::{Cmd, hint};
+use crate::keymap::{Cmd, hint, with_hint};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -206,10 +206,14 @@ impl BunshnApp {
             .icon(icon("panel-right"))
             .ghost()
             .selected(open)
-            .tooltip(format!(
-                "{} tool panel ({})",
-                if open { "Hide" } else { "Show" },
-                hint(Cmd::ToggleDetails).unwrap_or("")
+            .tooltip(with_hint(
+                if open {
+                    "Hide tool panel"
+                } else {
+                    "Show tool panel"
+                },
+                Cmd::ToggleDetails,
+                cx,
             ))
             .on_click(cx.listener(|app, _, window, cx| {
                 app.settings.panel_max = false;
@@ -383,7 +387,7 @@ impl BunshnApp {
                     if t == PanelTab::Preview {
                         continue;
                     }
-                    let label = match (t, hint(Cmd::ToggleDiff)) {
+                    let label = match (t, hint(Cmd::ToggleDiff, cx)) {
                         (PanelTab::Diff, Some(k)) => format!("Diff  {k}"),
                         _ => t.label().to_owned(),
                     };
@@ -402,7 +406,7 @@ impl BunshnApp {
                     .item(
                         PopupMenuItem::new(format!(
                             "Terminal  {}",
-                            hint(Cmd::ToggleTerminal).unwrap_or("")
+                            hint(Cmd::ToggleTerminal, cx).unwrap_or_default()
                         ))
                         .icon(icon("terminal"))
                         .checked(term)
