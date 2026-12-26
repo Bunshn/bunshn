@@ -102,9 +102,18 @@ class AppUpdate(private val app: App) {
         rest()
     }
 
-    private fun apkFile(offer: Offer) = File(dir, "${offer.version}.apk")
+    // By digest too: a release whose file was swapped must not go on from the old one's bytes.
+    private fun name(offer: Offer) = "${offer.version}-${offer.sha256.take(16)}"
 
-    private fun partFile(offer: Offer) = File(dir, "${offer.version}.part")
+    private fun apkFile(offer: Offer) = File(dir, "${name(offer)}.apk")
+
+    private fun partFile(offer: Offer) = File(dir, "${name(offer)}.part")
+
+    /** Digests of downloads that were no good: not fetched again. */
+    private fun refused(): Set<String> = store.getStringSet("refused", null).orEmpty()
+
+    private fun refuse(offer: Offer) =
+        store.edit().putStringSet("refused", refused() + offer.sha256).apply()
 
     private fun keepOnly(offer: Offer?) {
         dir.listFiles()?.filter { offer == null || it != apkFile(offer) && it != partFile(offer) }?.forEach { it.delete() }
@@ -114,7 +123,7 @@ class AppUpdate(private val app: App) {
     private fun rest() {
         val its = offer
         step = when {
-            its == null -> Step.IDLE
+            its == null || its.sha256 in refused() -> Step.IDLE
             apkFile(its).exists() -> Step.READY
             else -> Step.AVAILABLE
         }
@@ -196,7 +205,7 @@ class AppUpdate(private val app: App) {
 
     fun retry() {
         val its = offer
-        if (its == null) check() else if (apkFile(its).exists()) install() else download()
+        if (its == null || its.sha256 in refused()) check() else if (apkFile(its).exists()) install() else download()
     }
 
     fun download() {
@@ -247,7 +256,7 @@ class AppUpdate(private val app: App) {
                 val bytes = input.readNBytesUpTo(4 shl 20)
                 String(bytes)
             }
-            val found = updateFind(installed, text, feed)
+            val found = updateFind(installed, text, feed, refused().toList())
             val its = found.offer
             if (its != null && best.let { it == null || updateFollows(its.version, it.version) }) best = its
             if (!found.more) break
@@ -262,6 +271,7 @@ class AppUpdate(private val app: App) {
         val size = offer.size.toLong()
         if (part.length() >= size) part.delete()
         var have = part.length()
+        val whole = have == 0L
         try {
             val connection = open(offer.url, have)
             when (connection.responseCode) {
@@ -286,7 +296,10 @@ class AppUpdate(private val app: App) {
             return "The download was cut off"
         }
         if (have < size) return "The download was cut off"
-        val wrong = updateCheckFile(part.path, offer) ?: checkApk(part, offer)
+        val damaged = updateCheckFile(part.path, offer)
+        val wrong = damaged ?: checkApk(part, offer)
+        // A download that was taken up again may be damaged here; try that one once more.
+        if (wrong != null && (damaged == null || whole)) refuse(offer)
         if (wrong != null) part.delete() else if (!part.renameTo(apkFile(offer))) return "The download cannot be kept"
         return wrong
     }
@@ -311,7 +324,10 @@ class AppUpdate(private val app: App) {
 
     /** What must not be lost to a restart that nobody asked for. */
     private fun held() = app.dictation.listening || app.dictation.writing || app.speaking > 0 || app.sent ||
-        app.answering.isNotEmpty() || app.core.holdsText()
+        app.holds > 0 || app.prefs.readAloud && app.core.atWork() || answering() || app.core.holdsText()
+
+    /** An answer begun on a card that is still there. */
+    private fun answering() = app.answering.isNotEmpty() && app.core.asking().any { it in app.answering }
 
     /** Any window of ours in front, a page included. */
     private fun onScreen() = app.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
@@ -358,7 +374,7 @@ class AppUpdate(private val app: App) {
             try {
                 wrong = withContext(Dispatchers.IO) {
                     val file = apkFile(its)
-                    updateCheckFile(file.path, its) ?: checkApk(file, its) ?: run {
+                    updateCheckFile(file.path, its) ?: checkApk(file, its)?.also { refuse(its) } ?: run {
                         installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
                         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                         params.setAppPackageName(app.packageName)

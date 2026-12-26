@@ -258,6 +258,7 @@ fun Rename(old: String, onClose: () -> Unit, empty: Boolean = false, onRename: (
     var title by remember { mutableStateOf(old) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
+    Holds(true)
     AlertDialog(
         onClose,
         text = { Field(title, { title = it }, "", Modifier.fillMaxWidth().focusRequester(focus)) },

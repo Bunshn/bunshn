@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -546,6 +547,8 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
 @Composable
 private fun Keys(app: App, ask: Ask, online: Boolean) {
     var typed by remember(ask.id) { mutableStateOf(ask.keys.map { "" }) }
+    // What is typed here goes with the card, also when it is only scrolled away.
+    DisposableEffect(ask.id) { onDispose { app.answering -= ask.id } }
     ask.keys.forEachIndexed { at, name ->
         Field(
             typed[at], {
@@ -625,6 +628,7 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
             val pick = { _: Boolean ->
                 val others = if (question.multi) its - option.label else emptyList()
                 picked = picked.with(at, if (on) others else others + option.label)
+                app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
             }
             Row(
                 Modifier.fillMaxWidth().toggleable(on, role = if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
@@ -642,7 +646,7 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
             Field(
                 typed[at], {
                     typed = typed.with(at, it)
-                    app.typing(ask.id, typed.any { text -> text.isNotBlank() })
+                    app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
                 }, if (question.options.isEmpty()) "Answer" else "Other",
                 Modifier.fillMaxWidth(),
             )

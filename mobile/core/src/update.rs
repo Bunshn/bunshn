@@ -12,8 +12,8 @@ const API: &str = "https://api.github.com/repos/Bunshn/bunshn";
 const DOWNLOADS: &str = "https://github.com/Bunshn/bunshn/releases/download/";
 /// Releases asked for at a time, GitHub's most.
 const PAGE: usize = 100;
-/// More than any APK of this app.
-const MAX_SIZE: u64 = 200 << 20;
+/// Well over the APK of this app, which is some 9 MB.
+const MAX_SIZE: u64 = 32 << 20;
 
 /// A version to go to, and its APK.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -81,12 +81,14 @@ pub fn update_follows(version: String, installed: String) -> bool {
     pair.is_some_and(|(v, current)| v.follows(current))
 }
 
-/// The phone app to go to in one page of GitHub's list of releases.
+/// The phone app to go to in one page of GitHub's list of releases: the newest that has an APK
+/// worth downloading. `refused`: digests of downloads that were no good.
 #[uniffi::export]
 pub fn update_find(
     installed: String,
     page: String,
     feed: Option<String>,
+    refused: Vec<String>,
 ) -> Result<Found, CoreError> {
     let current = Version::parse(&installed).ok_or_else(|| failed("This build has no version"))?;
     let list: Vec<serde_json::Value> = serde_json::from_str(&page)
@@ -95,48 +97,40 @@ pub fn update_find(
         let tag = r["tag_name"].as_str()?.strip_prefix("mobile-v")?;
         (r["draft"].as_bool() != Some(true)).then(|| tag.to_owned())
     };
-    let versions: Vec<String> = list.iter().filter_map(phone).collect();
+    let mut versions: Vec<String> = list.iter().filter_map(phone).collect();
     let more = list.len() >= PAGE;
-    let Some(version) = current.newest(versions.iter().map(String::as_str)) else {
-        return Ok(Found { offer: None, more });
-    };
-    let version = version.to_string();
-    let release = list.iter().find(|r| phone(r).as_deref() == Some(&version));
-    let name = format!("bunshn-mobile-{version}-arm64.apk");
-    let asset = release
-        .and_then(|r| {
-            r["assets"]
-                .as_array()?
-                .iter()
-                .find(|a| a["name"] == name.as_str())
-        })
-        .ok_or_else(|| failed(format!("{version} has no app to download")))?;
-    let url = asset["browser_download_url"].as_str().unwrap_or_default();
-    let trusted = match &feed {
-        Some(f) => url.starts_with(&format!("{f}/")),
-        None => url.starts_with(DOWNLOADS),
-    };
-    let sha256 = asset["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"));
-    let size = asset["size"].as_u64().unwrap_or_default();
-    let (Some(sha256), true) = (sha256, trusted) else {
-        return Err(failed(format!(
-            "GitHub does not say enough about {version}"
-        )));
-    };
-    if size == 0 || size > MAX_SIZE {
-        return Err(failed(format!("{version} has an unlikely size")));
-    }
-    Ok(Found {
-        offer: Some(Offer {
+    // The APK of a release, if it has one that could be installed.
+    let usable = |version: &str| {
+        let release = list.iter().find(|r| phone(r).as_deref() == Some(version))?;
+        let name = format!("bunshn-mobile-{version}-arm64.apk");
+        let assets = release["assets"].as_array()?;
+        let asset = assets.iter().find(|a| a["name"] == name.as_str())?;
+        let url = asset["browser_download_url"].as_str()?;
+        let trusted = match &feed {
+            Some(f) => url.starts_with(&format!("{f}/")),
+            None => url.starts_with(DOWNLOADS),
+        };
+        let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+        let sha256 = sha256.to_ascii_lowercase();
+        let size = asset["size"].as_u64()?;
+        let good = trusted && size > 0 && size <= MAX_SIZE && !refused.contains(&sha256);
+        good.then(|| Offer {
+            version: version.to_owned(),
             url: url.to_owned(),
-            sha256: sha256.to_ascii_lowercase(),
+            sha256,
             size,
-            version,
-        }),
-        more,
-    })
+        })
+    };
+    // The newest first; one without such an APK makes way for the next that is still newer.
+    while let Some(newest) = current.newest(versions.iter().map(String::as_str)) {
+        let newest = newest.to_string();
+        if let Some(offer) = usable(&newest) {
+            let offer = Some(offer);
+            return Ok(Found { offer, more });
+        }
+        versions.retain(|v| *v != newest);
+    }
+    Ok(Found { offer: None, more })
 }
 
 /// Why the file at `path` is not the download `offer` names; nothing when it is.
@@ -210,7 +204,8 @@ mod tests {
     }
 
     fn find(installed: &str, releases: &[String]) -> Result<Found, CoreError> {
-        update_find(installed.into(), format!("[{}]", releases.join(",")), None)
+        let page = format!("[{}]", releases.join(","));
+        update_find(installed.into(), page, None, vec!["bad".into()])
     }
 
     #[test]
@@ -228,10 +223,23 @@ mod tests {
             ("0.2.0-dev.30", "ab")
         );
         assert_eq!(find("0.3.0", &list).unwrap().offer, None);
-        let elsewhere = release("mobile-v0.4.0", "https://example.com/a.apk", "sha256:ab");
-        assert!(find("0.3.0", &[elsewhere]).is_err());
-        let unsummed = release("mobile-v0.4.0", &format!("{DOWNLOADS}a.apk"), "");
-        assert!(find("0.3.0", &[unsummed]).is_err());
+    }
+
+    #[test]
+    fn a_release_without_a_usable_apk_makes_way_for_an_older_one() {
+        let url = format!("{DOWNLOADS}a.apk");
+        let list = [
+            r#"{"tag_name":"mobile-v0.6.0","assets":[]}"#.to_owned(),
+            release("mobile-v0.5.0", "https://example.com/a.apk", "sha256:ab"),
+            release("mobile-v0.4.0", &url, ""),
+            release("mobile-v0.3.0", &url, "sha256:BAD"),
+            release("mobile-v0.2.0", &url, "sha256:ab").replace("\"size\":3", "\"size\":99000000"),
+            release("mobile-v0.1.1", &url, "sha256:ab"),
+        ];
+        let offer = find("0.1.0", &list).unwrap().offer.unwrap();
+        assert_eq!(offer.version, "0.1.1");
+        // None that is still newer than the app.
+        assert_eq!(find("0.1.1", &list).unwrap().offer, None);
     }
 
     #[test]

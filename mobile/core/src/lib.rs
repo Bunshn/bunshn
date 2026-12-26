@@ -258,6 +258,8 @@ enum Pending {
     Earlier(ThreadId, i64),
     Turns(ThreadId),
     Sent(Unsent),
+    /// An answer to an agent, until the server has it.
+    Answer,
     /// Out of the queue, to go back into its box.
     Unqueued(Unsent),
     /// What there is to choose from. If it fails, there is less.
@@ -384,7 +386,7 @@ impl Inner {
             Some(log.asks.remove(at))
         };
         if let Some(a) = self.state.logs.values_mut().find_map(asks) {
-            self.request(req(id, a), Pending::Other);
+            self.request(req(id, a), Pending::Answer);
         }
     }
 
@@ -1422,11 +1424,26 @@ impl Core {
         lock(&self.inner).save();
     }
 
+    /// What agents ask that the screen has a card for.
+    pub fn asking(&self) -> Vec<String> {
+        let me = lock(&self.inner);
+        let asks = me.state.logs.values().flat_map(|log| &log.asks);
+        asks.map(|a| a.approval_id.0.clone()).collect()
+    }
+
+    /// Whether the open thread's agent has not ended its turn.
+    pub fn at_work(&self) -> bool {
+        let me = lock(&self.inner);
+        let open = me.state.open_thread();
+        open.is_some_and(|t| t.status != ThreadStatus::Idle)
+    }
+
     /// Whether something typed would be lost if the app stopped now. Saves what it can first.
     pub fn holds_text(&self) -> bool {
         let mut me = lock(&self.inner);
         me.save();
-        let on_way = |p: &Pending| matches!(p, Pending::Sent(_) | Pending::Unqueued(_));
+        let on_way =
+            |p: &Pending| matches!(p, Pending::Sent(_) | Pending::Answer | Pending::Unqueued(_));
         me.pending.values().any(on_way) || me.state.only_here()
     }
 
@@ -2747,17 +2764,42 @@ mod tests {
         assert_eq!(phone.ask(), ask);
         phone.hear(NetMsg::Online(None, vec![]));
         phone.asked();
+        assert_eq!(phone.core.asking(), ["ap"]);
+        assert!(!phone.core.holds_text());
         phone.core.answer("ap".into(), Answer::Always);
+        // Its card is gone, and the answer is held until the server has it.
+        assert!(phone.core.asking().is_empty());
+        assert!(phone.core.holds_text());
         let always = Request::AnswerApproval {
             approval_id: ApprovalId("ap".into()),
             decision: ApprovalDecision::AllowAlways,
             message: None,
         };
-        assert_eq!(phone.asked().0, [always]);
+        let (sent, id) = phone.asked();
+        assert_eq!(sent, [always]);
+        phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert!(!phone.core.holds_text());
         // It goes at once, so a second tap finds nothing to answer.
         assert_eq!(phone.card().ask, None);
         phone.core.answer("ap".into(), Answer::Always);
         assert!(phone.asked().0.is_empty());
+    }
+
+    #[test]
+    fn an_agent_is_at_work_until_its_turn_ends() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        assert!(!phone.core.at_work());
+        for (status, at_work) in [
+            (ThreadStatus::Working, true),
+            (ThreadStatus::NeedsYou, true),
+            (ThreadStatus::Idle, false),
+        ] {
+            let mut t = thread("a", "p", 2);
+            t.status = status;
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+            assert_eq!(phone.core.at_work(), at_work);
+        }
     }
 
     #[test]

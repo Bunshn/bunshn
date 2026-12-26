@@ -166,6 +166,7 @@ private fun Root(app: App) {
 private fun PairScreen(app: App, version: Int) {
     var scanning by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
+    Holds(link.isNotBlank())
     val error = remember(version) { app.core.pairError() }
     val trying = remember(version) { app.core.trying() }
     val others = remember(version) { app.core.computers().isNotEmpty() }

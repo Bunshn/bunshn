@@ -33,8 +33,11 @@ class App : Application(), Listener {
     /** Replies being read aloud. */
     var speaking = 0
 
-    /** Cards with an answer typed and not sent. */
+    /** Cards with an answer typed or picked and not sent. */
     val answering = mutableSetOf<String>()
+
+    /** Dialogs and fields with something begun in them (`Holds`). */
+    var holds = 0
 
     /** Goes up whenever the core has something new to show. */
     val version = MutableStateFlow(0)
