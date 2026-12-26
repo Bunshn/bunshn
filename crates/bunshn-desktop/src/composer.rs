@@ -19,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::branchmenu::Place;
 use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
 
 /// A thread's agents as the server listed them, and the harness they belong to.
@@ -544,19 +545,7 @@ impl BunshnApp {
                 ))
             })
             .when_some(branch.filter(|_| !new_worktree), |d, b| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .min_w_0()
-                        .px(px(6.))
-                        .child(
-                            icon(crate::git::branch_glyph(view.worktree))
-                                .with_size(Size::Size(px(crate::theme::glyph::MD))),
-                        )
-                        .child(div().min_w_0().truncate().child(b)),
-                )
+                d.child(self.render_branch_label(Place::Composer, "git-branch", b, cx))
             });
         let card = div()
             .relative()
@@ -585,6 +574,7 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .gap(px(6.))
+            .children(self.render_stash_card(cx).filter(|_| !view.draft))
             .children(
                 self.selected
                     .as_ref()

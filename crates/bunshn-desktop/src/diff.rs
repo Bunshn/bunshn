@@ -37,6 +37,8 @@ pub struct DiffPanel {
     pub view: View,
     /// The branch picked for `View::Base`; `None` is the repository's default branch.
     pub base: Option<String>,
+    /// The one `View::Stash` shows.
+    pub stash: Option<String>,
     /// A turn picked by hand (or from the timeline); `None` follows the latest live turn.
     pub picked: Option<TurnId>,
     pub files: Vec<FileDiff>,
@@ -69,6 +71,8 @@ pub enum View {
     Thread,
     Uncommitted,
     Base,
+    /// `DiffPanel::stash`; only to look at.
+    Stash,
 }
 
 impl View {
@@ -145,6 +149,7 @@ impl DiffPanel {
         Self {
             view: View::Turn,
             base: None,
+            stash: None,
             picked: None,
             files: Vec::new(),
             scope: None,
@@ -388,6 +393,7 @@ impl BunshnApp {
                 .map(|t| DiffScope::Turn(t.turn_id.clone())),
             View::Uncommitted => Some(DiffScope::Uncommitted),
             View::Base => Some(DiffScope::Base(self.diff.base.clone())),
+            View::Stash => self.diff.stash.clone().map(DiffScope::Stash),
         }
     }
 
@@ -502,6 +508,26 @@ impl BunshnApp {
                 self.fetch_branches(window, cx);
             }
             cx.notify();
+        }
+    }
+
+    /// Show what a stash holds.
+    pub(crate) fn show_stash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff.view = View::Stash;
+        self.diff.stash = Some(id);
+        self.diff.forget_reverts();
+        self.clear_diff();
+        self.set_panel_tab(PanelTab::Diff, window, cx);
+        self.refresh_diff(cx);
+    }
+
+    /// The stash that was shown is gone.
+    pub(crate) fn leave_stash_diff(&mut self, cx: &mut Context<Self>) {
+        self.diff.stash = None;
+        if self.diff.view == View::Stash {
+            self.diff.view = View::Uncommitted;
+            self.clear_diff();
+            self.refresh_diff(cx);
         }
     }
 
@@ -984,6 +1010,7 @@ impl BunshnApp {
             View::Thread => "All changes",
             View::Uncommitted => "Uncommitted",
             View::Base => "Against",
+            View::Stash => "Stashed",
         };
         Button::new("diff-scope")
             .outline()
@@ -1101,6 +1128,7 @@ impl BunshnApp {
 
         let viewed = self.diff_turn();
         let can_revert = self.idle()
+            && self.diff.view != View::Stash
             && self
                 .diff
                 .files
@@ -1417,7 +1445,9 @@ impl BunshnApp {
         // The end of a cut diff can be half a hunk.
         let cut = f.truncated && j + 1 == f.hunks.len();
         let key = (f.path.clone(), h.old_start, h.new_start);
-        !cut && !self.diff.is_reverted(&f.path) && !self.diff.undone.contains(&key)
+        !cut && self.diff.view != View::Stash
+            && !self.diff.is_reverted(&f.path)
+            && !self.diff.undone.contains(&key)
     }
 
     /// The button that takes a hunk back, or that it was.

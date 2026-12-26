@@ -455,6 +455,18 @@ would overwrite one. On conflicts nothing is merged and the files are named: hav
 merge the parent's branch into its own, solve them there and try again. The branch and the
 worktree stay until you remove them.
 
+**Branch menu:** click the branch under the message box or in the header. It shows what there is to
+pull, to update from the branch yours came from (by merge) and to push, and lists the branches. Pick one to switch,
+or type a name to find or create one. A branch that is checked out elsewhere names the thread that
+has it. Threads in the local checkout share it, so switching moves them all; it waits until none of them works.
+On conflicts nothing is changed and the files are named.
+
+**Stash:** when uncommitted changes are in the way, commit them or choose **Stash and switch**.
+Bunshn keeps them, new files too, for that thread and branch, apart from `git stash`, and brings
+them back when the thread returns to the branch. If those files changed meanwhile, nothing is touched and a card
+offers to keep the stash as a branch. The Session tab lists a thread's stashes. Deleting a
+thread or project with stashes asks whether to keep them as branches.
+
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
 sidebar badge follows their state.
 

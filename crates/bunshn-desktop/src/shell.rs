@@ -84,6 +84,8 @@ impl BunshnApp {
         // a long title left nothing to drag by.
         let named = chrome::drag_region(div())
             .flex()
+            // The project's and the branch's button follow the chips; the space then comes after them.
+            .when(opens.is_none() && branch.is_none(), |d| d.flex_1())
             .h_full()
             .min_w_0()
             // Not while renaming: it would cut the field's focus ring.
@@ -148,27 +150,11 @@ impl BunshnApp {
             // Same chip as project and branch, so the header row reads as one set.
             .when(default_tag, |d| d.child(chip(None, "default".into())))
             .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
-        let branch = branch.map(|b| chip(Some("git-branch"), b));
-        // A button cannot be in the area that drags, so with one there is an area on each side.
-        let named = match opens {
-            None => div().child(named.flex_1().children(branch)),
-            Some(opens) => div().child(named).child(opens).child(
-                chrome::drag_region(div())
-                    .flex()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .items_center()
-                    .children(branch),
-            ),
-        }
-        .flex()
-        .flex_1()
-        .h_full()
-        .min_w_0()
-        .items_center()
-        .gap_2();
+        // Both beside the drag area: a press in there is the title bar's.
+        let branch = branch.map(|b| {
+            let glyph = "git-branch";
+            self.render_branch_label(crate::branchmenu::Place::Header, glyph, b, cx)
+        });
         div()
             .flex()
             .items_center()
@@ -182,6 +168,12 @@ impl BunshnApp {
                 d.pl_2().child(self.render_sidebar_toggle(cx))
             })
             .child(named)
+            .when(opens.is_some() || branch.is_some(), |d| {
+                let rest = chrome::drag_region(div()).debug_selector(|| "drag-rest".into());
+                d.children(opens)
+                    .children(branch)
+                    .child(rest.flex_1().h_full())
+            })
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {
                 d.child(self.render_tools_menu(cx))
