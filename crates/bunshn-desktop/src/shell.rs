@@ -62,7 +62,8 @@ impl BunshnApp {
         // a long title left nothing to drag by.
         let named = chrome::drag_region(div())
             .flex()
-            .flex_1()
+            // A branch button follows the chips; the space then comes after it.
+            .when(branch.is_none(), |d| d.flex_1())
             .h_full()
             .min_w_0()
             // Not while renaming: it would cut the field's focus ring.
@@ -126,8 +127,12 @@ impl BunshnApp {
             })
             // Same chip as project and branch, so the header row reads as one set.
             .when(is_default, |d| d.child(chip(None, "default".into())))
-            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)))
-            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)));
+            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
+        // Beside the drag area: a press in there is the title bar's.
+        let branch = branch.map(|b| {
+            let glyph = "git-branch";
+            self.render_branch_label(crate::branchmenu::Place::Header, glyph, b, cx)
+        });
         div()
             .flex()
             .items_center()
@@ -141,6 +146,10 @@ impl BunshnApp {
                 d.pl_2().child(self.render_sidebar_toggle(cx))
             })
             .child(named)
+            .when_some(branch, |d, b| {
+                let rest = chrome::drag_region(div()).debug_selector(|| "drag-rest".into());
+                d.child(b).child(rest.flex_1().h_full())
+            })
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {
                 d.child(self.render_tools_menu(cx))

@@ -41,7 +41,7 @@ const SEED: &str = ".bunshn-seed";
 const MAX_FILE_LINES: usize = 2000;
 pub(crate) const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-const IDENT: [(&str, &str); 4] = [
+pub(crate) const IDENT: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "Bunshn"),
     ("GIT_AUTHOR_EMAIL", "bunshn@localhost"),
     ("GIT_COMMITTER_NAME", "Bunshn"),
@@ -751,10 +751,51 @@ impl Checkpoints {
     }
 
     /// Keep the thread's work tree as it is, about to be changed, see `Repo::keep`.
-    fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
+    pub fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.repo(target)?.keep(thread_id, 0).map(drop)
+    }
+
+    /// The files that changed between each two snapshots (before, after) of the project, in the
+    /// same order. Not those of its other folders.
+    pub fn changed_between(
+        &self,
+        project_id: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<Vec<String>>> {
+        let mut all = vec![Vec::new(); pairs.len()];
+        let Some(repo) = self.existing(project_id, "none") else {
+            return Ok(all);
+        };
+        let ask: String = (pairs.iter())
+            .map(|(before, after)| format!("{after} {before}\n"))
+            .collect();
+        let args = [
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+        ];
+        let out = repo.git(&args, Some(ask.as_bytes()))?;
+        if !out.ok {
+            bail!("git diff-tree: {}", out.stderr.trim());
+        }
+        // The files of a pair come after its `after`.
+        let mut of = None;
+        for name in crate::git::paths(&out.stdout) {
+            match pairs.iter().position(|(_, after)| *after == name) {
+                Some(n) => of = Some(n),
+                None => {
+                    if let Some(n) = of {
+                        all[n].push(name);
+                    }
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
@@ -1075,6 +1116,11 @@ fn checkout(
     thread_id: &ThreadId,
     scope: &DiffScope,
 ) -> Result<Option<Target>, ProtoError> {
+    if matches!(scope, DiffScope::Stash(_)) {
+        return Err(bad(
+            "a stash can only be looked at here; bring it back first",
+        ));
+    }
     if !matches!(scope, DiffScope::Uncommitted | DiffScope::Base(_)) {
         return Ok(None);
     }
@@ -1095,14 +1141,23 @@ pub fn get_diff(
     thread_id: &ThreadId,
     scope: &DiffScope,
 ) -> Result<Response, ProtoError> {
+    if let DiffScope::Stash(id) = scope {
+        return crate::branches::diff(store, thread_id, id).map(Response::Diff);
+    }
     if let Some(target) = checkout(store, thread_id, scope)? {
         let files = review::diff(&target.path, scope).map_err(refused)?;
         return Ok(Response::Diff(files));
     }
     let r = range(store, thread_id, scope)?;
-    Ok(Response::Diff(
-        cp.diff(&r.target, &r.from, &r.to).map_err(internal)?,
-    ))
+    let mut files = cp.diff(&r.target, &r.from, &r.to).map_err(internal)?;
+    if *scope == DiffScope::Thread {
+        let brought = crate::branches::brought(store, cp, thread_id, &r.target);
+        let brought = brought.map_err(internal)?;
+        files.retain(|f| {
+            !brought.contains(&f.path) || f.old_path.as_ref().is_some_and(|p| !brought.contains(p))
+        });
+    }
+    Ok(Response::Diff(files))
 }
 
 pub fn revert_file(
@@ -1192,9 +1247,12 @@ pub fn rewind(
     thread_id: &ThreadId,
     turn_id: &TurnId,
 ) -> Result<Response, ProtoError> {
+    let checkout = lock(store).ctx(thread_id)?.cwd;
+    let branch = crate::git::current_branch(Path::new(&checkout));
     let (target, commit, turns) = {
         let mut s = lock(store);
         let found = s.rewind_target(thread_id, turn_id)?;
+        s.check_branch(thread_id, turn_id, branch.as_deref())?;
         s.hold(thread_id)?;
         found
     };
@@ -1214,8 +1272,9 @@ pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) 
         return;
     }
     let cp = lock(store).checkpoints();
+    let branch = crate::git::current_branch(Path::new(&ctx.cwd));
     match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
-        Ok(commit) => lock(store).set_turn_before(turn_id, &commit),
+        Ok(commit) => lock(store).set_turn_before(turn_id, &commit, branch.as_deref()),
         Err(e) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
     }
 }

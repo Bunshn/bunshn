@@ -16,9 +16,9 @@ use bunshn_protocol::{
     EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
     MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo, ORCHESTRATOR_PROJECT,
     PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage,
-    Wait, Workspace,
+    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
+    Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -125,10 +125,13 @@ pub struct Doomed {
     pub ids: Vec<ThreadId>,
     /// (project id, thread id) of each, for its checkpoint refs and index.
     pub checkpoints: Vec<(String, String)>,
-    /// (project path, worktree path, branch) of worktrees no other thread uses.
+    /// (project path, worktree path, branch) of worktrees no other thread uses. The branch is
+    /// empty when the worktree was switched to another than the one made for it.
     pub worktrees: Vec<(String, String, String)>,
     /// The folders of threads with no project.
     pub folders: Vec<String>,
+    /// Their stashes.
+    pub stashes: Vec<Stash>,
     /// Set when the whole project goes.
     pub project: Option<Project>,
 }
@@ -237,6 +240,14 @@ CREATE TABLE IF NOT EXISTS scratch(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
     version INTEGER NOT NULL, by_thread TEXT, mark INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS scratch_thread ON scratch(thread_id);
+CREATE TABLE IF NOT EXISTS stashes(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
+    worktree TEXT, created_at INTEGER NOT NULL, files INTEGER NOT NULL,
+    conflicts TEXT NOT NULL DEFAULT '[]', state INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS moves(
+    thread_id TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL,
+    turn INTEGER NOT NULL, switched INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -292,6 +303,13 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "report_due", "INTEGER"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
+    // What `base_for`, the branch of its worktree or pull request, was started from or goes to.
+    ("threads", "base_branch", "TEXT"),
+    ("threads", "base_for", "TEXT"),
+    // 1 once its worktree was switched to another branch: that is not Bunshn's to delete.
+    ("threads", "switched", "INTEGER NOT NULL DEFAULT 0"),
+    // The branch the turn began on.
+    ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
@@ -750,6 +768,7 @@ impl Store {
             threads,
             automations,
             queued,
+            stashes: stashes_of(&self.db, None)?,
         })
     }
 
@@ -1322,6 +1341,16 @@ impl Store {
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
+            | Request::DeleteThreadStashed { .. }
+            | Request::RemoveProjectStashed { .. }
+            | Request::ListBranchesDetailed { .. }
+            | Request::Fetch { .. }
+            | Request::SwitchBranch { .. }
+            | Request::Pull { .. }
+            | Request::UpdateFromBase { .. }
+            | Request::RestoreStash { .. }
+            | Request::StashToBranch { .. }
+            | Request::DropStash { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -2363,10 +2392,10 @@ impl Store {
         self.checkpoints.clone()
     }
 
-    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str) {
+    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str, branch: Option<&str>) {
         let res = self.db.execute(
-            "UPDATE turns SET before_commit = ?2 WHERE turn_id = ?1",
-            params![turn_id.0, commit],
+            "UPDATE turns SET before_commit = ?2, branch = ?3 WHERE turn_id = ?1",
+            params![turn_id.0, commit, branch],
         );
         if let Err(e) = res {
             eprintln!("checkpoint: recording before snapshot: {e}");
@@ -2579,7 +2608,7 @@ impl Store {
                     to.ok_or_else(|| bad("no checkpoints in this thread"))?,
                 )
             }
-            DiffScope::Uncommitted | DiffScope::Base(_) => {
+            DiffScope::Uncommitted | DiffScope::Base(_) | DiffScope::Stash(_) => {
                 return Err(internal("a git scope has no checkpoints"));
             }
         };
@@ -2702,6 +2731,272 @@ impl Store {
         Ok(())
     }
 
+    /// [`Self::hold`] for the checkout alone, not the project's other folders. Says which thread
+    /// is at work there.
+    pub fn hold_checkout(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        for t in self.checkout_threads(thread_id)? {
+            if self.held.contains(&t.id) {
+                return Err(bad("the checkout is already being changed"));
+            }
+            if t.status != ThreadStatus::Idle {
+                return Err(bad(if t.id == *thread_id {
+                    "a turn is in progress; try again after it".to_owned()
+                } else {
+                    format!("\"{}\" is working in this checkout", t.title)
+                }));
+            }
+        }
+        self.held.insert(thread_id.clone());
+        Ok(())
+    }
+
+    /// The threads that work in the same checkout as this one, itself included.
+    pub fn checkout_threads(&self, thread_id: &ThreadId) -> Result<Vec<Thread>, ProtoError> {
+        let me = self.ctx(thread_id)?.thread;
+        let mut all = self.threads()?;
+        all.retain(|t| t.project_id == me.project_id && t.workspace == me.workspace);
+        Ok(all)
+    }
+
+    /// The checkout of `thread_id` went from commit `old` to `new`, on `branch` now. For all
+    /// threads there: a worktree's recorded branch follows, and the diff of the whole thread
+    /// leaves out what came this way.
+    pub fn checkout_moved(
+        &mut self,
+        thread_id: &ThreadId,
+        branch: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        switched: bool,
+    ) -> Result<(), ProtoError> {
+        let threads = self.checkout_threads(thread_id)?;
+        self.mutate(|tx, events| {
+            for t in &threads {
+                tx.execute(
+                    "UPDATE threads SET branch = ?2,
+                        switched = switched OR (workspace_path IS NOT NULL AND workspace_branch <> ?2),
+                        workspace_branch = CASE WHEN workspace_path IS NULL THEN NULL ELSE ?2 END
+                     WHERE id = ?1",
+                    params![t.id.0, branch],
+                )
+                .map_err(internal)?;
+                if let (Some(old), Some(new)) = (old, new)
+                    && old != new
+                {
+                    tx.execute(
+                        "INSERT INTO moves(thread_id, old, new, turn, switched)
+                         SELECT ?1, ?2, ?3, MAX(rowid), ?4 FROM turns WHERE thread_id = ?1
+                         HAVING MAX(rowid) IS NOT NULL",
+                        params![t.id.0, old, new, switched],
+                    )
+                    .map_err(internal)?;
+                }
+                let now = thread_by_id(tx, &t.id)?;
+                if now != *t {
+                    append(tx, events, Event::ThreadUpdated(now))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn moves(&self, thread_id: &ThreadId) -> Result<Vec<(String, String)>, ProtoError> {
+        self.db
+            .prepare("SELECT DISTINCT old, new FROM moves WHERE thread_id = ?1")
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// (before, after) of the thread's turns that changed files and were not undone.
+    pub fn live_turns(&self, thread_id: &ThreadId) -> Result<Vec<(String, String)>, ProtoError> {
+        let turns = self.turn_commits(thread_id)?.into_iter();
+        Ok(turns
+            .filter(|t| !t.3)
+            .filter_map(|t| t.1.zip(t.2))
+            .collect())
+    }
+
+    /// Tell the agents of the checkout, in front of their next prompt. One that has not run yet
+    /// finds things as they are.
+    pub fn tell_agents(&mut self, thread_id: &ThreadId, note: &str) -> Result<(), ProtoError> {
+        for t in self.checkout_threads(thread_id)? {
+            add_note(&self.db, &t.id, note).map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    /// What `branch`, checked out where this thread works, was started from or goes to.
+    pub fn base_of(&self, thread_id: &ThreadId, branch: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT o.base_branch FROM threads t JOIN threads o
+                    ON o.project_id = t.project_id AND o.workspace_path IS t.workspace_path
+                 WHERE t.id = ?1 AND o.base_for = ?2 AND o.base_branch IS NOT NULL
+                 ORDER BY o.id = t.id DESC LIMIT 1",
+                [&thread_id.0, branch],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn set_base(&self, thread_id: &ThreadId, branch: &str, base: &str) {
+        let set = "UPDATE threads SET base_branch = ?3, base_for = ?2 WHERE id = ?1";
+        if let Err(e) = self.db.execute(set, [&thread_id.0, branch, base]) {
+            eprintln!("git: failed to store the base branch: {e}");
+        }
+    }
+
+    /// The latest turns of the other threads in this checkout that changed files: the thread, and
+    /// the commits before and after. Newest first.
+    pub fn turns_beside(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<(ThreadId, String, String)>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT o.id, u.before_commit, u.after_commit FROM threads t
+                 JOIN threads o ON o.project_id = t.project_id
+                    AND o.workspace_path IS t.workspace_path
+                 JOIN turns u ON u.thread_id = o.id
+                 WHERE t.id = ?1 AND u.files_changed > 0 AND u.reverted = 0
+                    AND u.before_commit IS NOT NULL AND u.after_commit IS NOT NULL
+                 ORDER BY u.rowid DESC LIMIT 200",
+            )
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0], |r| {
+                    Ok((ThreadId(r.get(0)?), r.get(1)?, r.get(2)?))
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Rewinding to `turn_id` must not put one branch's files on another: refused when the user
+    /// has switched since, unless all that is undone was done on the branch that is there now.
+    pub fn check_branch(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        now: Option<&str>,
+    ) -> Result<(), ProtoError> {
+        let of = "thread_id = ?1 AND {} >= (SELECT rowid FROM turns WHERE turn_id = ?2)";
+        let sql = format!(
+            "SELECT branch FROM turns WHERE reverted = 0 AND branch IS NOT NULL AND {}
+                AND EXISTS (SELECT 1 FROM moves WHERE switched = 1 AND {}) ORDER BY rowid",
+            of.replace("{}", "rowid"),
+            of.replace("{}", "turn"),
+        );
+        let on: Vec<String> = self
+            .db
+            .prepare(&sql)
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0, &turn_id.0], |r| r.get(0))?
+                    .collect()
+            })
+            .map_err(internal)?;
+        match on.first() {
+            Some(first) if Some(first.as_str()) != now => {
+                Err(bad(format!("Switch back to {first} first")))
+            }
+            _ if on.iter().any(|b| Some(b.as_str()) != now) => Err(bad(
+                "the thread worked on another branch since; only turns after the last switch can \
+                 be rewound",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every stash of a project that is whole, oldest first.
+    pub fn stashes(&self, project_id: &ProjectId) -> Result<Vec<Stash>, ProtoError> {
+        stashes_of(&self.db, Some(project_id)).map_err(internal)
+    }
+
+    /// One a crash cut off: its state too.
+    pub fn unfinished_stashes(&self) -> Result<Vec<(Stash, StashState)>, ProtoError> {
+        self.db
+            .prepare(&format!(
+                "SELECT {STASH_COLS}, state FROM stashes WHERE state <> 0 ORDER BY created_at"
+            ))
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    let state = match r.get::<_, i64>(8)? {
+                        1 => StashState::PuttingAway,
+                        _ => StashState::BringingBack,
+                    };
+                    Ok((stash_row(r)?, state))
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Record a stash whose files are still to be taken out of the checkout. Nobody hears of it
+    /// before it is [`StashState::Kept`].
+    pub fn add_stash(&self, s: &Stash) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "INSERT INTO stashes(id, project_id, thread_id, branch, worktree, created_at,
+                                     files, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                params![
+                    s.id,
+                    s.project_id.0,
+                    s.thread_id.0,
+                    s.branch,
+                    s.worktree,
+                    s.created_at,
+                    s.files
+                ],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    pub fn set_stash(
+        &mut self,
+        id: &str,
+        state: StashState,
+        conflicts: &[String],
+    ) -> Result<(), ProtoError> {
+        let conflicts = serde_json::to_string(conflicts).map_err(internal)?;
+        self.db
+            .execute(
+                "UPDATE stashes SET state = ?2, conflicts = ?3 WHERE id = ?1",
+                params![id, state as i64, conflicts],
+            )
+            .map_err(internal)?;
+        if state != StashState::Kept {
+            return Ok(());
+        }
+        let project =
+            self.db
+                .query_row("SELECT project_id FROM stashes WHERE id = ?1", [id], |r| {
+                    Ok(ProjectId(r.get(0)?))
+                });
+        self.tell_stashes(&project.map_err(internal)?)
+    }
+
+    pub fn delete_stash(&mut self, project_id: &ProjectId, id: &str) -> Result<(), ProtoError> {
+        self.db
+            .execute("DELETE FROM stashes WHERE id = ?1", [id])
+            .map_err(internal)?;
+        self.tell_stashes(project_id)
+    }
+
+    pub fn tell_stashes(&mut self, project_id: &ProjectId) -> Result<(), ProtoError> {
+        let stashes = self.stashes(project_id)?;
+        self.mutate(|tx, events| {
+            let project_id = project_id.clone();
+            let ev = Event::StashesChanged {
+                project_id,
+                stashes,
+            };
+            append(tx, events, ev)
+        })
+    }
+
     pub fn release(&mut self, thread_id: &ThreadId) {
         self.held.remove(thread_id);
     }
@@ -2727,7 +3022,8 @@ impl Store {
             )
             .map_err(internal)?;
             tx.execute(
-                "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+                "UPDATE threads SET rewind_note = COALESCE(rewind_note || char(10), '') || ?2
+                 WHERE id = ?1",
                 params![thread_id.0, format!(
                     "Note: the workspace was rewound to before turn {n}; files changed after that point were reverted."
                 )],
@@ -2809,6 +3105,7 @@ impl Store {
             let (path, branch) = worktree.unzip();
             tx.execute(
                 "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
+                                    switched = 0,
                                     session_id = NULL, timers = NULL WHERE id = ?1",
                 params![thread_id.0, path, branch],
             )
@@ -3204,12 +3501,18 @@ impl Store {
             checkpoints: Vec::new(),
             worktrees: Vec::new(),
             folders: Vec::new(),
+            stashes: Vec::new(),
             project,
         };
         let threads = self.threads()?;
         for id in &doomed.ids {
             let ctx = self.ctx(id)?;
             let t = &ctx.thread;
+            if doomed.stashes.is_empty() {
+                let mut stashes = self.stashes(&t.project_id)?;
+                stashes.retain(|s| doomed.ids.contains(&s.thread_id));
+                doomed.stashes = stashes;
+            }
             if doomed.project.is_none() && self.is_default(id)? {
                 return Err(bad(
                     "a project's default thread and the orchestrator cannot be deleted",
@@ -3229,9 +3532,16 @@ impl Store {
                 Workspace::Worktree { path, branch }
                     if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) =>
                 {
+                    let switched = "SELECT switched FROM threads WHERE id = ?1";
+                    let switched = self.db.query_row(switched, [&t.id.0], |r| r.get(0));
+                    // No branch: it is not known to be Bunshn's.
+                    let branch = match switched.map_err(internal)? {
+                        true => String::new(),
+                        false => branch.clone(),
+                    };
                     doomed
                         .worktrees
-                        .push((ctx.project_path.clone(), path.clone(), branch.clone()));
+                        .push((ctx.project_path.clone(), path.clone(), branch));
                 }
                 Workspace::Folder { path } if !shared && !doomed.folders.contains(path) => {
                     doomed.folders.push(path.clone());
@@ -3294,6 +3604,8 @@ impl Store {
                     "queue_hold",
                     "unsent",
                     "scratch",
+                    "moves",
+                    "stashes",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -4250,6 +4562,53 @@ fn insert_thread_row(
     )
     .map_err(internal)?;
     Ok(thread)
+}
+
+/// Where a stash is on its way. A server that stopped half way goes on from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StashState {
+    Kept = 0,
+    /// Its files may still be in the checkout, whole or in part.
+    PuttingAway = 1,
+    /// They may be back already.
+    BringingBack = 2,
+}
+
+const STASH_COLS: &str =
+    "id, project_id, thread_id, branch, worktree, created_at, files, conflicts";
+
+fn stash_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stash> {
+    let conflicts: String = r.get(7)?;
+    Ok(Stash {
+        id: r.get(0)?,
+        project_id: ProjectId(r.get(1)?),
+        thread_id: ThreadId(r.get(2)?),
+        branch: r.get(3)?,
+        worktree: r.get(4)?,
+        created_at: r.get(5)?,
+        files: r.get(6)?,
+        conflicts: serde_json::from_str(&conflicts).unwrap_or_default(),
+    })
+}
+
+fn stashes_of(db: &Connection, project: Option<&ProjectId>) -> rusqlite::Result<Vec<Stash>> {
+    db.prepare(&format!(
+        "SELECT {STASH_COLS} FROM stashes
+         WHERE state <> 1 AND (?1 IS NULL OR project_id = ?1) ORDER BY created_at, id"
+    ))?
+    .query_map([project.map(|p| &p.0)], stash_row)?
+    .collect()
+}
+
+/// Add `note` to what the thread's agent is told in front of its next prompt.
+fn add_note(db: &Connection, thread_id: &ThreadId, note: &str) -> rusqlite::Result<usize> {
+    // Of very many, the first are dropped.
+    db.execute(
+        "UPDATE threads SET rewind_note =
+            substr(COALESCE(rewind_note || char(10), '') || ?2, -4000)
+         WHERE id = ?1 AND session_id IS NOT NULL",
+        params![thread_id.0, note],
+    )
 }
 
 fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {

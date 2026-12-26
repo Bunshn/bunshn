@@ -361,8 +361,12 @@ fn the_window_can_be_dragged_with_and_without_a_thread(cx: &mut TestAppContext) 
         title: "A long title ".repeat(40),
         ..working(0)
     };
+    let on_branch = Thread {
+        branch: Some("fix/a-branch".into()),
+        ..long.clone()
+    };
     let mut drag = Default::default();
-    for threads in [vec![], vec![long]] {
+    for threads in [vec![], vec![long], vec![on_branch]] {
         app.update(cx, |app, cx| {
             app.settings.details_open = false;
             app.selected = threads.first().map(|t| t.id.clone());
