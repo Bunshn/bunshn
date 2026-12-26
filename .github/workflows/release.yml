@@ -279,8 +279,11 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           yes | "$tools/sdkmanager" --install "$IMAGE" emulator platform-tools > /dev/null
+          # Made first: avdmanager puts the device elsewhere if the folder is not there.
           export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$tools/avdmanager" create avd -n start -k "$IMAGE" -d pixel_6
+          [[ -f $ANDROID_AVD_HOME/start.ini ]] || { echo "::error::no device in $ANDROID_AVD_HOME"; find "$HOME" "$RUNNER_TEMP" -name start.ini; exit 1; }
           "$ANDROID_HOME/emulator/emulator" -avd start -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
           timeout 300 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell \
