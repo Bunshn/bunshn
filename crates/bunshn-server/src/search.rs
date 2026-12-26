@@ -207,19 +207,13 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
         }
         let found = message
             .query_row([id], |r| {
-                let text = r.get_ref(2)?.as_str()?;
-                Ok(terms.iter().all(|t| t.is_in(text)).then(|| {
-                    let role = if r.get(0) == Ok(0) {
-                        Role::User
-                    } else {
-                        Role::Assistant
-                    };
-                    MessageHit {
-                        id,
-                        role,
-                        created_at: r.get(1).unwrap_or_default(),
-                        snippet: find::snippet(text, &terms),
-                    }
+                let role = role(r.get(0)?);
+                let text = find::shown(role, r.get_ref(2)?.as_str()?);
+                Ok(terms.iter().all(|t| t.is_in(&text)).then(|| MessageHit {
+                    id,
+                    role,
+                    created_at: r.get(1).unwrap_or_default(),
+                    snippet: find::snippet(&text, &terms),
                 }))
             })
             .optional()?
@@ -244,6 +238,15 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
         out.threads[i].messages.push(found);
     }
     Ok(out)
+}
+
+/// Of a message in the index: notes of the app are not there.
+fn role(stored: i64) -> Role {
+    if stored == 0 {
+        Role::User
+    } else {
+        Role::Assistant
+    }
 }
 
 /// The threads whose title, pull request, branch and project have every term, the best part first
@@ -306,12 +309,13 @@ pub fn in_thread(
         return Ok(Vec::new());
     };
     let mut stmt = db.prepare(
-        "SELECT id, text FROM messages WHERE thread_id = ?1 AND id < ?2 AND role != 2 ORDER BY id",
+        "SELECT id, role, text FROM messages WHERE thread_id = ?1 AND id < ?2 AND role != 2 ORDER BY id",
     )?;
     let mut rows = stmt.query(params![thread.0, before.unwrap_or(i64::MAX)])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        let count = term.find_in(r.get_ref(1)?.as_str()?).len() as u32;
+        let text = find::shown(role(r.get(1)?), r.get_ref(2)?.as_str()?);
+        let count = term.find_in(&text).len() as u32;
         if count > 0 {
             let id = r.get(0)?;
             out.push(FoundMessage { id, count });

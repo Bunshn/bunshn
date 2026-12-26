@@ -149,17 +149,13 @@ impl Env {
         let (_, _, e) = self.defaults.iter().find(|(x, ..)| *x == p)?;
         e.as_deref().map(effort_word)
     }
-}
 
-impl Env {
     /// Whether `p` is installed there: `None` while unknown.
     pub fn has(&self, p: bunshn_protocol::Provider) -> Option<bool> {
         let list = self.harnesses.as_ref()?;
         Some(list.iter().any(|h| h.provider == p && h.version.is_some()))
     }
-}
 
-impl Env {
     pub fn connected(&self) -> bool {
         matches!(self.status, Status::Connected)
     }

@@ -55,7 +55,7 @@ impl BunshnApp {
             && let Some(text) = prompt.filter(|_| fresh)
         {
             let u = Unsent {
-                text,
+                text: self.unattach(&to, text),
                 ..Unsent::nothing(to)
             };
             self.put_typed(u, window, cx);

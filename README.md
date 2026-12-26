@@ -7,7 +7,7 @@
 ---
 
 Start threads with Claude Code, Codex, OpenCode or Grok Build, watch them work, approve what they do, and review every change, on your machine
-or on another one over the network.
+or on another one over the network. There is an [Android app](mobile/README.md) as a companion.
 
 Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast and stays light on memory and CPU.
 

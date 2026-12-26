@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only for the moment before the app draws: the background of the default palette. -->
+<resources>
+    <style name="Theme.Bunshn" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/base</item>
+        <item name="android:statusBarColor">@color/base</item>
+        <item name="android:navigationBarColor">@color/base</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <color name="base">#f4f6fa</color>
+    <color name="ink">#1e1e2e</color>
+</resources>

@@ -1,0 +1,11 @@
+[package]
+name = "notices"
+description = "Writes the licences of the Rust crates in the app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"

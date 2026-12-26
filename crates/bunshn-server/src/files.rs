@@ -137,7 +137,7 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
 }
 
 /// Largest image `read_image` sends.
-pub const IMAGE_MAX: u64 = 8 << 20;
+pub const IMAGE_MAX: u64 = bunshn_protocol::MAX_ATTACHMENT as u64;
 
 /// The bytes of an image a reply points to, for a client that cannot open the server's files
 /// (the phone). `path` is absolute or relative to `root`. Unlike `read_file` it may lie outside
@@ -171,7 +171,7 @@ pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
     let full = root.join(path);
     let meta = std::fs::metadata(&full).with_context(|| format!("reading {path}"))?;
     if !meta.is_file() || meta.len() > IMAGE_MAX {
-        bail!("not a file, or over 8 MiB: {path}");
+        bail!("not a file, or over 10 MiB: {path}");
     }
     let bytes = std::fs::read(&full).with_context(|| format!("reading {path}"))?;
     let looks = match ext.as_str() {

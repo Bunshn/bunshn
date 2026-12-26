@@ -6,11 +6,15 @@
 //! or remove.
 
 mod frame;
+mod report;
+mod version;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
     read_payload, response_id, welcome_protocol, write_frame,
 };
+pub use report::ChildReport;
+pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
@@ -460,6 +464,48 @@ impl Unsent {
 
 /// Longest `Request::SetUnsent` text, in bytes.
 pub const MAX_UNSENT: usize = 256 * 1024;
+
+/// The most bytes of one attached file (`Request::Upload`), and the most files of one prompt
+/// (`Request::StartWithFiles`, `SendWithFiles`).
+pub const MAX_ATTACHMENT: usize = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 10;
+
+const ATTACHED: &str = "[Bunshn: Attached files, read them from these paths:\n";
+
+/// A prompt's text with the files at `paths` (on the server) named in it: what the agent gets and
+/// what the timeline keeps. The list stands before the text, but after a slash command, which
+/// only works at the start.
+pub fn with_attachments(paths: &[String], text: &str) -> String {
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let block = format!("{ATTACHED}{}\n]", paths.join("\n"));
+    match text {
+        "" => block,
+        t if t.starts_with('/') => format!("{t}\n\n{block}"),
+        t => format!("{block}\n\n{t}"),
+    }
+}
+
+/// The reverse of [`with_attachments`]: the paths a message names, and its text without them.
+pub fn split_attachments(text: &str) -> (Vec<&str>, std::borrow::Cow<'_, str>) {
+    let none = (Vec::new(), text.into());
+    let Some(start) = text.find(ATTACHED) else {
+        return none;
+    };
+    let list = &text[start + ATTACHED.len()..];
+    let Some(end) = list.find("\n]") else {
+        return none;
+    };
+    let before = text[..start].trim_end_matches('\n');
+    let after = list[end + 2..].trim_start_matches('\n');
+    let rest = match (before, after) {
+        ("", after) => after.into(),
+        (before, "") => before.into(),
+        (before, after) => format!("{before}\n\n{after}").into(),
+    };
+    (list[..end].lines().collect(), rest)
+}
 
 /// A page of a scratchpad: Markdown that the user and a thread's agents write together. A
 /// thread shares its scratchpad with all its sub-threads, and it goes when that top thread is
@@ -1058,7 +1104,7 @@ pub enum Request {
     /// token (`BadRequest` otherwise), as it lists every address.
     ListClients,
     /// An image a reply points to, for clients that cannot open the server's files: `path` is
-    /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
+    /// absolute or relative to the thread's workspace. Image files only, at most 10 MiB.
     /// Responds `Image`.
     ReadImage {
         thread_id: ThreadId,
@@ -1245,6 +1291,40 @@ pub enum Request {
         project_id: ProjectId,
         text: String,
     },
+    // Attachments.
+    /// Hand the server a file to send with the next message of the box `to`: at most
+    /// `MAX_ATTACHMENT` bytes. Only the last part of `name` counts. Responds `Uploaded` with the
+    /// id that `StartWithFiles` and `SendWithFiles` name; a file that no message named is gone after a day.
+    Upload {
+        to: MessageTo,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// `StartThread` with these uploaded files, at most `MAX_ATTACHMENTS`. The message's text
+    /// then names where the server keeps them (see `with_attachments`). Responds as
+    /// `StartThread` does.
+    ///
+    /// No request holds a request: a type that nests itself lets a small frame overflow the
+    /// stack of whoever decodes it.
+    StartWithFiles {
+        files: Vec<String>,
+        start: Unsent,
+    },
+    /// `SendPrompt`, or `QueuePrompt` if `queue`, with these uploaded files, like
+    /// `StartWithFiles`. Responds as those do.
+    SendWithFiles {
+        files: Vec<String>,
+        thread_id: ThreadId,
+        text: String,
+        queue: bool,
+    },
+    /// Merge the branch of a sub-thread's worktree into the branch checked out in its parent's
+    /// checkout (`git merge --no-edit`). Refused while either works, while the sub-thread has
+    /// uncommitted changes, and while the parent is detached, merging or rebasing. A conflict
+    /// is aborted and leaves the parent as it was. Responds `Merge` (appended, v10).
+    MergeIntoParent {
+        thread_id: ThreadId,
+    },
     /// Search the messages of every thread, and what the threads are called: title, project,
     /// branch, pull request. All words must be in one message; text in "quotes" must be there
     /// exactly (`bunshn_client::find`). Responds `Search`.
@@ -1405,6 +1485,8 @@ impl Request {
             | Request::GetGitStatus { thread_id, .. }
             | Request::ListBranches { thread_id, .. }
             | Request::Commit { thread_id, .. }
+            | Request::MergeIntoParent { thread_id }
+            | Request::SendWithFiles { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1446,6 +1528,8 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
+            Request::Upload { to, .. } => to.thread(),
+            Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
@@ -1598,6 +1682,10 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
+    /// The id of a file taken with `Request::Upload`.
+    Uploaded(String),
+    /// How `MergeIntoParent` ended (appended, v10).
+    Merge(MergeOutcome),
     Search(SearchResults),
     /// Oldest first.
     Found(Vec<FoundMessage>),
@@ -1754,6 +1842,17 @@ pub struct ToolServer {
     /// How many tools it has, when the harness says so.
     pub tools: Option<u32>,
     pub error: Option<String>,
+}
+
+/// The result of `MergeIntoParent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOutcome {
+    /// The parent's HEAD is now `commit`.
+    Merged { commit: String, files: u32 },
+    /// The parent has every commit of the branch already.
+    NothingToMerge,
+    /// Nothing was merged: these files conflict.
+    Conflicts(Vec<String>),
 }
 
 /// Server-wide git settings, with the git identity the server found.
@@ -1976,6 +2075,9 @@ pub enum EphemeralEvent {
         offset: u64,
         data: Vec<u8>,
     },
+    /// A remote ask updates this computer: the desktop app that started the server restarts.
+    /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
+    RestartToUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1991,6 +2093,59 @@ pub enum ClientMsg {
         id: u64,
         req: Request,
     },
+    /// Ask the server to update itself. Sent **instead of** `Hello`, as the only message of a
+    /// connection of its own, and answered by one `ServerMsg::Update`. It works across protocol
+    /// versions, so its bytes are frozen (`tests/frozen.txt`): nothing here ever changes. The
+    /// client says only what to do; the server finds, checks and installs the version itself.
+    Update {
+        token: String,
+        ask: UpdateAsk,
+    },
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateAsk {
+    /// Say what there is.
+    Look,
+    /// Update once no agent, command or terminal is at work.
+    WhenIdle,
+    /// Update now, and stop what is at work.
+    Now,
+    /// No longer wait.
+    Cancel,
+}
+
+/// The answer to `ClientMsg::Update`. Frozen with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    /// The server's version.
+    pub version: String,
+    /// Its `PROTOCOL_VERSION`.
+    pub protocol: u32,
+    /// A newer version of its line, if it knows one.
+    pub next: Option<String>,
+    /// The protocol of `next`, if its signed list names it.
+    pub next_protocol: Option<u32>,
+    pub step: UpdateStep,
+    /// Why, or what it waits for, in words for the user; may be empty.
+    pub words: String,
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStep {
+    /// Nothing newer on its line.
+    Newest,
+    Available,
+    /// An update waits until the work named in `words` is done.
+    Waiting,
+    Downloading,
+    Restarting,
+    /// Only someone at that computer can update it; `words` says why.
+    ByHand,
+    /// The last try did not work; `words` says why.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2014,6 +2169,8 @@ pub enum ServerMsg {
         event: Event,
     },
     Ephemeral(EphemeralEvent),
+    /// The answer to `ClientMsg::Update`, whose bytes are frozen with it.
+    Update(UpdateState),
 }
 
 /// Contents of the server's `pairing.json`.

@@ -23,6 +23,8 @@ use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReade
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use bunshn_update::system_program;
+
 use crate::{BunshnApp, panel::toolbar, settings::PanelTab, sidebar::icon, theme};
 
 const CACHE_SIZE: usize = 18;
@@ -345,31 +347,6 @@ fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// `curl` or `tar` of the system, never one that a folder in `PATH` puts before it.
-#[cfg(windows)]
-pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut path = vec![0u16; 32768];
-    // SAFETY: the buffer contains the advertised number of writable UTF-16 units.
-    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    ensure!(
-        length > 0 && length < path.len(),
-        "Could not find the Windows system directory"
-    );
-    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join(format!("{name}.exe")))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
-    ["/usr/bin", "/bin", "/run/current-system/sw/bin"]
-        .into_iter()
-        .map(|dir| Path::new(dir).join(name))
-        .find(|p| p.is_file())
-        .with_context(|| format!("Could not find {name} in a system directory"))
-}
-
 async fn download(url: &Url) -> Result<Vec<u8>> {
     // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
     // so the limit also applies when the server sends a response without a content length.
@@ -403,8 +380,7 @@ async fn download(url: &Url) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use smol::process::windows::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
+        curl.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     let mut child = curl
         .spawn()
@@ -770,7 +746,7 @@ impl BunshnApp {
     /// The text views that draw an agent's message (`rich_text`), each with its Markdown.
     pub(crate) fn message_views<'a>(
         &self,
-        key: u64,
+        id: &str,
         body: &'a str,
     ) -> Vec<(Entity<TextViewState>, &'a str)> {
         use crate::diagram::{Segment, split};
@@ -779,10 +755,10 @@ impl BunshnApp {
             .iter()
             .any(|s| matches!(s, Segment::Diagram { .. }));
         let texts: Vec<_> = if whole {
-            vec![(format!("msg{key}"), body)]
+            vec![(id.to_owned(), body)]
         } else {
             let part = |(i, s)| match s {
-                Segment::Text(t) => Some((format!("msg{key}-{i}"), t)),
+                Segment::Text(t) => Some((format!("{id}-{i}"), t)),
                 Segment::Diagram { .. } => None,
             };
             segments.into_iter().enumerate().filter_map(part).collect()

@@ -11,9 +11,13 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use async_channel::{Receiver, Sender};
-use bunshn_client::{ClientRx, ClientTx, Welcome, from_stream, handshake, load_pairing, open_quic};
+use bunshn_client::{
+    ClientRx, ClientTx, Welcome, from_stream, handshake, load_pairing, open_quic,
+    server_update::Known,
+};
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, Pairing, Request, Response, ServerMsg, Snapshot, Unsent,
+    UpdateAsk,
 };
 use futures_lite::{AsyncBufReadExt as _, AsyncReadExt as _, io::BufReader};
 
@@ -59,6 +63,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a handshake with the local server may take before it counts as not running.
 const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
+
+/// A look may have to ask GitHub first.
+const UPDATE_ANSWER: Duration = Duration::from_secs(60);
 
 /// Runs until the UI drops its receiver or closes `cmds` (the environment was removed).
 pub async fn run(
@@ -117,22 +124,6 @@ struct Open {
     stderr: Option<smol::process::ChildStderr>,
 }
 
-/// Whether a server holds the data dir's `SERVER_LOCK`. Only a lock that is free for the
-/// taking counts as "not running"; anything unexpected is treated as running.
-pub(crate) fn server_running(data_dir: &Path) -> bool {
-    let path = data_dir.join(bunshn_protocol::SERVER_LOCK);
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-    else {
-        return true;
-    };
-    // Dropping the file releases the lock at once.
-    !matches!(file.try_lock(), Ok(()))
-}
-
 /// The `ssh` executable: `BUNSHN_SSH_BIN` or `ssh` on `PATH`.
 fn ssh_bin() -> std::ffi::OsString {
     std::env::var_os("BUNSHN_SSH_BIN").unwrap_or_else(|| "ssh".into())
@@ -155,7 +146,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     // holding the lock for that instant could make it fail.
     let local = |check: bool| async move {
         let p = load_pairing(data_dir)?;
-        if check && !server_running(data_dir) {
+        if check && !bunshn_update::server_holds(data_dir) {
             return Err(anyhow!("no local server is running"));
         }
         smol::future::or(quic(p), async {
@@ -240,8 +231,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             #[cfg(windows)]
             {
                 use smol::process::windows::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
             }
             let mut child = cmd.spawn().context("starting ssh")?;
             let (out, inp, err) = (
@@ -321,8 +311,8 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200; // Ctrl+C in a terminal leaves it alone
+        // A new process group: Ctrl+C in a terminal leaves it alone.
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let child = cmd
@@ -364,7 +354,8 @@ async fn connect(
         token,
         stderr,
     } = open(kind, data_dir).await?;
-    match handshake(&mut tx, &mut rx, &token, last_seq).await {
+    // `ssh`'s own limits cover a dead link, not a remote command that never answers.
+    match answered(HANDSHAKE, handshake(&mut tx, &mut rx, &token, last_seq)).await {
         Ok(w) => Ok((tx, rx, stderr, w)),
         // The server's own reason beats whatever `ssh` printed.
         Err(e) if e.is::<bunshn_client::Refused>() => Err(e),
@@ -376,6 +367,51 @@ async fn connect(
             }
         }
     }
+}
+
+const HANDSHAKE: Duration = Duration::from_secs(20);
+
+/// `asked`, or an error once `limit` has passed without its answer.
+async fn answered<T>(limit: Duration, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    let late = async {
+        smol::Timer::after(limit).await;
+        Err(anyhow!("it did not answer"))
+    };
+    smol::future::or(asked, late).await
+}
+
+/// `ClientMsg::Update` on a connection of its own.
+pub async fn ask_update(kind: &Kind, data_dir: &Path, ask: UpdateAsk) -> Known {
+    let asked = async {
+        let Open {
+            mut tx,
+            mut rx,
+            token,
+            stderr,
+        } = open(kind, data_dir).await?;
+        match bunshn_client::ask_update(&mut tx, &mut rx, &token, ask).await {
+            Ok(state) => {
+                tx.close();
+                Ok(Known::Answer(state))
+            }
+            Err(e) if e.is::<bunshn_client::TooOld>() => Ok(Known::TooOld),
+            Err(e) => {
+                drop((tx, rx));
+                match ssh_reason(stderr).await {
+                    Some(why) if bunshn_client::too_old_over_ssh(&why) => Ok(Known::TooOld),
+                    Some(why) => Err(anyhow!("{why}")),
+                    None => Err(e),
+                }
+            }
+        }
+    };
+    let late = async {
+        smol::Timer::after(UPDATE_ANSWER).await;
+        Err(anyhow!("it did not answer"))
+    };
+    smol::future::or(asked, late)
+        .await
+        .unwrap_or_else(|e| Known::Failed(format!("{e:#}")))
 }
 
 /// Try a connection without keeping it: the server version, its number of projects and, for
@@ -462,6 +498,8 @@ async fn session(
                 }
                 ServerMsg::Ephemeral(ev) => send(NetEvent::Ephemeral(ev)).await?,
                 ServerMsg::Welcome { .. } => {}
+                // Only answers `ClientMsg::Update`, which this connection never sends.
+                ServerMsg::Update(_) => {}
             }
         }
     };
@@ -478,4 +516,18 @@ async fn session(
 
 fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {
     p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::answered;
+
+    #[test]
+    fn a_handshake_that_never_answers_is_given_up() {
+        let never = std::future::pending::<anyhow::Result<()>>();
+        let gave_up = smol::block_on(answered(Duration::from_millis(10), never));
+        assert_eq!(gave_up.unwrap_err().to_string(), "it did not answer");
+    }
 }

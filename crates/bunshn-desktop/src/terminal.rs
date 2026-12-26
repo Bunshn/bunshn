@@ -610,6 +610,10 @@ impl BunshnApp {
             },
         };
         self.request(req, cx, move |app, reply, cx| {
+            // The connection dropped: the empty view stays, for `terminals_back` to attach.
+            if reply.is_none() {
+                return;
+            }
             app.terms.remove(&at);
             match reply {
                 Some(Ok(Response::Terminal {
@@ -732,7 +736,8 @@ impl BunshnApp {
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
             | EphemeralEvent::RunChanged { .. }
-            | EphemeralEvent::RunRemoved { .. } => return,
+            | EphemeralEvent::RunRemoved { .. }
+            | EphemeralEvent::RestartToUpdate => return,
         }
         cx.notify();
     }

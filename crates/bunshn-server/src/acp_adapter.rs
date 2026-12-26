@@ -19,8 +19,9 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
+    checkpoint::fail_turn,
     limits::only_reads,
-    provider::{ProviderAdapter, plan_mode, unused},
+    provider::{Left, ProviderAdapter, plan_mode, still_running, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -136,6 +137,8 @@ struct Session {
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     folders: Vec<String>,
+    /// The agent takes images in prompts (`promptCapabilities.image`).
+    images: std::sync::atomic::AtomicBool,
     proc: OnceLock<Arc<AcpProcess>>,
     state: Mutex<SessionState>,
 }
@@ -171,6 +174,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct AcpAdapter(Arc<Inner>);
 
+/// The folders to add to a session's own: the project's, and the thread's attachments once it has
+/// some (a new session then, which loads the old one).
+fn granted(spec: &AcpSpec, ctx: &ThreadCtx) -> Vec<String> {
+    let mut folders = ctx.extra_folders();
+    if spec.folder_arg.is_some() && std::path::Path::new(&ctx.attachments).is_dir() {
+        folders.push(ctx.attachments.clone());
+    }
+    folders
+}
+
 impl AcpAdapter {
     pub fn new(store: Arc<Mutex<Store>>, spec: AcpSpec) -> Self {
         Self(Arc::new(Inner {
@@ -205,7 +218,7 @@ impl AcpAdapter {
             anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
         }
         let mut cmd = Command::new(&spec.bin);
-        let folders = ctx.extra_folders();
+        let folders = granted(spec, ctx);
         if let Some(arg) = spec.folder_arg {
             for f in &folders {
                 cmd.args([arg, f]);
@@ -225,6 +238,7 @@ impl AcpAdapter {
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders,
+            images: Default::default(),
             proc: OnceLock::new(),
             state: Mutex::new(SessionState {
                 mode: ctx.thread.permission_mode,
@@ -248,6 +262,11 @@ impl AcpAdapter {
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+            let images = &init["agentCapabilities"]["promptCapabilities"]["image"];
+            session.images.store(
+                images.as_bool().unwrap_or(false),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let can_load = init["agentCapabilities"]["loadSession"]
                 .as_bool()
                 .unwrap_or(false);
@@ -432,7 +451,7 @@ impl AcpAdapter {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
-                && s.folders == ctx.extra_folders()
+                && s.folders == granted(&self.0.spec, ctx)
             {
                 return Ok(s);
             }
@@ -452,13 +471,13 @@ impl AcpAdapter {
             std::mem::take(&mut t.interrupt_requested)
         });
         if interrupted {
-            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+            return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("failed to start {}: {e}", self.0.spec.name);
-                self.fail_turn(&thread_id, turn_id, msg);
+                fail_turn(&self.0.store, &thread_id, turn_id, msg);
                 return;
             }
         };
@@ -468,28 +487,21 @@ impl AcpAdapter {
             st.interrupting = false;
             st.session_id.clone().unwrap_or_default()
         };
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if session.images.load(std::sync::atomic::Ordering::Relaxed) {
+            for i in crate::attachments::images(&ctx.attachments, &ctx.asked) {
+                let data = crate::http::base64(&i.bytes);
+                prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
+            }
+        }
         let res = session
             .proc()
             .request(
                 "session/prompt",
-                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+                json!({"sessionId": session_id, "prompt": prompt}),
             )
             .await;
         self.finish_turn(&session, res);
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
@@ -973,6 +985,17 @@ fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
     (models, opt["currentValue"].as_str().map(str::to_owned))
 }
 
+/// The words a harness may use for `e`, best first.
+pub(crate) fn effort_words(e: Effort) -> &'static [&'static str] {
+    match e {
+        Effort::Low => &["low", "minimal", "none"],
+        Effort::Medium => &["medium", "default", "low"],
+        Effort::High => &["high", "medium"],
+        Effort::XHigh => &["xhigh", "high", "max"],
+        Effort::Max => &["max", "xhigh", "high"],
+    }
+}
+
 /// The effort option (`thought_level` category: OpenCode `effort`, Grok `reasoning_effort`) and
 /// its offered value nearest to `e`, as `(configId, value)`.
 fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
@@ -989,13 +1012,7 @@ fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
         .flatten()
         .filter_map(|v| v["value"].as_str())
         .collect();
-    let wanted: &[&str] = match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
-    };
+    let wanted = effort_words(e);
     let value = wanted.iter().find(|w| offered.contains(w))?;
     Some((opt["id"].as_str()?.to_owned(), (*value).to_owned()))
 }
@@ -1182,8 +1199,9 @@ impl ProviderAdapter for AcpAdapter {
             .notify("session/cancel", json!({"sessionId": sid}));
         // An agent that ignores the cancel (seen with OpenCode stuck on a failing agent) is
         // killed; the turn then ends as interrupted.
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = session.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
@@ -1242,13 +1260,13 @@ impl ProviderAdapter for AcpAdapter {
             }
         };
         session.proc().respond(&pending.rpc_id, answer);
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(if remaining == 0 {
+            if remaining == 0 {
                 ThreadStatus::Working
             } else {
                 ThreadStatus::NeedsYou
-            }),
+            },
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
@@ -1269,6 +1287,15 @@ impl ProviderAdapter for AcpAdapter {
         if let Some(s) = session {
             s.proc().kill();
         }
+    }
+
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let left = threads.iter().filter_map(|(id, t)| {
+            let tree = t.session.as_ref()?.proc().tree();
+            still_running(&self.0.store, id, tree)
+        });
+        left.collect()
     }
 
     async fn end_unused(&self, before: i64) {

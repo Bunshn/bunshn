@@ -1,6 +1,6 @@
 # Keeps Cargo build output bounded. Runs daily as a scheduled task (install once with -Install)
 # and by agents after big builds:  pwsh -File scripts/target-cap.ps1
-#  1. deletes stray target dirs (anything but target/ and target-ui/, and target dirs inside worktrees)
+#  1. deletes stray target dirs (anything but target/ and target-ui/, mobile/target* and target dirs inside worktrees)
 #  2. cargo sweep: drops artefacts not used for $Days days
 #  3. if target/ + target-ui/ still exceed $CapGB, cargo clean them (target/ first) until under the cap
 param([int]$CapGB = 40, [int]$Days = 7, [switch]$Install)
@@ -31,7 +31,11 @@ $keep = @('target', 'target-ui') | ForEach-Object { Join-Path $repo $_ }
 $worktrees = git -C $repo worktree list --porcelain | Where-Object { $_ -like 'worktree *' } |
     ForEach-Object { (Resolve-Path $_.Substring(9)).Path } | Where-Object { $_ -ne $repo }
 $strays = @(Get-ChildItem $repo -Directory -Filter 'target*' | Where-Object { $_.FullName -notin $keep })
-foreach ($wt in $worktrees) { $strays += @(Get-ChildItem $wt -Directory -Filter 'target*' -ErrorAction SilentlyContinue) }
+# mobile/ is a workspace of its own but builds into target/ (mobile/.cargo/config.toml).
+$strays += @(Get-ChildItem (Join-Path $repo 'mobile') -Directory -Filter 'target*' -ErrorAction SilentlyContinue)
+foreach ($wt in $worktrees) {
+    $strays += @(Get-ChildItem $wt, (Join-Path $wt 'mobile') -Directory -Filter 'target*' -ErrorAction SilentlyContinue)
+}
 foreach ($s in $strays) {
     Write-Warning "Removing stray target dir $($s.FullName) ($(Get-SizeGB $s.FullName) GB)"
     Remove-Item $s.FullName -Recurse -Force -ErrorAction SilentlyContinue

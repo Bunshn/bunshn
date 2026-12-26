@@ -1,22 +1,35 @@
 # Releasing
 
 You never pick a number or make a tag. [semantic-release](https://semantic-release.gitbook.io) reads the
-commit messages and does both; `.github/workflows/release.yml` runs it for every push to two branches:
+commit messages and does both; `.github/workflows/release.yml` runs it for every push to two branches.
+
+Two products come from this repository, each with its own version, tags and notes:
+
+| Product | Tags |
+|---|---|
+| desktop and server | `v0.5.0`, `v0.5.0-dev.1` |
+| phone app (`mobile/`) | `mobile-v0.2.0`, `mobile-v0.2.0-dev.21` |
 
 | Branch | What a push publishes | Who gets it |
 |---|---|---|
-| `dev` | a test build, `0.5.0-dev.1`, `0.5.0-dev.2`, … (a GitHub pre-release) | installs of a test build, by themselves |
-| `main` | a release, `0.5.0` | everyone, at once, and installs of a release by themselves: there is no draft |
+| `dev` | test builds, `-dev.N` (GitHub pre-releases) | desktop installs of a test build, by themselves |
+| `main` | releases | everyone, at once, and desktop installs of a release by themselves: there is no draft |
+
+The phone app updates itself too ("Phone app").
 
 ```
-push ─┬─ CI (lint, test, deps) ────────────┐
-      └─ version ── build Windows + Linux ─┴─ attest ── sign ── publish ── (main only) merge main into dev
+push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
+      └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
 ```
+
+`publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
+published. So a broken phone build stops a desktop release too.
 
 ## Which commits release
 
-Bunshn follows [Semantic Versioning](https://semver.org), with one version for every crate. The
-largest change since the last release decides:
+Bunshn follows [Semantic Versioning](https://semver.org), with one version for every crate of a
+product. The largest change to the product since its last release decides:
 
 | Commit | Bump while `0.x` | From `1.0.0` |
 |---|---|---|
@@ -25,25 +38,125 @@ largest change since the last release decides:
 | `feat!:`, or a `BREAKING CHANGE:` footer | minor | major |
 | `docs:`, `test:`, `ci:`, `chore:`, `refactor:` | no release | no release |
 
-Breaking means a `PROTOCOL_VERSION` bump, or anything that drops data or settings. Append-only protocol
+Breaking means a `PROTOCOL_VERSION` bump (old phones and servers stop working), or anything that drops data or settings. Append-only protocol
 additions are not breaking. The commit's first line becomes a line of the release notes, so write it
-for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs`.
+for users. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.mjs`.
+
+## Which product a commit releases
+
+`packaging/release/products.mjs` decides by the files a commit changes, unless its scope says:
+
+| Commit touches | Releases |
+|---|---|
+| only `mobile/` | phone app |
+| anything else, not shared | desktop |
+| `mobile/` and desktop files | both, with the same line; split the commit if it should differ |
+| `crates/bunshn-protocol`, `crates/bunshn-client` | both |
+| any, with scope `(desktop)` or `(mobile)` | only that one; the scope is left out of the note |
+| a shared crate and breaking (`!`) | both, whatever the scope |
+
+A product whose last tag has another `PROTOCOL_VERSION` gets at least a minor release, whatever the
+commits are called. When a change to a shared crate means nothing to phone users, write
+`feat(desktop):`.
+
+CI's `changes` job fails if a line of `crates/bunshn-protocol/tests/golden.txt` of either product's
+last release is gone or changed while `PROTOCOL_VERSION` is the same (`packaging/release/protocol.mjs`).
+It does not see a field added to a list at the very end of a message, which looks like something
+appended. Lines of `tests/frozen.txt` (the messages that work across versions) must stay exactly,
+whatever the protocol number.
+
+GitHub's "latest" release is always a desktop one: installed desktops and the install scripts read
+it. `publish` checks it; repair with `gh release edit vX.Y.Z --latest`.
+
+Never make a `mobile-v*` tag by hand. semantic-release reads which channel a tag is on per commit, so
+both configurations must keep the same `branches`. The phone app's first tags are on `d0c1417`, the
+merge that brought `mobile/` in: never rebase or squash it.
 
 ## Steps
 
-1. Work on `dev`, or merge a pull request into it. A new push stops the build of the one before.
+1. Work on `dev`, or merge a pull request into it. A push during a run waits for it to end; the older
+   run then publishes nothing and the newest one releases everything.
+   Before a push, `pwsh -File scripts/check.ps1` runs what CI will check.
 2. Download the newest `-dev.N` build from the releases page and try it.
-3. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide the
-   single commits from semantic-release.
+3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
+   with draft notes for both products. Merging it is the one manual step of a release: use a **merge
+   commit**, as a squash would hide the single commits from semantic-release.
 
-If a run fails, nothing was published: fix it with a new push, or re-run the failed jobs.
+If a run fails before `publish`, nothing was published: fix it with a new push, or re-run the failed
+jobs.
+
+### If publish fails
+
+The phone app may be out already, and the failed release may have left its tag behind. A re-run then
+releases nothing for that tag, and fails at "Check that the releases are out". First remove what is
+left of it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`):
+
+```sh
+gh release delete TAG --yes   # the draft, if there is one
+git push --delete origin TAG refs/notes/semantic-release-TAG
+```
+
+The ruleset "release tags" lets only an admin delete a tag. Then:
+
+- **The branch has not moved:** re-run the failed jobs.
+- **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
+
+With GitHub's immutable releases (off) this stays as it is for a draft or a missing release. A tag
+whose release was once published could not be used again, even after deleting both.
+
+## The merge back into dev
+
+After a release from `main`, merge `main` into `dev` and push it, or `dev` goes on numbering test
+builds of the version that is out. Agents do this under the user's standing approval for `dev`:
+
+```sh
+git fetch origin --tags && git switch --detach origin/dev && git merge --no-ff -m "chore: merge main into dev" origin/main && git push origin HEAD:dev
+```
+
+Until then `scripts/check.ps1` fails, and a run on `dev` stops before it builds or publishes anything
+(`packaging/release/merged-back.mjs`). The push of the merge starts a new run.
+
+## Who can publish
+
+Nothing waits for approval: a push to `dev` publishes signed test builds, a merge into `main` a
+release. So whoever can change those two branches can have anything signed. The environments that
+hold the keys, `release` (desktop) and `release-mobile` (phone), are limited to `dev` and `main`, so a
+workflow on another branch or a pull request does not get them.
+
+Rulesets let only admins update `dev`. `main` changes through pull requests only, for admins too,
+and only with a green `check`, which nobody can bypass. Merging one also needs the admin's bypass of
+the rule that only admins update `main`.
+
+Whoever may write to the repository can still:
+
+- create `v*` and `mobile-v*` tags (only changing and deleting them is restricted), which upsets the
+  numbering: a release tag that `main` never released stops every release run until an admin deletes
+  it (`packaging/release/stray-tags.mjs`; one put straight on a commit of `main` is not noticed);
+- create, edit and delete releases, mark one "latest", and replace the files of a published one;
+- push other branches, open pull requests, and run, cancel or re-run workflows.
+
+They cannot sign. Installed desktops take only what is signed, but a fresh install does not check
+that: `install.ps1` and `install.sh` compare only the SHA-256 that GitHub gives for the file, and a
+download by hand checks nothing. `gh attestation verify` (below) does.
+
+Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
+workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
+`Cargo.lock`, `build.rs` files and the Gradle files under `mobile/android`.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
-`Cargo.toml` always says `0.0.0-dev`; the workflow puts the real version in before it builds.
-Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
+Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
+before it builds. A dependency change in a shared crate needs both lock files.
+No build that is signed or published uses a build cache, test builds included: whatever got into one
+would ship. CI's lint and test jobs use one.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
-Anyone can check that a download came from this workflow: `gh attestation verify FILE -R Bunshn/bunshn`.
+Anyone can check that a download came from this workflow, run for the branch that releases it
+(`refs/heads/dev` for a `-dev.N` build):
+
+```sh
+gh attestation verify FILE -R Bunshn/bunshn \
+  --signer-workflow Bunshn/bunshn/.github/workflows/release.yml --source-ref refs/heads/main
+```
 
 ## Downloads
 
@@ -51,6 +164,7 @@ Anyone can check that a download came from this workflow: `gh attestation verify
 |---|---|
 | `bunshn-X.Y.Z-windows-x86_64.zip`, `-setup.exe` | `packaging/windows/package.ps1` (NSIS, `bunshn.nsi`; the runner installs it with choco) |
 | `bunshn-X.Y.Z-linux-x86_64.tar.gz`, `.deb` | `packaging/linux/package.sh` (`dpkg-deb`) |
+| `bunshn-mobile-X.Y.Z-arm64.apk` | `mobile/scripts/android.sh`, signed in `sign-apk` |
 
 Both take a folder with the two programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
@@ -95,15 +209,16 @@ on other computers: those cannot connect until they are updated too.
 ### Update key
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
-signed with Ed25519 (`.github/release/sign.mjs`). Bunshn takes only what a key in
-`crates/bunshn-desktop/update-keys.txt` has signed. This protects against files that were changed on
+signed with Ed25519 (`packaging/release/sign.mjs`). A line `protocol N` names the protocol of that
+version, so that a client can be warned before it updates a server past what it speaks. Bunshn takes only what a key in
+`crates/bunshn-update/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
 someone who can push to `main` or `dev`, or has the key: they can sign. Nor does it notice when
 someone keeps new versions from being seen.
 
 To set it up, once:
 
-1. `node .github/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
+1. `node packaging/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
    public key: add it as a line to `update-keys.txt`.
 2. On GitHub, Settings > Environments: make `release`, limit its deployment branches to `main` and
    `dev`, and add the environment secret `UPDATE_KEY` with the content of FILE.
@@ -115,6 +230,64 @@ To set it up, once:
 To change the key, first release a version that lists both, signed with the old one. With no key in
 the file releases are not signed; with one but no secret the `sign` job fails, and nothing is
 published.
+
+## The update test
+
+After a desktop version is published, the job `update-test` installs the version before it of the
+same line on a Windows runner, once `gh attestation verify` has shown that this workflow built it,
+lets its own updater find, check and install the new one, and waits
+until that has reached its server (`scripts/update-test.ps1`; it also runs on your computer). If it
+fails the run is red, and nothing is deleted: take the build back. It does not try the Linux update,
+"Restart to update", the undo of a version that does not work, or the phone app.
+
+It asks GitHub without a token, as installs do, so GitHub's limit per address can fail it on a shared
+runner; the log then says so. A run that only passes when run again is marked with a warning.
+
+## Taking back a test build
+
+- **Still running:** `gh run cancel RUN` before `publish` starts. Not during it: that leaves a tag
+  without a release ("If publish fails").
+- **Published:** `gh release edit TAG --draft=true` hides it: installs that have not downloaded it
+  never see it. Keep the tag, so that its number is not used again. `--draft=false` brings it back.
+- **Already downloaded or installed:** installs never go back. Revert or fix on `dev` and push: the
+  next `-dev.N` replaces it. A build that cannot update itself has to be installed by hand.
+
+## Phone app
+
+Android refuses an update whose `versionCode` is not higher, so that is the number of commits of the
+whole repository. Never count only those of `mobile/`. Should the app move to a repository of its own
+again, add at least 1000, or phones refuse the update. The count rises along each line, not across
+them: a stable build can have the number of a test build, or a lower one.
+
+The app looks for `mobile-v*` releases when it is opened (at most every 4 hours), stays on its line as
+Bunshn does, and takes only an APK with GitHub's SHA-256, the same package and certificate and a
+higher `versionCode` (`mobile/core/src/update.rs`, `AppUpdate.kt`). It installs while it is in the
+background and holds nothing, or on "Install". The first builds with this must be installed by hand.
+To try it: a debug build takes an address from its file `update-feed` in place of GitHub.
+
+A release without an APK worth downloading is passed over for the next older one that is still newer,
+and a download that was no good is not fetched again.
+
+Before anything is published, the job `start-apk` installs the signed APK over the release before it
+on an emulator and starts it (`mobile/scripts/start-test.sh`, which also runs on your computer). If it
+does not show its first screen or does not stay up, neither product is published. It does not try a
+paired app, a real phone or an older Android.
+
+### Signing key
+
+Two secrets of the environment `release-mobile` (deployment branches `main` and `dev`):
+`ANDROID_KEYSTORE` (the keystore file in base64) and `ANDROID_KEYSTORE_PASSWORD`. GitHub does not show
+them again, so keep a copy elsewhere: Android updates an app only when the key is the same, and without
+it every phone must uninstall and pair again. Every build before 0.2.0-dev.21 has another key: it must
+be uninstalled first, then the phone paired again.
+
+`apksigner verify --print-certs FILE` shows for every release the certificate with SHA-256
+`e0d43d5d442dc1f4f562b4bc15879a545814750a92687e541befba20c0954282`; `sign-apk` fails on another.
+
+## The way back
+
+Revert the workflow change. Desktop tags, the updater and its key are untouched; delete `mobile-v*`
+releases and tags if needed.
 
 ## Licence notices
 

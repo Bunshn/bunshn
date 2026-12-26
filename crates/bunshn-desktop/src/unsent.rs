@@ -57,7 +57,7 @@ impl BunshnApp {
     }
 
     /// What the open thread will start with, while that can still be chosen here.
-    fn setup(&self) -> Option<ThreadSetup> {
+    pub(crate) fn setup(&self) -> Option<ThreadSetup> {
         let v = self.cview()?;
         let worktree = self.new_worktree();
         (v.draft || worktree).then(|| ThreadSetup {
@@ -144,6 +144,9 @@ impl BunshnApp {
     /// The text of the main message box goes to `to` instead, after what was left there.
     pub(crate) fn readdress(&mut self, to: MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let there = self.typed(&to, cx);
+        if let Some(old) = self.unsent.to.clone().filter(|old| *old != to) {
+            self.move_attached(&old, &to);
+        }
         let old = self.unsent.to.replace(to);
         if let Some(old) = old.filter(|old| *old != there.to) {
             self.unsent.texts.insert(old.clone(), Unsent::nothing(old));
@@ -155,7 +158,13 @@ impl BunshnApp {
 
     /// Put a text that was not sent back into its box, before anything typed since. If that box is
     /// not on screen, a notification says so.
-    pub(crate) fn restore(&mut self, lost: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore(
+        &mut self,
+        mut lost: Unsent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        lost.text = self.unattach(&lost.to, lost.text);
         if self.box_for(&lost.to).is_none() {
             let note = Notification::error(format!("Prompt not sent: {}", lost.text));
             window.push_notification(note, cx);
@@ -187,7 +196,7 @@ impl BunshnApp {
     }
 
     /// Whose server keeps a box's text.
-    fn unsent_env(&self, to: &MessageTo) -> Option<&env::Env> {
+    pub(crate) fn unsent_env(&self, to: &MessageTo) -> Option<&env::Env> {
         Some(self.env_of_project(self.project_of(to)?))
     }
 

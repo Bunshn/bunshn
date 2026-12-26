@@ -1,9 +1,10 @@
 //! What a search looks for in a text: the same on the server, which finds it, and in the apps,
 //! which mark it.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
-use bunshn_protocol::Snippet;
+use bunshn_protocol::{ChildReport, Role, Snippet, split_attachments};
 
 /// Characters of text before the match in a snippet, and in all of it.
 const LEAD: usize = 40;
@@ -36,6 +37,18 @@ pub fn terms(query: &str) -> Vec<Term> {
         }
     }
     out
+}
+
+/// What the chat shows of a message as text, which is what a search looks in: without the words
+/// that the server puts around a sub-thread's reply, and without the paths of sent files.
+pub fn shown(role: Role, text: &str) -> Cow<'_, str> {
+    if role != Role::User {
+        return text.into();
+    }
+    match ChildReport::parse(text) {
+        Some(report) => report.reply.unwrap_or_default().into(),
+        None => split_attachments(text).1,
+    }
 }
 
 /// `text` as it is, anywhere, also inside a word.
@@ -255,5 +268,19 @@ mod tests {
             .collect();
         assert_eq!(marked, ["needle"]);
         assert_eq!(snippet("short", &terms("sho")).text, "short");
+    }
+
+    #[test]
+    fn only_what_the_chat_shows_is_looked_in() {
+        let report = ChildReport {
+            title: "Audit",
+            id: "01890a5d-ac96-774b-bcce-b302099a8057",
+            ok: true,
+            reply: Some("all **good**"),
+        };
+        assert_eq!(shown(Role::User, &report.to_string()), "all **good**");
+        let sent = bunshn_protocol::with_attachments(&["/data/a.png".into()], "look here");
+        assert_eq!(shown(Role::User, &sent), "look here");
+        assert_eq!(shown(Role::Assistant, &sent), sent);
     }
 }

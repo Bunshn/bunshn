@@ -140,7 +140,7 @@ impl BunshnApp {
             self.draft = None;
         }
         if self.selected_thread().is_none() {
-            self.drop_dictation();
+            self.drop_dictation(cx);
             self.selected = self.first_thread();
             if let Some(id) = self.selected.clone() {
                 self.select(id, window, cx);

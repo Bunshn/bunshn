@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MessageTo,
-    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
-    Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin, ThreadSetup,
-    ThreadStatus, Unsent, Workspace,
+    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MergeOutcome,
+    MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
+    Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin,
+    ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
-use bunshn_server::{Config, Server};
+use bunshn_server::{Config, Server, Timeouts};
 
 #[path = "support/temp.rs"]
 mod temp;
@@ -28,6 +28,11 @@ fn config(data_dir: &Path) -> Config {
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        // Tests of an agent that ignores Stop sit this out.
+        timeouts: Timeouts {
+            stop_grace: Duration::from_secs(1),
+            ..Default::default()
+        },
     }
 }
 
@@ -427,11 +432,13 @@ async fn rejects_bad_credentials() {
     server.shutdown().await;
 }
 
-/// Whoever has not shown a token gets one stream, room for a hello, and ten seconds.
+/// Whoever has not shown a token gets one stream, room for a hello, and a few seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_gets_little() {
     let data = temp_dir("stranger");
-    let server = start(&data).await;
+    let mut short = fake_config(&data, None);
+    short.timeouts.hello = Duration::from_secs(2);
+    let server = Server::start(short).await.unwrap();
     let addr = server.pairing().addr.parse().unwrap();
     let mut roots = rustls::RootCertStore::empty();
     let cert = std::fs::read(data.join("cert.der")).unwrap();
@@ -480,7 +487,7 @@ async fn a_stranger_gets_little() {
     assert!(sent_away(conn.closed().await));
 
     assert!(sent_away(silent.await.unwrap()));
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(8));
     server.shutdown().await;
 }
 
@@ -664,7 +671,10 @@ impl Rig {
                 self.reasoning_events += 1;
                 self.thinking.push_str(&text)
             }
-            ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+            ServerMsg::Ephemeral(_)
+            | ServerMsg::Response { .. }
+            | ServerMsg::Welcome { .. }
+            | ServerMsg::Update(_) => {}
         }
     }
 
@@ -694,13 +704,20 @@ impl Rig {
         self.events.iter().filter_map(text).collect()
     }
 
+    /// Wait for the end of a turn of `self.thread`. Not for any turn: another thread may end one
+    /// meanwhile, such as one that an agent's reply began.
     async fn wait_idle_after_turn(&mut self) -> Event {
+        let own = self.thread.clone();
         let done = self
-            .wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+            .wait_event(
+                |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == own),
+            )
             .await;
         // The status flip to Idle is broadcast with the completion.
-        self.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
-            .await;
+        self.wait_event(|e| {
+            matches!(e, Event::ThreadUpdated(t) if t.id == own && t.status == ThreadStatus::Idle)
+        })
+        .await;
         done
     }
 
@@ -3519,8 +3536,11 @@ impl Rig {
     async fn turn(&mut self, text: &str) -> bunshn_protocol::TurnInfo {
         self.prompt(text).await;
         self.wait_idle_after_turn().await;
+        let own = self.thread.clone();
         let Event::TurnCheckpointed { turn, .. } = self
-            .wait_event(|e| matches!(e, Event::TurnCheckpointed { .. }))
+            .wait_event(
+                |e| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == own),
+            )
             .await
         else {
             unreachable!()
@@ -7042,7 +7062,7 @@ async fn automations_auto_continue_and_needs_approval() {
         unreachable!()
     };
     assert!(
-        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.ends_with("pong"),
+        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.contains("pong"),
         "{text}"
     );
     let done = rig
@@ -7547,6 +7567,35 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .iter()
             .all(|m| !m.text.contains("one main thread"))
     );
+    // An agent that has fetched instructions with the rule in them is only reminded of it.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", serde_json::json!({})).await;
+    let before = rig.fake_log().matches("one main thread").count();
+    rig.turn("[text]").await;
+    let log = rig.fake_log();
+    assert!(log.contains("[Bunshn: Main thread: hand work"), "{log}");
+    assert_eq!(log.matches("one main thread").count(), before);
+    server.shutdown().await;
+}
+
+/// An agent is sent the reply of a sub-thread it started, whatever its auto-continue switch says.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_parents_agent_gets_the_reply_of_its_sub_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    assert!(!rig.snapshot_thread(&parent).await.auto_continue);
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    rig.events.clear();
+    let args = serde_json::json!({"title": "Worker", "prompt": "work [text]"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == parent && text.starts_with("[Bunshn] Child thread \u{201c}Worker"))
+    })
+    .await;
     server.shutdown().await;
 }
 
@@ -7873,13 +7922,22 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     let said = ask(&mut rig, "echo two; sleep 60", always).await;
     // No number comes back after a restart of the server: steps in old chats name them.
     assert!(run_id(&said) >= seen);
+    let other = ask(&mut rig, "echo two; sleep 61", None).await;
+    assert!(other.contains("did not run: your turn ended"), "{other}");
+    rig.wait_idle_after_turn().await;
+    // The shell may take longer to start than the call waited: read on until it has printed.
+    let mut said = said;
+    for _ in 0..600 {
+        if said.ends_with("\n\ntwo") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        said = mcp.say("read_command", json!({"id": run_id(&said)})).await;
+    }
     assert!(
         said.contains(" runs, since ") && said.ends_with("\n\ntwo"),
         "{said}"
     );
-    let other = ask(&mut rig, "echo two; sleep 61", None).await;
-    assert!(other.contains("did not run: your turn ended"), "{other}");
-    rig.wait_idle_after_turn().await;
 
     // No question from here on. One that runs already is not started twice.
     rig.events.clear();
@@ -8934,9 +8992,13 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
         share(&mut rig, name, &data.join("fake-mcp.log")).await;
     }
     rig.turn("hello").await;
+    rig.turn("again").await;
     let log = std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
     assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
     assert!(!log.contains(r#""new":"#), "{log}");
+    // Only for opening the thread, not for the turn in one that is open.
+    let asked = log.lines().filter(|l| *l == "config/read").count();
+    assert_eq!(asked, 1, "{log}");
     server.shutdown().await;
 }
 
@@ -9519,6 +9581,46 @@ async fn an_ordinary_parent_gets_no_report_unasked() {
     server.shutdown().await;
 }
 
+/// The reply to work the parent's agent asked for goes to it once: a turn the user starts
+/// afterwards is theirs. Work asked for while the child is at work is replied to as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_reply_is_sent_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let watcher = after_report(&mut rig, &child).await;
+    let ask = |text: &str| serde_json::json!({"thread_id": child.0, "text": text});
+    rig.events.clear();
+    mcp.tool("send_message", ask("[allow]")).await.unwrap();
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    mcp.tool("send_message", ask("[text]")).await.unwrap();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    for _ in 0..2 {
+        turn_of(&mut rig, &watcher).await;
+        rig.events.clear();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let reports = |prompts: Vec<String>| {
+        let all = prompts.into_iter();
+        all.filter(|p| p.starts_with("[Bunshn] Child thread"))
+            .count()
+    };
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    turn_of(&mut rig, &watcher).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    server.shutdown().await;
+}
+
 /// What `wait_thread` returns is not sent to the main thread a second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_main_thread_gets_the_reply_once() {
@@ -9547,6 +9649,365 @@ async fn a_waiting_main_thread_gets_the_reply_once() {
     server.shutdown().await;
 }
 
+/// Another thread's `wait_thread` gives the main thread nothing, so it still gets the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_threads_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let Response::Thread(other) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    send(&mut rig, &other.id, "[text]").await;
+    turn_of(&mut rig, &other.id).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &other.id));
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    let args = serde_json::json!({"thread_id": child.0});
+    let interrupt = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), interrupt);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
+/// A wait whose turn was stopped answers nobody: the report comes as a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    send(&mut rig, &main, "[slow]").await;
+    let token_file = data.join("mcp").join(format!("{}.json", main.0));
+    while !token_file.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let args = serde_json::json!({"thread_id": child.0});
+    let stop_both = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.events.clear();
+        rig.call(Request::Interrupt {
+            thread_id: main.clone(),
+        })
+        .await;
+        turn_of(&mut rig, &main).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), stop_both);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[1].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
+/// A turn that ends while a command still runs in the background is not the reply yet: the
+/// parent gets the one Claude gives when the command has ended, and only that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parent_gets_the_reply_after_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[command then]").await;
+    turn_of(&mut rig, &watcher).await;
+    // Longer than a held report waits for a thread that is done.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(prompts_of(&mut rig, &main).await.is_empty());
+    rig.events.clear();
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("BUILT"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// Each command that ends wakes the thread, which starts the next: still one report.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_background_commands_in_a_row_end_in_one_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[commands]").await;
+    for round in 1..=3 {
+        turn_of(&mut rig, &watcher).await;
+        // Longer than a held report waits for a thread that is done.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(prompts_of(&mut rig, &main).await.is_empty(), "{round}");
+        rig.events.clear();
+        std::fs::write(dir.join(format!("go-on-{round}")), "").unwrap();
+    }
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("ROUND 3"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// A queued prompt starts its turn as the first one ends: both are reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_prompt_does_not_swallow_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::QueuePrompt {
+        thread_id: child.clone(),
+        text: "[slow]".into(),
+    })
+    .await;
+    rig.events.clear();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    // The first turn's report, while the second still runs.
+    let report = rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == main && text.starts_with("[Bunshn] Child thread"))
+    });
+    let report = tokio::time::timeout(Duration::from_secs(10), report).await;
+    assert!(report.is_ok(), "no report of the first turn");
+    server.shutdown().await;
+}
+
+/// A turn the server's restart cut off is reported once the server is back, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_lose_a_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[hang]").await;
+    server.shutdown().await;
+    for start in 0..2 {
+        let server = start_fake(&data).await;
+        // Time for the report, and for a second one to show.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, main.clone()).await;
+        let said = rig.timeline().await.messages;
+        let reports = said
+            .iter()
+            .filter(|m| m.role == Role::User && m.text.starts_with("[Bunshn] Child thread"))
+            .count();
+        assert_eq!(reports, 1, "start {start}");
+        server.shutdown().await;
+    }
+}
+
+/// A command that never ends (a development server) does not keep the report for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_runs_on_does_not_keep_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
+    let mut config = fake_config(&data, claude);
+    config.timeouts.report_hold = Duration::from_secs(1);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[command]").await;
+    turn_of(&mut rig, &main).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert!(prompts[0].contains("pong"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// The report says how many files the turn changed, so that a claim can be checked against it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_says_how_many_files_the_turn_changed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // The fake's own log would count.
+    std::fs::write(dir.join(".gitignore"), "fake-claude.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    // A 0 after a command is not said: it may have changed files the count does not see.
+    let turns = [
+        ("[fs write a.txt=hi] [text]", Some(1)),
+        ("[text]", Some(0)),
+        ("[tool]", None),
+    ];
+    for (prompt, files) in turns {
+        rig.events.clear();
+        send(&mut rig, &child, prompt).await;
+        turn_of(&mut rig, &main).await;
+        let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+        match files {
+            Some(n) => {
+                let line = format!("\n\nFiles changed in this turn: {n}");
+                assert!(report.ends_with(&line), "{report}");
+            }
+            None => assert!(!report.contains("Files changed"), "{report}"),
+        }
+    }
+    server.shutdown().await;
+}
+
+/// A long reply is cut in the report, which says how to read the rest; `read_thread` gives
+/// all of it, in parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_reply_can_be_read_to_its_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[long]").await;
+    turn_of(&mut rig, &main).await;
+    let reply = format!("{}END", "x".repeat(17_000));
+    let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+    let hint = format!("read_thread with thread_id \"{}\", message ", child.0);
+    let at = report.split_once(&hint).expect("says how to read on").1;
+    let (message, at) = at.split_once(", offset ").unwrap();
+    let message: i64 = message.parse().unwrap();
+    let mut offset: u64 = at.split_once(']').unwrap().0.parse().unwrap();
+    let mut whole: String = reply.chars().take(offset as usize).collect();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    loop {
+        let args = serde_json::json!({"thread_id": child.0, "message": message, "offset": offset});
+        let part = mcp.tool("read_thread", args).await.unwrap();
+        let text = part["text"].as_str().unwrap();
+        assert!(text.len() <= 8000);
+        whole.push_str(text);
+        match part["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(whole, reply);
+    let args = serde_json::json!({"thread_id": child.0, "last": 1});
+    let listed = mcp.tool("read_thread", args).await.unwrap();
+    let text = listed["messages"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("message {message}, offset 8000]")),
+        "{text}"
+    );
+    server.shutdown().await;
+}
+
+/// Stop while the thread's files are still being snapshotted: the agent never gets the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_the_first_snapshot_is_not_lost() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // Enough files that the snapshot takes a while.
+    for i in 0..2000 {
+        std::fs::write(dir.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
+    }
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    // Another client: one client's Stop waits for its own prompt to be sent.
+    let (mut tx, _rx, _) = welcome(server.pairing(), None).await;
+    let req = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: "[slow]".into(),
+    };
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap_or_default();
+    assert!(!log.contains("[slow]"), "{log}");
+    server.shutdown().await;
+}
+
+/// The turn can end while the agent is still being told of an answered approval: the thread
+/// stays idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_approval_answer_does_not_leave_the_thread_working() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[write late]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    // Sent without waiting for the response, which the agent holds back until the turn has ended.
+    rig.next_id += 1;
+    let answer = Request::AnswerApproval {
+        approval_id: approval_id(&req),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    let msg = ClientMsg::Request {
+        id: rig.next_id,
+        req: answer,
+    };
+    rig.tx.send(&msg).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+        .await;
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
+        .await;
+    let id = rig.thread.clone();
+    assert_eq!(rig.snapshot_thread(&id).await.status, ThreadStatus::Idle);
+    server.shutdown().await;
+}
+
+/// A request of Codex's that comes with no turn open is answered, or it would wait for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_requests_after_the_turn_are_answered() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.turn("[after]").await;
+    let log = || std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
+    let want = [r#"answer after_ask: "decline""#, "answer after_question: {"];
+    let answered = async {
+        while !want.iter().all(|w| log().contains(w)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(10), answered).await;
+    assert!(answered.is_ok(), "{}", log());
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {
@@ -9554,17 +10015,14 @@ async fn a_refused_report_is_noted() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = one_main_thread(&mut rig).await;
-    // Spend the main thread's automatic turns.
-    let trigger = bunshn_protocol::Trigger::TurnEnded {
-        source: main.clone(),
-        children: false,
-        ok: None,
-    };
-    let req = automation(&rig, "again [text]", trigger, main.clone());
-    rig.call(req).await;
-    rig.prompt("go [text]").await;
-    rig.wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.last_error.is_some()))
-        .await;
+    // The main thread's automatic turns are spent (`automation_loop_guard_stops_a_chain` shows
+    // how that comes about).
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.execute(
+        "INSERT INTO auto_turns(thread_id, n) VALUES (?1, ?2)",
+        rusqlite::params![main.0, 25],
+    )
+    .unwrap();
     let child = child_of(&mut rig, &main).await;
     send(&mut rig, &child, "[text]").await;
     rig.wait_event(|e| {
@@ -9574,4 +10032,1442 @@ async fn a_refused_report_is_noted() {
     })
     .await;
     server.shutdown().await;
+}
+
+// ---- Attachments ----
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 1, 2, 3];
+
+/// Upload a file for `thread`'s message box and return its id.
+async fn upload(rig: &mut Rig, thread: &ThreadId, name: &str, bytes: &[u8]) -> String {
+    let req = Request::Upload {
+        to: MessageTo::Thread(thread.clone()),
+        name: name.into(),
+        bytes: bytes.to_vec(),
+    };
+    let Response::Uploaded(id) = rig.call(req).await else {
+        panic!("expected an id")
+    };
+    id
+}
+
+fn with_files(files: Vec<String>, request: Request) -> Request {
+    let (thread_id, text, queue) = match request {
+        Request::StartThread(start) => return Request::StartWithFiles { files, start },
+        Request::SendPrompt { thread_id, text } => (thread_id, text, false),
+        Request::QueuePrompt { thread_id, text } => (thread_id, text, true),
+        other => panic!("{other:?} takes no files"),
+    };
+    Request::SendWithFiles {
+        files,
+        thread_id,
+        text,
+        queue,
+    }
+}
+
+/// Send `text` with an image and a text file, run the turn, and return the paths the message
+/// names and the message.
+async fn send_files(rig: &mut Rig, text: &str) -> (Vec<String>, String) {
+    let thread = rig.thread.clone();
+    let files = vec![
+        upload(rig, &thread, r"C:\secret\..\shot.png", PNG).await,
+        upload(rig, &thread, "../notes.txt", b"hello").await,
+    ];
+    rig.events.clear();
+    let prompt = Request::SendPrompt {
+        thread_id: thread,
+        text: text.into(),
+    };
+    rig.call(with_files(files, prompt)).await;
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (paths, rest) = bunshn_protocol::split_attachments(&user.text);
+    assert_eq!(rest, text);
+    assert_eq!(paths.len(), 2, "{}", user.text);
+    assert!(paths[0].ends_with("shot.png") && paths[1].ends_with("notes.txt"));
+    for p in &paths {
+        assert!(Path::new(p).is_file(), "{p}");
+        assert!(p.contains(&rig.thread.0), "{p}");
+    }
+    let paths = paths.into_iter().map(str::to_owned).collect();
+    (paths, user.text.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_clears_the_files_of_threads_that_are_gone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    server.shutdown().await;
+    // What a delete that failed leaves behind.
+    let gone = data
+        .join("attachments/01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536")
+        .join("0".repeat(32));
+    std::fs::create_dir_all(&gone).unwrap();
+    start_fake(&data).await.shutdown().await;
+    assert!(gone.exists(), "not on the day it is first missed");
+    let missed = data.join("attachments/.unknown/01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536");
+    age(&missed, 8);
+    let server = start_fake(&data).await;
+    assert!(!gone.parent().unwrap().exists() && !missed.exists());
+    assert!(Path::new(&paths[0]).is_file());
+    server.shutdown().await;
+}
+
+fn age(file: &Path, days: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(then).unwrap();
+}
+
+/// A lost database knows no thread, which says nothing about the files that are there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_database_deletes_no_attachments() {
+    let data = temp_dir("data");
+    let thread = "01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536";
+    let file = data
+        .join("attachments")
+        .join(thread)
+        .join("0".repeat(32))
+        .join("a.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    // The start that makes the database takes no note of what it does not know.
+    start_fake(&data).await.shutdown().await;
+    assert!(file.is_file() && !data.join("attachments/.unknown").exists());
+    start_fake(&data).await.shutdown().await;
+    assert!(file.is_file());
+}
+
+/// The same for a database that was there and is gone: its folders, beside no database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_database_deletes_no_attachments() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    server.shutdown().await;
+    let after = temp_dir("lost");
+    std::fs::rename(data.join("attachments"), after.join("attachments")).unwrap();
+    let file = after.join(Path::new(&paths[0]).strip_prefix(&data).unwrap());
+    start_fake(&after).await.shutdown().await;
+    assert!(file.is_file() && !after.join("attachments/.unknown").exists());
+    start_fake(&after).await.shutdown().await;
+    assert!(file.is_file());
+}
+
+/// Refused for their number before anything looks at them, and so before the text is looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_uploads_than_a_message_takes_are_refused_first() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let files = vec!["0".repeat(32); bunshn_protocol::MAX_ATTACHMENTS + 1];
+    let thread_id = rig.thread.clone();
+    let text = "/clear".to_owned();
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Thread(thread_id.clone()),
+        text: text.clone(),
+        setup: Some(setup()),
+    });
+    let send = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: text.clone(),
+    };
+    let queue = Request::QueuePrompt { thread_id, text };
+    for req in [send, queue, start] {
+        let refused = rig.try_call(with_files(files.clone(), req)).await;
+        let why = refused.unwrap_err().message;
+        assert!(why.contains("at most"), "{why}");
+    }
+    server.shutdown().await;
+}
+
+/// What a sub-thread is asked to work on may be a file the user gave its parent. No further: not a
+/// grandparent's, a sibling's or a stranger's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_may_read_its_parents_files_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let top = rig.thread.clone();
+    let spawn = |parent: &ThreadId| Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Child".into(),
+        worktree: false,
+        base: None,
+    };
+    let mut made = Vec::new();
+    // Two children of `top`, and a child of the second.
+    for parent in [None, None, Some(1)] {
+        let req = spawn(parent.map_or(&top, |i: usize| &made[i]));
+        let Response::Thread(t) = rig.call(req).await else {
+            panic!("expected thread")
+        };
+        made.push(t.id);
+    }
+    let [child, sibling, grandchild]: [ThreadId; 3] = made.try_into().unwrap();
+    let stranger = rig.new_thread("Stranger").await;
+    let all = [&top, &child, &sibling, &grandchild, &stranger];
+    for (thread, parent) in [
+        (&child, Some(&top)),
+        (&sibling, Some(&top)),
+        (&grandchild, Some(&sibling)),
+        (&stranger, None),
+    ] {
+        rig.thread = thread.clone();
+        rig.prompt("hello [text]").await;
+        rig.wait_idle_after_turn().await;
+        let log = rig.fake_log();
+        let own = format!("mcp{}{}.json", std::path::MAIN_SEPARATOR, thread.0);
+        let args = log.lines().find(|l| l.contains(&own)).expect("args");
+        for other in all {
+            let rule = format!("attachments/{}/**)", other.0);
+            assert_eq!(
+                args.contains(&rule),
+                other == thread || Some(other) == parent,
+                "{thread:?} and {other:?}: {args}"
+            );
+        }
+    }
+
+    // The orchestrator starts threads in any project: its files stay with it.
+    let elsewhere = temp_dir("other");
+    let Response::Project(other) = rig
+        .call(Request::AddProject {
+            path: elsewhere.to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project")
+    };
+    let Response::Thread(orchestrator) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    let home = data.join("orchestrator");
+    turn_in(&mut rig, &orchestrator.id, &home, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &orchestrator.id));
+    let args = serde_json::json!({"prompt": "[text]", "project": other.id.0});
+    let made = mcp.tool("spawn_thread", args).await.unwrap();
+    let far = ThreadId(made["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == far))
+        .await;
+    assert_eq!(
+        rig.snapshot_thread(&far).await.parent_id,
+        Some(orchestrator.id.clone())
+    );
+    rig.dir = elsewhere;
+    let log = rig.fake_log();
+    assert!(log.contains(&format!("attachments/{}/**)", far.0)), "{log}");
+    let parents = format!("attachments/{}/**)", orchestrator.id.0);
+    assert!(!log.contains(&parents), "{log}");
+    server.shutdown().await;
+}
+
+/// A client sends a first message again when the reply to it was lost. The refusal leaves the files
+/// that the message which was taken names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sent_twice_keeps_the_files() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let files = vec![upload(&mut rig, &thread, "a.txt", b"hello").await];
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Thread(thread),
+        text: "[text] look".into(),
+        setup: Some(ThreadSetup {
+            worktree: false,
+            ..setup()
+        }),
+    });
+    rig.events.clear();
+    rig.call(with_files(files.clone(), start.clone())).await;
+    rig.wait_idle_after_turn().await;
+    assert!(rig.try_call(with_files(files, start)).await.is_err());
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (paths, _) = bunshn_protocol::split_attachments(&user.text);
+    assert!(Path::new(paths[0]).is_file(), "{paths:?}");
+    server.shutdown().await;
+}
+
+/// A fork's first prompt carries the earlier messages, file lists and all, before the user's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forks_first_image_goes_along() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    send_files(&mut rig, "[text] look").await;
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: rig.thread.clone(),
+            before_user_message: Some(1),
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id;
+    let images = |rig: &Rig| {
+        rig.fake_log()
+            .matches(r#""media_type":"image/png""#)
+            .count()
+    };
+    let before = images(&rig);
+    send_files(&mut rig, "[text] and this").await;
+    assert_eq!(images(&rig), before + 1, "{}", rig.fake_log());
+    server.shutdown().await;
+}
+
+/// A log as the harness got it, with JSON's doubled backslashes undone.
+fn plain(log: String) -> String {
+    log.replace("\\\\", "\\")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_reach_every_harness() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let dir_of = |rig: &Rig| format!("attachments/{}", rig.thread.0);
+
+    // Claude: the image as a block, the folder readable, and a command still first.
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    let log = plain(rig.fake_log());
+    assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+    assert!(log.contains(r#""media_type":"image/png""#), "{log}");
+    let rule = format!("{}/**)", dir_of(&rig));
+    assert!(
+        log.contains("--allowedTools Read(//") && log.contains(&rule),
+        "{log}"
+    );
+    let (_, message) = send_files(&mut rig, "/something [text]").await;
+    assert!(message.starts_with("/something [text]\n\n[Bunshn: Attached"));
+    assert!(plain(rig.fake_log()).contains(r#""content":"/something [text]\n"#));
+
+    for (provider, model) in [
+        (Provider::Codex, "gpt-6"),
+        (Provider::OpenCode, "opencode-go/glm-5.3-flash"),
+        (Provider::Grok, "grok-4.7-build-fast"),
+    ] {
+        rig.call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider,
+            model: Some(model.into()),
+        })
+        .await;
+        let (paths, _) = send_files(&mut rig, "[text] look").await;
+        let folder = dir_of(&rig);
+        if provider == Provider::Codex {
+            let log = plain(rig.codex_log());
+            assert!(log.contains(&paths[1]), "{log}");
+            assert!(log.contains(r#""type":"localImage""#), "{log}");
+        } else {
+            let log = rig.acp_log();
+            assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+            assert!(log.contains(r#"part: "image" "image/png""#), "{log}");
+            let log = plain(log).replace('\\', "/");
+            let granted = match provider {
+                Provider::Grok => format!("--add-dir {}", data.to_string_lossy()),
+                _ => format!("{folder}/*\":\"allow\""),
+            };
+            assert!(
+                log.contains(&granted.replace('\\', "/")),
+                "{granted}\n{log}"
+            );
+        }
+    }
+
+    // The message still names them after a restart, and they go with the thread.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: rig.thread.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = child.id.clone();
+    let (paths, message) = send_files(&mut rig, "[text]").await;
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (tx, rx, _) = welcome(server.pairing(), None).await;
+    (rig.tx, rig.rx) = (tx, rx);
+    assert!(
+        rig.timeline()
+            .await
+            .messages
+            .iter()
+            .any(|m| m.text == message)
+    );
+    rig.call(Request::DeleteThread {
+        thread_id: child.id.clone(),
+    })
+    .await;
+    assert!(!Path::new(&paths[0]).exists());
+    assert!(!data.join("attachments").join(&child.id.0).exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_takes_attachments() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "look").await;
+    let log = plain(http_log(&rig));
+    assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+    assert!(log.contains("data:image/png;base64,iVBORw0K"), "{log}");
+    let rule = format!("attachments/{}/*", rig.thread.0);
+    assert!(log.contains(&rule), "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_with_new_threads_queues_and_refusals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let staged = || std::fs::read_dir(data.join("attachments/.staged")).map_or(0, |d| d.count());
+
+    let big = rig
+        .try_call(Request::Upload {
+            to: MessageTo::Thread(main.clone()),
+            name: "big.bin".into(),
+            bytes: vec![0; bunshn_protocol::MAX_ATTACHMENT + 1],
+        })
+        .await
+        .unwrap_err();
+    assert!(big.message.contains("10 MiB"), "{}", big.message);
+
+    let file = upload(&mut rig, &main, "a.txt", b"a").await;
+    let send = |text: &str| Request::SendPrompt {
+        thread_id: main.clone(),
+        text: text.into(),
+    };
+    for (files, text) in [
+        (vec![file.clone()], "/clear"),
+        (vec![file.clone(); 11], "x"),
+        (vec!["../../..".into()], "x"),
+    ] {
+        assert!(rig.try_call(with_files(files, send(text))).await.is_err());
+    }
+    assert_eq!(staged(), 1);
+
+    // A first message makes its thread; the files are the new thread's.
+    let setup = ThreadSetup {
+        provider: Provider::ClaudeCode,
+        model: None,
+        permission_mode: PermissionMode::Default,
+        effort: None,
+        worktree: false,
+        base: None,
+    };
+    let new = Unsent {
+        to: MessageTo::New(rig.project.id.clone()),
+        text: String::new(),
+        setup: Some(setup),
+    };
+    let start = with_files(vec![file], Request::StartThread(new.clone()));
+    let Response::Thread(made) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    rig.thread = made.id.clone();
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let (paths, rest) = bunshn_protocol::split_attachments(&messages[0].text);
+    assert!(
+        rest.is_empty() && paths[0].contains(&made.id.0),
+        "{paths:?}"
+    );
+    assert_eq!(staged(), 0);
+
+    // Sent again with one more: one list. A fork gets copies of its own.
+    let file = upload(&mut rig, &made.id, "more.txt", b"m").await;
+    let again = bunshn_protocol::with_attachments(&[paths[0].to_owned()], "[text] again");
+    let send = Request::SendPrompt {
+        thread_id: made.id.clone(),
+        text: again.clone(),
+    };
+    rig.events.clear();
+    rig.call(with_files(vec![file], send)).await;
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (both, rest) = bunshn_protocol::split_attachments(&user.text);
+    assert_eq!((both.len(), &*rest), (2, "[text] again"), "{}", user.text);
+    let fork = Unsent {
+        to: MessageTo::Child(ChildOf::Fork(made.id.clone(), None)),
+        text: again,
+        ..new.clone()
+    };
+    let start = with_files(Vec::new(), Request::StartThread(fork));
+    let Response::Thread(forked) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    rig.thread = forked.id.clone();
+    rig.wait_event(
+        |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == forked.id),
+    )
+    .await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (own, _) = bunshn_protocol::split_attachments(&user.text);
+    assert!(
+        own[0].contains(&forked.id.0) && Path::new(own[0]).is_file(),
+        "{own:?}"
+    );
+
+    // Queued behind a running turn, and sent with its files when that ends.
+    rig.thread = main.clone();
+    rig.prompt("[slow]").await;
+    let file = upload(&mut rig, &main, "later.txt", b"l").await;
+    let queue = Request::QueuePrompt {
+        thread_id: main.clone(),
+        text: "[text] then".into(),
+    };
+    rig.call(with_files(vec![file], queue)).await;
+    rig.call(Request::Interrupt {
+        thread_id: main.clone(),
+    })
+    .await;
+    let sent = rig
+        .wait_event(|e| {
+            matches!(e, Event::MessageAppended { role: Role::User, text, .. }
+                if text.ends_with("[text] then") && text.contains("later.txt"))
+        })
+        .await;
+    assert!(matches!(sent, Event::MessageAppended { .. }));
+    server.shutdown().await;
+}
+
+// ---- merging a sub-thread's worktree into its parent ----
+
+/// A sub-thread of `parent` in a worktree of its own.
+async fn child_in_worktree(rig: &mut Rig, parent: &ThreadId) -> (ThreadId, PathBuf, String) {
+    let spawn = Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Child".into(),
+        worktree: true,
+        base: None,
+    };
+    let Response::Thread(t) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    let bunshn_protocol::Workspace::Worktree { path, branch } = t.workspace else {
+        panic!("no worktree")
+    };
+    (t.id, PathBuf::from(path), branch)
+}
+
+fn commit_file(dir: &Path, name: &str, text: &str) {
+    std::fs::write(dir.join(name), text).unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", name]);
+}
+
+/// HEAD, its branch, the index and the bytes of every file but git's own.
+fn exactly(dir: &Path) -> (String, String, String, Vec<(PathBuf, Vec<u8>)>) {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.file_name().unwrap() == ".git" {
+            } else if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    files.sort();
+    (
+        git_in(dir, &["rev-parse", "HEAD"]),
+        git_in(dir, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+        git_in(dir, &["ls-files", "--stage"]),
+        files,
+    )
+}
+
+async fn merge(rig: &mut Rig, thread: &ThreadId) -> Result<MergeOutcome, String> {
+    let req = Request::MergeIntoParent {
+        thread_id: thread.clone(),
+    };
+    match rig.try_call(req).await {
+        Ok(Response::Merge(m)) => Ok(m),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e.message),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_threads_branch_is_merged_into_its_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, branch) = child_in_worktree(&mut rig, &parent).await;
+
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::NothingToMerge)
+    );
+
+    // Fast forward, with an uncommitted change of the parent's that does not overlap.
+    commit_file(&wt, "new.txt", "new\n");
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    rig.events.clear();
+    let head = git_in(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::Merged {
+            commit: head,
+            files: 1
+        })
+    );
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    assert_eq!(read(&dir, "a.txt"), "mine\n");
+    assert_eq!(git_in(&dir, &["stash", "list"]), "");
+    for id in [&parent, &child] {
+        rig.wait_event(
+            |e| matches!(e, Event::GitStatusChanged { thread_id, .. } if thread_id == id),
+        )
+        .await;
+    }
+
+    // Both sides have moved: a merge commit, made by the repository's hooks' leave.
+    git_in(&dir, &["commit", "-qam", "parent"]);
+    commit_file(&wt, "more.txt", "more\n");
+    let Ok(MergeOutcome::Merged { commit, files: 1 }) = merge(&mut rig, &child).await else {
+        panic!("not merged")
+    };
+    assert_eq!(git_in(&dir, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(
+        git_in(&dir, &["log", "-1", "--format=%s"]),
+        format!("Merge branch '{branch}' into main")
+    );
+    // The sub-thread keeps its branch and worktree.
+    assert!(wt.is_dir());
+    git_in(&dir, &["rev-parse", "--verify", &branch]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_cannot_be_made_leaves_the_parent_as_it_was() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    // As on Windows: a checked out file need not have the bytes it had.
+    git_in(&dir, &["config", "core.autocrlf", "true"]);
+    // Settings that would stash or squash must not reach this merge.
+    git_in(&dir, &["config", "merge.autostash", "true"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "a.txt", "child\n");
+
+    // An uncommitted change in the parent that the merge would overwrite.
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    std::fs::write(dir.join("untracked.txt"), "u\n").unwrap();
+    let before = exactly(&dir);
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(
+        err.contains("nothing was changed") && err.contains("a.txt"),
+        "{err}"
+    );
+    assert_eq!(exactly(&dir), before);
+    assert_eq!(git_in(&dir, &["stash", "list"]), "");
+
+    // Conflicting commits, with another uncommitted file beside them.
+    git_in(&dir, &["commit", "-qm", "parent", "a.txt"]);
+    let before = exactly(&dir);
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::Conflicts(vec!["a.txt".into()]))
+    );
+    assert_eq!(exactly(&dir), before);
+    assert!(!dir.join(".git/MERGE_HEAD").exists());
+
+    server.shutdown().await;
+}
+
+/// The hooks of a tracked folder are the merged branch's own: none of them runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_runs_no_hook() {
+    const HOOKS: [&str; 7] = [
+        "pre-merge-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-merge",
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ];
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    std::fs::create_dir(dir.join("hooks")).unwrap();
+    for hook in HOOKS {
+        commit_hook(&dir, hook, "exit 0");
+    }
+    git_in(&dir, &["config", "core.hooksPath", "hooks"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    // The child rewrites every hook to leave a file behind, and so does a hook that the
+    // configuration names (git 2.54).
+    let ran = temp_dir("ran");
+    let mark = |hook: &str| {
+        format!(
+            "echo ran > '{}/{hook}'",
+            ran.to_string_lossy().replace('\\', "/")
+        )
+    };
+    for hook in HOOKS {
+        commit_hook(&wt, hook, &mark(hook));
+    }
+    git_in(&dir, &["config", "hook.named.command", &mark("named")]);
+    git_in(&dir, &["config", "hook.named.event", "post-merge"]);
+    git_in(&dir, &["config", "hook.a=b.command", &mark("equals")]);
+    git_in(&dir, &["config", "hook.a=b.event", "post-merge"]);
+    let none = || {
+        std::fs::read_dir(&ran)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    };
+
+    // Fast forward.
+    let clear = || {
+        for e in std::fs::read_dir(&ran).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    };
+    clear();
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+
+    // A merge commit.
+    commit_file(&dir, "parent.txt", "p\n");
+    commit_file(&wt, "child.txt", "c\n");
+    // Those two commits ran the hooks themselves.
+    clear();
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+
+    // The parent's checkout now holds the child's hooks: a new worktree runs none of them.
+    clear();
+    child_in_worktree(&mut rig, &parent).await;
+    rig.call(Request::GetGitStatus { thread_id: parent }).await;
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+    server.shutdown().await;
+}
+
+/// Commit `hooks/<name>` in the checkout `dir`, running `body`.
+fn commit_hook(dir: &Path, name: &str, body: &str) {
+    let path = dir.join("hooks").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let off = "core.hooksPath=none";
+    git_in(
+        dir,
+        &["-c", off, "add", "--chmod=+x", &format!("hooks/{name}")],
+    );
+    // Only this file, and past the hooks already there.
+    git_in(
+        dir,
+        &[
+            "-c",
+            "core.hooksPath=none",
+            "commit",
+            "-qm",
+            name,
+            "--allow-empty",
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merging_is_refused_where_it_does_not_fit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    // The fake harness writes a log where it runs.
+    commit_file(&dir, ".gitignore", "*.log\n");
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let refused = |r: Result<MergeOutcome, String>, why: &str| {
+        let err = r.unwrap_err();
+        assert!(err.contains(why), "{err}");
+    };
+
+    refused(merge(&mut rig, &parent).await, "no parent");
+    let shared = Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Shared".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(shared) = rig.call(shared).await else {
+        panic!("expected thread")
+    };
+    refused(merge(&mut rig, &shared.id).await, "no worktree");
+
+    let (child, wt, branch) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "c.txt", "c\n");
+
+    std::fs::write(wt.join("loose.txt"), "x\n").unwrap();
+    refused(merge(&mut rig, &child).await, "commit them first");
+    std::fs::remove_file(wt.join("loose.txt")).unwrap();
+
+    git_in(&wt, &["checkout", "-q", "-b", "elsewhere"]);
+    refused(merge(&mut rig, &child).await, "not on its branch");
+    git_in(&wt, &["checkout", "-q", &branch]);
+
+    // The parent's checkout: detached, in a merge, in a rebase.
+    git_in(&dir, &["checkout", "-q", "--detach"]);
+    refused(merge(&mut rig, &child).await, "detached HEAD");
+    git_in(&dir, &["checkout", "-q", "main"]);
+    let head = git_in(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    refused(merge(&mut rig, &child).await, "middle of a merge");
+    std::fs::remove_file(dir.join(".git/MERGE_HEAD")).unwrap();
+    std::fs::create_dir(dir.join(".git/rebase-merge")).unwrap();
+    refused(merge(&mut rig, &child).await, "middle of a rebase");
+    std::fs::remove_dir(dir.join(".git/rebase-merge")).unwrap();
+
+    // Either side at work.
+    for (busy, why) in [
+        (&child, "the sub-thread is working"),
+        (&parent, "the parent is working"),
+        (&shared.id, "is working in one of the two"),
+    ] {
+        rig.thread = busy.clone();
+        rig.prompt("[slow]").await;
+        refused(merge(&mut rig, &child).await, why);
+        rig.call(Request::Interrupt {
+            thread_id: busy.clone(),
+        })
+        .await;
+        rig.wait_idle_after_turn().await;
+    }
+
+    // Now it goes through.
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+
+    // A worktree that is no longer of the parent's repository.
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    git_in(&wt, &["init", "-q"]);
+    refused(merge(&mut rig, &child).await, "one repository");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_merges_its_sub_thread_during_its_own_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &me).await;
+    commit_file(&wt, "new.txt", "new\n");
+    rig.prompt("[slow]").await;
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let args = serde_json::json!({"thread_id": child.0});
+
+    // Plan mode changes nothing.
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(mode(PermissionMode::Plan)).await;
+    let err = mcp.tool("merge_thread", args.clone()).await.unwrap_err();
+    assert!(err.contains("plan mode"), "{err}");
+    assert!(!dir.join("new.txt").exists());
+    rig.call(mode(PermissionMode::Default)).await;
+
+    let out = mcp.tool("merge_thread", args.clone()).await.unwrap();
+    assert_eq!(out["result"], "merged", "{out}");
+    assert_eq!(out["files_changed"], 1);
+    assert_eq!(out["commit"], git_in(&dir, &["rev-parse", "HEAD"]).as_str());
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    let out = mcp.tool("merge_thread", args.clone()).await.unwrap();
+    assert_eq!(out["result"], "nothing_to_merge");
+
+    commit_file(&wt, "a.txt", "child\n");
+    commit_file(&dir, "a.txt", "parent\n");
+    let out = mcp.tool("merge_thread", args).await.unwrap();
+    assert_eq!(out["result"], "conflicts", "{out}");
+    assert_eq!(out["files"], serde_json::json!(["a.txt"]));
+    assert!(out["next"].as_str().unwrap().contains("parent's branch"));
+
+    let own = serde_json::json!({"thread_id": me.0});
+    let err = mcp.tool("merge_thread", own).await.unwrap_err();
+    assert!(err.contains("your own thread"), "{err}");
+    server.shutdown().await;
+}
+
+// ---- `ClientMsg::Update`, the first message that works across protocol versions ----
+
+async fn ask(
+    pairing: &Pairing,
+    token: &str,
+    ask: bunshn_protocol::UpdateAsk,
+) -> anyhow::Result<bunshn_protocol::UpdateState> {
+    let (mut tx, mut rx) = bunshn_client::open_quic(pairing).await?;
+    bunshn_client::ask_update(&mut tx, &mut rx, token, ask).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_local_token_or_a_paired_device_may_ask_for_an_update() {
+    use bunshn_protocol::UpdateAsk::Look;
+    let data = temp_dir("update-auth");
+    let server = start(&data).await;
+    let p = server.pairing().clone();
+    let state = ask(&p, &p.token, Look).await.unwrap();
+    assert_eq!(state.protocol, bunshn_protocol::PROTOCOL_VERSION);
+    assert_eq!(state.version, env!("CARGO_PKG_VERSION"));
+
+    let code = bunshn_client::new_pair_code(&data).unwrap();
+    for token in ["", "wrong", code.as_str()] {
+        let e = ask(&p, token, Look).await.expect_err(token);
+        assert!(e.is::<bunshn_client::Unauthorized>(), "{token}: {e:#}");
+    }
+    // None was spent by asking.
+    let coded = Pairing {
+        token: code,
+        ..p.clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&coded, None).await;
+    let device = bunshn_client::pair_token(&mut tx, &mut rx).await.unwrap();
+    ask(&p, &device, Look).await.unwrap();
+    server.shutdown().await;
+}
+
+/// Over SSH the proxy supplies the token, whether a server runs or not, and starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_is_asked_over_ssh() {
+    for running in [true, false] {
+        let data = temp_dir("update-stdio");
+        let server = if running {
+            Some(start(&data).await)
+        } else {
+            None
+        };
+        let frame = bunshn_protocol::encode(&ClientMsg::Update {
+            token: String::new(),
+            ask: bunshn_protocol::UpdateAsk::Look,
+        })
+        .unwrap();
+        let dir = data.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+                .args(["--stdio", "--data-dir"])
+                .arg(&dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(&frame).unwrap();
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            let _ = child.wait();
+            out
+        })
+        .await
+        .unwrap();
+        let msg: ServerMsg = bunshn_protocol::decode(&reply).unwrap();
+        let ServerMsg::Update(state) = msg else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(state.step, bunshn_protocol::UpdateStep::ByHand);
+        assert_eq!(
+            data.join("pairing.json").exists(),
+            running,
+            "no server started"
+        );
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+    }
+}
+
+/// A release feed on this machine: 0.6.0-dev.2, signed with a key made here, speaking
+/// protocol 99. Returns the source and how often the package was fetched.
+fn update_feed() -> (
+    bunshn_update::Source,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use std::io::{BufRead as _, Write as _};
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
+    let sum = bunshn_client::fingerprint(b"package");
+    let body = format!("bunshn 0.6.0-dev.2\nprotocol 99\n{sum} 7 {name}\n");
+    let list = format!("{}\n{body}", hex(key.sign(body.as_bytes()).as_ref()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let feed = format!("http://{}", listener.local_addr().unwrap());
+    let fetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fetched.clone();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut lines = std::io::BufReader::new(&conn).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            let answer = if first.contains("/releases?") {
+                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+            } else if first.contains("-update.txt") {
+                &list
+            } else {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "package"
+            };
+            let len = answer.len();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{answer}"
+            );
+        }
+    });
+    let source = bunshn_update::Source {
+        keys: hex(key.public_key().as_ref()),
+        feed: Some(feed),
+    };
+    (source, fetched)
+}
+
+fn update_setup(app: &Path, source: bunshn_update::Source) -> bunshn_server::update::Setup {
+    for name in ["bunshn-server", "bunshn-desktop"] {
+        std::fs::write(app.join(name), "old").unwrap();
+    }
+    bunshn_server::update::Setup {
+        current: bunshn_update::Version::parse("0.6.0-dev.1"),
+        source,
+        folder: Some(bunshn_update::Folder::at_dir(app.to_path_buf())),
+        why: None,
+        restart: Duration::from_secs(3),
+    }
+}
+
+/// Ask until the answer is at `step`.
+async fn wait_step(
+    pairing: &Pairing,
+    step: bunshn_protocol::UpdateStep,
+) -> bunshn_protocol::UpdateState {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = ask(pairing, &pairing.token, bunshn_protocol::UpdateAsk::Look)
+            .await
+            .unwrap();
+        if state.step == step {
+            return state;
+        }
+        assert!(std::time::Instant::now() < deadline, "{state:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_restart(rig: &mut Rig) {
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate) => return,
+            other => rig.absorb(other),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (temp_dir("up-data"), temp_dir("up-work"), temp_dir("up-app"));
+    let server = start_fake(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let thread = rig.thread.clone();
+    let open = Request::OpenTerminal {
+        thread_id: thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    assert_eq!(state.next_protocol, Some(99));
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "what Update now stops: {state:?}"
+    );
+
+    // Asked twice: one job, one download.
+    for _ in 0..2 {
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    }
+    let state = wait_step(&p, UpdateStep::Waiting).await;
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "{state:?}"
+    );
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    rig.call(Request::CloseTerminal {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_restart(&mut rig).await;
+    let send = Request::SendPrompt {
+        thread_id: thread.clone(),
+        text: "kept [text]".into(),
+    };
+    assert_eq!(rig.call(send).await, Response::Ok);
+    assert!(user_texts(&mut rig).await.is_empty(), "no turn begins now");
+    // Nobody restarted it: the prompt goes after all.
+    wait_users(&mut rig, &["kept [text]"]).await;
+    let state = wait_step(&p, UpdateStep::Failed).await;
+    assert!(state.words.contains("did not restart"), "{state:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_does_not_wait_and_cancel_forgets_the_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (
+        temp_dir("now-data"),
+        temp_dir("now-work"),
+        temp_dir("now-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let open = Request::OpenTerminal {
+        thread_id: rig.thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    wait_step(&p, UpdateStep::Waiting).await;
+    assert!(app.join(".update/ready").exists());
+    let state = ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert!(
+        !app.join(".update/ready").exists(),
+        "not installed at the next start"
+    );
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_update_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("hand-data"), temp_dir("hand-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    let mut setup = update_setup(&app, source);
+    setup.why = Some("why not".into());
+    server.set_up_updates(setup);
+    let p = server.pairing().clone();
+    for what in [UpdateAsk::Look, UpdateAsk::Now] {
+        let state = ask(&p, &p.token, what).await.unwrap();
+        assert_eq!(state.step, UpdateStep::ByHand);
+        assert_eq!(state.words, "why not");
+        assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    }
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}
+
+/// Claude's background commands and what Codex leaves running are work: an update waits for them
+/// and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_left_running_after_a_turn_holds_an_update_back() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir, app) = (
+            temp_dir("left-data"),
+            temp_dir("left-work"),
+            temp_dir("left-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = match provider {
+            Provider::Codex => {
+                let mut rig = provider_rig(&p, &dir, provider, "gpt-6-luna").await;
+                rig.turn("[left]").await;
+                rig
+            }
+            _ => {
+                let mut rig = Rig::new(&p, &dir).await;
+                rig.turn("[command]").await;
+                rig
+            }
+        };
+
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        // The thread and what it runs are named.
+        let what = if provider == Provider::Codex {
+            " left "
+        } else {
+            " left local_bash running"
+        };
+        assert!(state.words.contains(what), "{provider:?}: {state:?}");
+        assert!(
+            state.words.starts_with(['“', 'a']),
+            "{provider:?}: {state:?}"
+        );
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        // Still waiting after several looks.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        assert_eq!(state.step, UpdateStep::Waiting, "{provider:?}");
+        if provider == Provider::ClaudeCode {
+            rig.turn("[command ends]").await;
+        } else {
+            // "Update now" does not wait, and no longer says that it does.
+            let state = ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Restarting);
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
+}
+
+/// The restart is for the app beside the server: not for a paired device, nor for a client over
+/// SSH, which the server takes for one of its own machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_machines_own_client_is_told_to_restart() {
+    use bunshn_protocol::UpdateAsk;
+    use futures_lite::io::AssertAsync;
+    use std::process::{Command, Stdio};
+    let (data, dir, app) = (
+        temp_dir("told-data"),
+        temp_dir("told-work"),
+        temp_dir("told-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let coded = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..p.clone()
+    };
+    let (mut device_tx, mut device_rx, _) = welcome(&coded, None).await;
+
+    let mut ssh = Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .args(["--stdio", "--data-dir"])
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut ssh_tx, mut ssh_rx) = bunshn_client::from_stream(
+        AssertAsync::new(ssh.stdout.take().unwrap()),
+        AssertAsync::new(ssh.stdin.take().unwrap()),
+        (),
+    );
+    let (attached_tx, attached_rx) = tokio::sync::oneshot::channel();
+    let (told_tx, told_rx) = std::sync::mpsc::channel();
+    // The pipes block.
+    let over_ssh = tokio::task::spawn_blocking(move || {
+        futures_lite::future::block_on(async {
+            bunshn_client::handshake(&mut ssh_tx, &mut ssh_rx, "", None)
+                .await
+                .unwrap();
+            attached_tx.send(()).unwrap();
+            told_rx.recv().unwrap();
+            until_answer(&mut ssh_tx, &mut ssh_rx).await
+        })
+    });
+    attached_rx.await.unwrap();
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    told_tx.send(()).unwrap();
+    let restart = ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate);
+    assert!(
+        !until_answer(&mut device_tx, &mut device_rx)
+            .await
+            .contains(&restart)
+    );
+    assert!(!over_ssh.await.unwrap().contains(&restart));
+    let _ = ssh.kill();
+    let _ = ssh.wait();
+    server.shutdown().await;
+}
+
+/// Everything that came before the answer to a request sent now.
+async fn until_answer(tx: &mut ClientTx, rx: &mut ClientRx) -> Vec<ServerMsg> {
+    tx.send(&ClientMsg::Request {
+        id: 9,
+        req: Request::ListHarnesses,
+    })
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { id: 9, .. } => return got,
+            other => got.push(other),
+        }
+    }
+}
+
+/// What the app could not install at its start is told to who asked, and nothing restarts by
+/// itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_could_not_be_installed_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("stuck-data"), temp_dir("stuck-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    std::fs::create_dir_all(app.join(".update")).unwrap();
+    std::fs::write(app.join(".update/stuck"), "0.6.0-dev.2\nno room").unwrap();
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Failed);
+    let want = "0.6.0-dev.2 could not be installed there";
+    assert!(state.words.starts_with(want), "{state:?}");
+    assert!(state.words.contains("no room"), "{state:?}");
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}
+
+/// A pending wakeup is lost with the process, so an update waits for it. Cron timers come back
+/// with the next prompt: they are told of, not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_waits_for_a_wakeup_and_warns_of_crons() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for tag in ["[wakeup]", "[timer]"] {
+        let (data, dir, app) = (
+            temp_dir("wake-data"),
+            temp_dir("wake-work"),
+            temp_dir("wake-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        rig.turn(tag).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        if tag == "[wakeup]" {
+            assert!(state.words.ends_with(" waits for a wakeup"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+            wait_step(&p, UpdateStep::Waiting).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Waiting);
+            rig.turn("[wakeup off]").await;
+        } else {
+            assert!(state.words.starts_with("Timers in "), "{state:?}");
+            assert!(state.words.ends_with("next prompt"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
+}
+
+/// Cancel deletes what its job downloaded, not what the desktop app downloaded or offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_leaves_the_desktops_own_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for desktop in ["downloaded it", "offers it"] {
+        let (data, dir, app) = (
+            temp_dir("own-data"),
+            temp_dir("own-work"),
+            temp_dir("own-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, fetched) = update_feed();
+        server.set_up_updates(update_setup(&app, source.clone()));
+        let folder = bunshn_update::Folder::at_dir(app.to_path_buf());
+        let to = bunshn_update::Version::parse("0.6.0-dev.2").unwrap();
+        if desktop == "downloaded it" {
+            std::fs::create_dir_all(app.join(".update")).unwrap();
+            folder.fetch_from(&source, to).await.unwrap();
+        }
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        let open = Request::OpenTerminal {
+            thread_id: rig.thread.clone(),
+            cols: 80,
+            rows: 24,
+        };
+        rig.call(open).await;
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        if desktop == "offers it" {
+            folder.claim();
+        }
+        ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+        assert!(app.join(".update/ready").exists(), "{desktop}");
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown().await;
+    }
 }

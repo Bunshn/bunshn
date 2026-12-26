@@ -206,6 +206,15 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
 - **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
+- **Images and files:** paste (Ctrl+V) a screenshot or copied files, or drop files on the
+  message box. They show above the text, × removes one, and they go with the message; the agent
+  gets the files, on the server's computer also when you work from another one. A clipboard that
+  holds text pastes as text. At most 10 files of 10 MB each; no folders. At most 50 files or 100 MB
+  wait to be sent; beyond that the oldest are dropped, and a message that had one says so and
+  keeps your text. Attached files that
+  you have not sent are gone when you close the app. They are deleted with their thread. A
+  sub-thread may also read the files of the thread that started it, if that is in the same
+  project (Claude Code and Codex; OpenCode and Grok ask first).
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that
@@ -388,6 +397,9 @@ flowchart LR
 
 ## Git: worktrees, commit, push, pull requests
 
+Of Bunshn's own git commands only Commit and Push run your git hooks. A new worktree therefore runs
+no `post-checkout` hook: run such a setup step yourself, or ask the agent.
+
 **New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
 The thread then works in its own worktree on branch `bunshn/<thread>` (the folder and the `bunshn/` prefix are settings). Only offered for a draft,
 or an idle thread with no messages that is still in the main checkout.
@@ -399,7 +411,18 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 | Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
+| Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
 | Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+
+**Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
+`post-merge` and the rest): hooks kept in the repository would be those of the branch being
+merged. Filters or a `gpg.program` in your git config that point to scripts kept in the repository
+still run during a merge, in the merged branch's version. Run your checks yourself afterwards. Both threads must be idle
+(an agent may merge its own sub-threads during its turn, with `merge_thread`) and the sub-thread
+must have committed its work. Uncommitted changes in the parent stay; git refuses if the merge
+would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread
+merge the parent's branch into its own, solve them there and try again. The branch and the
+worktree stay until you remove them.
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
 sidebar badge follows their state.

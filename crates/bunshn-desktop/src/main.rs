@@ -1,9 +1,11 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod active;
 mod activity;
 mod add_tool;
 mod ask;
+mod attach;
 mod automations;
 mod cards;
 mod children;
@@ -45,6 +47,7 @@ mod remote;
 mod runs;
 mod scratchpad;
 mod search;
+mod serverupdate;
 mod session;
 mod settings;
 mod shell;
@@ -148,6 +151,7 @@ struct BunshnApp {
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
+    active: active::Strip,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
     /// History fetch in flight; live events for the thread are covered by its response.
@@ -155,6 +159,8 @@ struct BunshnApp {
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    /// Files attached to message boxes, and thumbnails of sent ones.
+    attached: attach::Attachments,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
@@ -181,6 +187,8 @@ struct BunshnApp {
     /// was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
+    /// A reply was lost with its connection; said in a notice at the next render.
+    reply_lost: bool,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
@@ -242,8 +250,8 @@ struct BunshnApp {
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
     sidebar_shown: bool,
-    /// Resizable shell panels, kept to read the sidebar width.
-    /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
+    /// The resizable shell panels, read for the widths the user dragged the sidebar and the tool
+    /// panel to. One per layout (sidebar shown x dock), so each layout keeps its own sizes.
     /// The resizable group does not apply `visible` changes reliably, so a layout only ever
     /// holds the panels it shows.
     shells: HashMap<String, Entity<ResizableState>>,
@@ -286,6 +294,8 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     updates: updater::Updates,
+    /// What the other computers' servers said about their updates.
+    server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
 }
 
 fn choice(
@@ -538,7 +548,9 @@ impl BunshnApp {
             term_redraw_pending: false,
             dictation: Default::default(),
             updates: Default::default(),
+            server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
+            reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
                     "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
@@ -565,11 +577,13 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
+            active: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
             loading: false,
@@ -699,6 +713,18 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
+            | Request::StartWithFiles {
+                start:
+                    Unsent {
+                        to: MessageTo::New(project_id),
+                        ..
+                    },
+                ..
+            }
+            | Request::Upload {
+                to: MessageTo::New(project_id),
+                ..
+            }
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
@@ -1092,36 +1118,75 @@ impl BunshnApp {
     fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        if u.text.is_empty() || !self.connected() {
+        let files = self.has_attached(to);
+        if (u.text.is_empty() && !files) || !self.connected() {
             return;
+        }
+        if self.attach_blocks(to, window, cx) {
+            return;
+        }
+        // A box with files alone has nothing typed, so no setup yet.
+        if u.text.is_empty() && self.unsent.to.as_ref() == Some(to) {
+            u.setup = self.setup();
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
-        if let (MessageTo::Thread(id), "/mcp") = (to, u.text.as_str()) {
+        if let (MessageTo::Thread(id), "/mcp", false) = (to, u.text.as_str(), files) {
             return self.refresh_tools(id.clone(), cx);
         }
-        self.send_message(u, window, cx);
+        self.send_with(u, true, window, cx);
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(u, false, window, cx);
+    }
+
+    /// [`Self::send_message`], with the files of its box if `attached`.
+    fn send_with(
+        &mut self,
+        u: Unsent,
+        attached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = match attached {
+            true => self.take_attached(&u.to),
+            false => Default::default(),
+        };
+        let mut sent = u.clone();
+        sent.text = files.text(&u.text);
+        let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
         let req = match (&u.to, &u.setup) {
             (MessageTo::Thread(id), None) => {
                 let mut busy = self
                     .threads
                     .iter()
                     .filter(|t| t.status != ThreadStatus::Idle);
-                prompt_request(busy.any(|t| &t.id == id), id, &u.text)
+                let queue = busy.any(|t| &t.id == id);
+                match files.is_empty() {
+                    true => prompt_request(queue, id, &sent.text),
+                    false => Request::SendWithFiles {
+                        files: files.ids(),
+                        thread_id: id.clone(),
+                        text: sent.text,
+                        queue,
+                    },
+                }
             }
-            _ => Request::StartThread(u.clone()),
+            _ if files.is_empty() => Request::StartThread(sent),
+            _ => Request::StartWithFiles {
+                files: files.ids(),
+                start: sent,
+            },
         };
-        let starts = matches!(req, Request::StartThread(_));
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
-            let shown = timeline::Item::message(Role::User, u.text.clone(), timeline::now_ms());
+            let shown = files.shown(&u.text);
+            let shown = timeline::Item::message(Role::User, shown, timeline::now_ms());
             self.tl.items.push(shown);
         }
         self.unsent.saved.sending(&u.to);
@@ -1145,6 +1210,7 @@ impl BunshnApp {
                 if app.starts_here(&u) {
                     app.tl = TimelineState::default();
                 }
+                app.give_attached(&u.to, files);
                 app.restore(u, window, cx);
             })
             .ok();
@@ -1156,7 +1222,10 @@ impl BunshnApp {
     /// The draft on screen shows this message, on its way.
     fn starts_here(&self, u: &Unsent) -> bool {
         self.draft.as_ref().is_some_and(|d| d.to() == u.to)
-            && self.tl.last_prompt() == Some(u.text.as_str())
+            && self
+                .tl
+                .last_prompt()
+                .is_some_and(|p| bunshn_protocol::split_attachments(p).1 == u.text.as_str())
     }
 
     /// A new thread has its first message: show it, unless the user has moved on.
@@ -1184,10 +1253,13 @@ impl BunshnApp {
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
-        if let Some(Err(e)) = reply {
-            self.error = Some(e);
-            cx.notify();
+        match reply {
+            Some(Ok(_)) => return,
+            Some(Err(e)) => self.error = Some(e),
+            // Not `error`: the reconnect clears that.
+            None => self.reply_lost = true,
         }
+        cx.notify();
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -1318,6 +1390,12 @@ impl BunshnApp {
                 }
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
+            // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
+                if env_id == self.envs[0].cfg.id && net::owns_server() {
+                    updater::restart(window, cx);
+                }
+            }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
             }
@@ -1399,12 +1477,9 @@ impl BunshnApp {
                     }
                     self.fetch_turns(window, cx);
                     // A turn, revert or rewind changed files on disk.
-                    if self.files.thread.as_ref() == Some(thread_id) {
-                        self.files_refresh(window, cx);
-                    }
-                    if self.code.thread.as_ref() == Some(thread_id) {
-                        self.code_refresh(cx);
-                    }
+                    self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
+                    self.reload_stale(window, cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -1583,13 +1658,27 @@ impl Render for BunshnApp {
                 );
             });
         }
+        if std::mem::take(&mut self.reply_lost) {
+            cx.defer_in(window, |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(
+                        "Connection lost, this may not have been done",
+                    )
+                    .autohide(false),
+                    cx,
+                );
+            });
+        }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
         // Only when nothing has focus: a select's open list lives in an overlay outside the root,
         // and pulling focus from it closed the select at once.
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
+        // Back from Settings or the Overview, with a tab that changed meanwhile.
+        self.reload_stale(window, cx);
         self.sync_preview(window, cx);
+        self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
@@ -1645,7 +1734,11 @@ impl Render for BunshnApp {
             self.sync_find(cx);
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
+        // Hidden views are not built: the chat behind Settings or a maximised panel, the
+        // closed panel and the hidden sidebar.
+        let settings = self.view == View::Settings;
         let main: AnyElement = match (title, view) {
+            _ if settings || max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
@@ -1674,6 +1767,7 @@ impl Render for BunshnApp {
                         div()
                             .w_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                            .children(self.render_active(window, cx))
                             .child(self.render_composer(&view, cx)),
                     ),
                 )
@@ -1697,12 +1791,13 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
+        let panel = (open && !settings)
+            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(window, cx),
             View::Chat | View::Overview => {
-                let sidebar = self.render_sidebar(cx);
+                let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
                 let range = |min: f32, max: f32| {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
@@ -1728,7 +1823,7 @@ impl Render for BunshnApp {
                     .clone();
                 self.shell_key = key.clone();
                 let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if plan.sidebar {
+                if let Some(sidebar) = sidebar {
                     group = group.child(
                         resizable_panel()
                             .size(px(theme::layout::SIDEBAR))
@@ -1740,20 +1835,25 @@ impl Render for BunshnApp {
                 if !max {
                     group = group.child(
                         resizable_panel()
-                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
+                            // The smallest window is narrower than both beside each other.
+                            .size_range(
+                                px(layout::MIN_CHAT
+                                    .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
+                                    ..px(f32::MAX / 4.),
+                            )
                             .child(main),
                     );
                 }
-                match dock {
-                    "dock" => group.child(
+                match panel {
+                    Some(panel) if max => group.child(resizable_panel().child(panel)),
+                    Some(panel) => group.child(
                         resizable_panel()
                             .size(px(dock_w))
                             .size_range(range(PANEL_MIN, PANEL_MAX))
                             .fixed()
                             .child(panel),
                     ),
-                    "max" => group.child(resizable_panel().child(panel)),
-                    _ => group,
+                    None => group,
                 }
                 .into_any_element()
             }

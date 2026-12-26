@@ -24,14 +24,17 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::CANCEL_GRACE,
+    acp_adapter::effort_words,
     acp_adapter::{
         OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
         summarize, truncate,
     },
+    checkpoint::fail_turn,
     http::{Endpoint, base64},
     limits::{only_reads, permits},
-    provider::{ProviderAdapter, compacted, is_compact, plan_mode, tool_state, unused},
+    provider::{
+        Left, ProviderAdapter, compacted, is_compact, plan_mode, still_running, tool_state, unused,
+    },
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -150,14 +153,7 @@ fn model_ref(id: &str, variant: Option<&str>) -> Option<Value> {
 
 /// The offered variant nearest to `e`.
 fn pick_variant(offered: &[String], e: Effort) -> Option<String> {
-    let wanted: &[&str] = match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
-    };
-    wanted
+    effort_words(e)
         .iter()
         .find(|w| offered.iter().any(|o| o == *w))
         .map(|w| (*w).to_owned())
@@ -779,12 +775,13 @@ impl OpenCodeHttp {
             std::mem::take(&mut t.interrupt_requested)
         });
         if interrupted {
-            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+            return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let s = match started {
             Ok(s) => s,
             Err(e) => {
-                self.fail_turn(
+                fail_turn(
+                    &self.0.store,
                     &thread_id,
                     turn_id,
                     format!("failed to start {NAME}: {e:#}"),
@@ -814,26 +811,21 @@ impl OpenCodeHttp {
         let (path, body) = if compact {
             (format!("/api/session/{sid}/compact"), json!({}))
         } else {
-            prompt_body(&s, &sid, text).await
+            let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
+            let (path, mut body) = prompt_body(&s, &sid, text).await;
+            if !images.is_empty() && path.ends_with("/prompt") {
+                let file = |i: &crate::attachments::Image| {
+                    let data = crate::http::base64(&i.bytes);
+                    json!({"uri": format!("data:{};base64,{data}", i.mime), "name": i.name})
+                };
+                body["files"] = json!(images.iter().map(file).collect::<Vec<_>>());
+            }
+            (path, body)
         };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
-            self.fail_turn(&thread_id, turn_id, format!("{e:#}"));
+            fail_turn(&self.0.store, &thread_id, turn_id, format!("{e:#}"));
         }
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, st: &mut St, thread_id: &ThreadId) -> Vec<Event> {
@@ -1311,8 +1303,9 @@ impl ProviderAdapter for OpenCodeHttp {
         let sid = s.sid();
         // The kill timer starts first: a wedged server may never answer the interrupt.
         let killer = s.clone();
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = killer.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
@@ -1320,7 +1313,7 @@ impl ProviderAdapter for OpenCodeHttp {
             }
         });
         let path = format!("/api/session/{sid}/interrupt");
-        match tokio::time::timeout(CANCEL_GRACE, s.call("POST", &path, None)).await {
+        match tokio::time::timeout(grace, s.call("POST", &path, None)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => eprintln!("{NAME}: interrupt: {e:#}"),
             Err(_) => eprintln!("{NAME}: interrupt: no answer"),
@@ -1377,13 +1370,13 @@ impl ProviderAdapter for OpenCodeHttp {
             }
             return Err(internal(format!("{e:#}")));
         }
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(if remaining == 0 {
+            if remaining == 0 {
                 ThreadStatus::Working
             } else {
                 ThreadStatus::NeedsYou
-            }),
+            },
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
@@ -1404,6 +1397,15 @@ impl ProviderAdapter for OpenCodeHttp {
         if let Some(s) = session {
             s.kill();
         }
+    }
+
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let left = threads.iter().filter_map(|(id, t)| {
+            let tree = &t.session.as_ref()?.tree;
+            still_running(&self.0.store, id, tree)
+        });
+        left.collect()
     }
 
     async fn end_unused(&self, before: i64) {

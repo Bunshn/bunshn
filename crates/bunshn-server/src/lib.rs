@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod attachments;
 mod automation;
 mod checkpoint;
 mod claude;
@@ -38,6 +39,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
+pub mod update;
 pub mod vault;
 mod workspace;
 
@@ -52,9 +54,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close, encode,
-    read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
+    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId,
+    ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -101,6 +103,37 @@ pub struct Config {
     pub mcp_bin: Option<PathBuf>,
     /// One executable for every language server (tests); otherwise `BUNSHN_LSP_<LANG>`, then `PATH`.
     pub lsp_bin: Option<PathBuf>,
+    pub timeouts: Timeouts,
+}
+
+/// Waits that tests make shorter.
+#[derive(Clone, Copy)]
+pub struct Timeouts {
+    /// How long a sub-thread's report is held back while its agent still has work in the
+    /// background (which it may never finish: a development server).
+    pub report_hold: Duration,
+    /// How long an agent may take to end a cancelled turn before its process is killed.
+    pub stop_grace: Duration,
+    /// How long a connection has to say hello.
+    pub hello: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            report_hold: Duration::from_secs(10 * 60),
+            stop_grace: acp_adapter::CANCEL_GRACE,
+            hello: HELLO_TIMEOUT,
+        }
+    }
+}
+
+/// What becomes of a prompt that meets a server restarting to update: kept for the next one.
+enum IfRestarting {
+    /// Queued at the back; `user`: the user wrote it.
+    Queue { user: bool },
+    /// It came from the queue: back to its place.
+    PutBack(bunshn_protocol::QueuedPrompt),
 }
 
 pub struct Server {
@@ -123,11 +156,17 @@ struct Core {
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
+    /// Threads whose agent has the delegate rule in the instructions it last fetched.
+    ruled: std::sync::Mutex<std::collections::HashSet<ThreadId>>,
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
+    timeouts: Timeouts,
+    /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
+    starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
+    updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
     /// while there is one.
     clients: Mutex<std::collections::BTreeMap<u64, (ClientInfo, quinn::Connection)>>,
@@ -146,6 +185,11 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
             .map_err(internal)?
+    }
+
+    /// Whether `token` is a paired device's. Never a pairing code: none is spent here.
+    fn paired(&self, token: &str) -> Result<bool> {
+        Ok(devices::check(lock(&self.store).db(), token, devices::now())?.is_some())
     }
 
     /// `Request::ListClients`: the newest connections first.
@@ -177,11 +221,32 @@ impl Core {
         }
     }
 
-    /// Start a turn: snapshot, then hand the prompt to the thread's harness.
+    /// The thread's agent fetched its instructions, with the delegate rule or without.
+    fn ruled(&self, thread: &ThreadId, with_rule: bool) {
+        let mut ruled = lock(&self.ruled);
+        if with_rule {
+            ruled.insert(thread.clone());
+        } else {
+            ruled.remove(thread);
+        }
+    }
+
+    /// Start a turn with a prompt the user sent.
     async fn send_prompt(
         &self,
         thread_id: bunshn_protocol::ThreadId,
         text: String,
+    ) -> Result<(), ProtoError> {
+        self.start_prompt(thread_id, text, IfRestarting::Queue { user: true })
+            .await
+    }
+
+    /// Start a turn: snapshot, then hand the prompt to the thread's harness.
+    async fn start_prompt(
+        &self,
+        thread_id: bunshn_protocol::ThreadId,
+        text: String,
+        keep: IfRestarting,
     ) -> Result<(), ProtoError> {
         // It is for the harness, not the model: nothing may stand before it, and what the next
         // prompt has to tell the agent waits for that one.
@@ -200,27 +265,56 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (ctx, turn_id) = if compact {
-            lock(&self.store).begin_own_turn(&thread_id, &text)?
-        } else {
-            lock(&self.store).begin_turn(&thread_id, &text)?
+        let (mut ctx, turn_id) = {
+            let mut store = lock(&self.store);
+            // Kept for the server that starts after the update.
+            if store.restarting {
+                return match keep {
+                    IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
+                    IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                };
+            }
+            let begun = if compact {
+                store.begin_own_turn(&thread_id, &text)?
+            } else {
+                store.begin_turn(&thread_id, &text)?
+            };
+            // Under the store lock: whoever sees the thread working finds it here.
+            lock(&self.starting).insert(thread_id.clone(), false);
+            begun
         };
         self.snapshot_before(&ctx, &turn_id).await;
+        if lock(&self.starting).get(&thread_id) == Some(&true) {
+            lock(&self.starting).remove(&thread_id);
+            self.end_before_start(&ctx, turn_id);
+            return Ok(());
+        }
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
+        ctx.asked = text.clone();
         let text = match &ctx.rewind_note {
             Some(note) if !compact => format!("{note}\n\n{text}"),
             _ => text,
         };
-        // Every prompt but a compact or a slash command carries the delegate rule and the project's steering: the tool server's
-        // instructions alone did not make a real agent delegate, and a thread without Bunshn
-        // tools has none.
+        // Every prompt but a compact or a slash command carries the delegate rule and the
+        // project's steering: the tool server's instructions alone did not make a real agent
+        // delegate. A reminder of the rule is enough for an agent that has it in those.
         let text = if compact || command {
             text
         } else {
-            let store = lock(&self.store);
+            let mut store = lock(&self.store);
             let mut before = String::new();
-            if let Some(rule) = mcp::delegate_rule(&store, &thread_id) {
+            if let Some(mut rule) = mcp::delegate_rule(&store, &thread_id) {
+                // Codex shows the instructions only once it looks its tools up, and Grok is
+                // not known to show them. A session that started before the mode has none.
+                if matches!(
+                    ctx.thread.provider,
+                    Provider::ClaudeCode | Provider::OpenCode
+                ) && lock(&self.ruled).contains(&thread_id)
+                    && store.mcp_server(&ctx.thread).is_some()
+                {
+                    rule = mcp::delegate_reminder(rule);
+                }
                 before = format!("[Bunshn:{rule}]\n\n");
             }
             let steering = store.steering(&thread_id);
@@ -230,13 +324,46 @@ impl Core {
             }
             before + &text
         };
-        match ctx.thread.provider {
+        let provider = ctx.thread.provider;
+        match provider {
             Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
             Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
             Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
             Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
         }
+        // Stop came while the harness took the prompt: now it can be told.
+        let stopped = lock(&self.starting).remove(&thread_id);
+        if stopped == Some(true) {
+            self.interrupt(&thread_id, provider).await?;
+        }
         Ok(())
+    }
+
+    /// Stop was pressed before the agent had the prompt: it does not get it.
+    fn end_before_start(&self, ctx: &store::ThreadCtx, turn_id: bunshn_protocol::TurnId) {
+        let thread_id = &ctx.thread.id;
+        // What that prompt would have told the agent waits for the next one.
+        lock(&self.store).keep_rewind_note(thread_id, ctx.rewind_note.as_deref());
+        let ended = bunshn_protocol::Event::TurnCompleted {
+            thread_id: thread_id.clone(),
+            turn_id,
+            ok: false,
+            error: Some("interrupted".to_owned()),
+            usage: None,
+        };
+        let idle = Some(bunshn_protocol::ThreadStatus::Idle);
+        if let Err(e) = checkpoint::emit(&self.store, thread_id, idle, vec![ended]) {
+            eprintln!("stop: failed to record it: {}", e.message);
+        }
+    }
+
+    async fn interrupt(&self, thread_id: &ThreadId, provider: Provider) -> Result<(), ProtoError> {
+        match provider {
+            Provider::ClaudeCode => self.claude.interrupt(thread_id).await,
+            Provider::OpenCode => self.opencode.interrupt(thread_id).await,
+            Provider::Codex => self.codex.interrupt(thread_id).await,
+            Provider::Grok => self.grok.interrupt(thread_id).await,
+        }
     }
 
     /// `/clear`: end the thread's agent and forget its session. No turn: the next prompt starts
@@ -254,8 +381,92 @@ impl Core {
         lock(&self.store).clear_context(thread_id, text)
     }
 
+    /// `Request::SendWithFiles`: name the uploads in the message, then send or queue it.
+    async fn send_with_files(
+        &self,
+        files: Vec<String>,
+        thread_id: ThreadId,
+        text: String,
+        queue: bool,
+    ) -> Result<Response, ProtoError> {
+        let _held = attachments::hold(&files).map_err(bad)?;
+        let (full, made) = self.attach(&thread_id, &files, &text)?;
+        let again = thread_id.clone();
+        let req = if queue {
+            Request::QueuePrompt {
+                thread_id,
+                text: full,
+            }
+        } else {
+            Request::SendPrompt {
+                thread_id,
+                text: full,
+            }
+        };
+        let done = Box::pin(self.handle(req)).await;
+        let data_dir = lock(&self.store).data_dir().to_path_buf();
+        match &done {
+            Ok(_) => attachments::discard(&data_dir, &files),
+            Err(_) => attachments::give_back(&data_dir, &again, &made),
+        }
+        done
+    }
+
+    /// `text` with the uploads `files` named in it, which are now `thread_id`'s, and those of
+    /// them to give back if the message is refused.
+    pub(crate) fn attach(
+        &self,
+        thread_id: &ThreadId,
+        files: &[String],
+        text: &str,
+    ) -> Result<(String, Vec<String>), ProtoError> {
+        let (named, rest) = bunshn_protocol::split_attachments(text);
+        if files.is_empty() && named.is_empty() {
+            return Ok((text.to_owned(), Vec::new()));
+        }
+        if commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp" {
+            return Err(bad(format!("{} takes no files", rest.trim())));
+        }
+        let data_dir = {
+            let store = lock(&self.store);
+            store.ctx(thread_id)?;
+            store.data_dir().to_path_buf()
+        };
+        if named.len() + files.len() > MAX_ATTACHMENTS {
+            return Err(bad(format!(
+                "a prompt takes at most {MAX_ATTACHMENTS} files"
+            )));
+        }
+        let mut paths = attachments::bring(&data_dir, thread_id, &named).map_err(bad)?;
+        let adopted = attachments::adopt(&data_dir, thread_id, files).map_err(bad)?;
+        paths.extend(adopted.paths);
+        let full = bunshn_protocol::with_attachments(&paths, &rest);
+        Ok((full, adopted.made))
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
+            Request::StartWithFiles { files, start } => self.start_thread(start, files).await,
+            Request::SendWithFiles {
+                files,
+                thread_id,
+                text,
+                queue,
+            } => self.send_with_files(files, thread_id, text, queue).await,
+            Request::Upload { to, name, bytes } => {
+                let data_dir = {
+                    let store = lock(&self.store);
+                    if let Some(thread) = to.thread() {
+                        store.ctx(thread)?;
+                    }
+                    store.data_dir().to_path_buf()
+                };
+                tokio::task::spawn_blocking(move || attachments::stage(&data_dir, &name, &bytes))
+                    .await
+                    .map_err(internal)?
+                    .map(Response::Uploaded)
+                    .map_err(bad)
+            }
             Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
                 if text.trim() == "/mcp" =>
             {
@@ -378,12 +589,11 @@ impl Core {
             }
             Request::Interrupt { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                match ctx.thread.provider {
-                    Provider::ClaudeCode => self.claude.interrupt(&thread_id).await?,
-                    Provider::OpenCode => self.opencode.interrupt(&thread_id).await?,
-                    Provider::Codex => self.codex.interrupt(&thread_id).await?,
-                    Provider::Grok => self.grok.interrupt(&thread_id).await?,
+                if let Some(stopped) = lock(&self.starting).get_mut(&thread_id) {
+                    *stopped = true;
+                    return Ok(Response::Ok);
                 }
+                self.interrupt(&thread_id, ctx.thread.provider).await?;
                 Ok(Response::Ok)
             }
             Request::AnswerApproval {
@@ -697,7 +907,11 @@ impl Core {
                     .await
             }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
-            Request::StartThread(u) => self.start_thread(u).await,
+            Request::MergeIntoParent { thread_id } => self
+                .merge_into_parent(thread_id, None)
+                .await
+                .map(Response::Merge),
+            Request::StartThread(u) => self.start_thread(u, Vec::new()).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
@@ -864,6 +1078,7 @@ impl Core {
             lock(&store).delete_rows(&doomed)?;
             search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
+                let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
                 let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
             }
             let forgot = match &doomed.project {
@@ -1062,7 +1277,18 @@ impl Server {
             );
         }
         let id = identity::load_or_create(&config.data_dir)?;
-        let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("bunshn.db"))?));
+        let db = config.data_dir.join("bunshn.db");
+        let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
+        let store = Arc::new(Mutex::new(Store::open(&db)?));
+        lock(&store).stop_grace = config.timeouts.stop_grace;
+        // Before anything is accepted, so no thread or upload appears meanwhile. A database made
+        // just now knows no thread, also when the one before it was lost: nothing goes then.
+        if had_db {
+            match lock(&store).thread_ids() {
+                Ok(known) => attachments::sweep(&config.data_dir, &known),
+                Err(e) => eprintln!("attachments not cleared: {}", e.message),
+            }
+        }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -1127,15 +1353,19 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
+            ruled: Default::default(),
             shared: {
                 let data = config.data_dir.clone();
                 std::thread::spawn(move || forge::protect(&data));
                 shared::Shared::new(store.clone(), config.data_dir.clone())
             },
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
+            timeouts: config.timeouts,
+            starting: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
+            updates: Default::default(),
             clients: Default::default(),
             store,
         });
@@ -1181,6 +1411,12 @@ impl Server {
             core,
             dir_lock,
         })
+    }
+
+    /// Let clients update this server (`ClientMsg::Update`); until then they are told to do it
+    /// on this computer.
+    pub fn set_up_updates(&self, setup: update::Setup) {
+        self.core.updates.set_up(setup);
     }
 
     pub fn pairing(&self) -> &Pairing {
@@ -1319,26 +1555,39 @@ async fn serve_connection(
     token: Arc<str>,
     stranger: Option<OwnedSemaphorePermit>,
 ) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + core.timeouts.hello;
     let conn = timeout_at(deadline, incoming).await?.context("handshake")?;
     let hello = async {
         let (send, mut recv) = conn.accept_bi().await?;
         let msg = read_frame_within::<ClientMsg, _>(&mut recv, MAX_HELLO.into()).await?;
         anyhow::Ok((send, recv, msg))
     };
-    let Ok(Ok((
-        mut send,
-        mut recv,
-        ClientMsg::Hello {
-            protocol_version,
-            token: client_token,
-            last_seq,
-        },
-    ))) = timeout_at(deadline, hello).await
-    else {
-        conn.close(close::BAD_HELLO.into(), b"expected hello");
-        return Ok(());
-    };
+    let (mut send, mut recv, protocol_version, client_token, last_seq) =
+        match timeout_at(deadline, hello).await {
+            Ok(Ok((
+                send,
+                recv,
+                ClientMsg::Hello {
+                    protocol_version,
+                    token,
+                    last_seq,
+                },
+            ))) => (send, recv, protocol_version, token, last_seq),
+            // Whatever the client's protocol: this is how one side catches up with the other.
+            Ok(Ok((send, _, ClientMsg::Update { token: given, ask }))) => {
+                let local = is_local(conn.remote_address(), conn.local_ip());
+                if !(local && same_secret(&given, &token) || core.paired(&given)?) {
+                    conn.close(close::UNAUTHORIZED.into(), b"bad token");
+                    return Ok(());
+                }
+                drop(stranger);
+                return update::answer(&core, &conn, send, ask).await;
+            }
+            _ => {
+                conn.close(close::BAD_HELLO.into(), b"expected hello");
+                return Ok(());
+            }
+        };
     // Version first, as `stdio.rs` does: an old client with a stale token is told to update,
     // not to re-pair.
     if protocol_version != PROTOCOL_VERSION {
@@ -1464,6 +1713,8 @@ async fn serve_connection(
             }
             change = kept.recv() => {
                 match change {
+                    // Only the app on this machine restarts: nothing for a paired device.
+                    Ok(bunshn_protocol::EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {
@@ -1560,8 +1811,11 @@ fn lane(req: &Request) -> Lane {
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        // Only reads, and git can take long.
+        | Request::GetDiff { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
+        | Request::StartWithFiles { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
         | Request::RemoveProject { .. }
@@ -1570,11 +1824,13 @@ fn lane(req: &Request) -> Lane {
         | Request::AnswerQuestion { .. }
         | Request::AllowWithKeys { .. } => Lane::Free,
         Request::Commit { .. }
+        | Request::MergeIntoParent { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }
+        | Request::SendWithFiles { .. }
         | Request::Interrupt { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
@@ -1582,7 +1838,13 @@ fn lane(req: &Request) -> Lane {
         | Request::RewindToTurn { .. }
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
-        | Request::DeleteThread { .. } => Lane::Work,
+        | Request::DeleteThread { .. }
+        // In order with the prompts they apply to, and they can wait for an agent to end.
+        | Request::SetThreadOptions { .. }
+        | Request::SetThreadProvider { .. }
+        | Request::SetThreadAgent { .. }
+        | Request::SetThreadEffort { .. }
+        | Request::SetAgentAccess { .. } => Lane::Work,
         Request::ListForges
         | Request::ForgeSignIn { .. }
         | Request::ForgeSignInPoll { .. }
@@ -1595,6 +1857,274 @@ fn lane(req: &Request) -> Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runner acts on every turn end and approval, however many events came in before it
+    /// could look.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flood_of_events_loses_no_report() {
+        use bunshn_protocol::{
+            ApprovalId, Automation, AutomationTarget, Event, Role, ThreadStatus, Trigger,
+        };
+        let dir = temp::temp_dir("flood");
+        // Both threads that are prompted stay busy, so the prompts wait in their queues and no
+        // agent is started.
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        // The runner is listening.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (main, watcher) = {
+            let mut st = lock(&server.core.store);
+            let Response::Project(p) = st
+                .handle(Request::AddProject {
+                    path: dir.to_string_lossy().into_owned(),
+                })
+                .unwrap()
+            else {
+                panic!("project")
+            };
+            let main = p.default_thread_id;
+            let watcher = st.new_top_thread(&p.id, "Watcher".into()).unwrap().id;
+            let child = st
+                .agent_child(&main, "Worker".into(), None, false, Default::default())
+                .unwrap()
+                .id;
+            for trigger in [
+                Trigger::TurnEnded {
+                    source: child.clone(),
+                    children: false,
+                    ok: None,
+                },
+                Trigger::NeedsApproval {
+                    source: child.clone(),
+                    children: false,
+                },
+            ] {
+                st.put_automation(Automation {
+                    id: String::new(),
+                    project_id: p.id.clone(),
+                    name: "watch".into(),
+                    prompt: "seen {title}".into(),
+                    trigger,
+                    target: AutomationTarget::Thread(watcher.clone()),
+                    enabled: true,
+                    created_by: None,
+                    last_run: None,
+                    next_run: None,
+                    last_error: None,
+                })
+                .unwrap();
+            }
+            st.begin_turn(&main, "work").unwrap();
+            st.begin_turn(&watcher, "watch").unwrap();
+            st.owe_reply(&main, &child).unwrap();
+            let (_, turn) = st.begin_turn(&child, "do it").unwrap();
+            let asked = Event::ApprovalRequested {
+                thread_id: child.clone(),
+                approval_id: ApprovalId("a".into()),
+                tool_name: "Bash".into(),
+                input_summary: String::new(),
+                input_json: String::new(),
+                call_id: None,
+            };
+            st.emit(&child, None, vec![asked]).unwrap();
+            let ended = Event::TurnCompleted {
+                thread_id: child.clone(),
+                turn_id: turn.clone(),
+                ok: true,
+                error: None,
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            st.finish_turn(
+                &child,
+                &turn,
+                true,
+                None,
+                (0, 0, 0),
+                None,
+                idle,
+                vec![ended],
+            )
+            .unwrap();
+            // Far more than the live channel holds, before the runner gets to run.
+            let noise = Event::MessageAppended {
+                thread_id: main.clone(),
+                role: Role::Assistant,
+                text: "noise".into(),
+                message_id: None,
+            };
+            st.emit(&main, None, vec![noise; 3000]).unwrap();
+            (main, watcher)
+        };
+        let queued = |thread: &ThreadId| -> Vec<String> {
+            let st = lock(&server.core.store);
+            let db = st.db();
+            let mut q = db
+                .prepare("SELECT text FROM prompt_queue WHERE thread_id = ?1")
+                .unwrap();
+            let rows = q.query_map([&thread.0], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        for _ in 0..100 {
+            if !queued(&main).is_empty() && queued(&watcher).len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Time for a second delivery to show.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reports = queued(&main);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].starts_with("[Bunshn] Child thread"));
+        assert_eq!(queued(&watcher).len(), 2, "event automations");
+        server.shutdown().await;
+    }
+
+    /// A report that arrives while an update restarts the server is kept as what it is, not as a
+    /// prompt of the user's, which a failed turn would hold back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_report_during_an_update_restart_is_not_the_users() {
+        let dir = temp::temp_dir("restart-report");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let parent = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            st.restarting = true;
+            p.default_thread_id
+        };
+        server
+            .core
+            .deliver(&parent, "[Bunshn] report".into())
+            .await
+            .unwrap();
+        let user: bool = lock(&server.core.store)
+            .db()
+            .query_row("SELECT user FROM prompt_queue", [], |r| r.get(0))
+            .unwrap();
+        assert!(!user);
+        server.shutdown().await;
+    }
+
+    /// A queued prompt or report on its way when an update restarts the server keeps its place
+    /// and whose it is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_caught_by_a_restart_keeps_its_place_and_kind() {
+        let dir = temp::temp_dir("restart-queued");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let (thread, popped) = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let thread = p.default_thread_id;
+            st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
+            st.queue_prompt(&thread, "mine", true).unwrap();
+            let popped = st.pop_prompt(&thread).unwrap().unwrap();
+            // The update starts between the queue being read and the prompt being sent.
+            st.restarting = true;
+            (thread, popped)
+        };
+        let text = popped.text.clone();
+        let keep = IfRestarting::PutBack(popped);
+        server.core.start_prompt(thread, text, keep).await.unwrap();
+        let queue: Vec<(String, bool)> = {
+            let st = lock(&server.core.store);
+            let mut q = st
+                .db()
+                .prepare("SELECT text, user FROM prompt_queue ORDER BY seq")
+                .unwrap();
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(
+            queue,
+            [("[Bunshn] report".into(), false), ("mine".into(), true)]
+        );
+        server.shutdown().await;
+    }
+
+    /// Uploads wait in the connection, not decoded in memory.
+    #[test]
+    fn uploads_run_in_order() {
+        let upload = Request::Upload {
+            to: MessageTo::New(bunshn_protocol::ProjectId("p".into())),
+            name: "a".into(),
+            bytes: Vec::new(),
+        };
+        assert!(matches!(lane(&upload), Lane::Line));
+    }
+
+    /// A diff holds up nothing; options keep their order against prompts.
+    #[test]
+    fn slow_requests_leave_the_line() {
+        let thread_id = ThreadId("t".into());
+        let diff = Request::GetDiff {
+            thread_id: thread_id.clone(),
+            scope: bunshn_protocol::DiffScope::Thread,
+        };
+        assert!(matches!(lane(&diff), Lane::Free));
+        let effort = Request::SetThreadEffort {
+            thread_id: thread_id.clone(),
+            effort: None,
+        };
+        let prompt = Request::SendPrompt {
+            thread_id,
+            text: String::new(),
+        };
+        assert!(matches!(lane(&effort), Lane::Work) && matches!(lane(&prompt), Lane::Work));
+        assert!(effort.thread_id() == prompt.thread_id());
+    }
 
     #[test]
     fn only_this_machine_is_local() {

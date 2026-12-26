@@ -544,6 +544,15 @@ impl Runs {
         all.threads.get(thread).cloned().unwrap_or_default()
     }
 
+    /// The commands that still run, of all threads, each with its thread.
+    pub fn going(&self) -> Vec<(ThreadId, String)> {
+        let all = lock(&self.all);
+        let going = all.threads.values().flatten().filter(|e| e.going());
+        going
+            .map(|e| (e.thread.clone(), lock(&e.live).run.command.clone()))
+            .collect()
+    }
+
     /// `Request::GetRuns`.
     pub fn list(&self, thread: &ThreadId) -> Vec<Run> {
         let mine = self.of(thread);

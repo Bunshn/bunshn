@@ -1,7 +1,32 @@
 # Bunshn
 
 Rust-only native client/server for coding agents.
-**Goal:** low RAM/CPU, native Rust UI. No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat). It must load lazily, cost nothing when closed, and never host app UI.
+**Goal:** native Rust UI, light on the machine ("How to work"). No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat). It must load lazily, cost nothing when closed, and never host app UI.
+
+## How to work
+
+Alignment
+- Before you start, state the goal and what "done" means. If the request can be read in ways that lead to different work, ask.
+- Do what was asked and nothing more. Report other problems you find; don't fix them.
+- Say what you tested, what you didn't, and what you're unsure of.
+- The user has approved pushing finished, checked work to `dev` (`pwsh -File scripts/check.ps1`). Changes
+  to pairing, access, updates, signing or release workflows need their second-thread review first.
+- It covers merging `main` back into `dev` after a stable release, which agents do then
+  (`docs/RELEASING.md` "The merge back into dev").
+- That approval does not cover changes to dependencies, `build.rs` or the Gradle build, nor merging
+  another person's pull request: these need the second-thread review or the user's yes.
+- Publishing a stable release, deleting, changing GitHub settings and everything else public need the
+  user's own yes.
+- A check that fails once and passes on a second run is a fault: report it, don't just run it again.
+
+Performance
+- Low memory and CPU use are product goals. Nothing may block the UI thread, poll when idle or grow without limit.
+- If a change touches startup, streaming, long chats or idle use, measure before and after and report both.
+
+Security
+- Treat everything from agents, clients, files and the web as untrusted: check sizes, paths and access on the server.
+- Never put secrets, tokens, personal paths, usernames, hostnames or private emails in code, logs, commits or screenshots.
+- Changes to pairing, access, updates, signing or release workflows need a review by a second thread.
 
 ## Layout
 
@@ -14,9 +39,12 @@ bunshn-desktop ──QUIC (or SSH stdio) / postcard frames──▶ bunshn-serve
 |---|---|
 | `crates/bunshn-protocol` | wire types (`ClientMsg` / `ServerMsg` / `Request` / `Event`), `postcard` frames (`u32` LE length + bytes, max 16 MiB), `PROTOCOL_VERSION` |
 | `crates/bunshn-client` | runtime-agnostic QUIC client (quinn), cert pinned by SHA-256, token hello. Feature `smol` (desktop) or `tokio` (server, tests) |
+| `crates/bunshn-update` | update checks, download, swap and undo, shared by desktop and server |
 | `crates/bunshn-server` | tokio + quinn server; SQLite state and event log; owns and spawns agent processes. Providers: `claude.rs`, `codex.rs`, `acp_adapter.rs` (ACP), `opencode_http.rs` |
 | `crates/bunshn-dictate` | local speech to text (Parakeet in plain Rust) |
+| `crates/bunshn-speak` | local text to speech (Kokoro in plain Rust) |
 | `crates/bunshn-desktop` | native UI on GPUI via `gpui-kit`; own rules in `crates/bunshn-desktop/CLAUDE.md` |
+| `mobile/` | Android phone app over a Rust core; a Cargo workspace of its own, rules in `mobile/CLAUDE.md` |
 
 Wire: one bidirectional QUIC stream per connection, ALPN `bunshn/1`. Data dir: `%APPDATA%\bunshn` on Windows (cert, token, `pairing.json`, `bunshn.db`). Every mutation appends to the `events` table and is broadcast; `Hello { last_seq }` replays missed events, otherwise sends a snapshot.
 
@@ -30,6 +58,7 @@ cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
 cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
+pwsh -File scripts/check.ps1                       # before a push: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
 ```
@@ -46,7 +75,6 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 - Kill a harness with its whole process tree (`job::contain`): npm harnesses run behind `cmd.exe` on Windows.
 - `anyhow` in binaries; `thiserror` if a library needs an error type.
 - Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, ISC, OFL for fonts) for everything linked or bundled, including assets a crate embeds; no GPL, MPL, EPL or other copyleft, no proprietary parts. Build-only crates (proc-macros, build scripts) are exempt. `deny.toml` (cargo-deny, run by the `.githooks` hooks) and `scripts/release-notices.ps1` check crates; neither sees a crate's embedded assets. Bunshn is `MIT OR Apache-2.0`.
-- Never commit personal paths, usernames or hostnames.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
 - Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. A worktree outside the main checkout needs the main `target/`, through a machine-local `.cargo/config.toml` in a parent folder or `CARGO_TARGET_DIR`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.
 
@@ -62,12 +90,14 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 Commit types publish software (`docs/RELEASING.md`), so choose them by what a user notices.
 
 - Branch from `dev`, and push or open PRs to `dev`. Each push there with a `feat:`, `fix:` or `perf:` publishes a test build.
-- `main` is what users download: a merge there publishes at once, with no draft. Push or merge to `main` only when the user asks for a release. "Commit and push" means `dev`.
+- `main` is what users download: a merge there publishes at once, with no draft. The user merges it themselves; when they ask for a release, prepare the pull request (`node packaging/release/stable-pr.mjs`). "Commit and push" means `dev`.
 - Merge `dev` into `main` with a merge commit, never a squash: semantic-release needs the single commits.
 - `feat:` and `fix:` only for what a user of Bunshn notices; pipelines, tooling and tests are `ci:`, `chore:`, `test:`. The first line becomes the release note, so write it for users.
 - Mark a breaking change (`PROTOCOL_VERSION` bump, dropped data or settings) with `!`, as in `feat!:`.
-- Never set a version, make a `v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
-- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a `main` release.
+- Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
+- A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
+- Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published.
 
 ## Where to look
 

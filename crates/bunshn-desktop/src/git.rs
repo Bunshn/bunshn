@@ -2,7 +2,8 @@
 //! remove-worktree dialogs, and the composer's "new worktree" choice.
 
 use bunshn_protocol::{
-    DirtyFile, DirtyStatus, GitStatus, PrState, Request, Response, Role, ThreadId, Workspace,
+    DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState, Request, Response, Role, ThreadId,
+    Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -119,6 +120,7 @@ pub enum GitCmd {
     PullRequest,
     NewWorktree,
     RemoveWorktree,
+    MergeIntoParent,
 }
 
 /// Send `req` from a dialog view; `done` runs on that view with the reply.
@@ -154,6 +156,45 @@ fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
 
 fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::error(text), cx);
+}
+
+/// The most files a notification about conflicts names.
+const MAX_NAMED: usize = 8;
+
+fn conflict_text(files: &[String]) -> String {
+    let mut text = files[..files.len().min(MAX_NAMED)].join("\n");
+    if files.len() > MAX_NAMED {
+        text += &format!("\nand {} more", files.len() - MAX_NAMED);
+    }
+    text
+}
+
+/// What the user reads after `MergeIntoParent`; after a merge, with the worktree's removal on
+/// offer.
+fn merge_note(outcome: MergeOutcome, app: WeakEntity<BunshnApp>, id: ThreadId) -> Notification {
+    match outcome {
+        MergeOutcome::NothingToMerge => Notification::info("Nothing to merge"),
+        MergeOutcome::Conflicts(files) => Notification::error(conflict_text(&files))
+            .title("Conflicts, nothing merged")
+            .autohide(false),
+        MergeOutcome::Merged { commit, files } => Notification::success(format!(
+            "{} · {files} file{}",
+            commit.get(..7).unwrap_or(&commit),
+            if files == 1 { "" } else { "s" }
+        ))
+        .title("Merged into parent")
+        .action(move |_, _, cx| {
+            let (app, id) = (app.clone(), id.clone());
+            Button::new("remove-merged-worktree")
+                .label("Remove worktree…")
+                .small()
+                .on_click(cx.listener(move |note, _, window, cx| {
+                    note.dismiss(window, cx);
+                    app.update(cx, |a, cx| a.open_remove(id.clone(), window, cx))
+                        .ok();
+                }))
+        }),
+    }
 }
 
 impl BunshnApp {
@@ -283,6 +324,40 @@ impl BunshnApp {
             .or_else(|| self.current_git().and_then(|g| g.branch.clone()))
     }
 
+    /// The thread has a worktree of its own, beside the checkout of a parent.
+    pub(crate) fn can_merge(&self, t: &bunshn_protocol::Thread) -> bool {
+        let parent = |p: &&bunshn_protocol::Thread| Some(&p.id) == t.parent_id.as_ref();
+        matches!(t.workspace, Workspace::Worktree { .. })
+            && self
+                .threads
+                .iter()
+                .find(parent)
+                .is_some_and(|p| p.project_id == t.project_id && p.workspace != t.workspace)
+    }
+
+    /// Merge a sub-thread's branch into its parent's checkout and say how that went.
+    pub(crate) fn merge_into_parent(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = thread_id.clone();
+        self.request_in(
+            Request::MergeIntoParent { thread_id },
+            window,
+            cx,
+            move |_, reply, window, cx| match reply {
+                Some(Ok(Response::Merge(outcome))) => {
+                    let app = cx.entity().downgrade();
+                    window.push_notification(merge_note(outcome, app, id), cx);
+                }
+                Some(Err(e)) => notify_err(window, cx, e),
+                _ => {}
+            },
+        );
+    }
+
     /// Run a git action (header menu or palette).
     pub(crate) fn run_git(&mut self, cmd: GitCmd, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.selected_thread().cloned() else {
@@ -307,6 +382,7 @@ impl BunshnApp {
                     );
                 }
             }
+            GitCmd::MergeIntoParent => self.merge_into_parent(thread.id, window, cx),
             GitCmd::RemoveWorktree => {
                 if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);
@@ -394,6 +470,13 @@ impl BunshnApp {
                     .disabled(st.branch.is_none() || st.remote_url.is_none())
                     .on_click(go(GitCmd::PullRequest)),
             );
+        if thread.as_ref().is_some_and(|t| a.can_merge(t)) {
+            menu = menu.separator().item(
+                PopupMenuItem::new("Merge into parent")
+                    .icon(icon("git-merge"))
+                    .on_click(go(GitCmd::MergeIntoParent)),
+            );
+        }
         if is_worktree {
             menu = menu.separator().item(
                 PopupMenuItem::new("Remove worktree…")

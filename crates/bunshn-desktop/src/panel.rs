@@ -1,5 +1,5 @@
-//! The right panel: one dock of tool tabs (Context, Activity, Diff, Files, Code), each its own
-//! component with its own toolbar. The user sizes the dock; maximise fills the window up to
+//! The right panel: one dock of tool tabs (`settings::PanelTab`), each its own component with
+//! its own toolbar. The user sizes the dock; maximise fills the window up to
 //! the sidebar.
 
 use std::collections::HashSet;

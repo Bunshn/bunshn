@@ -21,10 +21,11 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
 | Tool | Does |
 |---|---|
-| `list_threads`, `read_thread` | List and read the threads the caller can see |
+| `list_threads`, `read_thread` | List and read the threads the caller can see. `read_thread` returns the latest messages (`last`: default 10, at most 50), each cut at 8000 characters. With `message` it returns that one message alone, from the character `offset` (default 0); its `next_offset` is where to go on, `null` at the end |
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |
+| `merge_thread` | `git merge`, without git hooks, of a sub-thread's worktree branch into the branch checked out in its parent's checkout (`MergeIntoParent`). The thread must be one the caller can prompt, so never its own; a caller that is the parent may merge during its own turn. Answers `merged` (commit, files changed), `nothing_to_merge` or `conflicts` (the files; nothing is merged, and the child is to merge the parent's branch into its own first) |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `list_projects` | The projects with their folder and settings. Needs All access, as do the next three |
 | `add_project` | Adds an existing folder (absolute path) as a project, with the settings of `update_project` if given |
@@ -142,7 +143,7 @@ Further limits:
   - A new top-level thread each run.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
-- **Auto-continue** (`Thread.auto_continue`): when a spawned child finishes, its reply becomes the parent's next prompt. This is skipped while the parent is blocked in `wait_thread` on that child. A main thread of a one-main-thread project and the orchestrator's own thread get it always, whatever the switch: they are told to start the thread and end their turn, so the user can go on talking to them. If the loop guard refuses such a report, a note in their timeline names the child.
+- **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes that work, its reply becomes the parent's next prompt, once: later turns there are the user's. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.
 
 ## Desktop
 

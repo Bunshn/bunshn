@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use bunshn_client::scratch::{Page, added, follow, replacement};
 use bunshn_client::words::scratch_page;
-use bunshn_protocol::{MAX_SCRATCH, Request, Response, Role, ScratchPage, ThreadId, page_title};
+use bunshn_protocol::{MAX_SCRATCH, Request, Response, ScratchPage, ThreadId, page_title};
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
@@ -184,7 +184,6 @@ impl BunshnApp {
             }
             _ => None,
         };
-        let asked = |i: &Item| matches!(i, Item::Msg { role, .. } if *role == Role::User);
         let mut pages: Vec<i64> = Vec::new();
         for id in self.tl.items[range.clone()].iter().filter_map(written) {
             if !pages.contains(&id) {
@@ -193,7 +192,7 @@ impl BunshnApp {
         }
         if !pages.is_empty() {
             let rest = self.tl.items[range.end..].iter();
-            let later = rest.take_while(|i| !asked(i)).filter_map(written);
+            let later = rest.take_while(|i| !i.is_user()).filter_map(written);
             let later: Vec<i64> = later.collect();
             pages.retain(|id| !later.contains(id));
         }
@@ -282,7 +281,7 @@ impl BunshnApp {
         self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
             // Without a reply the connection dropped, and it is asked again at the next.
             let Some(Ok(Response::Scratch(pages))) = reply else {
-                return app.on_reply(reply, cx);
+                return reply.map_or((), |r| app.on_reply(Some(r), cx));
             };
             let there = |id: &i64| pages.iter().any(|p| p.id == *id);
             for id in asked.iter().filter(|id| !there(id)) {

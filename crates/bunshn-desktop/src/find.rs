@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bunshn_client::find::{self as text, Term};
-use bunshn_protocol::{FoundMessage, Request, Response, Role, ThreadId, ThreadStatus};
+use bunshn_protocol::{ChildReport, FoundMessage, Request, Response, Role, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -180,6 +180,8 @@ impl BunshnApp {
             return;
         }
         if !self.find.open {
+            // The chat is not there behind a maximised panel.
+            self.settings.panel_max = false;
             self.unmark(cx);
             self.find.open = true;
             self.find_typed(cx);
@@ -267,6 +269,7 @@ impl BunshnApp {
         if self.selected.as_ref() == Some(&thread)
             && let Some(id) = message
         {
+            self.settings.panel_max = false;
             self.find.set(text::terms(query));
             self.find.start = false;
             // Once the thread's messages are there, `load` goes on from here.
@@ -296,12 +299,25 @@ impl BunshnApp {
         }
     }
 
+    /// Open the report of a sub-thread, if the message is one.
+    fn unfold(&mut self, key: u64) {
+        let report = self.tl.items.iter().any(|i| {
+            matches!(i, Item::Msg { role: Role::User, text, .. }
+                if i.key() == key && ChildReport::parse(text).is_some())
+        });
+        if report {
+            let state = format!("report-{:?}-{key}", self.selected);
+            self.tl.group_open.insert(state, true);
+        }
+    }
+
     /// Bring a loaded message on screen, also one that the chat folds away, at its n-th match.
     fn show_match(&mut self, key: u64, nth: u32) {
         self.find.at = Some((Place::Loaded(key), nth));
         self.find.look += 1;
         self.find.reveal.set(true);
         self.tl.shown = Some(key);
+        self.unfold(key);
         let working = self
             .selected_thread()
             .is_some_and(|t| t.status == ThreadStatus::Working);
@@ -361,7 +377,8 @@ impl BunshnApp {
                     return None;
                 }
                 let n = drawn.get(key).copied();
-                let n = n.unwrap_or_else(|| terms[0].find_in(text).len() as u32);
+                let n =
+                    n.unwrap_or_else(|| terms[0].find_in(&text::shown(*role, text)).len() as u32);
                 (n > 0).then_some((*key, n))
             };
             let loaded: Vec<(u64, u32)> = self.tl.items.iter().filter_map(count).collect();
@@ -497,11 +514,11 @@ impl BunshnApp {
     }
 
     /// Mark the matches in the drawn text of an agent's message. Cheap when nothing changed.
-    pub(crate) fn mark_message(&self, key: u64, body: &str, cx: &mut Context<Self>) {
+    pub(crate) fn mark_message(&self, id: &str, key: u64, body: &str, cx: &mut Context<Self>) {
         let Some(current) = self.find.marks(key) else {
             return;
         };
-        let views = self.message_views(key, body);
+        let views = self.message_views(id, body);
         let mut marked = self.find.marked.borrow_mut();
         let mut texts = Vec::with_capacity(views.len());
         for (view, source) in views {
@@ -786,6 +803,38 @@ mod tests {
         cx.simulate_keystrokes("escape");
         draw(cx);
         assert!(app.read_with(cx, |app, _| !app.find.open && app.find.terms.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_match_in_a_folded_report_opens_it(cx: &mut TestAppContext) {
+        let report = ChildReport {
+            title: "needle",
+            id: "01890a5d-ac96-774b-bcce-b302099a8057",
+            ok: true,
+            reply: Some("a **needle**"),
+        };
+        let sent = bunshn_protocol::with_attachments(&["/d/needle.png".into()], "a needle");
+        let all = vec![
+            said(1, Role::User, &sent),
+            said(2, Role::User, &report.to_string()),
+        ];
+        let (app, cx) = chat(all, cx);
+        app.update_in(cx, |app, window, cx| {
+            app.settings.panel_max = true;
+            app.open_find(window, cx);
+            assert!(!app.settings.panel_max, "the chat is in sight");
+        });
+        look_for(&app, "needle", cx);
+        // Neither the path of the file nor the heading of the report.
+        assert_eq!(count(&app, cx).1, 2);
+        app.update(cx, |app, cx| {
+            app.find_go(Place::Loaded(app.tl.items[1].key()), 0, cx)
+        });
+        assert_eq!(count(&app, cx), (Some(2), 2));
+        app.read_with(cx, |app, _| {
+            assert!(app.tl.group_open.values().any(|open| *open));
+            assert!(!app.find.reveal.get(), "its line was scrolled to");
+        });
     }
 
     #[gpui_kit::test]
