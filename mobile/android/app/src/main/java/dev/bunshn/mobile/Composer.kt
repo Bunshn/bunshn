@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -60,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Hold
 import uniffi.bunshn_mobile_core.Link
@@ -141,6 +144,32 @@ private fun Queue(app: App, waits: List<Queued>, online: Boolean, alone: Boolean
     }
 }
 
+/** The files that go with the next message; the server has them, so they can be from the computer. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Files(app: App, files: List<Attached>) {
+    if (files.isEmpty()) return
+    FlowRow(
+        Modifier.padding(start = 12.dp, end = 4.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        files.forEach { file ->
+            Frame {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        file.name, Modifier.weight(1f, fill = false).padding(start = 12.dp), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Icon(
+                        painterResource(R.drawable.x), "Remove ${file.name}",
+                        Modifier.clickable(role = Role.Button) { app.core.detach(file.id) }.size(38.dp).padding(12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** The round buttons at the end of the message box. */
 @Composable
 private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolean = false, onClick: () -> Unit) {
@@ -210,7 +239,8 @@ fun Composer(
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     // Dictated text shows up for a check before it is sent.
-    LaunchedEffect(draft) { if (draft.isNotBlank()) typing = true }
+    val filled = draft.isNotBlank() || chat.files.isNotEmpty()
+    LaunchedEffect(draft, chat.files) { if (filled) typing = true }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start() }
     val listen = {
         keyboard?.hide()
@@ -256,7 +286,7 @@ fun Composer(
         }
         chat.setup?.let { Choices(app, it, chat.project, online) }
         // While the mic is on, a text that the words will follow stays in sight.
-        val box = typing && (!recording || draft.isNotBlank())
+        val box = typing && (!recording || filled)
         Column {
             Queue(app, chat.queued, online, alone = !box)
             if (box) Surface(
@@ -264,6 +294,7 @@ fun Composer(
                 border = BorderStroke(1.dp, colours.outline),
             ) {
                 Column(Modifier.padding(start = 4.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
+                    Files(app, chat.files)
                     Typing(
                         draft, onDraft, "Message", Modifier.padding(start = 12.dp).fillMaxWidth().focusRequester(focus),
                         Modifier.heightIn(min = 44.dp), maxLines = 10,
@@ -276,7 +307,7 @@ fun Composer(
                         Box(Modifier.weight(1f)) { chat.runs?.let { AgentButton(app, it, online) } }
                         IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
-                        val ready = draft.isNotBlank() && online
+                        val ready = filled && online
                         if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
                         else RoundButton(R.drawable.arrow_up, "Send", ready, onClick = onSend)
                     }

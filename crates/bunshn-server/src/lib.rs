@@ -422,9 +422,8 @@ impl Core {
         };
         let done = Box::pin(self.handle(req)).await;
         let data_dir = lock(&self.store).data_dir().to_path_buf();
-        match &done {
-            Ok(_) => attachments::discard(&data_dir, &files),
-            Err(_) => attachments::give_back(&data_dir, &again, &made),
+        if done.is_err() {
+            attachments::give_back(&data_dir, &again, &made);
         }
         done
     }
@@ -481,7 +480,7 @@ impl Core {
                     .map(Response::Paths)
                     .map_err(internal)
             }
-            Request::Upload { to, name, bytes } => {
+            Request::ReadAttached { to, at } => {
                 let data_dir = {
                     let store = lock(&self.store);
                     if let Some(thread) = to.thread() {
@@ -489,7 +488,22 @@ impl Core {
                     }
                     store.data_dir().to_path_buf()
                 };
-                tokio::task::spawn_blocking(move || attachments::stage(&data_dir, &name, &bytes))
+                tokio::task::spawn_blocking(move || attachments::read(&data_dir, &at))
+                    .await
+                    .map_err(internal)?
+                    .map(Response::Image)
+                    .map_err(bad)
+            }
+            Request::Upload { to, name, bytes } => {
+                let (data_dir, drafts) = {
+                    let store = lock(&self.store);
+                    if let Some(thread) = to.thread() {
+                        store.ctx(thread)?;
+                    }
+                    (store.data_dir().to_path_buf(), store.drafts()?)
+                };
+                let stage = move || attachments::stage(&data_dir, &name, &bytes, &drafts);
+                tokio::task::spawn_blocking(stage)
                     .await
                     .map_err(internal)?
                     .map(Response::Uploaded)
@@ -1332,8 +1346,12 @@ impl Server {
         // Before anything is accepted, so no thread or upload appears meanwhile. A database made
         // just now knows no thread, also when the one before it was lost: nothing goes then.
         if had_db {
-            match lock(&store).thread_ids() {
-                Ok(known) => attachments::sweep(&config.data_dir, &known),
+            let store = lock(&store);
+            match store
+                .thread_ids()
+                .and_then(|known| Ok((known, store.drafts()?)))
+            {
+                Ok((known, drafts)) => attachments::sweep(&config.data_dir, &known, &drafts),
                 Err(e) => eprintln!("attachments not cleared: {}", e.message),
             }
         }

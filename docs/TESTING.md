@@ -67,6 +67,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
 - [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes. `@` lists files of the workspace too; picking a folder goes on inside it.
 - [ ] Attachments: paste a screenshot, drop a file, pick one with **+**: chips with an x. Send: they show on the message, also after a restart, and the agent can say what is in the picture.
+- [ ] Attach a picture without sending, end the app in the Task Manager and start it again: the chip is back with its picture. A second device shows it too; × there removes it on both. The same in New thread, and after a restart of the server.
 - [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its side panel and its own page.
 - [ ] Type in a thread, in New thread and in a sub-thread's side panel, and quit right after the last key: all three texts are back at the next start.
 - [ ] New thread with New worktree in a folder that is not a git repository: an error, no thread is left, and the text and choices are back in the box.

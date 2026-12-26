@@ -221,7 +221,7 @@ impl BunshnApp {
     }
 
     /// Quit and start again. Asks first if that ends work on this computer.
-    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::net::owns_server() {
             let why = "The server on this computer was not started by this window. The update is \
                        installed once that server has ended and Bunshn starts again.";
@@ -250,15 +250,21 @@ impl BunshnApp {
             .iter()
             .filter_map(|t| self.terms.get(&(t.id.clone(), 0)));
         let shells = shells.filter(|t| t.exited.is_none());
-        let Some(work) = bunshn_update::at_work(agents.count(), commands.count(), shells.count())
-        else {
-            return restart(window, cx);
+        let work = bunshn_update::at_work(agents.count(), commands.count(), shells.count());
+        let files = match self.files_only_here() {
+            0 => None,
+            n => Some(format!("{n} attached file(s) have not reached the server")),
         };
+        let work: Vec<_> = work.into_iter().chain(files).collect();
+        if work.is_empty() {
+            return restart(window, cx);
+        }
+        let work = work.join(". ");
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
                 .title("Restart Bunshn now?")
                 .description(format!(
-                    "{work}. A restart stops that. If you wait, the next start of Bunshn installs \
+                    "{work}. A restart ends that. If you wait, the next start of Bunshn installs \
                      the update."
                 ))
                 .confirm()

@@ -593,6 +593,26 @@ mod tests {
         assert_eq!(typed(&app, "t1", cx), join("lost\nsince", &list));
     }
 
+    /// A draft can have both, also while another thread is open.
+    #[gpui_kit::test]
+    fn a_draft_keeps_its_comments_and_its_files(cx: &mut TestAppContext) {
+        let (app, _asked, cx) = window(cx);
+        let mut c = Comment::new("a", 1..=1, false, Vec::new());
+        c.text = "x".into();
+        let text = join("look", &[c]);
+        let sent = bunshn_protocol::with_attachments(&["/d/1/b.txt".into()], &text);
+        let u = crate::unsent::message(ThreadId("t1".into()), sent);
+        assert_eq!((u.text.as_str(), u.files.len()), (text.as_str(), 1));
+        app.update_in(cx, |app, window, cx| app.restore(u.clone(), window, cx));
+        for open in ["t1", "t2", "t1"] {
+            app.update_in(cx, |app, window, cx| {
+                app.select(ThreadId(open.into()), window, cx);
+                let now = app.typed(&u.to, cx);
+                assert_eq!((&now.text, &now.files), (&u.text, &u.files), "{open}");
+            });
+        }
+    }
+
     #[gpui_kit::test]
     fn comments_alone_do_not_deny_what_the_agent_asks(cx: &mut TestAppContext) {
         use crate::timeline::{ApprovalItem, Item};

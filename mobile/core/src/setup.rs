@@ -6,7 +6,7 @@ use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
     harness_key, harness_name, matches, mode_label, model_list,
 };
-use bunshn_client::unsent::both;
+use bunshn_client::unsent::{all, both};
 use bunshn_protocol::{
     ChildOf, HarnessInfo, MessageTo, ModelInfo, PermissionMode, ProjectId, Provider, Request,
     Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
@@ -369,9 +369,9 @@ impl State {
             Part::Mode => s.permission_mode = from_str(id).ok()?,
             Part::Checkout => (s.worktree, s.base) = from_str(id).ok()?,
         }
-        let text = self.typed(&to).text;
+        let now = self.typed(&to);
         let setup = Some(s);
-        self.unsent.insert(to.clone(), Unsent { to, text, setup });
+        self.unsent.insert(to, Unsent { setup, ..now });
         Some(())
     }
 
@@ -433,10 +433,17 @@ impl State {
             base: None,
             ..s
         });
-        let text = both(&self.typed(&to).text, &self.typed(&old).text);
+        let (there, here) = (self.typed(&to), self.typed(&old));
+        let text = both(&there.text, &here.text);
+        let files = all(&there.files, &here.files);
         self.put(Unsent::nothing(old));
         self.show(to.clone());
-        self.put(Unsent { to, text, setup });
+        self.put(Unsent {
+            to,
+            text,
+            setup,
+            files,
+        });
         Some(())
     }
 }

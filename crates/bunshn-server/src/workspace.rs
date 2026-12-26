@@ -504,9 +504,11 @@ impl Core {
         };
         // Only what this request brought: the same files may be an earlier message's already.
         let mut brought = Vec::new();
+        let mut full = String::new();
         let first = match self.attach(&id, &files, &u.text) {
             Ok((text, made)) => {
                 brought = made;
+                full.clone_from(&text);
                 self.first_turn(&id, new, setup, text).await
             }
             Err(e) => Err(e),
@@ -520,9 +522,8 @@ impl Core {
             }
             return Err(e);
         }
-        crate::attachments::discard(&data_dir, &files);
         let store = lock(&self.store);
-        store.sent(u.to, &u.text);
+        store.sent(u.to, &full);
         Ok(Response::Thread(store.ctx(&id)?.thread))
     }
 

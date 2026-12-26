@@ -50,12 +50,14 @@ impl BunshnApp {
             child: Some(child),
         };
         // Not over an edit of it that was left unsent.
-        let fresh = self.typed(&to, cx).text.is_empty();
+        let fresh = self.typed(&to, cx).is_empty();
         if self.open_draft(draft, window, cx)
             && let Some(text) = prompt.filter(|_| fresh)
         {
+            let (text, files) = bunshn_client::unsent::unattached(&text);
             let u = Unsent {
-                text: self.unattach(&to, text),
+                text,
+                files,
                 ..Unsent::nothing(to)
             };
             self.put_typed(u, window, cx);
