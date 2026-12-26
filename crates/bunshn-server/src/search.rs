@@ -208,12 +208,13 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
         let found = message
             .query_row([id], |r| {
                 let role = role(r.get(0)?);
-                let text = find::shown(role, r.get_ref(2)?.as_str()?);
+                let message = r.get_ref(2)?.as_str()?;
+                let text = find::shown(role, message);
                 Ok(terms.iter().all(|t| t.is_in(&text)).then(|| MessageHit {
                     id,
                     role,
                     created_at: r.get(1).unwrap_or_default(),
-                    snippet: find::snippet(&text, &terms),
+                    snippet: find::message_snippet(role, message, &terms),
                 }))
             })
             .optional()?
