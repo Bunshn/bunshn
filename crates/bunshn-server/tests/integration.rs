@@ -7901,7 +7901,7 @@ async fn an_agent_is_found_through_the_login_shell() {
     let claude = home.join("tools/claude");
     std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
     std::fs::write(&claude, "#!/bin/sh\necho 1.2.3\n").unwrap();
-    std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         home.join(".zshrc"),
         "echo hello\nPATH=$ZDOTDIR/tools:$PATH\n",
