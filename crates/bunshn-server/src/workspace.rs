@@ -25,11 +25,16 @@ use crate::{
 };
 
 /// How pull requests reach the git hosts.
-pub struct PrTools {
+#[derive(Clone)]
+pub struct Hosts {
     /// REST base URL for github.com; empty disables the REST path.
     pub github_api: String,
     /// The hosts that can be signed in to with a code.
     pub clients: Vec<forge::Client>,
+}
+
+pub struct PrTools {
+    pub hosts: Hosts,
     /// Sign-ins the user has not finished: host to the secret half of its code.
     pub pending: Mutex<HashMap<String, String>>,
 }
@@ -50,7 +55,7 @@ fn forges(store: &Arc<Mutex<Store>>, clients: &[forge::Client]) -> Response {
 }
 
 /// `owner/repo` of a GitHub remote.
-fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
+pub(crate) fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
     let (owner, repo) = remote.path.split_once('/')?;
     (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then(|| git::GithubRepo {
         owner: owner.to_owned(),
@@ -60,7 +65,7 @@ fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
 
 /// Where and as whom to call GitHub for `remote`: the REST base and a token. A signed-in
 /// account first; for github.com, else the token git already has.
-fn github_access(
+pub(crate) fn github_access(
     cwd: &Path,
     api: &str,
     remote: &forge::Remote,
@@ -85,7 +90,7 @@ pub(crate) fn git_err(e: anyhow::Error) -> ProtoError {
     bad(format!("{e:#}"))
 }
 
-fn ctx(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
+pub(crate) fn ctx(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
     lock(store).ctx(id)
 }
 
@@ -149,6 +154,7 @@ impl Core {
 
     fn code_client(&self, host: &str) -> Result<forge::Client, ProtoError> {
         self.pr
+            .hosts
             .clients
             .iter()
             .find(|c| c.host == host)
@@ -214,7 +220,7 @@ impl Core {
                 .await
             }
             Request::ListForges => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| Ok(forges(store, &clients)))
                     .await
             }
@@ -233,7 +239,7 @@ impl Core {
                 let Some(device) = lock(&self.pr.pending).get(&host).cloned() else {
                     return Err(bad("no sign-in is in progress"));
                 };
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 let done = self
                     .blocking_ok(move |store| {
                         Ok(
@@ -254,7 +260,7 @@ impl Core {
                 }
             }
             Request::ForgeSetToken { host, user, token } => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| {
                     forge::set_token(&data_dir(store), &host, user, &token.0, &clients)
                         .map_err(git_err)?;
@@ -263,7 +269,7 @@ impl Core {
                 .await
             }
             Request::ForgeSignOut { host } => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| {
                     forge::sign_out(&data_dir(store), &host).map_err(git_err)?;
                     Ok(forges(store, &clients))
@@ -356,7 +362,10 @@ impl Core {
                 base,
                 draft,
             } => {
-                let (api, clients) = (self.pr.github_api.clone(), self.pr.clients.clone());
+                let (api, clients) = (
+                    self.pr.hosts.github_api.clone(),
+                    self.pr.hosts.clients.clone(),
+                );
                 self.blocking_ok(move |store| {
                     create_pr(
                         store, &api, &clients, &thread_id, &title, &body, base, draft,
@@ -999,51 +1008,23 @@ fn generate_commit_message(
 /// How often open pull requests are re-read while a client is connected.
 const PR_POLL: Duration = Duration::from_secs(300);
 
-/// Re-read the thread's open pull request and store a changed state. Silent on every miss: no
-/// open PR or number, no checkout, an unknown host, no token.
-fn poll_pr(store: &Arc<Mutex<Store>>, api: &str, clients: &[forge::Client], thread_id: &ThreadId) {
-    let Ok(ctx) = ctx(store, thread_id) else {
-        return;
-    };
-    let Some(number) = ctx
-        .thread
-        .pr
-        .filter(|p| p.state == PrState::Open)
-        .and_then(|p| p.number)
-    else {
-        return;
-    };
-    let cwd = PathBuf::from(&ctx.cwd);
-    let Some(remote) = git::remote_url(&cwd).and_then(|u| forge::parse_remote(&u)) else {
-        return;
-    };
-    let data = data_dir(store);
-    let acct = forge::account(&data, &remote.host, clients);
-    let kind = forge::kind_of(&data, &remote.host, clients);
-    let state = match kind {
-        Some(ForgeKind::GitHub) => github_repo(&remote).and_then(|repo| {
-            let (api, token) = github_access(&cwd, api, &remote, acct)?;
-            git::api_pr_state(&cwd, &api, &repo, number, &token)
-        }),
-        Some(_) => acct.and_then(|a| forge::pr_state(&data, &remote, &a, number)),
-        None => None,
-    };
-    if let Some((state, title)) = state
-        && let Err(e) = lock(store).set_pr_state(thread_id, state, &title)
-    {
-        eprintln!("git: failed to store pull request state: {}", e.message);
+/// Re-read the thread's open pull request and store what changed. Silent on every miss: no open
+/// PR or number, no checkout, an unknown host, no token.
+fn poll_pr(store: &Arc<Mutex<Store>>, host: &Hosts, thread_id: &ThreadId) {
+    let open = ctx(store, thread_id)
+        .ok()
+        .and_then(|c| c.thread.pr)
+        .is_some_and(|p| p.state == PrState::Open && p.number.is_some());
+    if open {
+        let _ = crate::pull::look(store, host, thread_id);
     }
 }
 
 impl Core {
     /// `poll_pr` on a blocking thread.
     pub(crate) fn poll_pr(&self, thread_id: ThreadId) -> tokio::task::JoinHandle<()> {
-        let (store, api, clients) = (
-            self.store.clone(),
-            self.pr.github_api.clone(),
-            self.pr.clients.clone(),
-        );
-        tokio::task::spawn_blocking(move || poll_pr(&store, &api, &clients, &thread_id))
+        let (store, host) = (self.store.clone(), self.pr.hosts.clone());
+        tokio::task::spawn_blocking(move || poll_pr(&store, &host, &thread_id))
     }
 
     /// Every [`PR_POLL`], while a client is connected, re-read every open pull request.

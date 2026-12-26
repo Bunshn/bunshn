@@ -408,6 +408,7 @@ impl BunshnApp {
                 Some(Ok(_)) => {
                     notify_ok(window, cx, "Pushed");
                     app.fetch_branch_list(false, cx);
+                    app.pull_pushed(cx);
                 }
                 Some(Err(e)) => notify_err(window, cx, e),
                 None => {}

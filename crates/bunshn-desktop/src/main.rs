@@ -45,6 +45,7 @@ mod prefs;
 mod preview;
 mod projects;
 mod providers;
+mod pull;
 mod remote;
 mod review;
 mod runs;
@@ -239,6 +240,9 @@ struct BunshnApp {
     review: review::Review,
     offers: panel::Offers,
     takeover: takeover::Takeover,
+    pull: pull::Pull,
+    /// The thread whose failing checks a message is being written about.
+    fixing: Option<ThreadId>,
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
@@ -543,6 +547,8 @@ impl BunshnApp {
             diff: diff::DiffPanel::new(),
             offers: Default::default(),
             takeover: Default::default(),
+            pull: Default::default(),
+            fixing: None,
             pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
@@ -985,6 +991,7 @@ impl BunshnApp {
         self.runs_sync(cx);
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
+        self.pull_sync(cx);
         cx.notify();
     }
 
@@ -1407,6 +1414,7 @@ impl BunshnApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
+                    self.pull_sync(cx);
                     self.files_sync(window, cx);
                     self.code_sync(cx);
                     self.pad_sync(window, cx);
@@ -1491,6 +1499,7 @@ impl BunshnApp {
                 if is_selected {
                     self.sync_selects(window, cx);
                     self.takeover_sync(window, cx);
+                    self.pull_sync(cx);
                 }
             }
             NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),

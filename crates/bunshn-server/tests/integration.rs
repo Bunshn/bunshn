@@ -7764,6 +7764,321 @@ async fn forge_sign_in_opens_and_follows_a_pull_request() {
     server.shutdown().await;
 }
 
+/// A git host that answers `answer(what, signed_in)`, `what` being `GET /path?query`, with a
+/// status and a body: JSON, a text, or for a 302 the path to go on to.
+fn fake_host(
+    answer: impl Fn(&str, bool) -> (u16, String) + Send + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, base) = (seen.clone(), host.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut len, mut signed_in) = (String::new(), 0usize, false);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                signed_in |= lower.trim() == "authorization: bearer tok-1";
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let mut parts = first.split_whitespace();
+            let what = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+            log.lock().unwrap().push(what.clone());
+            let (code, body) = answer(&what, signed_in);
+            let (to, body) = match code {
+                302 => (format!("Location: {base}{body}\r\n"), String::new()),
+                _ => (String::new(), body.replace("$HOST", &base)),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\n{to}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (host, seen)
+}
+
+/// A thread with a pull request open on `host`, and a server signed in there.
+async fn with_pull_request(host: &str, kind: ForgeKind) -> (Server, Rig) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    repo_with_origin(&dir);
+    git_in(&dir, &["checkout", "-qb", "feature"]);
+    std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "feature"]);
+    git_in(&dir, &["push", "-q", "-u", "origin", "feature"]);
+    let origin = format!("{host}/o/r.git");
+    git_in(&dir, &["remote", "set-url", "origin", &origin]);
+    let server = Server::start(Config {
+        forge_clients: vec![(host.to_owned(), kind, "cid".into())],
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::ForgeSetToken {
+        host: host.to_owned(),
+        user: None,
+        token: bunshn_protocol::Secret("tok-1".into()),
+    })
+    .await;
+    rig.call(Request::CreatePullRequest {
+        thread_id: rig.thread.clone(),
+        title: "Feature".into(),
+        body: String::new(),
+        base: Some("main".into()),
+        draft: false,
+    })
+    .await;
+    (server, rig)
+}
+
+async fn pull_request(rig: &mut Rig) -> bunshn_protocol::PullRequestDetails {
+    let thread_id = rig.thread.clone();
+    match rig.call(Request::GetPullRequest { thread_id }).await {
+        Response::PullRequestDetails(d) => d,
+        r => panic!("expected details, got {r:?}"),
+    }
+}
+
+/// `name state log` of every check.
+fn check_lines(d: &bunshn_protocol::PullRequestDetails) -> Vec<String> {
+    let line = |c: &bunshn_protocol::CheckRun| {
+        let log = c.log.as_deref().unwrap_or("-");
+        format!("{} {:?} {log}", c.name, c.state)
+    };
+    d.checks.iter().map(line).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_checks_their_logs_and_a_message_to_fix_them() {
+    use bunshn_protocol::{CheckCounts, FileAt};
+    let (host, seen) = fake_host(|what, signed_in| {
+        let ok = |s: &str| (200, s.to_owned());
+        if what == "GET /storage/11" {
+            // The storage is another company's: the token is not for it.
+            assert!(!signed_in, "the token left the host");
+            return ok("2026-01-31T10:20:30.1234567Z \u{1b}[31merror\u{1b}[0m: it broke\n");
+        }
+        let Some((method, path)) = what.split_once(" /api/v3") else {
+            return (404, "{}".into());
+        };
+        if !signed_in {
+            return (401, "{}".into());
+        }
+        match (method, path) {
+            (_, "/user") => ok(r#"{"login":"octo"}"#),
+            ("POST", _) => (
+                201,
+                r#"{"html_url":"$HOST/o/r/pull/7","number":7}"#.to_owned(),
+            ),
+            (_, "/repos/o/r/pulls/7") => ok(
+                r#"{"state":"open","title":"Feature","draft":true,"merged_at":null,
+                    "base":{"ref":"main"},"head":{"sha":"abcdef1234"}}"#,
+            ),
+            (_, "/repos/o/r/commits/abcdef1234/check-runs?per_page=100&page=1") => {
+                ok(r#"{"check_runs":[
+                {"id":10,"name":"lint","status":"completed","conclusion":"success",
+                 "app":{"slug":"github-actions"},"started_at":"2026-01-31T10:00:00Z",
+                 "completed_at":"2026-01-31T10:01:05Z","html_url":"https://x/10"},
+                {"id":11,"name":"test (windows)","status":"completed","conclusion":"failure",
+                 "app":{"slug":"github-actions"}},
+                {"id":12,"name":"scan","status":"completed","conclusion":"timed_out",
+                 "app":{"slug":"other"},"html_url":"javascript:alert(1)"},
+                {"id":13,"name":"docs","status":"completed","conclusion":"skipped"},
+                {"id":14,"name":"build","status":"in_progress","conclusion":null}]}"#)
+            }
+            (_, "/repos/o/r/commits/abcdef1234/status?per_page=100") => {
+                ok(r#"{"statuses":[{"context":"ci/old","state":"success"}]}"#)
+            }
+            (_, "/repos/o/r/actions/jobs/11/logs") => (302, "/storage/11".into()),
+            _ => (404, "{}".into()),
+        }
+    });
+    let (server, mut rig) = with_pull_request(&host, ForgeKind::GitHub).await;
+    let thread = rig.thread.clone();
+
+    let d = pull_request(&mut rig).await;
+    assert_eq!(
+        check_lines(&d),
+        [
+            "test (windows) Failed 11",
+            "scan Failed -",
+            "build Running -",
+            "lint Passed 10",
+            "ci/old Passed -",
+            "docs Skipped -"
+        ]
+    );
+    assert_eq!(
+        (d.base.as_str(), d.draft, &d.missing),
+        ("main", true, &None)
+    );
+    let took = |c: &bunshn_protocol::CheckRun| Some(c.finished_at? - c.started_at?);
+    assert_eq!(took(&d.checks[3]), Some(65_000));
+    assert_eq!(d.checks[1].url, None, "only web addresses");
+    let counts = Some(CheckCounts {
+        failed: 2,
+        running: 1,
+        passed: 2,
+    });
+    let shown = rig
+        .wait_event(|e| {
+            matches!(e, Event::ThreadUpdated(t)
+                if t.pr.as_ref().is_some_and(|p| p.checks == counts))
+        })
+        .await;
+    drop(shown);
+
+    // The log of its check only, and nothing that a made-up id could reach.
+    let log = |log: &str| Request::GetCheckLog {
+        thread_id: thread.clone(),
+        log: log.into(),
+    };
+    assert_eq!(
+        rig.call(log("11")).await,
+        Response::CheckLog(Some("error: it broke".into()))
+    );
+    assert_eq!(rig.call(log("12")).await, Response::CheckLog(None));
+    let before = seen.lock().unwrap().len();
+    for bad in ["", "../../../user", "11/x", "11?a"] {
+        assert!(rig.try_call(log(bad)).await.is_err(), "{bad}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), before);
+
+    let fix = Request::PrepareCheckFix {
+        thread_id: thread.clone(),
+    };
+    let Response::CheckFix { text, files } = rig.call(fix).await else {
+        panic!("expected a message")
+    };
+    assert_eq!(
+        text,
+        "These checks fail on pull request #7 at commit abcdef1: \"test (windows)\", \"scan\". \
+         The end of one log is attached. Find the causes, fix them, and run those tests here \
+         before you say it is done."
+    );
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "test-windows.log");
+    assert!(matches!(files[0].at, FileAt::Upload(_)));
+    let read = Request::ReadAttached {
+        to: MessageTo::Thread(thread),
+        at: files[0].at.clone(),
+    };
+    assert_eq!(
+        rig.call(read).await,
+        Response::Image(b"error: it broke".to_vec())
+    );
+    server.shutdown().await;
+}
+
+/// GitHub lets no token that is limited to some repositories read checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_without_the_right_to_checks_shows_the_jobs_and_says_so() {
+    let (host, _) = fake_host(|what, _| {
+        let path = what.split_once(" /api/v3").map_or("", |w| w.1);
+        let ok = |s: &str| (200, s.to_owned());
+        match path {
+            "/user" => ok(r#"{"login":"octo"}"#),
+            "/repos/o/r/pulls" => (
+                201,
+                r#"{"html_url":"$HOST/o/r/pull/7","number":7}"#.to_owned(),
+            ),
+            "/repos/o/r/pulls/7" => {
+                ok(r#"{"state":"open","title":"F","base":{"ref":"main"},"head":{"sha":"ab12"}}"#)
+            }
+            "/repos/o/r/actions/runs?head_sha=ab12&per_page=10" => {
+                ok(r#"{"workflow_runs":[{"id":5}]}"#)
+            }
+            "/repos/o/r/actions/runs/5/jobs?per_page=100&page=1" => ok(
+                r#"{"jobs":[{"id":51,"name":"test","status":"completed","conclusion":"failure"}]}"#,
+            ),
+            _ => (403, r#"{"message":"not accessible"}"#.to_owned()),
+        }
+    });
+    let (server, mut rig) = with_pull_request(&host, ForgeKind::GitHub).await;
+    let d = pull_request(&mut rig).await;
+    assert_eq!(check_lines(&d), ["test Failed 51"]);
+    let missing = d.missing.expect("says what is missing");
+    assert!(
+        missing.contains("only the checks of GitHub Actions"),
+        "{missing}"
+    );
+
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t)
+            if t.pr.as_ref().is_some_and(|p| p.checks.is_some()))
+    })
+    .await;
+
+    // Signed out, there is nothing to ask with.
+    rig.call(Request::ForgeSignOut { host: host.clone() }).await;
+    let missing = pull_request(&mut rig).await.missing.unwrap();
+    assert_eq!(missing, format!("Sign in to {host} to see its checks"));
+    // Nor is what was seen before still shown.
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t)
+            if t.pr.as_ref().is_some_and(|p| p.checks.is_none()))
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_jobs_and_their_logs() {
+    let (host, _) = fake_host(|what, signed_in| {
+        let path = what.split_once(" /api/v4").map_or("", |w| w.1);
+        let ok = |s: &str| (200, s.to_owned());
+        match path {
+            _ if !signed_in => (401, "{}".into()),
+            "/user" => ok(r#"{"username":"fox"}"#),
+            "/projects/o%2Fr/merge_requests" => (
+                201,
+                r#"{"web_url":"$HOST/o/r/-/merge_requests/3","iid":3}"#.to_owned(),
+            ),
+            "/projects/o%2Fr/merge_requests/3" => ok(
+                r#"{"state":"opened","title":"F","target_branch":"main","sha":"ab12",
+                    "head_pipeline":{"id":9,"project_id":4}}"#,
+            ),
+            "/projects/4/pipelines/9/jobs?per_page=100&page=1" => ok(
+                r#"[{"id":1,"name":"unit","status":"failed","started_at":"2026-01-31T10:00:00.5Z"},
+                    {"id":2,"name":"flaky","status":"failed","allow_failure":true},
+                    {"id":3,"name":"later","status":"pending"}]"#,
+            ),
+            "/projects/4/jobs/1/trace" => ok("one\ntwo\n"),
+            _ => (404, "{}".into()),
+        }
+    });
+    let (server, mut rig) = with_pull_request(&host, ForgeKind::GitLab).await;
+    let d = pull_request(&mut rig).await;
+    assert_eq!(
+        check_lines(&d),
+        ["unit Failed 4/1", "later Running -", "flaky Skipped -"]
+    );
+    let log = Request::GetCheckLog {
+        thread_id: rig.thread.clone(),
+        log: "4/1".into(),
+    };
+    assert_eq!(
+        rig.call(log).await,
+        Response::CheckLog(Some("one\ntwo".into()))
+    );
+    server.shutdown().await;
+}
+
 /// A new effort restarts Claude with `--effort`, still resuming the same session; the next
 /// turn with unchanged options reuses that process.
 #[tokio::test(flavor = "multi_thread")]

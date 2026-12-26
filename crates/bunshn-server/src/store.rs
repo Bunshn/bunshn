@@ -12,9 +12,9 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
-    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH,
-    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
+    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME,
+    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
     ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
     Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread,
     ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
@@ -330,6 +330,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
+    // `CheckCounts` as JSON; NULL when it has no checks.
+    ("threads", "pr_checks", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -576,6 +578,11 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
                 Some(2) => PrState::Closed,
                 _ => PrState::Open,
             },
+            checks: r
+                .get::<_, Option<String>>(26)
+                .ok()
+                .flatten()
+                .and_then(|c| serde_json::from_str(&c).ok()),
         }),
         agent: r.get(17)?,
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
@@ -598,7 +605,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools, handoff";
+     pinned_at, tools, handoff, pr_checks";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
@@ -1373,6 +1380,9 @@ impl Store {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }
+            | Request::GetPullRequest { .. }
+            | Request::GetCheckLog { .. }
+            | Request::PrepareCheckFix { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -3195,7 +3205,8 @@ impl Store {
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4,
+                 pr_checks = NULL
                  WHERE id = ?1",
                 params![thread_id.0, url, number.map(|n| n as i64), title],
             )
@@ -3210,13 +3221,14 @@ impl Store {
         })
     }
 
-    /// Store a polled pull request's title and state; when the state changed, broadcast
-    /// `ThreadUpdated`.
+    /// Store a polled pull request's title, state and checks; when the state or the checks
+    /// changed, broadcast `ThreadUpdated`.
     pub fn set_pr_state(
         &mut self,
         thread_id: &ThreadId,
         state: PrState,
         title: &str,
+        checks: Option<CheckCounts>,
     ) -> Result<(), ProtoError> {
         self.db
             .execute(
@@ -3224,8 +3236,10 @@ impl Store {
                 params![thread_id.0, title],
             )
             .map_err(internal)?;
-        let pr = self.ctx(thread_id)?.thread.pr;
-        if pr.is_none_or(|p| p.state == state) {
+        let Some(pr) = self.ctx(thread_id)?.thread.pr else {
+            return Ok(());
+        };
+        if (pr.state, pr.checks) == (state, checks) {
             return Ok(());
         }
         let n = match state {
@@ -3234,12 +3248,18 @@ impl Store {
             PrState::Closed => 2,
         };
         self.mutate(|tx, events| {
+            let json = checks.map(|c| serde_json::to_string(&c)).transpose();
             tx.execute(
-                "UPDATE threads SET pr_state = ?2 WHERE id = ?1",
-                params![thread_id.0, n],
+                "UPDATE threads SET pr_state = ?2, pr_checks = ?3 WHERE id = ?1",
+                params![thread_id.0, n, json.map_err(internal)?],
             )
             .map_err(internal)?;
-            touch(tx, events, thread_id)
+            if pr.state != state {
+                return touch(tx, events, thread_id);
+            }
+            // A check that ends is no news of the thread: it keeps its place in the lists.
+            let thread = thread_by_id(tx, thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))
         })
     }
 

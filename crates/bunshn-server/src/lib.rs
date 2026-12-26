@@ -31,6 +31,7 @@ mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
+mod pull;
 mod review;
 mod runs;
 mod search;
@@ -1017,6 +1018,23 @@ impl Core {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }) => self.branch_request(req).await,
+            Request::GetPullRequest { thread_id } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::look(s, &host, &thread_id))
+                    .await
+                    .map(Response::PullRequestDetails)
+            }
+            Request::GetCheckLog { thread_id, log } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::log(s, &host, &thread_id, &log))
+                    .await
+                    .map(Response::CheckLog)
+            }
+            Request::PrepareCheckFix { thread_id } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::prepare_fix(s, &host, &thread_id))
+                    .await
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await
@@ -1527,19 +1545,21 @@ impl Server {
         ];
         let core = Arc::new(Core {
             pr: workspace::PrTools {
-                clients: forge::default_clients()
-                    .into_iter()
-                    .chain(
-                        config
-                            .forge_clients
-                            .into_iter()
-                            .map(|(host, kind, id)| forge::Client { host, kind, id }),
-                    )
-                    .collect(),
+                hosts: workspace::Hosts {
+                    clients: forge::default_clients()
+                        .into_iter()
+                        .chain(
+                            config
+                                .forge_clients
+                                .into_iter()
+                                .map(|(host, kind, id)| forge::Client { host, kind, id }),
+                        )
+                        .collect(),
+                    github_api: config
+                        .github_api
+                        .unwrap_or_else(|| "https://api.github.com".to_owned()),
+                },
                 pending: Mutex::default(),
-                github_api: config
-                    .github_api
-                    .unwrap_or_else(|| "https://api.github.com".to_owned()),
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
             opencode: if config.opencode_acp {
@@ -2068,6 +2088,9 @@ fn lane(req: &Request) -> Lane {
         | Request::RemoveProjectStashed { .. }
         | Request::ListBranchesDetailed { .. }
         | Request::Fetch { .. }
+        | Request::GetPullRequest { .. }
+        | Request::GetCheckLog { .. }
+        | Request::PrepareCheckFix { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
