@@ -143,7 +143,7 @@ Further limits:
   - A new top-level thread each run.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
-- **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes a turn, its reply becomes the parent's next prompt. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.
+- **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes that work, its reply becomes the parent's next prompt, once: later turns there are the user's. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.
 
 ## Desktop
 

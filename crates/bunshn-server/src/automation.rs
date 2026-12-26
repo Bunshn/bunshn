@@ -20,7 +20,7 @@ use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
-    Core,
+    Core, IfRestarting,
     store::{bad, files_line, lock, now_ms, provider_name},
 };
 
@@ -168,7 +168,8 @@ impl Core {
                 && !st.has_queued(thread)
         };
         if idle {
-            match self.send_prompt(thread.clone(), text.clone()).await {
+            let keep = IfRestarting::Queue { user: false };
+            match self.start_prompt(thread.clone(), text.clone(), keep).await {
                 Ok(()) => return Ok(true),
                 // Raced with another turn starting: queue it.
                 Err(e) if e.code == ErrorCode::BadRequest => {}
@@ -318,7 +319,11 @@ impl Core {
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            match self.send_prompt(thread_id.clone(), next.text.clone()).await {
+            let keep = IfRestarting::PutBack(next.clone());
+            match self
+                .start_prompt(thread_id.clone(), next.text.clone(), keep)
+                .await
+            {
                 // `/clear` starts no turn, so the one behind it goes now.
                 Ok(()) if crate::commands::is_clear(&next.text) => continue,
                 Ok(()) => {}
@@ -366,6 +371,8 @@ impl Core {
         {
             eprintln!("automation: holding the queue: {}", e.message);
         }
+        // Before the next one is taken off the queue.
+        let more = lock(&self.store).more_asked(thread_id);
         self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);
@@ -377,7 +384,7 @@ impl Core {
         let Some(t) = threads.iter().find(|t| &t.id == thread_id) else {
             return;
         };
-        self.report_turn(&threads, t, turn_id, ok).await;
+        self.report_turn(&threads, t, turn_id, ok, more).await;
         for a in autos.into_iter().filter(|a| a.enabled) {
             let Trigger::TurnEnded {
                 source,
@@ -405,7 +412,7 @@ impl Core {
         };
         for (id, turn, ok) in due {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
-                self.report_turn(&threads, t, &turn, ok).await;
+                self.report_turn(&threads, t, &turn, ok, false).await;
             }
         }
     }
@@ -417,6 +424,7 @@ impl Core {
         t: &Thread,
         turn_id: &TurnId,
         ok: bool,
+        more: bool,
     ) {
         let thread_id = &t.id;
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
@@ -441,14 +449,14 @@ impl Core {
                 let pid = pid.clone();
                 tokio::spawn(async move {
                     if core.background_over(&t.id, &turn).await {
-                        core.report(&pid, &t, &turn, ok, owed).await;
+                        core.report(&pid, &t, &turn, ok, owed, more).await;
                     } else {
                         // A later turn reports instead.
                         lock(&core.store).claim_report(&turn);
                     }
                 });
             } else {
-                self.report(pid, t, turn_id, ok, owed).await;
+                self.report(pid, t, turn_id, ok, owed, more).await;
             }
         } else {
             lock(&self.store).claim_report(turn_id);
@@ -482,17 +490,32 @@ impl Core {
     }
 
     /// Prompt `parent` with the reply of `child`'s `turn`, unless it has it from `wait_thread`.
-    async fn report(&self, parent: &ThreadId, child: &Thread, turn: &TurnId, ok: bool, owed: bool) {
-        // A stopping server leaves it due, for the next start.
-        if *self.auto.stop.borrow() || !lock(&self.store).claim_report(turn) {
-            return;
+    async fn report(
+        &self,
+        parent: &ThreadId,
+        child: &Thread,
+        turn: &TurnId,
+        ok: bool,
+        owed: bool,
+        more: bool,
+    ) {
+        {
+            let st = lock(&self.store);
+            // A stopping server leaves it due, for the next start.
+            if *self.auto.stop.borrow() || !st.claim_report(turn) {
+                return;
+            }
+            // Before it is sent: the parent's agent may ask for more at once.
+            if !more && !st.more_asked(&child.id) {
+                st.reply_paid(&child.id);
+            }
         }
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
         let (reply, files) = {
             let st = lock(&self.store);
-            (st.last_reply_message(&child.id), st.files_changed(turn))
+            (st.last_reply_message(&child.id), st.files_said(turn))
         };
         let clipped = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX) + &files_line(files));
         let text = ChildReport {

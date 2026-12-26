@@ -2,8 +2,8 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Described, Permit, Text, TextKind, bunshn_call, describe, fmt_secs, own_tool, permit,
-    run_summary, scratch_page, shorten, shown_place, step_run, visible,
+    Described, Permit, Text, TextKind, bunshn_call, describe, ended_verb, fmt_secs, own_tool,
+    permit, run_summary, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Secret, ShownPlace, Thread,
@@ -320,7 +320,7 @@ impl BunshnApp {
             return div().flex().child(line).into_any_element();
         };
         let d = self.step_words(t, root);
-        let verb = if t.ok.is_none() { d.verb_run } else { d.verb };
+        let verb = t.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
         let open = self.tl.run_open(start);
         let key = match self.tl.items.get(start) {
             Some(Item::Tool(first)) => first.call_id.clone(),
@@ -520,7 +520,7 @@ impl BunshnApp {
         } else if failed && d.icon == "terminal" {
             "Failed"
         } else {
-            d.verb
+            ended_verb(d.verb, !failed)
         };
         let row = div()
             .id(("tool", ix))
@@ -657,10 +657,11 @@ impl BunshnApp {
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child("\u{b7}")
                 .child(match bunshn.filter(|c| c.glyph != "terminal") {
-                    Some(c) => div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{} {}", c.verb, c.target)),
+                    Some(c) => div().min_w_0().truncate().child(format!(
+                        "{} {}",
+                        ended_verb(c.verb, decision != ApprovalDecision::Deny),
+                        c.target
+                    )),
                     None => mono(shorten(&a.summary, &root), 12.).min_w_0().truncate(),
                 })
                 .into_any_element();

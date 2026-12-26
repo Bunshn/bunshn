@@ -120,6 +120,14 @@ pub struct Described {
     pub removed: usize,
 }
 
+/// The verb of a step that has ended: a refused start did not happen.
+pub fn ended_verb(verb: &'static str, ok: bool) -> &'static str {
+    match verb {
+        "Started sub-thread" if !ok => "Sub-thread refused",
+        _ => verb,
+    }
+}
+
 /// What goes with the thread `id` of `threads` when it is deleted, for the user to read before
 /// they say yes. A sub-thread leaves the scratchpad to the others, and any thread the worktree or
 /// folder that others still work in.
@@ -1160,6 +1168,20 @@ pub const REWRITE_CONCISE: &str = "Rewrite this dictated text to be concise and 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_start_does_not_read_as_started() {
+        let d = describe(
+            "mcp__bunshn__spawn_thread",
+            "",
+            r#"{"prompt":"Do it"}"#,
+            "",
+            &str::to_owned,
+        );
+        assert_eq!(ended_verb(d.verb, false), "Sub-thread refused");
+        assert_eq!(ended_verb(d.verb, true), "Started sub-thread");
+        assert_eq!(ended_verb("Ran", false), "Ran");
+    }
 
     #[test]
     fn bunshn_calls_read_in_every_harness_shape() {

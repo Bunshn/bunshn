@@ -9533,6 +9533,46 @@ async fn an_ordinary_parent_gets_no_report_unasked() {
     server.shutdown().await;
 }
 
+/// The reply to work the parent's agent asked for goes to it once: a turn the user starts
+/// afterwards is theirs. Work asked for while the child is at work is replied to as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_reply_is_sent_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let watcher = after_report(&mut rig, &child).await;
+    let ask = |text: &str| serde_json::json!({"thread_id": child.0, "text": text});
+    rig.events.clear();
+    mcp.tool("send_message", ask("[allow]")).await.unwrap();
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    mcp.tool("send_message", ask("[text]")).await.unwrap();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    for _ in 0..2 {
+        turn_of(&mut rig, &watcher).await;
+        rig.events.clear();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let reports = |prompts: Vec<String>| {
+        let all = prompts.into_iter();
+        all.filter(|p| p.starts_with("[Bunshn] Child thread"))
+            .count()
+    };
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    turn_of(&mut rig, &watcher).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reports(prompts_of(&mut rig, &parent).await), 2);
+    server.shutdown().await;
+}
+
 /// What `wait_thread` returns is not sent to the main thread a second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_main_thread_gets_the_reply_once() {
@@ -9664,6 +9704,33 @@ async fn the_parent_gets_the_reply_after_background_work() {
     server.shutdown().await;
 }
 
+/// Each command that ends wakes the thread, which starts the next: still one report.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_background_commands_in_a_row_end_in_one_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[commands]").await;
+    for round in 1..=3 {
+        turn_of(&mut rig, &watcher).await;
+        // Longer than a held report waits for a thread that is done.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(prompts_of(&mut rig, &main).await.is_empty(), "{round}");
+        rig.events.clear();
+        std::fs::write(dir.join(format!("go-on-{round}")), "").unwrap();
+    }
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("ROUND 3"), "{prompts:?}");
+    server.shutdown().await;
+}
+
 /// A queued prompt starts its turn as the first one ends: both are reported.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_prompt_does_not_swallow_the_report() {
@@ -9748,13 +9815,24 @@ async fn a_report_says_how_many_files_the_turn_changed() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = one_main_thread(&mut rig).await;
     let child = child_of(&mut rig, &main).await;
-    for (prompt, files) in [("[fs write a.txt=hi] [text]", 1), ("[text]", 0)] {
+    // A 0 after a command is not said: it may have changed files the count does not see.
+    let turns = [
+        ("[fs write a.txt=hi] [text]", Some(1)),
+        ("[text]", Some(0)),
+        ("[tool]", None),
+    ];
+    for (prompt, files) in turns {
         rig.events.clear();
         send(&mut rig, &child, prompt).await;
         turn_of(&mut rig, &main).await;
         let report = prompts_of(&mut rig, &main).await.pop().unwrap();
-        let line = format!("\n\nFiles changed in this turn: {files}");
-        assert!(report.ends_with(&line), "{report}");
+        match files {
+            Some(n) => {
+                let line = format!("\n\nFiles changed in this turn: {n}");
+                assert!(report.ends_with(&line), "{report}");
+            }
+            None => assert!(!report.contains("Files changed"), "{report}"),
+        }
     }
     server.shutdown().await;
 }
