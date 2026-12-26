@@ -25,6 +25,7 @@ use crate::{
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
+    shared::clean_text,
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -602,7 +603,9 @@ impl ClaudeAdapter {
         } else if v["owned_by_subagent"] != true {
             // Of a command: `Background command "…" completed (exit code 0)`.
             let line = summary.lines().next().unwrap_or_default();
-            st.woke = Some(truncate(line, SUMMARY_MAX));
+            let mut line = line.to_owned();
+            clean_text(&mut line, &lock(&self.0.store).shared_secrets());
+            st.woke = Some(truncate(&line, SUMMARY_MAX));
         }
         if st.agent_calls.remove(call_id) {
             drop(st);
@@ -1570,7 +1573,7 @@ fn todo_plan(input: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// One-line description of a tool call for cards and approval prompts.
+/// One-line description of a tool call for cards and approval prompts. `Store::emit` cuts it.
 fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input[k].as_str();
     let text = match tool {
@@ -1588,8 +1591,7 @@ fn summarize(tool: &str, input: &Value) -> String {
         _ => None,
     };
     let text = text.map_or_else(|| input.to_string(), str::to_owned);
-    let line = text.lines().next().unwrap_or_default();
-    truncate(line, SUMMARY_MAX)
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]

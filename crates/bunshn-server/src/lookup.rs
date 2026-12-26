@@ -910,6 +910,31 @@ mod tests {
             assert!(!text.contains("k3") && !text.contains("k…"), "{of_key}");
             assert!(text.contains("kept only the first 4 KB"));
         }
+        // The same for the line that says what a tool does, or what it asks for.
+        let max = crate::acp_adapter::SUMMARY_MAX;
+        for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
+            let start = "x".repeat(max - "run ".len() - of_key);
+            let call = format!("{start}{KEY}{}", " more".repeat(9));
+            r.ran(&r.me, &call, "Bash", "");
+            let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+            let text = calls.last().unwrap();
+            assert!(text.contains("… (done)") && !text.contains("k3"), "{text}");
+            assert!(!text.contains("k…"), "{text}");
+            let asks = Event::ApprovalRequested {
+                thread_id: r.me.id.clone(),
+                approval_id: bunshn_protocol::ApprovalId(call.clone()),
+                tool_name: "Bash".into(),
+                input_summary: format!("run {call}"),
+                input_json: "{}".into(),
+                call_id: None,
+            };
+            let mut store = lock(&r.store);
+            store.emit(&r.me.id, None, vec![asks]).unwrap();
+            let asked = "SELECT input_summary FROM approvals WHERE approval_id = ?1";
+            let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+            let asked = store.db().query_row(asked, [&call], read).unwrap();
+            assert!(text.contains(&asked), "{asked}");
+        }
         // One that is short enough stays whole.
         r.ran(&r.me, "short", "Bash", &format!("a {KEY} b"));
         let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();

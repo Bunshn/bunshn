@@ -576,7 +576,8 @@ impl CodexAdapter {
         for (call_id, t) in r.tools.drain() {
             if !t.finished {
                 if status == "completed" {
-                    r.left.insert(call_id.clone(), t.summary.clone());
+                    r.left
+                        .insert(call_id.clone(), truncate(&t.summary, SUMMARY_MAX));
                 }
                 events.push(Event::ToolCallFinished {
                     thread_id: thread_id.clone(),
@@ -980,7 +981,7 @@ impl CodexAdapter {
             thread_id: thread_id.clone(),
             approval_id,
             tool_name: tool_name.to_owned(),
-            input_summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_summary: summary.lines().next().unwrap_or_default().to_owned(),
             input_json: approval_json(&input),
             call_id: Some(call_id),
         });
@@ -1129,7 +1130,7 @@ fn question_events(
             thread_id: thread_id.clone(),
             approval_id: approval_id.clone(),
             tool_name: "request_user_input".to_owned(),
-            input_summary: truncate(first.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_summary: first.lines().next().unwrap_or_default().to_owned(),
             input_json: truncate(input_json, INPUT_JSON_MAX),
             call_id: call_id.map(str::to_owned),
         },
@@ -1346,7 +1347,7 @@ fn describe(item: &Value) -> Option<Described> {
     };
     Some(Described {
         name,
-        summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+        summary: summary.lines().next().unwrap_or_default().to_owned(),
         input,
     })
 }

@@ -977,12 +977,11 @@ impl AcpAdapter {
             thread_id: s.thread_id.clone(),
             approval_id,
             tool_name: "ExitPlanMode".to_owned(),
-            input_summary: truncate(
-                plan.lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Exit plan mode"),
-                SUMMARY_MAX,
-            ),
+            input_summary: plan
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Exit plan mode")
+                .to_owned(),
             input_json: approval_json(&json!({"plan": plan})),
             call_id: params["toolCallId"].as_str().map(str::to_owned),
         });
@@ -1216,7 +1215,7 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
     }
 }
 
-/// One-line description of a tool call for cards and approval prompts.
+/// One-line description of a tool call for cards and approval prompts. `Store::emit` cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     let text = [
         "command",
@@ -1231,7 +1230,7 @@ pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     .find_map(|k| input[k].as_str())
     .or((!title.is_empty()).then_some(title))
     .unwrap_or(name);
-    truncate(text.lines().next().unwrap_or_default(), SUMMARY_MAX)
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 impl ProviderAdapter for AcpAdapter {
