@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,11 +49,12 @@ import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Folder
 import uniffi.bunshn_mobile_core.Look
 
-/** The folders a project works in, to add to or take from. */
+/** The folders a project works in, to add to or take from, and where its requests show. */
 @Composable
 fun ProjectFolders(app: App, id: String, online: Boolean, onClose: () -> Unit) {
     val version = app.changes()
     val its = remember(version, id) { app.core.projectFolders(id) }
+    val above = remember(version, id) { app.core.showsAbove(id) }
     LaunchedEffect(its == null) { if (its == null) onClose() }
     if (its == null) return
     var adding by rememberSaveable { mutableStateOf(false) }
@@ -89,6 +92,14 @@ fun ProjectFolders(app: App, id: String, online: Boolean, onClose: () -> Unit) {
         OutlinedButton(
             { adding = true }, Modifier.fillMaxWidth().padding(top = 10.dp).height(44.dp), online && !busy, BOX,
         ) { Text("Add folder") }
+        Row(
+            Modifier.fillMaxWidth().toggleable(above, role = Role.Switch) { app.core.showAbove(id, it) }
+                .padding(top = 8.dp).heightIn(min = 48.dp),
+            Arrangement.spacedBy(11.dp), Alignment.CenterVertically,
+        ) {
+            Text("Show requests in the threads above", Modifier.weight(1f))
+            Switch(above, null)
+        }
     }
 }
 

@@ -186,6 +186,9 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
                         Ok(o) => return Ok(o),
                         Err(e) => last = e,
                     }
+                    if let Some(why) = server_gave_up(data_dir) {
+                        return Err(anyhow!("bunshn-server did not start. {why}"));
+                    }
                 }
                 let log = data_dir.join("server.log");
                 Err(last.context(format!(
@@ -279,6 +282,39 @@ pub(crate) fn owns_server() -> bool {
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
 }
 
+/// The Bunshn with the usual data has the usual port. One with other data runs beside it and must
+/// not take it: on Windows that would even work, and cut the other one off from its clients.
+fn server_addr(data_dir: &Path, public: bool) -> String {
+    let (host, port) = bunshn_protocol::DEFAULT_ADDR
+        .split_once(':')
+        .unwrap_or(("127.0.0.1", "7878"));
+    let host = if public { "0.0.0.0" } else { host };
+    let port = match bunshn_client::is_default_data_dir(data_dir) {
+        true => port,
+        false => "0",
+    };
+    format!("{host}:{port}")
+}
+
+/// Why the server this desktop started has ended, if it has and no other one runs in its place.
+fn server_gave_up(data_dir: &Path) -> Option<String> {
+    {
+        let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_mut()?.try_wait().ok()??;
+    }
+    if bunshn_update::server_holds(data_dir) {
+        return None;
+    }
+    let log = std::fs::read(data_dir.join("server.log")).ok()?;
+    why_it_ended(&String::from_utf8_lossy(&log))
+}
+
+/// The error a server's log ends with.
+fn why_it_ended(log: &str) -> Option<String> {
+    let why = log.lines().rev().find_map(|l| l.strip_prefix("Error: "))?;
+    Some(why.to_owned())
+}
+
 /// Start the bundled server unless ours is still running. False when there is none to start.
 fn start_local_server(data_dir: &Path) -> Result<bool> {
     let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,13 +334,7 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("--data-dir").arg(data_dir).arg("--owned");
     let public = LISTEN_PUBLIC.load(std::sync::atomic::Ordering::Relaxed);
-    let (host, port) = bunshn_protocol::DEFAULT_ADDR
-        .split_once(':')
-        .unwrap_or(("127.0.0.1", "7878"));
-    let host = if public { "0.0.0.0" } else { host };
-    // The normal Bunshn has the usual port; any free one does for an instance beside it.
-    let port = crate::chrome::instance().map_or(port, |_| "0");
-    cmd.arg("--addr").arg(format!("{host}:{port}"));
+    cmd.arg("--addr").arg(server_addr(data_dir, public));
     cmd.stdin(std::process::Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -522,7 +552,26 @@ fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {
 mod tests {
     use std::time::Duration;
 
-    use super::answered;
+    use super::{answered, server_addr, why_it_ended};
+
+    #[test]
+    fn only_the_usual_data_gets_the_usual_port() {
+        let usual = bunshn_client::default_data_dir().unwrap();
+        assert_eq!(server_addr(&usual, false), "127.0.0.1:7878");
+        assert_eq!(server_addr(&usual, true), "0.0.0.0:7878");
+        // `--data-dir`, and `--instance`, which has a folder of its own too.
+        for other in [std::env::temp_dir(), usual.with_file_name("bunshn-test")] {
+            assert_eq!(server_addr(&other, false), "127.0.0.1:0");
+            assert_eq!(server_addr(&other, true), "0.0.0.0:0");
+        }
+    }
+
+    #[test]
+    fn the_app_says_why_its_server_ended() {
+        let log = "pairs: 1\nError: Port 1 is in use.\n\nCaused by:\n    x\n";
+        assert_eq!(why_it_ended(log).as_deref(), Some("Port 1 is in use."));
+        assert_eq!(why_it_ended("listening\n"), None);
+    }
 
     #[test]
     fn a_handshake_that_never_answers_is_given_up() {

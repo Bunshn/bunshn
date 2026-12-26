@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use bunshn_protocol::{Event, ThreadId};
+use bunshn_protocol::{ApprovalId, Event, ThreadId};
 use gpui_kit::{Context, Window};
 
 use crate::BunshnApp;
@@ -22,9 +22,10 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub struct Note {
     pub thread_id: ThreadId,
-    /// The thread's title.
+    /// The thread's title, of a request with the threads above it.
     pub title: String,
     pub kind: Kind,
+    pub ask: Option<ApprovalId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -33,6 +34,8 @@ pub struct Balloon {
     pub text: String,
     /// Opened when the balloon is clicked: the latest note's thread.
     pub thread_id: ThreadId,
+    /// What that thread asks.
+    pub ask: Option<ApprovalId>,
 }
 
 #[derive(Default)]
@@ -76,6 +79,7 @@ impl Coalescer {
             title,
             text: titles.join(", "),
             thread_id: last.thread_id.clone(),
+            ask: last.ask.clone(),
         })
     }
 }
@@ -87,11 +91,17 @@ impl BunshnApp {
         if mode == Notifications::Off || window.is_window_active() {
             return;
         }
-        let (thread_id, kind) = match ev {
-            Event::ApprovalRequested { thread_id, .. } => (thread_id, Kind::NeedsYou),
-            Event::TurnCompleted { thread_id, ok, .. } if mode == Notifications::All => {
-                (thread_id, if *ok { Kind::Finished } else { Kind::Failed })
-            }
+        let (thread_id, kind, ask) = match ev {
+            Event::ApprovalRequested {
+                thread_id,
+                approval_id,
+                ..
+            } => (thread_id, Kind::NeedsYou, Some(approval_id.clone())),
+            Event::TurnCompleted { thread_id, ok, .. } if mode == Notifications::All => (
+                thread_id,
+                if *ok { Kind::Finished } else { Kind::Failed },
+                None,
+            ),
             _ => return,
         };
         let Some(t) = self.threads.iter().find(|t| &t.id == thread_id) else {
@@ -103,8 +113,12 @@ impl BunshnApp {
         }
         let note = Note {
             thread_id: thread_id.clone(),
-            title: t.title.clone(),
+            title: match kind {
+                Kind::NeedsYou => way(&self.way_to(thread_id, None)),
+                _ => t.title.clone(),
+            },
             kind,
+            ask,
         };
         let Some(wait) = self.notes.push(Instant::now(), note) else {
             return;
@@ -122,9 +136,22 @@ impl BunshnApp {
     }
 }
 
+/// Which thread asks, with those above it. Balloons cut a long text at its end, where the thread
+/// is.
+fn way(path: &[String]) -> String {
+    let short = |name: &String| -> String {
+        let cut: String = name.chars().take(40).collect();
+        let more = cut.len() < name.len();
+        if more { cut + "\u{2026}" } else { cut }
+    };
+    let names: Vec<_> = path.iter().map(short).collect();
+    // The last ones say the most.
+    names[names.len().saturating_sub(4)..].join(" \u{203a} ")
+}
+
 fn show(b: &Balloon) {
     #[cfg(windows)]
-    crate::tray::balloon(&b.title, &b.text, b.thread_id.clone());
+    crate::tray::balloon(&b.title, &b.text, b.thread_id.clone(), b.ask.clone());
     // shortcut: no OS notifications off Windows yet; add them when those builds ship.
     #[cfg(not(windows))]
     let _ = b;
@@ -139,6 +166,7 @@ mod tests {
             thread_id: ThreadId(id.into()),
             title: format!("T{id}"),
             kind,
+            ask: (kind == Kind::NeedsYou).then(|| ApprovalId(format!("a{id}"))),
         }
     }
 
@@ -162,6 +190,7 @@ mod tests {
         assert_eq!(b.title, "3 agents need you");
         assert_eq!(b.text, "T2, T3");
         assert_eq!(b.thread_id, ThreadId("3".into()));
+        assert_eq!(b.ask, Some(ApprovalId("a3".into())));
         assert_eq!(c.flush(t0 + GAP), None);
 
         // After a quiet gap the next one goes at once again.

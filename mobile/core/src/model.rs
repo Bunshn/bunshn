@@ -1,18 +1,22 @@
 //! What the app shows, built from the server's snapshot, timeline and events. No UI or network
 //! code here, so it is tested on its own.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
 
+use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
-    QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
+    ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
+    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
 };
 
 use crate::Link;
 use crate::attach::{Staged, Wait};
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
+use crate::strip::{Open, Reach};
 use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,13 +64,25 @@ pub struct State {
     pub store: PathBuf,
     /// The messages that go once their files are there.
     pub waits: HashMap<MessageTo, Wait>,
-    /// The texts that `store` has because the computer does not.
-    pub kept_texts: Vec<Unsent>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    /// Goes up when the card of a question gets answers that were not filled in on it.
+    pub filled: u32,
     pub offers: Offers,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
+    /// The projects whose requests show in no thread above the one that asks.
+    pub off: HashSet<ProjectId>,
+    /// The request of a thread further down that is read in a sheet.
+    pub reading: Option<Open>,
+    /// A notification was tapped: what to open once the threads are here.
+    pub wanted: Option<Asked>,
+    /// The requests whose answer is on its way.
+    pub answering: HashSet<ApprovalId>,
+    /// What was said to requests whose answer did not arrive, and why, until they are read again.
+    pub unheard: HashMap<ApprovalId, (Vec<HalfAnswer>, String)>,
+    /// When the last answer was given, or the sheet was closed.
+    pub moved: Option<Instant>,
 }
 
 impl State {
@@ -91,13 +107,18 @@ impl State {
         self.logs.get(&self.open_thread()?.id)
     }
 
-    /// Put a chat on screen. That of a sub-thread, or of a new one, opens over its parent's: Back
-    /// returns there.
+    /// Put a chat on screen. That of a thread below the open one, or of a new one, opens over it:
+    /// Back returns there.
     pub fn show(&mut self, to: MessageTo) {
+        self.reading = None;
         let parent = match &to {
-            MessageTo::Thread(id) => self.thread(id).and_then(|t| t.parent_id.clone()),
+            MessageTo::Thread(id) => {
+                let above = Tree::new(&self.threads).above(id);
+                let open = above.iter().find(|t| self.is_open(&t.id));
+                open.or(above.first()).map(|t| t.id.clone())
+            }
             MessageTo::Child(_) => to.thread().cloned(),
-            MessageTo::New(_) => None,
+            MessageTo::New(_) | MessageTo::Answer(..) => None,
         };
         // A new one that is made now takes its own place.
         let made = matches!(&self.open, Some(MessageTo::Child(_)));
@@ -113,6 +134,7 @@ impl State {
     /// To the thread list.
     fn close(&mut self) {
         self.open = None;
+        self.reading = None;
         self.trail.clear();
         self.logs.clear();
         self.diagrams.clear();
@@ -120,6 +142,7 @@ impl State {
 
     /// To the chat that this one was opened from, else to the thread list.
     pub fn back(&mut self) {
+        self.reading = None;
         self.looked_at = None;
         while let Some(id) = self.trail.pop() {
             if self.thread(&id).is_some() {
@@ -207,6 +230,14 @@ impl State {
     /// Apply a logged event. Thread and project changes always apply; what happens in a thread only
     /// if its chat is loaded.
     pub fn apply_event(&mut self, e: Event) {
+        if let Some(open) = &mut self.reading {
+            open.read.hear(&e);
+        }
+        self.keep_said();
+        if let Event::ApprovalResolved { approval_id, .. } = &e {
+            self.answering.remove(approval_id);
+            self.unheard.remove(approval_id);
+        }
         match e {
             Event::ProjectAdded(p) | Event::ProjectUpdated(p) => {
                 match self.projects.iter_mut().find(|x| x.id == p.id) {
@@ -247,6 +278,15 @@ impl State {
                         log.moved_here(thread_id);
                     }
                 }
+                if let Event::ApprovalResolved {
+                    thread_id,
+                    approval_id,
+                    ..
+                } = &e
+                {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.remove(&begun);
+                }
                 if let Some(id) = log::of(&e).cloned() {
                     self.note_ask(&id, &e);
                     self.on_log(&id, |log, at| log.apply(e, at));
@@ -277,10 +317,9 @@ impl State {
         }
     }
 
-    /// The open chat is that of this thread, or has its card.
+    /// The open chat shows what this thread asks.
     pub fn on_screen(&self, id: &ThreadId) -> bool {
-        let parent = self.thread(id).and_then(|t| t.parent_id.as_ref());
-        self.is_open(id) || parent.is_some_and(|p| self.is_open(p))
+        self.reach(id) != Reach::Notify
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {
@@ -661,6 +700,7 @@ pub mod tests {
             project_id: ProjectId(project.into()),
             title: id.into(),
             pinned_at: None,
+            unread_at: None,
             created_at: 0,
             updated_at,
             status: ThreadStatus::Idle,

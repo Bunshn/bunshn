@@ -81,7 +81,7 @@ fn github_access(
     Some((api, token))
 }
 
-fn git_err(e: anyhow::Error) -> ProtoError {
+pub(crate) fn git_err(e: anyhow::Error) -> ProtoError {
     bad(format!("{e:#}"))
 }
 
@@ -90,7 +90,7 @@ fn ctx(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<ThreadCtx, ProtoError
 }
 
 /// The thread's checkout directory, which must be inside a git repository.
-fn repo_cwd(ctx: &ThreadCtx) -> Result<PathBuf, ProtoError> {
+pub(crate) fn repo_cwd(ctx: &ThreadCtx) -> Result<PathBuf, ProtoError> {
     let cwd = PathBuf::from(&ctx.cwd);
     if git::is_repo(&cwd) {
         Ok(cwd)
@@ -137,7 +137,7 @@ only if useful a blank line and a short body. Reply with the message only: no co
 commentary.";
 
 impl Core {
-    async fn blocking_ok<T: Send + 'static>(
+    pub(crate) async fn blocking_ok<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Arc<Mutex<Store>>) -> Result<T, ProtoError> + Send + 'static,
     ) -> Result<T, ProtoError> {
@@ -487,6 +487,7 @@ impl Core {
         };
         let (id, new) = match u.to.clone() {
             MessageTo::Thread(id) => (id, false),
+            MessageTo::Answer(..) => return Err(bad("an answer starts no thread")),
             MessageTo::New(project_id) => {
                 let req = Request::CreateThread {
                     project_id,
@@ -655,6 +656,7 @@ fn create_worktree(
     if !git::is_repo(&project) {
         return Err(bad("this project is not a git repository"));
     }
+    let started_from = branch_of_base(store, &ctx, base);
     let (path, branch) =
         git::add_worktree(&project, &root, &prefix, &ctx.thread.title, base).map_err(git_err)?;
     let path_str = path.to_string_lossy();
@@ -668,8 +670,36 @@ fn create_worktree(
             return Err(e);
         }
     };
+    if let Some(base) = started_from {
+        lock(store).set_base(thread_id, &branch, &base);
+    }
     let _ = refresh(store, thread_id);
     Ok(Response::Thread(thread))
+}
+
+/// The branch a new worktree starts from. A sub-thread's `base` is the commit its parent is on.
+fn branch_of_base(
+    store: &Arc<Mutex<Store>>,
+    ctx: &ThreadCtx,
+    base: Option<&str>,
+) -> Option<String> {
+    let project = Path::new(&ctx.project_path);
+    let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) else {
+        return git::current_branch(project);
+    };
+    let is_ref = |at: &str| {
+        let full = format!("{at}/{base}");
+        git::ok(project, &["rev-parse", "-q", "--verify", &full]).is_ok()
+    };
+    if is_ref("refs/heads") || is_ref("refs/remotes") {
+        return Some(base.to_owned());
+    }
+    let parent = lock(store).ctx(ctx.thread.parent_id.as_ref()?).ok()?;
+    let parent = Path::new(&parent.cwd);
+    let head = git::ok(parent, &["rev-parse", "HEAD"]).ok()?;
+    (head == base)
+        .then(|| git::current_branch(parent))
+        .flatten()
 }
 
 /// The base for a child's worktree: `base`, else the commit the parent's checkout is on.
@@ -765,7 +795,7 @@ fn merge_into_parent(
     Ok((outcome, held))
 }
 
-fn lock_merges(repo: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn lock_merges(repo: &Path) -> Arc<Mutex<()>> {
     lock(&MERGES).entry(repo.to_owned()).or_default().clone()
 }
 
@@ -829,14 +859,19 @@ fn remove_worktree(
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
         return Err(bad("thread has no worktree"));
     };
+    let switched = lock(store).switched(thread_id)?;
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),
         Path::new(path),
         branch,
-        delete_branch,
+        delete_branch && !switched,
         force,
     )
     .map_err(git_err)?;
+    let kept = match delete_branch && switched {
+        true => Some("this worktree was switched, so the branch may be your own".to_owned()),
+        false => kept,
+    };
     lock(store).set_workspace(thread_id, None, followed)?;
     let _ = refresh(store, thread_id);
     match kept {
@@ -896,6 +931,7 @@ fn create_pr(
     if base == head {
         return Err(bad("the base and head branch are the same"));
     }
+    lock(store).set_base(thread_id, &head, &base);
 
     let created = |url: String, number: Option<u64>| -> Result<Response, ProtoError> {
         lock(store).set_pr(thread_id, &url, number, title)?;

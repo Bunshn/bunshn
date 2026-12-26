@@ -410,6 +410,8 @@ pub struct Settings {
     pub inbox_mode: InboxMode,
     /// By project id.
     pub new_opens: HashMap<String, NewOpens>,
+    /// Requests of these projects' threads show in no thread above them but the direct parent.
+    pub quiet_projects: HashSet<ProjectId>,
     /// The projects as the user put them; those not in it come last.
     pub project_order: Vec<ProjectId>,
     /// Folded in the sidebar.
@@ -477,6 +479,10 @@ pub struct Settings {
     pub delete_branch: bool,
     /// Look for new versions and download them (`updater.rs`).
     pub auto_update: bool,
+    /// The user's own program for "Open in": its path, then words with `{file}` and `{line}`.
+    pub own_editor: String,
+    /// The name of the editor used last.
+    pub last_editor: String,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -508,6 +514,7 @@ impl Default for Settings {
             density: Density::default(),
             inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),
+            quiet_projects: HashSet::new(),
             project_order: Vec::new(),
             collapsed_projects: HashSet::new(),
             disabled_harnesses: Vec::new(),
@@ -548,6 +555,8 @@ impl Default for Settings {
             activity_alone: false,
             delete_branch: false,
             auto_update: true,
+            own_editor: String::new(),
+            last_editor: String::new(),
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,
@@ -666,6 +675,7 @@ mod tests {
         let mut s = Settings::default();
         s.new_opens.insert("p".into(), NewOpens::Default);
         s.disabled_harnesses.push("opencode".into());
+        s.quiet_projects.insert(ProjectId("p".into()));
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.new_opens("p"), NewOpens::Default);

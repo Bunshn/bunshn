@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use bunshn_client::asks::Tree;
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
     ThreadId, ThreadStatus, Workspace,
@@ -46,6 +47,8 @@ const ID: usize = 100;
 /// Characters of a title, and of a text.
 const TITLE: usize = 200;
 const TEXT: usize = 600;
+/// Characters of a name in a path.
+const NAME: usize = 40;
 /// Notifications that one computer may have up, and all of them. Android takes 50 of an app, and
 /// the lasting one, those that head groups and `Place::More` count too.
 const NOTES: usize = 8;
@@ -65,6 +68,8 @@ pub struct Alert {
     /// own, so that an answer never goes to what took the place of what was read.
     pub key: String,
     pub title: String,
+    /// Where the thread is: its project and the threads above it, "" for a project's main thread.
+    pub path: String,
     /// It asks something; otherwise its turn ended.
     pub needs_you: bool,
     pub ask: Option<AlertAsk>,
@@ -246,6 +251,15 @@ impl Asks {
         first.into_iter().collect()
     }
 
+    pub fn ids(&self) -> impl Iterator<Item = &ApprovalId> {
+        self.list.iter().map(|a| &a.approval_id)
+    }
+
+    /// Shortened: no card may allow it.
+    pub fn get(&self, id: &ApprovalId) -> Option<&Approval> {
+        self.list.iter().find(|a| a.approval_id == *id)
+    }
+
     fn note(&mut self, e: &Event) {
         match e {
             Event::ApprovalRequested {
@@ -384,6 +398,7 @@ impl State {
         let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
         self.listed = true;
+        self.go();
         let waiting = self.waiting();
         self.asks
             .retain(|id, _| waiting.iter().any(|w| w.thread == *id));
@@ -470,7 +485,7 @@ impl State {
         for t in &mut self.threads {
             t.title = start(&t.title, TITLE);
             (t.model, t.branch, t.agent) = (None, None, None);
-            (t.origin, t.pr, t.tools) = (None, None, None);
+            (t.pr, t.tools) = (None, None);
             if let Workspace::Worktree { path, .. } | Workspace::Folder { path } = &t.workspace {
                 let path = start(path, TEXT);
                 t.workspace = Workspace::Folder { path };
@@ -483,11 +498,20 @@ impl State {
         self.projects.truncate(LIST);
         for p in &mut self.projects {
             p.path = start(&p.path, TEXT);
-            (p.name, p.steering, p.folders) = Default::default();
+            p.name = start(&p.name, TITLE);
+            (p.steering, p.folders) = Default::default();
             p.default_thread_id.0.clear();
         }
         self.projects.shrink_to_fit();
         self.threads.shrink_to_fit();
+    }
+
+    /// `Alert::path`. The title has its last name.
+    fn way_to(&self, id: &ThreadId) -> String {
+        let mut path = Tree::new(&self.threads).path(id, None, &self.projects);
+        path.pop();
+        let names: Vec<_> = path.iter().map(|n| start(n, NAME)).collect();
+        names.join(" › ")
     }
 
     fn alert(&self, room: Room, (id, needs_you): (ThreadId, bool)) -> Option<Alert> {
@@ -542,6 +566,7 @@ impl State {
             thread_id: id.0.clone(),
             key: key(&id, first.map(|a| &a.approval_id)),
             title: start(&t.title, TITLE),
+            path: self.way_to(&id),
             needs_you,
             ask,
         })

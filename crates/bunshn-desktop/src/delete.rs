@@ -6,9 +6,10 @@ use std::collections::HashSet;
 use bunshn_client::words::deleted_with;
 use bunshn_protocol::{ProjectId, Request, ThreadId};
 use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, ParentElement as _, Window};
 
 use crate::BunshnApp;
+use crate::branchmenu::FateView;
 
 /// `n` and the noun, plural when it needs one.
 fn count(n: usize, noun: &str) -> String {
@@ -27,21 +28,25 @@ impl BunshnApp {
         };
         let title = t.title.clone();
         let description = deleted_with(&self.threads, &id);
+        let fate = FateView::new(&self.doomed_stashes(Ok(&id)), cx);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (app, id) = (app.clone(), id.clone());
+            let (app, id, fate) = (app.clone(), id.clone(), fate.clone());
             alert
                 .title(format!("Delete “{title}”?"))
                 .description(description.clone())
+                .children(fate.clone())
                 .confirm()
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     let thread_id = id.clone();
-                    app.update(cx, |app, cx| {
-                        app.fire(Request::DeleteThread { thread_id }, cx)
-                    });
+                    let req = match fate.as_ref().map(|f| f.read(cx).fate) {
+                        None => Request::DeleteThread { thread_id },
+                        Some(stashes) => Request::DeleteThreadStashed { thread_id, stashes },
+                    };
+                    app.update(cx, |app, cx| app.fire(req, cx));
                     true
                 })
         });
@@ -64,21 +69,28 @@ impl BunshnApp {
              {path}, its files and your own branches are untouched.",
             count(n, "thread")
         );
+        let fate = FateView::new(&self.doomed_stashes(Err(&id)), cx);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (app, id) = (app.clone(), id.clone());
+            let (app, id, fate) = (app.clone(), id.clone(), fate.clone());
             alert
                 .title(format!("Remove “{name}” from Bunshn?"))
                 .description(description.clone())
+                .children(fate.clone())
                 .confirm()
                 .ok_text("Remove")
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     let project_id = id.clone();
-                    app.update(cx, |app, cx| {
-                        app.fire(Request::RemoveProject { project_id }, cx)
-                    });
+                    let req = match fate.as_ref().map(|f| f.read(cx).fate) {
+                        None => Request::RemoveProject { project_id },
+                        Some(stashes) => Request::RemoveProjectStashed {
+                            project_id,
+                            stashes,
+                        },
+                    };
+                    app.update(cx, |app, cx| app.fire(req, cx));
                     true
                 })
         });
@@ -112,6 +124,7 @@ impl BunshnApp {
     ) {
         self.projects.retain(|p| &p.id != id);
         self.threads.retain(|t| &t.project_id != id);
+        self.stashes.retain(|s| &s.project_id != id);
         self.forget_gone_threads();
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
@@ -136,6 +149,7 @@ impl BunshnApp {
         self.agents.retain(|id, _| live(id));
         self.models.retain(|id, _| live(id));
         self.queued.retain(|id, _| live(id));
+        self.stops.retain(live);
         self.activity_subs.retain(|id, _| live(id));
         self.auto_forms.retain(|id, _| live(id));
         self.files.kept.retain(|id, _| live(id));

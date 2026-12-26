@@ -52,9 +52,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -83,6 +85,19 @@ fun Dot() = Box(
     Modifier.semantics { contentDescription = "Needs you" }.size(9.dp)
         .background(MaterialTheme.colorScheme.tertiary, CircleShape),
 )
+
+/** Threads under this one wait for the user, `count` of them. */
+@Composable
+fun Ring(count: UInt, number: Boolean = true) {
+    val amber = MaterialTheme.colorScheme.tertiary
+    Row(
+        Modifier.clearAndSetSemantics { contentDescription = "$count under it need you" },
+        Arrangement.spacedBy(6.dp), Alignment.CenterVertically,
+    ) {
+        if (number) Text("$count", color = amber, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+        Box(Modifier.size(if (number) 11.dp else 12.dp).border(2.dp, amber, CircleShape))
+    }
+}
 
 /** Something is not as it should be; `act` is what to do about it. */
 @Composable

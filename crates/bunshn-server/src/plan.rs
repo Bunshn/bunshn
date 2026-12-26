@@ -1,0 +1,701 @@
+//! How much of its plan a harness's account has used (`Request::PlanLimits`), as the harness
+//! itself says: Claude's `get_usage` control request, Codex `account/rateLimits/read`, OpenCode's
+//! `/api/experimental/usage/limits`, Grok's `x.ai/billing`. None of them runs a model. A harness
+//! that runs already is asked; else one is started for the question and stopped again. The
+//! credentials stay with the harness.
+
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use bunshn_protocol::{AccountLimits, EphemeralEvent, LimitState, LimitWindow, Provider};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::{
+    Core,
+    acp::{AcpProcess, Incoming},
+    lock,
+    store::now_ms,
+};
+
+/// A harness is not asked again before this.
+const FRESH: i64 = 5 * 60_000;
+/// Nor, when it said that there is no limit, before this: that hardly changes.
+const FRESH_NONE: i64 = 30 * 60_000;
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds what a harness can make us keep and send.
+const MAX_WINDOWS: usize = 24;
+
+/// The plan's name and what is used of it.
+type Reading = (Option<String>, LimitState);
+
+/// The last reading of each harness. The lock is held while one is asked, so that several
+/// clients cause one reading.
+#[derive(Default)]
+pub struct Plans([tokio::sync::Mutex<Option<AccountLimits>>; 4]);
+
+impl Plans {
+    fn of(&self, p: Provider) -> &tokio::sync::Mutex<Option<AccountLimits>> {
+        &self.0[match p {
+            Provider::ClaudeCode => 0,
+            Provider::OpenCode => 1,
+            Provider::Codex => 2,
+            Provider::Grok => 3,
+        }]
+    }
+}
+
+fn unknown(why: impl Into<String>) -> Reading {
+    (None, LimitState::Unknown(why.into()))
+}
+
+/// Whether `r` can answer without asking the harness. `again`: the user wants a new one, unless
+/// this one is no older than that.
+fn fresh(r: &AccountLimits, again: Option<Duration>, now: i64) -> bool {
+    let age = now - r.read_at;
+    if let Some(again) = again {
+        return (0..again.as_millis() as i64).contains(&age);
+    }
+    let (keep, reset) = match &r.state {
+        LimitState::None => (FRESH_NONE, false),
+        LimitState::Known(w) => (
+            FRESH,
+            w.iter()
+                .filter_map(|w| w.resets_at)
+                .any(|at| r.read_at < at && at <= now),
+        ),
+        LimitState::Unknown(_) => (FRESH, false),
+    };
+    (0..keep).contains(&age) && !reset
+}
+
+impl Core {
+    pub async fn plan_limits(&self, p: Provider, again: bool, start: bool) -> AccountLimits {
+        let again = again.then_some(self.timeouts.limits_again);
+        let mut slot = self.plans.of(p).lock().await;
+        if let Some(r) = slot.as_ref().filter(|r| fresh(r, again, now_ms())) {
+            return AccountLimits {
+                now: now_ms(),
+                ..r.clone()
+            };
+        }
+        let asked = match self.ask_running(p).await {
+            Some(r) => Some(r),
+            None if start => Some(self.ask_new(p).await),
+            None => None,
+        };
+        let now = now_ms();
+        let Some(reading) = asked else {
+            let last = slot.clone().unwrap_or(AccountLimits {
+                provider: p,
+                plan: None,
+                state: LimitState::Unknown(String::new()),
+                read_at: 0,
+                now,
+            });
+            return AccountLimits { now, ..last };
+        };
+        // A failed reading takes the place of the last one: an old number is never shown.
+        let (plan, mut state) = reading.unwrap_or_else(|e| unknown(short(&format!("{e:#}"))));
+        if let LimitState::Known(windows) = &mut state {
+            windows.truncate(MAX_WINDOWS);
+            if let Err(e) = lock(&self.store).pace(p, windows, now) {
+                eprintln!("limits: {e:#}");
+            }
+        }
+        let read = AccountLimits {
+            provider: p,
+            plan,
+            state,
+            read_at: now,
+            now,
+        };
+        *slot = Some(read.clone());
+        lock(&self.store).ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
+        read
+    }
+
+    /// Ask a process that is there for a thread; none is started or kept for this.
+    async fn ask_running(&self, p: Provider) -> Option<anyhow::Result<Reading>> {
+        match p {
+            Provider::ClaudeCode => match self.claude.usage().await? {
+                // Whether that is an API key or nobody signed in only a new one tells.
+                Ok(v) if v["rate_limits_available"] == false => None,
+                v => Some(v.map(|v| claude(&v))),
+            },
+            Provider::Codex => {
+                let rpc = self.codex.running().await?;
+                Some(ask_codex(&rpc).await)
+            }
+            Provider::OpenCode => Some(ask_opencode(&self.opencode.running()?).await),
+            Provider::Grok => {
+                let rpc = self.grok.running()?;
+                Some(ask_grok(&rpc).await)
+            }
+        }
+    }
+
+    async fn ask_new(&self, p: Provider) -> anyhow::Result<Reading> {
+        let bin = self.bin(p).map_err(|e| anyhow::anyhow!(e.message))?;
+        let dir = crate::polish::folder(lock(&self.store).data_dir())?;
+        match p {
+            Provider::ClaudeCode => new_claude(&bin, &dir).await,
+            Provider::OpenCode => {
+                crate::defaults::with_opencode(&bin, &dir, async |ep| ask_opencode(ep).await).await
+            }
+            Provider::Codex => {
+                let mut cmd = tokio::process::Command::new(&bin);
+                cmd.arg("app-server").current_dir(&dir);
+                let start = json!({"clientInfo": {"name": "bunshn", "title": "Bunshn",
+                    "version": env!("CARGO_PKG_VERSION")}});
+                with_rpc(cmd, start, async |rpc| {
+                    rpc.notify("initialized", Value::Null);
+                    ask_codex(rpc).await
+                })
+                .await
+            }
+            Provider::Grok => {
+                let mut cmd = tokio::process::Command::new(&bin);
+                cmd.args(crate::grok::spec(None).args).current_dir(&dir);
+                let start = json!({"protocolVersion": 1, "clientCapabilities": {},
+                    "clientInfo": {"name": "bunshn", "version": env!("CARGO_PKG_VERSION")}});
+                with_rpc(cmd, start, async |rpc| ask_grok(rpc).await).await
+            }
+        }
+    }
+}
+
+/// `f` against a process of its own, which then ends.
+async fn with_rpc(
+    cmd: tokio::process::Command,
+    initialize: Value,
+    f: impl AsyncFnOnce(&AcpProcess) -> anyhow::Result<Reading>,
+) -> anyhow::Result<Reading> {
+    let rpc = AcpProcess::spawn(cmd, |_: Incoming| {})?;
+    let res = tokio::time::timeout(TIMEOUT, async {
+        let init = rpc.request("initialize", initialize).await;
+        init.map_err(|e| anyhow::anyhow!("{e}"))?;
+        f(&rpc).await
+    })
+    .await;
+    rpc.kill();
+    res.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+}
+
+/// At most a line or so of what a harness said went wrong.
+fn short(s: &str) -> String {
+    let s = s.lines().next().unwrap_or_default();
+    s.chars().take(200).collect()
+}
+
+// Claude Code.
+
+/// A Claude for the question alone. Without the user's hooks, MCP servers and session files: the
+/// hooks would run each time.
+async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
+    let mut cmd = crate::defaults::command(bin, dir);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+    ])
+    .stdin(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let _tree = crate::job::contain(&child);
+    let mut stdin = child.stdin.take().expect("piped");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let until = Instant::now() + TIMEOUT;
+    let res = tokio::time::timeout_at(until.into(), async {
+        for (id, subtype) in [("init", "initialize"), ("usage", "get_usage")] {
+            let req = json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": subtype}});
+            stdin.write_all(format!("{req}\n").as_bytes()).await?;
+        }
+        let (mut init, mut usage) = (None, None);
+        while let Some(l) = lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                continue;
+            };
+            let r = &v["response"];
+            match r["request_id"].as_str() {
+                Some("init") => init = Some(r["response"].clone()),
+                Some("usage") => usage = Some(claude_answer(r)?),
+                _ => continue,
+            }
+            if let (Some(i), Some(u)) = (&init, &usage) {
+                return Ok(if u["rate_limits_available"] == false {
+                    claude_without_plan(&i["account"])
+                } else {
+                    claude(u)
+                });
+            }
+        }
+        anyhow::bail!("Claude Code closed before it answered")
+    })
+    .await;
+    drop(stdin);
+    let _ = child.kill().await;
+    res.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+}
+
+/// The `response` of a control response, or its error.
+pub fn claude_answer(r: &Value) -> anyhow::Result<Value> {
+    if r["subtype"] == "error" {
+        anyhow::bail!("{}", r["error"].as_str().unwrap_or("Claude Code refused"));
+    }
+    Ok(r["response"].clone())
+}
+
+/// `account` of Claude's `initialize` answer, when Claude has no plan limits to give.
+fn claude_without_plan(account: &Value) -> Reading {
+    let is = |k: &str| account[k].as_str().filter(|s| *s != "none");
+    if is("apiKeySource").is_some() || is("apiProvider").is_some_and(|p| p != "firstParty") {
+        (None, LimitState::None)
+    } else if account["tokenSource"] == "none" {
+        unknown("Claude Code is not signed in.")
+    } else {
+        unknown("Claude Code did not say.")
+    }
+}
+
+fn claude(v: &Value) -> Reading {
+    let plan = v["subscription_type"].as_str().map(str::to_owned);
+    let all = &v["rate_limits"];
+    let mut windows: Vec<LimitWindow> = Vec::new();
+    for l in all["limits"].as_array().into_iter().flatten() {
+        let percent = l["percent_precise"].as_f64().or(l["percent"].as_f64());
+        let (Some(percent), Some(kind)) = (percent, l["kind"].as_str()) else {
+            continue;
+        };
+        let minutes = match l["group"].as_str().unwrap_or(kind) {
+            "session" => Some(300),
+            "weekly" => Some(10080),
+            _ => None,
+        };
+        let scope = &l["scope"];
+        let only = ["model", "surface"].iter().find_map(|k| {
+            let s = &scope[k];
+            s.as_str()
+                .or(s["display_name"].as_str())
+                .or(s["id"].as_str())
+        });
+        let mut w = window(minutes, &kind.replace('_', " "), percent);
+        w.resets_at = l["resets_at"].as_str().and_then(rfc3339);
+        if let Some(only) = only {
+            limit_to(&mut w, only);
+        }
+        windows.push(w);
+    }
+    for (key, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
+        let l = &all[key];
+        let percent = l["utilization_precise"]
+            .as_f64()
+            .or(l["utilization"].as_f64());
+        let there = |w: &LimitWindow| w.minutes == Some(minutes) && w.models.is_empty();
+        if let Some(percent) = percent
+            && !windows.iter().any(there)
+        {
+            let mut w = window(Some(minutes), "", percent);
+            w.resets_at = l["resets_at"].as_str().and_then(rfc3339);
+            windows.push(w);
+        }
+    }
+    if windows.is_empty() {
+        return (plan, unknown("Claude Code named no limit.").1);
+    }
+    windows.sort_by_key(|w| w.minutes.unwrap_or(u32::MAX));
+    (plan, LimitState::Known(windows))
+}
+
+// Codex.
+
+async fn ask_codex(rpc: &AcpProcess) -> anyhow::Result<Reading> {
+    let ask = async |method: &str| {
+        tokio::time::timeout(TIMEOUT, rpc.request(method, json!({})))
+            .await
+            .map_err(|_| anyhow::anyhow!("no answer"))
+    };
+    match ask("account/rateLimits/read").await? {
+        Ok(v) => Ok(codex(&v)),
+        Err(e) => match ask("account/read").await? {
+            Ok(a) => Ok(codex_without_plan(&a).unwrap_or_else(|| unknown(short(&e.to_string())))),
+            Err(_) => Err(anyhow::anyhow!("{e}")),
+        },
+    }
+}
+
+/// `account/read`, when Codex gave no limits.
+fn codex_without_plan(v: &Value) -> Option<Reading> {
+    match v["account"]["type"].as_str() {
+        Some("chatgpt") => None,
+        Some(_) => Some((None, LimitState::None)),
+        // A model provider of the user's own.
+        None if v["requiresOpenaiAuth"] == false => Some((None, LimitState::None)),
+        None => Some(unknown("Codex is not signed in.")),
+    }
+}
+
+fn codex(v: &Value) -> Reading {
+    let main = &v["rateLimits"];
+    let buckets: Vec<&Value> = match v["rateLimitsByLimitId"].as_object() {
+        Some(m) if !m.is_empty() => m.values().collect(),
+        _ => vec![main],
+    };
+    let mut windows = Vec::new();
+    for b in buckets {
+        let from = windows.len();
+        for key in ["primary", "secondary"] {
+            let l = &b[key];
+            let Some(percent) = l["usedPercent"].as_f64() else {
+                continue;
+            };
+            let minutes = l["windowDurationMins"].as_u64();
+            let minutes = minutes.and_then(|m| u32::try_from(m).ok());
+            let mut w = window(minutes, "limit", percent);
+            w.resets_at = l["resetsAt"].as_i64().and_then(|s| s.checked_mul(1000));
+            // A quota of its own, beside the one of all other models.
+            let id = b["limitId"].as_str().unwrap_or("codex");
+            if id != "codex" {
+                let slug = b["normalModelSlug"].as_str();
+                limit_to(&mut w, b["limitName"].as_str().or(slug).unwrap_or(id));
+                w.models.extend(slug.map(str::to_owned));
+            }
+            windows.push(w);
+        }
+        // Codex says that one is reached, not which.
+        if b["rateLimitReachedType"].is_string()
+            && !windows[from..].iter().any(|w| w.full)
+            && let Some(w) = windows[from..].iter_mut().max_by_key(|w| w.used)
+        {
+            w.full = true;
+        }
+    }
+    let plan = main["planType"].as_str().map(str::to_owned);
+    if windows.is_empty() {
+        return (plan, unknown("Codex named no limit.").1);
+    }
+    (plan, LimitState::Known(windows))
+}
+
+// OpenCode.
+
+async fn ask_opencode(ep: &crate::http::Endpoint) -> anyhow::Result<Reading> {
+    let v = ep.request("GET", "/api/experimental/usage/limits", None, &[]);
+    Ok(opencode(&v.await?))
+}
+
+/// What the client makes of it depends on the thread's model: only those of OpenCode's own
+/// providers (`opencode`, `opencode-go`) count.
+fn opencode(v: &Value) -> Reading {
+    let v = &v["data"];
+    if v.is_null() {
+        return unknown("OpenCode is not signed in to its Console.");
+    }
+    let mut windows = Vec::new();
+    for (key, minutes, name) in [
+        ("rolling", Some(300), ""),
+        ("weekly", Some(10080), ""),
+        ("monthly", None, "month"),
+    ] {
+        let l = &v["go"][key];
+        if let Some(percent) = l["percent"].as_f64() {
+            let mut w = window(minutes, name, percent);
+            w.full |= l["limited"] == true;
+            w.resets_at = l["resetsAt"].as_i64();
+            w.models = vec!["opencode-go/".into()];
+            windows.push(w);
+        }
+    }
+    for b in v["budgets"].as_array().into_iter().flatten() {
+        let (Some(limit), Some(spent)) = (b["limit"].as_f64(), b["spent"].as_f64()) else {
+            continue;
+        };
+        let percent = if limit > 0.0 {
+            spent / limit * 100.0
+        } else {
+            100.0
+        };
+        let mut w = window(None, "budget", percent);
+        w.long = format!("Budget ${limit}");
+        w.resets_at = b["resetsAt"].as_i64();
+        w.models = if b["coverage"] == "all" {
+            vec!["opencode/".into()]
+        } else {
+            let models = b["models"].as_array().into_iter().flatten();
+            models
+                .filter_map(|m| {
+                    let (p, id) = (m["providerID"].as_str()?, m["modelID"].as_str()?);
+                    Some(format!("{p}/{id}"))
+                })
+                .take(100)
+                .collect()
+        };
+        // None named is not the same as all of them.
+        if !w.models.is_empty() {
+            windows.push(w);
+        }
+    }
+    (None, LimitState::Known(windows))
+}
+
+// Grok Build. From its source only, not tried: Grok is not installed on the machine this was
+// written on.
+
+async fn ask_grok(rpc: &AcpProcess) -> anyhow::Result<Reading> {
+    let ask = async |method: &str| {
+        tokio::time::timeout(TIMEOUT, rpc.request(method, json!({})))
+            .await
+            .map_err(|_| anyhow::anyhow!("no answer"))
+    };
+    let mut answer = ask("x.ai/billing").await?;
+    // ACP's own spelling of a method that is not part of it.
+    if answer.as_ref().is_err_and(|e| e.code == -32601) {
+        answer = ask("_x.ai/billing").await?;
+    }
+    Ok(grok(&answer.map_err(|e| anyhow::anyhow!("{e}"))?))
+}
+
+fn grok(v: &Value) -> Reading {
+    let plan = v["subscription_tier"].as_str().map(str::to_owned);
+    let c = &v["config"];
+    // Zeros can be left out, so nothing used cannot be told from not said: unknown.
+    let of = |k: &str| c[k]["val"].as_f64();
+    let percent = c["creditUsagePercent"].as_f64().or_else(|| {
+        let limit = of("monthlyLimit").filter(|l| *l > 0.0)?;
+        Some(of("used")? / limit * 100.0)
+    });
+    let Some(percent) = percent else {
+        return (plan, unknown("Grok did not say.").1);
+    };
+    let period = &c["currentPeriod"];
+    let kind = period["type"].as_str().unwrap_or_default();
+    let (minutes, name) = if kind.ends_with("WEEKLY") {
+        (Some(10080), "week")
+    } else {
+        (None, "month")
+    };
+    let mut w = window(minutes, name, percent);
+    w.short = name.into();
+    let end = period["end"].as_str().or(c["billingPeriodEnd"].as_str());
+    w.resets_at = end.and_then(rfc3339);
+    (plan, LimitState::Known(vec![w]))
+}
+
+/// A window of `minutes`, named by its length, else `name`.
+fn window(minutes: Option<u32>, name: &str, percent: f64) -> LimitWindow {
+    let (short, long) = match minutes {
+        Some(m) if m > 0 && m % 1440 == 0 => {
+            let d = m / 1440;
+            (
+                format!("{d}d"),
+                format!("{d} day{}", if d == 1 { "" } else { "s" }),
+            )
+        }
+        Some(m) if m > 0 && m % 60 == 0 => (format!("{}h", m / 60), format!("{}-hour", m / 60)),
+        Some(m) if m > 0 => (format!("{m}m"), format!("{m}-minute")),
+        _ => {
+            let name = crate::plan::short(name);
+            let mut long = name.clone();
+            if let Some(c) = long.get_mut(..1) {
+                c.make_ascii_uppercase();
+            }
+            (name, long)
+        }
+    };
+    let used = (percent * 10.0).round().clamp(0.0, 100_000.0) as u32;
+    LimitWindow {
+        short,
+        long,
+        used,
+        full: percent >= 100.0,
+        resets_at: None,
+        minutes: minutes.filter(|m| *m > 0),
+        models: Vec::new(),
+        full_at: None,
+    }
+}
+
+/// Make it count for the model called `only` alone.
+fn limit_to(w: &mut LimitWindow, only: &str) {
+    let only: String = only.chars().take(60).collect();
+    w.short = format!("{} {only}", w.short);
+    w.long = format!("{}, {only}", w.long);
+    w.models = vec![only];
+}
+
+fn rfc3339(s: &str) -> Option<i64> {
+    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    Some(t.timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            serde_json::from_str::<Value>(include_str!(concat!("../tests/fixtures/", $name)))
+                .unwrap()
+        };
+    }
+
+    fn known(r: Reading) -> Vec<LimitWindow> {
+        match r.1 {
+            LimitState::Known(w) => w,
+            s => panic!("{s:?}"),
+        }
+    }
+
+    fn named(w: &[LimitWindow]) -> Vec<(&str, &str, u32)> {
+        w.iter()
+            .map(|w| (w.short.as_str(), w.long.as_str(), w.used))
+            .collect()
+    }
+
+    fn why(r: Reading) -> String {
+        match r.1 {
+            LimitState::Unknown(why) => why,
+            s => panic!("{s:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_answers() {
+        let mut v = fixture!("claude/usage.json");
+        let (plan, _) = claude(&v);
+        assert_eq!(plan.as_deref(), Some("max"));
+        let w = known(claude(&v));
+        assert_eq!(
+            named(&w),
+            [("7d", "7 days", 144), ("7d Fable", "7 days, Fable", 19)]
+        );
+        assert_eq!(w[0].resets_at, Some(1_798_660_800_000));
+        assert!(w[0].models.is_empty());
+        assert_eq!(w[1].models, ["Fable"]);
+        // The 5-hour one, which that account did not have.
+        v["rate_limits"]["five_hour"] =
+            json!({"utilization": 100, "resets_at": "2026-12-26T16:40:00Z"});
+        let w = known(claude(&v));
+        assert_eq!((w[0].short.as_str(), w[0].full), ("5h", true));
+        assert_eq!(w.len(), 3);
+        // A plan that names no limit is not one without limits.
+        v["rate_limits"] = Value::Null;
+        assert!(why(claude(&v)).contains("named no limit"));
+    }
+
+    #[test]
+    fn claude_without_a_plan() {
+        let key = json!({"tokenSource": "claude.ai", "apiKeySource": "ANTHROPIC_API_KEY",
+            "apiProvider": "firstParty"});
+        assert_eq!(claude_without_plan(&key).1, LimitState::None);
+        let cloud = json!({"apiProvider": "bedrock"});
+        assert_eq!(claude_without_plan(&cloud).1, LimitState::None);
+        let out = json!({"tokenSource": "none", "apiProvider": "firstParty"});
+        assert!(why(claude_without_plan(&out)).contains("not signed in"));
+        assert!(why(claude_without_plan(&Value::Null)).contains("did not say"));
+        let old = json!({"subtype": "error", "error": "Unsupported control request"});
+        assert!(claude_answer(&old).is_err());
+    }
+
+    #[test]
+    fn codex_answers() {
+        let mut v = fixture!("codex/rate_limits.json");
+        let w = known(codex(&v));
+        assert_eq!(named(&w), [("1d", "1 day", 920), ("7d", "7 days", 180)]);
+        assert_eq!(w[0].resets_at, Some(1_798_303_515_000));
+        assert!(!w[0].full);
+        // Reached at 92%: Codex's word counts, not the number.
+        v["rateLimitsByLimitId"]["codex"]["rateLimitReachedType"] = json!("rate_limit_reached");
+        let w = known(codex(&v));
+        assert_eq!((w[0].full, w[1].full), (true, false));
+        // A quota of one model.
+        v["rateLimitsByLimitId"]["spark"] = json!({"limitId": "spark", "limitName": "Spark",
+            "normalModelSlug": "gpt-spark", "primary": {"usedPercent": 5, "windowDurationMins": 300}});
+        let w = known(codex(&v));
+        let spark = w.iter().find(|w| w.short == "5h Spark").unwrap();
+        assert_eq!(spark.models, ["Spark", "gpt-spark"]);
+
+        let key = json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true});
+        assert_eq!(codex_without_plan(&key).unwrap().1, LimitState::None);
+        let out = json!({"account": null, "requiresOpenaiAuth": true});
+        assert!(why(codex_without_plan(&out).unwrap()).contains("not signed in"));
+        let plan = json!({"account": {"type": "chatgpt"}});
+        assert!(codex_without_plan(&plan).is_none());
+    }
+
+    #[test]
+    fn opencode_answers() {
+        let mut v = fixture!("opencode/usage_limits.json");
+        let w = known(opencode(&v));
+        assert_eq!(named(&w), [("budget", "Budget $50", 15)]);
+        assert_eq!(w[0].models, ["opencode/"]);
+        v["data"]["go"] = json!({
+            "rolling": {"percent": 30, "limited": false, "resetsAt": 1},
+            "weekly": {"percent": 99.5, "limited": true, "resetsAt": 2},
+            "monthly": {"percent": 1, "limited": false, "resetsAt": 3}});
+        let w = known(opencode(&v));
+        assert_eq!(
+            named(&w)[..3],
+            [
+                ("5h", "5-hour", 300),
+                ("7d", "7 days", 995),
+                ("month", "Month", 10)
+            ]
+        );
+        assert!(w[1].full);
+        assert!(why(opencode(&json!({"data": null}))).contains("not signed in"));
+    }
+
+    #[test]
+    fn grok_answers() {
+        let v = json!({"config": {"creditUsagePercent": 42.5, "currentPeriod": {
+            "type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-30T20:00:00Z"}},
+            "subscription_tier": "SuperGrok"});
+        let w = known(grok(&v));
+        assert_eq!(named(&w), [("week", "7 days", 425)]);
+        assert_eq!(w[0].resets_at, Some(1_798_660_800_000));
+        let v = json!({"config": {"monthlyLimit": {"val": 1000}, "used": {"val": 900}}});
+        assert_eq!(named(&known(grok(&v))), [("month", "Month", 900)]);
+        // Left out may mean zero, or not said.
+        assert!(why(grok(&json!({"config": {}}))).contains("did not say"));
+    }
+
+    #[test]
+    fn when_to_ask_again() {
+        let mut r = AccountLimits {
+            provider: Provider::Codex,
+            plan: None,
+            state: LimitState::Known(vec![window(Some(300), "", 10.0)]),
+            read_at: 1_000_000,
+            now: 0,
+        };
+        let at = |min: i64| 1_000_000 + min * 60_000;
+        let ten = Some(Duration::from_secs(10));
+        assert!(fresh(&r, None, at(4)));
+        assert!(!fresh(&r, None, at(6)));
+        assert!(!fresh(&r, ten, at(1)));
+        assert!(fresh(&r, ten, at(0) + 5000));
+        // A clock set back does not keep it for ever.
+        assert!(!fresh(&r, None, at(-60)));
+        // The limit was reset since.
+        let LimitState::Known(w) = &mut r.state else {
+            unreachable!()
+        };
+        w[0].resets_at = Some(at(2));
+        assert!(fresh(&r, None, at(1)));
+        assert!(!fresh(&r, None, at(3)));
+        r.state = LimitState::None;
+        assert!(fresh(&r, None, at(20)));
+    }
+}
