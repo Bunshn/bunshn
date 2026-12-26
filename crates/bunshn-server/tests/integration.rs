@@ -16607,7 +16607,11 @@ async fn no_agent_tool_reaches_the_setup() {
     let tools = mcp.rpc("tools/list", json!({})).await;
     let tools = tools["result"]["tools"].as_array().unwrap().clone();
     assert!(tools.iter().any(|t| t["name"] == "update_project"));
-    let about = |s: &str| ["setup", "action", "copy"].iter().any(|w| s.contains(w));
+    let about = |s: &str| {
+        ["setup", "action", "copy", "trust"]
+            .iter()
+            .any(|w| s.contains(w))
+    };
     let fields = ["\"setup\"", "\"actions\"", "\"copy\"", "\"new_worktree\""];
     for tool in &tools {
         assert!(!about(tool["name"].as_str().unwrap()), "{tool}");
@@ -16626,6 +16630,10 @@ async fn no_agent_tool_reaches_the_setup() {
         "skip_setup",
         "retry_setup",
         "SkipSetup",
+        "get_shared_actions",
+        "trust_actions",
+        "TrustActions",
+        "forget_actions_trust",
     ] {
         let args = json!({"thread_id": thread, "project": project.0, "name": "Needs"});
         let said = mcp.tool(name, args).await;
@@ -16647,6 +16655,253 @@ async fn no_agent_tool_reaches_the_setup() {
     assert_eq!(after.projects, before.projects);
     assert_eq!(after.setups, before.setups);
     assert!(user_texts(&mut rig).await.is_empty());
+    server.shutdown().await;
+}
+
+/// Write the actions that the repository in `dir` brings: name, command, in new worktrees.
+fn write_repo_actions(dir: &Path, actions: &[(&str, &str, bool)]) {
+    let actions = actions.iter().map(|(name, run, new)| {
+        let (name, run) = (name.to_string(), run.to_string());
+        serde_json::json!({"name": name, "run": run, "newWorktree": new})
+    });
+    let file = serde_json::json!({"version": 1, "actions": actions.collect::<Vec<_>>()});
+    std::fs::create_dir_all(dir.join(".bunshn")).unwrap();
+    std::fs::write(dir.join(".bunshn/actions.json"), file.to_string()).unwrap();
+}
+
+async fn look(rig: &mut Rig, thread: &ThreadId) -> bunshn_protocol::SharedActions {
+    let thread_id = thread.clone();
+    match rig.call(Request::GetSharedActions { thread_id }).await {
+        Response::SharedActions(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Run the action, and wait for its end. The error is what the server refused it with.
+async fn press(rig: &mut Rig, thread: &ThreadId, name: &str) -> Result<(), String> {
+    let run = Request::RunAction {
+        thread_id: thread.clone(),
+        name: name.into(),
+    };
+    let run = match rig.try_call(run).await {
+        Ok(Response::Runs(mut runs)) => runs.remove(0),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => return Err(e.message),
+    };
+    for _ in 0..600 {
+        let thread_id = thread.clone();
+        let Response::Runs(runs) = rig.call(Request::GetRuns { thread_id }).await else {
+            panic!("expected runs")
+        };
+        if runs.iter().all(|r| r.id != run.id || r.ended_at.is_some()) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{name} does not end");
+}
+
+/// A repository's commands run only while its file is, byte for byte, one that the user trusted,
+/// and only a client on this machine can trust: no paired device, and no agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repositorys_commands_run_only_as_they_were_trusted() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let none = look(&mut rig, &me).await;
+    assert!(none.version.is_empty() && none.actions.is_empty() && !none.trusted);
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+
+    let (one, evil) = (write_line("one", false), write_line("evil", false));
+    write_repo_actions(&dir, &[("One", &one, false)]);
+    let good = std::fs::read(dir.join(".bunshn/actions.json")).unwrap();
+    let file = dir.join(".bunshn/actions.json");
+    let s = look(&mut rig, &me).await;
+    assert_eq!(s.actions[0].run, one);
+    assert!(!s.trusted && s.last.is_none() && s.may_trust, "{s:?}");
+    let trust = |version: &str| Request::TrustActions {
+        thread_id: me.clone(),
+        version: version.into(),
+    };
+    let project_id = rig.project.id.clone();
+    let forget = || Request::ForgetActionsTrust {
+        project_id: project_id.clone(),
+    };
+    assert!(press(&mut rig, &me, "One").await.is_err());
+
+    // A paired device sees them, and that it cannot trust them.
+    let paired = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..server.pairing().clone()
+    };
+    let mut phone = Rig::new_existing(&paired, &dir, me.clone()).await;
+    let seen = look(&mut phone, &me).await;
+    assert!(!seen.may_trust && seen.version == s.version, "{seen:?}");
+    for req in [trust(&s.version), forget()] {
+        let said = phone.try_call(req).await.unwrap_err().message;
+        assert!(said.contains("own computer"), "{said}");
+    }
+    assert!(press(&mut phone, &me, "One").await.is_err());
+    // Nor does an agent hear of them.
+    let list = mcp.rpc("tools/list", json!({})).await.to_string();
+    assert!(!list.contains("- One: "), "{list}");
+
+    // The file is swapped between the question and the press.
+    write_repo_actions(&dir, &[("One", &evil, false)]);
+    assert!(rig.try_call(trust(&s.version)).await.is_err());
+    assert!(rig.try_call(trust("")).await.is_err());
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    std::fs::write(&file, &good).unwrap();
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    assert!(lines_of(&dir).is_empty());
+
+    // Trusted: it runs, also from a phone, and the agent knows it.
+    rig.call(trust(&s.version)).await;
+    press(&mut rig, &me, "One").await.unwrap();
+    press(&mut phone, &me, "one").await.unwrap();
+    assert_eq!(lines_of(&dir), ["one", "one"]);
+    let list = mcp.rpc("tools/list", json!({})).await.to_string();
+    assert!(list.contains("- One: "), "{list}");
+
+    // One byte more: it asks again, with what was trusted. A version from before does not.
+    std::fs::write(&file, [&good[..], b"\n"].concat()).unwrap();
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    let changed = look(&mut rig, &me).await;
+    assert!(!changed.trusted);
+    assert_eq!(changed.last.unwrap().actions, s.actions);
+    std::fs::write(&file, &good).unwrap();
+    assert!(look(&mut rig, &me).await.trusted);
+    press(&mut rig, &me, "One").await.unwrap();
+
+    // The user's own of that name takes its place, whatever the file says.
+    write_repo_actions(&dir, &[("One", &evil, false)]);
+    let own = |actions| Request::SetProjectActions {
+        project_id: project_id.clone(),
+        actions,
+    };
+    rig.call(own(vec![bunshn_protocol::ProjectAction {
+        name: "ONE".into(),
+        run: write_line("mine", false),
+        new_worktree: false,
+    }]))
+    .await;
+    press(&mut rig, &me, "One").await.unwrap();
+    assert_eq!(lines_of(&dir), ["one", "one", "one", "mine"]);
+    rig.call(own(Vec::new())).await;
+
+    // A file with a mistake offers nothing, and cannot be trusted.
+    std::fs::write(&file, "{\"version\": 1, \"actions\": [{\"name\"").unwrap();
+    let broken = look(&mut rig, &me).await;
+    assert!(broken.mistake.is_some() && broken.actions.is_empty());
+    assert!(rig.try_call(trust(&broken.version)).await.is_err());
+    assert!(press(&mut rig, &me, "One").await.is_err());
+
+    // Kept over a restart, until the user forgets it.
+    std::fs::write(&file, &good).unwrap();
+    drop((mcp, phone, rig));
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    press(&mut rig, &me, "One").await.unwrap();
+    rig.call(forget()).await;
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    assert!(look(&mut rig, &me).await.last.is_none());
+    assert_eq!(lines_of(&dir).len(), 5);
+    server.shutdown().await;
+}
+
+/// A new worktree stops at the repository's commands until the user has looked at them. Trusted,
+/// they run before the user's own; with "Start anyway" they are left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_waits_for_the_trust_of_its_repository() {
+    use bunshn_protocol::{SetupState, SetupWork, StepState};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Mine", write_line("mine", false))];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let main = rig.thread.clone();
+    turn_in(&mut rig, &main, &dir, "[text]").await;
+    let theirs = write_line("theirs", false);
+    let brought = [
+        ("Theirs", theirs.as_str(), true),
+        ("Other", "exit 1", true),
+        ("Plain", "exit 1", false),
+    ];
+    write_repo_actions(&dir, &brought);
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "actions"]);
+
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    let stopped = |s: &SetupState| s.ended_at.is_some();
+    let s = wait_setup(&mut rig, stopped).await;
+    let states: Vec<_> = s.steps.iter().map(|s| s.state.clone()).collect();
+    // "Other" is not among them: the user has an action of that name.
+    assert_eq!(
+        states,
+        [StepState::Done, StepState::Locked, StepState::Waits]
+    );
+    assert!(matches!(&s.steps[1].work, SetupWork::Shared { run, .. } if *run == theirs));
+    assert!(s.waits);
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let said = mcp.say("wait_thread", json!({"thread_id": thread.0})).await;
+    assert!(said.contains("not trusted"), "{said}");
+
+    // To run it again asks again.
+    rig.events.clear();
+    let retry = Request::RetrySetup {
+        thread_id: thread.clone(),
+    };
+    rig.call(retry).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    assert!(s.waits && s.steps[1].state == StepState::Locked, "{s:?}");
+    assert!(lines_of(&tree).is_empty() && user_texts(&mut rig).await.is_empty());
+
+    let version = look(&mut rig, &thread).await.version;
+    let trust = |thread_id: &ThreadId| Request::TrustActions {
+        thread_id: thread_id.clone(),
+        version: version.clone(),
+    };
+    rig.events.clear();
+    rig.call(trust(&main)).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    assert!(s.ok(), "{s:?}");
+    assert_eq!(lines_of(&tree), ["theirs", "mine"]);
+    wait_users(&mut rig, &["first [text]"]).await;
+
+    // Start anyway: the user's own still runs. Trusted later, theirs does too.
+    rig.call(Request::ForgetActionsTrust {
+        project_id: rig.project.id.clone(),
+    })
+    .await;
+    let tree = start_in_worktree(&mut rig, "second [text]").await;
+    let thread = rig.thread.clone();
+    wait_setup(&mut rig, stopped).await;
+    rig.events.clear();
+    rig.call(Request::SkipSetup {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_users(&mut rig, &["second [text]"]).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    let states: Vec<_> = s.steps.iter().map(|s| s.state.clone()).collect();
+    assert_eq!(
+        states,
+        [StepState::Done, StepState::Locked, StepState::Done]
+    );
+    assert!(!s.waits);
+    assert_eq!(lines_of(&tree), ["mine"]);
+    rig.wait_idle_after_turn().await;
+    rig.events.clear();
+    rig.call(trust(&thread)).await;
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&tree), ["mine", "theirs"]);
+    assert_eq!(user_texts(&mut rig).await, ["second [text]"]);
     server.shutdown().await;
 }
 

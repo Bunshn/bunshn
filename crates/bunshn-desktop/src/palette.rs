@@ -487,7 +487,7 @@ impl BunshnApp {
                     Act::Run(Cmd::NextNeeding),
                 );
                 if view.as_ref().is_some_and(|v| !v.draft) {
-                    for a in self.actions_here() {
+                    for a in self.actions_here().iter().chain(self.repo_actions()) {
                         let label = format!("Run {}", a.name);
                         cmd(&label, "play", Right::None, Act::Action(a.name.clone()));
                     }

@@ -37,6 +37,7 @@ use crate::{
     acp_adapter::{SUMMARY_MAX, approval_json, truncate},
     actions,
     job::{self, Tree},
+    repo_actions,
     store::{Store, ThreadCtx, bad, internal, lock, now_ms},
     terminal::{self, Pty, Scroll},
 };
@@ -444,8 +445,8 @@ impl Runs {
         Ok(entry)
     }
 
-    /// Run the project's action `name`: what the store has under it now. One that goes on already
-    /// is not started again.
+    /// Run the action `name`: what the store has under it now, else the repository's, if it is
+    /// trusted. One that goes on already is not started again.
     pub fn begin_action(&self, thread: &ThreadId, name: &str) -> Result<Run, ProtoError> {
         self.begin_saved(thread, name, |_, _| Ok(()), false)
             .map(|e| e.run())
@@ -479,12 +480,14 @@ impl Runs {
         check: impl Fn(&Store, &ProjectAction) -> Result<(), ProtoError>,
         setup: bool,
     ) -> Result<Arc<Entry>, ProtoError> {
+        // Once: what is compared with what the user trusted is what runs.
+        let reading = repo_actions::of(&self.store, thread)?;
         let mut all = lock(&self.all);
         // A held checkout is about to be removed or changed, and would be held open. Whoever holds
         // it ends the thread's commands afterwards, which waits for `all`.
         let (ctx, action, head) = {
             let st = lock(&self.store);
-            let (ctx, action) = st.action(thread, name)?;
+            let (ctx, action) = st.action(thread, name, reading.as_ref())?;
             check(&st, &action)?;
             (ctx, action, st.head().map_err(internal)?)
         };

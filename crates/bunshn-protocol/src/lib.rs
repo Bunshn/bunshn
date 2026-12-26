@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -133,6 +133,36 @@ pub struct ProjectAction {
     /// the agent (appended, v26).
     #[serde(default)]
     pub new_worktree: bool,
+}
+
+/// Where a repository keeps the actions it brings, from the top of the thread's folder:
+/// `{"version": 1, "actions": [{"name": "Test", "run": "cargo test", "newWorktree": false}]}`.
+pub const SHARED_ACTIONS_FILE: &str = ".bunshn/actions.json";
+
+/// What the file `SHARED_ACTIONS_FILE` of a thread's folder holds now. None of it runs until the
+/// user trusts exactly this content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedActions {
+    /// The SHA-256 of the file, for `Request::TrustActions`. Empty without a file.
+    pub version: String,
+    /// All its commands, exactly as they would run. One with the name of an action of the user's
+    /// own never does.
+    pub actions: Vec<ProjectAction>,
+    /// Why the file offers nothing: what is wrong with it.
+    pub mistake: Option<String>,
+    pub trusted: bool,
+    /// Unless `trusted`: the version that was trusted last, to show what changed since.
+    pub last: Option<TrustedActions>,
+    /// Whether this client may trust them: only one on the server's own machine.
+    pub may_trust: bool,
+}
+
+/// A version of the file that the user trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedActions {
+    pub actions: Vec<ProjectAction>,
+    /// Unix ms.
+    pub at: i64,
 }
 
 /// The most actions of a project, and the most characters of a name and of a command.
@@ -724,6 +754,9 @@ pub enum SetupWork {
     Copy { files: Vec<String>, count: u32 },
     /// Run an action of the project, as it was when the setup began.
     Action { name: String, run: String },
+    /// Run an action of the repository's own file (`SharedActions`), as the file had it when the
+    /// setup began (appended, v27).
+    Shared { name: String, run: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,6 +766,10 @@ pub enum StepState {
     Done,
     /// Why, such as "exit code 1". The steps after it do not run.
     Failed(String),
+    /// A `SetupWork::Shared` that the user has not trusted as the file is now. While
+    /// `SetupState.waits` the setup ends here, until `Request::TrustActions`; else it goes on
+    /// without it (appended, v27).
+    Locked,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1983,6 +2020,24 @@ pub enum Request {
     RetrySetup {
         thread_id: ThreadId,
     },
+    /// What the repository in the thread's folder brings as actions. Responds `SharedActions`
+    /// (appended, v27, as the next two).
+    GetSharedActions {
+        thread_id: ThreadId,
+    },
+    /// The user has seen every command of this `SharedActions.version` and trusts it, for the
+    /// thread's project. Refused if the file is another one now, and from any client that is not
+    /// on the server's own machine; agents have no tool for it. Setups that waited for it go on.
+    /// Responds `Ok`.
+    TrustActions {
+        thread_id: ThreadId,
+        version: String,
+    },
+    /// Trust no version of the project's file any more. From the server's own machine only.
+    /// Responds `Ok`.
+    ForgetActionsTrust {
+        project_id: ProjectId,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2312,6 +2367,8 @@ impl Request {
             | Request::PrepareRunFix { thread_id, .. }
             | Request::SkipSetup { thread_id }
             | Request::RetrySetup { thread_id }
+            | Request::GetSharedActions { thread_id }
+            | Request::TrustActions { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2346,6 +2403,7 @@ impl Request {
             | Request::SetProjectActions { .. }
             | Request::SuggestActions { .. }
             | Request::SetProjectSetup { .. }
+            | Request::ForgetActionsTrust { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
@@ -2504,6 +2562,8 @@ pub enum Response {
     },
     /// The files that offer something, each with what it offers (appended, v25).
     ActionSuggestions(Vec<SuggestedActions>),
+    /// Appended, v27.
+    SharedActions(SharedActions),
 }
 
 /// What one file of a project offers as actions.
@@ -2844,6 +2904,10 @@ pub enum Event {
     SetupChanged {
         thread_id: ThreadId,
         setup: Option<SetupState>,
+    },
+    /// What of the project's `SHARED_ACTIONS_FILE` is trusted has changed (appended, v27).
+    SharedActionsChanged {
+        project_id: ProjectId,
     },
 }
 

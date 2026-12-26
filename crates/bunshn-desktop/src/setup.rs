@@ -23,6 +23,7 @@ use crate::prefs::{card, row};
 use crate::sidebar::{icon, spinner};
 use crate::theme::{self, Palette, palette};
 use crate::timeline::{At, Row, TlRow, now_ms};
+use crate::trust::Then;
 
 /// "Copied .env, .env.local and 3 more".
 fn copied(files: &[String], count: u32) -> String {
@@ -34,6 +35,18 @@ fn copied(files: &[String], count: u32) -> String {
         ([rest @ .., last], 0) => format!("{} and {last}", rest.join(", ")),
     };
     format!("Copied {names}")
+}
+
+fn locked_step(s: &SetupStep) -> bool {
+    s.state == StepState::Locked
+}
+
+/// The command of a step that waits for the user's trust.
+fn locked(s: &SetupStep) -> Option<&str> {
+    match &s.work {
+        SetupWork::Shared { run, .. } if locked_step(s) => Some(run),
+        _ => None,
+    }
 }
 
 /// `rows` with the card of `s`: under the message that `waits`, else under the first one.
@@ -129,10 +142,23 @@ impl BunshnApp {
         };
         let pal = palette(cx);
         let ok = s.ok();
-        let failed = s.ended_at.is_some() && !ok;
+        let locked: Vec<&str> = s.steps.iter().filter_map(locked).collect();
+        // Nothing went wrong: only the user has not trusted the repository's commands.
+        let asks = s.ended_at.is_some()
+            && !locked.is_empty()
+            && !s
+                .steps
+                .iter()
+                .any(|s| matches!(s.state, StepState::Failed(_)));
+        let failed = s.ended_at.is_some() && !ok && !asks;
         let took = (s.ended_at.unwrap_or_else(now_ms) - s.started_at).max(0) / 1000;
         let mark = |name, colour| glyph(name, theme::glyph::MD, colour).flex_none();
-        let (lead, title) = match (ok && s.ended_at.is_some(), failed) {
+        let ready = s.ended_at.is_some() && (ok || asks && !s.waits);
+        let (lead, title) = match (ready, failed) {
+            _ if asks && s.waits => (
+                mark("lock", pal.warning_fg).into_any_element(),
+                "The worktree is not ready",
+            ),
             (true, _) => (
                 mark("circle-check", pal.success_fg).into_any_element(),
                 "Worktree ready",
@@ -176,24 +202,45 @@ impl BunshnApp {
         if ok {
             return frame.into_any_element();
         }
-        let steps = self.setup_steps(s).enumerate().map(|(ix, step)| {
+        // They wait for one answer, so they are one line.
+        let asked = match (&locked[..], s.waits) {
+            ([], _) => None,
+            ([_], true) => Some("1 command from the repository".to_owned()),
+            (all, true) => Some(format!("{} commands from the repository", all.len())),
+            (all, false) => Some(format!("Not run: {}", all.join(", "))),
+        };
+        let asked = asked.map(|text| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(mark("lock", pal.warning_fg))
+                .child(small(div()).min_w_0().truncate().child(text))
+        });
+        let mut before: Vec<Div> = Vec::new();
+        let mut after: Vec<Div> = Vec::new();
+        let first = s.steps.iter().position(locked_step);
+        let shown = self.setup_steps(s).filter(|s| !locked_step(s));
+        for step in shown {
+            let ix = s.steps.iter().position(|x| std::ptr::eq(x, step));
             let lead = match &step.state {
                 StepState::Waits => mark("circle", pal.muted_fg).into_any_element(),
                 StepState::Runs => spinner(&pal, theme::glyph::MD),
                 StepState::Done => mark("circle-check", pal.success_fg).into_any_element(),
                 StepState::Failed(_) => mark("circle-x", pal.error_fg).into_any_element(),
+                StepState::Locked => mark("lock", pal.warning_fg).into_any_element(),
             };
             let what = match (&step.work, &step.state) {
                 (SetupWork::Copy { files, count }, StepState::Done) => {
                     small(div()).child(copied(files, *count))
                 }
                 (SetupWork::Copy { .. }, _) => small(div()).child("Copy files"),
-                (SetupWork::Action { run, .. }, _) => {
+                (SetupWork::Action { run, .. } | SetupWork::Shared { run, .. }, _) => {
                     div().child(mono(shorten_cmd(run, &self.thread_root()), theme::text::SM))
                 }
             };
             let command = match &step.work {
-                SetupWork::Action { run, .. } => Some(run.clone()),
+                SetupWork::Action { run, .. } | SetupWork::Shared { run, .. } => Some(run.clone()),
                 SetupWork::Copy { .. } => None,
             };
             let run = step.run.and_then(|id| self.run_here(id));
@@ -206,7 +253,7 @@ impl BunshnApp {
                     .map(|r| small(div()).child(r.last_line.clone())),
                 _ => None,
             };
-            div()
+            let line = div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -215,11 +262,16 @@ impl BunshnApp {
                     what.min_w_0()
                         .max_w(relative(0.6))
                         .truncate()
-                        .id(("setup-step", ix))
+                        .id(("setup-step", ix.unwrap_or(0)))
                         .when_some(command, |d, run| d.tooltip(crate::panel::tip(run))),
                 )
-                .children(says.map(|d| d.flex_1().min_w_0().truncate()))
-        });
+                .children(says.map(|d| d.flex_1().min_w_0().truncate()));
+            match ix < first || first.is_none() {
+                true => before.push(line),
+                false => after.push(line),
+            }
+        }
+        let steps = before.into_iter().chain(asked).chain(after);
         let live = self.connected();
         let id = s.thread_id.clone();
         let send = |retry: bool| {
@@ -233,6 +285,17 @@ impl BunshnApp {
                 app.fire(req, cx)
             })
         };
+        let review = asks.then(|| {
+            let id = s.thread_id.clone();
+            Button::new("setup-review")
+                .primary()
+                .small()
+                .label("Review")
+                .disabled(!live)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.ask_trust(id.clone(), Then::Setup, window, cx)
+                }))
+        });
         let again = failed.then(|| {
             Button::new("setup-again")
                 .primary()
@@ -258,7 +321,12 @@ impl BunshnApp {
                 .label("Show output")
                 .on_click(cx.listener(move |app, _, window, cx| app.pick_terminal(id, window, cx)))
         });
-        let buttons: Vec<Button> = again.into_iter().chain(skip).chain(output).collect();
+        let buttons: Vec<Button> = again
+            .into_iter()
+            .chain(review)
+            .chain(skip)
+            .chain(output)
+            .collect();
         frame
             .child(
                 div()

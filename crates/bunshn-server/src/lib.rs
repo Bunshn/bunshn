@@ -35,6 +35,7 @@ mod polish;
 pub mod port;
 mod provider;
 mod pull;
+mod repo_actions;
 mod resume;
 mod review;
 mod runs;
@@ -1088,6 +1089,21 @@ impl Core {
                 })
                 .await
             }
+            Request::GetSharedActions { thread_id } => {
+                self.blocking_ok(move |store| repo_actions::look(store, &thread_id))
+                    .await
+            }
+            // Only from `serve_connection`, which knows who asks.
+            Request::TrustActions { thread_id, version } => {
+                self.blocking_ok(move |store| {
+                    repo_actions::trust(store, &thread_id, &version).map(|()| Response::Ok)
+                })
+                .await
+            }
+            Request::ForgetActionsTrust { project_id } => {
+                self.blocking_ok(move |store| lock(store).forget_trust(&project_id))
+                    .await
+            }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
@@ -1895,6 +1911,15 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
+/// Requests that decide which commands of a repository may run. A paired device, be it a phone or
+/// another computer, looks the same to the server; neither may.
+fn trusts(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::TrustActions { .. } | Request::ForgetActionsTrust { .. }
+    )
+}
+
 /// Whether the client at `peer`, which reached the server at `here`, runs on this machine.
 fn is_local(peer: SocketAddr, here: Option<IpAddr>) -> bool {
     let peer = peer.ip().to_canonical();
@@ -2033,6 +2058,13 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
+                let own = matches!(who, Who::Local);
+                if !own && trusts(&req) {
+                    let why = "only Bunshn on the server's own computer can trust commands";
+                    let result = Err(store::bad(why));
+                    write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+                    continue;
+                }
                 let lane = lane(&req);
                 if lane != Lane::Line {
                     let key = (lane, req.thread_id().cloned());
@@ -2042,7 +2074,11 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let _ = done.send((id, core.handle(req).await)).await;
+                        let mut result = core.handle(req).await;
+                        if let Ok(Response::SharedActions(s)) = &mut result {
+                            s.may_trust = own;
+                        }
+                        let _ = done.send((id, result)).await;
                     });
                     if lane != Lane::Free {
                         lanes.retain(|_, t| !t.is_finished());
@@ -2235,6 +2271,9 @@ fn lane(req: &Request) -> Lane {
         | Request::PrepareRunFix { .. }
         | Request::SkipSetup { .. }
         | Request::RetrySetup { .. }
+        | Request::GetSharedActions { .. }
+        | Request::TrustActions { .. }
+        | Request::ForgetActionsTrust { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }

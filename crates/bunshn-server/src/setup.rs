@@ -1,5 +1,6 @@
 //! Getting a new worktree ready. First the files that git ignores and the project wants in every
-//! worktree are copied, then the actions that the user marked for it run, one after the other.
+//! worktree are copied, then the marked actions run, one after the other: those of the
+//! repository's file, if the user trusts it (`repo_actions.rs`), before the user's own.
 //! The thread's first message waits in its queue (`Store::pop_prompt`) until all is done, or
 //! until the user says "Start anyway". What fails keeps it waiting: the user decides.
 //!
@@ -24,6 +25,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::{
     Core, actions, git,
+    repo_actions::{self, Reading},
     store::{SeqEvent, Store, append, bad, internal, lock, now_ms},
 };
 
@@ -67,7 +69,9 @@ pub fn checked(setup: ProjectSetup) -> Result<ProjectSetup, String> {
 }
 
 /// What a new worktree of the project needs now.
-fn steps(p: &Project) -> Vec<SetupStep> {
+/// `reading` is the repository's own file, in the worktree. Whether it is trusted shows when its
+/// turn comes.
+fn steps(p: &Project, reading: Option<&Reading>) -> Vec<SetupStep> {
     let own = !p.setup.copy.is_empty();
     let copy = own || actions::read(Path::new(&p.path), INCLUDE).is_some();
     let copy = copy.then(|| SetupWork::Copy {
@@ -79,12 +83,22 @@ fn steps(p: &Project) -> Vec<SetupStep> {
         name: a.name.clone(),
         run: a.run.clone(),
     });
+    let theirs = reading.map_or(&[][..], |r| r.actions());
+    let theirs = repo_actions::unreplaced(&p.actions, theirs).filter(|a| a.new_worktree);
+    let theirs = theirs.map(|a| SetupWork::Shared {
+        name: a.name.clone(),
+        run: a.run.clone(),
+    });
     let step = |work| SetupStep {
         work,
         state: StepState::Waits,
         run: None,
     };
-    copy.into_iter().chain(marked).map(step).collect()
+    copy.into_iter()
+        .chain(theirs)
+        .chain(marked)
+        .map(step)
+        .collect()
 }
 
 fn project_of(store: &Store, id: &ThreadId) -> Result<Project, ProtoError> {
@@ -95,10 +109,16 @@ fn project_of(store: &Store, id: &ThreadId) -> Result<Project, ProtoError> {
         .ok_or_else(|| bad("no such project"))
 }
 
+/// What the thread's worktree needs now.
+fn steps_of(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<Vec<SetupStep>, ProtoError> {
+    let found = repo_actions::of(store, id)?;
+    let project = project_of(&lock(store), id)?;
+    Ok(steps(&project, found.as_ref().map(|(_, _, r)| r)))
+}
+
 /// The thread has just got its worktree: get it ready, if there is anything to do.
 pub fn begin(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
-    let project = project_of(&lock(store), id)?;
-    let steps = steps(&project);
+    let steps = steps_of(store, id)?;
     if steps.is_empty() {
         return Ok(());
     }
@@ -113,8 +133,7 @@ pub fn begin(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError>
 
 /// `Request::RetrySetup`: what is done stays done; the rest is as the project has it now.
 pub fn retry(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
-    let project = project_of(&lock(store), id)?;
-    let mut steps = steps(&project);
+    let mut steps = steps_of(store, id)?;
     let mut st = lock(store);
     let old = st.setup(id).filter(|s| s.ended_at.is_some() && !s.ok());
     let old = old.ok_or_else(|| bad("there is nothing to run again"))?;
@@ -282,6 +301,19 @@ impl Store {
     }
 }
 
+/// The repository's commands are not trusted: none of them runs. While the first message waits,
+/// all stops here until the user has looked at them.
+fn lock_shared(s: &mut SetupState) {
+    for step in &mut s.steps {
+        if matches!(step.work, SetupWork::Shared { .. }) && step.state != StepState::Done {
+            step.state = StepState::Locked;
+        }
+    }
+    if s.waits {
+        s.ended_at = Some(now_ms());
+    }
+}
+
 // ---- going through the steps ----
 
 /// Runs until the server stops: takes up every setup that has not ended.
@@ -317,7 +349,9 @@ impl Core {
             let Some(s) = s.filter(|s| s.started_at == at && s.ended_at.is_none()) else {
                 return Ok(());
             };
-            let next = s.steps.iter().position(|s| s.state != StepState::Done);
+            // What stays locked is left out: the user said "Start anyway".
+            let open = |s: &SetupStep| !matches!(s.state, StepState::Done | StepState::Locked);
+            let next = s.steps.iter().position(open);
             let Some(ix) = next else {
                 let end = |s: &mut SetupState| {
                     s.ended_at = Some(now_ms());
@@ -328,9 +362,17 @@ impl Core {
                 }
                 return Ok(());
             };
-            let done = match s.steps[ix].work.clone() {
+            let work = s.steps[ix].work.clone();
+            if matches!(work, SetupWork::Shared { .. }) && !self.trusted_here(id).await? {
+                lock(&self.store).change_setup(id, at, lock_shared)?;
+                continue;
+            }
+            let done = match &work {
                 SetupWork::Copy { .. } => self.copy_into(id, at, ix).await,
-                SetupWork::Action { name, run } => self.run_for(id, at, ix, name, run).await,
+                SetupWork::Action { name, run } | SetupWork::Shared { name, run } => {
+                    let (name, run) = (name.clone(), run.clone());
+                    self.run_for(id, at, ix, name, run).await.map(|()| work)
+                }
             };
             // It was the server that ended it: the next one begins it again.
             if self.auto.stopped() {
@@ -349,6 +391,16 @@ impl Core {
                 }
             })?;
         }
+    }
+
+    /// Whether the file in the thread's folder is trusted as it is now. The run itself looks again.
+    async fn trusted_here(&self, id: &ThreadId) -> Result<bool, ProtoError> {
+        let (store, id) = (self.store.clone(), id.clone());
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = repo_actions::of(&store, &id)?;
+            Ok(found.is_some_and(|(project, _, r)| lock(&store).trusts(&project, &r.hash)))
+        });
+        looked.await.map_err(internal)?
     }
 
     async fn copy_into(&self, id: &ThreadId, at: i64, ix: usize) -> Result<SetupWork, String> {
@@ -395,11 +447,7 @@ impl Core {
         ix: usize,
         name: String,
         command: String,
-    ) -> Result<SetupWork, String> {
-        let work = SetupWork::Action {
-            name: name.clone(),
-            run: command.clone(),
-        };
+    ) -> Result<(), String> {
         let (runs, store) = (self.terminals.runs.clone(), self.store.clone());
         let thread = id.clone();
         let entry = tokio::task::spawn_blocking(move || {
@@ -415,21 +463,33 @@ impl Core {
         let entry = entry.map_err(|e| e.message)?;
         entry.wait(Duration::ZERO, Duration::MAX).await;
         match entry.run().code {
-            Some(0) => Ok(work),
+            Some(0) => Ok(()),
             Some(code) => Err(format!("exit code {code}")),
             None => Err(STOPPED.to_owned()),
         }
     }
 
     /// `Request::SkipSetup`: what waits goes to the agent now. A copy that is under way stops,
-    /// which ends the setup; else it goes on.
+    /// which ends the setup; else it goes on, without the repository's commands if they are not
+    /// trusted.
     pub(crate) async fn skip_setup(&self, id: &ThreadId) -> Result<(), ProtoError> {
         let freed = {
             let mut st = lock(&self.store);
             let s = st.setup(id);
             let at = s.map(|s| s.started_at);
             let at = at.ok_or_else(|| bad("this thread's worktree is ready"))?;
-            st.change_setup(id, at, |s| s.waits = false)?
+            let freed = st.change_setup(id, at, |s| {
+                s.waits = false;
+                let is = |state: fn(&StepState) -> bool| s.steps.iter().any(|s| state(&s.state));
+                let failed = is(|s| matches!(s, StepState::Failed(_)));
+                if s.ended_at.is_some() && is(|s| *s == StepState::Locked) && !failed {
+                    s.ended_at = None;
+                    // Another setup to `tend`, which may not be done with this one yet.
+                    s.started_at = now_ms().max(s.started_at + 1);
+                }
+            })?;
+            st.setup_news.notify_one();
+            freed
         };
         if freed {
             self.send_queued(id).await;

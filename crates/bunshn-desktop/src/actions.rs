@@ -23,6 +23,7 @@ use crate::prefs::card;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::Item;
+use crate::trust::Then;
 
 /// What the open project's files offer, and for which actions of it that was asked.
 #[derive(Default)]
@@ -32,13 +33,13 @@ pub(crate) struct Offered {
 }
 
 /// What "Run in every new worktree" also means: a branch can change what a command starts.
-const BY_AGENTS: [&str; 2] = [
+pub(crate) const BY_AGENTS: [&str; 2] = [
     "Also in worktrees that agents start, ",
     "with whatever the files of that branch hold",
 ];
 
 /// The icon that fits what an action is called.
-fn picture(name: &str) -> &'static str {
+pub(crate) fn picture(name: &str) -> &'static str {
     const KNOWN: &[(&[&str], &str)] = &[
         (&["dev", "start", "serve", "watch", "run"], "monitor-play"),
         (&["test", "check", "e2e", "bench"], "flask-conical"),
@@ -55,7 +56,7 @@ fn picture(name: &str) -> &'static str {
         .map_or("play", |(_, icon)| icon)
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
@@ -93,7 +94,8 @@ impl BunshnApp {
         names(&runs).map(|names| format!("Stops {names}."))
     }
 
-    /// Start an action in the open thread and turn to its terminal. One that runs is only shown.
+    /// Start an action in the open thread and turn to its terminal. One that runs is only shown,
+    /// and one of the repository that the user has not trusted asks first.
     pub(crate) fn run_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.selected.clone() else {
             return;
@@ -102,6 +104,17 @@ impl BunshnApp {
         if let Some(id) = going.map(|r| r.id) {
             return self.pick_terminal(id, window, cx);
         }
+        if self.untrusted(name) {
+            return self.ask_trust(thread_id, Then::Run(name.to_owned()), window, cx);
+        }
+        self.start_action(name, window, cx);
+    }
+
+    /// Start an action that has nothing to ask, as far as is known here.
+    pub(crate) fn start_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.selected.clone() else {
+            return;
+        };
         let req = Request::RunAction {
             thread_id: thread_id.clone(),
             name: name.to_owned(),
@@ -120,7 +133,11 @@ impl BunshnApp {
                     }
                 }
             }
-            Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+            Some(Err(e)) => {
+                window.push_notification(Notification::error(e), cx);
+                // The repository's file may be another one than was last seen here.
+                app.look_at_brought(&thread_id, cx);
+            }
             other => app.on_reply(other, cx),
         });
     }
@@ -134,17 +151,32 @@ impl BunshnApp {
         };
         let id = p.id.clone();
         let live = self.connected();
-        let new = p.actions.iter().filter(|a| self.run_of(&a.name).is_none());
+        let trusted = self.brought_here().is_some_and(|s| s.trusted);
+        let own = p.actions.iter().map(|a| ("play", a, a.run.clone()));
+        let theirs = self.repo_actions().map(|a| match trusted {
+            true => (
+                "folder-git-2",
+                a,
+                format!("{} (from the repository)", a.run),
+            ),
+            false => (
+                "lock",
+                a,
+                format!("{} (from the repository, not trusted)", a.run),
+            ),
+        });
+        let new = own.chain(theirs);
+        let new = new.filter(|(_, a, _)| self.run_of(&a.name).is_none());
         let mut out: Vec<AnyElement> = new
-            .map(|a| {
+            .map(|(mark, a, about)| {
                 let name = a.name.clone();
                 Button::new(SharedString::from(format!("action-{name}")))
-                    .icon(icon("play"))
+                    .icon(icon(mark))
                     .label(name.clone())
                     .outline()
                     .xsmall()
                     .disabled(!live)
-                    .tooltip(a.run.clone())
+                    .tooltip(about)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.run_action(&name, window, cx);
                     }))
@@ -208,7 +240,8 @@ impl BunshnApp {
         let took = run.ended_at.unwrap_or(run.started_at) - run.started_at;
         let live = self.connected();
         // An action that is gone since cannot run again.
-        let there = self.actions_here().iter().any(|a| same(&a.name, &name));
+        let mut there = self.actions_here().iter().chain(self.repo_actions());
+        let there = there.any(|a| same(&a.name, &name));
         let again = there.then(|| {
             let name = name.clone();
             Button::new(("failed-again", id))
@@ -321,6 +354,7 @@ impl BunshnApp {
             return;
         };
         let key = (p.id.clone(), p.actions.clone());
+        let main = p.main_thread().cloned();
         let live = self.env_of_project(&p.id).connected();
         let old = &self.prefs.offered.asked;
         if !live || old.as_ref() == Some(&key) {
@@ -330,6 +364,9 @@ impl BunshnApp {
             self.prefs.offered.files.clear();
         }
         self.prefs.offered.asked = Some(key.clone());
+        if let Some(main) = main {
+            self.look_at_brought(&main, cx);
+        }
         let project_id = key.0.clone();
         self.request(
             Request::SuggestActions { project_id },

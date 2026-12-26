@@ -696,6 +696,7 @@ impl Store {
         crate::search::set_up(&db)?;
         crate::resume::set_up(&db)?;
         crate::setup::set_up(&db)?;
+        db.execute_batch(crate::repo_actions::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -1507,6 +1508,9 @@ impl Store {
             | Request::PrepareRunFix { .. }
             | Request::SkipSetup { .. }
             | Request::RetrySetup { .. }
+            | Request::GetSharedActions { .. }
+            | Request::TrustActions { .. }
+            | Request::ForgetActionsTrust { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -3912,6 +3916,8 @@ impl Store {
                     .map_err(internal)?;
                 tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
                     .map_err(internal)?;
+                tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
@@ -4144,11 +4150,13 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// The action `name` of the thread's project, if it can run in the thread's folder now.
+    /// The action `name` that can run in the thread's folder now: the user's own, else the
+    /// repository's from this one `reading` of its file, if the user trusts exactly that.
     pub fn action(
         &self,
         thread_id: &ThreadId,
         name: &str,
+        reading: Option<&(ProjectId, PathBuf, crate::repo_actions::Reading)>,
     ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
         let ctx = self.ctx(thread_id)?;
         if ctx.thread.archived {
@@ -4158,10 +4166,23 @@ impl Store {
         if self.held.iter().any(same) {
             return Err(bad("the checkout is being changed"));
         }
-        let mut actions = self.actions(thread_id).into_iter();
-        let action = actions.find(|a| crate::actions::same_name(&a.name, name));
-        let action = action.ok_or_else(|| bad(format!("this project has no action {name}")))?;
-        Ok((ctx, action))
+        let its = |a: &ProjectAction| crate::actions::same_name(&a.name, name);
+        if let Some(own) = self.actions(thread_id).into_iter().find(its) {
+            return Ok((ctx, own));
+        }
+        let found = reading.and_then(|r| Some((r, r.2.actions().iter().find(|a| its(a))?)));
+        let ((project, folder, reading), action) =
+            found.ok_or_else(|| bad(format!("this project has no action {name}")))?;
+        if *project != ctx.thread.project_id || *folder != Path::new(&ctx.cwd) {
+            return Err(bad("the thread has just moved to another folder"));
+        }
+        if !self.trusts(project, &reading.hash) {
+            return Err(bad(format!(
+                "{} is not trusted as it is now",
+                bunshn_protocol::SHARED_ACTIONS_FILE
+            )));
+        }
+        Ok((ctx, action.clone()))
     }
 
     /// The steering of the thread's project; empty when it has none.

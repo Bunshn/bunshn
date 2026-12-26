@@ -74,6 +74,7 @@ mod tool_paste;
 mod tools;
 #[cfg(windows)]
 mod tray;
+mod trust;
 mod unsent;
 mod update;
 mod updater;
@@ -164,6 +165,8 @@ struct BunshnApp {
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
     /// The worktrees that are being made ready (`setup.rs`).
     setups: HashMap<ThreadId, bunshn_protocol::SetupState>,
+    /// The actions that repositories bring.
+    brought: trust::Brought,
     /// The threads that a usage limit stops.
     stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
@@ -654,6 +657,7 @@ impl BunshnApp {
             automations: Vec::new(),
             queued: HashMap::new(),
             setups: HashMap::new(),
+            brought: Default::default(),
             stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
@@ -827,6 +831,7 @@ impl BunshnApp {
             | Request::SetProjectActions { project_id, .. }
             | Request::SetProjectSetup { project_id, .. }
             | Request::SuggestActions { project_id }
+            | Request::ForgetActionsTrust { project_id }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
@@ -1117,6 +1122,7 @@ impl BunshnApp {
         self.kids.tl.clear();
         self.kids.turns.clear();
         self.load_kids(cx);
+        self.look_at_brought(&id, cx);
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1581,6 +1587,9 @@ impl BunshnApp {
             NetEvent::Event(Event::SetupChanged { thread_id, setup }) => {
                 self.setup_changed(thread_id, setup);
             }
+            NetEvent::Event(Event::SharedActionsChanged { project_id }) => {
+                self.trust_changed(&project_id, cx);
+            }
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.auto_resume = on;
@@ -1598,6 +1607,9 @@ impl BunshnApp {
                 let branch = self.git.get(&thread_id).map(|g| &g.branch);
                 if shown && branch != Some(&status.branch) {
                     self.fetch_branch_list(false, cx);
+                }
+                if shown {
+                    self.look_at_brought(&thread_id, cx);
                 }
                 self.git.insert(thread_id, status);
                 if shown && self.diff.view.git() {
@@ -1629,6 +1641,7 @@ impl BunshnApp {
                         _ => {}
                     }
                     self.fetch_turns(window, cx);
+                    self.look_at_brought(thread_id, cx);
                     // A turn, revert or rewind changed files on disk.
                     self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
                     self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
