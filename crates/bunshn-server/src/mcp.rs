@@ -66,6 +66,28 @@ pub const FREE_TOOLS: [&str; 26] = [
     "remove_project",
 ];
 
+/// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
+/// new free tool is not a side chat's by itself.
+const SIDE_TOOLS: [&str; 17] = [
+    "list_threads",
+    "list_projects",
+    "read_thread",
+    "wait_thread",
+    "list_automations",
+    "lsp_diagnostics",
+    "lsp_hover",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_symbols",
+    "code_map",
+    "code_outline",
+    "code_symbols",
+    "code_references",
+    "scratchpad_read",
+    "show",
+    "list_mcp_servers",
+];
+
 pub fn is_free_tool(tool: &str) -> bool {
     // About a shared tool (`server__tool`) the server asks too.
     FREE_TOOLS.contains(&tool) || tool.contains("__")
@@ -330,20 +352,20 @@ pub(crate) async fn handle(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let (access, me) = caller_may(core, &caller);
+            let (access, line) = caller_may(core, &caller);
             let mut tools = tools(access);
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
-            tools.retain(|t| may_use(me.as_ref(), t["name"].as_str().unwrap_or_default()));
+            tools.retain(|t| may_use(&line, t["name"].as_str().unwrap_or_default()));
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("").to_owned();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let shared = name.contains("__") || crate::shared::manages(&name);
-            let (access, me) = caller_may(core, &caller);
-            let out = if !may_use(me.as_ref(), &name) {
+            let (access, line) = caller_may(core, &caller);
+            let out = if !may_use(&line, &name) {
                 Err(format!("this thread was started without {name}"))
             } else if shared && access != AgentAccess::Off {
                 match core
@@ -496,24 +518,28 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
 
 // ---- tools -----------------------------------------------------------------------------------
 
-/// The caller's access and its thread, which has the limits of its tools.
-fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Option<Thread>) {
+/// The caller's access, and its thread with those above it, which limit its tools.
+fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Vec<Thread>) {
     let st = lock(&core.store);
-    st.ctx(caller)
-        .map(|c| (st.access(&c.thread), Some(c.thread)))
-        .unwrap_or((AgentAccess::Off, None))
+    let threads = st.threads().unwrap_or_default();
+    match threads.iter().find(|t| &t.id == caller) {
+        Some(t) => (st.access(t), upward(&threads, t).cloned().collect()),
+        None => (AgentAccess::Off, Vec::new()),
+    }
 }
 
-fn may_use(me: Option<&Thread>, tool: &str) -> bool {
-    match me {
-        None => permits(Some(&[]), tool),
-        // It only reads, whatever its harness can be held to, and the pages of the scratchpad
-        // are those of the thread it is about.
-        Some(t) if t.origin == Some(ThreadOrigin::Side) => {
-            permits(Some(&[]), tool) && !matches!(tool, "scratchpad_write" | "scratchpad_edit")
-        }
-        Some(t) => permits(t.tools.as_deref(), tool),
+/// Whether the first thread of `line` (see `caller_may`) may use `tool`.
+fn may_use(line: &[Thread], tool: &str) -> bool {
+    let Some(me) = line.first() else {
+        return permits(Some(&[]), tool);
+    };
+    let side = |t: &Thread| t.origin == Some(ThreadOrigin::Side);
+    if side(me) {
+        return SIDE_TOOLS.contains(&tool);
     }
+    // The pages of the scratchpad are those of the thread that the side chat is about.
+    let writes = matches!(tool, "scratchpad_write" | "scratchpad_edit");
+    permits(me.tools.as_deref(), tool) && !(writes && line.iter().any(side))
 }
 
 /// Whether `name` may stand in `Thread.tools`. A shared server may be off or gone, and its tools
@@ -1305,8 +1331,26 @@ impl Scope {
         }
     }
 
-    /// The caller may see and delete `a`: with Tree access only automations its own tree made.
+    /// The caller may see and delete `a`: with Tree access only automations its own tree made,
+    /// and none that names a thread it does not see.
     fn manages(&self, a: &Automation) -> bool {
+        let source = match &a.trigger {
+            Trigger::TurnEnded { source, .. } | Trigger::NeedsApproval { source, .. } => {
+                Some(source)
+            }
+            Trigger::Every { .. } | Trigger::Daily { .. } => None,
+        };
+        let target = match &a.target {
+            AutomationTarget::Thread(t) | AutomationTarget::NewChild(t) => Some(t),
+            AutomationTarget::NewThread => None,
+        };
+        let mut named = [source, target, a.created_by.as_ref()]
+            .into_iter()
+            .flatten();
+        // One that is gone hides nothing.
+        if named.any(|id| self.threads.iter().any(|t| &t.id == id && !self.sees(t))) {
+            return false;
+        }
         let mine = || {
             a.created_by
                 .as_ref()
@@ -2087,24 +2131,114 @@ mod side_tests {
     use super::*;
     use crate::limits::tests::family;
 
+    fn line(id: &str) -> Vec<Thread> {
+        let threads = family();
+        let t = threads.iter().find(|t| t.id.0 == id).unwrap();
+        upward(&threads, t).cloned().collect()
+    }
+
+    /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
+    /// change anything, or reach beyond the side chat?
+    const NOT_ASIDE: [&str; 9] = [
+        "scratchpad_write",
+        "scratchpad_edit",
+        "run_command",
+        "read_command",
+        "stop_command",
+        "add_mcp_server",
+        "set_mcp_server",
+        "remove_mcp_server",
+        "remove_project",
+    ];
+
+    #[test]
+    fn every_free_tool_is_decided_on_for_side_chats() {
+        for tool in FREE_TOOLS {
+            let (yes, no) = (SIDE_TOOLS.contains(&tool), NOT_ASIDE.contains(&tool));
+            assert!(yes != no, "{tool}: put it in SIDE_TOOLS or in NOT_ASIDE");
+        }
+        assert_eq!(SIDE_TOOLS.len() + NOT_ASIDE.len(), FREE_TOOLS.len());
+    }
+
     /// Also one on Grok, which has no list of tools.
     #[test]
     fn a_side_chat_uses_only_what_reads() {
-        let side = family().into_iter().find(|t| t.id.0 == "side").unwrap();
-        assert_eq!(side.tools, None);
+        let side = line("side");
+        assert_eq!(side[0].tools, None);
         for tool in tools(AgentAccess::All) {
             let name = tool["name"].as_str().unwrap();
-            let reads = FREE_TOOLS.contains(&name)
-                && !name.ends_with("_command")
-                && !name.ends_with("_mcp_server")
-                && name != "remove_project"
-                && !["scratchpad_write", "scratchpad_edit"].contains(&name);
-            assert_eq!(may_use(Some(&side), name), reads, "{name}");
+            assert_eq!(may_use(&side, name), SIDE_TOOLS.contains(&name), "{name}");
         }
-        assert!(may_use(Some(&side), "scratchpad_read"));
-        assert!(!may_use(Some(&side), "docs__find"));
-        let parent = &family()[0];
-        assert!(may_use(Some(parent), "scratchpad_write") && may_use(Some(parent), "spawn_thread"));
+        for name in NOT_ASIDE
+            .iter()
+            .chain(&["docs__find", "edit", "shell", "web"])
+        {
+            assert!(!may_use(&side, name), "{name}");
+        }
+        assert!(may_use(&line("parent"), "spawn_thread"));
+    }
+
+    #[test]
+    fn nothing_below_a_side_chat_writes_on_the_scratchpad() {
+        for tool in ["scratchpad_write", "scratchpad_edit"] {
+            assert!(!may_use(&line("side-fork"), tool));
+            assert!(may_use(&line("parent"), tool) && may_use(&line("grandchild"), tool));
+        }
+        assert!(may_use(&line("side-fork"), "scratchpad_read"));
+        assert!(may_use(&line("side-fork"), "spawn_thread"));
+    }
+
+    #[test]
+    fn automations_that_name_a_hidden_thread_are_hidden() {
+        let id = |id: &str| ThreadId(id.into());
+        let timer = Trigger::Every { minutes: 5 };
+        let manages = |me: &str, trigger: &Trigger, target: AutomationTarget, by: Option<&str>| {
+            let threads = family();
+            let me = threads.iter().find(|t| t.id.0 == me).unwrap().clone();
+            let a = Automation {
+                id: "a".into(),
+                project_id: me.project_id.clone(),
+                name: String::new(),
+                prompt: String::new(),
+                trigger: trigger.clone(),
+                target,
+                enabled: true,
+                created_by: by.map(id),
+                last_run: None,
+                next_run: None,
+                last_error: None,
+            };
+            [AgentAccess::Project, AgentAccess::All].map(|access| {
+                let (me, threads) = (me.clone(), threads.clone());
+                let scope = Scope {
+                    me,
+                    access,
+                    threads,
+                };
+                scope.manages(&a)
+            })
+        };
+        let to = |t: &str| AutomationTarget::Thread(id(t));
+        let (yes, no) = ([true; 2], [false; 2]);
+        assert_eq!(manages("parent", &timer, to("child"), Some("child")), yes);
+        assert_eq!(manages("parent", &timer, to("gone"), Some("gone")), yes);
+        for hidden in ["side", "side-fork"] {
+            assert_eq!(manages("parent", &timer, to(hidden), None), no);
+            let child = AutomationTarget::NewChild(id(hidden));
+            assert_eq!(manages("parent", &timer, child, None), no);
+            assert_eq!(manages("parent", &timer, to("child"), Some(hidden)), no);
+            let (source, children) = (id(hidden), false);
+            let asks = Trigger::NeedsApproval { source, children };
+            assert_eq!(manages("parent", &asks, to("child"), None), no);
+            let (source, ok) = (id(hidden), None);
+            let ended = Trigger::TurnEnded {
+                source,
+                children,
+                ok,
+            };
+            assert_eq!(manages("parent", &ended, to("child"), None), no);
+            assert_eq!(manages("side", &timer, to(hidden), None), yes);
+        }
     }
 
     #[test]

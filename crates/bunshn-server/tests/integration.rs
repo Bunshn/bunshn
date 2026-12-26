@@ -2187,6 +2187,39 @@ async fn a_side_chat_writes_no_scratchpad_and_stays_out_of_sight() {
         let args = serde_json::json!({"thread_id": id.0});
         assert!(of_parent.tool("read_thread", args).await.is_err());
     }
+
+    // Nor an automation that prompts one of them.
+    let trigger = || bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut made = Vec::new();
+    for target in [&side.id, &parent] {
+        let req = automation(&rig, "later", trigger(), target.clone());
+        let Response::Automation(a) = rig.call(req).await else {
+            panic!("expected automation")
+        };
+        made.push(a.id);
+    }
+    let list = of_parent.tool("list_automations", serde_json::json!({}));
+    let list = list.await.unwrap().to_string();
+    assert!(
+        !list.contains(&made[0]) && list.contains(&made[1]),
+        "{list}"
+    );
+    let delete = serde_json::json!({"id": made[0]});
+    assert!(of_parent.tool("delete_automation", delete).await.is_err());
+
+    // A fork of a side chat shares the pages too, and only reads them.
+    rig.thread = fork.id.clone();
+    rig.prompt("and now? [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut of_fork = Mcp::start(&data, &mcp_token(&data, &fork.id));
+    let new = serde_json::json!({"text": "mine"});
+    assert!(of_fork.tool("scratchpad_write", new).await.is_err());
+    let edit =
+        serde_json::json!({"page": page["page"], "old_text": "the plan", "new_text": "mine"});
+    assert!(of_fork.tool("scratchpad_edit", edit).await.is_err());
+    let read = serde_json::json!({"page": page["page"]});
+    let text = of_fork.say("scratchpad_read", read).await;
+    assert!(text.ends_with("the plan"), "{text}");
     server.shutdown().await;
 }
 
