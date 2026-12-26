@@ -1179,26 +1179,28 @@ impl BunshnApp {
         });
     }
 
-    /// The stashes of a thread and its sub-threads, or of a whole project.
+    /// The stashes of a thread, or of a project's threads, and of their sub-threads, which can be
+    /// in other projects.
     pub(crate) fn doomed_stashes(&self, of: Result<&ThreadId, &ProjectId>) -> Vec<Stash> {
-        let below = |s: &Stash, top: &ThreadId| {
+        let doomed = |s: &&Stash| {
+            if of.is_err_and(|project| s.project_id == *project) {
+                return true;
+            }
             let mut at = Some(&s.thread_id);
             // The cap keeps a broken parent loop from running away.
             for _ in 0..64 {
-                match at {
-                    None => return false,
-                    Some(id) if id == top => return true,
-                    Some(id) => {
-                        let t = self.threads.iter().find(|t| &t.id == id);
-                        at = t.and_then(|t| t.parent_id.as_ref());
-                    }
+                let Some(id) = at else { return false };
+                let t = self.threads.iter().find(|t| &t.id == id);
+                let top = match of {
+                    Ok(top) => id == top,
+                    Err(project) => t.is_some_and(|t| t.project_id == *project),
+                };
+                if top {
+                    return true;
                 }
+                at = t.and_then(|t| t.parent_id.as_ref());
             }
             false
-        };
-        let doomed = |s: &&Stash| match of {
-            Ok(top) => below(s, top),
-            Err(project) => s.project_id == *project,
         };
         self.stashes.iter().filter(doomed).cloned().collect()
     }
@@ -1456,6 +1458,13 @@ mod tests {
             assert!(FateView::new(&[], cx).is_none());
             let all = app.doomed_stashes(Err(&ProjectId("p".into())));
             assert_eq!(all.len(), 2);
+            // A sub-thread can work in another project.
+            app.threads[1].project_id = ProjectId("q".into());
+            app.stashes[0].project_id = ProjectId("q".into());
+            let all = app.doomed_stashes(Err(&ProjectId("p".into())));
+            assert_eq!(all.len(), 2);
+            let all = app.doomed_stashes(Err(&ProjectId("q".into())));
+            assert_eq!(all.len(), 1);
         });
     }
 }

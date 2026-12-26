@@ -442,6 +442,27 @@ pub(crate) fn fetch_end(
     None
 }
 
+/// Characters of what a host says that are shown.
+const MESSAGE: usize = 300;
+
+/// What a host wrote, as one line that is not long and hides nothing.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut left = MESSAGE;
+    for c in text.split_whitespace().flat_map(|w| w.chars().chain([' '])) {
+        if bunshn_client::words::hides(c) {
+            continue;
+        }
+        if left == 0 {
+            out.push('\u{2026}');
+            break;
+        }
+        left -= 1;
+        out.push(c);
+    }
+    out.trim_end().to_owned()
+}
+
 /// What a host said went wrong, as one line.
 pub(crate) fn message(code: u16, v: &Value) -> String {
     let text = [
@@ -463,7 +484,7 @@ pub(crate) fn message(code: u16, v: &Value) -> String {
         _ => None,
     })
     .unwrap_or_else(|| "request failed".to_owned());
-    format!("the host answered {code}: {text}")
+    format!("the host answered {code}: {}", one_line(&text))
 }
 
 // ---- accounts ----
@@ -746,6 +767,14 @@ mod tests {
             host: host.into(),
             path: path.into(),
         })
+    }
+
+    #[test]
+    fn what_a_host_says_is_short_and_hides_nothing() {
+        let said = |s: &str| message(422, &serde_json::json!({ "message": s }));
+        assert_eq!(said("No\n\u{202e}way "), "the host answered 422: No way");
+        let long = said(&"word ".repeat(10_000));
+        assert!(long.ends_with('\u{2026}') && long.chars().count() < 340);
     }
 
     #[test]

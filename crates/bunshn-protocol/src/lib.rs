@@ -2792,7 +2792,7 @@ pub enum DiffScope {
     /// repository's default branch.
     Base(Option<String>),
     /// What a stash holds, by its id. Only to look at: nothing in it can be reverted (appended,
-    /// v16).
+    /// v18).
     Stash(String),
 }
 
