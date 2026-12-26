@@ -3168,7 +3168,11 @@ async fn an_agents_message_leaves_a_question_open() {
             },
         };
         assert_eq!(rig.call(answer).await, Response::Ok);
-        for text in ["from the agent", "and another"] {
+        let answered = (!decline).then_some("Blue");
+        for text in answered
+            .into_iter()
+            .chain(["from the agent", "and another"])
+        {
             rig.wait_event(
                 |e| matches!(e, Event::MessageAppended { text: said, .. } if said.contains(text)),
             )

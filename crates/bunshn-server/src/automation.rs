@@ -302,6 +302,29 @@ impl Core {
         Ok(())
     }
 
+    /// The user's answer to a question that has just closed: sent now. Another prompt may have begun a
+    /// turn since: then it goes next.
+    pub(crate) async fn send_or_queue(
+        &self,
+        thread: &ThreadId,
+        text: String,
+    ) -> Result<(), ProtoError> {
+        match self.send_prompt(thread.clone(), text.clone()).await {
+            Err(e) if e.code == ErrorCode::BadRequest => {}
+            sent => return sent,
+        }
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_first(thread, &text, true)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        if idle {
+            self.send_queued(thread).await;
+        }
+        Ok(())
+    }
+
     /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
     /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
     /// `user`: they wrote it themselves.

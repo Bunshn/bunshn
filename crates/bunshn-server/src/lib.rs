@@ -760,7 +760,7 @@ impl Core {
                     if let Some((thread_id, text)) =
                         self.codex.answer_question(&approval_id, answers).await?
                     {
-                        self.send_prompt(thread_id, text).await?;
+                        self.send_or_queue(&thread_id, text).await?;
                     }
                 } else {
                     self.claude.answer_question(&approval_id, answers)?;
@@ -2231,6 +2231,47 @@ mod tests {
             queue,
             [("[Bunshn] report".into(), false), ("mine".into(), true)]
         );
+        server.shutdown().await;
+    }
+
+    /// An agent's message began a turn between the user's answer closing a question of Codex and
+    /// being sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_that_finds_a_turn_goes_next() {
+        let dir = temp::temp_dir("answer-queued");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let thread = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let thread = p.default_thread_id;
+            st.begin_turn(&thread, "from an agent").unwrap();
+            st.queue_prompt(&thread, "another", false).unwrap();
+            thread
+        };
+        let answer = "Which?: Blue".to_owned();
+        server.core.send_or_queue(&thread, answer).await.unwrap();
+        let next = lock(&server.core.store).pop_prompt(&thread, false);
+        let next = next.unwrap().unwrap();
+        assert_eq!((&*next.text, next.user), ("Which?: Blue", true));
         server.shutdown().await;
     }
 
