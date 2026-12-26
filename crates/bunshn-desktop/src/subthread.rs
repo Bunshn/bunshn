@@ -4,9 +4,11 @@
 
 use std::collections::HashMap;
 
-use bunshn_client::words::{UNFINISHED, describe, error_text, fmt_secs, one_line, shorten};
+use bunshn_client::words::{
+    UNFINISHED, describe, ended_verb, error_text, fmt_secs, one_line, shorten,
+};
 use bunshn_protocol::{
-    MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
+    ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -16,12 +18,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::{glyph, mono, run_summary};
+use crate::cards::{glyph, mono};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
 use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash, now_ms};
 use crate::{BunshnApp, TIMELINE_PAGE};
+use bunshn_client::words::run_summary;
 
 /// The selected thread's sub-threads as the chat shows them.
 pub(crate) struct Kids {
@@ -53,13 +56,7 @@ impl Default for Kids {
 /// Where the latest turn's items begin. `None`: its prompt is older than the loaded page.
 fn turn_at(tl: &TimelineState) -> Option<usize> {
     let start = tl.turn_start(tl.items.len());
-    let asked = matches!(
-        tl.items.get(start),
-        Some(Item::Msg {
-            role: Role::User,
-            ..
-        })
-    );
+    let asked = tl.items.get(start).is_some_and(Item::is_user);
     (asked || !tl.more).then_some(start)
 }
 
@@ -70,12 +67,15 @@ fn prompt(tl: &TimelineState) -> Option<String> {
             role: Role::User,
             text,
             ..
-        } => Some(
-            text.split_whitespace()
+        } => Some(match ChildReport::parse(text) {
+            Some(report) => report.heading(),
+            None => bunshn_protocol::split_attachments(text)
+                .1
+                .split_whitespace()
                 .take(60)
                 .collect::<Vec<_>>()
                 .join(" "),
-        ),
+        }),
         _ => None,
     }
 }
@@ -130,7 +130,7 @@ fn reply_parts(text: &str) -> (String, String) {
 /// The latest turn's outcome. While it works: the step it is on, else its latest step or reply.
 /// Otherwise why it failed, else its last reply, with the question it closes on apart (the second
 /// string). Nothing of an earlier turn.
-fn result_line(
+pub(crate) fn result_line(
     tl: &TimelineState,
     working: bool,
     step: impl Fn(&ToolItem) -> String,
@@ -171,7 +171,7 @@ fn result_line(
 
 /// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken so far.
 /// What is not known, and the number of an only turn, is left out.
-fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
+pub(crate) fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
     let number = (turns.len() > 1).then(|| format!("Turn {}", turns.len()));
     let took = turns.last().and_then(|t| {
         // Turns that do not match the thread's state are about to be fetched again.
@@ -253,20 +253,25 @@ impl BunshnApp {
                     limit: TIMELINE_PAGE,
                 },
                 cx,
-                move |app, reply, cx| {
-                    if let Some(Ok(Response::TimelinePage {
+                move |app, reply, cx| match reply {
+                    Some(Ok(Response::TimelinePage {
                         timeline,
                         more,
                         users_before,
-                    })) = reply
-                        && app.kids.tl.contains_key(&id)
-                    {
+                    })) if app.kids.tl.contains_key(&id) => {
                         let tl = TimelineState::from_page(timeline, more, users_before);
                         app.kids.tl.insert(id.clone(), tl);
                         app.sync_kid_list();
                         app.load_kid_turns(id, cx);
                         cx.notify();
                     }
+                    // Without the placeholder, the next `load_kids` asks again.
+                    Some(Err(_)) => {
+                        app.kids.tl.remove(&id);
+                        app.sync_kid_list();
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             );
         }
@@ -329,10 +334,7 @@ impl BunshnApp {
     ) {
         if !self.kids.inputs.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
-            let typed = self.unsent.texts.remove(&to).map(|u| {
-                self.unsent.files.insert(to.clone(), u.attachments);
-                u.text
-            });
+            let typed = self.unsent.texts.remove(&to).map(|u| u.text);
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
@@ -392,12 +394,18 @@ impl BunshnApp {
                 .pt_4(),
             )
             .children(queued.map(|q| q.flex_none().px_3().pt_2()))
-            .when_some(self.kids.inputs.get(&t.id), |d, input| {
+            .when_some(self.kids.inputs.get(&t.id).cloned(), |d, input| {
                 let to = MessageTo::Thread(t.id.clone());
-                let input = self.pastes(Textarea::new(input), to.clone(), cx);
-                let row = div().flex_none().p_3().flex().flex_col().gap(px(6.));
-                let row = row.children(self.render_attached(&to, cx)).child(input);
-                d.child(self.drops(row, to, cx))
+                let area = self.paste_area(Some(to.clone()), Textarea::new(&input), cx);
+                let card = div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p_3()
+                    .children(self.render_chips(&to, cx))
+                    .child(area);
+                d.child(self.drop_area(Some(to), card, cx))
             })
             .into_any_element()
     }
@@ -436,11 +444,7 @@ impl BunshnApp {
             }
             (status, Some(tl)) => result_line(tl, status == ThreadStatus::Working, |tool| {
                 let d = step(tool);
-                let verb = if tool.ok.is_none() {
-                    d.verb_run
-                } else {
-                    d.verb
-                };
+                let verb = tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
                 format!("{verb} {}", d.target)
             }),
             (_, None) => Default::default(),
@@ -623,28 +627,42 @@ impl BunshnApp {
                 Some(Item::Msg {
                     role,
                     text,
-                    attachments,
+                    at,
+                    key,
+                    prepared,
                     ..
                 }),
                 _,
-            ) if *role == Role::User => div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(6.))
-                .children(self.render_sent_attachments(attachments, cx))
-                .when(!text.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .max_w(relative(0.85))
-                            .px_3()
-                            .py(px(6.))
-                            .rounded(px(12.))
-                            .bg(pal.message_surface)
-                            .child(text.clone()),
-                    )
-                })
-                .into_any_element(),
+            ) if *role == Role::User => {
+                if let Some(report) = ChildReport::parse(text) {
+                    let state = format!("kid-report-{}-{key}", t.id.0);
+                    return div()
+                        .pb(px(10.))
+                        .child(self.render_report(state, report, prepared, *at, false, cx))
+                        .into_any_element();
+                }
+                let (files, text) = bunshn_protocol::split_attachments(text);
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
+                    .when(!files.is_empty(), |d| {
+                        d.child(self.render_sent_files(&files, cx))
+                    })
+                    .when(!text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(relative(0.85))
+                                .px_3()
+                                .py(px(6.))
+                                .rounded(px(12.))
+                                .bg(pal.message_surface)
+                                .child(text.to_string()),
+                        )
+                    })
+                    .into_any_element()
+            }
             (
                 Some(Item::Msg {
                     role, text, key, ..
@@ -679,11 +697,11 @@ impl BunshnApp {
                         13.,
                         if failed { pal.error_fg } else { pal.muted_fg },
                     ))
-                    .child(div().flex_none().child(if tool.ok.is_none() {
-                        d.verb_run
-                    } else {
-                        d.verb
-                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok))),
+                    )
                     .child(mono(d.target, 12.).min_w_0().truncate())
                     .into_any_element()
             }
@@ -709,7 +727,6 @@ mod tests {
             role,
             text: text.into(),
             message_id: None,
-            attachments: Vec::new(),
         };
         let start = |call: &str| Event::ToolCallStarted {
             thread_id: id.clone(),
@@ -777,7 +794,6 @@ mod tests {
             text: "Half".into(),
             created_at: 0,
             message_id: None,
-            attachments: Vec::new(),
         };
         let page = Timeline {
             messages: vec![msg],

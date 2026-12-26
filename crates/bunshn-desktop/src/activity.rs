@@ -129,7 +129,6 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 role: Role::User,
                 at,
                 text,
-                attachments,
                 ..
             } => {
                 let n = if users_before == 0 {
@@ -138,12 +137,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                     users += 1;
                     users
                 };
-                out.push(turn(
-                    n,
-                    *at,
-                    ix,
-                    crate::attach::first_line(text, attachments),
-                ));
+                out.push(turn(n, *at, ix, text.lines().next().unwrap_or_default()));
             }
             Item::Msg { at, .. } => {
                 if let Some(t) = out.last_mut() {
@@ -319,13 +313,14 @@ fn head(pal: &Palette, name: String, failed: bool, about: String, tail: String) 
 /// A turn's calls on its own time axis.
 fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
     let span = (t.end - t.start).max(1) as f32;
+    let root = SharedString::from(root.to_owned());
     div()
         .relative()
         .h(px(8.))
         .w_full()
         .rounded(px(3.))
         .bg(pal.muted)
-        .children(t.calls.iter().enumerate().map(|(i, c)| {
+        .children(t.calls.iter().enumerate().map(move |(i, c)| {
             let left = ((c.start - t.start) as f32 / span).min(0.99);
             let w = ((c.end - c.start) as f32 / span).max(0.012);
             let tone = if c.ok == Some(false) {
@@ -333,12 +328,10 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
             } else {
                 tool_tone(pal, c.name)
             };
-            let mut text = format!("{} · {}", label(c.name), dur(c.end - c.start));
-            if !c.summary.is_empty() {
-                let cmd = shorten_cmd(c.summary, root);
-                text.push('\n');
-                text.extend(cmd.chars().take(120));
-            }
+            // The text is put together on hover; more than this of a command is never shown.
+            let (name, took) = (c.name.to_owned(), c.end - c.start);
+            let summary: String = c.summary.chars().take(600).collect();
+            let root = root.clone();
             div()
                 .id(SharedString::from(format!("wf-{}-{i}", t.n)))
                 .absolute()
@@ -350,7 +343,14 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
                 .bg(tone)
                 .opacity(0.85)
                 .hover(|s| s.opacity(1.))
-                .tooltip(tip(text))
+                .tooltip(move |window, cx| {
+                    let mut text = format!("{} · {}", label(&name), dur(took));
+                    if !summary.is_empty() {
+                        text.push('\n');
+                        text.extend(shorten_cmd(&summary, &root).chars().take(120));
+                    }
+                    tip(text)(window, cx)
+                })
         }))
 }
 
@@ -1183,7 +1183,6 @@ mod tests {
         Item::Msg {
             role,
             text: String::new(),
-            attachments: Vec::new(),
             at,
             prepared: Default::default(),
             key: 0,

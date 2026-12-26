@@ -149,7 +149,6 @@ fn main() -> Result<()> {
             Request::SendPrompt {
                 thread_id: thread_id.clone(),
                 text: "Create a file named hello.txt in the current directory containing exactly: hi. Use the Write tool, then say done.".into(),
-                attachments: Vec::new(),
             },
         )
         .await?;

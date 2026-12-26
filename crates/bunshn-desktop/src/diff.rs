@@ -3,9 +3,11 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::Path;
+use std::rc::Rc;
 
 use bunshn_protocol::{
-    Attachment, DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId,
+    ChildReport, DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId,
     ThreadStatus, TurnId, TurnInfo,
 };
 use gpui_kit::component::{
@@ -18,10 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::cards::glyph;
 use crate::composer::Opt;
 use crate::files::in_folder;
+use crate::image_gallery::MessageCache;
 use crate::picker::leaf;
-use crate::unsent::Words;
 
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
@@ -527,7 +530,7 @@ impl BunshnApp {
     pub(crate) fn confirm_rewind(
         &mut self,
         turn_id: TurnId,
-        edit: Option<Words>,
+        edit: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -554,7 +557,7 @@ impl BunshnApp {
     fn rewind(
         &mut self,
         turn_id: TurnId,
-        edit: Option<Words>,
+        edit: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -570,8 +573,8 @@ impl BunshnApp {
                 match reply {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
-                        if let Some(words) = edit {
-                            app.restore(crate::unsent::message(id, words), window, cx);
+                        if let Some(text) = edit {
+                            app.restore(crate::unsent::message(id, text), window, cx);
                             app.input.update(cx, |i, cx| i.focus(window, cx));
                         }
                     }
@@ -1042,13 +1045,104 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// A sub-thread's report, which came as a prompt: one line that opens to its reply.
+    /// `state` names its fold.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_report(
+        &self,
+        state: String,
+        report: ChildReport<'_>,
+        prepared: &MessageCache,
+        at: i64,
+        reverted: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let group = SharedString::from(state.clone());
+        let open = self.tl.group_open.get(&state).copied().unwrap_or(false);
+        let toggle = state.clone();
+        let folds = report.reply.is_some();
+        let kid = self.threads.iter().find(|t| t.id.0 == report.id);
+        let header = div()
+            .id(SharedString::from(state.clone()))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(22.))
+            .text_size(px(crate::theme::text::SM))
+            .text_color(pal.muted_fg)
+            .when(folds, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.tl.group_open.insert(toggle.clone(), !open);
+                        cx.notify();
+                    }))
+                    .child(glyph(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        theme::glyph::MD,
+                        pal.muted_fg,
+                    ))
+            })
+            .child(if report.ok {
+                glyph("circle-check", theme::glyph::MD, pal.success_fg)
+            } else {
+                glyph("circle-x", theme::glyph::MD, pal.error_fg)
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(report.heading()),
+            )
+            .children(kid.map(|t| {
+                let go = t.id.clone();
+                Button::new(SharedString::from(format!("{state}-open")))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("maximize-2"))
+                    .tooltip("Open sub-thread")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.open_thread(go.clone(), window, cx)
+                    }))
+            }))
+            .child(div().flex_1())
+            .when(reverted, |d| d.child(reverted_tag(&pal)))
+            .when(self.settings.show_timestamps, |d| {
+                d.child(crate::timeline::hover_time(at, group, &pal))
+            });
+        let body = report.reply.filter(|_| open).map(|body| {
+            let workspace = self.image_workspace().map(Rc::<Path>::from);
+            let message = prepared.prepare(body, workspace.as_ref(), false);
+            div().pl(px(20.)).child(self.rich_text(
+                format!("{state}-body"),
+                message.markdown(body),
+                &pal,
+                cx,
+            ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(header)
+            .children(body)
+            .into_any_element()
+    }
+
     /// The `n`-th user message with its "Edit from here" and "Fork from here" actions and,
     /// for a reverted turn, a tag.
     pub(crate) fn render_user_msg(
         &self,
         ix: usize,
         n: u32,
-        (text, attachments): (&str, &[Attachment]),
+        text: &str,
         at: i64,
         turn: Option<&TurnInfo>,
         cx: &mut Context<Self>,
@@ -1063,7 +1157,7 @@ impl BunshnApp {
         let can_edit = turn.is_some_and(|t| t.has_checkpoint && !t.reverted) && self.idle();
         let edit = turn.filter(|_| can_edit).map(|t| {
             let id = t.turn_id.clone();
-            let prompt = (text.to_owned(), attachments.to_vec());
+            let prompt = text.to_owned();
             Button::new(("edit-from", ix))
                 .ghost()
                 .xsmall()
@@ -1075,7 +1169,7 @@ impl BunshnApp {
         });
         // A new thread with the conversation before this message, and this prompt to edit.
         let fork = self.idle().then(|| {
-            let prompt = (text.to_owned(), attachments.to_vec());
+            let prompt = text.to_owned();
             Button::new(("fork-from", ix))
                 .ghost()
                 .xsmall()
@@ -1085,7 +1179,8 @@ impl BunshnApp {
                     app.fork_draft(Some(n), Some(prompt.clone()), window, cx)
                 }))
         });
-        div()
+        let (files, said) = bunshn_protocol::split_attachments(text);
+        let line = div()
             .group(group.clone())
             .flex()
             .items_center()
@@ -1099,26 +1194,26 @@ impl BunshnApp {
                     .group_hover(group.clone(), |s| s.opacity(1.))
                     .child(b)
             }))
-            .child(
-                div()
-                    .max_w(relative(0.85))
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(6.))
-                    .children(self.render_sent_attachments(attachments, cx))
-                    .when(!text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .max_w_full()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .rounded(px(16.))
-                                .bg(pal.message_surface)
-                                .child(text.to_owned()),
-                        )
-                    }),
-            )
+            .when(!said.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(relative(0.85))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(16.))
+                        .bg(pal.message_surface)
+                        .child(said.to_string()),
+                )
+            });
+        if files.is_empty() {
+            return line.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(self.render_sent_files(&files, cx))
+            .child(line)
             .into_any_element()
     }
 

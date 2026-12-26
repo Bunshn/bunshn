@@ -23,6 +23,8 @@ use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReade
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use bunshn_update::system_program;
+
 use crate::{BunshnApp, panel::toolbar, settings::PanelTab, sidebar::icon, theme};
 
 const CACHE_SIZE: usize = 18;
@@ -36,15 +38,7 @@ const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Web(Url),
-    File {
-        root: PathBuf,
-        path: PathBuf,
-    },
-    /// Sent or about to be sent with a message (`attach.rs`).
-    Attachment {
-        id: String,
-        name: String,
-    },
+    File { root: PathBuf, path: PathBuf },
 }
 
 fn supported(format: ImageFormat) -> bool {
@@ -192,7 +186,7 @@ impl Source {
 
     pub(crate) fn requires_click(&self) -> bool {
         match self {
-            Self::Web(_) | Self::Attachment { .. } => true,
+            Self::Web(_) => true,
             Self::File { root, path } => {
                 path.is_absolute() && workspace_relative(root, path).is_none()
             }
@@ -203,13 +197,11 @@ impl Source {
         match self {
             Self::Web(url) => url.origin().ascii_serialization(),
             Self::File { path, .. } => path.display().to_string(),
-            Self::Attachment { name, .. } => name.clone(),
         }
     }
 
     pub(crate) fn original_action(&self) -> Option<&'static str> {
         match self {
-            Self::Attachment { .. } => None,
             Self::Web(_) => Some("Open original link"),
             Self::File { path, .. } if path.is_absolute() => check_absolute_image_path(path)
                 .is_ok()
@@ -220,7 +212,6 @@ impl Source {
 
     pub(crate) fn open_original(&self, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Attachment { .. } => {}
             Self::Web(url) => cx.open_url(url.as_str()),
             Self::File { root, path } => {
                 let (root, path) = (root.clone(), path.clone());
@@ -252,7 +243,6 @@ impl Source {
                 .and_then(|mut parts| parts.next_back())
                 .and_then(|name| percent_decode_str(name).decode_utf8().ok()),
             Self::File { path, .. } => path.file_name().map(|name| name.to_string_lossy()),
-            Self::Attachment { name, .. } => Some(name.into()),
         };
         let name: String = name
             .as_deref()
@@ -357,31 +347,6 @@ fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// `curl` or `tar` of the system, never one that a folder in `PATH` puts before it.
-#[cfg(windows)]
-pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut path = vec![0u16; 32768];
-    // SAFETY: the buffer contains the advertised number of writable UTF-16 units.
-    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    ensure!(
-        length > 0 && length < path.len(),
-        "Could not find the Windows system directory"
-    );
-    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join(format!("{name}.exe")))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
-    ["/usr/bin", "/bin", "/run/current-system/sw/bin"]
-        .into_iter()
-        .map(|dir| Path::new(dir).join(name))
-        .find(|p| p.is_file())
-        .with_context(|| format!("Could not find {name} in a system directory"))
-}
-
 async fn download(url: &Url) -> Result<Vec<u8>> {
     // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
     // so the limit also applies when the server sends a response without a content length.
@@ -415,8 +380,7 @@ async fn download(url: &Url) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use smol::process::windows::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
+        curl.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     let mut child = curl
         .spawn()
@@ -453,21 +417,9 @@ impl LinkedImage {
 fn decode(source: &Source, bytes: Vec<u8>) -> Result<LinkedImage> {
     ensure!(bytes.len() <= MAX_BYTES, "Image is larger than 16 MiB");
     let format = image::guess_format(&bytes).context("Link did not return a supported image")?;
-    let name = source.filename(format);
-    let pixels = bgra(pixels(&bytes)?);
-    let rendered = Arc::new(RenderImage::new([Frame::new(pixels)]));
-    Ok(LinkedImage {
-        name,
-        bytes,
-        rendered,
-    })
-}
-
-/// The picture in a file, turned as the camera was held.
-pub(crate) fn pixels(bytes: &[u8]) -> Result<image::DynamicImage> {
-    let format = image::guess_format(bytes).context("Not a picture")?;
     ensure!(supported(format), "Unsupported image format");
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let name = source.filename(format);
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_EDGE);
     limits.max_image_height = Some(MAX_EDGE);
@@ -487,15 +439,16 @@ pub(crate) fn pixels(bytes: &[u8]) -> Result<image::DynamicImage> {
     let mut image =
         image::DynamicImage::from_decoder(decoder).context("Could not decode the image")?;
     image.apply_orientation(orientation);
-    Ok(image)
-}
-
-pub(crate) fn bgra(image: image::DynamicImage) -> image::RgbaImage {
     let mut pixels = image.into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2); // GPUI expects BGRA.
     }
-    pixels
+    let rendered = Arc::new(RenderImage::new([Frame::new(pixels)]));
+    Ok(LinkedImage {
+        name,
+        bytes,
+        rendered,
+    })
 }
 
 fn clipboard_png(image: &RenderImage) -> Result<Image> {
@@ -545,8 +498,6 @@ pub(crate) struct Cache {
     entries: VecDeque<(Source, State)>,
     pinned: Option<Source>,
     visible: HashSet<Source>,
-    /// The server's answer with the attachment that is about to be loaded.
-    pub(crate) bytes: Option<async_channel::Receiver<crate::net::Reply>>,
 }
 
 impl Cache {
@@ -667,13 +618,9 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
         }
 
         let key = source.clone();
-        let attached = matches!(key, Source::Attachment { .. })
-            .then(|| cache.bytes.take())
-            .flatten();
         let task = cx.spawn(async move |this, cx| {
             let bytes = match &key {
                 Source::Web(url) => download(url).await,
-                Source::Attachment { .. } => crate::attach::attached_bytes(attached).await,
                 Source::File { root, path } => {
                     let (root, path) = (root.clone(), path.clone());
                     smol::unblock(move || read_workspace_image(&root, &path, clicked)).await

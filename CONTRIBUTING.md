@@ -25,6 +25,12 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 - Dependencies and bundled assets must be permissively licensed (MIT, Apache-2.0, BSD, OFL for
   fonts); no GPL.
 
+## The phone app
+
+`mobile/` is a Cargo workspace of its own: build it as [its README](mobile/README.md) says, and
+run the checks below in that folder too, also after a change to the protocol or the client crate.
+Logic goes in its Rust core with a test; Kotlin only draws and calls the platform.
+
 ## Pull requests
 
 - Open them against `dev`, with a [Conventional Commits](https://www.conventionalcommits.org) title:

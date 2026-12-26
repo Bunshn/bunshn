@@ -145,7 +145,6 @@ async fn turn(tx: &mut ClientTx, rx: &mut ClientRx, id: &mut u64, thread: &Threa
     let req = Request::SendPrompt {
         thread_id: thread.clone(),
         text: text.into(),
-        attachments: Vec::new(),
     };
     *id += 1;
     tx.send(&ClientMsg::Request { id: *id, req }).await.unwrap();

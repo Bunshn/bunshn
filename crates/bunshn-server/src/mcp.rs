@@ -19,8 +19,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
-    PermissionMode, Project, ProjectId, ProtoError, Provider, Request, Response, Role, ScratchPage,
-    ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger, Workspace, page_title,
+    MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
+    Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger,
+    Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -399,9 +400,18 @@ fn text_of(v: &Value) -> String {
 
 const INSTRUCTIONS: &str = "Bunshn threads are conversations with coding agents. These tools let \
 you start child threads, give them work, wait for their results and read them, and set up \
-automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
-wait_thread to block until it finishes, unless you were told not to wait. What you may reach is limited by your thread's access \
-level. With All access (the orchestrator) list_projects shows every project, add_project, \
+automations (scheduled or event-driven prompts). The app shows the user each thread you start, \
+its task, state and reply, and your commands, file changes and approvals: do not announce, \
+describe or repeat them. After spawn_thread, or send_message to your sub-thread, write at most \
+one short sentence (no id, title, plan or promise to report) and end your turn: Bunshn sends you \
+the reply. Call wait_thread only if the user asks you to wait, you need the result within this \
+turn, or the thread is not your sub-thread. When a reply arrives the user can already read it: \
+do not restate it or its checks. Answer in one or two sentences with only the outcome, what \
+failed, and what they must decide or do. If the next step is agreed, start it without a report. \
+With several threads running, speak early only for failures and decisions, then sum up once. Do \
+small tasks yourself, unless you are a main thread or the orchestrator. What you may reach is \
+limited by your thread's access level. \
+With All access (the orchestrator) list_projects shows every project, add_project, \
 update_project and remove_project manage them, and spawn_thread with a project starts the \
 child in that project. The lsp_* tools ask the project's language \
 server about your own working directory: after editing code, call lsp_diagnostics on each file \
@@ -424,9 +434,8 @@ const MAIN_THREAD: &str = " This thread is its project's one main thread. Do not
 here: for each piece of work call spawn_thread with a clear prompt, independent pieces in \
 parallel threads. Threads that edit the same repository at the same time each get worktree: \
 true, which starts from the last commit, without uncommitted changes. Send follow-ups to the \
-same work to its thread with send_message. After either, do not call wait_thread unless the \
-user asks you to wait: tell the user briefly what you started and end your turn. Bunshn sends \
-you the thread's reply as a message when it finishes; then check the result and tell the user. \
+same work to its thread with send_message. Check a result before you rely on it. \
+merge_thread brings a worktree thread's committed work into yours. \
 Answer questions and plan here.";
 
 /// Added for the global orchestrator's own thread.
@@ -434,13 +443,12 @@ const ORCHESTRATOR: &str = " This thread is the orchestrator. Do not do project 
 the project with list_projects and start a thread there with spawn_thread and its project \
 argument, one per piece of work and independent ones in parallel. Threads that edit the same \
 repository at the same time each get worktree: true, which starts from the last commit, without \
-uncommitted changes. After spawn_thread, or send_message to a thread you started, do not call \
-wait_thread unless the user asks you to wait: tell the user briefly what you started and end \
-your turn. Bunshn sends you the thread's reply as a message when it finishes; then check the \
-result and report. Answer questions and plan here.";
+uncommitted changes. Check a result before you rely on it. merge_thread cannot merge a thread \
+you started in another project. \
+Answer questions and plan here.";
 
-/// What a thread that hands its work on is told, in the instructions and before each prompt
-/// but slash commands (`Core::send_prompt`).
+/// What a thread that hands its work on is told, in the instructions and, where the harness does
+/// not show those up front, before each prompt but slash commands (`Core::send_prompt`).
 pub(crate) fn delegate_rule(store: &Store, thread_id: &ThreadId) -> Option<&'static str> {
     if store.single_main(thread_id) {
         Some(MAIN_THREAD)
@@ -451,12 +459,22 @@ pub(crate) fn delegate_rule(store: &Store, thread_id: &ThreadId) -> Option<&'sta
     }
 }
 
+/// Said instead of `delegate_rule` to an agent that has it in its instructions.
+pub(crate) fn delegate_reminder(rule: &str) -> &'static str {
+    if rule == MAIN_THREAD {
+        " Main thread: hand work to sub-threads, do not do it here."
+    } else {
+        " Orchestrator: hand project work to a thread in its project, do not do it here."
+    }
+}
+
 /// Added for a thread with no project.
 const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
 deleted with the thread. Put what the user should see on the scratchpad rather than in files.";
 
 fn instructions(core: &Core, caller: &ThreadId) -> String {
     let store = lock(&core.store);
+    core.ruled(caller, delegate_rule(&store, caller).is_some());
     let ctx = store.ctx(caller).ok();
     let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
     let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
@@ -521,16 +539,18 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "read_thread",
-            "description": "Read a thread's latest messages and status.",
+            "description": "Read a thread's latest messages and status. A long message is cut and says how to read the rest.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id,
                 "last": {"type": "integer", "description": "How many messages (default 10, max 50)."},
+                "message": {"type": "integer", "description": "Instead of the latest ones: this message alone, from `offset`."},
+                "offset": {"type": "integer", "description": "With `message`: the character to start at (default 0). The answer's next_offset is where to go on."},
             }, "required": ["thread_id"]},
             "annotations": {"readOnlyHint": true},
         }),
         json!({
             "name": "spawn_thread",
-            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. For the result call wait_thread, unless you were told to end your turn and let Bunshn send you the reply. The child works in your workspace unless worktree is true.",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. The user sees it: add at most one short sentence and end your turn; Bunshn sends you its reply when it finishes. Call wait_thread only if the user asks you to wait or you need the result within this turn. The child works in your workspace unless worktree is true.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
@@ -594,8 +614,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
         }),
         json!({
+            "name": "merge_thread",
+            "description": "Merge the branch of a sub-thread's own worktree into the branch checked out in its parent's checkout, with git merge. No git hook runs. The sub-thread must be idle with its work committed. On conflicts nothing is merged and you get the files.",
+            "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
+        }),
+        json!({
             "name": "wait_thread",
-            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting. A main thread or the orchestrator calls it only when the user asks to wait: the reply of a thread it started comes to it as a message.",
+            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting. The reply of your sub-thread comes to you as a message anyway: call this only if the user asks you to wait, you need the result within this turn, or the thread is not your sub-thread.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id,
                 "timeout_seconds": {"type": "integer", "description": "Default 50, max 600."},
@@ -886,8 +911,6 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
     .map_err(|e| e.to_string())?
 }
 
-/// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
-/// access level, the place it shows, and its commands.
 /// The MCP servers that the agents of all threads share (`shared.rs`).
 fn server_tools() -> Vec<Value> {
     let name = json!({"type": "string", "description": "Its name in list_mcp_servers."});
@@ -931,6 +954,8 @@ fn server_tools() -> Vec<Value> {
     ]
 }
 
+/// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
+/// access level, the place it shows, and its commands.
 fn panel_tools() -> Vec<Value> {
     let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
     // Codex asks the user about every other kind of tool. About a command the server asks.
@@ -1390,11 +1415,32 @@ fn harness_str(p: Provider) -> &'static str {
     }
 }
 
-pub(crate) fn clip(s: &str, max: usize) -> String {
+/// The text of a message cut to `max` characters; the cut says how to read the rest.
+pub(crate) fn clip_message(m: &Message, max: usize) -> String {
+    let s = &m.text;
     match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}… [{} more chars]", &s[..i], s[i..].chars().count()),
+        Some((i, _)) => format!(
+            "{}… [{} more chars: read_thread with thread_id \"{}\", message {}, offset {max}]",
+            &s[..i],
+            s[i..].chars().count(),
+            m.thread_id.0,
+            m.id,
+        ),
         None => s.to_owned(),
     }
+}
+
+/// The part of `m` from the character `offset`, and where the next one starts.
+fn message_part(m: &Message, offset: usize) -> Value {
+    let rest = match m.text.char_indices().nth(offset) {
+        Some((i, _)) => &m.text[i..],
+        None => "",
+    };
+    let (part, next) = match rest.char_indices().nth(TEXT_MAX) {
+        Some((i, _)) => (&rest[..i], Some(offset + TEXT_MAX)),
+        None => (rest, None),
+    };
+    json!({"message": m.id, "offset": offset, "text": part, "next_offset": next})
 }
 
 async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
@@ -1434,6 +1480,12 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             if !scope.sees(t) {
                 return Err("that thread is outside your access".into());
             }
+            if let Some(id) = args["message"].as_i64() {
+                let m = lock(&core.store).message(&t.id, id);
+                let m = m.ok_or("that thread has no such message")?;
+                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                return Ok(message_part(&m, offset));
+            }
             let n = args["last"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
             let msgs = lock(&core.store)
                 .recent_messages(&t.id, n)
@@ -1441,14 +1493,10 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let msgs: Vec<Value> = msgs
                 .iter()
                 .map(|m| {
-                    let mut m_json = json!({
+                    json!({
                         "role": match m.role { Role::User => "user", Role::Assistant => "assistant", Role::System => "note" },
-                        "text": clip(&m.text, TEXT_MAX),
-                    });
-                    if !m.attachments.is_empty() {
-                        m_json["attached"] = json!(crate::attach::names(&m.attachments));
-                    }
-                    m_json
+                        "text": clip_message(m, TEXT_MAX),
+                    })
                 })
                 .collect();
             Ok(json!({"thread": thread_json(t, &scope.me.id), "messages": msgs}))
@@ -1485,6 +1533,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.message)?;
+            lock(&core.store)
+                .owe_reply(caller, &child.id)
+                .map_err(|e| e.message)?;
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
@@ -1578,6 +1629,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
+            lock(&core.store)
+                .owe_reply(caller, &t)
+                .map_err(|e| e.message)?;
             let sent = core.deliver(&t, text).await.map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }}))
         }
@@ -1590,13 +1644,37 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "interrupted": true}))
         }
+        "merge_thread" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            if scope.me.permission_mode == PermissionMode::Plan {
+                return Err("this thread is in plan mode, in which nothing is merged".into());
+            }
+            let outcome = core
+                .merge_into_parent(t.clone(), Some(caller.clone()))
+                .await
+                .map_err(|e| e.message)?;
+            Ok(match outcome {
+                MergeOutcome::Merged { commit, files } => {
+                    json!({"thread_id": t.0, "result": "merged", "commit": commit, "files_changed": files})
+                }
+                MergeOutcome::NothingToMerge => {
+                    json!({"thread_id": t.0, "result": "nothing_to_merge"})
+                }
+                MergeOutcome::Conflicts(files) => json!({
+                    "thread_id": t.0,
+                    "result": "conflicts",
+                    "files": files,
+                    "next": "Nothing was merged. Have this thread merge its parent's branch into its own, solve the conflicts there and commit, then call merge_thread again.",
+                }),
+            })
+        }
         "wait_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let secs = args["timeout_seconds"]
                 .as_u64()
                 .unwrap_or(WAIT_DEFAULT)
                 .clamp(1, WAIT_MAX);
-            wait(core, &t, Duration::from_secs(secs)).await
+            wait(core, caller, &t, Duration::from_secs(secs)).await
         }
         "create_automation" => {
             let a = automation_from(&scope, args)?;
@@ -1782,9 +1860,10 @@ fn find_project(core: &Core, key: &str) -> Result<ProjectId, String> {
 
 /// Block until `thread` is idle with nothing to send (held prompts aside), or needs approval,
 /// or `limit` passes.
-async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
+async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration) -> ToolResult {
     let mut rx = lock(&core.store).subscribe();
-    let _waiting = core.auto.waiting(thread);
+    let by = core.waiter(caller);
+    let _waiting = core.auto.waiting(by.clone(), thread);
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         let status = lock(&core.store)
@@ -1800,16 +1879,16 @@ async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
         if settled {
             let (turn, reply) = {
                 let st = lock(&core.store);
-                (st.last_finished_turn(thread), st.last_reply(thread))
+                (st.last_finished_turn(thread), st.last_reply_message(thread))
             };
             if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
-                core.auto.collect(thread, turn);
+                core.auto.collect(by, thread, turn);
             }
             return Ok(json!({
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
-                "last_reply": reply.map(|r| clip(&r, TEXT_MAX)),
+                "last_reply": reply.map(|m| clip_message(&m, TEXT_MAX)),
             }));
         }
         // Wake on anything about the thread, or re-check every few seconds.

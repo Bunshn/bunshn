@@ -6,15 +6,19 @@
 //! or remove.
 
 mod frame;
+mod report;
+mod version;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
     read_payload, response_id, welcome_protocol, write_frame,
 };
+pub use report::ChildReport;
+pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -434,36 +438,7 @@ pub struct QueuedPrompt {
     /// Written by the user (`QueuePrompt`), not sent by an agent or automation. After a failed
     /// turn the queue waits while a user prompt is next; after an ok or interrupted one it runs.
     pub user: bool,
-    pub attachments: Vec<Attachment>,
 }
-
-/// A picture or file that goes with a message. Its bytes are sent once (`UploadAttachment`) and
-/// kept by the server; messages, queued prompts and unsent texts only name it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attachment {
-    pub id: String,
-    /// The file's name, without a folder.
-    pub name: String,
-    /// What the server took its bytes for: `image/png`, `application/pdf`, `text/plain`, ...,
-    /// else `application/octet-stream`.
-    pub media_type: String,
-    /// Bytes.
-    pub size: u64,
-}
-
-impl Attachment {
-    /// A picture that every client can draw and every harness with eyes takes.
-    pub fn is_image(&self) -> bool {
-        matches!(
-            self.media_type.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        )
-    }
-}
-
-/// Most bytes of one attachment (it has to fit in a frame), and most attachments of a message.
-pub const MAX_ATTACHMENT: usize = 10 << 20;
-pub const MAX_ATTACHMENTS: usize = 10;
 
 /// Text typed into a message box but not sent yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,8 +449,6 @@ pub struct Unsent {
     /// What the thread will start with; `None` once it exists, unless it still gets a worktree
     /// with its first message, and when nothing is typed.
     pub setup: Option<ThreadSetup>,
-    #[serde(default)] // The server also keeps these as JSON, some from before this field.
-    pub attachments: Vec<Attachment>,
 }
 
 impl Unsent {
@@ -485,18 +458,54 @@ impl Unsent {
             to,
             text: String::new(),
             setup: None,
-            attachments: Vec::new(),
         }
-    }
-
-    /// Neither text nor attachments.
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty()
     }
 }
 
 /// Longest `Request::SetUnsent` text, in bytes.
 pub const MAX_UNSENT: usize = 256 * 1024;
+
+/// The most bytes of one attached file (`Request::Upload`), and the most files of one prompt
+/// (`Request::StartWithFiles`, `SendWithFiles`).
+pub const MAX_ATTACHMENT: usize = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 10;
+
+const ATTACHED: &str = "[Bunshn: Attached files, read them from these paths:\n";
+
+/// A prompt's text with the files at `paths` (on the server) named in it: what the agent gets and
+/// what the timeline keeps. The list stands before the text, but after a slash command, which
+/// only works at the start.
+pub fn with_attachments(paths: &[String], text: &str) -> String {
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let block = format!("{ATTACHED}{}\n]", paths.join("\n"));
+    match text {
+        "" => block,
+        t if t.starts_with('/') => format!("{t}\n\n{block}"),
+        t => format!("{block}\n\n{t}"),
+    }
+}
+
+/// The reverse of [`with_attachments`]: the paths a message names, and its text without them.
+pub fn split_attachments(text: &str) -> (Vec<&str>, std::borrow::Cow<'_, str>) {
+    let none = (Vec::new(), text.into());
+    let Some(start) = text.find(ATTACHED) else {
+        return none;
+    };
+    let list = &text[start + ATTACHED.len()..];
+    let Some(end) = list.find("\n]") else {
+        return none;
+    };
+    let before = text[..start].trim_end_matches('\n');
+    let after = list[end + 2..].trim_start_matches('\n');
+    let rest = match (before, after) {
+        ("", after) => after.into(),
+        (before, "") => before.into(),
+        (before, after) => format!("{before}\n\n{after}").into(),
+    };
+    (list[..end].lines().collect(), rest)
+}
 
 /// A page of a scratchpad: Markdown that the user and a thread's agents write together. A
 /// thread shares its scratchpad with all its sub-threads, and it goes when that top thread is
@@ -651,7 +660,6 @@ pub struct Message {
     pub created_at: i64,
     /// Provider message id; matches `EphemeralEvent::TextDelta::message_id`. `None` for user messages.
     pub message_id: Option<String>,
-    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,8 +762,6 @@ pub enum Request {
     SendPrompt {
         thread_id: ThreadId,
         text: String,
-        /// At most `MAX_ATTACHMENTS`. With any, `text` may be empty.
-        attachments: Vec<Attachment>,
     },
     GetMessages {
         thread_id: ThreadId,
@@ -1065,7 +1071,6 @@ pub enum Request {
     QueuePrompt {
         thread_id: ThreadId,
         text: String,
-        attachments: Vec<Attachment>,
     },
     /// Drop a queued prompt (`QueuedPrompt.id`). Responds `Ok`; `NotFound` once it was sent.
     CancelQueuedPrompt {
@@ -1099,7 +1104,7 @@ pub enum Request {
     /// token (`BadRequest` otherwise), as it lists every address.
     ListClients,
     /// An image a reply points to, for clients that cannot open the server's files: `path` is
-    /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
+    /// absolute or relative to the thread's workspace. Image files only, at most 10 MiB.
     /// Responds `Image`.
     ReadImage {
         thread_id: ThreadId,
@@ -1286,25 +1291,39 @@ pub enum Request {
         project_id: ProjectId,
         text: String,
     },
-    // Attachments and file mentions.
-    /// Give the server a file of at most `MAX_ATTACHMENT` bytes, to name in `SendPrompt`,
-    /// `QueuePrompt`, `SetUnsent` or `StartThread`. One that nothing names is deleted after a day.
-    /// Responds `Attachment`.
-    UploadAttachment {
-        /// The file's name; the server drops folders and what a file name cannot have.
-        name: String,
-        data: Vec<u8>,
-    },
-    /// The bytes of an attachment. Responds `Image`, also for one that is no picture.
-    ReadAttachment {
-        id: String,
-    },
-    /// Files and folders of the workspace that a message box writes for, best match first, for
-    /// completing an `@` mention. Responds `Paths`.
-    FindFiles {
+    // Attachments.
+    /// Hand the server a file to send with the next message of the box `to`: at most
+    /// `MAX_ATTACHMENT` bytes. Only the last part of `name` counts. Responds `Uploaded` with the
+    /// id that `StartWithFiles` and `SendWithFiles` name; a file that no message named is gone after a day.
+    Upload {
         to: MessageTo,
-        query: String,
-        limit: u32,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// `StartThread` with these uploaded files, at most `MAX_ATTACHMENTS`. The message's text
+    /// then names where the server keeps them (see `with_attachments`). Responds as
+    /// `StartThread` does.
+    ///
+    /// No request holds a request: a type that nests itself lets a small frame overflow the
+    /// stack of whoever decodes it.
+    StartWithFiles {
+        files: Vec<String>,
+        start: Unsent,
+    },
+    /// `SendPrompt`, or `QueuePrompt` if `queue`, with these uploaded files, like
+    /// `StartWithFiles`. Responds as those do.
+    SendWithFiles {
+        files: Vec<String>,
+        thread_id: ThreadId,
+        text: String,
+        queue: bool,
+    },
+    /// Merge the branch of a sub-thread's worktree into the branch checked out in its parent's
+    /// checkout (`git merge --no-edit`). Refused while either works, while the sub-thread has
+    /// uncommitted changes, and while the parent is detached, merging or rebasing. A conflict
+    /// is aborted and leaves the parent as it was. Responds `Merge` (appended, v10).
+    MergeIntoParent {
+        thread_id: ThreadId,
     },
 }
 
@@ -1452,6 +1471,8 @@ impl Request {
             | Request::GetGitStatus { thread_id, .. }
             | Request::ListBranches { thread_id, .. }
             | Request::Commit { thread_id, .. }
+            | Request::MergeIntoParent { thread_id }
+            | Request::SendWithFiles { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1492,6 +1513,8 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
+            Request::Upload { to, .. } => to.thread(),
+            Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
@@ -1535,10 +1558,7 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
-            | Request::UploadAttachment { .. }
-            | Request::ReadAttachment { .. }
             | Request::ListClients => None,
-            Request::FindFiles { to, .. } => to.thread(),
         }
     }
 }
@@ -1617,7 +1637,7 @@ pub enum Response {
         pcm: Vec<i16>,
     },
     Clients(Vec<ClientInfo>),
-    /// The bytes of an image file, or of an attachment of any kind.
+    /// The bytes of an image file.
     Image(Vec<u8>),
     GitSettings(GitSettings),
     Forges(Vec<Forge>),
@@ -1646,9 +1666,10 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
-    Attachment(Attachment),
-    /// Relative to the workspace, `/` between folders and at the end of one.
-    Paths(Vec<String>),
+    /// The id of a file taken with `Request::Upload`.
+    Uploaded(String),
+    /// How `MergeIntoParent` ended (appended, v10).
+    Merge(MergeOutcome),
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.
@@ -1743,6 +1764,17 @@ pub struct ToolServer {
     pub error: Option<String>,
 }
 
+/// The result of `MergeIntoParent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOutcome {
+    /// The parent's HEAD is now `commit`.
+    Merged { commit: String, files: u32 },
+    /// The parent has every commit of the branch already.
+    NothingToMerge,
+    /// Nothing was merged: these files conflict.
+    Conflicts(Vec<String>),
+}
+
 /// Server-wide git settings, with the git identity the server found.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitSettings {
@@ -1780,7 +1812,6 @@ pub enum Event {
         text: String,
         /// Provider message id of the streamed text this replaces; `None` for user messages.
         message_id: Option<String>,
-        attachments: Vec<Attachment>,
     },
     TurnStarted {
         thread_id: ThreadId,
@@ -1964,6 +1995,9 @@ pub enum EphemeralEvent {
         offset: u64,
         data: Vec<u8>,
     },
+    /// A remote ask updates this computer: the desktop app that started the server restarts.
+    /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
+    RestartToUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1979,6 +2013,59 @@ pub enum ClientMsg {
         id: u64,
         req: Request,
     },
+    /// Ask the server to update itself. Sent **instead of** `Hello`, as the only message of a
+    /// connection of its own, and answered by one `ServerMsg::Update`. It works across protocol
+    /// versions, so its bytes are frozen (`tests/frozen.txt`): nothing here ever changes. The
+    /// client says only what to do; the server finds, checks and installs the version itself.
+    Update {
+        token: String,
+        ask: UpdateAsk,
+    },
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateAsk {
+    /// Say what there is.
+    Look,
+    /// Update once no agent, command or terminal is at work.
+    WhenIdle,
+    /// Update now, and stop what is at work.
+    Now,
+    /// No longer wait.
+    Cancel,
+}
+
+/// The answer to `ClientMsg::Update`. Frozen with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    /// The server's version.
+    pub version: String,
+    /// Its `PROTOCOL_VERSION`.
+    pub protocol: u32,
+    /// A newer version of its line, if it knows one.
+    pub next: Option<String>,
+    /// The protocol of `next`, if its signed list names it.
+    pub next_protocol: Option<u32>,
+    pub step: UpdateStep,
+    /// Why, or what it waits for, in words for the user; may be empty.
+    pub words: String,
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStep {
+    /// Nothing newer on its line.
+    Newest,
+    Available,
+    /// An update waits until the work named in `words` is done.
+    Waiting,
+    Downloading,
+    Restarting,
+    /// Only someone at that computer can update it; `words` says why.
+    ByHand,
+    /// The last try did not work; `words` says why.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2002,6 +2089,8 @@ pub enum ServerMsg {
         event: Event,
     },
     Ephemeral(EphemeralEvent),
+    /// The answer to `ClientMsg::Update`, whose bytes are frozen with it.
+    Update(UpdateState),
 }
 
 /// Contents of the server's `pairing.json`.

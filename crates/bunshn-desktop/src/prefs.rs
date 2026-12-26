@@ -453,6 +453,9 @@ impl BunshnApp {
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.tools.asked = false;
+        if page == Page::Environments {
+            self.look_at_servers(cx);
+        }
         cx.notify();
     }
 
@@ -506,6 +509,9 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
+                    if p == Page::Environments {
+                        app.look_at_servers(cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -778,6 +784,7 @@ impl BunshnApp {
                     ),
                     _ => e.cfg.describe(),
                 };
+                let update = self.server_update_line(&e.cfg.id, i, pal, cx);
                 let (id, named) = (e.cfg.id.clone(), e.cfg.id.clone());
                 let action = div().flex().when(id != crate::env::LOCAL, |d| {
                     d.child(
@@ -841,7 +848,8 @@ impl BunshnApp {
                                         .truncate()
                                         .child(state),
                                 )
-                            }),
+                            })
+                            .children(update),
                     )
                     .child(action)
                     .into_any_element()

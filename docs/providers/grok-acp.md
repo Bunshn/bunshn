@@ -62,13 +62,9 @@ Same ACP updates as OpenCode, with these differences:
 | `current_mode_update` | into or out of `plan`: the thread's permission mode |
 | extra | `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
 
-## Attachments
-
-As for every ACP agent (`acp_adapter.rs`): if `initialize` says `promptCapabilities.image` (Grok does), pictures go into `session/prompt` as `{"type": "image", "mimeType", "data": <base64>}` after the text; else the chat gets a note that the agent sees no pictures. The text has the path of every attached file. Tested against the fake agent only.
-
 ## Not exposed
 
-`session/list|resume|close`, sandbox profiles, agent profiles (`--agent-profile`, `_meta.agentProfile`).
+`session/list|resume|close`, images, sandbox profiles, agent profiles (`--agent-profile`, `_meta.agentProfile`).
 
 ## One-shot calls
 

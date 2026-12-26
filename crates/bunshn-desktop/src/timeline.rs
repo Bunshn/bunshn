@@ -4,7 +4,7 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Attachment, CONTEXT_CLEARED, Event, PlanEntry, Question, Role,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, PlanEntry, Question, Role,
     Timeline, TurnInfo,
 };
 use gpui_kit::component::{
@@ -123,7 +123,6 @@ pub enum Item {
     Msg {
         role: Role,
         text: String,
-        attachments: Vec<Attachment>,
         at: i64,
         prepared: MessageCache,
         /// Unique for the app's life (see [`Item::key`]).
@@ -140,22 +139,24 @@ impl Item {
         Self::Msg {
             role,
             text,
-            attachments: Vec::new(),
             at,
             prepared: MessageCache::default(),
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
-    /// The message with these attachments.
-    pub fn with(mut self, list: Vec<Attachment>) -> Self {
-        if let Self::Msg { attachments, .. } = &mut self {
-            *attachments = list;
-        }
-        self
+    /// The item's identity, which survives older pages being put in front of it.
+    /// A message of the user: where a turn starts.
+    pub(crate) fn is_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Msg {
+                role: Role::User,
+                ..
+            }
+        )
     }
 
-    /// The item's identity, which survives older pages being put in front of it.
     pub fn key(&self) -> u64 {
         match self {
             Self::Msg { key, .. } => *key,
@@ -505,17 +506,8 @@ fn pared(
         }
         // On the line of the changed files, which end the turn.
         let from = user.map_or(0, |(a, _)| a.ix + 1);
-        let user_msg = |i: &Item| {
-            matches!(
-                i,
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
         let after = tl.items.get(from..).unwrap_or_default();
-        let end = from + after.iter().position(user_msg).unwrap_or(after.len());
+        let end = from + after.iter().position(Item::is_user).unwrap_or(after.len());
         if from < end && leads(from..end) {
             let at = |ix: usize| At {
                 ix,
@@ -623,8 +615,8 @@ impl TimelineState {
         }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
-            let item = Item::message(m.role, m.text.clone(), m.created_at);
-            st.items.push(item.with(m.attachments.clone()));
+            st.items
+                .push(Item::message(m.role, m.text.clone(), m.created_at));
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -706,14 +698,13 @@ impl TimelineState {
     }
 
     /// The latest loaded user prompt (what a failed turn ran).
-    pub fn last_prompt(&self) -> Option<(&String, &Vec<Attachment>)> {
+    pub fn last_prompt(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Msg {
                 role: Role::User,
                 text,
-                attachments,
                 ..
-            } => Some((text, attachments)),
+            } => Some(text.as_str()),
             _ => None,
         })
     }
@@ -759,7 +750,15 @@ impl TimelineState {
         }
     }
 
-    /// Apply a live event for this thread. Returns the token usage of a completed turn.
+    /// Drop the streamed copy of a reply, and what was parsed for it.
+    fn drop_live(&mut self) {
+        if let Some(l) = self.live.take() {
+            let tail = format!("-live-{}", l.message_id);
+            self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
+        }
+    }
+
+    /// Apply a live event for this thread.
     pub fn apply(&mut self, ev: Event) {
         if matches!(
             ev,
@@ -775,7 +774,6 @@ impl TimelineState {
                 role,
                 text,
                 message_id,
-                attachments,
                 ..
             } => {
                 if self
@@ -783,14 +781,10 @@ impl TimelineState {
                     .as_ref()
                     .is_some_and(|l| message_id.as_ref().is_none_or(|m| m == &l.message_id))
                 {
-                    // The final message is parsed under its own key: drop the streamed copy.
-                    if let Some(l) = self.live.take() {
-                        let tail = format!("-live-{}", l.message_id);
-                        self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
-                    }
+                    // The final message is parsed under its own key.
+                    self.drop_live();
                 }
-                let item = Item::message(role, text, now_ms());
-                self.items.push(item.with(attachments));
+                self.items.push(Item::message(role, text, now_ms()));
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -870,7 +864,8 @@ impl TimelineState {
                 }
             }
             Event::TurnCompleted { ok, error, .. } => {
-                self.live = None;
+                // Also of a turn that ends without a final message.
+                self.drop_live();
                 for t in &mut self.thinking {
                     t.open = false;
                 }
@@ -983,23 +978,16 @@ impl TimelineState {
 
     /// The agent knows of no conversation: nothing was said since it was cleared.
     pub fn cleared(&self) -> bool {
-        let told =
-            |i: &&Item| is_cleared(i) || matches!(i, Item::Msg { role, .. } if *role == Role::User);
+        let told = |i: &&Item| is_cleared(i) || i.is_user();
         self.items.iter().rev().find(told).is_some_and(is_cleared)
     }
 
     /// Where the turn holding item `ix` starts: at its user message.
     pub(crate) fn turn_start(&self, ix: usize) -> usize {
-        let user = |i: &Item| {
-            matches!(
-                i,
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
-        self.items[..ix].iter().rposition(user).unwrap_or(0)
+        self.items[..ix]
+            .iter()
+            .rposition(Item::is_user)
+            .unwrap_or(0)
     }
 
     /// The user opened the run of steps that starts at item `ix`.
@@ -1300,14 +1288,18 @@ impl BunshnApp {
             },
             Row::User(a, n) => match items.get(a.ix) {
                 Some(Item::Msg {
-                    text,
-                    attachments,
-                    at,
-                    ..
-                }) => {
-                    let words = (text.as_str(), &attachments[..]);
-                    self.render_user_msg(a.ix, n as u32, words, *at, self.turns.get(n), cx)
-                }
+                    text, at, prepared, ..
+                }) => match ChildReport::parse(text) {
+                    Some(report) => self.render_report(
+                        format!("report-{:?}-{}", self.selected, a.key),
+                        report,
+                        prepared,
+                        *at,
+                        self.turns.get(n).is_some_and(|t| t.reverted),
+                        cx,
+                    ),
+                    None => self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx),
+                },
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
@@ -1446,17 +1438,8 @@ impl BunshnApp {
         let open = fold == Fold::Open;
         let mut failed = 0;
         if !open {
-            let user = |i: &Item| {
-                matches!(
-                    i,
-                    Item::Msg {
-                        role: Role::User,
-                        ..
-                    }
-                )
-            };
             let after = self.tl.items.get(a.ix + 1..).unwrap_or_default();
-            let end = a.ix + 1 + after.iter().position(user).unwrap_or(after.len());
+            let end = a.ix + 1 + after.iter().position(Item::is_user).unwrap_or(after.len());
             let kids = self.kid_cards();
             let steps = self.tl.steps(a.ix + 1..end, a.ix, &kids);
             failed = steps.filter(|(_, t)| t.ok == Some(false)).count();
@@ -1514,9 +1497,8 @@ impl BunshnApp {
             .tl
             .last_prompt()
             .filter(|_| self.idle() && self.connected())
-            .map(|(text, attachments)| {
-                let retry = (text.clone(), attachments.clone());
-                let edit = retry.clone();
+            .map(|p| {
+                let (retry, edit) = (p.to_owned(), p.to_owned());
                 [
                     Button::new("turn-retry")
                         .ghost()
@@ -1684,7 +1666,6 @@ mod tests {
             text: format!("m{id}"),
             created_at: 0,
             message_id: None,
-            attachments: Vec::new(),
         }
     }
 
@@ -1748,7 +1729,6 @@ mod tests {
             role: Role::Assistant,
             text: "hello".into(),
             message_id: Some("m1".into()),
-            attachments: Vec::new(),
         });
         assert!(st.live.is_none());
         assert_eq!(st.items.len(), 1);
@@ -1766,7 +1746,6 @@ mod tests {
             role: Role::Assistant,
             text: "hi".into(),
             message_id: Some("m1".into()),
-            attachments: Vec::new(),
         });
         st.reasoning("c");
         let rows: Vec<_> = st

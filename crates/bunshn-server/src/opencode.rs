@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     acp_adapter::{AcpSpec, resolve_program},
-    provider::ProviderAdapter,
+    provider::{Left, ProviderAdapter},
     store::ThreadCtx,
 };
 
@@ -53,14 +53,17 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
 }
 
-/// Leave to work in the project's other folders (`external_directory`). `*` goes past `/`.
+/// Leave to work in the project's other folders and in the thread's attachments
+/// (`external_directory`; what may be edited there stays with the `edit` permission). `*` goes
+/// past `/`.
 pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
     let rule = |f: String| {
         let f = f.replace('\\', "/");
         (format!("{}/*", f.trim_end_matches('/')), json!("allow"))
     };
-    ctx.agent_folders()
+    ctx.extra_folders()
         .into_iter()
+        .chain([ctx.attachments.clone()])
         .map(rule)
         .collect::<serde_json::Map<_, _>>()
         .into()
@@ -153,6 +156,13 @@ impl ProviderAdapter for OpenCode {
         match self {
             Self::Http(a) => a.end_session(thread_id).await,
             Self::Acp(a) => a.end_session(thread_id).await,
+        }
+    }
+
+    fn left_at_work(&self) -> Vec<Left> {
+        match self {
+            Self::Http(a) => a.left_at_work(),
+            Self::Acp(a) => a.left_at_work(),
         }
     }
 

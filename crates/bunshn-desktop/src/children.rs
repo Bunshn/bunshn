@@ -5,7 +5,7 @@
 use bunshn_protocol::{ChildOf, MessageTo, ThreadId, Unsent};
 use gpui_kit::{Context, Window};
 
-use crate::{BunshnApp, Draft, unsent::Words};
+use crate::{BunshnApp, Draft};
 
 impl BunshnApp {
     /// A draft for a fresh child of the selected thread.
@@ -20,7 +20,7 @@ impl BunshnApp {
     pub(crate) fn fork_draft(
         &mut self,
         before: Option<u32>,
-        prompt: Option<Words>,
+        prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -32,7 +32,7 @@ impl BunshnApp {
     pub(crate) fn child_draft(
         &mut self,
         child: ChildOf,
-        prompt: Option<Words>,
+        prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -50,13 +50,12 @@ impl BunshnApp {
             child: Some(child),
         };
         // Not over an edit of it that was left unsent.
-        let fresh = self.typed(&to, cx).is_empty();
+        let fresh = self.typed(&to, cx).text.is_empty();
         if self.open_draft(draft, window, cx)
-            && let Some((text, attachments)) = prompt.filter(|_| fresh)
+            && let Some(text) = prompt.filter(|_| fresh)
         {
             let u = Unsent {
-                text,
-                attachments,
+                text: self.unattach(&to, text),
                 ..Unsent::nothing(to)
             };
             self.put_typed(u, window, cx);

@@ -1,0 +1,213 @@
+package dev.bunshn.mobile
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.bunshn_mobile_core.Audio
+import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Polish
+import uniffi.bunshn_mobile_core.loudness
+import java.io.ByteArrayOutputStream
+import kotlin.concurrent.thread
+
+/**
+ * Speech on its way into the open chat's message box. It belongs to the app, not to the screen:
+ * turning the phone must not cut it off, nor leave the mic on.
+ */
+class Dictation(private val app: App) {
+    private val recorder = Recorder()
+    private val scope = MainScope()
+    private val clips = mutableStateListOf<Job>()
+    private var limit: Job? = null
+
+    /** The mic is on. */
+    var listening by mutableStateOf(false)
+        private set
+
+    /** How loud the last moments were, from 0 to 1, the newest last. */
+    val levels = mutableStateListOf<Float>()
+
+    /** The length of the recording. */
+    var seconds by mutableIntStateOf(0)
+        private set
+    var error by mutableStateOf("")
+        private set
+
+    /** What was said is on its way to text. */
+    val writing get() = clips.isNotEmpty()
+
+    fun start() {
+        levels.clear()
+        seconds = 0
+        listening = recorder.start(app, app.prefs.mic) { level, length ->
+            scope.launch {
+                levels += level
+                if (levels.size > 100) levels.removeAt(0)
+                seconds = length
+            }
+        }
+        error = if (listening) "" else "The microphone did not start. Another app may be using it"
+        if (!listening) return
+        limit = scope.launch {
+            delay(Recorder.SECONDS * 1000L)
+            finish(send = false)
+        }
+    }
+
+    /** `send`: with nothing else in the message box, the words are sent at once. */
+    fun finish(send: Boolean) {
+        val pcm = stop() ?: return
+        val mode = when (app.prefs.polish) {
+            "verbatim" -> Polish.VERBATIM
+            "prompt" -> Polish.PROMPT
+            "concise" -> Polish.CONCISE
+            "custom" -> Polish.CUSTOM
+            else -> Polish.CLEAN
+        }
+        val clip = scope.launch {
+            try {
+                app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
+            } catch (e: CoreException.Failed) {
+                error = e.why
+            }
+        }
+        clips += clip
+        clip.invokeOnCompletion { clips -= clip }
+    }
+
+    /** Throw away what was said and is not written down yet. */
+    fun forget() = clips.toList().forEach { it.cancel() }
+
+    /** Turn the mic off and return what was recorded, if it was on. */
+    fun stop(): ByteArray? {
+        error = ""
+        if (!listening) return null
+        listening = false
+        limit?.cancel()
+        return recorder.stop()
+    }
+}
+
+/** The microphone as the server's speech model takes it: mono 16 kHz 16-bit. */
+class Recorder {
+    private var record: AudioRecord? = null
+    private val clip = ByteArrayOutputStream()
+    private var reader: Thread? = null
+
+    private var audio: AudioManager? = null
+
+    /** `prefer`: "phone", "wired" or "bluetooth" records from that mic when it is connected.
+     * `heard`: called ten times a second, with how loud it was and the seconds so far.
+     * False when the mic does not start, as when another app holds it. */
+    @SuppressLint("MissingPermission") // The caller asks for RECORD_AUDIO first.
+    fun start(context: Context, prefer: String, heard: (Float, Int) -> Unit): Boolean {
+        val format = AudioFormat.ENCODING_PCM_16BIT
+        val size = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, format) * 2
+        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, format, size)
+        val manager = context.getSystemService(AudioManager::class.java)
+        val wanted = when (prefer) {
+            "phone" -> setOf(AudioDeviceInfo.TYPE_BUILTIN_MIC)
+            "wired" -> setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE)
+            "bluetooth" -> setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET)
+            else -> emptySet()
+        }
+        manager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type in wanted }?.let { device ->
+            rec.preferredDevice = device
+            // A Bluetooth mic only carries sound while it is the phone's call device.
+            if (prefer == "bluetooth" && Build.VERSION.SDK_INT >= 31) {
+                manager.availableCommunicationDevices.firstOrNull { it.type in wanted }?.let {
+                    manager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    manager.setCommunicationDevice(it)
+                    audio = manager
+                }
+            }
+        }
+        clip.reset()
+        record = rec
+        // It either throws or only stays off.
+        runCatching { rec.startRecording() }
+        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            close()
+            return false
+        }
+        reader = thread {
+            val buffer = ByteArray(2 * RATE / 10)
+            while (true) {
+                val n = rec.read(buffer, 0, buffer.size)
+                if (n <= 0) break
+                clip.write(buffer, 0, n)
+                heard(loudness(buffer.copyOf(n)), clip.size() / (2 * RATE))
+            }
+        }
+        return true
+    }
+
+    /** Stop and return what was recorded. */
+    fun stop(): ByteArray {
+        record?.stop()
+        reader?.join()
+        close()
+        return clip.toByteArray()
+    }
+
+    /** Let go of the mic. */
+    private fun close() {
+        record?.release()
+        record = null
+        if (Build.VERSION.SDK_INT >= 31) {
+            audio?.clearCommunicationDevice()
+            audio?.mode = AudioManager.MODE_NORMAL
+        }
+        audio = null
+    }
+
+    companion object {
+        private const val RATE = 16_000
+
+        /** The longest recording, as on the desktop. */
+        const val SECONDS = 600
+    }
+}
+
+/** Play speech from the server to its end. Cancelling stops it. */
+suspend fun play(audio: Audio) = withContext(Dispatchers.IO) {
+    // An emoji or a line has no sound, and Android refuses a track without any.
+    if (audio.pcm.isEmpty()) return@withContext
+    val format = AudioFormat.Builder()
+        .setSampleRate(audio.rate.toInt())
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+        .build()
+    val track = AudioTrack.Builder()
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+        .setAudioFormat(format)
+        .setTransferMode(AudioTrack.MODE_STATIC)
+        .setBufferSizeInBytes(audio.pcm.size)
+        .build()
+    try {
+        track.write(audio.pcm, 0, audio.pcm.size)
+        track.play()
+        val frames = audio.pcm.size / 2
+        while (track.playbackHeadPosition < frames) kotlinx.coroutines.delay(50)
+    } finally {
+        track.release()
+    }
+}

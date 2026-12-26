@@ -1,6 +1,6 @@
 #!/bin/sh
 # After a pull that changed Cargo.lock, such as a Dependabot PR merged on GitHub, which never ran
 # pre-commit. A merge cannot be stopped here, so this only warns.
-git diff --quiet ORIG_HEAD HEAD -- Cargo.lock 2>/dev/null && exit 0
+git diff --quiet ORIG_HEAD HEAD -- Cargo.lock mobile/Cargo.lock 2>/dev/null && exit 0
 "$(dirname "$0")/check-deps" || echo "WARNING: the pulled dependencies fail deny.toml (see above)." >&2
 exit 0

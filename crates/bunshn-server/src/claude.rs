@@ -14,17 +14,17 @@ use bunshn_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
 };
 
 use crate::{
-    acp_adapter::{
-        CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
+    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate},
+    checkpoint::fail_turn,
+    provider::{
+        Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
-    attach::{Picture, claude_blocks},
-    provider::{ProviderAdapter, compacted, is_compact, note, tool_state, unused},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -59,13 +59,10 @@ struct SessionState {
     stream_message: String,
     /// What was streamed of a text whose whole message has not come yet.
     said: String,
-    stderr_tail: String,
     /// The session announced itself (`system`/`init`).
     started: bool,
     /// The current turn's prompt, resent once if a resume fails before the session starts.
     prompt: Option<String>,
-    /// The pictures attached to it.
-    pictures: Vec<Picture>,
     /// An error result said the resumed conversation is gone.
     resume_missing: bool,
     /// When it last wrote a line (Unix ms).
@@ -76,7 +73,8 @@ struct SessionState {
     behind: bool,
     /// What Claude started works in the background: an agent, or anything at all.
     agents: bool,
-    background: bool,
+    /// What each of those is, in Claude's words.
+    background: Vec<String>,
     /// The calls that started such agents. Each stays open until its agent ends.
     agent_calls: HashSet<String>,
     /// Why Claude goes on by itself.
@@ -126,6 +124,7 @@ struct Session {
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
+    stderr_tail: Arc<Mutex<String>>,
     state: Mutex<SessionState>,
 }
 
@@ -222,10 +221,13 @@ impl ClaudeAdapter {
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
         }
-        let folders = ctx.agent_folders();
+        let folders = ctx.extra_folders();
         for f in &folders {
             cmd.args(["--add-dir", f]);
         }
+        // It may read, and only read, what the user attaches, here or in the parent.
+        let mut allowed = vec![read_rule(&ctx.attachments)];
+        allowed.extend(ctx.parent_attachments.as_deref().map(read_rule));
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Some of them run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
@@ -241,15 +243,14 @@ impl ClaudeAdapter {
                         let own = json!({"deniedMcpServers": own.collect::<Vec<_>>()});
                         cmd.arg("--settings").arg(own.to_string());
                     }
-                    cmd.arg("--allowedTools").arg(
-                        crate::mcp::FREE_TOOLS
-                            .map(|t| format!("mcp__{}__{t}", crate::mcp::NAME))
-                            .join(","),
+                    allowed.extend(
+                        crate::mcp::FREE_TOOLS.map(|t| format!("mcp__{}__{t}", crate::mcp::NAME)),
                     );
                 }
                 Err(e) => eprintln!("claude: writing the MCP config: {e}"),
             }
         }
+        cmd.arg("--allowedTools").arg(allowed.join(","));
         match &ctx.session_id {
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
@@ -263,7 +264,7 @@ impl ClaudeAdapter {
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -290,6 +291,7 @@ impl ClaudeAdapter {
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
+            stderr_tail: Arc::default(),
             child: Mutex::new(child),
             state: Mutex::new(SessionState {
                 mode: ctx.thread.permission_mode,
@@ -297,23 +299,7 @@ impl ClaudeAdapter {
             }),
         });
 
-        let s = session.clone();
-        let stderr_done = tokio::spawn(async move {
-            let mut buf = String::new();
-            let mut tail = [0u8; 1024];
-            while let Ok(n) = stderr.read(&mut tail).await {
-                if n == 0 {
-                    break;
-                }
-                buf.push_str(&String::from_utf8_lossy(&tail[..n]));
-                let keep = buf.len().saturating_sub(2048);
-                let keep = (keep..=buf.len())
-                    .find(|&i| buf.is_char_boundary(i))
-                    .unwrap_or(0);
-                buf.drain(..keep);
-                s.state().stderr_tail = buf.clone();
-            }
-        });
+        let stderr_done = crate::acp::keep_stderr_tail(stderr, session.stderr_tail.clone());
 
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
@@ -393,6 +379,7 @@ impl ClaudeAdapter {
                 t.session = None;
             }
         }
+        let stderr = lock(&s.stderr_tail).clone();
         let mut st = s.state();
         st.asks.clear();
         // Claude no longer has the session (its store was wiped or moved): start a new one and
@@ -400,13 +387,12 @@ impl ClaudeAdapter {
         if s.resumed
             && !st.started
             && !st.interrupting
-            && (st.resume_missing || st.stderr_tail.contains("No conversation found"))
+            && (st.resume_missing || stderr.contains("No conversation found"))
             && let Some(turn_id) = st.turn.take()
         {
             // An interrupt between here and the new session's spawn finds no session and is
             // dropped; accepted, as the window is only the spawn.
             let text = st.prompt.take().unwrap_or_default();
-            let pictures = std::mem::take(&mut st.pictures);
             drop(st);
             eprintln!("claude: resume failed; starting a new session");
             let ctx = {
@@ -419,10 +405,9 @@ impl ClaudeAdapter {
             match ctx {
                 Ok(mut ctx) => {
                     ctx.session_id = None;
-                    ctx.pictures = pictures;
                     self.start(&ctx, turn_id, text);
                 }
-                Err(e) => self.fail_turn(&s.thread_id, turn_id, e.message),
+                Err(e) => fail_turn(&self.0.store, &s.thread_id, turn_id, e.message),
             }
             return;
         }
@@ -441,7 +426,7 @@ impl ClaudeAdapter {
             self.emit(&s.thread_id, None, ended);
         }
         if st.turn.is_some() {
-            let tail = st.stderr_tail.trim();
+            let tail = stderr.trim();
             let error = if st.interrupting {
                 // Killed after ignoring the interrupt.
                 "interrupted".to_owned()
@@ -479,7 +464,6 @@ impl ClaudeAdapter {
                 role: Role::Assistant,
                 text,
                 message_id: Some(st.stream_message.clone()),
-                attachments: Vec::new(),
             });
         }
         events.push(Event::TurnCompleted {
@@ -522,6 +506,25 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Whether something runs in the background of the thread, which Claude replies to later.
+    pub fn has_background(&self, thread_id: &ThreadId) -> bool {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| !s.state().background.is_empty())
+    }
+
+    /// Whether Claude is at work or has something in the background that it replies to later.
+    pub fn busy(&self, thread_id: &ThreadId) -> bool {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| {
+                let st = s.state();
+                !st.background.is_empty() || st.replying || st.turn.is_some()
+            })
+    }
+
     /// Whether agents work in the background of the thread. They can be quiet for long.
     pub fn has_agents(&self, thread_id: &ThreadId) -> bool {
         lock(&self.0.threads)
@@ -533,13 +536,16 @@ impl ClaudeAdapter {
     /// `tasks` is all that Claude runs in the background now.
     fn background_changed(&self, s: &Arc<Session>, tasks: &Value) {
         let mut st = s.state();
-        (st.agents, st.background) = (false, false);
+        st.agents = false;
+        st.background.clear();
         for t in tasks.as_array().into_iter().flatten() {
             // Claude's own housekeeping.
             if t["ambient"] == true {
                 continue;
             }
-            st.background = true;
+            let what = t["description"].as_str().or(t["task_type"].as_str());
+            st.background
+                .push(what.unwrap_or("a background task").to_owned());
             st.agents |= matches!(
                 t["task_type"].as_str(),
                 Some("local_agent" | "local_workflow")
@@ -553,8 +559,9 @@ impl ClaudeAdapter {
         } else if !st.agents && st.only_waits() {
             // Claude replies to what they found at once. Should it ever not, the turn still ends.
             let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            let grace = lock(&self.0.store).stop_grace;
             tokio::spawn(async move {
-                tokio::time::sleep(CANCEL_GRACE).await;
+                tokio::time::sleep(grace).await;
                 let st = s.state();
                 if st.only_waits() && !st.agents && st.turn == turn {
                     this.end_turn(&s, st, None);
@@ -731,7 +738,6 @@ impl ClaudeAdapter {
                                     role: Role::Assistant,
                                     text: text.to_owned(),
                                     message_id: message_id.clone(),
-                                    attachments: Vec::new(),
                                 });
                             }
                         }
@@ -939,9 +945,9 @@ impl ClaudeAdapter {
                 "response": {"behavior": "deny",
                              "message": message.as_deref().unwrap_or("User denied")}}}),
         });
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(status),
+            status,
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
@@ -1059,28 +1065,15 @@ impl ClaudeAdapter {
                 if let Some(before) = before {
                     before.kill();
                 }
-                begin(&s, turn_id, text, ctx.pictures.clone());
+                begin(&s, ctx, turn_id, text);
             }
-            Err(e) => self.fail_turn(
+            Err(e) => fail_turn(
+                &self.0.store,
                 &ctx.thread.id,
                 turn_id,
                 format!("failed to start claude: {e}"),
             ),
         }
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 }
 
@@ -1157,6 +1150,39 @@ impl ClaudeAdapter {
     }
 }
 
+/// How long past its time a wakeup still counts: its reply may be a moment in coming.
+const WAKEUP_LATE: i64 = 60_000;
+
+/// The timers of the running Claude processes, which a restart ends.
+#[derive(Default)]
+pub struct Timers {
+    /// Threads with a `ScheduleWakeup` to come. It does not come back with the conversation.
+    pub wakeups: Vec<ThreadId>,
+    /// Threads with `CronCreate` timers. Those come back at the thread's next prompt.
+    pub crons: Vec<ThreadId>,
+}
+
+impl ClaudeAdapter {
+    pub fn timers(&self) -> Timers {
+        let threads = lock(&self.0.threads);
+        let running = threads.iter().filter(|(_, t)| t.session.is_some());
+        let store = lock(&self.0.store);
+        let now = now_ms();
+        let mut timers = Timers::default();
+        for (id, _) in running {
+            let set = store.timers(id);
+            let (wakeups, crons): (Vec<_>, Vec<_>) = set.iter().partition(|t| t.0 == "wakeup");
+            if wakeups.iter().any(|t| t.1 + WAKEUP_LATE > now) {
+                timers.wakeups.push(id.clone());
+            }
+            if crons.iter().any(|t| t.1 > now) {
+                timers.crons.push(id.clone());
+            }
+        }
+        timers
+    }
+}
+
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
@@ -1173,9 +1199,9 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.state().mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort
                     && s.agent == ctx.thread.agent
-                    && s.folders == ctx.agent_folders() =>
+                    && s.folders == ctx.extra_folders() =>
             {
-                begin(&s, turn_id, text, ctx.pictures.clone());
+                begin(&s, &ctx, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {
@@ -1210,8 +1236,9 @@ impl ProviderAdapter for ClaudeAdapter {
             "request": {"subtype": "interrupt"}
         }));
         // A process that ignores the interrupt is killed; `on_exit` ends the turn as interrupted.
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = session.state();
             if st.interrupting && st.turn == turn {
                 drop(st);
@@ -1244,11 +1271,38 @@ impl ProviderAdapter for ClaudeAdapter {
         }
     }
 
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let sessions = threads
+            .iter()
+            .filter_map(|(id, t)| Some((id, t.session.as_ref()?)));
+        let mut left = Vec::new();
+        for (id, s) in sessions {
+            // Agents keep the turn open: such a thread is named as working already.
+            let background = {
+                let st = s.state();
+                if st.agents && st.turn.is_some() {
+                    Vec::new()
+                } else {
+                    st.background.clone()
+                }
+            };
+            if background.is_empty() {
+                left.extend(still_running(&self.0.store, id, &s.tree));
+            }
+            left.extend(background.into_iter().map(|what| Left {
+                thread: Some(id.clone()),
+                what,
+            }));
+        }
+        left
+    }
+
     async fn end_unused(&self, before: i64) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
             let quiet = |s: &Session| {
                 let st = s.state();
-                st.heard <= before && !st.background
+                st.heard <= before && st.background.is_empty()
             };
             if let Some(s) = &t.session
                 && quiet(s)
@@ -1273,13 +1327,20 @@ impl ProviderAdapter for ClaudeAdapter {
 
 /// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
 /// says what became of it (`command_lifecycle`).
-fn begin(s: &Session, turn_id: TurnId, text: String, pictures: Vec<Picture>) {
-    let content = if pictures.is_empty() {
+fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
+    // Attached images go along as image blocks. A slash command only works as plain text.
+    let images = match text.starts_with('/') {
+        true => Vec::new(),
+        false => crate::attachments::images(&ctx.attachments, &ctx.asked),
+    };
+    let content = if images.is_empty() {
         json!(text)
     } else {
-        // Claude Code makes a big picture smaller itself. It looks for a slash command in the
-        // last block.
-        let mut blocks = claude_blocks(&pictures);
+        let image = |i: &crate::attachments::Image| {
+            json!({"type": "image", "source": {"type": "base64", "media_type": i.mime,
+                "data": crate::http::base64(&i.bytes)}})
+        };
+        let mut blocks: Vec<Value> = images.iter().map(image).collect();
         blocks.push(json!({"type": "text", "text": text}));
         json!(blocks)
     };
@@ -1290,9 +1351,19 @@ fn begin(s: &Session, turn_id: TurnId, text: String, pictures: Vec<Picture>) {
         st.open(turn_id);
         st.replying = true;
         st.prompt = Some(text);
-        st.pictures = pictures;
     }
     s.send(message);
+}
+
+/// The permission rule that lets Claude read what lies in `dir`, without asking and without
+/// leave to write there. Claude writes a path as `//c/Users/…` on Windows and `//home/…` else.
+fn read_rule(dir: &str) -> String {
+    let dir = dir.replace('\\', "/");
+    let dir = match dir.split_once(":/") {
+        Some((drive, rest)) => format!("{}/{rest}", drive.to_ascii_lowercase()),
+        None => dir.trim_start_matches('/').to_owned(),
+    };
+    format!("Read(//{dir}/**)")
 }
 
 /// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the

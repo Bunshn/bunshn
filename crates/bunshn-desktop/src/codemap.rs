@@ -23,6 +23,8 @@ use crate::theme::{Palette, palette, text};
 const PAGE: usize = 40;
 
 pub(crate) struct CodeState {
+    /// Files changed on disk while the tab was hidden; the map is re-read when it is shown.
+    pub stale: bool,
     pub(crate) thread: Option<ThreadId>,
     map: Option<Vec<CodeFile>>,
     loading: bool,
@@ -46,6 +48,7 @@ impl CodeState {
         })
         .detach();
         Self {
+            stale: false,
             thread: None,
             map: None,
             loading: false,
@@ -108,7 +111,8 @@ impl BunshnApp {
             self.code.loading = false;
             self.code_search(cx);
         }
-        if self.code.map.is_none() && !self.code.loading {
+        let stale = !self.code.loading && std::mem::take(&mut self.code.stale);
+        if (self.code.map.is_none() || stale) && !self.code.loading {
             self.code_fetch(cx);
         }
     }

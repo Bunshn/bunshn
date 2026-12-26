@@ -4,4 +4,4 @@
 
 # Logs the fake harnesses write into their working directory
 fake-*.log
-/.github/release/node_modules/
+/packaging/release/node_modules/

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lucide "laptop" (ISC): assets/licences/Lucide-ISC.txt -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#ffffff" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M18,5 a2,2,0,0,1,2,2 v8.526 a2,2,0,0,0,0.212,0.897 l1.068,2.127 a1,1,0,0,1,-0.9,1.45 H3.62 a1,1,0,0,1,-0.9,-1.45 l1.068,-2.127 A2,2,0,0,0,4,15.526 V7 a2,2,0,0,1,2,-2 z" />
+    <path android:strokeColor="#ffffff" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M20.054,15.987 H3.946" />
+</vector>

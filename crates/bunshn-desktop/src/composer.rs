@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
 use bunshn_protocol::{
-    AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
-    ThreadId, ThreadStatus,
+    AgentInfo, ChildReport, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request,
+    Response, ThreadId, ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -314,6 +314,8 @@ impl BunshnApp {
         let working = view.status == ThreadStatus::Working;
         let live = self.connected();
         let busy = view.status != ThreadStatus::Idle;
+        let to = self.unsent.to.clone();
+        let uploading = to.as_ref().is_some_and(|to| self.uploading(to));
         let action = if working {
             Button::new("stop")
                 .primary()
@@ -330,7 +332,7 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
-                .disabled(!live || busy)
+                .disabled(!live || busy || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
         // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
@@ -340,7 +342,7 @@ impl BunshnApp {
                 .icon(icon("list-end"))
                 .rounded(px(999.))
                 .tooltip("Queue prompt")
-                .disabled(!live)
+                .disabled(!live || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         });
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
@@ -385,7 +387,7 @@ impl BunshnApp {
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_label(view.mode))
-            + 100.;
+            + 72.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let new_worktree = self.new_worktree();
@@ -433,7 +435,6 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(self.compact_menu(
                         "c-host",
@@ -477,7 +478,6 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(ghost(
                         "monitor",
@@ -546,14 +546,6 @@ impl BunshnApp {
                         .child(div().min_w_0().truncate().child(b)),
                 )
             });
-        let to = self.unsent.to.clone();
-        let mut input = Textarea::new(&self.input)
-            .appearance(false)
-            .bordered(false)
-            .disabled(!live);
-        if let Some(to) = &to {
-            input = self.pastes(input, to.clone(), cx);
-        }
         let card = div()
             .relative()
             .flex()
@@ -567,13 +559,15 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .children(self.render_complete(cx))
-            .children(to.as_ref().and_then(|to| self.render_attached(to, cx)))
-            .child(input)
+            .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
+            .child(
+                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
+                    .appearance(false)
+                    .bordered(false)
+                    .disabled(!live),
+            )
             .child(footer);
-        let card = match to.filter(|_| live) {
-            Some(to) => self.drops(card, to, cx),
-            None => card,
-        };
+        let card = self.drop_area(to, card, cx);
         div()
             .flex()
             .flex_col()
@@ -601,15 +595,20 @@ impl BunshnApp {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
-                    let names = crate::attach::names(&p.attachments);
-                    let text = if p.text.is_empty() { &names } else { &p.text };
-                    let first = text.lines().next().unwrap_or_default();
-                    let label: String = first.chars().take(48).collect();
-                    let label = if label.len() < text.len() {
-                        format!("{label}…")
-                    } else {
-                        label
+                    let (files, text) = bunshn_protocol::split_attachments(&p.text);
+                    // A sub-thread's report waits under its heading, as the chat shows it.
+                    let text = match ChildReport::parse(&p.text) {
+                        Some(report) => report.heading().into(),
+                        None => text,
                     };
+                    let first = text.lines().next().unwrap_or_default();
+                    let mut label: String = first.chars().take(48).collect();
+                    let cut = label.len() < text.len();
+                    if !files.is_empty() {
+                        let s = if files.len() == 1 { "" } else { "s" };
+                        label = format!("{label} +{} file{s}", files.len());
+                    }
+                    let label = if cut { format!("{label}…") } else { label };
                     let (edit, cancel) = (p.clone(), p.clone());
                     div()
                         .flex()
@@ -623,11 +622,7 @@ impl BunshnApp {
                             Button::new(("queued", p.id as u64))
                                 .ghost()
                                 .xsmall()
-                                .icon(icon(if p.attachments.is_empty() {
-                                    "list-end"
-                                } else {
-                                    "paperclip"
-                                }))
+                                .icon(icon("list-end"))
                                 .label(label)
                                 .tooltip("Edit queued prompt")
                                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -662,8 +657,7 @@ impl BunshnApp {
         let Some(window) = window else {
             return self.fire(req, cx);
         };
-        let text =
-            crate::unsent::message(p.thread_id.clone(), (p.text.clone(), p.attachments.clone()));
+        let text = crate::unsent::message(p.thread_id.clone(), p.text.clone());
         self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
             Some(Ok(_)) => app.restore(text, window, cx),
             other => app.on_reply(other, cx),

@@ -107,7 +107,7 @@ Switching a thread's harness clears the stored session id and records a "Switche
 
 ## Not used
 
-`session/list|fork|close`, embedded context in prompts, `available_commands_update`. ACP cannot list plugin agents or subagents, nor target a subagent; that is why the HTTP API became the default (`interface-review.md`).
+`session/list|fork|close`, images and embedded context in prompts, `available_commands_update`. ACP cannot list plugin agents or subagents, nor target a subagent; that is why the HTTP API became the default (`interface-review.md`).
 
 ## Custom agent setups
 
