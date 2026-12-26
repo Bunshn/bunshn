@@ -9704,6 +9704,33 @@ async fn the_parent_gets_the_reply_after_background_work() {
     server.shutdown().await;
 }
 
+/// Each command that ends wakes the thread, which starts the next: still one report.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_background_commands_in_a_row_end_in_one_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[commands]").await;
+    for round in 1..=3 {
+        turn_of(&mut rig, &watcher).await;
+        // Longer than a held report waits for a thread that is done.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(prompts_of(&mut rig, &main).await.is_empty(), "{round}");
+        rig.events.clear();
+        std::fs::write(dir.join(format!("go-on-{round}")), "").unwrap();
+    }
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("ROUND 3"), "{prompts:?}");
+    server.shutdown().await;
+}
+
 /// A queued prompt starts its turn as the first one ends: both are reported.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_prompt_does_not_swallow_the_report() {

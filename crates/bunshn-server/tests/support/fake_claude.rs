@@ -6,7 +6,8 @@
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
 //! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`,
 //! `[command]` (leaves one running), `[command ends]`, `[command then]` (leaves one running and
-//! replies again once there is `go-on`), `[agent]`
+//! replies again once there is `go-on`), `[commands]`
+//! (three in a row, each ending with `go-on-N`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
 //! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
@@ -185,6 +186,34 @@ impl Fake {
                 .map(|l| l.replace("pong", "BUILT").replace("msg_011", "msg_022")),
         );
         self.goes_on(&lines, false);
+    }
+
+    /// A reply that leaves a command running. When it ends (`go-on-1` to `-3`) there is another
+    /// reply, which starts the next one; the last starts none.
+    fn commands(&mut self) {
+        const RUNS: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#;
+        self.emit(&text_turn_with(RUNS));
+        let session = self.session_id.clone();
+        std::thread::spawn(move || {
+            for round in 1..=3 {
+                while !Path::new(&format!("go-on-{round}")).exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut lines = vec![
+                    r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+                    r#"{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command completed"}"#.to_owned(),
+                ];
+                let mut reply = fixture("text_turn");
+                if round < 3 {
+                    reply.insert(1, RUNS.to_owned());
+                }
+                lines.extend(reply.iter().map(|l| {
+                    l.replace("pong", &format!("ROUND {round}"))
+                        .replace("msg_011", &format!("msg_03{round}"))
+                }));
+                emit(&session, &lines);
+            }
+        });
     }
 
     fn agent(&mut self, text: &str) {
@@ -415,6 +444,7 @@ fn main() {
                 r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"scheduledFor":0}}"#,
             )),
             t if t.contains("[command then]") => fake.command_then(),
+            t if t.contains("[commands]") => fake.commands(),
             t if t.contains("[command]") => fake.emit(&text_turn_with(
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
             )),
