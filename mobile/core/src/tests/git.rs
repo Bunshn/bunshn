@@ -1,11 +1,12 @@
 //! Git on the computer, from the phone (`git`).
 
 use bunshn_protocol::{
-    CommitFile, DirtyFile, DirtyStatus, FileDiff, FileStatus, GitStatus, PrInfo, PrState,
+    CheckCounts, CheckRun, CheckState, CommitFile, DirtyFile, DirtyStatus, FileAt, FileDiff,
+    FileStatus, GitStatus, MergeState, PrInfo, PrState, PullRequestDetails, UnsentFile,
 };
 
 use super::*;
-use crate::git::{Next, PrIs, Scope};
+use crate::git::{ChecksAre, Next, PrIs, Scope};
 
 fn status(ahead: u32, dirty: u32) -> GitStatus {
     let file = |n| DirtyFile {
@@ -310,4 +311,161 @@ fn a_pull_request_starts_from_the_thread() {
     phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
     let made = open(Ok(Response::PullRequest { url, number })).0;
     assert_eq!(made.unwrap(), "");
+}
+
+const PULL: &str = "https://github.com/acme/shop/pull/42";
+
+/// The thread's pull request, as all devices hear of it.
+fn proposed(phone: &Phone, state: PrState, checks: Option<CheckCounts>) {
+    let mut t = thread("a", "p", 2);
+    t.pr = Some(PrInfo {
+        url: PULL.into(),
+        number: Some(42),
+        state,
+        checks,
+    });
+    phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+}
+
+fn pull(state: PrState, checks: &[(&str, CheckState)]) -> PullRequestDetails {
+    let check = |(name, state): &(&str, CheckState)| CheckRun {
+        log: None,
+        name: (*name).into(),
+        state: *state,
+        started_at: None,
+        finished_at: None,
+        url: None,
+    };
+    PullRequestDetails {
+        url: PULL.into(),
+        number: Some(42),
+        state,
+        draft: false,
+        title: "Retry the fetcher".into(),
+        base: "main".into(),
+        head: "abc".into(),
+        checks: checks.iter().map(check).collect(),
+        missing: None,
+        merge: Some(MergeState {
+            commits: Some(2),
+            branch: "retry".into(),
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn a_pull_request_says_how_its_checks_stand() {
+    use CheckState::{Failed, Passed, Running, Skipped};
+    let phone = Phone::in_repo(status(0, 0));
+    let counts = CheckCounts {
+        failed: 1,
+        running: 1,
+        passed: 1,
+    };
+    proposed(&phone, PrState::Open, Some(counts));
+    let card = || {
+        let pr = phone.core.repo().unwrap().pr.unwrap();
+        let checks = pr.checks.map(|c| (c.line, c.are));
+        (pr.title, pr.way, checks)
+    };
+    // Known without asking: also from the last time, while the computer is away.
+    let some = |line: &str, are| Some((line.to_owned(), are));
+    let (title, way) = ("Pull request #42".to_owned(), "retry".to_owned());
+    let line = some("1 of 3 checks failed", ChecksAre::Failed);
+    assert_eq!(card(), (title, way, line));
+
+    let look = |d: PullRequestDetails, pushed| {
+        let reply = Ok(Response::PullRequestDetails(d));
+        phone.answers(phone.core.read_pull("a".into(), pushed), reply)
+    };
+    let (next, req) = look(
+        pull(
+            PrState::Open,
+            &[
+                ("clippy", Failed),
+                ("windows", Running),
+                ("fmt", Passed),
+                ("docs", Skipped),
+            ],
+        ),
+        false,
+    );
+    assert_eq!(next, 30);
+    let thread_id = tid("a");
+    assert_eq!(req, Request::GetPullRequest { thread_id });
+    let title = "#42 Retry the fetcher".to_owned();
+    let way = "retry into main \u{b7} 2 commits".to_owned();
+    let line = some("1 of 3 checks failed: clippy", ChecksAre::Failed);
+    assert_eq!(card(), (title, way, line));
+
+    // The host needs a moment after the last check, and after a push to begin.
+    let done = || pull(PrState::Open, &[("fmt", Passed)]);
+    assert_eq!(look(done(), false).0, 30);
+    assert_eq!(card().2, some("1 check passed", ChecksAre::Passed));
+    let version = phone.core.repo().unwrap().version;
+    assert_eq!(look(done(), false).0, 300);
+    assert_eq!(look(done(), true).0, 30);
+    assert_eq!(phone.core.repo().unwrap().version, version);
+
+    // Names are by strangers, and there may be many.
+    let long = format!("a\n{}", "b".repeat(60));
+    let many = [(&*long, Running), ("x", Running), ("y", Running)];
+    let many = [&many[..], &[("z", Running), ("fmt", Passed)]].concat();
+    look(pull(PrState::Open, &many), false);
+    let line = format!(
+        "4 of 5 checks running: a {}\u{2026}, x, y and 1 more",
+        "b".repeat(38)
+    );
+    assert_eq!(card().2, some(&line, ChecksAre::Running));
+
+    // Not reached: what was known stays.
+    let (next, _) = phone.answers(phone.core.read_pull("a".into(), false), no("offline"));
+    assert_eq!((next, card().2), (300, some(&line, ChecksAre::Running)));
+    let mut hidden = pull(PrState::Open, &[]);
+    hidden.missing = Some("The token may not read checks".into());
+    look(hidden, false);
+    let pr = phone.core.repo().unwrap().pr.unwrap();
+    assert_eq!(
+        (pr.checks, &*pr.missing),
+        (None, "The token may not read checks")
+    );
+    // Nothing is left to wait for, or to be fixed.
+    proposed(&phone, PrState::Merged, None);
+    assert_eq!(
+        look(pull(PrState::Merged, &[("clippy", Failed)]), false).0,
+        0
+    );
+    assert_eq!(card().2, None);
+}
+
+#[test]
+fn a_failing_check_is_put_to_the_agent_but_not_sent() {
+    let phone = Phone::in_repo(status(0, 0));
+    proposed(&phone, PrState::Open, None);
+    phone.core.typed("First this".into());
+    let file = UnsentFile {
+        at: FileAt::Upload("u".into()),
+        name: "clippy.log".into(),
+        size: 9,
+    };
+    let fix = Response::CheckFix {
+        text: "The check fails.".into(),
+        files: vec![file.clone()],
+    };
+    let (done, req) = phone.answers(phone.core.fix_checks("a".into()), Ok(fix));
+    assert_eq!(done.map_err(|e| e.to_string()), Ok(()));
+    let thread_id = tid("a");
+    assert_eq!(req, Request::PrepareCheckFix { thread_id });
+    assert_eq!(phone.core.text(), "First this\nThe check fails.");
+    let draft = Unsent {
+        files: vec![file],
+        ..text(to("a"), "First this\nThe check fails.")
+    };
+    // The computer keeps it as a draft: that is all.
+    assert_eq!(phone.asked().0, [Request::SetUnsent(draft)]);
+
+    let (none, _) = phone.answers(phone.core.fix_checks("a".into()), no("No check fails now"));
+    assert_eq!(none.unwrap_err().to_string(), "No check fails now");
+    assert_eq!(phone.core.text(), "First this\nThe check fails.");
 }

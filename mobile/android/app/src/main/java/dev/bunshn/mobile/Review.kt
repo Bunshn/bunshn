@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,6 +58,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -143,6 +147,26 @@ fun Changes(app: App, chat: Chat, turn: String, title: String, online: Boolean, 
         LaunchedEffect(online) { if (online) read() }
         // What was changed by hand is only known once it is asked for again.
         LaunchedEffect(sheet) { if (online && sheet == "commit") read() }
+        // Its checks, only while this is on screen.
+        var pushes by remember { mutableIntStateOf(0) }
+        val life = LocalLifecycleOwner.current
+        val pr = repo?.pr?.url
+        LaunchedEffect(online, pr, pushes) {
+            if (!online || pr == null) return@LaunchedEffect
+            var pushed = pushes > 0
+            life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val next = app.core.readPull(id, pushed)
+                    pushed = false
+                    if (next == 0u) break
+                    delay(next.toLong() * 1000)
+                }
+            }
+        }
+        val push = suspend {
+            app.core.push(id)
+            pushes++
+        }
         val message = rememberSaveable { mutableStateOf("") }
         val sheets = { which: String ->
             work.clear()
@@ -155,10 +179,19 @@ fun Changes(app: App, chat: Chat, turn: String, title: String, online: Boolean, 
                 // Another turn that ends adds to those of the thread.
                 val stamp = listOf(chat.changes.toInt(), if (seen == Seen.THREAD) 0 else repo?.version?.toInt()).hashCode()
                 if (asked || !online) key(seen) {
-                    FileList(app, seen.scope, online, stamp) { repo?.pr?.let { PrCard(it, repo.branch) } }
+                    FileList(app, seen.scope, online, stamp) { 
+                        repo?.pr?.let {
+                            PrCard(it, online && work.doing.isEmpty()) {
+                                work.start("Reading the logs…") {
+                                    app.core.fixChecks(id)
+                                    onClose()
+                                }
+                            }
+                        }
+                    }
                 } else Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner(24.dp) }
             }
-            if (repo != null) GitBar(app, repo, online, work, { sheets("commit") }, { work.start("Pushing…") { app.core.push(id) } }, { sheets("pr") }) {
+            if (repo != null) GitBar(app, repo, online, work, { sheets("commit") }, { work.start("Pushing…") { push() } }, { sheets("pr") }) {
                 app.core.askToCatchUp(id)
                 onClose()
             }
@@ -170,7 +203,7 @@ fun Changes(app: App, chat: Chat, turn: String, title: String, online: Boolean, 
                 sheet = ""
                 if (on) {
                     work.next("Pushing…", "Committed, but not pushed. ")
-                    app.core.push(id)
+                    push()
                 }
             }
         }) { sheets("") }

@@ -59,6 +59,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.ChecksAre
 import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.FileChange
 import uniffi.bunshn_mobile_core.Next
@@ -138,7 +139,7 @@ private fun Trouble(why: String) {
 }
 
 @Composable
-fun PrCard(pr: Pr, branch: String) = Surface(
+fun PrCard(pr: Pr, idle: Boolean, onFix: () -> Unit) = Surface(
     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), RoundedCornerShape(14.dp),
     MaterialTheme.colorScheme.surfaceContainer, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
 ) {
@@ -155,16 +156,36 @@ fun PrCard(pr: Pr, branch: String) = Surface(
             Text(pr.title, Modifier.weight(1f), fontWeight = FontWeight.Medium)
             Text(word, color = tone, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         }
-        if (branch.isNotEmpty()) Row(
+        pr.checks?.let {
+            val (icon, tint) = when (it.are) {
+                ChecksAre.FAILED -> R.drawable.circle_x to colours.error
+                ChecksAre.RUNNING -> null to colours.onSurfaceVariant
+                ChecksAre.PASSED -> R.drawable.circle_check to colours.secondary
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.padding(top = 2.dp).size(17.dp), Alignment.Center) {
+                    if (icon == null) Spinner() else Icon(painterResource(icon), null, tint = tint)
+                }
+                Text(it.line, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (pr.missing.isNotEmpty()) Text(pr.missing, color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        if (pr.way.isNotEmpty()) Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(painterResource(R.drawable.git_branch), null, Modifier.size(17.dp).padding(1.dp), tint = colours.onSurfaceVariant)
             Text(
-                branch, color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                pr.way, color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
         }
-        if (pr.url.isNotEmpty()) Secondary("Open on ${pr.host}", true, R.drawable.external_link) { open(context, pr.url) }
+        val fails = pr.checks?.are == ChecksAre.FAILED
+        if (fails || pr.url.isNotEmpty()) FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (fails) Primary("Have it fixed", idle, onFix)
+            if (pr.url.isNotEmpty()) Secondary("Open on ${pr.host}", true, R.drawable.external_link) { open(context, pr.url) }
+        }
     }
 }
 

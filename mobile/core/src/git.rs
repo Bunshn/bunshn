@@ -1,9 +1,10 @@
 //! Git on the computer, for the open thread: what there is to commit, push and propose, and doing
 //! it. The computer runs all of it, with its hooks and its sign-in.
 
-use bunshn_client::unsent::both;
+use bunshn_client::unsent::{all, both};
 use bunshn_protocol::{
-    CommitFile, DiffScope, Event, GitStatus, PrState, Request, Response, ThreadId, TurnId, Unsent,
+    CheckState, CommitFile, DiffScope, Event, GitStatus, MessageTo, PrInfo, PrState,
+    PullRequestDetails, Request, Response, ThreadId, TurnId, Unsent,
 };
 
 use crate::log::Row;
@@ -13,6 +14,12 @@ use crate::{Core, CoreError, LOST, Polish, failed, lock};
 
 /// As much of a reply as a pull request begins with, as on the desktop (`default_body`).
 const BODY: usize = 4000;
+/// How soon to look at checks again while they run, and when none does, in seconds.
+const LOOK: u32 = 30;
+const SLOW_LOOK: u32 = 300;
+/// The most checks that the card names, and of each name.
+const NAMES: usize = 3;
+const NAME: usize = 40;
 
 /// Which changes to look at.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
@@ -56,13 +63,34 @@ pub enum Next {
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct Pr {
-    /// "Pull request #42".
+    /// "#42 Retry the fetcher", or "Pull request #42" while only its number is known.
     pub title: String,
     pub state: PrIs,
     /// "" if it is not one for a browser.
     pub url: String,
     /// "GitHub".
     pub host: String,
+    /// "retry into main · 2 commits", or only the branch.
+    pub way: String,
+    /// While it is open.
+    pub checks: Option<Checks>,
+    /// Why some of it cannot be seen, or "".
+    pub missing: String,
+}
+
+/// How the checks of a pull request stand.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Checks {
+    /// "1 of 3 checks failed: clippy".
+    pub line: String,
+    pub are: ChecksAre,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum ChecksAre {
+    Failed,
+    Running,
+    Passed,
 }
 
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
@@ -89,6 +117,8 @@ pub struct PrDraft {
 #[derive(Default)]
 pub struct Git {
     of: Option<(ThreadId, GitStatus)>,
+    /// What the host last said of a thread's pull request.
+    pull: Option<(ThreadId, PullRequestDetails)>,
     version: u32,
 }
 
@@ -128,7 +158,6 @@ impl State {
         } else {
             Next::Nothing
         };
-        let count = |n: u32, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         let base = s.default_branch.as_deref().unwrap_or_default();
         let (line, under) = match next {
             _ if dirty > 0 => (
@@ -153,20 +182,48 @@ impl State {
             under,
             remote: s.remote_url.is_some() && !branch.is_empty(),
             branch,
-            pr: pr.map(|p| Pr {
-                title: p
-                    .number
-                    .map_or("Pull request".to_owned(), |n| format!("Pull request #{n}")),
-                state: match p.state {
-                    PrState::Open => PrIs::Open,
-                    PrState::Merged => PrIs::Merged,
-                    PrState::Closed => PrIs::Closed,
-                },
-                url: web(&p.url),
-                host: place(&p.url).0,
-            }),
+            pr: pr.map(|p| self.pr(p, s.branch.as_deref().unwrap_or_default())),
             version: self.git.version,
         })
+    }
+
+    /// The pull request `p` of the open thread, which works on `branch`.
+    fn pr(&self, p: &PrInfo, branch: &str) -> Pr {
+        let pull = self.git.pull.as_ref();
+        let d = pull.filter(|(of, d)| self.is_open(of) && d.url == p.url);
+        let d = d.map(|(_, d)| d);
+        let title = d.map(|d| d.title.trim()).filter(|t| !t.is_empty());
+        let merge = d.and_then(|d| d.merge.as_ref());
+        let from = merge.map(|m| &*m.branch).filter(|b| !b.is_empty());
+        let mut way = from.unwrap_or(branch).to_owned();
+        if let Some(d) = d.filter(|d| !d.base.is_empty() && !way.is_empty()) {
+            way += &format!(" into {}", d.base);
+            if let Some(n) = merge.and_then(|m| m.commits) {
+                way += &format!(" \u{b7} {}", count(n, "commit"));
+            }
+        }
+        let open = p.state == PrState::Open;
+        Pr {
+            title: match (p.number, title) {
+                (Some(n), Some(title)) => format!("#{n} {title}"),
+                (None, Some(title)) => title.to_owned(),
+                (Some(n), None) => format!("Pull request #{n}"),
+                (None, None) => "Pull request".to_owned(),
+            },
+            state: match p.state {
+                PrState::Open => PrIs::Open,
+                PrState::Merged => PrIs::Merged,
+                PrState::Closed => PrIs::Closed,
+            },
+            url: web(&p.url),
+            host: place(&p.url).0,
+            way,
+            checks: if open { checks(p, d) } else { None },
+            missing: d
+                .filter(|_| open)
+                .and_then(|d| d.missing.clone())
+                .unwrap_or_default(),
+        }
     }
 
     fn pr_draft(&self) -> Option<PrDraft> {
@@ -203,6 +260,53 @@ impl State {
             host,
         })
     }
+}
+
+fn count(n: u32, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How the checks of `p` stand, with the names of those that matter most if `d` has them.
+fn checks(p: &PrInfo, d: Option<&PullRequestDetails>) -> Option<Checks> {
+    let c = d.map_or(p.checks, PullRequestDetails::counts)?;
+    let total = count(c.failed + c.running + c.passed, "check");
+    let (are, state, line) = match (c.failed, c.running) {
+        (0, 0) => (ChecksAre::Passed, None, format!("{total} passed")),
+        (0, n) => {
+            let running = Some(CheckState::Running);
+            (
+                ChecksAre::Running,
+                running,
+                format!("{n} of {total} running"),
+            )
+        }
+        (n, _) => {
+            let failed = Some(CheckState::Failed);
+            (ChecksAre::Failed, failed, format!("{n} of {total} failed"))
+        }
+    };
+    // Whoever set the checks up named them.
+    let name = |name: &str| {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        match name.char_indices().nth(NAME) {
+            Some((end, _)) => format!("{}\u{2026}", name[..end].trim_end()),
+            None => name,
+        }
+    };
+    let all = d.map_or(&[][..], |d| &d.checks).iter();
+    let mut names: Vec<_> = (all.filter(|c| Some(c.state) == state))
+        .map(|c| name(&c.name))
+        .collect();
+    let more = names.len().saturating_sub(NAMES);
+    names.truncate(NAMES);
+    let mut line = line;
+    if !names.is_empty() {
+        line += &format!(": {}", names.join(", "));
+    }
+    if more > 0 {
+        line += &format!(" and {more} more");
+    }
+    Some(Checks { line, are })
 }
 
 /// `url` if a browser may open it.
@@ -348,10 +452,67 @@ impl Core {
         }
     }
 
+    /// Have the computer ask the host about a thread's pull request. Says in how many seconds to look
+    /// again; 0 is never. `pushed`: since the last look, so its checks begin in a moment.
+    pub async fn read_pull(&self, thread_id: String, pushed: bool) -> u32 {
+        let id = ThreadId(thread_id);
+        let req = Request::GetPullRequest {
+            thread_id: id.clone(),
+        };
+        let Ok(Response::PullRequestDetails(d)) = self.ask(req).await else {
+            // What was known stays.
+            return SLOW_LOOK;
+        };
+        let runs = |d: &PullRequestDetails| d.checks.iter().any(|c| c.state == CheckState::Running);
+        let mut me = lock(&self.inner);
+        let git = &mut me.state.git;
+        let had = git.pull.as_ref().filter(|(of, _)| *of == id);
+        let ran = had.is_some_and(|(_, d)| runs(d));
+        let next = match d.state {
+            PrState::Open if pushed || ran || runs(&d) => LOOK,
+            PrState::Open => SLOW_LOOK,
+            _ => 0,
+        };
+        if had.is_none_or(|(_, had)| *had != d) {
+            git.pull = Some((id, d));
+            git.version += 1;
+            drop(me);
+            self.listener.changed();
+        }
+        next
+    }
+
+    /// Put a message about the checks that fail, with the ends of their logs, under what is typed
+    /// for a thread. It is not sent.
+    pub async fn fix_checks(&self, thread_id: String) -> Result<(), CoreError> {
+        let thread_id = ThreadId(thread_id);
+        let on = lock(&self.inner).computer.clone();
+        let req = Request::PrepareCheckFix {
+            thread_id: thread_id.clone(),
+        };
+        let Response::CheckFix { text, files } = self.ask_of(Some(&on), req).await? else {
+            return Err(failed("Unexpected answer"));
+        };
+        let mut me = lock(&self.inner);
+        if me.computer != on || me.state.thread(&thread_id).is_none() {
+            return Err(failed("That thread is not there any more"));
+        }
+        let now = me.state.typed(&MessageTo::Thread(thread_id));
+        me.state.put(Unsent {
+            text: both(&now.text, &text),
+            files: all(&now.files, &files),
+            ..now
+        });
+        me.save();
+        drop(me);
+        self.listener.changed();
+        Ok(())
+    }
+
     /// Ask the agent, in the message box, to bring in what a push was refused for. It is not sent.
     pub fn ask_to_catch_up(&self, thread_id: String) {
         let mut me = lock(&self.inner);
-        let to = bunshn_protocol::MessageTo::Thread(ThreadId(thread_id));
+        let to = MessageTo::Thread(ThreadId(thread_id));
         let branch = me.state.git_status().and_then(|s| s.branch.clone());
         let branch = branch.map_or("this branch".to_owned(), |b| format!("`{b}`"));
         let words = format!(
