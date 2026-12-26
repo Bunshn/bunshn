@@ -206,8 +206,8 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
 - **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
-- **Images and files:** paste (Ctrl+V) a screenshot or copied files, or drop files on the
-  message box. They show above the text, × removes one, and they go with the message; the agent
+- **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the
+  message box, or pick them with **+**. They show above the text, × removes one, and they go with the message; the agent
   gets the files, on the server's computer also when you work from another one. A clipboard that
   holds text pastes as text. At most 10 files of 10 MB each; no folders. At most 50 files or 100 MB
   wait to be sent; beyond that the oldest are dropped, and a message that had one says so and
@@ -223,8 +223,9 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Unsent text** stays with its thread, also after you close the app, and shows on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
   its model, mode and worktree. Text over 256 KB goes when you close the app.
-- **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
-  harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
+- **Completions:** `/` at the start for commands, `@` for agents and the files of the
+  workspace, `$` for skills. Commands, agents and skills are what the harness reports for that
+  project. Up/Down, Enter or Tab to pick, Esc to close.
 - **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
   worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
 - **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again

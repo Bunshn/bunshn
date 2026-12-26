@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -1358,6 +1358,13 @@ pub enum Request {
         text: String,
         before: Option<i64>,
     },
+    /// Files and folders of the workspace that a message box writes for, best match first, for
+    /// completing an `@` mention. Responds `Paths` (v13).
+    FindFiles {
+        to: MessageTo,
+        query: String,
+        limit: u32,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1557,7 +1564,7 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
-            Request::Upload { to, .. } => to.thread(),
+            Request::Upload { to, .. } | Request::FindFiles { to, .. } => to.thread(),
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -1718,6 +1725,8 @@ pub enum Response {
     Search(SearchResults),
     /// Oldest first.
     Found(Vec<FoundMessage>),
+    /// Relative to the workspace, `/` between folders and at the end of one (v13).
+    Paths(Vec<String>),
 }
 
 /// What `Request::Search` found.

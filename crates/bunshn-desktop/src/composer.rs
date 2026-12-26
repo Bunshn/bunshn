@@ -387,7 +387,7 @@ impl BunshnApp {
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_label(view.mode))
-            + 72.;
+            + 100.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let new_worktree = self.new_worktree();
@@ -435,6 +435,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
+                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(self.compact_menu(
                         "c-host",
@@ -478,6 +479,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
+                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(ghost(
                         "monitor",

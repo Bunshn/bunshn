@@ -14,7 +14,7 @@ use bunshn_protocol::{
     split_attachments,
 };
 use gpui_kit::component::{
-    Sizable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     notification::Notification,
 };
@@ -242,6 +242,36 @@ impl BunshnApp {
             let (path, named) = (path.clone(), name.clone());
             self.attach(to, name, window, cx, move || Ok((named, read_file(&path)?)));
         }
+    }
+
+    /// The "+" of the composer: pick files of this computer.
+    pub(crate) fn attach_button(&self, live: bool, cx: &mut Context<Self>) -> Button {
+        Button::new("attach")
+            .ghost()
+            .small()
+            .icon(icon("plus"))
+            .tooltip("Attach files")
+            .disabled(!live)
+            .on_click(cx.listener(|app, _, window, cx| {
+                let Some(to) = app.unsent.to.clone() else {
+                    return;
+                };
+                let picked = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some("Attach".into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picked.await {
+                        this.update_in(cx, |app, window, cx| {
+                            app.attach_paths(&to, &paths, window, cx)
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }))
     }
 
     /// Add a chip to the box of `to`, read its file off the window's thread and upload it.
