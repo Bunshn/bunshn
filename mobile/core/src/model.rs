@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
-    QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    Approval, ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId,
+    Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::Link;
@@ -42,6 +42,8 @@ pub struct State {
     trail: Vec<ThreadId>,
     /// The chats of the open thread, of those on the trail, and of the sub-threads of all these.
     pub logs: HashMap<ThreadId, Log>,
+    /// What the agents of all threads wait for, the oldest first.
+    pub asks: HashMap<ThreadId, Vec<Approval>>,
     /// Diagram images, by source.
     pub diagrams: HashMap<String, Diagram>,
     /// What is typed for each thread but not sent, and what the server has of it.
@@ -71,15 +73,20 @@ impl State {
         self.logs.get(&self.open_thread()?.id)
     }
 
-    /// Put a chat on screen. A sub-thread's opens over its parent's: Back returns there.
+    /// Put a chat on screen. That of a sub-thread, or of a new one, opens over its parent's: Back
+    /// returns there.
     pub fn show(&mut self, to: MessageTo) {
         let parent = match &to {
             MessageTo::Thread(id) => self.thread(id).and_then(|t| t.parent_id.clone()),
-            _ => None,
+            MessageTo::Child(_) => to.thread().cloned(),
+            MessageTo::New(_) => None,
         };
-        match parent.filter(|p| self.is_open(p)) {
-            Some(parent) => self.trail.push(parent),
-            None => self.close(),
+        // A new one that is made now takes its own place.
+        let made = matches!(&self.open, Some(MessageTo::Child(_)));
+        match parent {
+            Some(parent) if self.is_open(&parent) => self.trail.push(parent),
+            Some(parent) if made && self.trail.last() == Some(&parent) => {}
+            _ => self.close(),
         }
         self.looked_at = None;
         self.open = Some(to);
@@ -205,6 +212,7 @@ impl State {
             }
             Event::ThreadDeleted { thread_id } => {
                 self.threads.retain(|t| t.id != thread_id);
+                self.asks.remove(&thread_id);
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::QueueChanged { thread_id, prompts } => {
@@ -219,6 +227,12 @@ impl State {
                     }
                 }
                 if let Some(id) = log::of(&e).cloned() {
+                    let asks = self.asks.entry(id.clone()).or_default();
+                    log::note_ask(asks, &e);
+                    // What a turn still asked ended with it.
+                    if asks.is_empty() || matches!(e, Event::TurnCompleted { .. }) {
+                        self.asks.remove(&id);
+                    }
                     self.on_log(&id, |log, at| log.apply(e, at));
                 }
             }

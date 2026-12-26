@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -20,7 +21,10 @@ import androidx.compose.runtime.setValue
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import uniffi.bunshn_mobile_core.Alert
+import uniffi.bunshn_mobile_core.AlertAsk
 import uniffi.bunshn_mobile_core.Core
+import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Listener
 
@@ -157,22 +161,66 @@ class App : Application(), Listener {
         if (!visible) Handler(Looper.getMainLooper()).post { if (::update.isInitialized) update.later() }
     }
 
-    override fun attention(computer: String, threadId: String, title: String, needsYou: Boolean) {
-        if (visible && core.onScreen(threadId)) return
-        if (!needsYou && !prefs.notifyFinished) return
+    override fun attention(alert: Alert) {
+        if (visible && core.onScreen(alert.threadId)) return
+        if (!alert.needsYou && !prefs.notifyFinished) return
         val notes = getSystemService(NotificationManager::class.java)
-        val tag = "$computer/$threadId"
-        val kind = if (needsYou) NEEDS_YOU else FINISHED
-        val note = Notification.Builder(this, ATTENTION)
-            .setSmallIcon(R.drawable.mark)
-            .setContentTitle(title)
-            .setContentText(if (needsYou) "Needs you" else "Finished")
-            .setContentIntent(openApp(computer, threadId))
-            .setAutoCancel(true)
-            .build()
+        val tag = "${alert.computer}/${alert.threadId}"
+        val ask = alert.ask
+        val note = note(alert.computer, alert.threadId, alert.title)
+            .setContentText(ask?.folded ?: if (alert.needsYou) "Needs you" else "Finished")
+            .setSubText(alert.computerName.ifEmpty { null })
+            // It comes again when what is asked is known.
+            .setOnlyAlertOnce(true)
+        if (ask != null) {
+            note.setStyle(Notification.BigTextStyle().bigText(ask.text))
+            if (ask.allow) note.addAction(answer(alert, ask, true))
+            if (ask.deny) note.addAction(answer(alert, ask, false))
+        }
         // One notification per thread: a newer state replaces the older.
-        notes.cancel(tag, if (needsYou) FINISHED else NEEDS_YOU)
-        notes.notify(tag, kind, note)
+        notes.cancel(tag, if (alert.needsYou) FINISHED else NEEDS_YOU)
+        notes.notify(tag, if (alert.needsYou) NEEDS_YOU else FINISHED, note.build())
+    }
+
+    private fun note(computer: String, thread: String, title: String) = Notification.Builder(this, ATTENTION)
+        .setSmallIcon(R.drawable.mark)
+        .setContentTitle(title)
+        .setContentIntent(openApp(computer, thread))
+        .setAutoCancel(true)
+
+    private fun answer(alert: Alert, ask: AlertAsk, allow: Boolean): Notification.Action {
+        val intent = Intent(this, AnswerAlert::class.java)
+            // Tells the answers apart: one must never go out for another.
+            .setData(Uri.fromParts("answer", "${alert.computer}/${alert.threadId}/${ask.id}/$allow", null))
+            .putExtra(COMPUTER, alert.computer).putExtra(THREAD, alert.threadId)
+            .putExtra(TITLE, alert.title).putExtra(ASK, ask.id).putExtra(ALLOW, allow)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val act = PendingIntent.getBroadcast(this, 0, intent, flags)
+        val action = Notification.Action.Builder(null, if (allow) "Allow" else "Deny", act)
+        // Whoever finds the phone locked cannot answer.
+        if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true)
+        return action.build()
+    }
+
+    /** Answer what a notification asks. It is gone at once, and back if that did not work. */
+    suspend fun answerAlert(intent: Intent) {
+        val computer = intent.getStringExtra(COMPUTER) ?: return
+        val thread = intent.getStringExtra(THREAD) ?: return
+        val ask = intent.getStringExtra(ASK) ?: return
+        val notes = getSystemService(NotificationManager::class.java)
+        val tag = "$computer/$thread"
+        notes.cancel(tag, NEEDS_YOU)
+        // No update in the middle of it.
+        holds++
+        try {
+            core.answerAlert(computer, ask, intent.getBooleanExtra(ALLOW, false))
+        } catch (e: CoreException) {
+            val note = note(computer, thread, intent.getStringExtra(TITLE) ?: "")
+            notes.notify(tag, NEEDS_YOU, note.setContentText("Not answered. ${why(e)}").build())
+        } finally {
+            holds--
+            update.later()
+        }
     }
 
     /** Withdraws "Needs you" for what was answered elsewhere. */
@@ -190,6 +238,9 @@ class App : Application(), Listener {
         const val LINK = "link"
         const val THREAD = "thread"
         const val COMPUTER = "computer"
+        private const val TITLE = "title"
+        private const val ASK = "ask"
+        private const val ALLOW = "allow"
         private const val NEEDS_YOU = 2
         private const val FINISHED = 3
     }

@@ -70,6 +70,7 @@ use std::{
 
 use async_channel::Sender;
 use bunshn_client::choices::{MODES, mode_label};
+use bunshn_client::words::tokens;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
     Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Thread, ThreadId,
@@ -1599,21 +1600,6 @@ fn prompt_request(busy: bool, thread_id: &ThreadId, text: &str) -> Request {
     }
 }
 
-/// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
-fn tokens(n: u64) -> String {
-    let short = |v: f64, unit: &str| {
-        let s = format!("{v:.1}");
-        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
-    };
-    if n >= 1_000_000 {
-        short(n as f64 / 1e6, "M")
-    } else if n >= 1000 {
-        short(n as f64 / 1000.0, "k")
-    } else {
-        n.to_string()
-    }
-}
-
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.steering_left(cx);
@@ -2272,14 +2258,5 @@ mod tests {
         let request = |busy| super::prompt_request(busy, &ThreadId("t".into()), "go");
         assert!(matches!(request(false), Request::SendPrompt { .. }));
         assert!(matches!(request(true), Request::QueuePrompt { .. }));
-    }
-
-    #[core::prelude::v1::test]
-    fn token_counts() {
-        assert_eq!(super::tokens(950), "950");
-        assert_eq!(super::tokens(18_870), "18.9k");
-        assert_eq!(super::tokens(200_000), "200k");
-        assert_eq!(super::tokens(1_048_576), "1M");
-        assert_eq!(super::tokens(1_250_000), "1.2M");
     }
 }

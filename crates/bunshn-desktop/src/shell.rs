@@ -1,5 +1,6 @@
 //! App shell pieces around the timeline: chat header, details dock and status bar.
 
+pub(crate) use bunshn_client::words::cost;
 use bunshn_protocol::{Thread, ThreadOrigin};
 use gpui_kit::component::{Sizable as _, Size, input::Input, status_bar::StatusBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -344,14 +345,6 @@ impl BunshnApp {
             bar = bar.right(u);
         }
         Some(bar.into_any_element())
-    }
-}
-
-pub(crate) fn cost(usd: f64) -> String {
-    if usd < 0.01 {
-        format!("${usd:.4}")
-    } else {
-        format!("${usd:.2}")
     }
 }
 

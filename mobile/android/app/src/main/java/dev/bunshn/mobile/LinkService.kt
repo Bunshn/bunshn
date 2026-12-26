@@ -2,13 +2,17 @@ package dev.bunshn.mobile
 
 import android.app.Notification
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 
 /**
- * Keeps the process, and with it the core's connection, alive while the app is closed, so
+ * Keeps the process, and with it the core's connections, alive while the app is closed, so
  * "needs your approval" still arrives. It does no work of its own.
  */
 class LinkService : Service() {
@@ -28,5 +32,20 @@ class LinkService : Service() {
             startForeground(1, note)
         }
         return START_STICKY
+    }
+}
+
+/** Allow or Deny was tapped on a notification. */
+class AnswerAlert : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val app = context.applicationContext as App
+        val done = goAsync()
+        MainScope().launch {
+            try {
+                app.answerAlert(intent)
+            } finally {
+                done.finish()
+            }
+        }
     }
 }

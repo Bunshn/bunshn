@@ -14,6 +14,29 @@ pub fn fmt_secs(s: i64) -> String {
     }
 }
 
+/// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
+pub fn tokens(n: u64) -> String {
+    let short = |v: f64, unit: &str| {
+        let s = format!("{v:.1}");
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    if n >= 1_000_000 {
+        short(n as f64 / 1e6, "M")
+    } else if n >= 1000 {
+        short(n as f64 / 1000.0, "k")
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn cost(usd: f64) -> String {
+    if usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// A command line as the user types it: words, with quotes around those that have spaces.
 pub fn command_words(line: &str) -> Vec<String> {
     let (mut out, mut word, mut quote) = (Vec::new(), None::<String>, None);
@@ -1168,6 +1191,15 @@ pub const REWRITE_CONCISE: &str = "Rewrite this dictated text to be concise and 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_counts() {
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(18_870), "18.9k");
+        assert_eq!(tokens(200_000), "200k");
+        assert_eq!(tokens(1_048_576), "1M");
+        assert_eq!(tokens(1_250_000), "1.2M");
+    }
 
     #[test]
     fn a_refused_start_does_not_read_as_started() {

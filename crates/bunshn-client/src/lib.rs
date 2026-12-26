@@ -3,6 +3,7 @@
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
 pub mod choices;
+pub mod complete;
 pub mod scratch;
 pub mod server_update;
 pub mod unsent;

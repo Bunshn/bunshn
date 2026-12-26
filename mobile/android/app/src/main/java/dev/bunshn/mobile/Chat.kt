@@ -94,6 +94,7 @@ import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineKind
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Picture
+import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Status
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -139,13 +140,15 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         }
     }
 
+    var sheet by remember(chat.key) { mutableStateOf(false) }
+    if (sheet) ThreadSheet(app, chat, online) { sheet = false }
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
                     IconButton(leave) { Icon(painterResource(R.drawable.arrow_left), "Back") }
                 },
-                title = { if (chat.title.isNotEmpty()) Title(chat) },
+                title = { if (chat.title.isNotEmpty()) Title(chat) { sheet = true } },
                 actions = {
                     IconButton({ prefs.readAloud = !speakOn }) {
                         Icon(
@@ -181,7 +184,9 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 }
 
 @Composable
-private fun Title(chat: Chat) = Column {
+private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
+    Modifier.clickable(chat.threadId.isNotEmpty(), "About this thread", Role.Button, onOpen),
+) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
     Text(
@@ -200,6 +205,7 @@ private fun Title(chat: Chat) = Column {
     Row(verticalAlignment = Alignment.CenterVertically) {
         part(this, R.drawable.folder, chat.project)
         part(this, R.drawable.git_branch, chat.branch)
+        chat.used?.context?.let { Fullness(it, small) }
     }
 }
 
@@ -234,7 +240,7 @@ private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: 
         item("end") { if (chat.status == Status.WORKING) Working(app) }
         items(chat.items.asReversed(), { it.key }) {
             val undone = Modifier.alpha(.5f).semantics(true) { stateDescription = "Rewound" }
-            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version) }
+            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version, it.said) }
         }
         chat.first?.let { first ->
             item {
@@ -297,7 +303,7 @@ private fun Reply(text: String, serif: Boolean) {
 }
 
 @Composable
-private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
+private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, said: Said?) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     when (item) {
@@ -305,7 +311,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
             Surface(
                 Modifier.padding(start = 48.dp), shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface,
-            ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) }
+            ) { Held(app, said, online) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) } }
         }
 
         is Item.Report -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -405,7 +411,10 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
                 painterResource(R.drawable.circle_x), null, Modifier.padding(top = 2.dp).size(16.dp),
                 tint = MaterialTheme.colorScheme.error,
             )
-            Text(item.why, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            Column {
+                Text(item.why, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                if (item.again) Again(app, online)
+            }
         }
     }
 }
@@ -531,7 +540,7 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
             if (ask.lines.isNotEmpty()) Allows(ask.lines)
             if (ask.questions.isNotEmpty()) Questions(app, ask, online)
             else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
-            else Actions {
+            else Instead(app, ask.id, online) {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
                 FilledTonalButton(
                     { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
@@ -540,6 +549,26 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
                 Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
             }
         }
+    }
+}
+
+/** Under what an agent asks: `answers`, and a field for what it should do instead. With something in
+ * that, the answer is a no with those words. */
+@Composable
+private fun Instead(app: App, id: String, online: Boolean, answers: @Composable RowScope.() -> Unit) {
+    var typed by rememberSaveable(id) { mutableStateOf("") }
+    val type = { text: String ->
+        typed = text
+        app.typing(id, text.isNotBlank())
+    }
+    if (typed.isBlank()) Actions(answers)
+    Field(typed, type, "Or say what to do instead", Modifier.fillMaxWidth())
+    if (typed.isNotBlank()) Actions {
+        Primary("Deny and send", online) {
+            app.answering -= id
+            app.core.deny(id, typed)
+        }
+        Quiet("Cancel", true) { type("") }
     }
 }
 

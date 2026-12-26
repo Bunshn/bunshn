@@ -48,6 +48,9 @@ const PING_ID: u64 = u64::MAX;
 const CONNECT: Duration = Duration::from_secs(8);
 const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 
+/// The longest wait between attempts to connect to the computer in use, in seconds.
+pub const MOST: u64 = 60;
+
 /// The other end did not answer: connect again at once.
 #[derive(Debug)]
 struct Silent;
@@ -68,14 +71,16 @@ pub struct Net {
 }
 
 impl Net {
-    /// While `down`, the phone has no network and nothing is tried until a `wake`.
+    /// While `down`, the phone has no network and nothing is tried until a `wake`. `most`: the
+    /// longest wait, in seconds, between attempts to connect.
     pub fn start(
         pairing: Pairing,
         down: Arc<AtomicBool>,
+        most: u64,
         sink: impl Fn(NetMsg) + Send + 'static,
     ) -> Self {
         let (net, rx, woken) = Self::queue();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &down, &sink)));
+        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &down, most, &sink)));
         net
     }
 
@@ -107,6 +112,7 @@ async fn run(
     requests: Receiver<(u64, Request)>,
     woken: Receiver<()>,
     down: &AtomicBool,
+    most: u64,
     sink: &dyn Fn(NetMsg),
 ) {
     let mut last_seq = None;
@@ -146,7 +152,7 @@ async fn run(
         let waited = if silent {
             Ok(true)
         } else {
-            rest(back_off(tries).max(least), &woken, down).await
+            rest(back_off(tries, most).max(least), &woken, down).await
         };
         match waited {
             Ok(true) => tries = 0,
@@ -170,9 +176,9 @@ async fn rest(secs: u64, woken: &Receiver<()>, down: &AtomicBool) -> Result<bool
     smol::future::or(async { woken.recv().await.map(|()| true) }, over).await
 }
 
-/// The seconds to wait after so many failed `tries`: longer each time, up to a minute.
-fn back_off(tries: u32) -> u64 {
-    (2 << tries.min(5)).min(60)
+/// The seconds to wait after so many failed `tries`: longer each time, up to `most`.
+fn back_off(tries: u32, most: u64) -> u64 {
+    (2 << tries.min(20)).min(most)
 }
 
 /// `ClientMsg::Update` on a connection of its own, whatever protocol the computer speaks.
@@ -345,9 +351,10 @@ mod tests {
     }
 
     #[test]
-    fn each_wait_is_longer_up_to_a_minute() {
-        let waits: Vec<_> = (0..8).map(back_off).collect();
-        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+    fn each_wait_is_longer_up_to_a_limit() {
+        let waits = |most| -> Vec<_> { (0..8).map(|n| back_off(n, most)).collect() };
+        assert_eq!(waits(MOST), [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(waits(100), [2, 4, 8, 16, 32, 64, 100, 100]);
     }
 
     fn nowhere() -> Pairing {
@@ -477,7 +484,9 @@ mod tests {
     fn nothing_is_tried_without_a_network() {
         let (tx, rx) = std::sync::mpsc::channel();
         let down = Arc::new(AtomicBool::new(true));
-        let net = Net::start(nowhere(), down.clone(), move |msg| tx.send(msg).unwrap());
+        let net = Net::start(nowhere(), down.clone(), MOST, move |msg| {
+            tx.send(msg).unwrap()
+        });
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // Past the two seconds to the second attempt.
@@ -490,7 +499,7 @@ mod tests {
     #[test]
     fn a_wait_ends_when_the_user_or_the_handle_says_so() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let net = Net::start(nowhere(), Default::default(), move |msg| {
+        let net = Net::start(nowhere(), Default::default(), MOST, move |msg| {
             tx.send(msg).unwrap()
         });
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
