@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId, ThreadStatus,
-    TurnId, TurnInfo,
+    Attachment, DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId,
+    ThreadStatus, TurnId, TurnInfo,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size, WindowExt as _,
@@ -21,6 +21,7 @@ use crate::BunshnApp;
 use crate::composer::Opt;
 use crate::files::in_folder;
 use crate::picker::leaf;
+use crate::unsent::Words;
 
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
@@ -526,7 +527,7 @@ impl BunshnApp {
     pub(crate) fn confirm_rewind(
         &mut self,
         turn_id: TurnId,
-        edit: Option<String>,
+        edit: Option<Words>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -553,7 +554,7 @@ impl BunshnApp {
     fn rewind(
         &mut self,
         turn_id: TurnId,
-        edit: Option<String>,
+        edit: Option<Words>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -569,8 +570,8 @@ impl BunshnApp {
                 match reply {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
-                        if let Some(text) = edit {
-                            app.restore(crate::unsent::message(id, text), window, cx);
+                        if let Some(words) = edit {
+                            app.restore(crate::unsent::message(id, words), window, cx);
                             app.input.update(cx, |i, cx| i.focus(window, cx));
                         }
                     }
@@ -1047,7 +1048,7 @@ impl BunshnApp {
         &self,
         ix: usize,
         n: u32,
-        text: &str,
+        (text, attachments): (&str, &[Attachment]),
         at: i64,
         turn: Option<&TurnInfo>,
         cx: &mut Context<Self>,
@@ -1062,7 +1063,7 @@ impl BunshnApp {
         let can_edit = turn.is_some_and(|t| t.has_checkpoint && !t.reverted) && self.idle();
         let edit = turn.filter(|_| can_edit).map(|t| {
             let id = t.turn_id.clone();
-            let prompt = text.to_owned();
+            let prompt = (text.to_owned(), attachments.to_vec());
             Button::new(("edit-from", ix))
                 .ghost()
                 .xsmall()
@@ -1074,7 +1075,7 @@ impl BunshnApp {
         });
         // A new thread with the conversation before this message, and this prompt to edit.
         let fork = self.idle().then(|| {
-            let prompt = text.to_owned();
+            let prompt = (text.to_owned(), attachments.to_vec());
             Button::new(("fork-from", ix))
                 .ghost()
                 .xsmall()
@@ -1101,11 +1102,22 @@ impl BunshnApp {
             .child(
                 div()
                     .max_w(relative(0.85))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(16.))
-                    .bg(pal.message_surface)
-                    .child(text.to_owned()),
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(6.))
+                    .children(self.render_sent_attachments(attachments, cx))
+                    .when(!text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w_full()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .rounded(px(16.))
+                                .bg(pal.message_surface)
+                                .child(text.to_owned()),
+                        )
+                    }),
             )
             .into_any_element()
     }

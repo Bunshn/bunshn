@@ -4,6 +4,7 @@
 mod activity;
 mod add_tool;
 mod ask;
+mod attach;
 mod automations;
 mod cards;
 mod children;
@@ -167,6 +168,7 @@ struct BunshnApp {
     /// Composer completions per project and harness (`ListCommands`).
     cmds: HashMap<(ProjectId, &'static str), Vec<bunshn_protocol::CommandInfo>>,
     cmds_loading: HashSet<(ProjectId, &'static str)>,
+    found: Option<complete::Found>,
     /// The `/`, `$` or `@` word being completed in the composer.
     complete: Option<complete::Complete>,
     complete_scroll: ScrollHandle,
@@ -315,7 +317,7 @@ impl BunshnApp {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Ask anything, / for commands, @ for agents, $ for skills")
+                .placeholder("Ask anything, / for commands, @ for files and agents, $ for skills")
                 .submit_on_enter(true)
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -570,6 +572,7 @@ impl BunshnApp {
             models: HashMap::new(),
             models_loading: None,
             cmds: HashMap::new(),
+            found: None,
             cmds_loading: HashSet::new(),
             complete: None,
             complete_scroll: ScrollHandle::new(),
@@ -685,6 +688,10 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
+            | Request::FindFiles {
+                to: MessageTo::New(project_id),
+                ..
+            }
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
@@ -1073,14 +1080,18 @@ impl BunshnApp {
     fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        if u.text.is_empty() || !self.connected() {
+        if self.unsent.uploads.iter().any(|up| up.to == *to) {
+            let note = Notification::info("Wait until the attachments are uploaded");
+            return window.push_notification(note, cx);
+        }
+        if u.is_empty() || !self.connected() {
             return;
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
-        if let (MessageTo::Thread(id), "/mcp") = (to, u.text.as_str()) {
+        if let (MessageTo::Thread(id), "/mcp", []) = (to, u.text.as_str(), &u.attachments[..]) {
             return self.refresh_tools(id.clone(), cx);
         }
         self.send_message(u, window, cx);
@@ -1095,14 +1106,15 @@ impl BunshnApp {
                     .threads
                     .iter()
                     .filter(|t| t.status != ThreadStatus::Idle);
-                prompt_request(busy.any(|t| &t.id == id), id, &u.text)
+                prompt_request(busy.any(|t| &t.id == id), id, &u)
             }
             _ => Request::StartThread(u.clone()),
         };
         let starts = matches!(req, Request::StartThread(_));
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
-            let shown = timeline::Item::message(Role::User, u.text.clone(), timeline::now_ms());
+            let shown = timeline::Item::message(Role::User, u.text.clone(), timeline::now_ms())
+                .with(u.attachments.clone());
             self.tl.items.push(shown);
         }
         self.unsent.saved.sending(&u.to);
@@ -1137,7 +1149,7 @@ impl BunshnApp {
     /// The draft on screen shows this message, on its way.
     fn starts_here(&self, u: &Unsent) -> bool {
         self.draft.as_ref().is_some_and(|d| d.to() == u.to)
-            && self.tl.last_prompt() == Some(u.text.as_str())
+            && self.tl.last_prompt() == Some((&u.text, &u.attachments))
     }
 
     /// A new thread has its first message: show it, unless the user has moved on.
@@ -1515,12 +1527,21 @@ fn click_focus(
 }
 
 /// Send the prompt now, or queue it while a turn runs.
-fn prompt_request(busy: bool, thread_id: &ThreadId, text: &str) -> Request {
-    let (thread_id, text) = (thread_id.clone(), text.to_owned());
+fn prompt_request(busy: bool, thread_id: &ThreadId, u: &Unsent) -> Request {
+    let thread_id = thread_id.clone();
+    let (text, attachments) = (u.text.clone(), u.attachments.clone());
     if busy {
-        Request::QueuePrompt { thread_id, text }
+        Request::QueuePrompt {
+            thread_id,
+            text,
+            attachments,
+        }
     } else {
-        Request::SendPrompt { thread_id, text }
+        Request::SendPrompt {
+            thread_id,
+            text,
+            attachments,
+        }
     }
 }
 
@@ -2169,7 +2190,9 @@ mod tests {
     #[core::prelude::v1::test]
     fn prompt_queues_while_busy() {
         use bunshn_protocol::{Request, ThreadId};
-        let request = |busy| super::prompt_request(busy, &ThreadId("t".into()), "go");
+        let id = ThreadId("t".into());
+        let u = crate::unsent::message(id.clone(), ("go".into(), Vec::new()));
+        let request = |busy| super::prompt_request(busy, &id, &u);
         assert!(matches!(request(false), Request::SendPrompt { .. }));
         assert!(matches!(request(true), Request::QueuePrompt { .. }));
     }

@@ -1441,10 +1441,14 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let msgs: Vec<Value> = msgs
                 .iter()
                 .map(|m| {
-                    json!({
+                    let mut m_json = json!({
                         "role": match m.role { Role::User => "user", Role::Assistant => "assistant", Role::System => "note" },
                         "text": clip(&m.text, TEXT_MAX),
-                    })
+                    });
+                    if !m.attachments.is_empty() {
+                        m_json["attached"] = json!(crate::attach::names(&m.attachments));
+                    }
+                    m_json
                 })
                 .collect();
             Ok(json!({"thread": thread_json(t, &scope.me.id), "messages": msgs}))

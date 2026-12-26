@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -434,7 +434,36 @@ pub struct QueuedPrompt {
     /// Written by the user (`QueuePrompt`), not sent by an agent or automation. After a failed
     /// turn the queue waits while a user prompt is next; after an ok or interrupted one it runs.
     pub user: bool,
+    pub attachments: Vec<Attachment>,
 }
+
+/// A picture or file that goes with a message. Its bytes are sent once (`UploadAttachment`) and
+/// kept by the server; messages, queued prompts and unsent texts only name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    /// The file's name, without a folder.
+    pub name: String,
+    /// What the server took its bytes for: `image/png`, `application/pdf`, `text/plain`, ...,
+    /// else `application/octet-stream`.
+    pub media_type: String,
+    /// Bytes.
+    pub size: u64,
+}
+
+impl Attachment {
+    /// A picture that every client can draw and every harness with eyes takes.
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    }
+}
+
+/// Most bytes of one attachment (it has to fit in a frame), and most attachments of a message.
+pub const MAX_ATTACHMENT: usize = 10 << 20;
+pub const MAX_ATTACHMENTS: usize = 10;
 
 /// Text typed into a message box but not sent yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +474,8 @@ pub struct Unsent {
     /// What the thread will start with; `None` once it exists, unless it still gets a worktree
     /// with its first message, and when nothing is typed.
     pub setup: Option<ThreadSetup>,
+    #[serde(default)] // The server also keeps these as JSON, some from before this field.
+    pub attachments: Vec<Attachment>,
 }
 
 impl Unsent {
@@ -454,7 +485,13 @@ impl Unsent {
             to,
             text: String::new(),
             setup: None,
+            attachments: Vec::new(),
         }
+    }
+
+    /// Neither text nor attachments.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty()
     }
 }
 
@@ -614,6 +651,7 @@ pub struct Message {
     pub created_at: i64,
     /// Provider message id; matches `EphemeralEvent::TextDelta::message_id`. `None` for user messages.
     pub message_id: Option<String>,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,6 +754,8 @@ pub enum Request {
     SendPrompt {
         thread_id: ThreadId,
         text: String,
+        /// At most `MAX_ATTACHMENTS`. With any, `text` may be empty.
+        attachments: Vec<Attachment>,
     },
     GetMessages {
         thread_id: ThreadId,
@@ -1025,6 +1065,7 @@ pub enum Request {
     QueuePrompt {
         thread_id: ThreadId,
         text: String,
+        attachments: Vec<Attachment>,
     },
     /// Drop a queued prompt (`QueuedPrompt.id`). Responds `Ok`; `NotFound` once it was sent.
     CancelQueuedPrompt {
@@ -1244,6 +1285,26 @@ pub enum Request {
     SetProjectSteering {
         project_id: ProjectId,
         text: String,
+    },
+    // Attachments and file mentions.
+    /// Give the server a file of at most `MAX_ATTACHMENT` bytes, to name in `SendPrompt`,
+    /// `QueuePrompt`, `SetUnsent` or `StartThread`. One that nothing names is deleted after a day.
+    /// Responds `Attachment`.
+    UploadAttachment {
+        /// The file's name; the server drops folders and what a file name cannot have.
+        name: String,
+        data: Vec<u8>,
+    },
+    /// The bytes of an attachment. Responds `Image`, also for one that is no picture.
+    ReadAttachment {
+        id: String,
+    },
+    /// Files and folders of the workspace that a message box writes for, best match first, for
+    /// completing an `@` mention. Responds `Paths`.
+    FindFiles {
+        to: MessageTo,
+        query: String,
+        limit: u32,
     },
 }
 
@@ -1474,7 +1535,10 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::UploadAttachment { .. }
+            | Request::ReadAttachment { .. }
             | Request::ListClients => None,
+            Request::FindFiles { to, .. } => to.thread(),
         }
     }
 }
@@ -1553,7 +1617,7 @@ pub enum Response {
         pcm: Vec<i16>,
     },
     Clients(Vec<ClientInfo>),
-    /// The bytes of an image file.
+    /// The bytes of an image file, or of an attachment of any kind.
     Image(Vec<u8>),
     GitSettings(GitSettings),
     Forges(Vec<Forge>),
@@ -1582,6 +1646,9 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
+    Attachment(Attachment),
+    /// Relative to the workspace, `/` between folders and at the end of one.
+    Paths(Vec<String>),
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.
@@ -1713,6 +1780,7 @@ pub enum Event {
         text: String,
         /// Provider message id of the streamed text this replaces; `None` for user messages.
         message_id: Option<String>,
+        attachments: Vec<Attachment>,
     },
     TurnStarted {
         thread_id: ThreadId,

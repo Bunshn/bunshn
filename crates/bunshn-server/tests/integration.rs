@@ -189,6 +189,7 @@ async fn end_to_end() {
         req: Request::SendPrompt {
             thread_id: bunshn_protocol::ThreadId("nope".into()),
             text: "x".into(),
+            attachments: Vec::new(),
         },
     })
     .await
@@ -713,6 +714,7 @@ impl Rig {
             .call(Request::SendPrompt {
                 thread_id: self.thread.clone(),
                 text: text.into(),
+                attachments: Vec::new(),
             })
             .await;
         assert_eq!(r, Response::Ok);
@@ -1134,7 +1136,8 @@ async fn interrupt_turn() {
     assert!(
         rig.try_call(Request::SendPrompt {
             thread_id: rig.thread.clone(),
-            text: "x".into()
+            text: "x".into(),
+            attachments: Vec::new(),
         })
         .await
         .is_err()
@@ -1453,6 +1456,7 @@ async fn user_queue_runs_in_order_and_survives_restart() {
     let queue = |thread: &ThreadId, text: &str| Request::QueuePrompt {
         thread_id: thread.clone(),
         text: text.into(),
+        attachments: Vec::new(),
     };
     // The approval keeps the turn running while prompts queue up.
     rig.prompt("[allow]").await;
@@ -1558,6 +1562,7 @@ async fn user_queue_is_held_after_a_failed_turn() {
     let queue = |text: &str| Request::QueuePrompt {
         thread_id: thread.clone(),
         text: text.into(),
+        attachments: Vec::new(),
     };
     rig.prompt("[crash-after-approval]").await;
     let req = rig
@@ -1631,7 +1636,13 @@ async fn a_queued_clear_runs_in_order() {
     for text in ["/clear", "after [text]"] {
         let thread_id = rig.thread.clone();
         let text = text.into();
-        let r = rig.call(Request::QueuePrompt { thread_id, text }).await;
+        let r = rig
+            .call(Request::QueuePrompt {
+                thread_id,
+                text,
+                attachments: Vec::new(),
+            })
+            .await;
         assert_eq!(r, Response::Ok);
     }
     assert_eq!(cleared(&mut rig).await, 0);
@@ -1676,6 +1687,7 @@ async fn user_queue_runs_after_an_interrupt() {
         .call(Request::QueuePrompt {
             thread_id: thread_id.clone(),
             text: "after [text]".into(),
+            attachments: Vec::new(),
         })
         .await;
     assert_eq!(r, Response::Ok);
@@ -2677,6 +2689,7 @@ async fn a_message_does_not_wait_for_background_agents() {
     let queue = Request::QueuePrompt {
         thread_id: rig.thread.clone(),
         text: "[text]".into(),
+        attachments: Vec::new(),
     };
     rig.prompt("[agent late]").await;
     rig.wait_reply("DONE").await;
@@ -2791,6 +2804,7 @@ async fn real_claude_works_by_itself() {
         rig.call(Request::QueuePrompt {
             thread_id: rig.thread.clone(),
             text: "Reply with the word HELLO only.".into(),
+            attachments: Vec::new(),
         })
         .await;
         rig.wait_reply("HELLO").await;
@@ -6984,6 +6998,7 @@ async fn automations_auto_continue_and_needs_approval() {
         .call(Request::SendPrompt {
             thread_id: child.id.clone(),
             text: "child work [text]".into(),
+            attachments: Vec::new(),
         })
         .await;
     assert_eq!(r, Response::Ok);
@@ -7253,6 +7268,7 @@ async fn unsent_text_is_kept_and_shared() {
         to: to.clone(),
         text: text.into(),
         setup: None,
+        attachments: Vec::new(),
     };
     let project_id = rig.project.id.clone();
     let (thread, new) = (
@@ -7355,6 +7371,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             base: Some("no-such-branch".into()),
             ..setup()
         }),
+        attachments: Vec::new(),
     };
     rig.call(Request::SetUnsent(new.clone())).await;
     assert_eq!(next_unsent(&mut rx).await, new);
@@ -7403,6 +7420,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             effort: None,
             ..setup()
         }),
+        attachments: Vec::new(),
     };
     let (c, cw) = started(rig.call(Request::StartThread(sub)).await);
     assert_eq!(c.parent_id.as_ref(), Some(&t.id));
@@ -7420,6 +7438,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             worktree: false,
             ..setup()
         }),
+        attachments: Vec::new(),
     };
     let (f, fw) = started(rig.call(Request::StartThread(fork)).await);
     assert_eq!(f.origin, Some(bunshn_protocol::ThreadOrigin::Fork));
@@ -7430,6 +7449,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
         to: MessageTo::Thread(rig.thread.clone()),
         text: "[text]".into(),
         setup: Some(setup()),
+        attachments: Vec::new(),
     };
     let (d, _) = started(rig.call(Request::StartThread(first.clone())).await);
     assert_eq!((d.model, d.effort), (None, None));
@@ -7451,13 +7471,19 @@ async fn a_sent_text_is_no_longer_unsent() {
         to: to.clone(),
         text: text.into(),
         setup: None,
+        attachments: Vec::new(),
     };
     let text = "[text]".to_owned();
     let send = Request::SendPrompt {
         thread_id: thread_id.clone(),
         text: text.clone(),
+        attachments: Vec::new(),
     };
-    let queue = Request::QueuePrompt { thread_id, text };
+    let queue = Request::QueuePrompt {
+        thread_id,
+        text,
+        attachments: Vec::new(),
+    };
     for req in [send.clone(), queue] {
         rig.events.clear();
         let u = typed(" [text]\n");
@@ -7693,6 +7719,7 @@ async fn a_thread_with_no_project_has_a_folder_of_its_own() {
             worktree: true,
             base: None,
         }),
+        attachments: Vec::new(),
     });
     let refused = rig.try_call(start).await.unwrap_err();
     assert!(refused.message.contains("not a git repository"));
@@ -8330,6 +8357,7 @@ async fn session_controls(mut rig: Rig, log: &str, compacted: &str, fresh: &str)
     let compact = Request::SendPrompt {
         thread_id: thread_id.clone(),
         text: "/compact".into(),
+        attachments: Vec::new(),
     };
     assert!(rig.try_call(compact).await.is_err());
 
@@ -8373,6 +8401,7 @@ async fn session_controls(mut rig: Rig, log: &str, compacted: &str, fresh: &str)
     rig.call(Request::SendPrompt {
         thread_id: thread_id.clone(),
         text: "/clear".into(),
+        attachments: Vec::new(),
     })
     .await;
     let tl = rig.timeline().await;
@@ -8422,6 +8451,7 @@ async fn grok_does_not_compact() {
     let compact = Request::SendPrompt {
         thread_id: rig.thread.clone(),
         text: "/compact".into(),
+        attachments: Vec::new(),
     };
     assert!(rig.try_call(compact).await.is_err());
     server.shutdown().await;
@@ -9373,6 +9403,7 @@ async fn send(rig: &mut Rig, thread: &ThreadId, text: &str) {
     rig.call(Request::SendPrompt {
         thread_id: thread.clone(),
         text: text.into(),
+        attachments: Vec::new(),
     })
     .await;
 }
@@ -9525,5 +9556,276 @@ async fn a_refused_report_is_noted() {
                 && text.contains(&child.0) && text.contains("not delivered: 25 automatic"))
     })
     .await;
+    server.shutdown().await;
+}
+
+// ---- Attachments ----
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really a picture";
+
+impl Rig {
+    async fn upload(&mut self, name: &str, data: &[u8]) -> bunshn_protocol::Attachment {
+        let r = self
+            .call(Request::UploadAttachment {
+                name: name.into(),
+                data: data.to_vec(),
+            })
+            .await;
+        let Response::Attachment(a) = r else {
+            panic!("expected attachment, got {r:?}")
+        };
+        a
+    }
+
+    async fn send(&mut self, text: &str, attachments: &[bunshn_protocol::Attachment]) {
+        self.events.clear();
+        let r = self
+            .call(Request::SendPrompt {
+                thread_id: self.thread.clone(),
+                text: text.into(),
+                attachments: attachments.to_vec(),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+
+    /// The attachments of each message from the user, oldest first.
+    async fn attached(&mut self) -> Vec<Vec<bunshn_protocol::Attachment>> {
+        let tl = self.timeline().await;
+        let mine = tl.messages.into_iter().filter(|m| m.role == Role::User);
+        mine.map(|m| m.attachments).collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_are_checked_and_read_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    // A name never leaves its folder, and the bytes decide what a picture is.
+    let a = rig.upload("../../evil\\shot.txt", PNG).await;
+    assert_eq!(
+        (a.name.as_str(), a.media_type.as_str()),
+        ("shot.txt", "image/png")
+    );
+    assert_eq!(a.size, PNG.len() as u64);
+    let r = rig.call(Request::ReadAttachment { id: a.id.clone() }).await;
+    assert!(matches!(r, Response::Image(data) if data == PNG));
+
+    let upload = |size: usize| Request::UploadAttachment {
+        name: "big.bin".into(),
+        data: vec![1; size],
+    };
+    let big = rig
+        .try_call(upload(bunshn_protocol::MAX_ATTACHMENT + 1))
+        .await;
+    assert!(big.unwrap_err().message.contains("10 MB"));
+    rig.call(upload(bunshn_protocol::MAX_ATTACHMENT)).await;
+
+    let send = |attachments| Request::SendPrompt {
+        thread_id: ThreadId(String::new()),
+        text: "[text]".into(),
+        attachments,
+    };
+    let to = rig.thread.clone();
+    let mut tries = vec![send(vec![a.clone(); 11])];
+    let mut unknown = a.clone();
+    unknown.id = "../bunshn.db".into();
+    tries.push(send(vec![unknown]));
+    for mut req in tries {
+        if let Request::SendPrompt { thread_id, .. } = &mut req {
+            *thread_id = to.clone();
+        }
+        assert!(rig.try_call(req).await.is_err());
+    }
+    let mut command = send(vec![a]);
+    if let Request::SendPrompt {
+        thread_id, text, ..
+    } = &mut command
+    {
+        (*thread_id, *text) = (to, "/compact".into());
+    }
+    assert!(rig.try_call(command).await.is_err());
+    assert!(rig.attached().await.is_empty());
+    server.shutdown().await;
+}
+
+/// Each harness gets a picture its own way, and always the path of its copy of each file.
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_reach_each_harness() {
+    let base64 = "iVBORw0KGgpub3QgcmVhbGx5IGEgcGljdHVyZQ==";
+    for case in ["claude", "codex", "grok", "acp", "blind", "http"] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        if case == "blind" {
+            std::fs::write(dir.join("no-pictures"), "").unwrap();
+        }
+        let server = match case {
+            "http" => start_http(&data).await,
+            _ => start_fake(&data).await,
+        };
+        let mut rig = match case {
+            "claude" => Rig::new(server.pairing(), &dir).await,
+            "codex" => provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await,
+            "grok" => provider_rig(server.pairing(), &dir, Provider::Grok, "grok-4.7").await,
+            _ => opencode_rig(server.pairing(), &dir).await,
+        };
+        let list = [
+            rig.upload("my shot.png", PNG).await,
+            rig.upload("notes.txt", b"hello").await,
+        ];
+        rig.send("look [text]", &list).await;
+        rig.wait_idle_after_turn().await;
+        let log = match case {
+            "claude" => rig.fake_log(),
+            "codex" => rig.codex_log(),
+            "http" => http_log(&rig),
+            _ => rig.acp_log(),
+        };
+        let native = match case {
+            "codex" => log.contains("localImage"),
+            "http" => log.contains("file:///") && log.contains("my%20shot.png"),
+            _ => log.contains(base64),
+        };
+        assert_eq!(native, case != "blind", "{case}: {log}");
+        assert!(log.contains("The user attached:"), "{case}: {log}");
+        for a in &list {
+            let copy = data.join("files").join(&rig.thread.0);
+            let copy = copy.join(&a.id[a.id.len() - 8..]).join(&a.name);
+            assert!(copy.is_file(), "{case}: {}", copy.display());
+            assert!(log.contains(&a.name), "{case}: {log}");
+        }
+        let blind = rig.events.iter().any(|(_, e)| matches!(e, Event::MessageAppended { role: Role::System, text, .. } if text.contains("takes no pictures")));
+        assert_eq!(blind, case == "blind", "{case}");
+        // The user sees what they wrote, not the note for the agent.
+        let shown = rig.timeline().await;
+        let mine = shown.messages.iter().find(|m| m.role == Role::User);
+        let mine = mine.unwrap();
+        assert_eq!(
+            (mine.text.as_str(), &mine.attachments[..]),
+            ("look [text]", &list[..])
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_survive_queue_fork_and_restart() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (one, two) = (
+        rig.upload("one.png", PNG).await,
+        rig.upload("two.txt", b"two").await,
+    );
+    rig.send("[allow]", std::slice::from_ref(&one)).await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    // Queued with files alone, no words.
+    let r = rig
+        .call(Request::QueuePrompt {
+            thread_id: rig.thread.clone(),
+            text: String::new(),
+            attachments: vec![two.clone()],
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(
+        |e| matches!(e, Event::QueueChanged { prompts, .. } if prompts.len() == 1 && prompts[0].attachments == [two.clone()]),
+    )
+    .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.wait_event(
+        |e| matches!(e, Event::MessageAppended { role: Role::User, attachments, .. } if *attachments == [two.clone()]),
+    )
+    .await;
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
+        .await;
+    assert_eq!(rig.attached().await, [vec![one.clone()], vec![two.clone()]]);
+
+    // A fork's agent gets its own copies of what the conversation names.
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: rig.thread.clone(),
+            before_user_message: None,
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let parent = std::mem::replace(&mut rig.thread, fork.id.clone());
+    rig.prompt("next [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let seeded = log.split("user: ").find(|p| p.contains("next [text]"));
+    let seeded = seeded.expect("fork prompt");
+    assert!(
+        seeded.contains("one.png") && seeded.contains("two.txt"),
+        "{seeded}"
+    );
+    let copies = |thread: &ThreadId| data.join("files").join(&thread.0);
+    assert_eq!(std::fs::read_dir(copies(&fork.id)).unwrap().count(), 2);
+    server.shutdown().await;
+
+    // Shown again after a restart, page by page too.
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, parent.clone()).await;
+    assert_eq!(rig.attached().await, [vec![one.clone()], vec![two]]);
+    let read = Request::ReadAttachment { id: one.id.clone() };
+    rig.call(read.clone()).await;
+
+    // The bytes go with the last thread that shows them.
+    rig.call(Request::DeleteThread {
+        thread_id: fork.id.clone(),
+    })
+    .await;
+    assert!(!copies(&fork.id).exists());
+    rig.call(read).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_keeps_its_attachments_and_files_are_found() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+    std::fs::write(dir.join("src/ui/composer.rs"), "").unwrap();
+    std::fs::write(dir.join("readme.md"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let a = rig.upload("one.png", PNG).await;
+    let to = MessageTo::Thread(rig.thread.clone());
+    let draft = Unsent {
+        attachments: vec![a.clone()],
+        ..Unsent::nothing(to.clone())
+    };
+    rig.call(Request::SetUnsent(draft)).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    let kept = w.unsent;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].attachments, [a]);
+
+    for (to, query, first) in [
+        (to.clone(), "composer", "src/ui/composer.rs"),
+        (to, "READ", "readme.md"),
+        (
+            MessageTo::New(rig.project.id.clone()),
+            "src/ui/c",
+            "src/ui/composer.rs",
+        ),
+    ] {
+        let r = rig
+            .call(Request::FindFiles {
+                to,
+                query: query.into(),
+                limit: 20,
+            })
+            .await;
+        let Response::Paths(paths) = r else {
+            panic!("expected paths, got {r:?}")
+        };
+        assert_eq!(paths.first().map(String::as_str), Some(first), "{query}");
+    }
     server.shutdown().await;
 }

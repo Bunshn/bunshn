@@ -65,7 +65,8 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Claude / OpenCode / Grok: the picker's **Agent** row lists the harness's agents (OpenCode also a **Subagent** row of `@name`s) and switching works.
 - [ ] **Thinking row**: with a reasoning model, a collapsed "Thinking… Ns" row appears and becomes "Thought for Ns"; a click opens the text. It does not animate, and it is gone after a reload.
 - [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
-- [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes.
+- [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes. `@` lists files of the workspace too; picking a folder goes on inside it.
+- [ ] Attachments: paste a screenshot, drop a file, pick one with **+**: thumbnails and chips with an x. Send: they show on the message, also after a restart, and the agent can say what is in the picture. A file over 10 MB is refused with a message.
 - [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its side panel and its own page.
 - [ ] Type in a thread, in New thread and in a sub-thread's side panel, and quit right after the last key: all three texts are back at the next start.
 - [ ] New thread with New worktree in a folder that is not a git repository: an error, no thread is left, and the text and choices are back in the box.

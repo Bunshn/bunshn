@@ -21,6 +21,8 @@ use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator as _};
 
 /// Files listed per workspace, at most.
 const MAX_FILES: usize = 20_000;
+/// The same for finding files by name.
+const MAX_PATHS: usize = 100_000;
 /// Larger files are skipped (generated or vendored, usually).
 const MAX_SIZE: u64 = 512 * 1024;
 const SIGNATURE_MAX: usize = 160;
@@ -158,6 +160,8 @@ struct Workspace {
     files: HashMap<String, Entry>,
     /// The last listing and when it was taken.
     listed: Option<(Instant, Vec<String>)>,
+    /// The same with every file, and every folder that holds one (`/` at its end).
+    paths: Option<(Instant, Arc<Vec<String>>)>,
 }
 
 fn kind_of(capture: &str) -> &'static str {
@@ -274,7 +278,10 @@ fn nesting(node: tree_sitter::Node) -> u32 {
 }
 
 /// Workspace files: git's view (tracked plus untracked, ignores applied), or a plain walk.
-fn list_files(root: &Path) -> Vec<String> {
+/// `source`: only those of a language the map knows.
+fn list_files(root: &Path, source: bool) -> Vec<String> {
+    let max = if source { MAX_FILES } else { MAX_PATHS };
+    let keep = |p: &str| !source || Lang::of(p).is_some();
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C")
         .arg(root)
@@ -302,8 +309,8 @@ fn list_files(root: &Path) -> Vec<String> {
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
             .map(|p| String::from_utf8_lossy(p).into_owned())
-            .filter(|p| Lang::of(p).is_some())
-            .take(MAX_FILES)
+            .filter(|p| keep(p))
+            .take(max)
             .collect();
     }
     let mut out = Vec::new();
@@ -330,9 +337,9 @@ fn list_files(root: &Path) -> Vec<String> {
                 }
             } else if ft.is_file() {
                 let p = rel.join(&name).to_string_lossy().replace('\\', "/");
-                if Lang::of(&p).is_some() {
+                if keep(&p) {
                     out.push(p);
-                    if out.len() >= MAX_FILES {
+                    if out.len() >= max {
                         return out;
                     }
                 }
@@ -340,6 +347,57 @@ fn list_files(root: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+fn with_folders(mut files: Vec<String>) -> Vec<String> {
+    let mut folders = std::collections::BTreeSet::new();
+    for f in &files {
+        for (i, _) in f.match_indices('/').collect::<Vec<_>>().into_iter().rev() {
+            if !folders.insert(f[..=i].to_owned()) {
+                break; // Its parents are there too.
+            }
+        }
+    }
+    files.extend(folders);
+    files
+}
+
+/// Where `query` fits best: at the start of the name, in it, anywhere in the path, or only its
+/// letters in that order. Among equals the shortest path.
+fn best_paths(paths: &[String], query: &str, limit: usize) -> Vec<String> {
+    let query = query.to_lowercase().replace('\\', "/");
+    let rank = |p: &str| {
+        let p = p.to_lowercase();
+        let name = p.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+        let mut left = p.chars();
+        if p[name..].starts_with(&query) || p.starts_with(&query) {
+            Some(0)
+        } else if p[name..].contains(&query) {
+            Some(1)
+        } else if p.contains(&query) {
+            Some(2)
+        } else {
+            query.chars().all(|c| left.any(|l| l == c)).then_some(3)
+        }
+    };
+    let depth = |p: &str| p.trim_end_matches('/').matches('/').count();
+    let mut hits: Vec<_> = paths
+        .iter()
+        .filter_map(|p| {
+            Some((
+                rank(p)?,
+                depth(p) * usize::from(query.is_empty()),
+                p.len(),
+                p,
+            ))
+        })
+        .collect();
+    if hits.len() > limit && limit > 0 {
+        hits.select_nth_unstable(limit - 1);
+    }
+    hits.truncate(limit);
+    hits.sort_unstable();
+    hits.into_iter().map(|(.., p)| p.clone()).collect()
 }
 
 pub struct CodeIndex {
@@ -363,22 +421,41 @@ impl CodeIndex {
         lock(&self.spaces).retain(|_, (used, _)| used.elapsed() < idle);
     }
 
+    fn space(&self, root: &Path) -> Arc<Mutex<Workspace>> {
+        let mut spaces = lock(&self.spaces);
+        let now = Instant::now();
+        let (used, ws) = spaces
+            .entry(root.to_path_buf())
+            .or_insert_with(|| (now, Arc::default()));
+        *used = now;
+        ws.clone()
+    }
+
+    /// The files and folders in `root` whose path fits `query`, best first. Blocking.
+    pub fn find_files(&self, root: &Path, query: &str, limit: usize) -> Vec<String> {
+        let ws = self.space(root);
+        let paths = {
+            let mut ws = lock(&ws);
+            match &ws.paths {
+                Some((at, paths)) if at.elapsed() < LIST_TTL => paths.clone(),
+                _ => {
+                    let paths = Arc::new(with_folders(list_files(root, false)));
+                    ws.paths = Some((Instant::now(), paths.clone()));
+                    paths
+                }
+            }
+        };
+        best_paths(&paths, query, limit)
+    }
+
     /// Re-list `root`, re-parse what changed, and return every file's symbols. Blocking.
     fn refresh(&self, root: &Path) -> Snapshot {
-        let ws = {
-            let mut spaces = lock(&self.spaces);
-            let now = Instant::now();
-            let (used, ws) = spaces
-                .entry(root.to_path_buf())
-                .or_insert_with(|| (now, Arc::default()));
-            *used = now;
-            ws.clone()
-        };
+        let ws = self.space(root);
         let mut ws = lock(&ws);
         let files = match &ws.listed {
             Some((at, files)) if at.elapsed() < LIST_TTL => files.clone(),
             _ => {
-                let files = list_files(root);
+                let files = list_files(root, true);
                 ws.listed = Some((Instant::now(), files.clone()));
                 files
             }
@@ -743,6 +820,27 @@ mod tests {
         assert_eq!(lock(&idx.spaces).len(), 1);
         idx.drop_unused(Duration::ZERO);
         assert!(lock(&idx.spaces).is_empty());
+    }
+
+    #[test]
+    fn files_are_found_by_name_path_or_letters() {
+        let files = [
+            "README.md",
+            "src/main.rs",
+            "src/ui/main_menu.rs",
+            "docs/domain.md",
+        ];
+        let paths = with_folders(files.map(str::to_owned).to_vec());
+        let find = |q| best_paths(&paths, q, 3);
+        assert_eq!(
+            find("main"),
+            ["src/main.rs", "src/ui/main_menu.rs", "docs/domain.md"]
+        );
+        assert_eq!(find("SRC/"), ["src/", "src/ui/", "src/main.rs"]);
+        assert_eq!(find("ui/ma"), ["src/ui/main_menu.rs"]);
+        assert_eq!(find("srmn"), ["src/main.rs", "src/ui/main_menu.rs"]);
+        assert_eq!(find(""), ["src/", "docs/", "README.md"]);
+        assert!(find("nothing").is_empty());
     }
 
     #[test]

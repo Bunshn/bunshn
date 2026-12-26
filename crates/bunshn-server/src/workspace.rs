@@ -10,8 +10,9 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MessageTo, PrState, ProtoError,
-    Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace,
+    Attachment, ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MessageTo, PrState,
+    ProtoError, Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
+    Workspace,
 };
 
 use crate::{
@@ -425,7 +426,12 @@ impl Core {
         let setup = u
             .setup
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
-        let title = crate::store::title_from(&u.text);
+        let attachments = lock(&self.store).attached(&u.attachments)?;
+        let title = if u.text.trim().is_empty() {
+            crate::store::title_from(&crate::attach::names(&attachments))
+        } else {
+            crate::store::title_from(&u.text)
+        };
         let made = |req| match lock(&self.store).handle(req)? {
             Response::Thread(t) => Ok(t.id),
             _ => Err(internal("no thread was made")),
@@ -460,7 +466,10 @@ impl Core {
                 (made(req)?, true)
             }
         };
-        if let Err(e) = self.first_turn(&id, new, setup, u.text.clone()).await {
+        if let Err(e) = self
+            .first_turn(&id, new, setup, u.text.clone(), attachments.clone())
+            .await
+        {
             if new {
                 let doomed = lock(&self.store).doom_thread(&id)?;
                 self.delete(doomed).await?;
@@ -468,7 +477,7 @@ impl Core {
             return Err(e);
         }
         let store = lock(&self.store);
-        store.sent(u.to, &u.text);
+        store.sent(u.to, &u.text, &attachments);
         Ok(Response::Thread(store.ctx(&id)?.thread))
     }
 
@@ -479,6 +488,7 @@ impl Core {
         new: bool,
         setup: ThreadSetup,
         text: String,
+        attachments: Vec<Attachment>,
     ) -> Result<(), ProtoError> {
         let t = lock(&self.store).ctx(id)?.thread;
         let thread_id = t.id;
@@ -520,7 +530,11 @@ impl Core {
         } else if new {
             self.refresh_branch(thread_id.clone()).await;
         }
-        steps.push(Request::SendPrompt { thread_id, text });
+        steps.push(Request::SendPrompt {
+            thread_id,
+            text,
+            attachments,
+        });
         for req in steps {
             Box::pin(self.handle(req)).await?;
         }

@@ -88,9 +88,13 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 - `requestUserInput`, `turn/plan/updated` and the reasoning deltas are handled but were not seen from a real Codex.
 - Real run before deferral: in `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
 
+## Attachments
+
+Pictures (PNG, JPEG, GIF, WebP) go into `turn/start.input` as `{"type": "localImage", "path"}` (0.180.0, checked with `gpt-6-luna`), after the text. Every attached file also has its path in the text.
+
 ## Not used
 
-`turn/steer`, `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.
+`turn/steer`, `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`.
 
 ## One-shot calls
 

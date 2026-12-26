@@ -77,6 +77,10 @@ Allow once → `once`, Always → `always`, Deny → `reject`. **`always` lasts:
 
 Questions: none (OpenCode has no question request here).
 
+## Attachments
+
+Pictures go into `files: [{uri, name}]` of `/prompt` and `/command` (schema of 2.6.7), where `uri` is the `file:///` URL of the agent's copy; OpenCode reads it itself. Every attached file also has its path in the text. Tested against the fake server only.
+
 ## Interrupt
 
 `POST /api/session/{id}/interrupt` (given up after 5 s). A kill timer starts first: if the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the server and the turn ends as interrupted. An interrupt while the server is still starting ends the turn before the prompt is sent.

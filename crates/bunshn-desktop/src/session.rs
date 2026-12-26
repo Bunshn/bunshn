@@ -50,7 +50,14 @@ pub fn can_compact(p: Provider) -> bool {
 impl BunshnApp {
     pub(crate) fn compact(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let text = COMPACT.to_owned();
-        self.fire(Request::SendPrompt { thread_id, text }, cx);
+        self.fire(
+            Request::SendPrompt {
+                thread_id,
+                text,
+                attachments: Vec::new(),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn clear_context(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {

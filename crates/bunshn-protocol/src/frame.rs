@@ -129,6 +129,7 @@ mod tests {
             req: Request::SendPrompt {
                 thread_id: ThreadId("t1".into()),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
         }
     }
@@ -170,6 +171,7 @@ mod tests {
                 text: "hi".into(),
                 created_at: 5,
                 message_id: Some("m".into()),
+                attachments: Vec::new(),
             }])),
         };
         assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);

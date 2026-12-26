@@ -129,6 +129,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 role: Role::User,
                 at,
                 text,
+                attachments,
                 ..
             } => {
                 let n = if users_before == 0 {
@@ -137,7 +138,12 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                     users += 1;
                     users
                 };
-                out.push(turn(n, *at, ix, text.lines().next().unwrap_or_default()));
+                out.push(turn(
+                    n,
+                    *at,
+                    ix,
+                    crate::attach::first_line(text, attachments),
+                ));
             }
             Item::Msg { at, .. } => {
                 if let Some(t) = out.last_mut() {
@@ -1177,6 +1183,7 @@ mod tests {
         Item::Msg {
             role,
             text: String::new(),
+            attachments: Vec::new(),
             at,
             prepared: Default::default(),
             key: 0,

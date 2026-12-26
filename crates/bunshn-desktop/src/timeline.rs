@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, PlanEntry, Question, Role, Timeline,
-    TurnInfo,
+    ApprovalDecision, ApprovalId, Attachment, CONTEXT_CLEARED, Event, PlanEntry, Question, Role,
+    Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -123,6 +123,7 @@ pub enum Item {
     Msg {
         role: Role,
         text: String,
+        attachments: Vec<Attachment>,
         at: i64,
         prepared: MessageCache,
         /// Unique for the app's life (see [`Item::key`]).
@@ -139,10 +140,19 @@ impl Item {
         Self::Msg {
             role,
             text,
+            attachments: Vec::new(),
             at,
             prepared: MessageCache::default(),
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// The message with these attachments.
+    pub fn with(mut self, list: Vec<Attachment>) -> Self {
+        if let Self::Msg { attachments, .. } = &mut self {
+            *attachments = list;
+        }
+        self
     }
 
     /// The item's identity, which survives older pages being put in front of it.
@@ -613,8 +623,8 @@ impl TimelineState {
         }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
-            st.items
-                .push(Item::message(m.role, m.text.clone(), m.created_at));
+            let item = Item::message(m.role, m.text.clone(), m.created_at);
+            st.items.push(item.with(m.attachments.clone()));
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -696,13 +706,14 @@ impl TimelineState {
     }
 
     /// The latest loaded user prompt (what a failed turn ran).
-    pub fn last_prompt(&self) -> Option<&str> {
+    pub fn last_prompt(&self) -> Option<(&String, &Vec<Attachment>)> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Msg {
                 role: Role::User,
                 text,
+                attachments,
                 ..
-            } => Some(text.as_str()),
+            } => Some((text, attachments)),
             _ => None,
         })
     }
@@ -764,6 +775,7 @@ impl TimelineState {
                 role,
                 text,
                 message_id,
+                attachments,
                 ..
             } => {
                 if self
@@ -777,7 +789,8 @@ impl TimelineState {
                         self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
                     }
                 }
-                self.items.push(Item::message(role, text, now_ms()));
+                let item = Item::message(role, text, now_ms());
+                self.items.push(item.with(attachments));
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -1286,8 +1299,14 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::User(a, n) => match items.get(a.ix) {
-                Some(Item::Msg { text, at, .. }) => {
-                    self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx)
+                Some(Item::Msg {
+                    text,
+                    attachments,
+                    at,
+                    ..
+                }) => {
+                    let words = (text.as_str(), &attachments[..]);
+                    self.render_user_msg(a.ix, n as u32, words, *at, self.turns.get(n), cx)
                 }
                 _ => div().into_any_element(),
             },
@@ -1495,8 +1514,9 @@ impl BunshnApp {
             .tl
             .last_prompt()
             .filter(|_| self.idle() && self.connected())
-            .map(|p| {
-                let (retry, edit) = (p.to_owned(), p.to_owned());
+            .map(|(text, attachments)| {
+                let retry = (text.clone(), attachments.clone());
+                let edit = retry.clone();
                 [
                     Button::new("turn-retry")
                         .ghost()
@@ -1664,6 +1684,7 @@ mod tests {
             text: format!("m{id}"),
             created_at: 0,
             message_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1727,6 +1748,7 @@ mod tests {
             role: Role::Assistant,
             text: "hello".into(),
             message_id: Some("m1".into()),
+            attachments: Vec::new(),
         });
         assert!(st.live.is_none());
         assert_eq!(st.items.len(), 1);
@@ -1744,6 +1766,7 @@ mod tests {
             role: Role::Assistant,
             text: "hi".into(),
             message_id: Some("m1".into()),
+            attachments: Vec::new(),
         });
         st.reasoning("c");
         let rows: Vec<_> = st

@@ -167,6 +167,7 @@ fn main() -> Result<()> {
             Request::SendPrompt {
                 thread_id: thread_id.clone(),
                 text: prompt,
+                attachments: Vec::new(),
             },
         )
         .await?;

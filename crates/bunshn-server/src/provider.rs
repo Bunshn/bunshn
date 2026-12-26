@@ -61,6 +61,7 @@ pub fn note(thread_id: &ThreadId, text: &str) -> Event {
         role: Role::System,
         text: text.to_owned(),
         message_id: None,
+        attachments: Vec::new(),
     }
 }
 

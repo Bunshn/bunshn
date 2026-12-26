@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod attach;
 mod automation;
 mod checkpoint;
 mod claude;
@@ -51,9 +52,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close, encode,
-    read_frame, read_frame_within, write_frame,
+    ALPN, Attachment, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION,
+    Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close,
+    encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -73,6 +74,16 @@ use tokio::time::timeout_at;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HELLO: u32 = 4096;
 const MAX_STRANGERS: usize = 64;
+
+/// What a user asks of Bunshn or the harness itself (`/clear`, `/compact`, `/mcp`) reaches no
+/// model, so what is attached to it would be lost.
+fn command_alone(text: &str, attachments: &[Attachment]) -> Result<(), ProtoError> {
+    let alone = provider::is_compact(text) || commands::is_clear(text) || text.trim() == "/mcp";
+    if alone && !attachments.is_empty() {
+        return Err(bad(format!("{} takes no attachments", text.trim())));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -181,7 +192,9 @@ impl Core {
         &self,
         thread_id: bunshn_protocol::ThreadId,
         text: String,
+        attachments: Vec<Attachment>,
     ) -> Result<(), ProtoError> {
+        command_alone(&text, &attachments)?;
         // It is for the harness, not the model: nothing may stand before it, and what the next
         // prompt has to tell the agent waits for that one.
         let compact = provider::is_compact(&text);
@@ -199,10 +212,15 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (ctx, turn_id) = if compact {
+        let files = if attachments.is_empty() {
+            PathBuf::new()
+        } else {
+            self.place_files(&thread_id, &attachments).await?
+        };
+        let (mut ctx, turn_id) = if compact {
             lock(&self.store).begin_own_turn(&thread_id, &text)?
         } else {
-            lock(&self.store).begin_turn(&thread_id, &text)?
+            lock(&self.store).begin_turn(&thread_id, &text, &attachments)?
         };
         self.snapshot_before(&ctx, &turn_id).await;
         // A harness runs a slash command or skill only when the prompt starts with it.
@@ -229,6 +247,14 @@ impl Core {
             }
             before + &text
         };
+        // Last, as a slash command must come first.
+        let text = if attachments.is_empty() {
+            text
+        } else {
+            ctx.pictures = attach::pictures(&files, &attachments);
+            let note = attach::note(&files, &attachments);
+            format!("{text}\n\n{note}").trim_start().to_owned()
+        };
         match ctx.thread.provider {
             Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
             Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
@@ -236,6 +262,25 @@ impl Core {
             Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
         }
         Ok(())
+    }
+
+    /// Give the thread's agent its copies of `list`. Returns the folder they are in.
+    async fn place_files(
+        &self,
+        thread_id: &ThreadId,
+        list: &[Attachment],
+    ) -> Result<PathBuf, ProtoError> {
+        let (data, files) = {
+            let store = lock(&self.store);
+            (store.data_dir().to_path_buf(), store.ctx(thread_id)?.files)
+        };
+        let list = list.to_vec();
+        tokio::task::spawn_blocking(move || {
+            attach::place(&data, &files, &list)?;
+            Ok(files)
+        })
+        .await
+        .map_err(internal)?
     }
 
     /// `/clear`: end the thread's agent and forget its session. No turn: the next prompt starts
@@ -255,11 +300,19 @@ impl Core {
 
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
-            Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
-                if text.trim() == "/mcp" =>
-            {
+            Request::SendPrompt {
+                thread_id,
+                text,
+                attachments,
+            }
+            | Request::QueuePrompt {
+                thread_id,
+                text,
+                attachments,
+            } if text.trim() == "/mcp" => {
+                command_alone(&text, &attachments)?;
                 self.restart_agent(&thread_id).await?;
-                lock(&self.store).sent(MessageTo::Thread(thread_id), &text);
+                lock(&self.store).sent(MessageTo::Thread(thread_id), &text, &[]);
                 Ok(Response::Ok)
             }
             Request::ClearContext { thread_id } => {
@@ -278,21 +331,56 @@ impl Core {
             Request::ListToolServers { thread_id, start } => {
                 self.tool_servers(&thread_id, start).await
             }
-            Request::SendPrompt { thread_id, text } => {
+            Request::SendPrompt {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                let attachments = lock(&self.store).attached(&attachments)?;
                 if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
                     eprintln!("automation: resetting the budget: {}", e.message);
                 }
                 let cleared = commands::is_clear(&text);
-                self.send_prompt(thread_id.clone(), text).await?;
+                self.send_prompt(thread_id.clone(), text, attachments)
+                    .await?;
                 // No turn will end to send what was held.
                 if cleared {
                     self.send_queued(&thread_id).await;
                 }
                 Ok(Response::Ok)
             }
-            Request::QueuePrompt { thread_id, text } => {
-                self.queue_user_prompt(&thread_id, text).await?;
+            Request::QueuePrompt {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                command_alone(&text, &attachments)?;
+                let attachments = lock(&self.store).attached(&attachments)?;
+                self.queue_user_prompt(&thread_id, text, attachments)
+                    .await?;
                 Ok(Response::Ok)
+            }
+            Request::UploadAttachment { name, data } => {
+                self.blocking(move |store, _| lock(store).upload(&name, &data))
+                    .await
+            }
+            Request::ReadAttachment { id } => {
+                self.blocking(move |store, _| {
+                    let path = lock(store).attachment_path(&id)?;
+                    std::fs::read(path).map(Response::Image).map_err(internal)
+                })
+                .await
+            }
+            Request::FindFiles { to, query, limit } => {
+                let Some(root) = lock(&self.store).workspace_of(&to)? else {
+                    return Ok(Response::Paths(Vec::new()));
+                };
+                let code = self.code.clone();
+                let limit = limit.min(200) as usize;
+                tokio::task::spawn_blocking(move || code.find_files(&root, &query, limit))
+                    .await
+                    .map(Response::Paths)
+                    .map_err(internal)
             }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
@@ -398,7 +486,7 @@ impl Core {
                         .await?
                 };
                 if let Some((thread_id, text)) = left {
-                    self.queue_user_prompt(&thread_id, text).await?;
+                    self.queue_user_prompt(&thread_id, text, Vec::new()).await?;
                 }
                 Ok(Response::Ok)
             }
@@ -422,7 +510,7 @@ impl Core {
                     if let Some((thread_id, text)) =
                         self.codex.answer_question(&approval_id, answers).await?
                     {
-                        self.send_prompt(thread_id, text).await?;
+                        self.send_prompt(thread_id, text, Vec::new()).await?;
                     }
                 } else {
                     self.claude.answer_question(&approval_id, answers)?;
@@ -842,6 +930,12 @@ impl Core {
             lock(&store).delete_rows(&doomed)?;
             for id in &doomed.ids {
                 let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
+                let files = attach::thread_files(&data_dir, id);
+                if files.is_dir()
+                    && let Err(e) = std::fs::remove_dir_all(&files)
+                {
+                    eprintln!("delete: left {} on disk: {e}", files.display());
+                }
             }
             let forgot = match &doomed.project {
                 Some(p) => {
@@ -1518,6 +1612,9 @@ fn lane(req: &Request) -> Lane {
         | Request::CodeOutline { .. }
         | Request::CodeSearch { .. }
         | Request::CodeMap { .. }
+        | Request::UploadAttachment { .. }
+        | Request::ReadAttachment { .. }
+        | Request::FindFiles { .. }
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }

@@ -354,7 +354,7 @@ fn language(path: &str) -> String {
     }
 }
 
-fn size_label(n: u64) -> String {
+pub(crate) fn size_label(n: u64) -> String {
     match n {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.),

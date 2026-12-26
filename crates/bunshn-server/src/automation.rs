@@ -13,8 +13,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Trigger, TurnId,
+    Attachment, Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread,
+    ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -141,14 +141,17 @@ impl Core {
             st.ctx(thread)?.thread.status == ThreadStatus::Idle && !st.has_queued(thread)
         };
         if idle {
-            match self.send_prompt(thread.clone(), text.clone()).await {
+            match self
+                .send_prompt(thread.clone(), text.clone(), Vec::new())
+                .await
+            {
                 Ok(()) => return Ok(true),
                 // Raced with another turn starting: queue it.
                 Err(e) if e.code == ErrorCode::BadRequest => {}
                 Err(e) => return Err(e),
             }
         }
-        lock(&self.store).queue_prompt(thread, &text, false)?;
+        lock(&self.store).queue_prompt(thread, &text, &[], false)?;
         self.claude.make_way(thread);
         Ok(false)
     }
@@ -230,6 +233,7 @@ impl Core {
         &self,
         thread: &ThreadId,
         text: String,
+        attachments: Vec<Attachment>,
     ) -> Result<(), ProtoError> {
         let (idle, held) = {
             let st = lock(&self.store);
@@ -240,7 +244,10 @@ impl Core {
         // Idle with prompts held after a failure: this one goes now, like `SendPrompt`, and
         // the held ones wait for its turn to end well.
         if idle && held {
-            match self.send_prompt(thread.clone(), text.clone()).await {
+            match self
+                .send_prompt(thread.clone(), text.clone(), attachments.clone())
+                .await
+            {
                 Ok(()) => {
                     // No turn will end to send the held ones.
                     if crate::commands::is_clear(&text) {
@@ -254,7 +261,7 @@ impl Core {
         }
         let idle = {
             let mut st = lock(&self.store);
-            st.queue_prompt(thread, &text, true)?;
+            st.queue_prompt(thread, &text, &attachments, true)?;
             // A turn that ended before the insert left the queue to us.
             st.ctx(thread)?.thread.status == ThreadStatus::Idle
         };
@@ -278,7 +285,8 @@ impl Core {
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            match self.send_prompt(thread_id.clone(), next.text.clone()).await {
+            let (text, files) = (next.text.clone(), next.attachments.clone());
+            match self.send_prompt(thread_id.clone(), text, files).await {
                 // `/clear` starts no turn, so the one behind it goes now.
                 Ok(()) if crate::commands::is_clear(&next.text) => continue,
                 Ok(()) => {}
@@ -418,6 +426,10 @@ impl Core {
         let now = now_ms();
         if let Err(e) = lock(&self.store).prune_events() {
             eprintln!("pruning events: {}", e.message);
+        }
+        let swept = lock(&self.store).sweep_attachments(now);
+        if let Err(e) = swept {
+            eprintln!("attachments: {}", e.message);
         }
         let archived = lock(&self.store).auto_archive(now);
         match archived {

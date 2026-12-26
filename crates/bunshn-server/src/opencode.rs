@@ -59,7 +59,7 @@ pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
         let f = f.replace('\\', "/");
         (format!("{}/*", f.trim_end_matches('/')), json!("allow"))
     };
-    ctx.extra_folders()
+    ctx.agent_folders()
         .into_iter()
         .map(rule)
         .collect::<serde_json::Map<_, _>>()

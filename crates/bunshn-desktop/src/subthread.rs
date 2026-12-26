@@ -329,7 +329,10 @@ impl BunshnApp {
     ) {
         if !self.kids.inputs.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
-            let typed = self.unsent.texts.remove(&to).map(|u| u.text);
+            let typed = self.unsent.texts.remove(&to).map(|u| {
+                self.unsent.files.insert(to.clone(), u.attachments);
+                u.text
+            });
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
@@ -390,7 +393,11 @@ impl BunshnApp {
             )
             .children(queued.map(|q| q.flex_none().px_3().pt_2()))
             .when_some(self.kids.inputs.get(&t.id), |d, input| {
-                d.child(div().flex_none().p_3().child(Textarea::new(input)))
+                let to = MessageTo::Thread(t.id.clone());
+                let input = self.pastes(Textarea::new(input), to.clone(), cx);
+                let row = div().flex_none().p_3().flex().flex_col().gap(px(6.));
+                let row = row.children(self.render_attached(&to, cx)).child(input);
+                d.child(self.drops(row, to, cx))
             })
             .into_any_element()
     }
@@ -612,18 +619,31 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().flex().child(spinner(&pal, 14.)).into_any_element(),
             },
-            (Some(Item::Msg { role, text, .. }), _) if *role == Role::User => div()
+            (
+                Some(Item::Msg {
+                    role,
+                    text,
+                    attachments,
+                    ..
+                }),
+                _,
+            ) if *role == Role::User => div()
                 .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.85))
-                        .px_3()
-                        .py(px(6.))
-                        .rounded(px(12.))
-                        .bg(pal.message_surface)
-                        .child(text.clone()),
-                )
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .children(self.render_sent_attachments(attachments, cx))
+                .when(!text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .max_w(relative(0.85))
+                            .px_3()
+                            .py(px(6.))
+                            .rounded(px(12.))
+                            .bg(pal.message_surface)
+                            .child(text.clone()),
+                    )
+                })
                 .into_any_element(),
             (
                 Some(Item::Msg {
@@ -689,6 +709,7 @@ mod tests {
             role,
             text: text.into(),
             message_id: None,
+            attachments: Vec::new(),
         };
         let start = |call: &str| Event::ToolCallStarted {
             thread_id: id.clone(),
@@ -756,6 +777,7 @@ mod tests {
             text: "Half".into(),
             created_at: 0,
             message_id: None,
+            attachments: Vec::new(),
         };
         let page = Timeline {
             messages: vec![msg],

@@ -149,6 +149,10 @@ Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the
 
 While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project. Snapshots leave that file out (`checkpoint.rs` `EXCLUDE`), so it is no change of the turn and a rewind does not delete it.
 
+## Attachments
+
+With pictures, `message.content` of the user line is a list: `{"type": "image", "source": {"type": "base64", "media_type", "data"}}` each, then the text (last, or a slash command is not seen). Checked with 2.1.358: a 7 MB picture was made smaller by the CLI and Haiku named its colours. Every attached file also has its path in the text, in a folder passed as `--add-dir`.
+
 ## Mapping to Bunshn events
 
 | Claude | Bunshn |

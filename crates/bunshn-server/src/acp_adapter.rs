@@ -19,8 +19,9 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
+    attach::Picture,
     limits::only_reads,
-    provider::{ProviderAdapter, plan_mode, unused},
+    provider::{ProviderAdapter, note, plan_mode, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -126,6 +127,8 @@ struct SessionState {
     /// The session's models (its `model` option) and the one it runs.
     models: Vec<ModelInfo>,
     model: Option<String>,
+    /// It takes pictures in a prompt.
+    pictures: bool,
 }
 
 struct Session {
@@ -205,7 +208,7 @@ impl AcpAdapter {
             anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
         }
         let mut cmd = Command::new(&spec.bin);
-        let folders = ctx.extra_folders();
+        let folders = ctx.agent_folders();
         if let Some(arg) = spec.folder_arg {
             for f in &folders {
                 cmd.args([arg, f]);
@@ -249,6 +252,9 @@ impl AcpAdapter {
                 .await
                 .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
             let can_load = init["agentCapabilities"]["loadSession"]
+                .as_bool()
+                .unwrap_or(false);
+            session.state().pictures = init["agentCapabilities"]["promptCapabilities"]["image"]
                 .as_bool()
                 .unwrap_or(false);
             let mcp: Vec<Value> = lock(&self.0.store)
@@ -432,7 +438,7 @@ impl AcpAdapter {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
-                && s.folders == ctx.extra_folders()
+                && s.folders == ctx.agent_folders()
             {
                 return Ok(s);
             }
@@ -462,17 +468,31 @@ impl AcpAdapter {
                 return;
             }
         };
-        let session_id = {
+        let (session_id, sees) = {
             let mut st = session.state();
             st.turn = Some(turn_id);
             st.interrupting = false;
-            st.session_id.clone().unwrap_or_default()
+            (st.session_id.clone().unwrap_or_default(), st.pictures)
         };
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if sees {
+            let block = |p: &Picture| {
+                let data = p.base64().ok()?;
+                Some(json!({"type": "image", "mimeType": p.media_type, "data": data}))
+            };
+            prompt.extend(ctx.pictures.iter().filter_map(block));
+        } else if !ctx.pictures.is_empty() {
+            let blind = format!(
+                "{} takes no pictures. It was told where the files are.",
+                self.0.spec.name
+            );
+            self.emit(&thread_id, None, vec![note(&thread_id, &blind)]);
+        }
         let res = session
             .proc()
             .request(
                 "session/prompt",
-                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+                json!({"sessionId": session_id, "prompt": prompt}),
             )
             .await;
         self.finish_turn(&session, res);
@@ -1030,6 +1050,7 @@ fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
         role: Role::Assistant,
         text,
         message_id: (!id.is_empty()).then_some(id),
+        attachments: Vec::new(),
     })
 }
 

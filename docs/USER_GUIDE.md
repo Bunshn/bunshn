@@ -186,9 +186,9 @@ sub-threads in any project. It cannot be archived or deleted.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ Ask anything, / for commands, @ for agents, $ for skills   │
+│ Ask anything, / for commands, @ for files and agents, …    │
 │                                                            │
-│ [env] [project] [Harness · model · effort · agent] [mode]  │
+│ + [env] [project] [Harness · model · effort · agent] [mode]│
 │ [Local checkout ▾]                     🎤  [queue] (send)  │
 └────────────────────────────────────────────────────────────┘
 ```
@@ -209,8 +209,12 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Unsent text** stays with its thread, also after you close the app, and shows on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
   its model, mode and worktree. Text over 256 KB goes when you close the app.
-- **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
-  harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
+- **Attachments:** paste a picture or copied files, drop files on the composer, or press **+**.
+  They show above the text; × takes one out. A message takes 10 files of up to 10 MB each, also
+  without text. Claude, Codex, OpenCode and Grok see pictures; every agent gets the path of its
+  copy of each file. Click a picture to open it in the Preview tab.
+- **Completions:** `/` at the start for commands, `@` for agents and the files of the workspace,
+  `$` for skills. Commands, agents and skills are what the harness reports for that project. Up/Down, Enter or Tab to pick, Esc to close.
 - **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
   worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
 - **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again

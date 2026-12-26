@@ -29,6 +29,7 @@ use crate::{
         OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
         summarize, truncate,
     },
+    attach::Picture,
     http::{Endpoint, base64},
     limits::{only_reads, permits},
     provider::{ProviderAdapter, compacted, is_compact, plan_mode, tool_state, unused},
@@ -245,7 +246,26 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
 
 /// Where and what to post for a prompt: `/name rest` naming a known command runs it, and
 /// `@subagent` and `$skill` mentions go along as attachments, as the TUI sends them.
-async fn prompt_body(s: &Session, sid: &str, text: String) -> (String, Value) {
+async fn prompt_body(
+    s: &Session,
+    sid: &str,
+    text: String,
+    pictures: &[Picture],
+) -> (String, Value) {
+    let mut body = json!({});
+    if !pictures.is_empty() {
+        // OpenCode reads them itself, and tells a model without eyes that there was a picture.
+        let file = |p: &Picture| {
+            let path = p.path.replace('\\', "/");
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let uri = format!(
+                "file:///{}",
+                crate::http::encode(path.trim_start_matches('/'))
+            );
+            json!({"uri": uri, "name": name})
+        };
+        body["files"] = pictures.iter().map(file).collect();
+    }
     let list = async |path: &str, key: &str| -> Vec<String> {
         let v = s.call("GET", path, None).await.unwrap_or_default();
         v["data"]
@@ -258,9 +278,9 @@ async fn prompt_body(s: &Session, sid: &str, text: String) -> (String, Value) {
     let mut path = format!("/api/session/{sid}/prompt");
     if s.limited {
         // A command or a subagent has permissions of its own.
-        return (path, json!({"text": text}));
+        body["text"] = json!(text);
+        return (path, body);
     }
-    let mut body = json!({});
     let mut text = text;
     if let Some(rest) = text.strip_prefix('/') {
         let name = rest
@@ -452,7 +472,7 @@ impl OpenCodeHttp {
             limited: ctx.thread.tools.is_some(),
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
-            folders: ctx.extra_folders(),
+            folders: ctx.agent_folders(),
             ep: Endpoint {
                 port,
                 auth: format!(
@@ -759,7 +779,7 @@ impl OpenCodeHttp {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
-                && s.folders == ctx.extra_folders()
+                && s.folders == ctx.agent_folders()
             {
                 return Ok(s);
             }
@@ -814,7 +834,7 @@ impl OpenCodeHttp {
         let (path, body) = if compact {
             (format!("/api/session/{sid}/compact"), json!({}))
         } else {
-            prompt_body(&s, &sid, text).await
+            prompt_body(&s, &sid, text, &ctx.pictures).await
         };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
@@ -1260,6 +1280,7 @@ fn flush_msg(st: &mut St, thread_id: &ThreadId) -> Option<Event> {
         role: Role::Assistant,
         text,
         message_id: Some(id),
+        attachments: Vec::new(),
     })
 }
 

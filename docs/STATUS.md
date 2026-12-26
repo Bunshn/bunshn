@@ -1,6 +1,6 @@
 # Status log
 
-What is built, in the order it was built: a feature-to-file index for finding code. Where a later entry replaced an earlier design, the earlier entry points to it. The protocol is v9 (`PROTOCOL_VERSION`; v3 when the desktop began sending `Request::GetTimelinePage`, which a v2 server cannot decode; v4 when every token began to expire; v5 when `Thread` and `Project` gained fields an older client cannot read in a snapshot; v6 when the server began to keep unsent text; v7 with the scratchpad). Changes are append-only; one an older peer cannot read bumps the version. Open work is under "Next" at the end. Add one line per shipped feature; keep rules in `CLAUDE.md`.
+What is built, in the order it was built: a feature-to-file index for finding code. Where a later entry replaced an earlier design, the earlier entry points to it. The protocol is v11 (`PROTOCOL_VERSION`; v3 when the desktop began sending `Request::GetTimelinePage`, which a v2 server cannot decode; v4 when every token began to expire; v5 when `Thread` and `Project` gained fields an older client cannot read in a snapshot; v6 when the server began to keep unsent text; v7 with the scratchpad). Changes are append-only; one an older peer cannot read bumps the version. Open work is under "Next" at the end. Add one line per shipped feature; keep rules in `CLAUDE.md`.
 
 | Milestone | State |
 |---|---|
@@ -98,7 +98,6 @@ Genuinely open, roughly by weight:
 | Remote | SSH host-key prompt (`BatchMode=yes` refuses unknown hosts; connect once with `ssh` first) |
 | Keys | Rebindable shortcuts (Settings > Keybindings is a read-only list) |
 | Accessibility | Screen-reader and keyboard-only pass |
-| Composer | Image attachments in prompts |
 | Security | `pairing.json` trust model: an agent that can read the data dir gets the full token (`docs/agent-tools.md` "Guardrails") |
 | Threads | Search inside thread content; export a thread |
 | Automations | Cost guard (the loop guard counts turns, not spend) |
@@ -145,3 +144,5 @@ Genuinely open, roughly by weight:
 - Project management: right-click menus on project and thread rows (`menus.rs`; projects also behind "…"), Settings > Projects (`projects.rs`; took over the per-project settings from Appearance), `Request::RenameProject`. The order of projects and which are folded stay in `desktop.json` (`project_order`, `collapsed_projects`), as the list spans several servers.
 - Several computers: "Add environment…" (also in the palette) takes the pairing link of another computer (Settings > Environments > Share this computer > Show code > Copy link), with its certificate pinned from the link. Environments can be renamed; pairing a known one again replaces its token and keeps its name and projects (`env.rs` `put`, `free_name`). A failed pairing says what to check (`remote.rs` `refusal`).
 - Updates (`update.rs`, `updater.rs`; `docs/RELEASING.md` "Updates"): Bunshn follows its own line, stable or dev, checks the signature of what it downloads, and swaps its programs at a start. If the new version does not reach its server, the old programs and data come back. Settings > General > Updates; an icon in the sidebar's footer when one is ready. The `.deb` only tells. Needs a key in `update-keys.txt`. Tried on Windows only.
+- Attachments (protocol v11): the composer's "+", a drop or a paste adds files and pictures (10 of up to 10 MB each) as thumbnails and chips (desktop `attach.rs`); they are uploaded at once (`Request::UploadAttachment`), stay with unsent text, queued prompts, Retry, Edit and Fork, and show on the sent message (`ReadAttachment`). The server (`attach.rs`) keeps them in `<data>/attachments`, gives the agent a copy in `<data>/files/<thread>` with its path in the prompt, and passes pictures natively to Claude (`image` blocks), Codex (`localImage`), OpenCode (`files`) and ACP agents that take them; others get a note in the chat.
+- `@` completes files and folders too, after the agents (`complete.rs`; `Request::FindFiles`, `code.rs` `find_files`: `git ls-files`, or a walk without Git).

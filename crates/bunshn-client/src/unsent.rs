@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use bunshn_protocol::{MAX_UNSENT, MessageTo, Request, Unsent};
+use bunshn_protocol::{Attachment, MAX_ATTACHMENTS, MAX_UNSENT, MessageTo, Request, Unsent};
 
 /// What the servers have of each message box, as far as this client knows.
 #[derive(Default)]
@@ -24,12 +24,13 @@ impl Saved {
         let last = self.on_way.get(&now.to).and_then(|w| w.back());
         let saved = match last.or(self.kept.get(&now.to)) {
             Some(last) => *last == now,
-            None => now.text.is_empty(),
+            None => now.is_empty(),
         };
         // The server empties the box once it has the message; if it never does, the text is
         // still there to come back.
-        let sending = now.text.is_empty() && self.sending.contains_key(&now.to);
-        if saved || sending || now.text.len() > MAX_UNSENT {
+        let sending = now.is_empty() && self.sending.contains_key(&now.to);
+        let big = now.text.len() > MAX_UNSENT || now.attachments.len() > MAX_ATTACHMENTS;
+        if saved || sending || big {
             return None;
         }
         let on_way = self.on_way.entry(now.to.clone()).or_default();
@@ -88,19 +89,39 @@ impl Saved {
             None
         } else if *now == kept {
             Some(theirs)
-        } else if !apart || now.text.starts_with(&theirs.text) {
+        } else if !apart || extends(now, &theirs) {
             // Being typed in here too: the next save wins.
             None
-        } else if theirs.text.starts_with(&now.text) {
+        } else if extends(&theirs, now) {
             Some(theirs)
         } else {
             // Changed in both places: keep both.
+            let text = if now.text.starts_with(&theirs.text) {
+                now.text.clone()
+            } else if theirs.text.starts_with(&now.text) {
+                theirs.text
+            } else {
+                both(&theirs.text, &now.text)
+            };
             Some(Unsent {
-                text: both(&theirs.text, &now.text),
+                text,
+                attachments: all(&theirs.attachments, &now.attachments),
                 ..now.clone()
             })
         }
     }
+}
+
+/// `new` has all of `old`, and maybe more.
+fn extends(new: &Unsent, old: &Unsent) -> bool {
+    new.text.starts_with(&old.text) && old.attachments.iter().all(|a| new.attachments.contains(a))
+}
+
+/// The attachments of both, each once.
+pub fn all(first: &[Attachment], since: &[Attachment]) -> Vec<Attachment> {
+    let mut list = first.to_vec();
+    list.extend(since.iter().filter(|a| !first.contains(a)).cloned());
+    list
 }
 
 /// `first`, then what was typed since, on a line of its own.
@@ -138,6 +159,46 @@ mod tests {
         assert_eq!(meet("", "half", "half b").as_deref(), Some("half b"));
         assert_eq!(meet("half", "half a", ""), None);
         assert_eq!(meet("", "here", "there").as_deref(), Some("there\nhere"));
+    }
+
+    #[test]
+    fn attachments_added_in_two_places_while_apart() {
+        let with = |t: &str, ids: &[&str]| Unsent {
+            attachments: ids
+                .iter()
+                .map(|id| Attachment {
+                    id: (*id).into(),
+                    name: "a.png".into(),
+                    media_type: "image/png".into(),
+                    size: 1,
+                })
+                .collect(),
+            ..text(t)
+        };
+        // One without text is saved too, and one that is taken out is not brought back.
+        let mut s = Saved::default();
+        assert!(s.save(with("", &["1"])).is_some());
+        assert!(s.save(text("")).is_some());
+        let meet = |kept: Unsent, now: Unsent, theirs: Unsent| {
+            let mut s = Saved::default();
+            s.arrived(&text(""), kept, true);
+            s.arrived(&now, theirs, true)
+        };
+        assert_eq!(
+            meet(with("a", &["1"]), with("a", &["1"]), text("a")),
+            Some(text("a"))
+        );
+        // Added here, or there, or in both with one text.
+        assert_eq!(meet(text("a"), with("a", &["1"]), text("a")), None);
+        let there = with("a b", &["2"]);
+        assert_eq!(
+            meet(text("a"), text("a"), there.clone()),
+            Some(there.clone())
+        );
+        assert_eq!(
+            meet(text(""), with("a", &["1"]), there),
+            Some(with("a b", &["2", "1"]))
+        );
     }
 
     #[test]

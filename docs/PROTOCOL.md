@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 10`.
+Current version: `PROTOCOL_VERSION = 11`.
 
 ## Transports
 
@@ -114,7 +114,7 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `UploadAttachment`, `ReadAttachment`, `FindFiles`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `Push`, `CreatePullRequest`, `GetGitStatus`;
   - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
@@ -138,7 +138,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: `attachments` in `Message`, `QueuedPrompt`, `Unsent`, `MessageAppended`, `SendPrompt` and `QueuePrompt`, several of them inside lists and nested structs). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -197,11 +197,11 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 
 | Request | Response | Events |
 |---|---|---|
-| `SendPrompt{thread_id, text}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
-| `QueuePrompt{thread_id, text}` | `Ok` | Idle: `QueueChanged` (added), `QueueChanged` (taken), then the `SendPrompt` events; busy: `QueueChanged` |
+| `SendPrompt{thread_id, text, attachments}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
+| `QueuePrompt{thread_id, text, attachments}` | `Ok` | Idle: `QueueChanged` (added), `QueueChanged` (taken), then the `SendPrompt` events; busy: `QueueChanged` |
 | `CancelQueuedPrompt{thread_id, id}` | `Ok` (`NotFound` once sent) | `QueueChanged` |
-| `SetUnsent(Unsent{to, text, setup})` | `Ok` | `UnsentChanged` (ephemeral). Keeps what is typed in a message box for the next start and the user's other devices; an empty `text` forgets it. `to` is `Thread(id)`, or a thread that does not exist yet: `New(project_id)`, `Child(Spawn(parent_id))` or `Child(Fork(parent_id, before_user_message))`. `setup` is what that thread will start with (harness, model, permission mode, effort, worktree and its base). At most `MAX_UNSENT` (256 KiB), and 8 MiB for all boxes together, so that a `Welcome` always fits in a frame. Deleted with its thread or project. `SendPrompt`, `QueuePrompt` and `StartThread` empty the box that has their text |
-| `StartThread(Unsent{to, text, setup})` | `Thread` | Sends a thread's first message in one step: makes the thread when `to` is a new one (`ThreadCreated`, titled from the text), gives it `setup` (`ThreadUpdated`), makes its worktree, then the `SendPrompt` events. On an error the new thread is deleted again (`ThreadDeleted`) and the text stays unsent. For `Thread(id)` only the worktree of `setup` counts |
+| `SetUnsent(Unsent{to, text, setup, attachments})` | `Ok` | `UnsentChanged` (ephemeral). Keeps what is typed in a message box for the next start and the user's other devices; an empty `text` without attachments forgets it. `to` is `Thread(id)`, or a thread that does not exist yet: `New(project_id)`, `Child(Spawn(parent_id))` or `Child(Fork(parent_id, before_user_message))`. `setup` is what that thread will start with (harness, model, permission mode, effort, worktree and its base). At most `MAX_UNSENT` (256 KiB), and 8 MiB for all boxes together, so that a `Welcome` always fits in a frame. Deleted with its thread or project. `SendPrompt`, `QueuePrompt` and `StartThread` empty the box that has their text and attachments |
+| `StartThread(Unsent{to, text, setup, attachments})` | `Thread` | Sends a thread's first message in one step: makes the thread when `to` is a new one (`ThreadCreated`, titled from the text, or the names of the attachments), gives it `setup` (`ThreadUpdated`), makes its worktree, then the `SendPrompt` events. On an error the new thread is deleted again (`ThreadDeleted`) and the text stays unsent. For `Thread(id)` only the worktree of `setup` counts |
 | `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
 | `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
 | `AnswerQuestion{approval_id, answers}` | `Ok` | `ApprovalResolved`, `ThreadUpdated`; for a Codex question asked after its turn, the answers start a new turn |
@@ -212,6 +212,21 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `ClearContext{thread_id}` | `Ok` | `MessageAppended` (System, the text `CONTEXT_CLEARED`), `ThreadUpdated`. The messages stay; the agent's next turn starts a new session. Idle threads only |
 | `RestartAgent{thread_id}` | `Ok` | none. Ends the agent's process; the next turn starts it again in the same session, with its MCP servers. Idle threads only |
 | `ListToolServers{thread_id, start}` | `ToolServers`: each MCP server with its `state`, number of tools and `error` | none. Empty when no agent runs, unless `start` starts one. Waits up to 15 seconds for servers that are still starting. Always empty for Grok |
+
+#### Attachments
+
+Pictures and other files go up once, before the message, and the message names them:
+
+| Request | Response | Events |
+|---|---|---|
+| `UploadAttachment{name, data}` | `Attachment(Attachment{id, name, media_type, size})` | none. At most `MAX_ATTACHMENT` (10 MiB). The server picks the `id`, keeps only the last part of `name`, and reads `media_type` from the bytes: PNG, JPEG, GIF, WebP, PDF or UTF-8 text, else `application/octet-stream` |
+| `ReadAttachment{id}` | `Image` (the bytes, of any kind of file) | none |
+
+- Send the `Attachment` back in `attachments` of `SendPrompt`, `QueuePrompt`, `SetUnsent` or `StartThread`: at most `MAX_ATTACHMENTS` (10). Only the `id` counts, the server fills in the rest; an unknown one is `NotFound`. `text` may then be empty. `/clear`, `/compact` and `/mcp` take none.
+- `Message`, `QueuedPrompt`, `Unsent` and `MessageAppended` carry the same list, never the bytes. A client reads those with `ReadAttachment` and can keep them for good: an `id` never changes its content.
+- An upload that no message, queued prompt or unsent text names is deleted after a day; the others go with the last thread that names them.
+- The agent gets its own copy of each file and its path in the prompt; pictures also go in the harness's own image input, if it has one (`docs/providers/`). If it has none, a System note says so.
+- A phone should make a photo smaller before it uploads it, and turn HEIC into JPEG: agents read PNG, JPEG, GIF and WebP only.
 
 `SendPrompt` and `QueuePrompt` also take three texts that never reach the agent as a prompt: `/compact` (`COMPACT`; a turn of its own that ends with the System note `COMPACTED`; refused for Grok), `/clear` (as `ClearContext`, and it waits in the queue; see below) and `/mcp` (`RestartAgent`).
 
@@ -311,6 +326,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ListClients` | `Clients` (`ClientInfo{addr, local, since, device, connected}`) | none. Connections past their hello, newest first and each paired device once, then the paired devices that are away. `since` is when it connected, or when it was last here. Local token only; a paired device gets `BadRequest` |
 | `RemoveDevice{id}` | `Clients` | none. Unpairs the device with that `ClientInfo.device`: its token stops working and its connections close with `UNAUTHORIZED`. Local token only, as above |
 | `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
+| `FindFiles{to, query, limit}` | `Paths` | none. Files and folders (ending in `/`) of the workspace that a message box (`MessageTo`) writes to, best match for `query` first: by name, then path, then letters in order. At most 200. For `@` completion |
 
 ### Events
 
@@ -321,7 +337,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ThreadCreated(Thread)` | A new thread. |
 | `ThreadUpdated(Thread)` | The thread's full new state. |
 | `ThreadDeleted{thread_id}` | Gone for good. |
-| `MessageAppended{thread_id, role, text, message_id}` | A stored message; replaces streamed text with the same `message_id`. |
+| `MessageAppended{thread_id, role, text, message_id, attachments}` | A stored message; replaces streamed text with the same `message_id`. `attachments` only on the user's. |
 | `TurnStarted{thread_id, turn_id}` | A turn began. |
 | `ToolCallStarted{thread_id, call_id, name, input_summary, input_json}` | `input_json` is cut when very large. |
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |

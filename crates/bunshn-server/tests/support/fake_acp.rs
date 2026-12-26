@@ -7,7 +7,8 @@
 //! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
-//! in the working directory. With a file `hang-start` there, it never gets ready.
+//! in the working directory. With a file `hang-start` there, it never gets ready, and with `no-pictures`
+//! it says that it takes none.
 
 use std::{fs, path::PathBuf};
 
@@ -97,7 +98,13 @@ fn main() {
         let p = &m["params"];
         match method.as_str() {
             "initialize" if common::hangs() => common::hang("fake-acp.log"),
-            "initialize" => fake.reply(&id, fake.handshake["initialize"].clone()),
+            "initialize" => {
+                let mut r = fake.handshake["initialize"].clone();
+                if std::path::Path::new("no-pictures").exists() {
+                    r["agentCapabilities"]["promptCapabilities"]["image"] = json!(false);
+                }
+                fake.reply(&id, r);
+            }
             "session/new" => {
                 fake.session_id = format!("ses_fake{}", std::process::id());
                 log(&format!(
@@ -137,6 +144,9 @@ fn main() {
             "session/prompt" => {
                 let text = p["prompt"][0]["text"].as_str().unwrap_or_default();
                 log(&format!("prompt: {text}"));
+                for block in p["prompt"].as_array().into_iter().flatten().skip(1) {
+                    log(&format!("with: {block}"));
+                }
                 match text {
                     t if t.contains("[crash]") => {
                         send(

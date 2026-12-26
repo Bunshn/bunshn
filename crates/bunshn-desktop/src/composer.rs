@@ -385,7 +385,7 @@ impl BunshnApp {
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_label(view.mode))
-            + 72.;
+            + 100.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let new_worktree = self.new_worktree();
@@ -433,6 +433,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
+                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(self.compact_menu(
                         "c-host",
@@ -476,6 +477,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
+                .child(self.attach_button(live, cx))
                 .when(show_host, |d| {
                     d.child(ghost(
                         "monitor",
@@ -544,6 +546,14 @@ impl BunshnApp {
                         .child(div().min_w_0().truncate().child(b)),
                 )
             });
+        let to = self.unsent.to.clone();
+        let mut input = Textarea::new(&self.input)
+            .appearance(false)
+            .bordered(false)
+            .disabled(!live);
+        if let Some(to) = &to {
+            input = self.pastes(input, to.clone(), cx);
+        }
         let card = div()
             .relative()
             .flex()
@@ -557,13 +567,13 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .children(self.render_complete(cx))
-            .child(
-                Textarea::new(&self.input)
-                    .appearance(false)
-                    .bordered(false)
-                    .disabled(!live),
-            )
+            .children(to.as_ref().and_then(|to| self.render_attached(to, cx)))
+            .child(input)
             .child(footer);
+        let card = match to.filter(|_| live) {
+            Some(to) => self.drops(card, to, cx),
+            None => card,
+        };
         div()
             .flex()
             .flex_col()
@@ -591,9 +601,11 @@ impl BunshnApp {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
-                    let first = p.text.lines().next().unwrap_or_default();
+                    let names = crate::attach::names(&p.attachments);
+                    let text = if p.text.is_empty() { &names } else { &p.text };
+                    let first = text.lines().next().unwrap_or_default();
                     let label: String = first.chars().take(48).collect();
-                    let label = if label.len() < p.text.len() {
+                    let label = if label.len() < text.len() {
                         format!("{label}…")
                     } else {
                         label
@@ -611,7 +623,11 @@ impl BunshnApp {
                             Button::new(("queued", p.id as u64))
                                 .ghost()
                                 .xsmall()
-                                .icon(icon("list-end"))
+                                .icon(icon(if p.attachments.is_empty() {
+                                    "list-end"
+                                } else {
+                                    "paperclip"
+                                }))
                                 .label(label)
                                 .tooltip("Edit queued prompt")
                                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -646,7 +662,8 @@ impl BunshnApp {
         let Some(window) = window else {
             return self.fire(req, cx);
         };
-        let text = crate::unsent::message(p.thread_id.clone(), p.text.clone());
+        let text =
+            crate::unsent::message(p.thread_id.clone(), (p.text.clone(), p.attachments.clone()));
         self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
             Some(Ok(_)) => app.restore(text, window, cx),
             other => app.on_reply(other, cx),

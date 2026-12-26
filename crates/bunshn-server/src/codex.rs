@@ -28,6 +28,7 @@ use crate::{
         CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
         changes_input, input_json, resolve_program, truncate,
     },
+    attach::Picture,
     provider::{ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -453,6 +454,9 @@ impl CodexAdapter {
                 }
             }
         }
+        // Codex reads them itself and makes big ones smaller.
+        let picture = |p: &Picture| json!({"type": "localImage", "path": p.path});
+        input.extend(ctx.pictures.iter().map(picture));
         let mut p = json!({
             "threadId": codex_thread,
             "input": input,
@@ -843,6 +847,7 @@ impl CodexAdapter {
                             role: Role::Assistant,
                             text,
                             message_id: Some(id.to_owned()),
+                            attachments: Vec::new(),
                         });
                     }
                     r.asked.extend(parse_async_questions(item));
@@ -1213,6 +1218,7 @@ fn flush_msg(r: &mut Run, thread_id: &ThreadId) -> Option<Event> {
         role: Role::Assistant,
         text,
         message_id: (!id.is_empty()).then_some(id),
+        attachments: Vec::new(),
     })
 }
 
