@@ -3474,6 +3474,8 @@ mod tests {
             no_location: true,
             ..picked
         }]);
+        // On its way before it goes, or it may be the next upload, or not.
+        assert_eq!(phone.upload().1, "b.jpg");
         let other = phone.chat().files.remove(1);
         assert_eq!(other.photo.unwrap().original_is, "0.1 MB · has no location");
         phone.core.detach(other.id);
