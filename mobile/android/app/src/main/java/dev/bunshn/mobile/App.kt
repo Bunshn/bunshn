@@ -1,17 +1,20 @@
 package dev.bunshn.mobile
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,6 +30,7 @@ import uniffi.bunshn_mobile_core.Core
 import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Listener
+import uniffi.bunshn_mobile_core.Place
 
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
 class App : Application(), Listener {
@@ -133,6 +137,7 @@ class App : Application(), Listener {
         val old = File(filesDir, "pairing.json")
         if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
         core = Core(noBackupFilesDir.path, this)
+        onConfigurationChanged(resources.configuration)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) = core.network(true)
@@ -161,28 +166,95 @@ class App : Application(), Listener {
         if (!visible) Handler(Looper.getMainLooper()).post { if (::update.isInitialized) update.later() }
     }
 
+    @Synchronized
     override fun attention(alert: Alert) {
         if (visible && core.onScreen(alert.threadId)) return
         if (!alert.needsYou && !prefs.notifyFinished) return
-        val notes = getSystemService(NotificationManager::class.java)
-        val tag = "${alert.computer}/${alert.threadId}"
+        val ended = "${alert.computer}/${alert.threadId}"
+        // What asks something has a notification for each ask: it never turns into another one under
+        // the user's finger, and the next one makes itself heard.
+        val (id, tag) = if (alert.needsYou) NEEDS_YOU to "${alert.computer}/${alert.key}" else FINISHED to ended
+        if (alert.needsYou) cancel(FINISHED, ended)
+        val its = up().filter { it.tag.startsWith("${alert.computer}/") }
+        if (its.none { it.id == id && it.tag == tag }) {
+            val (asking, over) = its.partition { it.id == NEEDS_YOU }
+            when (core.place(asking.size.toUInt(), over.size.toUInt(), alert.needsYou)) {
+                Place.BESIDE -> {}
+                Place.INSTEAD -> over.minBy { it.at }.let { cancel(it.id, it.tag) }
+                Place.MORE -> {
+                    val more = note(alert.computer, null, alert.computerName.ifEmpty { "Bunshn" })
+                    return post(MORE, alert.computer, more.setContentText("More threads need you: open the app"))
+                }
+                Place.NOWHERE -> return
+            }
+        }
         val ask = alert.ask
         val note = note(alert.computer, alert.threadId, alert.title)
-            .setContentText(ask?.folded ?: if (alert.needsYou) "Needs you" else "Finished")
+            .setContentText(ask?.folded ?: if (alert.needsYou) "Needs you: open the app" else "Finished")
             .setSubText(alert.computerName.ifEmpty { null })
-            // It comes again when what is asked is known.
             .setOnlyAlertOnce(true)
+            // Not on a watch, which may not be locked.
+            .setLocalOnly(alert.needsYou)
         if (ask != null) {
             note.setStyle(Notification.BigTextStyle().bigText(ask.text))
             if (ask.allow) note.addAction(answer(alert, ask, true))
             if (ask.deny) note.addAction(answer(alert, ask, false))
         }
-        // One notification per thread: a newer state replaces the older.
-        notes.cancel(tag, if (alert.needsYou) FINISHED else NEEDS_YOU)
-        notes.notify(tag, if (alert.needsYou) NEEDS_YOU else FINISHED, note.build())
+        post(id, tag, note)
     }
 
-    private fun note(computer: String, thread: String, title: String) = Notification.Builder(this, ATTENTION)
+    private class Up(val id: Int, val tag: String, val at: Long)
+
+    /** What was put up in the last seconds: Android lists it a little later. */
+    private val fresh = mutableListOf<Up>()
+
+    /** The notifications about threads that are up. */
+    private fun up(): List<Up> {
+        val now = System.currentTimeMillis()
+        fresh.removeAll { now - it.at > 5000 }
+        val shown = getSystemService(NotificationManager::class.java).activeNotifications
+            .filter { it.tag != null && (it.id == NEEDS_YOU || it.id == FINISHED) }
+            .map { Up(it.id, it.tag, it.postTime) }
+        return (shown + fresh).distinctBy { it.id to it.tag }
+    }
+
+    private fun post(id: Int, tag: String, note: Notification.Builder) {
+        if (id != MORE) fresh += Up(id, tag, System.currentTimeMillis())
+        getSystemService(NotificationManager::class.java).notify(tag, id, note.build())
+    }
+
+    private fun cancel(id: Int, tag: String) {
+        fresh.removeAll { it.id == id && it.tag == tag }
+        getSystemService(NotificationManager::class.java).cancel(tag, id)
+    }
+
+    /** Tell the core how much text a notification has room for. */
+    private fun measure(now: Configuration): String {
+        // Bold text is a little wider.
+        val bold = Build.VERSION.SDK_INT >= 31 && now.fontWeightAdjustment in 1..1000
+        val width = now.smallestScreenWidthDp.toFloat()
+        val scale = now.fontScale * if (bold) 1.1f else 1f
+        core.notesHave(width, scale)
+        return "$width $scale"
+    }
+
+    /** What was measured for the text and screen of before may be cut now: answer it in the app. */
+    @Synchronized
+    override fun onConfigurationChanged(now: Configuration) {
+        super.onConfigurationChanged(now)
+        if (!::core.isInitialized) return
+        val size = measure(now)
+        if (size == prefs.noteSize) return
+        prefs.noteSize = size
+        val notes = getSystemService(NotificationManager::class.java)
+        for (shown in notes.activeNotifications) {
+            if (shown.id != NEEDS_YOU || shown.notification.actions == null) continue
+            val note = Notification.Builder.recoverBuilder(this, shown.notification)
+            notes.notify(shown.tag, NEEDS_YOU, note.setActions().setContentText("Needs you: open the app").build())
+        }
+    }
+
+    private fun note(computer: String, thread: String?, title: String) = Notification.Builder(this, ATTENTION)
         .setSmallIcon(R.drawable.mark)
         .setContentTitle(title)
         .setContentIntent(openApp(computer, thread))
@@ -191,13 +263,15 @@ class App : Application(), Listener {
     private fun answer(alert: Alert, ask: AlertAsk, allow: Boolean): Notification.Action {
         val intent = Intent(this, AnswerAlert::class.java)
             // Tells the answers apart: one must never go out for another.
-            .setData(Uri.fromParts("answer", "${alert.computer}/${alert.threadId}/${ask.id}/$allow", null))
-            .putExtra(COMPUTER, alert.computer).putExtra(THREAD, alert.threadId)
+            .setData(Uri.fromParts("answer", "${alert.computer}/${alert.key}/$allow", null))
+            .putExtra(COMPUTER, alert.computer).putExtra(THREAD, alert.threadId).putExtra(KEY, alert.key)
             .putExtra(TITLE, alert.title).putExtra(ASK, ask.id).putExtra(ALLOW, allow)
+            .putExtra(AT, SystemClock.elapsedRealtime())
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val act = PendingIntent.getBroadcast(this, 0, intent, flags)
         val action = Notification.Action.Builder(null, if (allow) "Allow" else "Deny", act)
-        // Whoever finds the phone locked cannot answer.
+        // From Android 12 on, a locked phone asks to be unlocked and then answers. Before, it sends
+        // the answer at once, and `answerAlert` refuses it.
         if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true)
         return action.build()
     }
@@ -205,32 +279,47 @@ class App : Application(), Listener {
     /** Answer what a notification asks. It is gone at once, and back if that did not work. */
     suspend fun answerAlert(intent: Intent) {
         val computer = intent.getStringExtra(COMPUTER) ?: return
-        val thread = intent.getStringExtra(THREAD) ?: return
+        val key = intent.getStringExtra(KEY) ?: return
         val ask = intent.getStringExtra(ASK) ?: return
-        val notes = getSystemService(NotificationManager::class.java)
-        val tag = "$computer/$thread"
-        notes.cancel(tag, NEEDS_YOU)
+        // Whoever finds the phone locked cannot answer. Where Android has it unlocked first, it says so
+        // a moment after it has let the answer through.
+        val guard = getSystemService(KeyguardManager::class.java)
+        var waits = if (Build.VERSION.SDK_INT >= 31) 10 else 0
+        while (guard.isDeviceLocked && waits-- > 0) delay(100)
+        if (guard.isDeviceLocked) {
+            Toast.makeText(this, "Unlock the phone to answer", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // It came up under the finger: nobody has read it.
+        if (SystemClock.elapsedRealtime() - intent.getLongExtra(AT, 0) < 1000) return
+        val tag = "$computer/$key"
+        synchronized(this) { cancel(NEEDS_YOU, tag) }
         // No update in the middle of it.
         holds++
         try {
             core.answerAlert(computer, ask, intent.getBooleanExtra(ALLOW, false))
         } catch (e: CoreException) {
-            val note = note(computer, thread, intent.getStringExtra(TITLE) ?: "")
-            notes.notify(tag, NEEDS_YOU, note.setContentText("Not answered. ${why(e)}").build())
+            synchronized(this) {
+                // Answered elsewhere, or by this after all: there is nothing left to say.
+                if (core.outdated(computer, listOf(key)).isEmpty()) {
+                    val note = note(computer, intent.getStringExtra(THREAD), intent.getStringExtra(TITLE) ?: "")
+                    post(NEEDS_YOU, tag, note.setLocalOnly(true).setContentText(why(e)).setStyle(Notification.BigTextStyle().bigText(why(e))))
+                }
+            }
         } finally {
             holds--
             update.later()
         }
     }
 
-    /** Withdraws "Needs you" for what was answered elsewhere. */
-    override fun waiting(computer: String, threadIds: List<String>) {
-        val notes = getSystemService(NotificationManager::class.java)
-        for (shown in notes.activeNotifications) {
-            val tag = shown.tag ?: continue
-            val (of, thread) = tag.substringBefore('/') to tag.substringAfter('/')
-            if (shown.id == NEEDS_YOU && of == computer && thread !in threadIds) notes.cancel(tag, NEEDS_YOU)
-        }
+    /** Withdraws what no longer asks anything. */
+    @Synchronized
+    override fun waiting(computer: String) {
+        val asking = up().filter { it.id == NEEDS_YOU }.map { it.tag }
+        val its = asking.filter { it.startsWith("$computer/") }.map { it.removePrefix("$computer/") }
+        val old = core.outdated(computer, its)
+        for (key in old) cancel(NEEDS_YOU, "$computer/$key")
+        if (old.size == its.size) cancel(MORE, computer)
     }
 
     companion object {
@@ -240,8 +329,11 @@ class App : Application(), Listener {
         const val COMPUTER = "computer"
         private const val TITLE = "title"
         private const val ASK = "ask"
+        private const val KEY = "key"
+        private const val AT = "at"
         private const val ALLOW = "allow"
         private const val NEEDS_YOU = 2
         private const val FINISHED = 3
+        private const val MORE = 4
     }
 }

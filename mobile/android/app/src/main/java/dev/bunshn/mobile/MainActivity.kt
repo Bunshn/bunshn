@@ -138,7 +138,7 @@ private fun Root(app: App) {
     }
     when {
         app.pairing || link == Link.Unpaired -> PairScreen(app, version)
-        settings -> SettingsScreen(app, link, version) { settings = false }
+        settings -> SettingsScreen(app, version) { settings = false }
         chat != null -> ChatScreen(app, chat, link, version)
         else -> screens.SaveableStateProvider("threads") {
             ThreadsScreen(app, link, version) { settings = true }

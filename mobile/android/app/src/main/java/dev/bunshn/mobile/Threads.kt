@@ -174,7 +174,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         }
     }
     if (switching) Sheet({ switching = false }) { close ->
-        for (its in computers) Pickable(its.name, its.current, if (its.address != its.name) its.address else "") {
+        for (its in computers) Pickable(its.name, its.current, its.hint()) {
             app.switchTo(its.id)
             close()
         }

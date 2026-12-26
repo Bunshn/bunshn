@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
 
 /** An agent is working. */
@@ -101,6 +102,18 @@ fun Note(
 @Composable
 fun ErrorNote(why: String) {
     if (why.isNotEmpty()) Note(R.drawable.circle_alert, why, MaterialTheme.colorScheme.error)
+}
+
+/** Under the name of a computer: its address, and what is wrong with it. */
+fun ComputerInfo.hint(offline: String? = "Offline"): String {
+    val wrong = when (link) {
+        is Link.Offline -> offline
+        Link.OldApp -> "Has a newer Bunshn: update this app"
+        Link.OldComputer -> "Update Bunshn on it"
+        Link.Unknown -> "No longer knows this phone: pair it again"
+        else -> null
+    }
+    return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
 }
 
 /** What is wrong with the connection, if anything. */

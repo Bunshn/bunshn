@@ -53,6 +53,7 @@ phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ 
 
 - **No relay server.** The phone reaches the machine directly: same Wi-Fi or Tailscale. Tailscale is the recommended way, as it keeps port 7878 off the open network.
 - **Notifications without push.** Push needs Google's service and a relay. A foreground service keeps a connection to each paired computer instead, at the price of a lasting notification. Each computer beside the one in use costs a connection, a packet about every 15 seconds each way and what its agents stream; one that does not answer is tried at most every 10 minutes once it has been away for long.
+- **A computer is not trusted with the phone.** All of them are connected at once, so each has a limit: what is kept of its asks and how many notifications it may have up (`watch.rs`). Each ask has its own notification, so that no answer goes to another one than was read.
 - **Token storage.** App-private storage, left out of backups. Android Keystore later: it helps only on a rooted or compromised phone.
 
 ## Risks

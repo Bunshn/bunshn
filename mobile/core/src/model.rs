@@ -5,13 +5,14 @@ use std::collections::HashMap;
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    Approval, ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId,
-    Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
+    QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::Link;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
+use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DiagramKind {
@@ -43,7 +44,11 @@ pub struct State {
     /// The chats of the open thread, of those on the trail, and of the sub-threads of all these.
     pub logs: HashMap<ThreadId, Log>,
     /// What the agents of all threads wait for, the oldest first.
-    pub asks: HashMap<ThreadId, Vec<Approval>>,
+    pub asks: HashMap<ThreadId, Asks>,
+    /// The threads that wait for the user without a word here of what they ask.
+    pub unasked: HashMap<ThreadId, Unasked>,
+    /// The computer has sent its list of threads.
+    pub listed: bool,
     /// Diagram images, by source.
     pub diagrams: HashMap<String, Diagram>,
     /// What is typed for each thread but not sent, and what the server has of it.
@@ -227,12 +232,7 @@ impl State {
                     }
                 }
                 if let Some(id) = log::of(&e).cloned() {
-                    let asks = self.asks.entry(id.clone()).or_default();
-                    log::note_ask(asks, &e);
-                    // What a turn still asked ended with it.
-                    if asks.is_empty() || matches!(e, Event::TurnCompleted { .. }) {
-                        self.asks.remove(&id);
-                    }
+                    self.note_ask(&id, &e);
                     self.on_log(&id, |log, at| log.apply(e, at));
                 }
             }

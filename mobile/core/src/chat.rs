@@ -567,6 +567,19 @@ pub fn keys(a: &Approval, typed: Vec<String>) -> Vec<(String, Secret)> {
     all.filter(|(_, key)| !key.0.is_empty()).collect()
 }
 
+/// Whether what a permission allows is one line: a command, say, that does not go on in another.
+pub fn one_line(a: &Approval) -> bool {
+    let p = permit(
+        &a.tool_name,
+        &a.input_summary,
+        &a.input_json,
+        &str::to_owned,
+    );
+    let broken = |text: &str| text.contains('\n');
+    let lines = p.texts.iter().map(|t| t.lines.len()).sum::<usize>();
+    lines <= 1 && !broken(&p.target) && !p.short.iter().any(|(k, v)| broken(k) || broken(v))
+}
+
 /// What a permission allows, line by line. What is short comes first, so that no long text
 /// pushes it out of sight.
 fn lines(p: &Permit, root: &str) -> Vec<AskLine> {

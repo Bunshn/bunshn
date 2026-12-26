@@ -77,7 +77,7 @@ private val MICS = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
+fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
     val prefs = app.prefs
     val computers = remember(version) { app.core.computers() }
     var rename by remember { mutableStateOf<ComputerInfo?>(null) }
@@ -131,12 +131,9 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
             Choice("Microphone", MICS, prefs.mic) { prefs.mic = it }
 
             Gap()
-            // Who looks for the cause of "Offline" finds it here.
-            val why = (link as? Link.Offline)?.why ?: ""
             for (its in computers) {
-                val hint = listOf(its.address.takeIf { a -> a != its.name }, why.takeIf { its.current })
-                    .filterNot { line -> line.isNullOrEmpty() }.joinToString("\n")
-                Setting(its.name, hint = hint) {
+                // Who looks for the cause of "Offline" finds it here.
+                Setting(its.name, hint = its.hint((its.link as? Link.Offline)?.why)) {
                     IconButton({ rename = its }) {
                         Icon(painterResource(R.drawable.pencil), "Rename ${its.name}", Modifier.size(18.dp))
                     }

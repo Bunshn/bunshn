@@ -1,20 +1,28 @@
 //! What is worth a notification, and the computers the phone is paired with but does not show. Each
 //! of those has a connection of its own that keeps only its list of threads and what they ask.
 
-use std::{collections::HashMap, path::Path, sync::Arc, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, Event, Request, Response, Snapshot, Thread, ThreadId,
-    ThreadStatus,
+    Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
+    ThreadId, ThreadStatus,
 };
 use smol::channel::{Sender, bounded};
 
-use crate::chat::Ask;
+use crate::chat::{Ask, one_line};
 use crate::computers::id as id_of;
 use crate::log;
 use crate::model::State;
 use crate::net::{Net, NetMsg};
-use crate::{Core, CoreError, Inner, Link, Listener, Pending, Reply, failed, lock};
+use crate::{Core, CoreError, Inner, Link, Listener, Pending, Reply, failed, lock, saved_token};
 
 /// The longest wait between attempts to connect to a computer that is not on screen, in seconds:
 /// one that is off, or out of reach, must not cost battery. Coming back to the app or to a network
@@ -22,6 +30,25 @@ use crate::{Core, CoreError, Inner, Link, Listener, Pending, Reply, failed, lock
 const MOST: u64 = 600;
 /// How long an answer from a notification may take. Android gives its receiver ten seconds.
 const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
+
+// A computer may say anything, and what the phone keeps of it for alerts must stay small. Of what
+// is more, an alert says to open the app.
+/// Asks kept of one thread, and the threads they are kept of.
+const ASKS: usize = 8;
+const THREADS: usize = 100;
+/// Bytes of an ask. A notification has room for far less.
+const INPUT: usize = 4096;
+/// Bytes of an id.
+const ID: usize = 100;
+/// Characters of a title, and of a text.
+const TITLE: usize = 200;
+const TEXT: usize = 600;
+/// Notifications that one computer may have up, and all of them. Android takes 50 of an app, and
+/// the lasting one, those that head groups and `Place::More` count too.
+const NOTES: usize = 8;
+const ALL_NOTES: usize = 36;
+
+const LOOK: &str = "Open the app to see what it asks";
 
 /// A thread stopped and waits for the user, or its turn ended.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -31,6 +58,9 @@ pub struct Alert {
     /// Its name, "" if the phone knows no other.
     pub computer_name: String,
     pub thread_id: String,
+    /// Which notification of the computer it is, for one that asks something. Each ask has its
+    /// own, so that an answer never goes to what took the place of what was read.
+    pub key: String,
     pub title: String,
     /// It asks something; otherwise its turn ended.
     pub needs_you: bool,
@@ -43,13 +73,25 @@ pub struct AlertAsk {
     /// For `Core::answer_alert`.
     pub id: String,
     pub text: String,
-    /// While the notification is folded to one row. Android has Allow under it then too, so it
-    /// shows all that this allows or says that it does not.
+    /// While the notification is folded to one row. Android may have Allow under it then too, so
+    /// it shows all that this allows or says that it does not.
     pub folded: String,
-    /// It can be allowed from there: `text` says all that this allows.
+    /// It can be allowed from there: `text` says all that this allows, and has room.
     pub allow: bool,
     /// It can be denied from there. Questions are for the app.
     pub deny: bool,
+}
+
+/// Where a notification goes, so that no computer takes the room of the others.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    /// Beside the others.
+    Beside,
+    /// In the place of the computer's oldest one that says a turn ended.
+    Instead,
+    /// It has no place: one for all such says to open the app.
+    More,
+    Nowhere,
 }
 
 /// What came of something heard: a thread, and whether it asks something.
@@ -66,30 +108,228 @@ fn turned(state: &State, t: &Thread) -> News {
     (was != t.status && (needs_you || ended)).then(|| (t.id.clone(), needs_you))
 }
 
-/// Whether a notification has room for all of `lines`: about what Android shows of a long one.
-fn fits(lines: &[String], room: usize) -> bool {
-    let rows = |l: &String| {
-        // A character that is not Latin may be twice as wide.
-        let wide: usize = l.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-        wide.div_ceil(36).max(1)
-    };
-    lines.iter().map(rows).sum::<usize>() <= room
+/// The start of `text`, at most `most` characters.
+fn start(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// What a notification has room for. Without a width, for nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Room {
+    /// Of the screen, in dp.
+    pub width: f32,
+    /// How much larger than usual the phone's text is.
+    pub scale: f32,
+}
+
+impl Room {
+    /// The width of a character at the usual size of 14 sp, in dp, rather too much than too little:
+    /// what does not fit must not be allowed.
+    fn wide(c: char) -> f32 {
+        match c {
+            'W' | 'M' | 'm' | 'w' | '@' | '%' | '&' => 14.0,
+            '\t' => 60.0,
+            c if c.is_ascii_uppercase() => 11.0,
+            c if c.is_ascii() => 9.0,
+            _ => 18.0,
+        }
+    }
+
+    /// The rows that a line takes, broken between words.
+    fn rows(self, line: &str) -> usize {
+        // Beside the text are the icon and the arrow. On a large screen a notification is no wider
+        // than on a phone.
+        let row = (self.width.min(411.0) - 120.0) / self.scale.max(1.0);
+        if row < 90.0 {
+            return usize::MAX;
+        }
+        let (mut rows, mut used) = (1, 0.0);
+        for word in line.split_inclusive(' ') {
+            let mut word: f32 = word.chars().map(Self::wide).sum();
+            if used > 0.0 && used + word > row {
+                rows += 1;
+                used = 0.0;
+            }
+            while word > row {
+                rows += 1;
+                word -= row;
+            }
+            used += word;
+        }
+        rows
+    }
+
+    /// Whether all of `lines` shows in an unfolded notification.
+    fn fits(self, lines: &[String]) -> bool {
+        // Android cuts by the row at the usual size, and by height at a larger one, where the title
+        // and the buttons take more of it.
+        let most = match self.scale > 1.0 {
+            true => (7.0 / self.scale) as usize - 1,
+            false => 7,
+        };
+        let rows = lines.iter().map(|l| self.rows(l));
+        rows.fold(0, usize::saturating_add) <= most
+    }
+}
+
+/// What a thread's agent waits for, as much of it as an alert needs.
+#[derive(Debug, Default)]
+pub struct Asks {
+    /// The oldest first. One without any input was too large to keep.
+    list: Vec<Approval>,
+    /// There are more than those.
+    more: bool,
+}
+
+impl Asks {
+    fn of(all: &[Approval]) -> Self {
+        let mut asks = Self::default();
+        for a in all {
+            let input = [&a.tool_name, &a.input_summary, &a.input_json];
+            asks.keep(&a.thread_id, &a.approval_id, input, &a.questions);
+        }
+        // What cannot be kept at all is not asked for again and again.
+        asks.more &= !asks.list.is_empty();
+        asks
+    }
+
+    fn keep(&mut self, of: &ThreadId, id: &ApprovalId, input: [&String; 3], asks: &[Question]) {
+        if self.list.len() >= ASKS || id.0.len() > ID {
+            self.more = true;
+            return;
+        }
+        let whole = input.iter().map(|s| s.len()).sum::<usize>() <= INPUT;
+        let [tool_name, input_summary, input_json] =
+            input.map(|s| if whole { s.clone() } else { String::new() });
+        self.list.push(Approval {
+            approval_id: id.clone(),
+            thread_id: of.clone(),
+            call_id: None,
+            tool_name,
+            input_summary,
+            input_json,
+            questions: Self::first(asks),
+        });
+    }
+
+    /// They are answered in the app: an alert only shows what the first one asks.
+    fn first(questions: &[Question]) -> Vec<Question> {
+        let first = questions.first().map(|q| Question {
+            header: String::new(),
+            question: start(&q.question, TEXT),
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+        });
+        first.into_iter().collect()
+    }
+
+    fn note(&mut self, e: &Event) {
+        match e {
+            Event::ApprovalRequested {
+                thread_id,
+                approval_id,
+                tool_name,
+                input_summary,
+                input_json,
+                ..
+            } => {
+                let input = [tool_name, input_summary, input_json];
+                self.keep(thread_id, approval_id, input, &[]);
+            }
+            Event::QuestionAsked {
+                approval_id,
+                questions,
+                ..
+            } => {
+                let its = |a: &&mut Approval| a.approval_id == *approval_id;
+                if let Some(a) = self.list.iter_mut().find(its) {
+                    a.questions = Self::first(questions);
+                }
+            }
+            Event::ApprovalResolved { approval_id, .. } => {
+                self.list.retain(|a| a.approval_id != *approval_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a thread asks is not known here: the computer is to say.
+#[derive(Debug)]
+pub struct Unasked {
+    /// Its alert waits for that.
+    tell: bool,
+    /// The request is out, on this connection.
+    sent: bool,
+}
+
+/// A thread that waits for the user.
+#[derive(Debug, PartialEq)]
+pub struct Waits {
+    thread: ThreadId,
+    /// What it asks first; `None` if that could not be kept.
+    ask: Option<ApprovalId>,
+    /// False until the computer has said what it asks.
+    known: bool,
+}
+
+/// `Alert::key`.
+fn key(thread: &ThreadId, ask: Option<&ApprovalId>) -> String {
+    format!("{}/{}", thread.0, ask.map_or("", |a| &a.0))
 }
 
 impl State {
     /// What a thread asks first: that is what its alert is about.
     fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
-        self.asks.get(id)?.first()
+        self.asks.get(id)?.list.first()
     }
 
-    /// The threads that ask the user something.
-    pub fn waiting(&self) -> Vec<ThreadId> {
-        let asks = |t: &&Thread| t.status == ThreadStatus::NeedsYou;
-        self.threads
+    fn needs_you(&self, id: &ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|t| t.status == ThreadStatus::NeedsYou)
+    }
+
+    /// The threads that ask the user something, and what.
+    pub fn waiting(&self) -> Vec<Waits> {
+        let asks = self
+            .threads
             .iter()
-            .filter(asks)
-            .map(|t| t.id.clone())
-            .collect()
+            .filter(|t| t.status == ThreadStatus::NeedsYou);
+        let waits = |t: &Thread| Waits {
+            thread: t.id.clone(),
+            ask: self.first_ask(&t.id).map(|a| a.approval_id.clone()),
+            known: !self.unasked.contains_key(&t.id),
+        };
+        asks.map(waits).collect()
+    }
+
+    /// Keep what the agents ask up to date with an event of the thread `id`.
+    pub fn note_ask(&mut self, id: &ThreadId, e: &Event) {
+        // What a turn still asked ended with it.
+        if matches!(e, Event::TurnCompleted { .. }) {
+            self.asks.remove(id);
+            return;
+        }
+        if !self.asks.contains_key(id) {
+            // Without a place for it, its alert says to open the app.
+            if !matches!(e, Event::ApprovalRequested { .. }) || self.asks.len() >= THREADS {
+                return;
+            }
+        }
+        let asks = self.asks.entry(id.clone()).or_default();
+        asks.note(e);
+        if asks.list.is_empty() {
+            // Those that were not kept are next.
+            if asks.more {
+                let (tell, sent) = (true, false);
+                self.unasked.insert(id.clone(), Unasked { tell, sent });
+            }
+            self.asks.remove(id);
+        }
     }
 
     /// Apply an event, and say what it is worth.
@@ -99,14 +339,14 @@ impl State {
             _ => None,
         };
         let of = log::of(&e).cloned();
-        let before = of.as_ref().and_then(|id| self.first_ask(id)).cloned();
+        let first = |s: &Self, id: &ThreadId| s.first_ask(id).map(|a| a.approval_id.clone());
+        let before = of.as_ref().and_then(|id| first(self, id));
         self.apply_event(e);
         news.or_else(|| {
             // One question after the other: the alert is about the next.
             let id = of?;
-            let next = self.first_ask(&id)?;
-            let asks = self.thread(&id)?.status == ThreadStatus::NeedsYou;
-            (asks && before.as_ref() != Some(next)).then_some((id, true))
+            let next = first(self, &id)?;
+            (self.needs_you(&id) && before != Some(next)).then_some((id, true))
         })
     }
 
@@ -115,58 +355,109 @@ impl State {
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
         let known = !self.threads.is_empty();
         let news = s.threads.iter().filter_map(|t| turned(self, t));
-        let news = if known { news.collect() } else { Vec::new() };
+        let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
+        self.listed = true;
         let waiting = self.waiting();
-        self.asks.retain(|id, _| waiting.contains(id));
+        self.asks
+            .retain(|id, _| waiting.iter().any(|w| w.thread == *id));
+        // The list does not say what they ask. What is new is told once that is here.
+        let old = std::mem::take(&mut self.unasked);
+        for Waits { thread, .. } in waiting.into_iter().take(THREADS) {
+            let new = news.iter().any(|(id, _)| *id == thread);
+            let tell = new || old.get(&thread).is_some_and(|u| u.tell);
+            self.unasked.insert(thread, Unasked { tell, sent: false });
+        }
+        news.retain(|(id, _)| !self.unasked.contains_key(id));
         news
     }
 
-    /// The approvals a thread has open, which a list of threads does not say. `tell`: its alert is
-    /// out already, without them.
-    pub fn asked(&mut self, id: ThreadId, asks: Vec<Approval>, tell: bool) -> News {
-        let before = self.first_ask(&id).cloned();
-        self.asks.insert(id.clone(), asks);
-        let now = self.first_ask(&id)?;
-        let moved = before.is_some_and(|b| b.approval_id != now.approval_id);
-        (tell || moved).then_some((id, true))
+    /// A new connection: nothing is asked on it yet.
+    pub fn ask_again(&mut self) {
+        self.unasked.values_mut().for_each(|u| u.sent = false);
     }
 
-    fn alert(&self, (id, needs_you): (ThreadId, bool)) -> Option<Alert> {
-        let t = self.thread(&id)?;
-        let ask = self.first_ask(&id).filter(|_| needs_you);
-        let ask = ask.map(|a| {
+    /// The threads whose asks are to be asked for now (`open_asks`).
+    pub fn take_unasked(&mut self) -> Vec<ThreadId> {
+        let left = self.unasked.iter_mut().filter(|(_, u)| !u.sent);
+        let ask = |(id, u): (&ThreadId, &mut Unasked)| {
+            u.sent = true;
+            id.clone()
+        };
+        left.map(ask).collect()
+    }
+
+    /// The approvals a thread has open; `None` if the computer does not say.
+    pub fn asked(&mut self, id: ThreadId, asks: Option<&[Approval]>) -> News {
+        let tell = self.unasked.remove(&id).is_some_and(|u| u.tell);
+        let first = |s: &Self| s.first_ask(&id).map(|a| a.approval_id.clone());
+        let before = first(self);
+        if let Some(asks) = asks.map(Asks::of) {
+            match asks.list.is_empty() {
+                true => drop(self.asks.remove(&id)),
+                false => drop(self.asks.insert(id.clone(), asks)),
+            }
+        }
+        let now = first(self);
+        let moved = before.is_some() && now.is_some() && before != now;
+        (self.needs_you(&id) && (tell || moved)).then_some((id, true))
+    }
+
+    /// Whether the notification `key` still says what is so. Without a list, nobody knows better.
+    fn holds(&self, its: &str) -> bool {
+        let same = |w: &Waits| match w.known {
+            true => key(&w.thread, w.ask.as_ref()) == its,
+            false => its.starts_with(&key(&w.thread, None)),
+        };
+        !self.listed || self.waiting().iter().any(same)
+    }
+
+    fn alert(&self, room: Room, (id, needs_you): (ThreadId, bool)) -> Option<Alert> {
+        let t = self.thread(&id).filter(|_| id.0.len() <= ID)?;
+        let first = self.first_ask(&id).filter(|_| needs_you);
+        let ask = first.map(|a| {
+            // A yes to a question says nothing.
+            let deny = a.questions.is_empty();
+            // `INPUT`.
+            if a.input_json.is_empty() && deny {
+                return AlertAsk {
+                    id: a.approval_id.0.clone(),
+                    text: LOOK.into(),
+                    folded: LOOK.into(),
+                    allow: false,
+                    deny,
+                };
+            }
             let shown = Ask::new(a, &self.place(&id));
             let title = Some(shown.title).filter(|t| !t.is_empty());
             let lines = shown.lines.into_iter().map(|l| l.text);
             let questions = shown.questions.into_iter().map(|q| q.text);
             let all: Vec<_> = title.into_iter().chain(lines).chain(questions).collect();
-            // A yes to a question, or without the key it wants, says nothing.
-            let deny = a.questions.is_empty();
-            let allow = deny && fits(&all, 7) && shown.keys.is_empty();
-            let text = all.join("\n");
-            let text = match text.char_indices().nth(600) {
-                Some((end, _)) => format!("{}…", &text[..end]),
-                None => text,
-            };
-            let row = text.replace('\n', " ");
-            let folded = match allow && !fits(std::slice::from_ref(&row), 1) {
+            // Nor one without the key it wants. Of several lines a folded notification makes one,
+            // which may read as something else.
+            let allow = deny && shown.keys.is_empty() && one_line(a) && room.fits(&all);
+            let row = start(&all.join(" ⏎ "), TEXT);
+            // The screen breaks lines too, without a mark.
+            let end = if one_line(a) || !deny { "\n" } else { " ⏎\n" };
+            let text = start(&all.join(end), TEXT);
+            let folded = match allow && room.rows(&row) > 1 {
                 true => "Asks to do something: expand to read it".into(),
                 false => row,
             };
             AlertAsk {
                 id: a.approval_id.0.clone(),
-                allow,
-                folded,
-                deny,
                 text,
+                folded,
+                allow,
+                deny,
             }
         });
         Some(Alert {
             computer: String::new(),
             computer_name: String::new(),
             thread_id: id.0.clone(),
-            title: t.title.clone(),
+            key: key(&id, first.map(|a| &a.approval_id)),
+            title: start(&t.title, TITLE),
             needs_you,
             ask,
         })
@@ -186,18 +477,18 @@ pub fn open_asks(thread_id: ThreadId) -> Request {
 #[derive(Default)]
 pub struct Tell {
     alerts: Vec<Alert>,
-    waiting: Option<Vec<String>>,
+    waiting: bool,
 }
 
 impl Tell {
-    /// After `state` has heard something. `before`: the threads that asked something until then.
-    /// `always` says which ask now, also if none has changed.
+    /// After `state` has heard something. `before`: what waited until then. `always` says that it
+    /// has changed, also if it has not.
     pub fn new(
         me: &Inner,
         state: &State,
         computer: &str,
         news: Vec<(ThreadId, bool)>,
-        before: &[ThreadId],
+        before: &[Waits],
         always: bool,
     ) -> Self {
         let name = me.computers.get(computer).map(|c| c.name.clone());
@@ -207,18 +498,17 @@ impl Tell {
             computer_name: name.clone().unwrap_or_default(),
             ..a
         };
-        let alerts = news.into_iter().filter_map(|n| state.alert(n));
-        let now = state.waiting();
+        let alerts = news.into_iter().filter_map(|n| state.alert(me.room, n));
         Tell {
             alerts: alerts.map(whole).collect(),
-            waiting: (always || now != before).then(|| now.into_iter().map(|id| id.0).collect()),
+            waiting: always || state.waiting() != before,
         }
     }
 
     pub fn tell(self, listener: &Arc<dyn Listener>, computer: &str) {
-        // First: a turn that has ended puts its own notification in that one's place.
-        if let Some(threads) = self.waiting {
-            listener.waiting(computer.to_owned(), threads);
+        // First: what is out of date makes room.
+        if self.waiting {
+            listener.waiting(computer.to_owned());
         }
         for alert in self.alerts {
             listener.attention(alert);
@@ -228,7 +518,7 @@ impl Tell {
 
 enum Asked {
     /// See `State::asked`.
-    Asks(ThreadId, bool),
+    Asks(ThreadId),
     Reply(Sender<Reply>),
 }
 
@@ -238,7 +528,7 @@ pub struct Watch {
     /// Tells it from an earlier one to the same computer.
     no: u64,
     pub renewed: bool,
-    state: State,
+    pub state: State,
     pending: HashMap<u64, Asked>,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<Sender<()>>,
@@ -266,24 +556,17 @@ impl Watch {
     }
 
     fn hear(&mut self, msg: NetMsg) -> Vec<(ThreadId, bool)> {
-        match msg {
+        let news = match msg {
             NetMsg::Online(snapshot, _) => {
                 self.state.conn = Link::Online;
                 self.until_online.clear();
-                let Some(s) = snapshot else {
-                    return Vec::new();
-                };
-                let news = self.state.take(s);
-                for id in self.state.waiting() {
-                    let tell = news.iter().any(|(new, _)| *new == id);
-                    self.request(open_asks(id.clone()), Asked::Asks(id, tell));
-                }
-                news
+                self.state.ask_again();
+                snapshot.map_or_else(Vec::new, |s| self.state.take(s))
             }
             NetMsg::Offline(link) => {
                 self.state.conn = link;
                 self.pending.clear();
-                Vec::new()
+                return Vec::new();
             }
             NetMsg::Event(e) => self.state.hear(e).into_iter().collect(),
             NetMsg::Response(id, result) => match (self.pending.remove(&id), result) {
@@ -291,18 +574,35 @@ impl Watch {
                     let _ = tx.try_send(result);
                     Vec::new()
                 }
-                (Some(Asked::Asks(id, tell)), Ok(Response::TimelinePage { timeline, .. })) => {
-                    let news = self.state.asked(id, timeline.approvals, tell);
+                (Some(Asked::Asks(id)), result) => {
+                    let news = match &result {
+                        Ok(Response::TimelinePage { timeline, .. }) => {
+                            self.state.asked(id, Some(&timeline.approvals))
+                        }
+                        _ => self.state.asked(id, None),
+                    };
                     news.into_iter().collect()
                 }
-                _ => Vec::new(),
+                (None, _) => Vec::new(),
             },
             NetMsg::Ephemeral(_) | NetMsg::Paired(_) | NetMsg::PairFailed(_) => Vec::new(),
+        };
+        for id in self.state.take_unasked() {
+            self.request(open_asks(id.clone()), Asked::Asks(id));
         }
+        news
     }
 }
 
 impl Inner {
+    /// What is known of a computer, on screen or not.
+    fn state_of(&self, computer: &str) -> Option<&State> {
+        match self.computer == computer && self.net.is_some() {
+            true => Some(&self.state),
+            false => self.watches.get(computer).map(|w| &w.state),
+        }
+    }
+
     /// A computer gave a new token to the connection that is `live`, or to one that was left since:
     /// that one's is kept too, unless the present connection has a newer one.
     pub fn new_token(&mut self, dir: &Path, computer: &str, token: String, live: bool) {
@@ -310,6 +610,17 @@ impl Inner {
             || self.watches.get(computer).is_some_and(|w| w.renewed);
         if (live || !newer) && self.computers.set_token(computer, token) {
             self.save_computers(dir);
+            // The present one may have been refused with the token before: it tries this one.
+            if !live {
+                if self.computer == computer
+                    && let Some(net) = &self.net
+                {
+                    net.wake();
+                }
+                if let Some(w) = self.watches.get(computer) {
+                    w.wake();
+                }
+            }
         }
     }
 }
@@ -332,9 +643,10 @@ pub fn watch_others(
         }
         me.watched += 1;
         let no = me.watched;
+        let token = saved_token(inner, &id);
         let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
         let computer = id.clone();
-        let net = Net::start(pairing, me.down.clone(), MOST, move |msg| {
+        let net = Net::start(pairing, token, me.down.clone(), MOST, move |msg| {
             on_watch(&inner, &listener, &dir, no, &computer, msg)
         });
         me.watches.insert(id, Watch::new(net, no));
@@ -350,7 +662,7 @@ pub fn on_watch(
     computer: &str,
     msg: NetMsg,
 ) {
-    let tell = {
+    let (tell, moved) = {
         let mut me = lock(inner);
         let live = me.watches.get(computer).is_some_and(|w| w.no == no);
         if let NetMsg::Paired(p) = msg {
@@ -367,20 +679,54 @@ pub fn on_watch(
         let Some(mut w) = me.watches.remove(computer) else {
             return;
         };
-        let before = w.state.waiting();
+        let (before, link) = (w.state.waiting(), w.state.conn.clone());
         let listed = matches!(msg, NetMsg::Online(Some(_), _));
         let news = w.hear(msg);
+        let moved = w.state.conn != link;
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
         me.watches.insert(computer.to_owned(), w);
-        tell
+        (tell, moved)
     };
+    // The list of computers shows it.
+    if moved {
+        listener.changed();
+    }
     tell.tell(listener, computer);
 }
 
 #[uniffi::export]
 impl Core {
+    /// The width of the screen in dp and how much larger than usual the phone's text is: what a
+    /// notification has room for. Until this is said, none can be allowed from there.
+    pub fn notes_have(&self, width: f32, scale: f32) {
+        lock(&self.inner).room = Room { width, scale };
+    }
+
+    /// Of the notifications `keys` that a computer has up because it asks something (`Alert::key`),
+    /// those that no longer hold.
+    pub fn outdated(&self, computer: String, keys: Vec<String>) -> Vec<String> {
+        let me = lock(&self.inner);
+        let state = me.state_of(&computer);
+        let holds = |key: &String| state.is_some_and(|s| s.holds(key));
+        keys.into_iter().filter(|key| !holds(key)).collect()
+    }
+
+    /// Where one more notification of a computer goes, that has so many up which ask something
+    /// (`asking`) and which say a turn `ended`.
+    pub fn place(&self, asking: u32, ended: u32, needs_you: bool) -> Place {
+        let computers = lock(&self.inner).computers.list.len().max(1);
+        let most = (ALL_NOTES / computers).clamp(1, NOTES);
+        match (asking + ended) as usize {
+            up if up < most => Place::Beside,
+            _ if ended > 0 => Place::Instead,
+            _ if needs_you => Place::More,
+            _ => Place::Nowhere,
+        }
+    }
+
     /// Answer from a notification what an agent asks (`AlertAsk::id`), on whichever computer it is.
     /// The app may just have been started for it: this waits for the connection, but not for long.
+    /// The error is whole sentences.
     pub async fn answer_alert(
         &self,
         computer: String,
@@ -395,13 +741,17 @@ impl Core {
             },
             message: None,
         };
+        let no = |why: &str| failed(format!("Not answered. {why}"));
+        // Once it is on its way it may arrive, whatever comes back.
+        let maybe = || failed("May not have been answered: your computer did not confirm it");
+        let sent = AtomicBool::new(false);
         let answered = async {
             loop {
                 let (tx, reply) = bounded(1);
                 let (wake, online) = bounded::<()>(1);
-                let asked = {
+                {
                     let mut me = lock(&self.inner);
-                    if me.computer == computer && me.net.is_some() {
+                    let on = if me.computer == computer && me.net.is_some() {
                         let on = me.state.conn == Link::Online;
                         match on {
                             true => me.request(req.clone(), Pending::Reply(tx)),
@@ -416,21 +766,24 @@ impl Core {
                         }
                         on
                     } else {
-                        return Err(failed("This phone no longer knows that computer"));
-                    }
-                };
-                if asked {
+                        return Err(no("This phone no longer knows that computer"));
+                    };
+                    sent.store(on, Ordering::Relaxed);
+                }
+                if sent.load(Ordering::Relaxed) {
                     // The sender is dropped when the connection goes.
-                    let answer = reply.recv().await;
-                    let answer = answer.map_err(|_| failed("Connection lost"))?;
-                    return answer.map(drop).map_err(CoreError::from);
+                    let answer = reply.recv().await.map_err(|_| maybe())?;
+                    return answer.map(drop).map_err(|e| no(&e.message));
                 }
                 let _ = online.recv().await;
             }
         };
         let late = async {
             smol::Timer::after(ANSWER).await;
-            Err(failed("Your computer does not answer"))
+            Err(match sent.load(Ordering::Relaxed) {
+                true => maybe(),
+                false => no("Your computer does not answer"),
+            })
         };
         smol::future::or(answered, late).await
     }
