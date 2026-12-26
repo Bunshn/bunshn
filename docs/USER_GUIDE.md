@@ -154,6 +154,12 @@ flowchart TD
   shows that turn: its number and time, what was asked, what was done, then the running step, the
   reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
   cross means its last turn did not finish.
+- **Requests from further down:** what any thread below the open one asks waits in the strip above
+  the message box, oldest first, and its card says who needs you. **Answer** opens it in full with
+  its buttons, without leaving the thread; Ctrl+Shift+N goes through them. The buttons are off for a
+  second after each answer. In the sidebar a dot marks a thread that asks, and a ring with a number
+  the threads and projects above it. To see requests only in the thread that asks and on its
+  parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
@@ -499,7 +505,8 @@ Windows only.
 - **Tray menu:** Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** while the window is hidden or not focused, Bunshn shows a tray balloon and
   flashes the taskbar. Needs you only (default): approvals and questions. All: also finished or
-  failed turns on top-level threads. Off. Click the balloon to open that thread.
+  failed turns on top-level threads. Off. Click the balloon to open
+  that thread; for a request, the top thread with the request open.
 
 ## Settings
 
@@ -555,7 +562,7 @@ with Cmd.
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
-| Ctrl+Shift+N | Next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
+| Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
