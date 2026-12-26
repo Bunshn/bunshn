@@ -251,7 +251,7 @@ impl BunshnApp {
                     active
                         .iter()
                         .enumerate()
-                        .map(|(ix, a)| self.render_active_row(a, Some(ix == 0), cx)),
+                        .map(|(ix, a)| self.render_active_row(a, Some(ix == waiting.len()), cx)),
                 )
                 .into_any_element(),
             Shape::Folded => {
@@ -454,7 +454,7 @@ impl BunshnApp {
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, _, cx| app.show_first_of(&id, cx)))
             .child(dot(pal.warning_fg))
-            .child(way(&path, &pal).max_w(relative(0.55)).flex_none())
+            .child(way(&path, &pal).max_w(relative(0.55)).flex_shrink(1.))
             .child(
                 quiet(line.map_or_else(String::new, |l| match l.command {
                     true => format!("$ {}", l.what),
@@ -469,8 +469,14 @@ impl BunshnApp {
             .children(age.map(|s| quiet(s).flex_none()))
             .child(
                 Button::new(("answer", key))
-                    .label("Answer")
-                    .icon(icon("chevron-up"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child("Answer")
+                            .child(icon("chevron-up")),
+                    )
                     .ghost()
                     .xsmall()
                     .text_color(pal.primary)

@@ -126,7 +126,7 @@ pub(crate) fn ring(pal: &Palette) -> Div {
         .border_color(pal.warning_fg)
 }
 
-/// The names from the top down to the thread that asks, which is last and is not cut.
+/// The names from the top down to the thread that asks, which is last and is cut last.
 pub(crate) fn way(path: &[String], pal: &Palette) -> Div {
     let (last, above) = path.split_last().map_or(("", &[][..]), |(l, a)| (l, a));
     let mut out = div().flex().items_center().gap(px(5.)).min_w_0();
@@ -135,7 +135,7 @@ pub(crate) fn way(path: &[String], pal: &Palette) -> Div {
             .child(
                 div()
                     .min_w(px(24.))
-                    .flex_shrink(1.)
+                    .flex_shrink(1000.)
                     .truncate()
                     .text_color(pal.muted_fg)
                     .child(name.clone()),
@@ -148,8 +148,8 @@ pub(crate) fn way(path: &[String], pal: &Palette) -> Div {
     }
     out.child(
         div()
-            .flex_none()
-            .max_w(relative(0.8))
+            .min_w(px(24.))
+            .flex_shrink(1.)
             .truncate()
             .font_weight(FontWeight::MEDIUM)
             .child(last.to_owned()),
@@ -721,6 +721,8 @@ impl BunshnApp {
             ),
             None => foot,
         };
+        let say = open.say.as_ref();
+        let say = say.filter(|say| r.over.is_none() || !say.read(cx).value().is_empty());
         let loading = item.is_none() && r.over.is_none() && r.why.is_empty();
         let bar = Scrollbar::vertical(&open.scroll).id("ask-open-bar");
         Some(
@@ -772,7 +774,8 @@ impl BunshnApp {
                         )
                 }))
                 .children(foot.map(|f| f.flex_none()))
-                .children((open.say.as_ref()).map(|say| {
+                // Once it is over, only words that are typed stay, to be copied.
+                .children(say.map(|say| {
                     div()
                         .flex_none()
                         .px(px(14.))

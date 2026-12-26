@@ -329,7 +329,7 @@ impl BunshnApp {
                 pal,
                 "Show requests in the threads above",
                 Some(
-                    "What a sub-thread asks can be answered in every thread above it. This computer keeps it",
+                    "What a sub-thread asks can be answered in every thread above it. Set it on each device",
                 ),
                 above,
             ))
