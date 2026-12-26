@@ -218,15 +218,24 @@ impl<'a> Aside<'a> {
     fn new(cwd: &'a Path) -> Result<Self> {
         let index = Scratch::new("index");
         let own = git::ok(cwd, &["rev-parse", "--git-path", "index"])?;
-        match std::fs::copy(cwd.join(own), &index.0) {
+        let own = cwd.join(own);
+        match std::fs::copy(&own, &index.0) {
+            // As old as the user's: git reads again only the files that are not older than its
+            // index, and would miss an edit that keeps the size, in the second of the last commit.
+            Ok(_) => {
+                let time = std::fs::metadata(&own)?.modified()?;
+                let copy = std::fs::OpenOptions::new().write(true).open(&index.0)?;
+                copy.set_modified(time)?;
+            }
             // Nothing was ever staged.
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
-            _ => Ok(Self {
-                cwd,
-                index,
-                quiet: git::Quiet::of(cwd)?,
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => Err(e)?,
         }
+        Ok(Self {
+            cwd,
+            index,
+            quiet: git::Quiet::of(cwd)?,
+        })
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -744,6 +753,24 @@ mod tests {
         commit_all(&dir, "ahead");
         assert_eq!(names(&dir, &NOW), [""; 0]);
         assert_eq!(names(&dir, &base(None)), ["ahead.txt"]);
+    }
+
+    /// The file has the size and the time it had when it was committed.
+    #[test]
+    fn an_edit_in_the_second_of_the_commit_is_seen() {
+        let dir = repo(&[("a.txt", "a\n")]);
+        git::ok(&dir, &["config", "core.trustctime", "false"]).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let date = |name: &str| {
+            let file = std::fs::OpenOptions::new().write(true).open(dir.join(name));
+            file.unwrap().set_modified(then).unwrap();
+        };
+        date("a.txt");
+        git::ok(&dir, &["update-index", "--refresh"]).unwrap();
+        save(&dir, &[("a.txt", "b\n")]);
+        date("a.txt");
+        date(".git/index");
+        assert_eq!(only(diff(&dir, &NOW).unwrap()).path, "a.txt");
     }
 
     #[test]
