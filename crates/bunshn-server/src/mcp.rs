@@ -1413,8 +1413,8 @@ impl Scope {
         }
     }
 
-    /// The caller may see and delete `a`: with Tree access only automations its own tree made,
-    /// and none that names a thread it does not see.
+    /// The caller may see and delete `a`: with Tree access, or without a project, only automations
+    /// its own tree made, and none that names a thread it does not see.
     fn manages(&self, a: &Automation) -> bool {
         let source = match &a.trigger {
             Trigger::TurnEnded { source, .. } | Trigger::NeedsApproval { source, .. } => {
@@ -1442,6 +1442,8 @@ impl Scope {
         match self.access {
             AgentAccess::Off => false,
             AgentAccess::Tree => mine(),
+            // Threads without a project share a hidden one.
+            AgentAccess::Project if self.me.projectless() => mine(),
             AgentAccess::Project => a.project_id == self.me.project_id,
             AgentAccess::All => true,
         }
@@ -2288,6 +2290,51 @@ mod side_tests {
             };
             assert_eq!(manages("parent", &ended, to("child"), None), no);
             assert_eq!(manages("side", &timer, to(hidden), None), yes);
+        }
+    }
+
+    #[test]
+    fn threads_without_a_project_do_not_share_their_automations() {
+        let none = ProjectId(bunshn_protocol::ORCHESTRATOR_PROJECT.into());
+        let own = |id: &str, parent: Option<&str>| Thread {
+            id: ThreadId(id.into()),
+            project_id: none.clone(),
+            parent_id: parent.map(|p| ThreadId(p.into())),
+            ..family().remove(0)
+        };
+        let threads = vec![
+            own("loose", None),
+            own("child", Some("loose")),
+            own("other", None),
+        ];
+        let manages = |access: AgentAccess, by: Option<&str>| {
+            let scope = Scope {
+                me: threads[0].clone(),
+                access,
+                threads: threads.clone(),
+            };
+            scope.manages(&Automation {
+                id: "a".into(),
+                project_id: none.clone(),
+                name: String::new(),
+                prompt: String::new(),
+                trigger: Trigger::Every { minutes: 5 },
+                target: AutomationTarget::NewThread,
+                enabled: true,
+                created_by: by.map(|id| ThreadId(id.into())),
+                last_run: None,
+                next_run: None,
+                last_error: None,
+            })
+        };
+        for (by, mine) in [
+            (Some("loose"), true),
+            (Some("child"), true),
+            (Some("other"), false),
+            (None, false),
+        ] {
+            assert_eq!(manages(AgentAccess::Project, by), mine, "{by:?}");
+            assert!(manages(AgentAccess::All, by));
         }
     }
 

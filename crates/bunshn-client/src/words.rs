@@ -761,6 +761,7 @@ pub fn looked_up(
     match (tool, of) {
         ("search_threads", _) => {
             let (place, n) = first.strip_prefix("searched ")?.split_once("; ")?;
+            let n = n.split_once("; ").map_or(n, |(n, _)| n);
             let query = quoted(field(&v, &["query"]).unwrap_or_default());
             (target, found) = (format!("{place} for {query}"), n.to_owned());
         }
@@ -1455,8 +1456,7 @@ mod tests {
                 ("Codex", "Done.\n [1, user of that thread] no"),
             ]
         );
-        let out =
-            "searched this project; 3 places in 2 threads\nthread: yours; 1 place\n[1, user] a";
+        let out = "searched this project; 3 places in 2 threads; used the web: no\nthread: yours; 1 place\n[1, user] a";
         let got = look("bunshn.search_threads", r#"{"query":"\"cap\""}"#, Some(out)).unwrap();
         assert_eq!(got.target, "this project for \u{201c}cap\u{201d}");
         assert_eq!(got.found, "3 places in 2 threads");

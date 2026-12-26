@@ -66,7 +66,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 - **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
 - **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.
-- **`used the web`** is yes when a tool of the thread, or of one below it, was a web tool, a shared tool or an MCP server other than Bunshn, or a look-up in a thread that had; and when the thread it was forked from had. A shell that reads the web is not seen.
+- **`used the web`** is yes when a tool of the thread, or of one below it, was a web tool, a shared tool or an MCP server other than Bunshn, or a look-up in a thread that had; and when the thread it was forked from had. A search says it for all threads it found, in its first line, because only the start of an output is kept. A shell that reads the web is not seen.
 - **After a compaction** the next prompt tells the agent that it can read the thread back (`READ_BACK`), and a handoff says so too (`LOOK_UP`). Grok does not say when it compacts.
 - **`get_attachment`** gives only files that Bunshn keeps for a thread the caller may read, whatever path a message names.
 
@@ -140,7 +140,7 @@ Access levels guard against an agent's mistakes, not against a hostile one. The 
 
 Further limits:
 
-- Threads without a project share a hidden one, and have nothing to do with each other: with `Project` access too, each reaches only its own tree.
+- Threads without a project share a hidden one, and have nothing to do with each other: with `Project` access too, each reaches only its own tree and the automations made in it.
 - Side chats, and what is below them, are reached only from inside.
 - No thread may message, interrupt or wait on itself.
 - The existing depth limit (3) and busy-children limit (8) still apply.
