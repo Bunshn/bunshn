@@ -661,7 +661,10 @@ impl BunshnApp {
             tl_rows: Vec::new(),
             asked: Default::default(),
         };
-        app.load_unsent(&unsent_dir);
+        // Tests have folders of their own.
+        if !cfg!(test) {
+            app.load_unsent(&unsent_dir);
+        }
         app
     }
 
@@ -1681,7 +1684,12 @@ impl Render for BunshnApp {
                 );
             });
         }
-        if let Some(e) = self.settings_err.take() {
+        for e in self
+            .settings_err
+            .take()
+            .into_iter()
+            .chain(self.unsent.note.take())
+        {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::{path::Path, sync::Arc};
 
 use async_channel::Receiver;
-use bunshn_client::here::{Here, Store, Text};
+use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::review::{Comment, join, split};
 use bunshn_client::unsent::{Saved, all, answers_in, both, unattached};
 use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent};
@@ -24,12 +24,14 @@ pub(crate) struct UnsentState {
     pub saved: Saved,
     /// The answers to the saves, for quitting to wait for.
     replies: Vec<Receiver<Reply>>,
-    /// What no server has yet, on this computer's disk; `None` in tests.
+    /// What no server has yet, on this computer's disk; `None` if another copy of the app has it.
     pub store: Option<Arc<Store>>,
     /// The last list it was given, and how many there were.
     written: (Here, u64),
     /// Whose server is to have what the last run left, until its threads are known.
     homes: HashMap<MessageTo, env::EnvId>,
+    /// Something the last run left could not be read: said in a notice at the next render.
+    pub note: Option<String>,
 }
 
 /// A list for the disk, with its number, and the files that go once it is there.
@@ -271,8 +273,9 @@ impl BunshnApp {
     /// Take up what the last run had not given to a server (`bunshn_client::here`). It waits for
     /// the connect, which settles it with what is there (`unsent_listed`).
     pub(crate) fn load_unsent(&mut self, data_dir: &Path) {
-        let (store, here) = Store::open(data_dir);
-        self.unsent.store = Some(Arc::new(store));
+        let Opened { store, here, note } = Store::open(data_dir);
+        self.unsent.store = store.map(Arc::new);
+        self.unsent.note = note;
         for t in &here.texts {
             let to = &t.now.to;
             self.unsent.homes.insert(to.clone(), t.env.clone());

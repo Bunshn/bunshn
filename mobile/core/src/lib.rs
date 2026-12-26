@@ -31,7 +31,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use bunshn_client::here::{Here, Store, Text};
+use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{answer as unsent_answer, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
@@ -1169,9 +1169,8 @@ impl Core {
         {
             let mut me = lock(&core.inner);
             me.computers = Computers::load(&core.dir);
-            let (store, here) = Store::open(&core.dir);
-            me.store = Some(store);
-            me.here.0 = here;
+            let Opened { store, here, note } = Store::open(&core.dir);
+            (me.store, me.here.0) = (store, here);
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
@@ -1188,6 +1187,7 @@ impl Core {
     }
 
     /// What to say about updating the computer, if anything.
+            me.error = note.unwrap_or_default();
     pub fn update_note(&self) -> Option<UpdateNote> {
         let me = lock(&self.inner);
         let known = me.update.as_ref()?;
@@ -3272,8 +3272,18 @@ mod tests {
     fn text_typed_without_a_connection_outlives_the_app() {
         let away = |phone: &Phone| {
             let mut me = lock(&phone.core.inner);
-            let (store, here) = Store::open(&phone.core.dir);
-            (me.store, me.here.0) = (Some(store), here);
+            let Opened { store, here, .. } = Store::open(&phone.core.dir);
+            assert!(store.is_some());
+            (me.store, me.here.0) = (store, here);
+        };
+        // As it is on the disk, while the app has the folder.
+        let list = |phone: &Phone| -> Vec<Text> {
+            let list = phone.core.dir.join(bunshn_protocol::UNSENT_HERE);
+            let list = std::fs::read(list.join("list.json")).unwrap_or_default();
+            type Lists = (Vec<(String, Unsent, Unsent)>, Vec<()>);
+            let (texts, _): Lists = serde_json::from_slice(&list).unwrap_or_default();
+            let text = |(env, now, had)| Text { env, now, had };
+            texts.into_iter().map(text).collect()
         };
         let list = |phone: &Phone| Store::open(&phone.core.dir).1.texts;
         let phone = Phone::new(vec![text(to("a"), "half")]);
@@ -3312,6 +3322,7 @@ mod tests {
             threads: vec![thread("a", "p", 2)],
             ..Default::default()
         };
+        lock(&phone.core.inner).store = None;
         next.hear(NetMsg::Online(Some(snapshot), vec![theirs]));
         next.core.open("a".into());
         assert_eq!(next.core.text(), "half a day");
@@ -3348,6 +3359,7 @@ mod tests {
         assert_eq!(phone.ask(), ask);
         phone.hear(NetMsg::Online(None, vec![]));
         phone.asked();
+        lock(&next.core.inner).store = None;
         assert_eq!(phone.core.asking(), ["ap"]);
         assert!(!phone.core.holds_text());
         phone.core.answer("ap".into(), Answer::Always);

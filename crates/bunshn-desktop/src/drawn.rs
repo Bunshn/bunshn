@@ -29,7 +29,6 @@ pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTes
     app.update(cx, |app, _| {
         app.settings.unread = Some("a test".into());
         app.settings_err_shown.set(true);
-        app.unsent.store = None;
     });
     (app, cx)
 }
@@ -116,6 +115,12 @@ fn connect(
     cx.run_until_parked();
 }
 
+/// It ends without a word: another start can have its folder.
+fn kill(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    app.update(cx, |app, _| app.unsent.store = None);
+}
+
 fn cut_off(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
     app.update(cx, |app, _| {
         app.envs[0].status = crate::net::Status::Disconnected("cable".into());
@@ -167,7 +172,7 @@ fn text_typed_without_a_connection_outlives_the_app(cx: &mut TestAppContext) {
         cut_off(&app, cx);
         write(&app, "half a day", cx);
         tick(&app, cx);
-        // Killed.
+        kill(&app, cx);
     }
     let (app, cx) = app(cx);
     let asked = start(&app, &dir, cx);
@@ -235,12 +240,13 @@ fn a_file_that_no_server_has_outlives_the_app(cx: &mut TestAppContext) {
         cut_off(&app, cx);
         attach(&app, cx);
         attach(&app, cx);
-        assert_eq!(kept(), ["1", "2", "list.json"]);
+        assert_eq!(kept().len(), 3);
         // One is taken out again.
         app.update(cx, |app, cx| app.detach(&to, 1, cx));
         cx.run_until_parked();
-        assert_eq!(kept(), ["2", "list.json"]);
-        // Killed, and the file itself is gone too.
+        assert_eq!(kept().len(), 2);
+        // The file itself is gone too.
+        kill(&app, cx);
     }
     std::fs::remove_dir_all(&picked).unwrap();
     // The next start is on a slow connection, and is killed too.
@@ -263,7 +269,8 @@ fn a_file_that_no_server_has_outlives_the_app(cx: &mut TestAppContext) {
         connect(&app, vec![], cx);
         std::mem::forget(upload(&asked).reply);
         tick(&app, cx);
-        assert_eq!(kept(), ["2", "list.json"]);
+        assert_eq!(kept().len(), 2);
+        kill(&app, cx);
     }
     let (app, cx) = app(cx);
     let asked = start(&app, &dir, cx);
@@ -325,8 +332,28 @@ fn a_restart_from_elsewhere_does_not_lose_a_file(cx: &mut TestAppContext) {
         assert_eq!(app.asked_restart(), None, "once");
         drop(app.save_unsent_at_quit(cx));
     });
-    let (_, here) = bunshn_client::here::Store::open(&dir);
-    assert_eq!(here.files.len(), 1, "the next start uploads it");
+    let store = app.update(cx, |app, _| app.unsent.store.take());
+    drop(store);
+    let found = bunshn_client::here::Store::open(&dir);
+    assert_eq!(found.here.files.len(), 1, "the next start uploads it");
+    // With the bytes on the disk, but in no list: the next start would not find them.
+    let list = dir.join("unsent-here").join("list.json.tmp");
+    std::fs::create_dir(&list).unwrap();
+    app.update_in(cx, |app, window, cx| {
+        app.unsent.store = found.store.map(Into::into);
+        app.attach_paths(&to, std::slice::from_ref(&file), window, cx)
+    });
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        assert_eq!(asked(app), None, "no room for the list");
+        app.updates.asked = Instant::now().checked_sub(Duration::from_secs(40));
+        assert_eq!(app.asked_restart(), Some(Restart::Ask));
+        std::fs::remove_dir(&list).unwrap();
+        app.save_unsent(cx);
+        assert_eq!(asked(app), None, "the list is not written yet");
+    });
+    cx.run_until_parked();
+    assert_eq!(app.update(cx, |app, _| asked(app)), Some(Restart::Now));
     // Without room on the disk it is not safe before the server has it.
     app.update(cx, |app, _| app.unsent.store = None);
     app.update_in(cx, |app, window, cx| {

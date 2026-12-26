@@ -537,10 +537,16 @@ impl BunshnApp {
         self.attached.boxes.keys()
     }
 
-    /// How many files would be lost with this app: no server has them, nor this computer's disk.
+    /// How many files would be lost with this app: no server has them, and the next start would not
+    /// find them on this computer's disk.
     pub(crate) fn files_only_here(&self) -> usize {
         let busy = |c: &Chip| matches!(c.state, State::Uploading | State::Waiting);
-        let only_here = |c: &&Chip| busy(c) && c.disk.is_none();
+        let store = self.unsent.store.as_ref();
+        let safe = |c: &Chip| {
+            let id = c.disk.as_ref();
+            store.zip(id).is_some_and(|(store, id)| store.is_safe(id))
+        };
+        let only_here = |c: &&Chip| busy(c) && !safe(c);
         let chips = self.attached.boxes.values().flatten();
         chips.filter(only_here).count()
     }

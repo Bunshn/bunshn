@@ -33,6 +33,9 @@ pub const ALPN: &[u8] = b"bunshn/1";
 /// A running server holds an exclusive lock on this file in its data dir, so one data dir has at
 /// most one server and a client can tell at once whether one is running.
 pub const SERVER_LOCK: &str = "server.lock";
+/// The folder in a client's data dir with what no server has yet (`bunshn_client::here`). An
+/// update keeps a copy of it, as of the database.
+pub const UNSENT_HERE: &str = "unsent-here";
 
 /// Application close codes used when the server rejects a connection.
 pub mod close {
