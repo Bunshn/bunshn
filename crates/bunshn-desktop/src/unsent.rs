@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
-use bunshn_client::review::{join, split};
+use bunshn_client::review::{Comment, join, split};
 use bunshn_client::unsent::{Saved, all, answers_in, both, unattached};
 use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent};
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
@@ -46,15 +46,27 @@ impl BunshnApp {
 
     /// What is typed and attached for a thread, on screen or not.
     pub(crate) fn typed(&self, to: &MessageTo, cx: &App) -> Unsent {
-        let u = self.in_box(to, cx);
+        Self::whole(self.in_box(to, cx))
+    }
+
+    /// [`Self::typed`], with the comment that is being written: what a crash may not lose.
+    fn typed_all(&self, to: &MessageTo, cx: &App) -> Unsent {
+        Self::whole(self.in_box_with(to, &self.review.with_draft(to, cx), cx))
+    }
+
+    fn whole(u: Unsent) -> Unsent {
         match u.is_empty() {
-            true => Unsent::nothing(to.clone()),
+            true => Unsent::nothing(u.to),
             false => u,
         }
     }
 
     /// [`Self::typed`], with the setup also while there is only a file that no server has yet.
     fn in_box(&self, to: &MessageTo, cx: &App) -> Unsent {
+        self.in_box_with(to, self.review.of(to), cx)
+    }
+
+    fn in_box_with(&self, to: &MessageTo, comments: &[Comment], cx: &App) -> Unsent {
         let files = self.files(to);
         let Some(b) = self.box_for(to) else {
             let left = self.unsent.texts.get(to).cloned();
@@ -62,7 +74,7 @@ impl BunshnApp {
             return Unsent { files, ..left };
         };
         // Comments on lines are a part of the message.
-        let text = join(&b.read(cx).value(), self.review.of(to));
+        let text = join(&b.read(cx).value(), comments);
         let some = !text.is_empty() || self.has_attached(to);
         let main = self.unsent.to.as_ref() == Some(to) && some;
         Unsent {
@@ -242,7 +254,7 @@ impl BunshnApp {
             if !self.unsent_env(&to).is_some_and(|e| e.connected()) {
                 continue;
             }
-            let now = self.typed(&to, cx);
+            let now = self.typed_all(&to, cx);
             if let Some(req) = self.unsent.saved.save(now) {
                 let reply = self.unsent_env(&to).and_then(|e| e.dispatch(req));
                 self.unsent.replies.extend(reply);
@@ -274,8 +286,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = self.typed(&theirs.to, cx);
-        if let Some(u) = self.unsent.saved.arrived(&now, theirs, apart) {
+        let now = self.typed_all(&theirs.to, cx);
+        if let Some(mut u) = self.unsent.saved.arrived(&now, theirs, apart) {
+            u.text = self.review.leave_out_draft(&u.to, u.text, cx);
             self.put(u, window, cx);
         }
     }

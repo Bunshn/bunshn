@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use bunshn_client::review::{Comment, parts, split};
+use bunshn_client::review::{Comment, join, parts, split};
 use bunshn_protocol::{DiffLine, MessageTo};
 use gpui_kit::component::{
     Sizable as _,
@@ -35,6 +35,15 @@ struct Draft {
     input: Entity<TextareaState>,
 }
 
+impl Draft {
+    /// The comment with its text so far; `None` while there is none.
+    fn written(&self, cx: &App) -> Option<Comment> {
+        let text = self.input.read(cx).value().trim().to_owned();
+        let comment = self.comment.clone();
+        (!text.is_empty()).then_some(Comment { text, ..comment })
+    }
+}
+
 fn on(c: &Comment, path: &str, l: &DiffLine) -> bool {
     let at = if c.old { l.old_line } else { l.new_line };
     at.is_some_and(|n| c.covers(path, c.old, n))
@@ -56,6 +65,40 @@ impl Review {
         } else {
             self.comments.insert(to.clone(), list);
         }
+    }
+
+    /// The comments for `to`, with the one that is being written as if it were finished.
+    pub fn with_draft(&self, to: &MessageTo, cx: &App) -> Vec<Comment> {
+        let mut list = self.of(to).to_vec();
+        let draft = self.draft.as_ref().filter(|d| d.to == *to);
+        if let Some((d, c)) = draft.and_then(|d| Some((d, d.written(cx)?))) {
+            match list.iter().position(|o| Some(o) == d.was.as_ref()) {
+                Some(ix) => list[ix] = c,
+                None if !list.contains(&c) => list.push(c),
+                None => {}
+            }
+        }
+        list
+    }
+
+    /// A text for `to` from its server, which has the comment that is being written as a finished
+    /// one ([`Self::with_draft`]): it stays in its editor only. Without it there, it was sent or
+    /// removed elsewhere, and the editor closes.
+    pub fn leave_out_draft(&mut self, to: &MessageTo, text: String, cx: &App) -> String {
+        let draft = self.draft.as_ref().filter(|d| d.to == *to);
+        let Some((d, c)) = draft.and_then(|d| Some((d, d.written(cx)?))) else {
+            return text;
+        };
+        let (typed, mut list) = split(&text);
+        let Some(ix) = list.iter().position(|o| *o == c) else {
+            self.draft = None;
+            return text;
+        };
+        match &d.was {
+            Some(was) => list[ix] = was.clone(),
+            None => drop(list.remove(ix)),
+        }
+        join(&typed, &list)
     }
 
     /// Whether a waiting comment is about this line.
@@ -172,22 +215,12 @@ impl BunshnApp {
 
     /// Close the open comment. What was written becomes a chip; nothing written changes nothing.
     pub(crate) fn keep_comment(&mut self, cx: &App) {
-        let Some(d) = self.review.draft.take() else {
+        let Some(to) = self.review.draft.as_ref().map(|d| d.to.clone()) else {
             return;
         };
-        let text = d.input.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let c = Comment { text, ..d.comment };
-        let mut list = self.review.of(&d.to).to_vec();
-        let at = list.iter().position(|o| Some(o) == d.was.as_ref());
-        match at {
-            Some(ix) => list[ix] = c,
-            None if !list.contains(&c) => list.push(c),
-            None => {}
-        }
-        self.review.put(&d.to, list);
+        let list = self.review.with_draft(&to, cx);
+        self.review.draft = None;
+        self.review.put(&to, list);
     }
 
     fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -338,7 +371,6 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_client::review::join;
     use bunshn_protocol::{
         ApprovalId, DiffLineKind, DiffScope, FileDiff, FileStatus, GitStatus, Hunk, Request,
         Response, ThreadId, ThreadStatus, TurnId, TurnInfo,
@@ -549,6 +581,76 @@ mod tests {
         assert_eq!(open(cx), (false, "8-10".into(), new));
         cx.simulate_keystrokes("escape");
         assert!(app.read_with(cx, |app, _| app.review.draft.is_none()));
+        assert_eq!(typed(&app, "t1", cx), "");
+    }
+
+    /// A crash leaves what was written so far as a comment of the message.
+    #[gpui_kit::test]
+    fn a_comment_that_is_being_written_is_saved(cx: &mut TestAppContext) {
+        let (app, asked, cx) = window(cx);
+        let to = MessageTo::Thread(ThreadId("t1".into()));
+        app.update_in(cx, |app, _, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "t1"));
+        });
+        let saved = |cx: &mut VisualTestContext| {
+            app.update(cx, |app, cx| app.save_unsent(cx));
+            let all = sent(&asked).into_iter().filter_map(|r| match r {
+                Request::SetUnsent(u) if u.to == to => Some(u),
+                _ => None,
+            });
+            all.collect::<Vec<_>>().pop()
+        };
+        let arrives = |u: &bunshn_protocol::Unsent, cx: &mut VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                app.unsent_changed(u.clone(), false, window, cx)
+            });
+        };
+        let writing = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| {
+                let c = app.review.draft.as_ref()?.written(cx)?;
+                Some((c.text, app.review.of(&to).len()))
+            })
+        };
+        drag(&app, (3, 3), 30., Modifiers::none(), cx);
+        cx.simulate_input("Why bo");
+        let mut u = saved(cx).expect("it is saved");
+        let comments = split(&u.text).1;
+        assert_eq!((comments.len(), comments[0].text.as_str()), (1, "Why bo"));
+        // The server has it, and another device adds words: it is still being written, once.
+        arrives(&u, cx);
+        u.text = join("Look", &comments);
+        arrives(&u, cx);
+        assert_eq!(writing(cx), Some(("Why bo".into(), 0)));
+        assert_eq!(typed(&app, "t1", cx), "Look");
+        assert_eq!(saved(cx), None);
+        // Finished, it is one comment.
+        cx.simulate_input("th?");
+        cx.simulate_keystrokes("enter");
+        let mut done = comments[0].clone();
+        done.text = "Why both?".into();
+        let u = saved(cx).expect("the end of it is saved");
+        assert_eq!(u.text, join("Look", &[done.clone()]));
+        arrives(&u, cx);
+        // One that is changed and then left stays as it was.
+        app.update_in(cx, |app, window, cx| {
+            app.edit_comment(&to, done.clone(), window, cx)
+        });
+        draw(cx);
+        cx.simulate_input(" Or");
+        let changed = saved(cx).expect("the change is saved");
+        arrives(&changed, cx);
+        assert_eq!(split(&changed.text).1[0].text, "Why both? Or");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(saved(cx).map(|u| u.text), Some(u.text.clone()));
+        arrives(&u, cx);
+        // Sent from another device, it is not here any more.
+        drag(&app, (3, 3), 30., Modifiers::none(), cx);
+        cx.simulate_input("More");
+        let more = saved(cx).expect("saved");
+        arrives(&more, cx);
+        arrives(&bunshn_protocol::Unsent::nothing(to.clone()), cx);
+        assert_eq!(writing(cx), None);
         assert_eq!(typed(&app, "t1", cx), "");
     }
 
