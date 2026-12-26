@@ -97,7 +97,7 @@ impl Phone {
     }
 }
 
-fn settled(core: &Core) {
+pub fn settled(core: &Core) {
     let (tx, rx) = std::sync::mpsc::channel();
     let job = move || _ = tx.send(());
     lock(&core.inner).kept.disk_job(job);
