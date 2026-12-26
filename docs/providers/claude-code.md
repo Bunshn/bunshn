@@ -46,7 +46,7 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 | `system/api_retry` with an object that holds `resets_at` | Claude waits for the limit by itself: the same card, until the next `message_start`. The field's name is not documented, so it is recognised by its contents. |
 | `result` | End of turn, see below. |
 
-Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Bunshn ignores them (the Task tool call is the card).
+Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Bunshn does not show them (the Task tool call is the card). A web tool in one marks the thread as having used the web.
 
 ## stdin
 

@@ -15985,6 +15985,50 @@ async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
 
 // ---- memory (src/notes.rs) ----
 
+/// A web page that an agent within the agent read counts as read by the thread: its notes wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_read_by_an_agent_below_counts() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: true,
+    })
+    .await;
+    for provider in [Provider::ClaudeCode, Provider::Codex, Provider::Grok] {
+        rig.thread = rig.new_thread("Below").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        for (prompt, waits) in [("[text]", false), ("[below] [text]", true)] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let web: bool = rusqlite::Connection::open(data.join("bunshn.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT web FROM threads WHERE id = ?1",
+                    [&rig.thread.0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(web, waits, "{provider:?} {prompt}");
+            // Only Claude Code is given its token in a file.
+            if provider != Provider::ClaudeCode {
+                continue;
+            }
+            let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+            let note = serde_json::json!({"title": format!("{provider:?} {waits}"), "text": "x"});
+            let done = mcp.tool("memory_write", note).await.unwrap();
+            assert_eq!(
+                done["state"] != "done",
+                waits,
+                "{provider:?} {prompt} {done}"
+            );
+        }
+    }
+}
+
 /// Off until the user switches it on. Then an agent saves a note through the real shim, the chat
 /// has its card, and later sessions of any harness start with its title.
 #[tokio::test(flavor = "multi_thread")]

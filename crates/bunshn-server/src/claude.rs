@@ -665,6 +665,13 @@ impl ClaudeAdapter {
         let thread_id = &s.thread_id;
         // Output of the model's own subagents is shown through their Task tool call only.
         let nested = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
+        if nested && v["type"] == "assistant" {
+            let blocks = v["message"]["content"].as_array().into_iter().flatten();
+            let mut tools = blocks.filter(|b| b["type"] == "tool_use");
+            if tools.any(|b| b["name"].as_str().is_none_or(crate::lookup::is_web)) {
+                lock(&self.0.store).web_below(thread_id);
+            }
+        }
         if v["type"] == "user"
             && let Some((id, last)) = timer(&v["tool_use_result"])
             && let Err(e) = lock(&self.0.store).set_timer(thread_id, id, last)

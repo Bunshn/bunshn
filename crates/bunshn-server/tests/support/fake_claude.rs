@@ -10,6 +10,7 @@
 //! (three in a row, each ending with `go-on-N`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
+//! `[below]` (an agent of its own reads a web page first)
 //! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
@@ -490,6 +491,16 @@ fn main() {
         let text = content.as_str().or_else(|| last?["text"].as_str());
         let text = text.unwrap_or_default();
         apply_fs_ops(text);
+        if text.contains("[below]") {
+            let call = json!({"type": "tool_use", "id": "toolu_below", "name": "WebFetch",
+                "input": {"url": "https://example.com"}});
+            println!(
+                "{}",
+                json!({"type": "assistant", "parent_tool_use_id": "toolu_agent",
+                    "session_id": fake.session_id,
+                    "message": {"id": "msg_below", "role": "assistant", "content": [call]}})
+            );
+        }
         match text {
             _ if Path::new("limited").exists() => fake.limited(),
             t if t.contains("[waits]") => fake.waits(),

@@ -750,7 +750,14 @@ impl AcpAdapter {
         let thread_id = &s.thread_id;
         let mut st = s.state();
         // Replayed history, and updates of sub-sessions the agent spawned, are not ours.
-        if st.loading || st.session_id.as_deref() != params["sessionId"].as_str() {
+        if st.loading {
+            return;
+        }
+        if st.session_id.as_deref() != params["sessionId"].as_str() {
+            drop(st);
+            if params["update"]["sessionUpdate"] == "tool_call" {
+                lock(&self.0.store).web_below(thread_id);
+            }
             return;
         }
         let u = &params["update"];

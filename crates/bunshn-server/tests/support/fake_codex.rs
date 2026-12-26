@@ -163,6 +163,15 @@ fn main() {
                         );
                     }
                 }
+                // An agent below it, whose own items belong to another thread.
+                if text.contains("[below]") {
+                    send(
+                        &json!({"method": "item/completed", "params": {"threadId": thread,
+                        "turnId": turn, "item": {"type": "collabAgentToolCall", "id": "collab_1",
+                            "tool": "spawnAgent", "status": "completed",
+                            "senderThreadId": thread, "receiverThreadIds": ["below"]}}}),
+                    );
+                }
                 let name = match text.as_str() {
                     t if t.contains("[crash]") => {
                         eprintln!("boom");

@@ -105,7 +105,7 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
 
 /// Whether a tool, as its harness calls it, brings in text from outside: the web, or an MCP server
 /// other than Bunshn.
-fn is_web(name: &str) -> bool {
+pub(crate) fn is_web(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
         return own.contains("__");
     }
@@ -123,6 +123,13 @@ impl Store {
             .execute(sql, [&thread.0])
             .map(drop)
             .map_err(internal)
+    }
+
+    /// An agent within the agent of `thread` read the web, or did what Bunshn does not see.
+    pub(crate) fn web_below(&self, thread: &ThreadId) {
+        if let Err(e) = self.mark_web(thread) {
+            eprintln!("failed to store that a thread used the web: {}", e.message);
+        }
     }
 
     /// The agent of `from` sends `to` a prompt: what it has from the web can be in it.
