@@ -23,7 +23,7 @@ use bunshn_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::acp_adapter::{OUTPUT_EXCERPT_MAX, truncate};
+use crate::acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, truncate};
 use crate::attachments;
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
@@ -2352,8 +2352,9 @@ impl Store {
     }
 
     /// Persist and broadcast provider events for a thread, optionally changing its status,
-    /// all in one transaction. Of a tool's output only the start is kept: its keys are taken out
-    /// before that, as one that the cut goes through would not be found later.
+    /// all in one transaction. Only the start is kept of a tool's output, and of the line that
+    /// says what it does: keys are taken out before that, as one that the cut goes through would
+    /// not be found later.
     pub fn emit(
         &mut self,
         thread_id: &ThreadId,
@@ -2361,11 +2362,17 @@ impl Store {
         mut new_events: Vec<Event>,
     ) -> Result<(), ProtoError> {
         for ev in &mut new_events {
-            if let Event::ToolCallFinished { output_excerpt, .. } = ev
-                && !output_excerpt.is_empty()
-            {
-                clean_text(output_excerpt, &self.shared_secrets());
-                *output_excerpt = truncate(output_excerpt, OUTPUT_EXCERPT_MAX);
+            let (text, max) = match ev {
+                Event::ToolCallFinished { output_excerpt, .. } => {
+                    (output_excerpt, OUTPUT_EXCERPT_MAX)
+                }
+                Event::ToolCallStarted { input_summary, .. }
+                | Event::ApprovalRequested { input_summary, .. } => (input_summary, SUMMARY_MAX),
+                _ => continue,
+            };
+            if !text.is_empty() {
+                clean_text(text, &self.shared_secrets());
+                *text = truncate(text, max);
             }
         }
         self.mutate(|tx, events| {

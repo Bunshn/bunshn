@@ -303,7 +303,7 @@ pub fn ask_user(
         thread_id: thread.clone(),
         approval_id: approval.clone(),
         tool_name: format!("{}__{tool}", crate::mcp::NAME),
-        input_summary: truncate(&summary, SUMMARY_MAX),
+        input_summary: summary,
         input_json: approval_json(input),
         call_id: st.open_call(thread, tool),
     };
