@@ -13,12 +13,12 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use bunshn_protocol::{DeviceCode, Forge, ForgeKind, PrState};
+use bunshn_protocol::{DeviceCode, Forge, ForgeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    checkpoint::{run_with, system_curl},
+    checkpoint::{run_tail, run_with, system_curl},
     git, vault,
 };
 
@@ -309,9 +309,10 @@ pub fn api(kind: ForgeKind, host: &str) -> String {
 
 // ---- http through curl ----
 
-enum Body<'a> {
+pub(crate) enum Body<'a> {
     Get,
     Json(Value),
+    Put(Value),
     Form(&'a [(&'a str, &'a str)]),
 }
 
@@ -357,8 +358,10 @@ fn curl_config(url: &str, auth: Option<&Account>, body: &Body) -> String {
     }
     match body {
         Body::Get => {}
-        Body::Json(v) => {
-            lines.push("request = \"POST\"".to_owned());
+        Body::Json(v) | Body::Put(v) => {
+            let put = matches!(body, Body::Put(_));
+            let method = if put { "PUT" } else { "POST" };
+            lines.push(format!("request = \"{method}\""));
             lines.push("header = \"Content-Type: application/json\"".to_owned());
             lines.push(format!("data = {}", quote(&v.to_string())));
         }
@@ -373,7 +376,12 @@ fn curl_config(url: &str, auth: Option<&Account>, body: &Body) -> String {
 
 /// Send a request: the HTTP status and the JSON body (`Null` when it is not JSON). `None` when
 /// curl is missing or the host cannot be reached.
-fn http(cwd: &Path, url: &str, auth: Option<&Account>, body: Body) -> Option<(u16, Value)> {
+pub(crate) fn http(
+    cwd: &Path,
+    url: &str,
+    auth: Option<&Account>,
+    body: Body,
+) -> Option<(u16, Value)> {
     let mut cmd = system_curl().ok()?;
     cmd.current_dir(cwd);
     let out = run_with(
@@ -391,8 +399,71 @@ fn http(cwd: &Path, url: &str, auth: Option<&Account>, body: Body) -> Option<(u1
     ))
 }
 
+/// The last `max` bytes of a text on a host, such as a log: the HTTP status and the bytes. Hosts
+/// send on to their storage for these. The sign-in is for the host alone, so it is left out then.
+pub(crate) fn fetch_end(
+    cwd: &Path,
+    url: &str,
+    auth: &Account,
+    max: usize,
+) -> Option<(u16, Vec<u8>)> {
+    let (mut url, mut auth) = (url.to_owned(), Some(auth));
+    for _ in 0..4 {
+        let cfg = curl_config(&url, auth, &Body::Get)
+            .replace("Accept: application/json", "Accept: */*")
+            .replace("\\n%{http_code}", "\\n%{redirect_url}\\n%{http_code}");
+        let mut cmd = system_curl().ok()?;
+        cmd.current_dir(cwd);
+        // The address of a storage is long.
+        let limit = Duration::from_secs(45);
+        let out = run_tail(cmd, Some(cfg.as_bytes()), limit, max + 8192).ok()?;
+        if !out.ok {
+            return None;
+        }
+        let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
+        let code = std::str::from_utf8(parts.next()?)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let next = String::from_utf8_lossy(parts.next()?).trim().to_owned();
+        let body = parts.next()?;
+        if !(300..400).contains(&code) {
+            return Some((code, body[body.len().saturating_sub(max)..].to_vec()));
+        }
+        // Never from https down to http.
+        let scheme = |u: &str| u.split("://").next().unwrap_or_default().to_owned();
+        if scheme(&next) != "https" && scheme(&next) != scheme(&url) {
+            return None;
+        }
+        (url, auth) = (next, None);
+    }
+    None
+}
+
+/// Characters of what a host says that are shown.
+const MESSAGE: usize = 300;
+
+/// What a host wrote, as one line that is not long and hides nothing.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut left = MESSAGE;
+    for c in text.split_whitespace().flat_map(|w| w.chars().chain([' '])) {
+        if bunshn_client::words::hides(c) {
+            continue;
+        }
+        if left == 0 {
+            out.push('\u{2026}');
+            break;
+        }
+        left -= 1;
+        out.push(c);
+    }
+    out.trim_end().to_owned()
+}
+
 /// What a host said went wrong, as one line.
-fn message(code: u16, v: &Value) -> String {
+pub(crate) fn message(code: u16, v: &Value) -> String {
     let text = [
         &v["message"],
         &v["error_description"],
@@ -412,7 +483,7 @@ fn message(code: u16, v: &Value) -> String {
         _ => None,
     })
     .unwrap_or_else(|| "request failed".to_owned());
-    format!("the host answered {code}: {text}")
+    format!("the host answered {code}: {}", one_line(&text))
 }
 
 // ---- accounts ----
@@ -610,7 +681,7 @@ pub fn device_poll(data: &Path, c: &Client, device_code: &str) -> Poll {
 
 // ---- pull requests on hosts other than GitHub ----
 
-fn pr_path(kind: ForgeKind, remote: &Remote) -> Option<String> {
+pub(crate) fn pr_path(kind: ForgeKind, remote: &Remote) -> Option<String> {
     Some(match kind {
         ForgeKind::GitLab => format!("/projects/{}/merge_requests", git::pct_encode(&remote.path)),
         ForgeKind::Bitbucket => format!("/repositories/{}/pullrequests", remote.path),
@@ -686,28 +757,6 @@ pub fn create_pr(
     }
 }
 
-/// Pull request `number`'s state and title; `None` on any failure.
-pub fn pr_state(
-    data: &Path,
-    remote: &Remote,
-    acct: &Account,
-    number: u64,
-) -> Option<(PrState, String)> {
-    let path = pr_path(acct.kind, remote)?;
-    let url = format!("{}{path}/{number}", api(acct.kind, &remote.host));
-    let (200, v) = http(data, &url, Some(acct), Body::Get)? else {
-        return None;
-    };
-    let state = match v["state"].as_str()?.to_ascii_lowercase().as_str() {
-        "opened" | "open" | "locked" => PrState::Open,
-        "merged" => PrState::Merged,
-        "closed" | "declined" | "superseded" => PrState::Closed,
-        _ => return None,
-    };
-    let title = v["title"].as_str().unwrap_or_default().to_owned();
-    Some((state, title))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +766,14 @@ mod tests {
             host: host.into(),
             path: path.into(),
         })
+    }
+
+    #[test]
+    fn what_a_host_says_is_short_and_hides_nothing() {
+        let said = |s: &str| message(422, &serde_json::json!({ "message": s }));
+        assert_eq!(said("No\n\u{202e}way "), "the host answered 422: No way");
+        let long = said(&"word ".repeat(10_000));
+        assert!(long.ends_with('\u{2026}') && long.chars().count() < 340);
     }
 
     #[test]

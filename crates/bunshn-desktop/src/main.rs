@@ -51,6 +51,7 @@ mod prefs;
 mod preview;
 mod projects;
 mod providers;
+mod pull;
 mod remote;
 mod review;
 mod runs;
@@ -250,6 +251,9 @@ struct BunshnApp {
     open_in: open_in::OpenIn,
     offers: panel::Offers,
     takeover: takeover::Takeover,
+    pull: pull::Pull,
+    /// The thread whose failing checks a message is being written about.
+    fixing: Option<ThreadId>,
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
@@ -565,6 +569,8 @@ impl BunshnApp {
             open_in: Default::default(),
             offers: Default::default(),
             takeover: Default::default(),
+            pull: Default::default(),
+            fixing: None,
             pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
@@ -1016,6 +1022,7 @@ impl BunshnApp {
         self.runs_sync(cx);
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
+        self.pull_sync(cx);
         self.below_sync(cx);
         cx.notify();
     }
@@ -1445,6 +1452,7 @@ impl BunshnApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
+                    self.pull_sync(cx);
                     self.files_sync(window, cx);
                     self.code_sync(cx);
                     self.pad_sync(window, cx);
@@ -1530,11 +1538,15 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
+                let on_show = is_selected || t.parent_id == self.selected;
                 upsert(&mut self.threads, t, |t| &t.id);
                 self.load_kids(cx);
                 if is_selected {
                     self.sync_selects(window, cx);
                     self.takeover_sync(window, cx);
+                }
+                if on_show {
+                    self.pull_sync(cx);
                 }
             }
             NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
