@@ -11065,6 +11065,21 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
     server.shutdown().await;
 }
 
+/// A port that Bunshn picked could be another program's by the time OpenCode opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_picks_its_own_port_on_this_machine_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.turn("hello").await;
+    let log = std::fs::read_to_string(dir.join("fake-opencode.log")).unwrap();
+    let mut serves = log.lines().filter(|l| l.starts_with("args: serve"));
+    let args = "args: serve --hostname 127.0.0.1 --port 0";
+    assert!(log.contains(args), "{log}");
+    assert!(serves.all(|l| l == args), "{log}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opencode_leaves_its_copy_of_a_shared_tool() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
