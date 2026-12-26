@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
-use crate::checkpoint::{Output, run_with};
+use crate::checkpoint::{Output, run_with, system_curl};
 
 pub(crate) const LOCAL: Duration = Duration::from_secs(60);
 pub(crate) const NETWORK: Duration = Duration::from_secs(120);
@@ -985,8 +985,8 @@ pub fn api_create_pr(cwd: &Path, req: &PrRequest, token: &str) -> ApiOutcome {
 
 /// Send `req` with `curl`: the response body, a newline, then the HTTP status.
 fn curl(cwd: &Path, req: &PrRequest, token: &str) -> Option<String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-K", "-"]).current_dir(cwd);
+    let mut cmd = system_curl().ok()?;
+    cmd.current_dir(cwd);
     run_with(
         cmd,
         Some(curl_config(req, token).as_bytes()),
