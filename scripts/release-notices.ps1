@@ -3,7 +3,7 @@
 # Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate and desktop assets), the harness marks' NOTICE
 # (Lobe Icons, MIT), the tool marks' NOTICE (Simple Icons, CC0), the vendored gpui-pre-windows licence (Apache-2.0), the Rust standard library's
 # licences, and every linked crate's licence with its text. Fails if a linked crate is not permissive.
-param([Parameter(Mandatory)][string]$Out, [string]$Target = ($IsWindows ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-gnu'))
+param([Parameter(Mandatory)][string]$Out, [string]$Target = ($IsWindows ? 'x86_64-pc-windows-msvc' : $IsMacOS ? 'aarch64-apple-darwin' : 'x86_64-unknown-linux-gnu'))
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8  # cargo writes authors' names as UTF-8
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

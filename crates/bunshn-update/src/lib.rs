@@ -405,7 +405,8 @@ impl Folder {
     /// write.
     pub fn own(&self) -> bool {
         let system = cfg!(unix) && self.dir.starts_with("/usr");
-        let app = self.dir.ends_with("Contents/MacOS");
+        // A start through a link keeps the link's name: the check needs the real folder.
+        let app = fs::canonicalize(&self.dir).map_or(true, |d| d.ends_with("Contents/MacOS"));
         !system
             && !app
             && fs::create_dir_all(self.at("")).is_ok()
@@ -1209,6 +1210,22 @@ mod tests {
         let own = Folder::at_dir(dir.clone()).own();
         let empty = fs::read_dir(&dir).unwrap().next().is_none();
         fs::remove_dir_all(&app).unwrap();
+        assert!(!own && empty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_macos_app_is_the_app() {
+        let root = format!("bunshn-update-link-{}", std::process::id());
+        let root = std::env::temp_dir().join(root);
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("Bunshn.app/Contents/MacOS");
+        fs::create_dir_all(&dir).unwrap();
+        let link = root.join("bin");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let own = Folder::at_dir(link).own();
+        let empty = fs::read_dir(&dir).unwrap().next().is_none();
+        fs::remove_dir_all(&root).unwrap();
         assert!(!own && empty);
     }
 
