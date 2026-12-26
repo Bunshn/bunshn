@@ -4167,16 +4167,22 @@ impl Store {
             .map_err(internal)
     }
 
-    /// The user wrote to `thread`: its automatic-turn budget and those of all threads below it
-    /// start again, and prompts held here after a failed turn run once a turn ends well. Only
-    /// for the user's own words, never for what an agent, an automation or Bunshn wrote.
+    /// The user wrote to `thread`: its automatic-turn budget and those of all sub-threads below
+    /// it start again, and prompts held here after a failed turn run once a turn ends well. Forks
+    /// and side chats, and what is below them, are conversations of their own and keep theirs.
+    /// Only for the user's own words, never for what an agent, an automation or Bunshn wrote.
     pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
         self.db
             .execute(
                 "WITH RECURSIVE tree(id) AS (
-                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id)
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id
+                    WHERE t.origin IS NOT ?2 AND t.origin IS NOT ?3)
                  DELETE FROM auto_turns WHERE thread_id IN (SELECT id FROM tree)",
-                [&thread.0],
+                params![
+                    thread.0,
+                    origin_to_i(ThreadOrigin::Fork),
+                    origin_to_i(ThreadOrigin::Side)
+                ],
             )
             .map_err(internal)?;
         self.hold_queue(thread, false)
@@ -5649,5 +5655,19 @@ mod tests {
         s.user_wrote(&top).unwrap();
         assert_eq!(open(&s), [true; 4]);
         assert_eq!(s.charge_auto(&grandchild).unwrap(), 1);
+
+        // Not through a fork or a side chat, but from one down.
+        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+            s.db.execute(
+                "UPDATE threads SET origin = ?2 WHERE id = ?1",
+                params![child.0, origin_to_i(origin)],
+            )
+            .unwrap();
+            spend(&s);
+            s.user_wrote(&top).unwrap();
+            assert_eq!(open(&s), [true, false, true, false], "{origin:?}");
+            s.user_wrote(&child).unwrap();
+            assert_eq!(open(&s), [true; 4], "{origin:?}");
+        }
     }
 }
