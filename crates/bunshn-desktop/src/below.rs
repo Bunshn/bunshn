@@ -33,8 +33,9 @@ pub(crate) struct Below {
     /// Of the last request for that.
     token: u64,
     pub open: Option<Open>,
-    /// The last answer from a card or the strip.
-    answered: Option<(ApprovalId, Instant)>,
+    /// When the last answer was given on a card or in the strip, or the strip's request went away:
+    /// what is under the pointer now was not there before.
+    moved: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -400,8 +401,16 @@ impl BunshnApp {
     }
 
     pub(crate) fn close_ask(&mut self, cx: &mut Context<Self>) {
-        self.below.open.take_if(|o| !o.sent);
+        if self.below.open.take_if(|o| !o.sent).is_some() {
+            self.moved(cx);
+        }
         cx.notify();
+    }
+
+    /// No request can be answered for a moment.
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        self.below.moved = Some(Instant::now());
+        Self::after_quiet(cx);
     }
 
     /// The place in line of the request that is read.
@@ -463,19 +472,12 @@ impl BunshnApp {
     /// now.
     pub(crate) fn may_answer(&self, id: &ApprovalId) -> bool {
         let now = Instant::now();
-        let last = self.below.answered.as_ref();
-        let soon = last.is_some_and(|(last, at)| last != id && now < *at + QUIET);
-        let open = self.below.open.as_ref();
-        if let Some(open) = open.filter(|o| o.read.id.as_ref() == Some(id)) {
-            return !soon && !open.sent && open.read.open(now).is_some();
+        if self.below.moved.is_some_and(|at| now < at + QUIET) {
+            return false;
         }
-        self.is_own(id) || !soon
-    }
-
-    /// The open thread asks it itself.
-    fn is_own(&self, id: &ApprovalId) -> bool {
-        let its = |i: &Item| matches!(i, Item::Approval(a) if a.id == *id);
-        self.tl.items.iter().any(its)
+        let open = self.below.open.as_ref();
+        let open = open.filter(|o| o.read.id.as_ref() == Some(id));
+        open.is_none_or(|o| !o.sent && o.read.open(now).is_some())
     }
 
     /// Send the answer to a request, if it may be answered now.
@@ -495,10 +497,7 @@ impl BunshnApp {
 
     /// An answer goes out. True if it is that of the request above the message box.
     fn note_answer(&mut self, id: &ApprovalId, cx: &mut Context<Self>) -> bool {
-        if !self.is_own(id) {
-            self.below.answered = Some((id.clone(), Instant::now()));
-            Self::after_quiet(cx);
-        }
+        self.moved(cx);
         let open = self.below.open.as_mut();
         let open = open.filter(|o| o.read.id.as_ref() == Some(id));
         cx.notify();
@@ -521,6 +520,7 @@ impl BunshnApp {
         match reply {
             Some(Ok(_)) => {
                 self.below.open = None;
+                self.moved(cx);
                 let mut line = self.asks_here().into_iter();
                 if let Some(next) = line.find(|(_, next)| next.as_ref() != Some(id)) {
                     self.show_ask(next, cx);
@@ -1107,6 +1107,47 @@ mod tests {
         rig.end(cx);
     }
 
+    /// The card of the open thread's own request is under the strip's, which goes away.
+    #[gpui_kit::test]
+    fn a_request_that_goes_leaves_nothing_to_press_yet(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, _| {
+            let own = crate::timeline::ApprovalItem::from(approval(1, 5));
+            app.tl.items.push(crate::timeline::Item::Approval(own));
+        });
+        let own = |rig: &mut Rig, cx: &mut VisualTestContext| {
+            assert!(!rig.app.read_with(cx, |app, _| app.may_answer(&ask(5))));
+            rig.allow(5, cx);
+            assert!(rig.serve(cx).is_empty());
+            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            assert!(rig.app.read_with(cx, |app, _| app.may_answer(&ask(5))));
+        };
+        // Folded.
+        rig.app.update(cx, |app, cx| app.show_first(&id(1), cx));
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.close_ask(cx));
+        own(&mut rig, cx);
+        // The last one is answered, and the reply takes its time.
+        rig.app.update(cx, |app, cx| {
+            app.threads.retain(|t| t.id != id(4));
+            app.show_first(&id(1), cx)
+        });
+        rig.serve(cx);
+        rig.rests(1, cx);
+        rig.allow(1, cx);
+        let sent = rig.serve(cx);
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        rig.asks.clear();
+        rig.app
+            .update(cx, |app, _| app.threads.retain(|t| t.id != id(3)));
+        sent[0].reply.try_send(Ok(Response::Ok)).unwrap();
+        rig.serve(cx);
+        assert_eq!(rig.read(cx), None);
+        own(&mut rig, cx);
+        rig.end(cx);
+    }
+
     #[gpui_kit::test]
     fn a_double_click_on_a_row_only_opens_it(cx: &mut TestAppContext) {
         let (mut rig, cx) = Rig::new(cx);
@@ -1171,7 +1212,7 @@ mod tests {
         assert_eq!(message.as_deref(), Some("use yarn"));
         answers[0].reply.try_send(Err("busy".into())).unwrap();
         rig.serve(cx);
-        assert_eq!(rig.read(cx), Some((ask(1), true)));
+        rig.rests(1, cx);
         rig.app.read_with(cx, |app, cx| {
             let open = app.below.open.as_ref().unwrap();
             assert_eq!(open.read.why, "busy");
