@@ -25,14 +25,15 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        INPUT_JSON_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, resolve_program,
-        truncate,
+        INPUT_JSON_MAX, approval_json, changes_input, input_json, resolve_program, truncate,
     },
     checkpoint::fail_turn,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
+/// Of a command that is still running, for the list of what a restart would end.
+const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -577,7 +578,7 @@ impl CodexAdapter {
             if !t.finished {
                 if status == "completed" {
                     r.left
-                        .insert(call_id.clone(), truncate(&t.summary, SUMMARY_MAX));
+                        .insert(call_id.clone(), truncate(&t.summary, LEFT_MAX));
                 }
                 events.push(Event::ToolCallFinished {
                     thread_id: thread_id.clone(),
@@ -1563,6 +1564,10 @@ mod tests {
             (d.name.as_str(), d.summary.as_str()),
             ("shell", "echo bunshn")
         );
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        let cmd = json!({"type":"commandExecution","id":"e2","command":long});
+        assert_eq!(describe(&cmd).unwrap().summary, long);
         let patch = json!({"type":"fileChange","id":"p","changes":[
             {"path":"a.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b\n"},
             {"path":"b.txt","kind":{"type":"add"},"diff":"c\n++d\n"},

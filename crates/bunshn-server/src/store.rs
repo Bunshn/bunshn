@@ -23,7 +23,7 @@ use bunshn_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, truncate};
+use crate::acp_adapter::truncate;
 use crate::attachments;
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
@@ -32,6 +32,11 @@ use crate::limits::ChildSetup;
 use crate::shared::clean_text;
 
 pub type SeqEvent = (u64, Event);
+
+/// What is kept of a tool's output, and of the line that says what a tool does. Only
+/// `Store::shorten` cuts to these: see `ProviderAdapter`.
+pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
+pub(crate) const SUMMARY_MAX: usize = 160;
 
 /// (turn_id, before commit, after commit, reverted)
 pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
@@ -2351,17 +2356,10 @@ impl Store {
         }
     }
 
-    /// Persist and broadcast provider events for a thread, optionally changing its status,
-    /// all in one transaction. Only the start is kept of a tool's output, and of the line that
-    /// says what it does: keys are taken out before that, as one that the cut goes through would
-    /// not be found later.
-    pub fn emit(
-        &mut self,
-        thread_id: &ThreadId,
-        status: Option<ThreadStatus>,
-        mut new_events: Vec<Event>,
-    ) -> Result<(), ProtoError> {
-        for ev in &mut new_events {
+    /// Only the start is kept of a tool's output, and of the line that says what it does. Keys are
+    /// taken out before that: one that the cut goes through would not be found later.
+    fn shorten(&self, events: &mut [Event]) {
+        for ev in events {
             let (text, max) = match ev {
                 Event::ToolCallFinished { output_excerpt, .. } => {
                     (output_excerpt, OUTPUT_EXCERPT_MAX)
@@ -2371,10 +2369,30 @@ impl Store {
                 _ => continue,
             };
             if !text.is_empty() {
-                clean_text(text, &self.shared_secrets());
-                *text = truncate(text, max);
+                *text = self.short(std::mem::take(text), max);
             }
         }
+    }
+
+    fn short(&self, mut text: String, max: usize) -> String {
+        clean_text(&mut text, &self.shared_secrets());
+        truncate(&text, max)
+    }
+
+    /// `line` as short as the summary of a tool call, and like that without keys.
+    pub(crate) fn short_line(&self, line: &str) -> String {
+        self.short(line.to_owned(), SUMMARY_MAX)
+    }
+
+    /// Persist and broadcast provider events for a thread, optionally changing its status,
+    /// all in one transaction.
+    pub fn emit(
+        &mut self,
+        thread_id: &ThreadId,
+        status: Option<ThreadStatus>,
+        mut new_events: Vec<Event>,
+    ) -> Result<(), ProtoError> {
+        self.shorten(&mut new_events);
         self.mutate(|tx, events| {
             for ev in new_events {
                 record(tx, events, ev)?;
@@ -2443,6 +2461,7 @@ impl Store {
         status: Option<ThreadStatus>,
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
+        self.shorten(&mut tail);
         self.mutate(|tx, events| {
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
