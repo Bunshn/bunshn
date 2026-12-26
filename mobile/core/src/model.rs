@@ -227,16 +227,24 @@ impl State {
 
     /// Apply what is not logged. True if the open chat shows it.
     pub fn apply_ephemeral(&mut self, e: EphemeralEvent) -> bool {
-        let EphemeralEvent::TextDelta {
-            thread_id,
-            message_id,
-            text,
-        } = e
-        else {
-            return false;
-        };
-        self.on_log(&thread_id, |log, _| log.stream(message_id, &text));
-        self.is_open(&thread_id)
+        match e {
+            EphemeralEvent::TextDelta {
+                thread_id,
+                message_id,
+                text,
+            } => {
+                self.on_log(&thread_id, |log, _| log.stream(message_id, &text));
+                self.is_open(&thread_id)
+            }
+            // No card shows it.
+            EphemeralEvent::ReasoningDelta {
+                thread_id, text, ..
+            } if self.is_open(&thread_id) => {
+                self.on_log(&thread_id, |log, _| log.think(&text));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {
@@ -462,8 +470,8 @@ pub fn relative(path: &str, root: &str) -> String {
     }
 }
 
-/// For each row, whether it is the agent's work rather than its answer: a tool call, or what
-/// the agent wrote before the last tool call of the turn.
+/// For each row, whether it is the agent's work rather than its answer: a tool call, reasoning, or
+/// what the agent wrote before the last tool call of the turn.
 pub fn work(rows: &[Row]) -> Vec<bool> {
     let mut tool_follows = false;
     let mut out: Vec<bool> = rows
@@ -478,6 +486,7 @@ pub fn work(rows: &[Row]) -> Vec<bool> {
                 tool_follows = true;
                 true
             }
+            Row::Thought(_) => true,
             Row::Assistant(_) | Row::Diagram { .. } => tool_follows,
             Row::Note(_) | Row::Kid(_) => false,
         })

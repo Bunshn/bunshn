@@ -4,7 +4,8 @@ use bunshn_client::words::{
     Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
 };
 use bunshn_protocol::{
-    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, Workspace,
+    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, TurnInfo,
+    Workspace,
 };
 
 use crate::log::{Log, Place, Row};
@@ -26,6 +27,8 @@ pub enum Detail {
 /// One step of a folded run.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct Act {
+    /// For `Core::step`.
+    pub id: String,
     pub icon: String,
     pub verb: String,
     pub target: String,
@@ -68,8 +71,9 @@ pub enum Item {
         /// The sub-thread, if it is still there.
         thread_id: Option<String>,
     },
-    /// "Ran", "cargo test".
+    /// "Ran", "cargo test". `Core::step(id)` has what went in and came back.
     Step {
+        id: String,
         verb: String,
         target: String,
         failed: bool,
@@ -78,6 +82,20 @@ pub enum Item {
     Run {
         summary: String,
         acts: Vec<Act>,
+    },
+    /// The agent's reasoning, folded to `heading`. `text` is "" when the agent keeps it to itself.
+    Thought {
+        heading: String,
+        text: String,
+    },
+    /// The files a finished turn changed; `Core::changes(turn_id)` has them.
+    Changed {
+        turn_id: String,
+        /// "Turn 3".
+        title: String,
+        files: u32,
+        additions: u32,
+        deletions: u32,
     },
     SubThread {
         card: Card,
@@ -205,6 +223,9 @@ pub struct Chat {
     pub tasks: Vec<Task>,
     /// Messages that wait for the end of the turn, oldest first.
     pub queued: Vec<Queued>,
+    /// How many turns changed files and were not rewound. While there is one, `Core::changes` has
+    /// what the whole thread changed.
+    pub changes: u32,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -276,21 +297,31 @@ impl Inner {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
                     Item::Asks { ask } => format!("ask {}", ask.id),
+                    Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
                     _ => number.to_string(),
                 };
                 push(&mut items, Shown { key, item, undone });
             }
-            // Cards have no number: they move, and the other rows keep theirs.
+            // Cards have no number: they move, and the other rows keep theirs. The files of a turn
+            // come in behind its rows later on.
             number += i64::from(!moves);
         };
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
+        let mut turn = log.users_before;
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
+            if matches!(row, Row::User(_)) {
+                if let Some((item, undone)) = changed(log, turn) {
+                    add(Some(item), undone, true);
+                }
+                turn += 1;
+            }
             let item = match row {
                 _ if work && detail == Detail::Minimal => None,
                 Row::Step(s) if detail == Detail::Summarised => {
                     self.state.item(row, log).map(|_| Item::Run {
                         summary: String::new(),
                         acts: vec![Act {
+                            id: s.call_id.clone(),
                             icon: s.icon.to_owned(),
                             verb: s.verb().to_owned(),
                             target: s.target.clone(),
@@ -302,6 +333,9 @@ impl Inner {
                 _ => self.state.item(row, log),
             };
             add(item, undone, matches!(row, Row::Kid(_)));
+        }
+        if let Some((item, undone)) = changed(log, turn) {
+            add(Some(item), undone, true);
         }
         let mut last = |item| add(Some(item), false, false);
         if let Some(u) = starting {
@@ -369,6 +403,11 @@ impl Inner {
             },
             tasks: log.open_plan().iter().map(task).collect(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
+            changes: log
+                .turns
+                .iter()
+                .filter(|t| changes(t) && !t.reverted)
+                .count() as u32,
         })
     }
 
@@ -381,6 +420,24 @@ impl Inner {
             since => format!("Working for {}", fmt_secs((now_ms() - since).max(0) / 1000)),
         }
     }
+}
+
+/// The turn has ended, and there are files to look at.
+fn changes(t: &TurnInfo) -> bool {
+    t.finished_at.is_some() && t.has_checkpoint && t.files_changed > 0
+}
+
+/// What the `n`-th turn changed (from 1), and whether it was rewound.
+fn changed(log: &Log, n: usize) -> Option<(Item, bool)> {
+    let t = log.turns.get(n.checked_sub(1)?).filter(|t| changes(t))?;
+    let item = Item::Changed {
+        turn_id: t.turn_id.0.clone(),
+        title: format!("Turn {n}"),
+        files: t.files_changed,
+        additions: t.additions,
+        deletions: t.deletions,
+    };
+    Some((item, t.reverted))
 }
 
 /// A user's message as read: the names of its files instead of the block that lists their paths,
@@ -446,11 +503,16 @@ impl State {
                     return None;
                 }
                 Item::Step {
+                    id: s.call_id.clone(),
                     verb: s.verb().to_owned(),
                     target: s.target.clone(),
                     failed: s.ok == Some(false),
                 }
             }
+            Row::Thought(t) => Item::Thought {
+                heading: t.heading(),
+                text: t.text.trim().to_owned(),
+            },
             Row::Kid(id) => Item::SubThread {
                 card: self.card(id)?,
             },
@@ -683,6 +745,7 @@ mod run_tests {
 
     fn step(icon: &str, target: &str, running: bool) -> Shown {
         let act = Act {
+            id: target.into(),
             icon: icon.into(),
             verb: "Ran".into(),
             target: target.into(),

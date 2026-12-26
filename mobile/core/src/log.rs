@@ -27,14 +27,42 @@ pub enum Row {
     Step(Step),
     /// A sub-thread, where its latest turn began.
     Kid(ThreadId),
+    /// A stretch of reasoning. The server does not store it: it is gone when the chat is loaded
+    /// again.
+    Thought(Thought),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thought {
+    pub text: String,
+    started: i64,
+    /// Set when a text, a step or the end of the turn follows it.
+    ended: Option<i64>,
+}
+
+impl Thought {
+    /// "Thinking\u{2026}", then "Thought for 12s".
+    pub fn heading(&self) -> String {
+        match self.ended.map(|end| (end - self.started).max(0) / 1000) {
+            None => "Thinking\u{2026}".to_owned(),
+            Some(secs) => format!("Thought for {}", fmt_secs(secs)),
+        }
+    }
 }
 
 /// Something the agent did with a tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     pub call_id: String,
-    name: String,
-    summary: String,
+    pub name: String,
+    pub summary: String,
+    /// JSON.
+    pub input: String,
+    /// The start of what came back.
+    pub output: String,
+    /// Unix milliseconds; 0 if not known.
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
     /// "Ran", and "Running" while it runs.
     verbs: [&'static str; 2],
     pub target: String,
@@ -47,12 +75,23 @@ pub struct Step {
 }
 
 impl Step {
-    fn new(call_id: &str, name: &str, summary: &str, input: &str, at: &Place) -> Self {
+    pub fn new(
+        call_id: &str,
+        name: &str,
+        summary: &str,
+        input: &str,
+        started_at: i64,
+        at: &Place,
+    ) -> Self {
         let d = describe(name, summary, input, at.root(), &|id| at.label(id));
         Step {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
             summary: summary.to_owned(),
+            input: input.to_owned(),
+            output: String::new(),
+            started_at,
+            finished_at: None,
             verbs: [d.verb, d.verb_run],
             target: d.target,
             icon: d.icon,
@@ -66,8 +105,10 @@ impl Step {
         }
     }
 
-    fn finish(&mut self, ok: bool, output: &str, at: &Place) {
+    pub fn finish(&mut self, ok: bool, output: &str, finished_at: i64, at: &Place) {
         self.ok = Some(ok);
+        self.output = output.to_owned();
+        self.finished_at = Some(finished_at);
         // Starting a sub-thread returns its id.
         let started = own_tool(&self.name) == Some("spawn_thread");
         self.on_card &= ok && (!started || at.names_kid(output));
@@ -143,9 +184,9 @@ pub struct Log {
     /// How many `rows` came in front of those the chat opened with.
     pub prepended: i64,
     /// How many messages of the user are before `rows`.
-    users_before: usize,
-    /// For each turn, the oldest first, whether it was rewound.
-    rewound: Vec<bool>,
+    pub users_before: usize,
+    /// The turns, oldest first. The n-th message of the user began the n-th.
+    pub turns: Vec<TurnInfo>,
     /// Assistant text still streaming: provider message id and the text so far.
     pub live: Option<(String, String)>,
     /// What the agent waits for, the newest last.
@@ -191,7 +232,7 @@ impl Log {
             plan: t.plan.unwrap_or_default(),
             users_before: users_before as usize,
             failed: self.failed.take(),
-            rewound: std::mem::take(&mut self.rewound),
+            turns: std::mem::take(&mut self.turns),
             ..Default::default()
         };
     }
@@ -218,9 +259,10 @@ impl Log {
         self.users_before = users_before as usize;
     }
 
-    /// What a page does not say of the turns: how the last one ended, and which were rewound.
+    /// What a page does not say of the turns: how the last one ended, which were rewound, and what
+    /// each changed.
     pub fn turns(&mut self, turns: &[TurnInfo]) {
-        self.rewound = turns.iter().map(|t| t.reverted).collect();
+        self.turns = turns.to_vec();
         self.last = turns.last().cloned();
         if turns.last().is_none_or(|t| t.ok != Some(false)) {
             self.failed = None;
@@ -231,6 +273,15 @@ impl Log {
 
     /// Something happened in this thread.
     pub fn apply(&mut self, e: Event, at: &Place) {
+        if matches!(
+            e,
+            Event::MessageAppended { .. }
+                | Event::ToolCallStarted { .. }
+                | Event::ApprovalRequested { .. }
+                | Event::TurnCompleted { .. }
+        ) {
+            self.end_thought();
+        }
         match e {
             Event::MessageAppended {
                 role,
@@ -262,6 +313,7 @@ impl Log {
                 &name,
                 &input_summary,
                 &input_json,
+                now_ms(),
                 at,
             ))),
             Event::ToolCallFinished {
@@ -272,7 +324,7 @@ impl Log {
             } => {
                 let its = |r: &&mut Row| matches!(r, Row::Step(s) if s.call_id == call_id);
                 if let Some(Row::Step(s)) = self.rows.iter_mut().rev().find(its) {
-                    s.finish(ok, &output_excerpt, at);
+                    s.finish(ok, &output_excerpt, now_ms(), at);
                 }
             }
             Event::ApprovalRequested {
@@ -317,20 +369,47 @@ impl Log {
         }
     }
 
-    /// For each of `rows`, whether its turn was rewound: what it did to the files is undone. The
-    /// n-th message of the user began the n-th turn.
+    /// For each of `rows`, whether its turn was rewound: what it did to the files is undone.
     pub fn undone(&self) -> Vec<bool> {
         let mut turn = self.users_before;
         let one = |r: &Row| {
             turn += usize::from(matches!(r, Row::User(_)));
-            let its = turn.checked_sub(1).and_then(|n| self.rewound.get(n));
-            its == Some(&true)
+            let its = turn.checked_sub(1).and_then(|n| self.turns.get(n));
+            its.is_some_and(|t| t.reverted)
         };
         self.rows.iter().map(one).collect()
     }
 
+    /// More of the agent's reasoning.
+    pub fn think(&mut self, text: &str) {
+        match self.thought() {
+            Some(t) => t.text.push_str(text),
+            None => self.rows.push(Row::Thought(Thought {
+                text: text.to_owned(),
+                started: now_ms(),
+                ended: None,
+            })),
+        }
+    }
+
+    /// The reasoning that goes on. Only a card can come behind it.
+    fn thought(&mut self) -> Option<&mut Thought> {
+        let mut last = self.rows.iter_mut().rev();
+        match last.find(|r| !matches!(r, Row::Kid(_)))? {
+            Row::Thought(t) if t.ended.is_none() => Some(t),
+            _ => None,
+        }
+    }
+
+    fn end_thought(&mut self) {
+        if let Some(t) = self.thought() {
+            t.ended = Some(now_ms());
+        }
+    }
+
     /// More of a streaming reply.
     pub fn stream(&mut self, message_id: String, text: &str) {
+        self.end_thought();
         match &mut self.live {
             Some((id, so_far)) if *id == message_id => so_far.push_str(text),
             _ => self.live = Some((message_id, text.to_owned())),
@@ -363,7 +442,7 @@ impl Log {
 
     /// When the latest turn began, if that is not when the thread did.
     pub fn moved_to(&self) -> Option<i64> {
-        let later = self.rewound.len() > 1;
+        let later = self.turns.len() > 1;
         self.last.as_ref().filter(|_| later).map(|t| t.started_at)
     }
 
@@ -394,7 +473,7 @@ impl Log {
     /// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken by
     /// `now`. What is not known, and the number of an only turn, is left out.
     pub fn when(&self, running: bool, now: i64) -> String {
-        let turns = self.rewound.len();
+        let turns = self.turns.len();
         let number = (turns > 1).then(|| format!("Turn {turns}"));
         let took = self.last.as_ref().and_then(|t| {
             // A turn that does not match the thread's state is about to be asked for again.
@@ -514,7 +593,7 @@ fn split_question(reply: &str) -> (String, String) {
     (lines.join(" "), question)
 }
 
-fn step(row: &Row) -> Option<&Step> {
+pub fn step(row: &Row) -> Option<&Step> {
     match row {
         Row::Step(s) => Some(s),
         _ => None,
@@ -550,9 +629,11 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<(i64, Row)> {
     };
     let steps = |after: i64, add: &mut dyn FnMut(i64, Vec<Row>)| {
         for c in t.tool_calls.iter().filter(|c| c.after_message_id == after) {
-            let mut s = Step::new(&c.call_id, &c.name, &c.input_summary, &c.input_json, at);
+            let (name, summary) = (&c.name, &c.input_summary);
+            let mut s = Step::new(&c.call_id, name, summary, &c.input_json, c.started_at, at);
             if let Some(ok) = c.ok {
-                s.finish(ok, c.output_excerpt.as_deref().unwrap_or_default(), at);
+                let output = c.output_excerpt.as_deref().unwrap_or_default();
+                s.finish(ok, output, c.finished_at.unwrap_or(c.started_at), at);
             }
             add(c.started_at, vec![Row::Step(s)]);
         }
@@ -640,6 +721,7 @@ pub mod tests {
                 Row::Step(s) if s.on_card => format!("({})", s.words()),
                 Row::Step(s) => s.words(),
                 Row::Kid(id) => format!("[{}]", id.0),
+                Row::Thought(t) => format!("thought: {}", t.text),
             };
             self.log.rows.iter().map(words).collect()
         }

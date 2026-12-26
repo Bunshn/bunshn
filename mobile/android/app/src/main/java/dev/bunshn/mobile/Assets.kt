@@ -245,7 +245,7 @@ fun Peeks(app: App) {
 }
 
 @Composable
-private fun Full(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+fun Full(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) { Titled(title, onClose, content) }
 }
 

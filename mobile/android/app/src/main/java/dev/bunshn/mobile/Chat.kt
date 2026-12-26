@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +75,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mikepenz.markdown.compose.components.markdownComponents
+import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
+import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
@@ -107,6 +111,9 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
     var error by remember(chat.key) { mutableStateOf("") }
     var sent by remember { mutableIntStateOf(0) }
+    // The turn whose changes are open ("" for all of them) with their title, and the open step.
+    var diff by rememberSaveable(chat.key) { mutableStateOf<Pair<String, String>?>(null) }
+    var step by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
     val prefs = app.prefs
     val speakOn = prefs.readAloud
     // The mic is live: speech would be heard as dictation.
@@ -147,6 +154,12 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 },
                 title = { if (chat.title.isNotEmpty()) Title(chat) },
                 actions = {
+                    if (chat.changes > 0u) IconButton({ diff = "" to "Changes" }) {
+                        Icon(
+                            painterResource(R.drawable.file_diff), "All changes",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     IconButton({ prefs.readAloud = !speakOn }) {
                         Icon(
                             painterResource(if (speakOn) R.drawable.volume_2 else R.drawable.volume_x), "Read replies aloud",
@@ -175,10 +188,15 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
         // Back from a sub-thread, its parent's chat is where it was.
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look({ step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
         }
     }
+    diff?.let { (turn, title) -> Changes(app, turn, title, online, chat.changes) { diff = null } }
+    step?.let { StepSheet(app, it, version) { step = null } }
 }
+
+/** Opens what the agent did: a step by its id, or the files of a turn. */
+private class Look(val step: (String) -> Unit, val changed: (Item.Changed) -> Unit)
 
 @Composable
 private fun Title(chat: Chat) = Column {
@@ -206,7 +224,9 @@ private fun Title(chat: Chat) = Column {
 /** Drawn from the bottom up, newest first: it opens at the latest message and stays on it while a
  * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent. */
 @Composable
-private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: Int, modifier: Modifier) {
+private fun Messages(
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier,
+) {
     val list = rememberLazyListState()
     var seen by remember { mutableIntStateOf(sent) }
     LaunchedEffect(sent) {
@@ -234,7 +254,7 @@ private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: 
         item("end") { if (chat.status == Status.WORKING) Working(app) }
         items(chat.items.asReversed(), { it.key }) {
             val undone = Modifier.alpha(.5f).semantics(true) { stateDescription = "Rewound" }
-            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version) }
+            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version, look) }
         }
         chat.first?.let { first ->
             item {
@@ -277,8 +297,14 @@ private fun parsed(text: String): State {
 
 /** A reply as markdown: text in the reply font, code in the code font. */
 @Composable
-private fun Reply(text: String, serif: Boolean) {
-    val type = MaterialTheme.typography.let { if (serif) it.inFamily(NotoSerif) else it }
+private fun Reply(text: String, prefs: Prefs) {
+    val type = MaterialTheme.typography.let { if (prefs.replyFont == "noto") it.inFamily(NotoSerif) else it }
+    val app = MaterialTheme.typography
+    val dark = prefs.isDark()
+    val block = @Composable { source: String, language: String?, style: TextStyle ->
+        // Not in the reply's font.
+        MaterialTheme(typography = app) { CodeBlock(source, language, style, prefs.palette, dark) }
+    }
     val code = type.bodyMedium.copy(fontFamily = LocalCodeFont.current)
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
     // The renderer takes its other text styles from the theme.
@@ -286,6 +312,10 @@ private fun Reply(text: String, serif: Boolean) {
         Links { Markdown(
             parsed(text), colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
             animations = markdownAnimations { this },
+            components = markdownComponents(
+                codeBlock = { MarkdownCodeBlock(it.content, it.node, it.typography.code, block) },
+                codeFence = { MarkdownCodeFence(it.content, it.node, it.typography.code, block) },
+            ),
             typography = markdownTypography(
                 h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
                 h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
@@ -297,7 +327,7 @@ private fun Reply(text: String, serif: Boolean) {
 }
 
 @Composable
-private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
+private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: Look) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     when (item) {
@@ -337,13 +367,13 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
                 }
             }
             if (open) {
-                Reply(item.text, app.prefs.replyFont == "noto")
+                Reply(item.text, app.prefs)
                 Attached(app, item.images, item.files)
             }
         }
 
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (item.text.isNotBlank()) Reply(item.text, app.prefs.replyFont == "noto")
+            if (item.text.isNotBlank()) Reply(item.text, app.prefs)
             Attached(app, item.images, item.files)
         }
 
@@ -378,7 +408,9 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
 
-        is Item.Step -> StepLine(item.verb, item.target, item.failed)
+        is Item.Step -> StepLine(item.verb, item.target, item.failed) { look.step(item.id) }
+        is Item.Thought -> Thought(item.heading, item.text)
+        is Item.Changed -> ChangedRow(item) { look.changed(item) }
 
         // Folded, it still names what failed and what runs.
         is Item.Run -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -394,7 +426,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
                 Text(item.summary, color = muted, style = small)
             }
             for (act in item.acts) {
-                if (open || act.failed || act.running) StepLine(act.verb, act.target, act.failed)
+                if (open || act.failed || act.running) StepLine(act.verb, act.target, act.failed) { look.step(act.id) }
             }
         }
 
@@ -410,10 +442,13 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
     }
 }
 
-/** "Ran", "cargo test". */
+/** "Ran", "cargo test"; a tap shows the rest. */
 @Composable
-private fun StepLine(verb: String, target: String, failed: Boolean) =
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+private fun StepLine(verb: String, target: String, failed: Boolean, onOpen: () -> Unit) =
+    Row(
+        Modifier.fillMaxWidth().clickable(onClickLabel = "Show input and output", onClick = onOpen).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         val colour = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
         val small = MaterialTheme.typography.bodySmall
         Text(verb, color = colour, style = small)
