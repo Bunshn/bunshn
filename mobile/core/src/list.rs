@@ -43,6 +43,8 @@ pub struct Menu {
     pub delete: Option<String>,
     /// It can have a new sub-thread, and be forked.
     pub branch: bool,
+    /// The project it is the main thread of, for `Core::show_above`.
+    pub project: Option<String>,
 }
 
 /// When it was pinned. An archived thread has no place to keep.
@@ -185,8 +187,8 @@ impl State {
     pub fn menu(&self, id: &ThreadId) -> Option<Menu> {
         let t = self.thread(id)?;
         let root = self.listed().roots().iter().any(|r| r.id == *id);
-        let main = self.projects.iter().any(|p| p.default_thread_id == *id)
-            || t.projectless() && t.parent_id.is_none();
+        let project = self.projects.iter().find(|p| p.default_thread_id == *id);
+        let main = project.is_some() || t.projectless() && t.parent_id.is_none();
         // Archived ones go too.
         let all = Forest(self.threads.iter().collect());
         let goes = !main && !all.busy(t);
@@ -196,6 +198,7 @@ impl State {
             archived: (t.archived || goes).then_some(t.archived),
             delete: goes.then(|| deleted_with(&self.threads, id)),
             branch: !t.archived,
+            project: project.map(|p| p.id.0.clone()),
         })
     }
 
@@ -487,6 +490,10 @@ mod tests {
         let lost = s.menu(&tid("done")).unwrap().delete.unwrap();
         assert!(lost.contains("its 1 sub-thread are") && lost.contains("worktree and branch"));
         assert_eq!(s.menu(&tid("gone")), None);
+        // Only the main thread of a project has the project's switch.
+        let project = |id| s.menu(&tid(id)).unwrap().project;
+        assert_eq!(project("main").as_deref(), Some("p"));
+        assert_eq!((project("orchestrator"), project("top")), (None, None));
     }
 
     #[test]

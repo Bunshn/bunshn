@@ -235,6 +235,12 @@ private fun BoxScope.Menu(
                 item(R.drawable.list_tree, "New sub-thread") { app.core.subThread(row.id) }
                 item(R.drawable.git_fork, "Fork thread") { app.core.fork(row.id) }
             }
+            menu.project?.let { id ->
+                val on = app.core.showsAbove(id)
+                item(R.drawable.layers, if (on) "Hide requests from below" else "Show requests from below") {
+                    app.core.showAbove(id, !on)
+                }
+            }
             menu.archived?.let { on ->
                 val icon = if (on) R.drawable.archive_restore else R.drawable.archive
                 item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
