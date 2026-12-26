@@ -3846,6 +3846,17 @@ impl Store {
         res
     }
 
+    /// The thread belongs to no project: it is in "No project", or one of the orchestrator's.
+    pub fn no_project(&self, thread: &Thread) -> Result<bool, ProtoError> {
+        let none = "SELECT 1 FROM projects WHERE id = ?1 AND default_thread_id = ''";
+        let found = self
+            .db
+            .query_row(none, [&thread.project_id.0], |_| Ok(()))
+            .optional()
+            .map_err(internal)?;
+        Ok(thread.projectless() || found.is_some())
+    }
+
     fn is_default(&self, thread_id: &ThreadId) -> Result<bool, ProtoError> {
         self.db
             .query_row(
