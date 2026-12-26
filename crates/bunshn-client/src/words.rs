@@ -835,11 +835,12 @@ pub fn permit(
         "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch" => {
             p.glyph = "file-pen";
             p.texts = changes(&mut rest, summary);
-            // Without a line to show, the title says that the rest goes.
+            // The lines alone would read as if they were added to what is there.
             let whole = v["edit_mode"].is_null() || v["edit_mode"] == "replace";
             let none = p.texts.iter().all(|t| t.lines.is_empty());
             p.title = match p.texts.len() {
                 0 | 1 if none && v["content"] == "" => "Make this file empty?".to_owned(),
+                0 | 1 if v["content"].is_string() => "Replace the whole file?".to_owned(),
                 0 | 1 if none && whole && v["new_source"] == "" => {
                     "Make this cell empty?".to_owned()
                 }
@@ -1588,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_that_leaves_nothing_says_so() {
+    fn an_edit_that_leaves_nothing_of_a_file_says_so() {
         let title = |name, input: Value| permit(name, "", &input.to_string(), &str::to_owned).title;
         let write = |text| {
             title(
@@ -1597,7 +1598,11 @@ mod tests {
             )
         };
         assert_eq!(write(""), "Make this file empty?");
-        assert_eq!(write("x"), "Edit file?");
+        for text in ["x", "\n", " "] {
+            assert_eq!(write(text), "Replace the whole file?");
+        }
+        let edit = serde_json::json!({"file_path": "a", "old_string": "", "new_string": "x"});
+        assert_eq!(title("Edit", edit), "Edit file?");
         let cell = |mode| {
             let input = serde_json::json!({
                 "notebook_path": "a", "new_source": "", "edit_mode": mode,

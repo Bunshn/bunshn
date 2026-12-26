@@ -1502,6 +1502,7 @@ mod tests {
         let content = "x\n".repeat(5000);
         let input = serde_json::json!({"file_path": r"C:\proj\src\a.rs", "content": content});
         let a = ask("Write", input);
+        assert_eq!(a.permit.title, "Replace the whole file?");
         assert!(matches!(&a.rows[0], AskRow::Head(p, Some((5000, 0))) if p == r"src\a.rs"));
         assert_eq!(a.rows.len(), 5001);
     }
