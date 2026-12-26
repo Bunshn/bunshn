@@ -22,9 +22,10 @@ const MARK: &str = "__bunshn_path__";
 /// More than any `PATH`, and what start files print before it.
 const MOST: usize = 1 << 20;
 
-/// Whether `path` has nothing but the system's folders. One from a terminal has more, and is kept.
+/// Whether `path` is empty or has nothing but the system's folders. One from a terminal has more,
+/// and is kept.
 fn bare(path: &OsStr) -> bool {
-    std::env::split_paths(path).all(|d| SYSTEM.iter().any(|s| d == Path::new(s)))
+    path.is_empty() || std::env::split_paths(path).all(|d| SYSTEM.iter().any(|s| d == Path::new(s)))
 }
 
 /// Call this first thing in `main`, before any other thread exists.
@@ -62,12 +63,21 @@ fn merge(shell: &OsStr, current: &OsStr) -> Option<OsString> {
     std::env::join_paths(dirs).ok()
 }
 
+/// csh and tcsh take `-l` only when it is alone. Without it they still read `.cshrc`.
+fn no_login_flag(shell: &OsStr) -> bool {
+    let name = Path::new(shell).file_name();
+    name.is_some_and(|n| n == "csh" || n == "tcsh")
+}
+
 /// The `PATH` that `shell` has as a login shell someone types in: nvm sets it up only there.
 fn ask(mut shell: Command, limit: Duration) -> io::Result<OsString> {
     // Not `$PATH`: fish keeps a list in it.
     let print = format!("echo {MARK}; /usr/bin/printenv PATH; echo {MARK}");
+    if !no_login_flag(shell.get_program()) {
+        shell.arg("-l");
+    }
     shell
-        .args(["-l", "-i", "-c", &print])
+        .args(["-i", "-c", &print])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -149,6 +159,15 @@ mod tests {
     }
 
     #[test]
+    fn csh_says_its_path_too() {
+        assert!(!no_login_flag("/bin/zsh".as_ref()));
+        for shell in ["/bin/csh", "/bin/tcsh"] {
+            let path = ask(Command::new(shell), LIMIT).unwrap();
+            assert!(path.to_str().unwrap().contains("/usr/bin"));
+        }
+    }
+
+    #[test]
     fn a_shell_that_hangs_or_fails_is_given_up() {
         let began = Instant::now();
         let hangs = ask(shell("sleep 20"), Duration::from_millis(300));
@@ -161,6 +180,7 @@ mod tests {
     #[test]
     fn only_a_bare_path_is_replaced() {
         assert!(bare("/usr/bin:/bin:/usr/sbin:/sbin".as_ref()));
+        assert!(bare("".as_ref()));
         assert!(!bare("/opt/homebrew/bin:/usr/bin:/bin".as_ref()));
         let merged = merge("/opt/x:.:bin:/usr/bin".as_ref(), "/usr/bin:/sbin".as_ref());
         assert_eq!(merged.unwrap(), "/opt/x:/usr/bin:/sbin");
