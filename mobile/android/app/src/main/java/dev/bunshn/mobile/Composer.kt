@@ -9,10 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,6 +54,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -66,7 +64,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.CompletionKind
 import uniffi.bunshn_mobile_core.Hold
@@ -149,32 +146,6 @@ private fun Queue(app: App, waits: List<Queued>, online: Boolean, alone: Boolean
     }
 }
 
-/** The files that go with the next message; the server has them, so they can be from the computer. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun Files(app: App, files: List<Attached>) {
-    if (files.isEmpty()) return
-    FlowRow(
-        Modifier.padding(start = 12.dp, end = 4.dp, bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        files.forEach { file ->
-            Frame {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        file.name, Modifier.weight(1f, fill = false).padding(start = 12.dp), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Icon(
-                        painterResource(R.drawable.x), "Remove ${file.name}",
-                        Modifier.clickable(role = Role.Button) { app.core.detach(file.id) }.size(38.dp).padding(12.dp),
-                    )
-                }
-            }
-        }
-    }
-}
-
 /** The round buttons at the end of the message box. */
 @Composable
 private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolean = false, onClick: () -> Unit) {
@@ -222,6 +193,9 @@ private fun Recording(dictation: Dictation, onDone: () -> Unit) {
 }
 
 private val BIG = 72.dp
+
+/** The buttons beside the mic, as wide on both sides. */
+private val SIDE = 92.dp
 
 /** What the harness has for the `/`, `$` or `@` word at the cursor. `onPick` gets the new text, and
  * where the cursor goes in it. */
@@ -282,6 +256,8 @@ fun Composer(
 ) {
     val dictation = app.dictation
     val recording = dictation.listening
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
     // A dark screen would mute the mic.
     LocalView.current.keepScreenOn = recording
     var typing by rememberSaveable { mutableStateOf(!app.prefs.voiceFirst) }
@@ -292,16 +268,24 @@ fun Composer(
     var cursor by remember { mutableIntStateOf(0) }
     // A text that was completed, and where the cursor goes in it.
     var completed by remember { mutableStateOf("" to 0) }
-    // Dictated text shows up for a check before it is sent.
-    val filled = draft.isNotBlank() || chat.files.isNotEmpty()
-    LaunchedEffect(draft, chat.files) { if (filled) typing = true }
+    // Dictated text shows up for a check before it is sent, unless it goes by itself.
+    val waits = chat.waits.isNotEmpty()
+    LaunchedEffect(draft, waits) { if (draft.isNotBlank() && !waits) typing = true }
+    val picker = (LocalContext.current as MainActivity).picker
+    var attaching by remember { mutableStateOf(false) }
+    if (attaching) AttachSheet(picker) { attaching = false }
+    val copying = app.copying.containsValue(chat.key)
+    val plus = @Composable { size: Modifier ->
+        IconButton({
+            keyboard?.hide()
+            attaching = true
+        }, size) { Icon(painterResource(R.drawable.plus), "Attach", tint = muted) }
+    }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start() }
     val listen = {
         keyboard?.hide()
         mic.launch(Manifest.permission.RECORD_AUDIO)
     }
-    val colours = MaterialTheme.colorScheme
-    val muted = colours.onSurfaceVariant
     val online = link == Link.Online
     val working = chat.status != Status.IDLE
     val stop = @Composable {
@@ -338,9 +322,14 @@ fun Composer(
                 }
             }
         }
-        chat.setup?.let { Choices(app, it, chat.project, online) }
         // While the mic is on, a text that the words will follow stays in sight.
-        val box = typing && (!recording || filled)
+        val box = typing && (!recording || draft.isNotBlank())
+        if (waits) Note(R.drawable.list_end, if (box) chat.waits else "“${draft.trim()}”\n${chat.waits}") {
+            IconButton({ app.core.holdBack() }, Modifier.size(32.dp)) {
+                Icon(painterResource(R.drawable.x), "Do not send yet", Modifier.size(16.dp), tint = muted)
+            }
+        }
+        chat.setup?.let { Choices(app, it, chat.project, online) }
         if (box && !recording) Completions(app, draft, cursor) { text, at ->
             completed = text to at
             cursor = at
@@ -353,7 +342,7 @@ fun Composer(
                 border = BorderStroke(1.dp, colours.outline),
             ) {
                 Column(Modifier.padding(start = 4.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
-                    Files(app, chat.files)
+                    Files(app, chat.files, copying, Modifier.padding(start = 12.dp, bottom = 8.dp))
                     Typing(
                         draft, onDraft, "Message", Modifier.padding(start = 12.dp).fillMaxWidth().focusRequester(focus),
                         Modifier.heightIn(min = 44.dp), maxLines = 10, onCursor = { cursor = it },
@@ -364,10 +353,11 @@ fun Composer(
                             typing = false
                             keyboard?.hide()
                         }) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
+                        plus(Modifier)
                         Box(Modifier.weight(1f)) { chat.runs?.let { AgentButton(app, it, online) } }
                         IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
-                        val ready = filled && online
+                        val ready = (draft.isNotBlank() || chat.files.isNotEmpty()) && online && !waits && !copying
                         if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
                         else RoundButton(R.drawable.arrow_up, "Send", ready, onClick = onSend)
                     }
@@ -378,6 +368,7 @@ fun Composer(
                 wanted = false
             }
         }
+        if (!box) Files(app, chat.files, copying)
         if (recording) {
             Recording(dictation) { dictation.finish(app.prefs.sendDictation) }
         } else if (!typing) {
@@ -385,14 +376,17 @@ fun Composer(
                 Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton({
-                    typing = true
-                    wanted = true
-                }, Modifier.size(44.dp)) { Icon(painterResource(R.drawable.keyboard), "Type a message", tint = muted) }
+                Row(Modifier.width(SIDE)) {
+                    IconButton({
+                        typing = true
+                        wanted = true
+                    }, Modifier.size(44.dp)) { Icon(painterResource(R.drawable.keyboard), "Type a message", tint = muted) }
+                    plus(Modifier.size(44.dp))
+                }
                 FilledIconButton(listen, Modifier.size(BIG)) {
                     Icon(painterResource(R.drawable.mic), "Dictate", Modifier.size(32.dp))
                 }
-                if (working) stop() else Spacer(Modifier.size(44.dp))
+                Box(Modifier.width(SIDE), Alignment.CenterEnd) { if (working) stop() }
             }
         }
     }

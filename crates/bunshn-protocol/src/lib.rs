@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -692,6 +692,15 @@ pub enum RunOp {
     Stop,
     /// Take one that has ended off the list.
     Remove,
+    /// As `Open`, to read only: the terminal keeps its size (appended, v17).
+    Watch,
+}
+
+/// A terminal of a thread: its shell, or that of one of its agent's commands (`Run::id`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalOf {
+    pub thread_id: ThreadId,
+    pub run: Option<u64>,
 }
 
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
@@ -1532,6 +1541,21 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// Which live events this connection wants from now on; each one replaces the one before. Of
+    /// `threads`: streamed text and reasoning, and `RunChanged` and `RunRemoved`. Of `terminals`:
+    /// their output. Everything else still comes. Until its first `Follow`, a connection gets all.
+    /// Responds `Ok` (appended, v17).
+    Follow {
+        threads: Vec<ThreadId>,
+        terminals: Vec<TerminalOf>,
+    },
+    /// Read the thread's terminal as it is: this neither starts nor resizes it. A client that
+    /// watches must not answer what programs ask their terminal. Responds `RunOpened`, or
+    /// `BadRequest` when none is open; `TerminalOutput` goes on from there, for a connection that
+    /// follows it (appended, v17).
+    WatchTerminal {
+        thread_id: ThreadId,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1708,6 +1732,7 @@ impl Request {
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
             | Request::CloseTerminal { thread_id, .. }
+            | Request::WatchTerminal { thread_id }
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
@@ -1786,6 +1811,7 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::Follow { .. }
             | Request::ListClients => None,
         }
     }

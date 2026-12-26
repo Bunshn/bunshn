@@ -148,7 +148,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
-    if (sheet) ThreadSheet(app, chat, online) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, { diff = "" to "Changes" }) { sheet = false }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -341,7 +341,14 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
             Surface(
                 Modifier.padding(start = 48.dp), shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface,
-            ) { Held(app, said, online) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) } }
+            ) {
+                Held(app, said, online) {
+                    Column {
+                        SentFiles(app, item.files)
+                        if (item.text.isNotBlank()) Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+                    }
+                }
+            }
         }
 
         is Item.Report -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
