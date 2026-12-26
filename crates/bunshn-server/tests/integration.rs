@@ -9643,7 +9643,15 @@ async fn add_tool(rig: &mut Rig, id: &str, name: &str) -> Vec<bunshn_protocol::S
 /// A web server on this machine: its address. It gives `answer` the lines before the body and
 /// the body of each request, and sends the code, the content type, more headers and the body.
 async fn web_server(
+    answer: impl FnMut(&str, &str) -> (u16, &'static str, String, String) + Send + 'static,
+) -> String {
+    web_server_in_steps(answer, Default::default()).await
+}
+
+/// The same, but an answer with the header `X-Step: N` is held back until `step` is at N.
+async fn web_server_in_steps(
     mut answer: impl FnMut(&str, &str) -> (u16, &'static str, String, String) + Send + 'static,
+    step: std::sync::Arc<std::sync::atomic::AtomicU32>,
 ) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9673,7 +9681,15 @@ async fn web_server(
                 "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\n{extra}Content-Length: {len}\r\n\
                  Connection: close\r\n\r\n{body}"
             );
-            s.write_all(text.as_bytes()).await.unwrap();
+            let held = extra.split("X-Step: ").nth(1);
+            let held = held.map_or(0, |n| n.trim().parse().unwrap());
+            let step = step.clone();
+            tokio::spawn(async move {
+                while step.load(std::sync::atomic::Ordering::SeqCst) < held {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                s.write_all(text.as_bytes()).await.unwrap();
+            });
         }
     });
     at
@@ -10202,7 +10218,11 @@ async fn signing_in_to_a_shared_tool() {
     let given = Arc::new(AtomicU32::new(0));
     let renews = Arc::new(AtomicU32::new(1));
     let (good2, given2, renews2) = (good.clone(), given.clone(), renews.clone());
-    let at = web_server(move |head, body| {
+    // Two calls with an old token: the first is refused once both are there, the second only when
+    // the first is back with the new token.
+    let (step, mut old) = (Arc::new(AtomicU32::new(0)), 0);
+    let step2 = step.clone();
+    let answer = move |head: &str, body: &str| {
         let host = head.lines().find_map(|l| l.strip_prefix("Host: ")).unwrap();
         let at = format!("http://{host}");
         let ok = |v: Value| (200, "application/json", String::new(), v.to_string());
@@ -10224,7 +10244,12 @@ async fn signing_in_to_a_shared_tool() {
             "/register" => {
                 let app: Value = serde_json::from_str(body).unwrap();
                 assert_eq!(app["redirect_uris"], json!(["http://127.0.0.1:9/callback"]));
-                (201, "application/json", String::new(), json!({"client_id": "me"}).to_string())
+                (
+                    201,
+                    "application/json",
+                    String::new(),
+                    json!({"client_id": "me"}).to_string(),
+                )
             }
             "/token" => {
                 assert!(body.contains("client_id=me") && body.contains("resource=http://127"));
@@ -10242,29 +10267,43 @@ async fn signing_in_to_a_shared_tool() {
                 }
                 given2.store(last + 1, Ordering::SeqCst);
                 good2.store(last + 1, Ordering::SeqCst);
-                ok(json!({"access_token": format!("t{}", last + 1), "token_type": "Bearer",
-                    "refresh_token": format!("r{}", last + 1), "expires_in": 3600}))
+                ok(
+                    json!({"access_token": format!("t{}", last + 1), "token_type": "Bearer",
+                    "refresh_token": format!("r{}", last + 1), "expires_in": 3600}),
+                )
             }
             _ => {
                 let now = good2.load(Ordering::SeqCst);
                 if !head.contains(&format!("Authorization: Bearer t{now}\r\n")) {
                     let meta = if path == "/other" { "evil" } else { "meta" };
-                    let wants = format!(
+                    let mut wants = format!(
                         "WWW-Authenticate: Bearer resource_metadata=\"{at}/{meta}\", scope=\"a b\"\r\n"
                     );
+                    if body.contains("tools/call") {
+                        old += 1;
+                        if old <= 2 {
+                            wants += &format!("X-Step: {old}\r\n");
+                            step2.store(old - 1, Ordering::SeqCst);
+                        }
+                    }
                     return (401, "text/plain", wants, String::new());
+                }
+                if old == 2 {
+                    step2.store(2, Ordering::SeqCst);
                 }
                 let m: Value = serde_json::from_str(body).unwrap();
                 let v = match m["method"].as_str().unwrap() {
                     "tools/list" => json!({"tools": [{"name": "who", "inputSchema": {}}]}),
-                    "tools/call" => json!({"content": [{"type": "text", "text": format!("t{now}")}]}),
+                    "tools/call" => {
+                        json!({"content": [{"type": "text", "text": format!("t{now}")}]})
+                    }
                     _ => json!({}),
                 };
                 ok(json!({"jsonrpc": "2.0", "id": m["id"], "result": v}))
             }
         }
-    })
-    .await;
+    };
+    let at = web_server_in_steps(answer, step).await;
 
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
