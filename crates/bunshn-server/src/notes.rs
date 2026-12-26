@@ -35,6 +35,9 @@ const ON_BY_DEFAULT: bool = false;
 /// The most notes of a project, and about the user. Those that wait count.
 const MAX_PROJECT: usize = 200;
 const MAX_YOU: usize = 50;
+/// The most notes and changes of one thread that wait for the user. They do not count as notes of
+/// the project, so that no thread takes the room of the others.
+const MAX_WAITING: usize = 10;
 /// The most characters of titles that an agent starts with.
 const MAX_LIST: usize = 4_000;
 /// Places a search gives.
@@ -227,6 +230,18 @@ impl Kept {
     }
 }
 
+/// Whether `c` cannot be seen, or changes the order of what is seen: the user says yes to what they
+/// see, and the agent reads all of it.
+fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}'
+        // Tags, and the variants 17 to 256.
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// What someone writes into a note.
 struct Written {
     title: String,
@@ -245,7 +260,7 @@ impl Written {
         let plain = |s: &str| -> String {
             let s = s.replace("\r\n", "\n");
             s.chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .filter(|c| !c.is_control() && !unseen(*c) || matches!(c, '\n' | '\t'))
                 .collect()
         };
         let mut title = plain(title)
@@ -278,7 +293,7 @@ impl Written {
             return Err(format!("a note is about at most {MAX_NOTE_FILES} files"));
         }
         if let Some(f) = files.iter().find(|f| f.len() > 1_000 || plain(f) != **f) {
-            return Err(format!("not a path: {f}"));
+            return Err(format!("not a path: {}", plain(f)));
         }
         Ok(Self { title, text, files })
     }
@@ -294,6 +309,13 @@ impl Scopes {
     pub(crate) fn of(st: &Store, t: &Thread) -> Result<Option<Self>, ProtoError> {
         use bunshn_protocol::AgentAccess;
         if st.access(t) == AgentAccess::Off || !st.memory_on()? {
+            return Ok(None);
+        }
+        // A side chat has an access of its own, and no more memory than the thread it is about.
+        if t.origin == Some(bunshn_protocol::ThreadOrigin::Side)
+            && let Some(about) = &t.parent_id
+            && Self::of(st, &st.ctx(about)?.thread)?.is_none()
+        {
             return Ok(None);
         }
         if st.no_project(t)? {
@@ -426,7 +448,11 @@ fn in_words(c: &NoteCard, project: &str) -> String {
         "" => String::new(),
         t => format!("\n\n{t}"),
     };
-    format!("{said}: \u{201c}{}\u{201d}{text}", c.title)
+    let files = match c.files.is_empty() {
+        true => String::new(),
+        false => format!("\n\nFiles: {}", c.files.join(", ")),
+    };
+    format!("{said}: \u{201c}{}\u{201d}{text}{files}", c.title)
 }
 
 fn card_of(db: &Connection, id: i64) -> Result<(ThreadId, NoteCard), ProtoError> {
@@ -843,20 +869,32 @@ impl Store {
             .collect())
     }
 
-    /// Room for one more note, and none that says nearly the same.
-    fn may_add(&self, scope: &NoteScope, by: Option<(&str, &ThreadId)>) -> Result<(), String> {
-        let its = Kept::all(self.db(), scope).map_err(|e| e.message)?;
-        let its: Vec<&Kept> = (its.iter())
-            .filter(|n| n.state != NoteState::Deleted)
-            .collect();
-        if let Some((title, me)) = by {
-            self.no_twin(&its, title, me, None)?;
+    /// Whether one more of `me`'s may wait for the user, beside `but`.
+    fn may_wait(&self, me: &ThreadId, but: Option<i64>) -> Result<(), String> {
+        let sql = "SELECT COUNT(*) FROM notes WHERE id IS NOT ?2
+                   AND card IN (SELECT id FROM note_cards WHERE thread_id = ?1)";
+        let n: i64 = self
+            .db()
+            .query_row(sql, params![me.0, but], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if n as usize >= MAX_WAITING {
+            return Err(format!(
+                "not done: {MAX_WAITING} notes of this thread wait for the user, the most there \
+                 can be. Change one of those, or leave it out"
+            ));
         }
+        Ok(())
+    }
+
+    /// Room for one more note in use.
+    fn may_add(&self, scope: &NoteScope) -> Result<(), String> {
+        let its = Kept::all(self.db(), scope).map_err(|e| e.message)?;
+        let its = its.iter().filter(|n| n.state == NoteState::Active);
         let (max, what) = match scope {
             NoteScope::You => (MAX_YOU, "about the user"),
             NoteScope::Project(_) => (MAX_PROJECT, "of this project"),
         };
-        if its.len() >= max {
+        if its.count() >= max {
             return Err(format!(
                 "not saved: there are {max} notes {what}, the most there can be. Change or delete \
                  one that is out of date instead (memory_read finds them)"
@@ -905,7 +943,7 @@ impl Store {
         let me = self.server_id()?;
         let Some(id) = id else {
             self.note_scope(&scope)?;
-            self.may_add(&scope, None).map_err(bad)?;
+            self.may_add(&scope).map_err(bad)?;
             let id = self.mutate(|tx, _| insert(tx, &me, &scope, w, None, NoteState::Active))?;
             return self.one_note(id);
         };
@@ -915,6 +953,9 @@ impl Store {
         }
         if n.version() != base {
             return Err(bad("the note has changed since you opened it"));
+        }
+        if n.state == NoteState::Waiting {
+            self.may_add(&n.scope).map_err(bad)?;
         }
         self.mutate(|tx, events| {
             past(tx, events, id)?;
@@ -980,7 +1021,7 @@ impl Store {
             }
         };
         if n.state == NoteState::Deleted {
-            self.may_add(&n.scope, None).map_err(bad)?;
+            self.may_add(&n.scope).map_err(bad)?;
         }
         let me = self.server_id()?;
         self.mutate(|tx, events| {
@@ -1013,6 +1054,10 @@ impl Store {
             CardState::Applied if keep => return Ok(Response::Ok),
             CardState::Applied if n.version() == c.version => {}
             _ => return Err(since()),
+        }
+        // One more in use: a new one that the user keeps, or a deleted one that comes back.
+        if keep && c.act == NoteAct::Added || !keep && n.state == NoteState::Deleted {
+            self.may_add(&n.scope).map_err(bad)?;
         }
         // Whose text it is, for as long as the thread is there.
         let harness = self.ctx(&thread).ok().map(|c| c.thread.provider);
@@ -1080,9 +1125,15 @@ impl Store {
             Some(NoteWaits::Web)
         } else if *scope == NoteScope::You {
             Some(NoteWaits::AboutYou)
+        } else if n.is_some_and(|n| n.yours || n.pinned) {
+            Some(NoteWaits::Yours)
         } else {
-            n.is_some_and(|n| n.yours || n.pinned)
-                .then_some(NoteWaits::Yours)
+            // What it was not given it could have an agent without limits do. A side chat always
+            // has limits, and writes as the thread that it is about.
+            let side = |t: &Thread| t.origin == Some(bunshn_protocol::ThreadOrigin::Side);
+            let mut line = crate::limits::upward(scopes, t);
+            let limited = !side(t) && line.any(|t| t.tools.is_some() && !side(t));
+            limited.then_some(NoteWaits::Limited)
         }
     }
 
@@ -1154,8 +1205,16 @@ impl Store {
                 files.unwrap_or_default(),
                 &secrets,
             )?;
-            self.may_add(&scope, Some((&w.title, &t.id)))?;
+            let its = Kept::all(self.db(), &scope).map_err(err)?;
+            let its: Vec<&Kept> = (its.iter())
+                .filter(|n| n.state != NoteState::Deleted)
+                .collect();
+            self.no_twin(&its, &w.title, &t.id, None)?;
             let why = self.must_wait(&threads, t, None, &scope);
+            match why {
+                Some(_) => self.may_wait(&t.id, None)?,
+                None => self.may_add(&scope)?,
+            }
             let state = match why {
                 Some(_) => NoteState::Waiting,
                 None => NoteState::Active,
@@ -1184,6 +1243,9 @@ impl Store {
             self.no_twin(&its, &w.title, &t.id, Some(id))?;
         }
         let why = self.must_wait(&threads, t, Some(&n), &n.scope);
+        if why.is_some() {
+            self.may_wait(&t.id, Some(id))?;
+        }
         let done = self.mutate(|tx, events| {
             if let Some(card) = n.card.take() {
                 set_card(tx, events, card, CardState::Past)?;
@@ -1231,6 +1293,9 @@ impl Store {
         let why = self
             .must_wait(&threads, t, Some(&n), &n.scope)
             .filter(|_| !own);
+        if why.is_some() {
+            self.may_wait(&t.id, Some(id))?;
+        }
         let done = self.mutate(|tx, events| {
             if let Some(card) = n.card.take() {
                 set_card(tx, events, card, CardState::Past)?;
@@ -2089,7 +2154,7 @@ mod tests {
         let outside = json!({"title": "F", "text": "x", "files": ["../../secret"]});
         assert!(r.call(&r.t, "write", outside).is_err());
 
-        // Full: those that wait count, and a deleted one does not.
+        // Full: a deleted one does not count.
         let full = |scope: &str, max: usize| {
             for i in 0.. {
                 let title = format!("{i} {}", uuid::Uuid::new_v4());
@@ -2100,12 +2165,100 @@ mod tests {
                 }
             }
         };
-        full("user", MAX_YOU);
         full("project", MAX_PROJECT);
         r.ask(Request::DeleteNote { id });
         r.save(&r.t, "There is room again").unwrap();
         let back = Request::RestoreNote { id, version: None };
         assert!(r.refused(back).contains("200 notes"));
+        // Nor by undoing what an agent deleted.
+        let last = r.list(NoteScope::Project(r.project.clone()));
+        let last = last.iter().find(|n| n.state == NoteState::Active).unwrap();
+        r.call(
+            &r.t,
+            "delete",
+            json!({"note": last.id, "version": last.version}),
+        )
+        .unwrap();
+        let undo = Request::KeepNote {
+            card: r.card(&r.t).id,
+            keep: false,
+        };
+        r.save(&r.t, "In its place").unwrap();
+        assert!(r.refused(undo).contains("200 notes"));
+
+        // What waits takes no room, and has little of its own.
+        let web = r.thread(&r.project);
+        r.uses(&web, "WebFetch");
+        let title = || format!("{}", uuid::Uuid::new_v4());
+        for _ in 0..MAX_WAITING {
+            r.save(&web, &title()).unwrap();
+        }
+        let keep = Request::KeepNote {
+            card: r.card(&web).id,
+            keep: true,
+        };
+        assert!(r.save(&web, &title()).unwrap_err().contains("10 notes"));
+        let first = r.list(NoteScope::Project(r.project.clone()));
+        let first = first.iter().find(|n| n.state == NoteState::Active).unwrap();
+        let change = r.replace(&web, first.id, first.version, "x");
+        assert!(change.unwrap_err().contains("10 notes"));
+        assert!(r.refused(keep.clone()).contains("200 notes"));
+        r.ask(Request::DeleteNote { id: first.id });
+        r.save(&r.t, "A clean thread still can").unwrap();
+        assert!(r.refused(keep).contains("200 notes"));
+    }
+
+    #[test]
+    fn nothing_unseen_gets_into_a_note() {
+        let r = Rig::new();
+        let args = json!({"title": "Use\u{200b} the \u{202e}proxy\u{e0041}",
+            "text": "a\u{2066}b\u{feff}c\nd\u{fe0f}\u{e0101}"});
+        let id = r.call(&r.t, "write", args).unwrap()["note"]
+            .as_i64()
+            .unwrap();
+        let n = r.note(id);
+        assert_eq!((&*n.title, &*n.text), ("Use the proxy", "abc\nd"));
+        for f in ["a\u{200b}.rs", "a\u{e0041}.rs", "a\u{202e}.rs"] {
+            let args = json!({"title": "F", "text": "x", "files": [f]});
+            assert!(r.call(&r.t, "write", args).is_err(), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_thread_with_limits_asks_and_a_side_chat_has_what_its_thread_has() {
+        let r = Rig::new();
+        let limited = |tools: &str, t: &ThreadId| {
+            let sql = "UPDATE threads SET tools = ?2 WHERE id = ?1";
+            lock(&r.store).db().execute(sql, [&t.0, tools]).unwrap();
+        };
+        let child = |of: &ThreadId, origin| {
+            let mut st = lock(&r.store);
+            let c = st
+                .agent_child(of, "c".into(), None, false, Default::default())
+                .unwrap();
+            let sql = "UPDATE threads SET origin = ?2, tools = NULL WHERE id = ?1";
+            let origin = if origin == ThreadOrigin::Side { 3 } else { 2 };
+            st.db().execute(sql, params![c.id.0, origin]).unwrap();
+            c.id
+        };
+        limited(r#"["edit","shell"]"#, &r.t);
+        let (below, side) = (
+            child(&r.t, ThreadOrigin::Agent),
+            child(&r.t, ThreadOrigin::Side),
+        );
+        for t in [&r.t, &below] {
+            r.save(t, &uuid::Uuid::new_v4().to_string()).unwrap();
+            assert_eq!(r.card(t).why, Some(NoteWaits::Limited));
+        }
+        r.save(&side, "From the side chat").unwrap();
+        assert_eq!(r.card(&side).state, CardState::Applied);
+
+        r.ask(Request::SetAgentAccess {
+            thread_id: r.t.clone(),
+            access: Some(AgentAccess::Off),
+        });
+        assert!(r.save(&side, "Not any more").is_err());
+        assert!(r.call(&side, "read", json!({})).is_err() && r.told(&side, true).is_empty());
     }
 
     #[test]

@@ -1132,6 +1132,8 @@ pub enum NoteWaits {
     AboutYou,
     /// The user wrote, edited or pinned the note.
     Yours,
+    /// Its thread may use only some tools.
+    Limited,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -69,7 +69,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 - **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
 - **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.
-- **`used the web`** is yes when a tool of the thread, or of one below it, was a web tool, a shared tool or an MCP server other than Bunshn, or a look-up in a thread that had; and when the thread it was forked from had. Agents that a harness starts inside a thread count too: Claude Code's when they call a web tool, Codex's and Grok's whenever they work, because Bunshn does not see what they read. A search says it for all threads it found, in its first line, because only the start of an output is kept. A shell that reads the web is not seen.
+- **`used the web`** is yes when a tool of the thread, or of one below it, was not known to stay on this computer (`lookup.rs` `LOCAL`: so web tools, shared tools, and MCP servers other than Bunshn, however a harness names them), or a look-up in a thread that had; and when the thread it was forked from had. Agents that a harness starts inside a thread count too: Claude Code's when they call a web tool, Codex's and Grok's whenever they work, because Bunshn does not see what they read. A search says it for all threads it found, in its first line, because only the start of an output is kept. A shell that reads the web is not seen.
 - **After a compaction** the next prompt tells the agent that it can read the thread back (`READ_BACK`), and a handoff says so too (`LOOK_UP`). Grok does not say when it compacts.
 - **`get_attachment`** gives only files that Bunshn keeps for a thread the caller may read, whatever path a message names.
 
@@ -176,21 +176,23 @@ Further limits:
 
 ## Memory
 
-`notes.rs`; off until `Request::SetMemory` (`ON_BY_DEFAULT`), because the page with the switch is not there yet. A note is a title that says the fact (120 characters), a text (2,000) and up to 10 files; at most 200 for a project and 50 about the user, those that wait included.
+`notes.rs`; off until `Request::SetMemory` (`ON_BY_DEFAULT`), because the page with the switch is not there yet. A note is a title that says the fact (120 characters), a text (2,000) and up to 10 files; at most 200 for a project and 50 about the user. What waits for the user does not count there, and is at most 10 notes and changes per thread, so that no thread takes the room of the others.
 
 Who may do what (`notes::Scopes`, `Store::must_wait`):
 
 | Thread | Reads | Writes |
 |---|---|---|
-| In a project, any access but Off; its side chats too | that project's notes, and those about the user | both |
+| In a project, any access but Off; its side chats too, unless that thread is Off | that project's notes, and those about the user | both |
 | With no project, and the orchestrator | those about the user | proposals about the user |
 | Access Off, or memory off (altogether, or for the project) | nothing: no list, no tools | nothing |
 
 - **No thread reads or writes another project's notes**, whatever its access. An agent sees a note that waits only if it is its own, and then only to replace or withdraw it.
-- **Used at once**, with a card and Undo: a project note of a thread that has no text from the web.
-- **Waits for the user's Keep**, and until then the old text stays: anything by a thread that text from the web can have reached; notes about the user; a change or deletion of a note that the user wrote, edited or pinned.
-- **Text from the web** (`lookup::used_web`): the thread's own calls of the web or a shared tool, what it read of a thread that had, its sub-threads that report to it, what a fork or side chat was made from, and a prompt from a thread or automation that had it (`Store::pass_web`). `threads.web` keeps the mark when the other thread is deleted. Not seen: a shell that reaches the web, and what goes by way of files or the scratchpad.
+- **Used at once**, with a card and Undo: a project note of a thread that has no text from the web and no limits (`Thread.tools`).
+- **Waits for the user's Keep**, and until then the old text stays: anything by a thread that text from the web can have reached; notes about the user; a change or deletion of a note that the user wrote, edited or pinned; and anything by a thread whose `tools` are limited, or one below it (not a side chat). The card shows all that the user says yes to: title, text and files.
+- **Text from the web** (`lookup::used_web`): the thread's own calls of the web or a shared tool, what it read of a thread that had, its sub-threads that report to it, what a fork or side chat was made from, and a prompt from a thread or automation that had it (`Store::pass_web`). `threads.web` keeps the mark when the other thread is deleted, and `scratch.web` keeps it with a scratchpad page, for whoever reads it. **Not seen:** a shell that reaches the web; files, commits and `merge_thread`; the titles of threads in `list_threads`. Not tried: agents that a workflow of Claude Code starts (the `Workflow` tool itself counts as the web).
+- **Steering:** a thread that has text from the web cannot write a project's steering (`add_project`, `update_project`): it would go unmarked into every prompt.
 - **The list** (`before_prompt`) goes in front of the first prompt of a session, at most 4,000 characters of titles between random marks, pinned ones first, then the most used; again after `/clear`, a compaction, a lost session or a change of harness, and after a turn that failed. Later prompts carry only what changed. Notes unused for 90 days and those whose file is gone are left out, but found by `memory_read`.
+- Characters that cannot be seen (zero width, direction marks, Unicode tags) are taken out of titles and texts; a file name with one is refused.
 - What looks like a key is refused (`shared::written_key`), and the keys of shared tools become `[secret]`. A new title that says nearly the same as another is refused, with the other's text.
 - **Claude Code's own memory is off** in a thread that has this one (`autoMemoryEnabled` in its `--settings`), and back on when this one is switched off, from the next prompt on. Bunshn does not read or import what Claude kept there. `Handoff.own_memory` says whether Claude's own stays behind.
 - For the sync to come, each note has a lasting id, counts its changes per server, and leaves a marker without text 30 days after it was deleted.
