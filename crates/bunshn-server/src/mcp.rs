@@ -28,6 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::{
     Core,
+    automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
     limits::{BUILT_IN, ChildSetup, permits, upward},
     store::{Store, lock},
 };
@@ -682,7 +683,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "send_message",
-            "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends.",
+            "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends. A thread takes 25 automatic prompts (from agents, automations and reports) until the user writes in it or in a thread above it; from 20 on, automatic_prompts in the result says how many it has had.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id, "text": {"type": "string"},
             }, "required": ["thread_id", "text"]},
@@ -1733,8 +1734,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             lock(&core.store)
                 .owe_reply(caller, &t)
                 .map_err(|e| e.message)?;
-            let sent = core.deliver(&t, text).await.map_err(|e| e.message)?;
-            Ok(json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }}))
+            let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
+            let mut out =
+                json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
+            if count >= WARN_AUTO_TURNS {
+                out["automatic_prompts"] = json!(format!(
+                    "{count} of {MAX_AUTO_TURNS} automatic prompts since the user last wrote in \
+                     that thread or one above it"
+                ));
+            }
+            Ok(out)
         }
         "interrupt_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();

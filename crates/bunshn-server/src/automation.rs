@@ -3,8 +3,8 @@
 //! prompt; always for a parent that is told to hand work on and end its turn).
 //!
 //! Every automatic prompt counts against its thread; after `MAX_AUTO_TURNS` without the user
-//! writing to that thread, further automatic prompts are refused, so agents prompting each
-//! other cannot loop for ever.
+//! writing to that thread or one above it, further automatic prompts are refused, so agents
+//! prompting each other cannot loop for ever.
 
 use std::{
     collections::HashMap,
@@ -24,8 +24,10 @@ use crate::{
     store::{bad, files_line, lock, now_ms, provider_name},
 };
 
-/// Automatic prompts a thread takes before the user must write to it again.
+/// Automatic prompts a thread takes before the user must write to it, or above it, again.
 pub const MAX_AUTO_TURNS: u32 = 25;
+/// From this count on, `send_message` tells the sender how close the thread is to the limit.
+pub const WARN_AUTO_TURNS: u32 = 20;
 const TICK: Duration = Duration::from_secs(20);
 /// How often a held report looks at its thread, and how often in a row it must find it done:
 /// Claude is briefly idle between the end of a command and its reply to it.
@@ -153,24 +155,25 @@ impl Core {
     }
 
     /// Send `text` to `thread` now if it is idle, else queue it for when its turn ends.
-    /// `Ok(true)` when sent now.
+    /// Whether it was sent now, and the thread's automatic prompts so far with this one.
     pub(crate) async fn deliver(
         &self,
         thread: &ThreadId,
         text: String,
-    ) -> Result<bool, ProtoError> {
-        let idle = {
+    ) -> Result<(bool, u32), ProtoError> {
+        let (idle, count) = {
             let st = lock(&self.store);
-            st.charge_auto(thread)?;
+            let count = st.charge_auto(thread)?;
             // Restarting: queued here, or `send_prompt` would keep it as the user's own.
-            !st.restarting
+            let idle = !st.restarting
                 && st.ctx(thread)?.thread.status == ThreadStatus::Idle
-                && !st.has_queued(thread)
+                && !st.has_queued(thread);
+            (idle, count)
         };
         if idle {
             let keep = IfRestarting::Queue { user: false };
             match self.start_prompt(thread.clone(), text.clone(), keep).await {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok((true, count)),
                 // Raced with another turn starting: queue it.
                 Err(e) if e.code == ErrorCode::BadRequest => {}
                 Err(e) => return Err(e),
@@ -186,7 +189,7 @@ impl Core {
             self.send_queued(thread).await;
         }
         self.claude.make_way(thread);
-        Ok(false)
+        Ok((false, count))
     }
 
     /// Validate, schedule and store `a`.
@@ -313,7 +316,11 @@ impl Core {
     ) -> Result<(), ProtoError> {
         let (mut ctx, restarting) = {
             let st = lock(&self.store);
-            st.user_wrote(thread)?;
+            if user {
+                st.user_wrote(thread)?;
+            } else {
+                st.user_sent_on(thread)?;
+            }
             (st.ctx(thread)?, st.restarting)
         };
         let working = ctx.thread.status != ThreadStatus::Idle && !restarting;

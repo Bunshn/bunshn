@@ -27,7 +27,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `read_changes` | The files a thread changed, or the turn that `message` is in; with `file` its diff |
 | `get_attachment` | Copies a `file` attached to a `message` into the caller's own attachments and gives the path |
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
-| `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
+| `send_message` | Sends a prompt to a thread, or queues it while that thread is busy. From the 20th automatic prompt on, `automatic_prompts` in the result says how close the thread is to the [loop guard](#guardrails) |
 | `interrupt_thread` | Stops the thread's current turn |
 | `merge_thread` | `git merge`, without git hooks, of a sub-thread's worktree branch into the branch checked out in its parent's checkout (`MergeIntoParent`). The thread must be one the caller can prompt, so never its own; a caller that is the parent may merge during its own turn. Answers `merged` (commit, files changed), `nothing_to_merge` or `conflicts` (the files; nothing is merged, and the child is to merge the parent's branch into its own first) |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
@@ -144,7 +144,7 @@ Further limits:
 - Side chats, and what is below them, are reached only from inside.
 - No thread may message, interrupt or wait on itself.
 - The existing depth limit (3) and busy-children limit (8) still apply.
-- Loop guard: after 25 automatic prompts to a thread without the user writing to it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`).
+- Loop guard: after 25 automatic prompts to a thread without the user writing to it or to a thread above it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`). Only a prompt the user wrote starts the count again, for that thread and all below it (`Store::user_wrote`). When the user sends on a queued prompt of an agent, it starts again for that thread alone.
 
 ## Automations (`automation.rs`)
 
