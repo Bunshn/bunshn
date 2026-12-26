@@ -415,8 +415,9 @@ impl Core {
         }
     }
 
-    /// Commit whole files: the `FileChange::paths` of each. They are always named, so that what the
-    /// agent changed since they were listed stays out. Not tried again if the connection goes.
+    /// Commit whole files: the `FileChange::paths` of each. They are always named, so that other
+    /// files that the agent changed since stay out. A named one goes in as it is at that moment, also
+    /// with what changed in it since it was listed. Not tried again if the connection goes.
     pub async fn commit(
         &self,
         thread_id: String,

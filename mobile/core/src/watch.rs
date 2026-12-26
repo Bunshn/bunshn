@@ -876,7 +876,7 @@ pub fn on_watch(
         let moved = w.state.conn != link;
         // Once may be a token that was swapped at this moment.
         if w.refused == 2 {
-            kept::delete(&mut me, dir, computer);
+            kept::delete_chats(&mut me, dir, computer);
         }
         me.kept_sweep();
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);

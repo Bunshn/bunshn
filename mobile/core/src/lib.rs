@@ -1027,9 +1027,6 @@ impl Core {
                 if me.net.is_none() {
                     return Err(failed("Not connected"));
                 }
-                if me.removed() {
-                    return Err(failed("Your computer does not know this phone any more"));
-                }
                 // Without a connection, the screen says that already.
                 hold = (me.state.conn == Link::Online).then_some(why);
                 let changed = me.hold != hold;

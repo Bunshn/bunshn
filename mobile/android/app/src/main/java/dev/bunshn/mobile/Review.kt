@@ -114,10 +114,12 @@ fun ChangedRow(item: Item.Changed, away: String, onOpen: () -> Unit) = Column {
  * The files that a turn changed, or, with `turn` "", those of the thread and its repository, and what
  * git can do with them. Each opens to its lines, which wrap: a phone shows about 45 characters, so
  * with a sideways scroll most lines would have to be dragged to be read, and the list already scrolls
- * the other way.
+ * the other way. `onLost` says what no longer happens as this was closed.
  */
 @Composable
-fun Changes(app: App, chat: Chat, turn: String, title: String, online: Boolean, version: Int, onClose: () -> Unit) =
+fun Changes(
+    app: App, chat: Chat, turn: String, title: String, online: Boolean, version: Int, onLost: (String) -> Unit, onClose: () -> Unit,
+) =
     Full(title, onClose) {
         if (turn.isNotEmpty()) {
             FileList(app, Scope.Turn(turn), online, 0)
@@ -198,7 +200,12 @@ fun Changes(app: App, chat: Chat, turn: String, title: String, online: Boolean, 
         }
         if (repo != null && sheet == "commit") CommitSheet(app, chat, repo, online, message, work, { paths, on ->
             work.start("Committing…") {
-                app.core.commit(id, message.value, paths)
+                try {
+                    app.core.commit(id, message.value, paths)
+                } catch (e: CancellationException) {
+                    if (on) onLost("Changes was closed before the commit was done, so nothing was pushed. Push from there.")
+                    throw e
+                }
                 message.value = ""
                 sheet = ""
                 if (on) {

@@ -2,12 +2,14 @@
 //! thread and each of its sub-threads have one. By the rules of the desktop's chat
 //! (`bunshn-desktop` `timeline.rs` and `subthread.rs`): keep the two the same.
 
+use std::collections::HashSet;
+
 use bunshn_client::words::{
     UNFINISHED, describe, error_text, fmt_secs, is_report, looked_up, one_line, own_tool,
 };
 use bunshn_protocol::{
-    Approval, CONTEXT_CLEARED, Event, Message, PlanEntry, PlanStatus, Project, Role, STEERED,
-    Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
+    Approval, ApprovalId, CONTEXT_CLEARED, Event, Message, PlanEntry, PlanStatus, Project, Role,
+    STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
 };
 
 use crate::model::{DiagramKind, blocks, diagram};
@@ -214,6 +216,8 @@ pub struct Log {
     pub current: bool,
     /// From what this phone keeps (`kept`): text only.
     pub kept: bool,
+    /// Those of `asks` that come from there: they do not say all that a yes would allow.
+    old_asks: HashSet<ApprovalId>,
     /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.
     pub saved: i64,
 }
@@ -251,6 +255,17 @@ impl Log {
             current: true,
             ..Default::default()
         };
+    }
+
+    /// What was loaded is what this phone keeps.
+    pub fn keep(&mut self) {
+        self.kept = true;
+        self.old_asks = self.asks.iter().map(|a| a.approval_id.clone()).collect();
+    }
+
+    /// Whether a request can only be read. One that comes while a kept chat is open is whole.
+    pub fn is_old(&self, ask: &ApprovalId) -> bool {
+        self.old_asks.contains(ask)
     }
 
     /// The page before the first message.

@@ -323,6 +323,11 @@ fn only_text_is_kept_and_an_old_ask_has_no_answer() {
         tool_calls: vec![
             call("Bash", r#"{"command":"cargo test"}"#),
             call("Write", r#"{"file_path":"/a.rs","content":"the change"}"#),
+            // As OpenCode names it.
+            call(
+                "edit",
+                r#"{"filePath":"/b.rs","oldString":"the change","newString":"the change"}"#,
+            ),
         ],
         approvals: vec![ask],
         ..Default::default()
@@ -340,7 +345,7 @@ fn only_text_is_kept_and_an_old_ask_has_no_answer() {
     let phone = start(phone.stop());
     let file = format!("chats/{}/t-a.json", "aa".repeat(32));
     let kept = fs::read_to_string(phone.core.dir.join(file)).unwrap();
-    assert!(kept.contains("cargo test") && kept.contains("/a.rs"));
+    assert!(kept.contains("cargo test") && kept.contains("/a.rs") && kept.contains("/b.rs"));
     assert!(!kept.contains("the output") && !kept.contains("the change"));
     phone.core.open("a".into());
     phone.settled();
@@ -513,10 +518,12 @@ fn a_computer_that_is_forgotten_leaves_nothing() {
 }
 
 #[test]
-fn a_phone_that_the_computer_removed_deletes_its_chats() {
+fn a_phone_that_the_computer_no_longer_knows_deletes_its_chats_only() {
     let phone = start(read(&["a"]).stop());
     phone.core.open("a".into());
     phone.core.typed("not sent".into());
+    phone.attach(vec![phone.picked("shot.png", 3, false)]);
+    let shot = lock(&phone.core.inner).state.store.clone();
     typed_for_bb(&phone);
     lock(&phone.core.inner).state.off = [ProjectId("p".into())].into();
     phone.core.save();
@@ -526,18 +533,117 @@ fn a_phone_that_the_computer_removed_deletes_its_chats() {
     phone.hear(NetMsg::Offline(Link::Unknown));
     assert!(phone.files().is_empty() && phone.titles().is_empty());
     assert_eq!(phone.core.link(), Link::Unknown);
-    assert!(!phone.core.has_unsent("aa".repeat(32)));
+    // The token may only have run out: what is nowhere else stays, also over a start.
+    let all = [
+        ("bb".to_owned(), "for the other".to_owned()),
+        ("aa".to_owned(), "not sent".to_owned()),
+    ];
     phone.core.save();
     assert!(phone.files().is_empty());
-    assert_eq!(
-        only_here(&phone),
-        [("bb".to_owned(), "for the other".to_owned())]
-    );
+    assert_eq!(only_here(&phone), all);
+    assert!(phone.core.has_unsent("aa".repeat(32)) && attach::holds(&shot));
     let me = lock(&phone.core.inner);
     assert!(me.state.off.contains(&ProjectId("p".into())));
     // Paired again, it needs the whole list.
     let at = &me.net.as_ref().unwrap().at;
     assert_eq!(at.heard.load(Ordering::Relaxed), 0);
+    drop(me);
+    let phone = start(phone.stop());
+    phone.hear(NetMsg::Online(Some(snapshot(&["a"])), vec![]));
+    phone.core.open("a".into());
+    let files = |c: Chat| c.files.into_iter().map(|f| f.name).collect::<Vec<_>>();
+    assert_eq!(phone.core.text(), "not sent");
+    assert_eq!(files(phone.chat()), ["shot.png"]);
+    // Only the user throws it away.
+    phone.core.forget("aa".repeat(32));
+    assert!(!phone.core.has_unsent("aa".repeat(32)));
+}
+
+#[test]
+fn what_was_said_waits_until_the_phone_is_known_again() {
+    let phone = start(read(&["a"]).stop());
+    phone.core.open("a".into());
+    phone.hear(gone());
+    let core = &phone.core;
+    let words = core.dictate(vec![0; 4], Polish::Verbatim, String::new(), false);
+    let server = async {
+        smol::Timer::after(Duration::from_millis(20)).await;
+        phone.hear(NetMsg::Offline(Link::Unknown));
+        phone.hear(NetMsg::Offline(Link::Unknown));
+        assert!(core.has_unsent("aa".repeat(32)));
+        phone.hear(NetMsg::Online(Some(snapshot(&["a"])), vec![]));
+        loop {
+            let (id, req) = phone.requests.recv().await.unwrap();
+            if matches!(req, Request::Transcribe { .. }) {
+                break phone.hear(NetMsg::Response(id, Ok(Response::Text("hello".into()))));
+            }
+        }
+    };
+    smol::block_on(smol::future::zip(words, server)).0.unwrap();
+    core.open("a".into());
+    assert_eq!(core.text(), "hello");
+}
+
+#[test]
+fn a_request_that_comes_in_a_kept_chat_can_be_answered() {
+    let phone = read(&["a"]);
+    let phone = start(phone.stop());
+    phone.core.open("a".into());
+    phone.settled();
+    phone.hear(NetMsg::Online(None, vec![]));
+    assert!(phone.answered("").is_empty(), "the chat is up to date");
+    let asked = |id: &str| Event::ApprovalRequested {
+        thread_id: tid("a"),
+        approval_id: ApprovalId(id.into()),
+        tool_name: "Bash".into(),
+        input_summary: String::new(),
+        input_json: r#"{"command":"cargo publish"}"#.into(),
+        call_id: None,
+    };
+    phone.event(11, asked("new"));
+    let closed = || {
+        let ask = |i| match i {
+            Item::Asks { ask } => Some((ask.id, ask.closed)),
+            _ => None,
+        };
+        phone
+            .items()
+            .into_iter()
+            .filter_map(ask)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(closed(), [("new".to_owned(), false)]);
+    phone.asked();
+    phone.core.answer("new".into(), Answer::Once);
+    let answers = |r: &Request| matches!(r, Request::AnswerApproval { approval_id, .. } if approval_id.0 == "new");
+    assert!(phone.asked().0.iter().any(answers));
+}
+
+#[test]
+fn a_chat_that_the_list_does_not_name_is_deleted() {
+    let dir = read(&["a"]).stop();
+    let chats = dir.join("chats");
+    let (mine, other) = (chats.join("aa".repeat(32)), chats.join("bb".repeat(32)));
+    fs::create_dir_all(&other).unwrap();
+    for file in ["list.json", "t-a.json"] {
+        fs::copy(mine.join(file), other.join(file)).unwrap();
+    }
+    // Android ended the app before the list was written.
+    fs::write(mine.join("t-lost.json"), "{}").unwrap();
+    fs::write(other.join("t-lost.json"), "{}").unwrap();
+    let mut all = Computers::default();
+    all.put(pairing("aa", "t"));
+    all.put(pairing("bb", "t"));
+    all.current = Some("aa".repeat(32));
+    all.save(&dir).unwrap();
+    let core = Core::new(dir.to_str().unwrap().into(), Arc::<Told>::default());
+    settled(&core);
+    for home in [mine, other] {
+        assert!(!home.join("t-lost.json").exists());
+        assert!(home.join("t-a.json").exists() && home.join("list.json").exists());
+    }
+    drop(core);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -645,7 +751,7 @@ fn turns_are_kept_with_their_page() {
 }
 
 #[test]
-fn another_computer_that_removed_this_phone_takes_its_drafts_along() {
+fn another_computer_leaves_its_drafts_until_the_user_forgets_it() {
     let phone = read(&[]);
     typed_for_bb(&phone);
     phone.core.open("a".into());
@@ -653,6 +759,11 @@ fn another_computer_that_removed_this_phone_takes_its_drafts_along() {
     phone.core.typed("not sent".into());
     phone.core.save();
     let bb = "bb".repeat(32);
+    assert!(phone.core.has_unsent(bb.clone()));
+    let mut me = lock(&phone.core.inner);
+    // It does not know this phone any more.
+    crate::kept::delete_chats(&mut me, &phone.core.dir, &bb);
+    drop(me);
     assert!(phone.core.has_unsent(bb.clone()));
     let mut me = lock(&phone.core.inner);
     crate::kept::delete(&mut me, &phone.core.dir, &bb);

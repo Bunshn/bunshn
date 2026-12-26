@@ -212,7 +212,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             Messages(app, chat, online, version, sent, Look(away, { step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
         }
     }
-    diff?.let { (turn, title) -> Changes(app, chat, turn, title, online, version) { diff = null } }
+    diff?.let { (turn, title) -> Changes(app, chat, turn, title, online, version, { error = it }) { diff = null } }
+    LaunchedEffect(diff) { if (diff != null) error = "" }
     step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }
