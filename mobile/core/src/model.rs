@@ -81,8 +81,8 @@ pub struct State {
     pub answering: HashSet<ApprovalId>,
     /// What was said to requests whose answer did not arrive, and why, until they are read again.
     pub unheard: HashMap<ApprovalId, (Said, String)>,
-    /// The thread that was last given an answer, and when.
-    pub answered: Option<(ThreadId, Instant)>,
+    /// When the last answer was given, or the sheet was closed.
+    pub moved: Option<Instant>,
 }
 
 impl State {

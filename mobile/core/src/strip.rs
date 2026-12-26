@@ -1,7 +1,7 @@
 //! What waits for the user below the open thread: the strip above the message box, and the sheet
 //! that a request of a thread further down is read and answered in.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bunshn_client::asks::{self, Asked, QUIET, Reading, Tree, name, waited};
 use bunshn_protocol::{Approval, ApprovalId, ErrorCode, MessageTo, Response, ThreadId, Unsent};
@@ -257,6 +257,12 @@ impl State {
         self.reading = Some(open);
     }
 
+    /// How long no request can be answered yet: what is under the finger now was not there before.
+    pub fn rest(&self, now: Instant) -> Option<Duration> {
+        let left = (self.moved? + QUIET).saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+
     /// The sheet's request is answered: the next one comes up, if there is one.
     fn advance(&mut self, now: Instant) {
         let next = self.open_line().into_iter().next();
@@ -267,11 +273,15 @@ impl State {
     }
 
     /// An answer did not arrive: its request comes back as it was, where it can be seen. It does not
-    /// take the place of another one that is read by now, which only says so.
-    pub fn put_back(&mut self, asked: Asked, said: Said, why: &str) {
+    /// take the place of another one that is read by now, which only says so. Where the open chat
+    /// does not have it, what to say there.
+    #[must_use]
+    pub fn put_back(&mut self, asked: Asked, said: Said, why: &str) -> Option<String> {
         if let Some(id) = &asked.1 {
             self.answering.remove(id);
         }
+        let who = self.thread(&asked.0).map_or(String::new(), name);
+        let failed = format!("Your answer to \u{201c}{who}\u{201d} may not have arrived. {why}");
         if self.reach(&asked.0) != Reach::Strip {
             // Another chat is open by now.
             let text = said.typed.join("\n");
@@ -282,19 +292,16 @@ impl State {
                     ..Unsent::nothing(to)
                 });
             }
-            return;
+            return Some(failed);
         }
         if let Some(id) = &asked.1 {
             self.unheard.insert(id.clone(), (said, why.to_owned()));
         }
-        let who = self.thread(&asked.0).map_or(String::new(), name);
         match &mut self.reading {
-            Some(open) if open.read.id != asked.1 => {
-                open.failed =
-                    format!("Your answer to \u{201c}{who}\u{201d} may not have arrived. {why}");
-            }
+            Some(open) if open.read.id != asked.1 => open.failed = failed,
             _ => self.read_ask(asked, Instant::now()),
         }
+        None
     }
 }
 
@@ -349,22 +356,17 @@ impl Inner {
             Some(open) => Some(open.read.open(now)?.clone()),
             None => None,
         };
-        // On a card, the one before it was in its place a moment ago.
-        let last = self.state.answered.clone();
-        let soon = |t: &ThreadId| {
-            let last = last.as_ref();
-            last.is_some_and(|(of, at)| of == t && now < *at + QUIET)
-        };
+        if self.state.rest(now).is_some() {
+            return None;
+        }
         let mut logs = self.state.logs.values_mut();
         let kept = logs.find_map(|log| {
             let at = log.asks.iter().position(|a| a.approval_id == *id)?;
-            let ask =
-                (whole.is_some() || !soon(&log.asks[at].thread_id)).then(|| log.asks.remove(at));
-            Some(ask)
+            Some(log.asks.remove(at))
         });
         let sheet = whole.is_some();
-        let a = whole.or(kept.flatten())?;
-        self.state.answered = Some((a.thread_id.clone(), now));
+        let a = whole.or(kept)?;
+        self.state.moved = Some(now);
         self.state.answering.insert(id.clone());
         if sheet {
             self.state.advance(now);
@@ -445,8 +447,18 @@ impl Core {
 
     /// Close the sheet: a long request does not stay in memory.
     pub fn close_ask(&self) {
-        lock(&self.inner).state.reading = None;
+        let mut me = lock(&self.inner);
+        if me.state.reading.take().is_some() {
+            me.state.moved = Some(Instant::now());
+        }
+        drop(me);
         self.listener.changed();
+    }
+
+    /// Milliseconds until a card can be answered: an answer, or the sheet, was in its place just now.
+    pub fn rest(&self) -> u32 {
+        let left = lock(&self.inner).state.rest(Instant::now());
+        left.map_or(0, |left| left.as_millis() as u32 + 1)
     }
 
     /// A notification about the request `id` of a thread was tapped: open the top thread with it. The

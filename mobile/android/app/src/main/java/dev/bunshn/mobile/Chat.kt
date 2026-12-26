@@ -601,7 +601,17 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
-            Answers(app, ask, online)
+            // Its buttons come on by themselves, a moment after an answer or the sheet was in their place.
+            val version = app.changes()
+            var moment by remember { mutableIntStateOf(0) }
+            val rest = remember(version, moment) { app.core.rest() }
+            LaunchedEffect(version, moment) {
+                if (rest > 0u) {
+                    delay(rest.toLong())
+                    moment += 1
+                }
+            }
+            Answers(app, ask, online && rest == 0u)
         }
     }
 }

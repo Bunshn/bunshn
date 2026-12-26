@@ -616,7 +616,9 @@ impl Inner {
                 Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
                 Pending::Below(asked, said) => {
                     let why = "The connection was lost, so this may not have been answered.";
-                    self.state.put_back(asked, said, why);
+                    if let Some(why) = self.state.put_back(asked, said, why) {
+                        self.error = why;
+                    }
                 }
                 Pending::Upload(id, _) => self.state.restage(id, |s| s.at = At::Waiting),
                 _ => {}
@@ -1097,7 +1099,9 @@ fn on_net(
                     }
                     (Pending::Read(thread), reply) => me.have_read(&thread, reply),
                     (Pending::Below(asked, said), Err(e)) => {
-                        me.state.put_back(asked, said, &e.message);
+                        if let Some(why) = me.state.put_back(asked, said, &e.message) {
+                            me.error = why;
+                        }
                         me.save();
                     }
                     (Pending::Asks(id), _) => news.extend(me.state.asked(id, None)),
@@ -5241,7 +5245,10 @@ mod tests {
         /// The buttons of the sheet are on again.
         fn rest(&self) {
             let mut me = lock(&self.core.inner);
-            let open = me.state.reading.as_mut().unwrap();
+            me.state.moved = None;
+            let Some(open) = me.state.reading.as_mut() else {
+                return;
+            };
             let read = &open.read;
             let then = Instant::now().checked_sub(asks::QUIET).unwrap();
             let mut rested = Reading::new((read.thread.clone(), read.id.clone()), then);
@@ -5338,9 +5345,75 @@ mod tests {
         assert_eq!(phone.asked().0.len(), 1);
         phone.core.answer("3".into(), Answer::Once);
         assert_eq!(phone.asked().0, []);
-        lock(&phone.core.inner).state.answered = None;
+        assert!(phone.core.rest() > 0);
+        phone.rest();
+        assert_eq!(phone.core.rest(), 0);
         phone.core.answer("3".into(), Answer::Once);
         assert_eq!(phone.asked().0.len(), 1);
+    }
+
+    /// The sheet goes, and a card of the chat is where it was: the open thread's own, or that of a
+    /// thread right under it.
+    #[test]
+    fn a_sheet_that_closes_leaves_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        phone.hear(NetMsg::Event(wants_of("a", "9", "ls")));
+        let mut a = thread("a", "p", 3);
+        a.status = ThreadStatus::NeedsYou;
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(a)));
+        phone.asked();
+        // Closed.
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        core.close_ask();
+        for id in ["9", "2"] {
+            core.answer(id.into(), Answer::Once);
+            assert_eq!(phone.asked().0, []);
+        }
+        // The last one below is answered: nothing comes up after it.
+        for id in ["2", "3"] {
+            phone.hear(over("desk", id, ApprovalDecision::AllowOnce));
+        }
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+        core.answer("1".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+        assert!(core.sheet().is_none());
+        core.answer("9".into(), Answer::Once);
+        assert_eq!(phone.asked().0, []);
+        phone.rest();
+        core.answer("9".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+    }
+
+    /// The user is in a chat by now that does not show the request.
+    #[test]
+    fn a_failed_answer_is_told_in_another_chat() {
+        for lost in [false, true] {
+            let phone = deep();
+            let core = &phone.core;
+            core.show_ask(None);
+            phone.say("emu", &[("1", "adb install")]);
+            phone.rest();
+            core.answer("1".into(), Answer::Once);
+            let id = phone.asked().1 - 1;
+            core.open("b".into());
+            assert_eq!(phone.chat().error, "");
+            let (code, message) = (ErrorCode::Internal, "disk full".to_owned());
+            phone.hear(match lost {
+                true => gone(),
+                false => NetMsg::Response(id, Err(ProtoError { code, message })),
+            });
+            let error = phone.chat().error;
+            let why = if lost {
+                "connection was lost"
+            } else {
+                "disk full"
+            };
+            assert!(error.contains("emu") && error.contains(why), "{error}");
+        }
     }
 
     #[test]
