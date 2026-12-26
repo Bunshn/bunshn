@@ -308,7 +308,7 @@ impl BunshnApp {
         }
     }
 
-    fn rows(&self, mode: Mode, query: &str) -> Vec<(SharedString, Vec<(Act, RowSpec)>)> {
+    fn rows(&self, mode: Mode, query: &str, cx: &App) -> Vec<(SharedString, Vec<(Act, RowSpec)>)> {
         let mut groups: Vec<Scored> = Vec::new();
         let mut add = |group: &'static str, scored: Option<(i32, Act, RowSpec)>| {
             let Some(item) = scored else { return };
@@ -465,7 +465,7 @@ impl BunshnApp {
                         add("Threads", item);
                     }
                 }
-                let key = |c: Cmd| hint(c).map_or(Right::None, |h| Right::Kbd(h.to_owned()));
+                let key = |c: Cmd| hint(c, cx).map_or(Right::None, Right::Kbd);
                 let mut cmd = |label: &str, glyph: &'static str, right: Right, act: Act| {
                     add(
                         "Commands",
@@ -854,7 +854,7 @@ impl BunshnApp {
         let (state, mode) = self.palette.as_ref().map(|p| (p.state.clone(), p.mode))?;
         let pal = palette(cx);
         let query = state.read(cx).query(cx).to_string();
-        let rows = self.rows(mode, &query);
+        let rows = self.rows(mode, &query, cx);
         if let Some(p) = &mut self.palette {
             if !p.focused {
                 p.focused = true;
@@ -1077,7 +1077,10 @@ mod tests {
             app.threads[1].project_id.0 = "none".into();
             let mut offered = |thread: usize| {
                 app.selected = Some(app.threads[thread].id.clone());
-                let rows = app.rows(Mode::Root, "").into_iter().flat_map(|(_, r)| r);
+                let rows = app
+                    .rows(Mode::Root, "", cx)
+                    .into_iter()
+                    .flat_map(|(_, r)| r);
                 let removable = rows.filter(|(act, _)| matches!(act, Act::RemoveProject(_)));
                 removable.count()
             };

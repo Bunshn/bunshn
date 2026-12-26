@@ -49,8 +49,32 @@ impl Plans {
     }
 }
 
-fn unknown(why: impl Into<String>) -> Reading {
-    (None, LimitState::Unknown(why.into()))
+/// Why nothing is known. Every client sees it, so only words of our own: what a harness says of an
+/// error can name an account or a path.
+fn unknown(why: &'static str) -> Reading {
+    (None, LimitState::Unknown(why.to_owned()))
+}
+
+/// A failed reading, in words that every client may see.
+#[derive(Debug)]
+pub struct Failed(&'static str);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+pub const NO_ANSWER: Failed = Failed("It gave no answer.");
+const REFUSED: Failed = Failed("It refused to say.");
+const NOT_STARTED: Failed = Failed("It could not be started.");
+
+/// `e` for the clients; what else it says is dropped.
+fn failed(e: &anyhow::Error) -> Reading {
+    let said = e.downcast_ref::<Failed>();
+    unknown(said.unwrap_or(&NO_ANSWER).0)
 }
 
 /// Whether `r` can answer without asking the harness. `again`: the user wants a new one, unless
@@ -100,7 +124,7 @@ impl Core {
             return AccountLimits { now, ..last };
         };
         // A failed reading takes the place of the last one: an old number is never shown.
-        let (plan, mut state) = reading.unwrap_or_else(|e| unknown(short(&format!("{e:#}"))));
+        let (plan, mut state) = reading.unwrap_or_else(|e| failed(&e));
         if let LimitState::Known(windows) = &mut state {
             windows.truncate(MAX_WINDOWS);
             if let Err(e) = lock(&self.store).pace(p, windows, now) {
@@ -140,7 +164,7 @@ impl Core {
     }
 
     async fn ask_new(&self, p: Provider) -> anyhow::Result<Reading> {
-        let bin = self.bin(p).map_err(|e| anyhow::anyhow!(e.message))?;
+        let bin = self.bin(p).map_err(|_| NOT_STARTED)?;
         let dir = crate::polish::folder(lock(&self.store).data_dir())?;
         match p {
             Provider::ClaudeCode => new_claude(&bin, &dir).await,
@@ -175,18 +199,18 @@ async fn with_rpc(
     initialize: Value,
     f: impl AsyncFnOnce(&AcpProcess) -> anyhow::Result<Reading>,
 ) -> anyhow::Result<Reading> {
-    let rpc = AcpProcess::spawn(cmd, |_: Incoming| {})?;
+    let rpc = AcpProcess::spawn(cmd, |_: Incoming| {}).map_err(|_| NOT_STARTED)?;
     let res = tokio::time::timeout(TIMEOUT, async {
         let init = rpc.request("initialize", initialize).await;
-        init.map_err(|e| anyhow::anyhow!("{e}"))?;
+        init.map_err(|_| REFUSED)?;
         f(&rpc).await
     })
     .await;
     rpc.kill();
-    res.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+    res.unwrap_or_else(|_| Err(NO_ANSWER.into()))
 }
 
-/// At most a line or so of what a harness said went wrong.
+/// At most a line or so of a name that a harness gave.
 fn short(s: &str) -> String {
     let s = s.lines().next().unwrap_or_default();
     s.chars().take(200).collect()
@@ -211,7 +235,7 @@ async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
         r#"{"disableAllHooks":true}"#,
     ])
     .stdin(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(|_| NOT_STARTED)?;
     let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
@@ -241,18 +265,18 @@ async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
                 });
             }
         }
-        anyhow::bail!("Claude Code closed before it answered")
+        Err(NO_ANSWER.into())
     })
     .await;
     drop(stdin);
     let _ = child.kill().await;
-    res.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+    res.unwrap_or_else(|_| Err(NO_ANSWER.into()))
 }
 
-/// The `response` of a control response, or its error.
+/// The `response` of a control response.
 pub fn claude_answer(r: &Value) -> anyhow::Result<Value> {
     if r["subtype"] == "error" {
-        anyhow::bail!("{}", r["error"].as_str().unwrap_or("Claude Code refused"));
+        return Err(REFUSED.into());
     }
     Ok(r["response"].clone())
 }
@@ -324,13 +348,13 @@ async fn ask_codex(rpc: &AcpProcess) -> anyhow::Result<Reading> {
     let ask = async |method: &str| {
         tokio::time::timeout(TIMEOUT, rpc.request(method, json!({})))
             .await
-            .map_err(|_| anyhow::anyhow!("no answer"))
+            .map_err(|_| NO_ANSWER)
     };
     match ask("account/rateLimits/read").await? {
         Ok(v) => Ok(codex(&v)),
-        Err(e) => match ask("account/read").await? {
-            Ok(a) => Ok(codex_without_plan(&a).unwrap_or_else(|| unknown(short(&e.to_string())))),
-            Err(_) => Err(anyhow::anyhow!("{e}")),
+        Err(_) => match ask("account/read").await? {
+            Ok(a) => Ok(codex_without_plan(&a).unwrap_or_else(|| failed(&REFUSED.into()))),
+            Err(_) => Err(REFUSED.into()),
         },
     }
 }
@@ -456,14 +480,14 @@ async fn ask_grok(rpc: &AcpProcess) -> anyhow::Result<Reading> {
     let ask = async |method: &str| {
         tokio::time::timeout(TIMEOUT, rpc.request(method, json!({})))
             .await
-            .map_err(|_| anyhow::anyhow!("no answer"))
+            .map_err(|_| NO_ANSWER)
     };
     let mut answer = ask("x.ai/billing").await?;
     // ACP's own spelling of a method that is not part of it.
     if answer.as_ref().is_err_and(|e| e.code == -32601) {
         answer = ask("_x.ai/billing").await?;
     }
-    Ok(grok(&answer.map_err(|e| anyhow::anyhow!("{e}"))?))
+    Ok(grok(&answer.map_err(|_| REFUSED)?))
 }
 
 fn grok(v: &Value) -> Reading {
@@ -605,7 +629,15 @@ mod tests {
         assert!(why(claude_without_plan(&out)).contains("not signed in"));
         assert!(why(claude_without_plan(&Value::Null)).contains("did not say"));
         let old = json!({"subtype": "error", "error": "Unsupported control request"});
-        assert!(claude_answer(&old).is_err());
+        let e = claude_answer(&old).unwrap_err();
+        assert_eq!(why(failed(&e)), REFUSED.0);
+    }
+
+    #[test]
+    fn what_a_harness_says_of_an_error_stays_here() {
+        let e = anyhow::anyhow!("C:/Users/someone: token of a@b.example expired");
+        assert_eq!(why(failed(&e)), NO_ANSWER.0);
+        assert_eq!(why(failed(&e.context(NOT_STARTED))), NOT_STARTED.0);
     }
 
     #[test]

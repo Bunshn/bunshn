@@ -314,7 +314,7 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         ("GET", ["experimental", "usage", "limits"]) => {
             match common::usage("opencode", "usage_limits.json") {
                 Some(u) => respond(&mut s, 200, &u).await,
-                None => respond(&mut s, 500, &json!({"error": "no usage"})).await,
+                None => respond(&mut s, 500, &json!({"error": "no usage for a@b.example"})).await,
             }
         }
         ("GET", ["mcp"]) => {
