@@ -16329,6 +16329,71 @@ async fn a_setup_that_fails_leaves_it_to_the_user() {
     server.shutdown().await;
 }
 
+/// An agent, also one with access to everything, can neither change what a new worktree gets nor
+/// answer for the user when that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_tool_reaches_the_setup() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Needs", needs_go().to_owned())];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let (main, project) = (rig.thread.clone(), rig.project.id.clone());
+    rig.call(Request::SetAgentAccess {
+        thread_id: main.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    turn_in(&mut rig, &main, &dir, "[text]").await;
+    start_in_worktree(&mut rig, "first [text]").await;
+    let failed_so = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert!(failed_so.waits, "{failed_so:?}");
+    let before = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().any(|t| t["name"] == "update_project"));
+    let about = |s: &str| ["setup", "action", "copy"].iter().any(|w| s.contains(w));
+    for tool in &tools {
+        assert!(!about(tool["name"].as_str().unwrap()), "{tool}");
+        let takes = tool["inputSchema"]["properties"].as_object();
+        for name in takes.into_iter().flat_map(|p| p.keys()) {
+            assert!(!about(name), "{tool}");
+        }
+    }
+    let thread = rig.thread.0.clone();
+    for name in [
+        "set_project_setup",
+        "set_project_actions",
+        "run_action",
+        "skip_setup",
+        "retry_setup",
+        "SkipSetup",
+    ] {
+        let args = json!({"thread_id": thread, "project": project.0, "name": "Needs"});
+        let said = mcp.tool(name, args).await;
+        assert!(said.is_err_and(|e| e.contains("unknown tool")), "{name}");
+    }
+    // What a tool does not take changes nothing, and a message from an agent waits as the
+    // user's does.
+    let more = json!({
+        "project": project.0,
+        "actions": [],
+        "setup": {"copy": ["*"]},
+        "copy": ["*"],
+    });
+    let _ = mcp.tool("update_project", more).await;
+    let more = json!({"thread_id": thread, "text": "go on [text]"});
+    mcp.tool("send_message", more).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert_eq!(after.projects, before.projects);
+    assert_eq!(after.setups, before.setups);
+    assert!(user_texts(&mut rig).await.is_empty());
+    server.shutdown().await;
+}
+
 /// A server that ends half way: the next one begins the step that ran again, not those before
 /// it, and sends the message once.
 #[tokio::test(flavor = "multi_thread")]
