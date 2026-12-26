@@ -76,10 +76,13 @@ impl Page {
 /// The input of a step without the changes to files that it holds, and without long texts.
 fn short(json: &str) -> String {
     fn cut(v: &mut Value) {
-        const CHANGE: [&str; 6] = [
+        const CHANGE: [&str; 8] = [
             "content",
             "old_string",
             "new_string",
+            // OpenCode's.
+            "oldString",
+            "newString",
             "new_source",
             "patch",
             "diff",
@@ -167,6 +170,23 @@ fn chat_file(dir: &Path, id: &ThreadId) -> Option<PathBuf> {
     let fits = (1..=100).contains(&id.0.len()) && id.0.bytes().all(safe);
     // Never the name of `LIST`.
     fits.then(|| dir.join(format!("t-{}.json", id.0)))
+}
+
+/// The names of the files that a list knows.
+fn chat_files(chats: &HashMap<ThreadId, Entry>) -> HashSet<PathBuf> {
+    let files = chats.keys().filter_map(|id| chat_file(Path::new(""), id));
+    files.collect()
+}
+
+/// Delete what the list does not name: a chat is written at once and the list only later, so the app
+/// may have ended in between.
+fn drop_orphans(home: &Path, named: &HashSet<PathBuf>) {
+    for file in fs::read_dir(home).into_iter().flatten().flatten() {
+        let name = PathBuf::from(file.file_name());
+        if name != Path::new(LIST) && !named.contains(&name) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 fn root(dir: &Path) -> PathBuf {
@@ -371,6 +391,7 @@ impl Kept {
                     if !gone.is_empty() {
                         list.write(&home);
                     }
+                    drop_orphans(&home, &chat_files(&list.chats));
                 }
             }
         });
@@ -417,6 +438,8 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     (me.kept.heard, me.kept.at) = (list.heard, list.at);
     me.kept.chats = list.chats;
     me.kept.prune(now);
+    let (home, named) = (me.kept.home(), chat_files(&me.kept.chats));
+    me.kept.disk.run(move || drop_orphans(&home, &named));
     let state = &mut me.state;
     (state.projects, state.threads) = (list.projects, list.threads);
     state.queued = list.queued;
@@ -535,7 +558,7 @@ impl Inner {
                 self.state.on_log(&id, |log, at| {
                     log.load(p.timeline, p.more, p.users_before, at);
                     log.turns(&p.turns);
-                    log.kept = true;
+                    log.keep();
                     log.current = !e.stale;
                     log.saved = if e.stale { e.at } else { 0 };
                 });
@@ -742,19 +765,17 @@ impl Inner {
         self.kept_sweep();
     }
 
-    /// The user has taken this phone's access away on the computer: delete all that is its.
+    /// The computer does not know this phone any more: delete what was read from it. It may only be
+    /// that the token ran out, which the computer says in the same words, so what is typed, picked
+    /// and said here stays until the user unpairs.
     fn wipe(&mut self) {
         self.kept.clear(false);
-        let _ = fs::remove_dir_all(&self.state.store);
-        let store = std::mem::take(&mut self.state.store);
-        let off = std::mem::take(&mut self.state.off);
-        self.state = State::default();
-        (self.state.store, self.state.off) = (store, off);
-        let computer = self.computer.clone();
-        self.drop_here(&computer);
+        let was = std::mem::take(&mut self.state);
+        let now = &mut self.state;
+        (now.store, now.off) = (was.store, was.off);
+        (now.unsent, now.saved) = (was.unsent, was.saved);
+        (now.staged, now.waits) = (was.staged, was.waits);
         self.kept.at = 0;
-        // What was said for it is not written down any more.
-        self.until_online.clear();
         self.start_over();
     }
 
@@ -764,11 +785,6 @@ impl Inner {
         if let Some(net) = &self.net {
             net.at.heard.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-
-    /// Whether the computer has taken this phone's access away.
-    pub fn removed(&self) -> bool {
-        self.kept.refused >= 2
     }
 
     /// Once a day: delete what is too old, also of a computer that stays away.
@@ -816,10 +832,15 @@ impl State {
     }
 }
 
-/// Delete all that is on this phone of a computer.
+/// Delete all that is on this phone of a computer: the user unpairs it.
 pub fn delete(me: &mut Inner, dir: &Path, computer: &str) {
     let _ = fs::remove_dir_all(attach::store(dir, computer));
     me.drop_here(computer);
+    delete_chats(me, dir, computer);
+}
+
+/// Delete what was read from a computer, not what is only here.
+pub fn delete_chats(me: &mut Inner, dir: &Path, computer: &str) {
     let chats = home(dir, computer);
     me.kept.disk.run(move || _ = fs::remove_dir_all(chats));
 }
