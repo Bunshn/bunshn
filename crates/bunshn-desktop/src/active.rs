@@ -144,6 +144,7 @@ impl BunshnApp {
         let kids: Vec<_> = self
             .kid_threads()
             .into_iter()
+            .filter(|t| !crate::flow::is_side(t))
             .map(|t| (t.id.clone(), t.status))
             .collect();
         let (active, just_ended) = self.active.update(&kids, Instant::now());

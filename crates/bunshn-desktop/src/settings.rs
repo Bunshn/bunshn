@@ -401,6 +401,9 @@ pub struct Settings {
     pub ui_font_size: f32,
     pub reduce_motion: bool,
     pub show_timestamps: bool,
+    /// Enter steers a running turn, and Ctrl+Enter queues; else the other way round.
+    #[serde(default)]
+    pub steer_by_default: bool,
     pub density: Density,
     pub inbox_mode: InboxMode,
     /// By project id.
@@ -499,6 +502,7 @@ impl Default for Settings {
             ui_font_size: 14.,
             reduce_motion: false,
             show_timestamps: true,
+            steer_by_default: false,
             density: Density::default(),
             inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),

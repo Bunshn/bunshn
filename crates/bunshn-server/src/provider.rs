@@ -19,7 +19,14 @@ pub trait ProviderAdapter {
     /// and failure are reported as events, ending in `TurnCompleted`.
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String);
 
-    /// Abort the turn in progress, if any.
+    /// Give the running turn `text`, a message of the user's. False when the harness cannot take
+    /// one mid-turn, or not now: then it was not sent.
+    async fn steer(&self, _ctx: &ThreadCtx, _text: &str) -> bool {
+        false
+    }
+
+    /// Abort the turn in progress, if any. A message that steered it and was not read yet goes
+    /// with it.
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError>;
 
     /// `message` is what the user typed with a deny. A harness that has no way to take it gets

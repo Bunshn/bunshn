@@ -23,6 +23,7 @@ mod drawn;
 mod env;
 mod files;
 mod find;
+mod flow;
 mod forge;
 mod git;
 mod html;
@@ -153,6 +154,7 @@ struct BunshnApp {
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
+    flow: flow::Flow,
     active: active::Strip,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -336,15 +338,23 @@ impl BunshnApp {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Ask anything, / for commands, @ for files and agents, $ for skills")
+                .placeholder(flow::PLACEHOLDER)
                 .submit_on_enter(true)
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
                 this.complete_typed(cx);
             }
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.enter(window, cx);
+            match ev {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: false,
+                } => this.enter(window, cx),
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary: true,
+                } => this.send_as(true, window, cx),
+                _ => {}
             }
         })
         .detach();
@@ -601,6 +611,7 @@ impl BunshnApp {
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
+            flow: flow::Flow::default(),
             active: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
@@ -943,6 +954,7 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
+        self.seen(&id);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -1136,15 +1148,26 @@ impl BunshnApp {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_as(false, window, cx);
+    }
+
+    /// `other`: while a turn runs, steer it where Enter would queue, and the other way round.
+    fn send_as(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         // While a draft's first message is on its way, the next one waits in the box.
         let ready = !self.cview().is_some_and(|v| v.starting());
         if let Some(to) = self.unsent.to.clone().filter(|_| ready) {
-            self.send_typed(&to, window, cx);
+            self.send_typed(&to, other, window, cx);
         }
     }
 
     /// Send what is typed for a thread.
-    fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_typed(
+        &mut self,
+        to: &MessageTo,
+        other: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
         if (u.is_empty() && !self.has_attached(to)) || !self.connected() {
@@ -1156,16 +1179,29 @@ impl BunshnApp {
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
+        if self.send_aside(&u, window, cx) {
+            return;
+        }
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
         if let (MessageTo::Thread(id), "/mcp", true) = (to, u.text.as_str(), u.files.is_empty()) {
             return self.refresh_tools(id.clone(), cx);
         }
-        self.send_message(u, window, cx);
+        let steer = match to {
+            MessageTo::Thread(id) => self.busy_action(id, &u.text, other),
+            _ => None,
+        };
+        let steer = !matches!(steer, None | Some(flow::Busy::Queue));
+        self.send_with(u, steer, window, cx);
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(u, false, window, cx);
+    }
+
+    /// [`Self::send_message`]. `steer`: a running turn takes it at once.
+    fn send_with(&mut self, u: Unsent, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
         let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
         let queue = match &u.to {
             MessageTo::Thread(id) => {
@@ -1174,7 +1210,24 @@ impl BunshnApp {
             }
             _ => false,
         };
-        let req = bunshn_client::unsent::message_request(&u, queue);
+        let req = match bunshn_client::unsent::message_request(&u, queue) {
+            Request::QueuePrompt { thread_id, text } if steer => Request::SteerPrompt {
+                thread_id,
+                text,
+                files: Vec::new(),
+            },
+            Request::SendWithFiles {
+                files,
+                thread_id,
+                text,
+                queue: true,
+            } if steer => Request::SteerPrompt {
+                thread_id,
+                text,
+                files,
+            },
+            req => req,
+        };
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
             let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
@@ -1438,11 +1491,7 @@ impl BunshnApp {
                 self.project_removed(&project_id, window, cx);
             }
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
-                if prompts.is_empty() {
-                    self.queued.remove(&thread_id);
-                } else {
-                    self.queued.insert(thread_id, prompts);
-                }
+                self.queue_changed(thread_id, prompts, window, cx);
             }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 let shown = self.selected.as_ref() == Some(&thread_id);
@@ -1537,6 +1586,7 @@ impl BunshnApp {
                     self.overview_queue(cx);
                 }
                 self.notify_event(&ev, window, cx);
+                self.note_unseen(&ev);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1611,6 +1661,7 @@ fn click_focus(
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.steering_left(cx);
+        self.sync_placeholder(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();
@@ -2010,6 +2061,8 @@ impl BunshnApp {
             }
             Key::PickModel => self.open_model_pick(window, cx),
             Key::Find => self.open_find(window, cx),
+            Key::NextNeeding => self.next_needing(window, cx),
+            Key::SideChat => self.ask_aside(window, cx),
         }
     }
 

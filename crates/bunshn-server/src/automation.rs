@@ -302,6 +302,43 @@ impl Core {
         Ok(())
     }
 
+    /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
+    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
+    /// `user`: they wrote it themselves.
+    pub(crate) async fn steer(
+        &self,
+        thread: &ThreadId,
+        text: String,
+        user: bool,
+    ) -> Result<(), ProtoError> {
+        let (mut ctx, restarting) = {
+            let st = lock(&self.store);
+            st.user_wrote(thread)?;
+            (st.ctx(thread)?, st.restarting)
+        };
+        let working = ctx.thread.status != ThreadStatus::Idle && !restarting;
+        let command = text.starts_with('/');
+        if working && !command {
+            ctx.asked = text.clone();
+            if self.steer_turn(&ctx, &text).await {
+                return lock(&self.store).steered(thread, &text);
+            }
+        }
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_first(thread, &text, user)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        if idle {
+            self.send_queued(thread).await;
+        } else if working && !command && !ctx.thread.provider.steers() {
+            self.stop_turn(thread).await?;
+        }
+        self.claude.make_way(thread);
+        Ok(())
+    }
+
     /// Send `thread`'s next queued prompt, if any (not user prompts held after a failure).
     pub(crate) async fn send_queued(&self, thread_id: &ThreadId) {
         let gate = lock(&self.auto.sending)
@@ -586,22 +623,14 @@ impl Core {
 }
 
 fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: bool) -> bool {
-    if &t.id == source {
-        return true;
-    }
-    if !children {
-        return false;
-    }
-    let mut cur = t.parent_id.clone();
-    for _ in 0..16 {
-        let Some(p) = cur else { return false };
-        if &p == source {
+    for x in crate::limits::upward(threads, t) {
+        if &x.id == source {
             return true;
         }
-        cur = threads
-            .iter()
-            .find(|x| x.id == p)
-            .and_then(|x| x.parent_id.clone());
+        // What the user asks aside is no work of the thread, and no agent's to hear of.
+        if !children || x.origin == Some(ThreadOrigin::Side) {
+            return false;
+        }
     }
     false
 }
@@ -764,6 +793,20 @@ pub async fn run(core: Arc<Core>) {
 mod tests {
     use super::*;
     use chrono::Timelike as _;
+
+    #[test]
+    fn children_are_not_side_chats_nor_what_is_below_them() {
+        let threads = crate::limits::tests::family();
+        let hits = |id: &str, source: &str, children| {
+            let t = threads.iter().find(|t| t.id.0 == id).unwrap();
+            matches_source(&threads, t, &ThreadId(source.into()), children)
+        };
+        assert!(hits("parent", "parent", false) && !hits("child", "parent", false));
+        assert!(hits("child", "parent", true) && hits("grandchild", "parent", true));
+        assert!(!hits("side", "parent", true));
+        assert!(!hits("side-fork", "parent", true) && !hits("side-of-child", "parent", true));
+        assert!(hits("side-fork", "side-fork", false));
+    }
 
     #[test]
     fn every_adds_minutes() {

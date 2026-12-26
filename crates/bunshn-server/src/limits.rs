@@ -48,6 +48,15 @@ pub fn fits(provider: Provider, tools: Option<&[String]>) -> Result<(), String> 
     }
 }
 
+/// `t`, then its parent, and so on to the top of its tree.
+pub fn upward<'a>(threads: &'a [Thread], t: &'a Thread) -> impl Iterator<Item = &'a Thread> {
+    let above = |t: &&Thread| {
+        let parent = t.parent_id.as_ref()?;
+        threads.iter().find(|x| &x.id == parent)
+    };
+    std::iter::successors(Some(t), above).take(threads.len() + 1)
+}
+
 /// Whether a command surely only reads in its folder, so that Auto need not ask where no reviewer
 /// does the judging. What is not plain words (quotes, pipes, redirects, variables) is not sure.
 pub fn only_reads(command: &str) -> bool {
@@ -119,8 +128,50 @@ impl ChildSetup {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use bunshn_protocol::{ProjectId, ThreadId, ThreadOrigin, ThreadStatus, Workspace};
+
     use super::*;
+
+    /// A parent with a child and a grandchild, side chats about it and its child, and a fork of
+    /// the first side chat.
+    pub(crate) fn family() -> Vec<Thread> {
+        use ThreadOrigin::{Agent, Fork, Side, Spawn};
+        [
+            ("parent", None),
+            ("child", Some(("parent", Spawn))),
+            ("grandchild", Some(("child", Agent))),
+            ("side", Some(("parent", Side))),
+            ("side-fork", Some(("side", Fork))),
+            ("side-of-child", Some(("child", Side))),
+        ]
+        .into_iter()
+        .map(|(id, from)| Thread {
+            id: ThreadId(id.into()),
+            project_id: ProjectId("p".into()),
+            title: id.into(),
+            created_at: 0,
+            updated_at: 0,
+            status: ThreadStatus::Idle,
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            parent_id: from.map(|(parent, _)| ThreadId(parent.into())),
+            origin: from.map(|(_, origin)| origin),
+            workspace: Workspace::Main,
+            branch: None,
+            pr: None,
+            agent: None,
+            agent_access: None,
+            auto_continue: false,
+            archived: false,
+            settled_at: None,
+            effort: None,
+            pinned_at: None,
+            tools: None,
+        })
+        .collect()
+    }
 
     #[test]
     fn only_plain_reading_commands_pass() {

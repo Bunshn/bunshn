@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
 use bunshn_protocol::{
-    AgentInfo, ChildReport, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request,
-    Response, ThreadId, ThreadStatus,
+    AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
+    ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -335,16 +335,11 @@ impl BunshnApp {
                 .disabled(!live || busy || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
-        // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
-        let queue = (busy && !view.draft).then(|| {
-            Button::new("queue")
-                .ghost()
-                .icon(icon("list-end"))
-                .rounded(px(999.))
-                .tooltip("Queue prompt")
-                .disabled(!live || uploading)
-                .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
-        });
+        // While a turn runs: what Enter does with a message.
+        let off = !live || uploading;
+        let queue = (busy && !view.draft)
+            .then(|| self.render_busy_send(off, cx))
+            .flatten();
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
         // Width follows the label so each caret sits right after its value.
         let fit = |label: &str| 62. + label.chars().count() as f32 * 7.4;
@@ -387,7 +382,7 @@ impl BunshnApp {
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_label(view.mode))
-            + 100.;
+            + if queue.is_some() { 188. } else { 100. };
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let new_worktree = self.new_worktree();
@@ -585,86 +580,6 @@ impl BunshnApp {
             // Without a project there is no checkout to choose.
             .children(self.project(&view.project_id).map(|_| ws_row))
             .into_any_element()
-    }
-
-    /// A thread's queued prompts as chips: click to edit (take it back into its message box), x
-    /// to cancel.
-    pub(crate) fn render_queued(&self, id: &ThreadId, cx: &mut Context<Self>) -> Option<Div> {
-        let list = self.queued.get(id).filter(|l| !l.is_empty())?;
-        let pal = crate::theme::palette(cx);
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .children(list.iter().map(|p| {
-                    let (files, text) = bunshn_protocol::split_attachments(&p.text);
-                    // A sub-thread's report waits under its heading, as the chat shows it.
-                    let text = match ChildReport::parse(&p.text) {
-                        Some(report) => report.heading(),
-                        None => bunshn_client::review::brief(&text),
-                    };
-                    let first = text.lines().next().unwrap_or_default();
-                    let mut label: String = first.chars().take(48).collect();
-                    let cut = label.len() < text.len();
-                    if !files.is_empty() {
-                        let s = if files.len() == 1 { "" } else { "s" };
-                        label = format!("{label} +{} file{s}", files.len());
-                    }
-                    let label = if cut { format!("{label}…") } else { label };
-                    let (edit, cancel) = (p.clone(), p.clone());
-                    div()
-                        .flex()
-                        .items_center()
-                        .max_w(px(320.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(pal.border)
-                        .bg(pal.card)
-                        .child(
-                            Button::new(("queued", p.id as u64))
-                                .ghost()
-                                .xsmall()
-                                .icon(icon("list-end"))
-                                .label(label)
-                                .tooltip("Edit queued prompt")
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.take_queued(&edit, Some(window), cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(("queued-x", p.id as u64))
-                                .ghost()
-                                .xsmall()
-                                .icon(icon("x"))
-                                .tooltip("Cancel queued prompt")
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.take_queued(&cancel, None, cx)
-                                })),
-                        )
-                })),
-        )
-    }
-
-    /// Cancel a queued prompt; with a window, its text then goes back into the composer.
-    fn take_queued(
-        &mut self,
-        p: &bunshn_protocol::QueuedPrompt,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let req = Request::CancelQueuedPrompt {
-            thread_id: p.thread_id.clone(),
-            id: p.id,
-        };
-        let Some(window) = window else {
-            return self.fire(req, cx);
-        };
-        let text = crate::unsent::message(p.thread_id.clone(), p.text.clone());
-        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(_)) => app.restore(text, window, cx),
-            other => app.on_reply(other, cx),
-        });
     }
 
     /// An icon-only composer button that opens a menu of choices (`items`: label, current).

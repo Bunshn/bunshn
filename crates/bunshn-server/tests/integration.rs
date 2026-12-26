@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MergeOutcome,
-    MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
-    Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin,
-    ThreadSetup, ThreadStatus, Unsent, Workspace,
+    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT,
+    MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
+    ProjectId, Provider, Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace,
+    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -1748,6 +1748,626 @@ async fn user_queue_runs_after_an_interrupt() {
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (false, Some("interrupted".into())));
     wait_users(&mut rig, &["[slow]", "after [text]"]).await;
+    server.shutdown().await;
+}
+
+// ---- Steering a running turn, and the user's hand on the queue ----
+
+fn steer(rig: &Rig, text: &str) -> Request {
+    Request::SteerPrompt {
+        thread_id: rig.thread.clone(),
+        text: text.into(),
+        files: Vec::new(),
+    }
+}
+
+/// Steer `[steer]`, with a file, once its agent has spoken: one turn takes both messages.
+async fn takes_a_steer(rig: &mut Rig, pairing: &Pairing, prompt: &str) {
+    rig.prompt(prompt).await;
+    let spoke = |e: &Event| {
+        matches!(e, Event::ApprovalRequested { .. })
+            || matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+    };
+    rig.wait_event(spoke).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let thread_id = rig.thread.clone();
+    let file = upload(rig, &thread_id, "shot.png", PNG).await;
+    let draft = Unsent {
+        text: "go left".into(),
+        files: vec![bunshn_protocol::UnsentFile {
+            at: bunshn_protocol::FileAt::Upload(file.clone()),
+            name: "shot.png".into(),
+            size: PNG.len() as u64,
+        }],
+        ..Unsent::nothing(MessageTo::Thread(thread_id.clone()))
+    };
+    rig.call(Request::SetUnsent(draft)).await;
+    let req = Request::SteerPrompt {
+        thread_id,
+        text: "go left".into(),
+        files: vec![file],
+    };
+    assert_eq!(rig.call(req).await, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let tl = rig.timeline().await;
+    let users: Vec<_> = (tl.messages.iter().filter(|m| m.role == Role::User))
+        .map(|m| {
+            let (files, said) = bunshn_protocol::split_attachments(&m.text);
+            assert!(files.iter().all(|f| Path::new(f).is_file()));
+            (said.to_string(), files.len(), m.message_id.as_deref())
+        })
+        .collect();
+    let want = [
+        (prompt.into(), 0, None),
+        ("go left".into(), 1, Some(STEERED)),
+    ];
+    assert_eq!(users, want);
+    assert!(tl.messages.iter().any(|m| m.text == "STEERED"), "{tl:?}");
+    let thread_id = rig.thread.clone();
+    let Response::Turns(turns) = rig.call(Request::GetTurns { thread_id }).await else {
+        panic!("expected turns")
+    };
+    assert_eq!(turns.len(), 1);
+    // It left the message box, with its file.
+    assert_eq!(welcome(pairing, None).await.2.unsent, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_claude_takes_a_steer() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    takes_a_steer(&mut rig, server.pairing(), "[steer]").await;
+
+    // One that Claude never comes to does not keep the turn open.
+    rig.prompt("[steer lost]").await;
+    rig.wait_event(|e| {
+        matches!(
+            e,
+            Event::MessageAppended {
+                role: Role::Assistant,
+                ..
+            }
+        )
+    })
+    .await;
+    let req = steer(&rig, "go right");
+    rig.call(req).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // A fork at the third prompt has the steered messages of the turns before it, and the n-th
+    // prompt is still the n-th turn's.
+    rig.prompt("third [text]").await;
+    rig.wait_idle_after_turn().await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: rig.thread.clone(),
+            before_user_message: Some(2),
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id;
+    rig.prompt("forked [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let seeded = log.split("user: ").find(|p| p.contains("forked [text]"));
+    let seeded = seeded.expect("fork prompt");
+    assert!(seeded.contains("User: go right") && !seeded.contains("third [text]"));
+    server.shutdown().await;
+}
+
+/// Stop also takes back what Claude has not read yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_takes_back_a_steer() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let req = steer(&rig, "go left");
+    rig.call(req).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.fake_log().contains("cancel_async_message"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_codex_takes_a_steer() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    takes_a_steer(&mut rig, server.pairing(), "[hang_approval]").await;
+    assert!(rig.codex_log().contains("steer {"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_opencode_takes_a_steer() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    takes_a_steer(&mut rig, server.pairing(), "[steer]").await;
+    server.shutdown().await;
+}
+
+/// Grok (and OpenCode over ACP) has no way to take a message mid-turn: Grok's turn is stopped and
+/// the message goes next, ahead of the queue. OpenCode's waits at the front.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_that_cannot_be_steered_is_stopped() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "grok-4.5").await;
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "execute"))
+        .await;
+    let thread_id = rig.thread.clone();
+    let text = "later".to_owned();
+    rig.call(Request::QueuePrompt { thread_id, text }).await;
+    let req = steer(&rig, "go left");
+    assert_eq!(rig.call(req).await, Response::Ok);
+    wait_users(&mut rig, &["[cancel]", "go left", "later"]).await;
+    let tl = rig.timeline().await;
+    assert!(
+        tl.messages
+            .iter()
+            .all(|m| m.message_id.as_deref() != Some(STEERED))
+    );
+
+    let dir = temp_dir("project");
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[cancel_pending]").await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let thread_id = rig.thread.clone();
+    let text = "later".to_owned();
+    rig.call(Request::QueuePrompt { thread_id, text }).await;
+    let req = steer(&rig, "go left");
+    rig.call(req).await;
+    let first = |e: &Event| matches!(e, Event::QueueChanged { prompts, .. } if prompts.len() == 2 && prompts[0].text == "go left");
+    rig.wait_event(first).await;
+    server.shutdown().await;
+}
+
+/// Queued prompts can be moved, edited and sent ahead of the rest; what an agent queued keeps its
+/// words.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_arranges_the_queue() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[steer]").await;
+    rig.wait_event(|e| {
+        matches!(
+            e,
+            Event::MessageAppended {
+                role: Role::Assistant,
+                ..
+            }
+        )
+    })
+    .await;
+    let thread_id = rig.thread.clone();
+    for text in ["a [text]", "b [text]", "c [text]", "now"] {
+        let (thread_id, text) = (thread_id.clone(), text.into());
+        rig.call(Request::QueuePrompt { thread_id, text }).await;
+    }
+    let queued = rig
+        .wait_event(|e| matches!(e, Event::QueueChanged { prompts, .. } if prompts.len() == 4))
+        .await;
+    let Event::QueueChanged { prompts, .. } = queued else {
+        unreachable!()
+    };
+    let [a, b, c, now] = [0, 1, 2, 3].map(|i: usize| prompts[i].id);
+    let to = |id, before| Request::MoveQueuedPrompt {
+        thread_id: thread_id.clone(),
+        id,
+        before,
+    };
+    let edit = |id, text: &str| Request::EditQueuedPrompt {
+        thread_id: thread_id.clone(),
+        id,
+        text: text.into(),
+    };
+    rig.call(to(c, Some(a))).await;
+    rig.call(to(a, None)).await;
+    rig.call(edit(b, "B [text]")).await;
+    assert!(rig.try_call(edit(b, " ")).await.is_err());
+    let gone = rig.try_call(edit(999, "x")).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    let elsewhere = rig.try_call(to(b, Some(999))).await.unwrap_err();
+    assert_eq!(elsewhere.code, ErrorCode::NotFound);
+
+    // The running turn takes it, and the others follow in their order.
+    let (thread_id, id) = (thread_id.clone(), now);
+    rig.call(Request::SendQueuedNow { thread_id, id }).await;
+    wait_users(
+        &mut rig,
+        &["[steer]", "now", "c [text]", "B [text]", "a [text]"],
+    )
+    .await;
+    server.shutdown().await;
+}
+
+/// A message sent while the agent waits for an approval is a message: it answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steer_leaves_an_open_approval_open() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    for text in ["yes", "no, go left"] {
+        let req = steer(&rig, text);
+        assert_eq!(rig.call(req).await, Response::Ok);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let tl = rig.timeline().await;
+    let steered = |m: &&bunshn_protocol::Message| m.message_id.as_deref() == Some(STEERED);
+    let texts: Vec<_> = (tl.messages.iter().filter(steered))
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(texts, ["yes", "no, go left"]);
+    // Claude has both as messages, and no answer.
+    let resolved =
+        |rig: &Rig| (rig.events.iter()).any(|(_, e)| matches!(e, Event::ApprovalResolved { .. }));
+    assert!(!resolved(&rig));
+    let log = rig.fake_log();
+    assert!(!log.contains("control_response: "), "{log}");
+    for text in ["yes", "no, go left"] {
+        let sent = |l: &str| l.starts_with("meanwhile: ") && l.contains(text);
+        assert!(log.lines().any(sent), "{log}");
+    }
+
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(resolved(&rig) && rig.fake_log().contains("control_response: "));
+    server.shutdown().await;
+}
+
+async fn side_chat(rig: &mut Rig, of: &ThreadId, text: &str) -> bunshn_protocol::Thread {
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Child(ChildOf::Side(of.clone())),
+        text: text.into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: false,
+            base: None,
+        }),
+        files: Vec::new(),
+    });
+    let Response::Thread(side) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    side
+}
+
+/// An automation on a thread and its children says nothing of a side chat, neither that it asks
+/// nor what it answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn automations_on_children_leave_side_chats_out() {
+    use bunshn_protocol::Trigger::{NeedsApproval, TurnEnded};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (source, children) = (rig.thread.clone(), true);
+    let watcher = rig.new_thread("Watcher").await;
+    let (at, ok) = (source.clone(), None);
+    for (says, trigger) in [
+        (
+            "ended {title}: {result} [text]",
+            TurnEnded {
+                source: at.clone(),
+                children,
+                ok,
+            },
+        ),
+        (
+            "asks {title} [text]",
+            NeedsApproval {
+                source: at,
+                children,
+            },
+        ),
+    ] {
+        let req = automation(&rig, says, trigger, watcher.clone());
+        assert!(matches!(rig.call(req).await, Response::Automation(_)));
+    }
+    let run = async |rig: &mut Rig, id: ThreadId| {
+        let asked = rig
+            .wait_event(
+                |e| matches!(e, Event::ApprovalRequested { thread_id, .. } if *thread_id == id),
+            )
+            .await;
+        rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+            .await;
+        rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id))
+            .await;
+    };
+    let side = side_chat(&mut rig, &source, "quicksilver [allow]").await;
+    run(&mut rig, side.id).await;
+
+    // A child does count, and comes after.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: source,
+            title: "Worker".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = child.id.clone();
+    rig.prompt("[allow]").await;
+    run(&mut rig, child.id).await;
+    rig.thread = watcher.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let told = loop {
+        let told: Vec<_> = (rig.timeline().await.messages.into_iter())
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text)
+            .collect();
+        if told.len() >= 2 {
+            break told;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{told:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].starts_with("asks Worker"), "{told:?}");
+    assert!(told[1].starts_with("ended Worker"), "{told:?}");
+    server.shutdown().await;
+}
+
+/// A side chat reads the scratchpad of the thread it is about, and writes nothing there. Agents
+/// do not find it, nor a fork of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_chat_writes_no_scratchpad_and_stays_out_of_sight() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut of_parent = Mcp::start(&data, &mcp_token(&data, &parent));
+    let page = serde_json::json!({"text": "the plan"});
+    let page = of_parent.tool("scratchpad_write", page).await.unwrap();
+
+    let side = side_chat(&mut rig, &parent, "why? [text]").await;
+    let id = side.id.clone();
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id))
+        .await;
+    let mut of_side = Mcp::start(&data, &mcp_token(&data, &side.id));
+    let list = of_side.rpc("tools/list", serde_json::json!({})).await;
+    let offered = |name: &str| {
+        let tools = list["result"]["tools"].as_array().unwrap();
+        tools.iter().any(|t| t["name"] == name)
+    };
+    assert!(offered("scratchpad_read"));
+    assert!(!offered("scratchpad_write") && !offered("scratchpad_edit"));
+    let new = serde_json::json!({"text": "mine"});
+    assert!(of_side.tool("scratchpad_write", new).await.is_err());
+    let edit =
+        serde_json::json!({"page": page["page"], "old_text": "the plan", "new_text": "mine"});
+    assert!(of_side.tool("scratchpad_edit", edit).await.is_err());
+    let read = serde_json::json!({"page": page["page"]});
+    let text = of_side.say("scratchpad_read", read).await;
+    assert!(text.ends_with("the plan"), "{text}");
+
+    let fork = Request::ForkThread {
+        thread_id: side.id.clone(),
+        before_user_message: None,
+        title: "Fork".into(),
+    };
+    let Response::Thread(fork) = rig.call(fork).await else {
+        panic!("expected thread")
+    };
+    let access = Request::SetAgentAccess {
+        thread_id: parent.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    };
+    rig.call(access).await;
+    let seen = of_parent.tool("list_threads", serde_json::json!({})).await;
+    let seen = seen.unwrap().to_string();
+    assert!(seen.contains(&parent.0));
+    for id in [&side.id, &fork.id] {
+        assert!(!seen.contains(&id.0), "{seen}");
+        let args = serde_json::json!({"thread_id": id.0});
+        assert!(of_parent.tool("read_thread", args).await.is_err());
+    }
+
+    // Nor an automation that prompts one of them.
+    let trigger = || bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut made = Vec::new();
+    for target in [&side.id, &parent] {
+        let req = automation(&rig, "later", trigger(), target.clone());
+        let Response::Automation(a) = rig.call(req).await else {
+            panic!("expected automation")
+        };
+        made.push(a.id);
+    }
+    let list = of_parent.tool("list_automations", serde_json::json!({}));
+    let list = list.await.unwrap().to_string();
+    assert!(
+        !list.contains(&made[0]) && list.contains(&made[1]),
+        "{list}"
+    );
+    let delete = serde_json::json!({"id": made[0]});
+    assert!(of_parent.tool("delete_automation", delete).await.is_err());
+
+    // A fork of a side chat shares the pages too, and only reads them.
+    rig.thread = fork.id.clone();
+    rig.prompt("and now? [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut of_fork = Mcp::start(&data, &mcp_token(&data, &fork.id));
+    let new = serde_json::json!({"text": "mine"});
+    assert!(of_fork.tool("scratchpad_write", new).await.is_err());
+    let edit =
+        serde_json::json!({"page": page["page"], "old_text": "the plan", "new_text": "mine"});
+    assert!(of_fork.tool("scratchpad_edit", edit).await.is_err());
+    let read = serde_json::json!({"page": page["page"]});
+    let text = of_fork.say("scratchpad_read", read).await;
+    assert!(text.ends_with("the plan"), "{text}");
+    server.shutdown().await;
+}
+
+/// A side chat only reads, so a merge does not wait for it; archiving does, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_side_chat_lets_a_merge_through() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    commit_file(&dir, ".gitignore", "*.log\n");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "c.txt", "c\n");
+    let side = side_chat(&mut rig, &parent, "quicksilver [slow]").await;
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+
+    // A fork of it may change files: named by what it is, not by the user's words.
+    let fork = Request::ForkThread {
+        thread_id: side.id.clone(),
+        before_user_message: None,
+        title: "quicksilver".into(),
+    };
+    let Response::Thread(fork) = rig.call(fork).await else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id.clone();
+    rig.prompt("[slow]").await;
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(
+        err.contains("a side chat of the user") && !err.contains("quicksilver"),
+        "{err}"
+    );
+
+    let archive = |id: &ThreadId| Request::ArchiveThread {
+        thread_id: id.clone(),
+        archived: true,
+    };
+    let err = rig.try_call(archive(&parent)).await.unwrap_err();
+    assert!(err.message.contains("a side chat of the user"), "{err:?}");
+    for id in [&side.id, &fork.id] {
+        let thread_id = id.clone();
+        rig.call(Request::Interrupt { thread_id }).await;
+        rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if thread_id == id))
+            .await;
+    }
+    assert_eq!(rig.call(archive(&parent)).await, Response::Ok);
+    server.shutdown().await;
+}
+
+/// A side chat knows the conversation, only reads, and says nothing to the thread it is about:
+/// not while that one works, nor when it is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_chat_leaves_its_parent_alone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    let on = true;
+    let thread_id = parent.clone();
+    rig.call(Request::SetAutoContinue { thread_id, on }).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("[steer]").await;
+    rig.wait_event(|e| {
+        matches!(
+            e,
+            Event::MessageAppended {
+                role: Role::Assistant,
+                ..
+            }
+        )
+    })
+    .await;
+    let before = rig.timeline().await.messages.len();
+
+    let ask = |of: &ThreadId, provider| {
+        Request::StartThread(Unsent {
+            to: MessageTo::Child(ChildOf::Side(of.clone())),
+            text: "why? [text]".into(),
+            setup: Some(ThreadSetup {
+                provider,
+                model: None,
+                permission_mode: PermissionMode::BypassPermissions,
+                effort: None,
+                worktree: true,
+                base: None,
+            }),
+            files: Vec::new(),
+        })
+    };
+    let Response::Thread(side) = rig.call(ask(&parent, Provider::ClaudeCode)).await else {
+        panic!("expected thread")
+    };
+    assert_eq!(side.origin, Some(ThreadOrigin::Side));
+    assert_eq!(side.permission_mode, PermissionMode::Default);
+    assert_eq!(side.tools, Some(Vec::new()));
+    let id = side.id.clone();
+    rig.wait_event(
+        move |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id),
+    )
+    .await;
+    let log = rig.fake_log();
+    let seeded = log.split("user: ").find(|p| p.contains("why? [text]"));
+    let seeded = seeded.expect("the question");
+    assert!(seeded.contains("User: hello [text]") && seeded.contains("side chat"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.len(), before, "{:?}", tl.messages);
+
+    // It has none of its own. Grok's only reads in its plan mode.
+    assert!(
+        rig.try_call(ask(&side.id, Provider::ClaudeCode))
+            .await
+            .is_err()
+    );
+    let Response::Thread(grok) = rig.call(ask(&parent, Provider::Grok)).await else {
+        panic!("expected thread")
+    };
+    assert_eq!(grok.permission_mode, PermissionMode::Plan);
+
+    // The parent still works, and takes a message.
+    let req = steer(&rig, "go on");
+    rig.call(req).await;
+    let id = parent.clone();
+    rig.wait_event(
+        move |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == id),
+    )
+    .await;
+    wait_users(&mut rig, &["hello [text]", "[steer]", "go on"]).await;
     server.shutdown().await;
 }
 

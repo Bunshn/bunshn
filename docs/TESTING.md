@@ -75,7 +75,9 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 ### 1a. Queue, retry and questions
 
 - [ ] While a turn runs, type a prompt and press Enter (or **Queue** beside Stop): it becomes a chip above the composer and runs after the turn. Queue two: they run in order.
-- [ ] Click a chip: it leaves the queue and its text goes back into the composer. The chip's x cancels it.
+- [ ] Click a chip: edit it in place (Enter saves, Esc leaves it). The arrows move it earlier and send it now; x cancels it.
+- [ ] Ctrl+Enter while a turn runs: the agent takes the message within the turn (Grok: the turn stops and the message goes). Settings > Appearance > Steer the running turn swaps Enter and Ctrl+Enter.
+- [ ] `/btw` and a question while a turn runs: a side chat opens beside the chat and answers; the turn goes on and the parent gets no report.
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
 - [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
 - [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.

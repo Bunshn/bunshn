@@ -105,6 +105,13 @@ impl BunshnApp {
         let loading = list.is_none() && self.cmds_loading.contains(&key);
         let list = matches(list.map_or(&[], |l| l), c.sigil, &c.query);
         let mut hits: Vec<Hit> = list.into_iter().map(Hit::command).collect();
+        if self.can_ask_aside() {
+            // Ours, whatever the harness has by that name.
+            let btw = crate::flow::btw();
+            hits.retain(|h| h.text != btw.text);
+            let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
+            hits.splice(0..0, own.into_iter().map(Hit::command));
+        }
         if c.sigil == '@'
             && let Some(found) = &self.found
             && self.unsent.to.as_ref() == Some(&found.to)
@@ -227,6 +234,15 @@ impl BunshnApp {
     fn complete_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.complete_items(cx).map_or(0, |(l, _)| l.len());
         let Some(c) = self.complete.as_mut().filter(|_| n > 0) else {
+            // Without a popup, the arrows bring back what was sent before.
+            let sent = match key {
+                Key::Up => self.recall(true, window, cx),
+                Key::Down => self.recall(false, window, cx),
+                _ => false,
+            };
+            if sent {
+                cx.stop_propagation();
+            }
             return;
         };
         match key {
