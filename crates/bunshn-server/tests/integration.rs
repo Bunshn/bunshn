@@ -11084,6 +11084,72 @@ async fn codex_requests_after_the_turn_are_answered() {
     server.shutdown().await;
 }
 
+/// The loop guard's count starts again for a sub-thread, at any depth, when the user writes
+/// above it, and only then: not for a prompt of an agent or an automation there, nor when the
+/// user sends such a prompt on. `send_message` says how close the thread is.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_user_writing_above_resets_the_loop_guard() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let grandchild = child_of(&mut rig, &child).await;
+    // Both at work, so that what they are sent waits in their queues.
+    for t in [&child, &grandchild] {
+        rig.events.clear();
+        send(&mut rig, t, "[allow]").await;
+        rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+    }
+    let ask = |t: &ThreadId| serde_json::json!({"thread_id": t.0, "text": "more [text]"});
+    for t in [&child, &grandchild] {
+        for n in 1..=25 {
+            let sent = mcp.tool("send_message", ask(t)).await.unwrap();
+            let said = sent["automatic_prompts"].as_str();
+            match n {
+                ..20 => assert_eq!(said, None),
+                _ => assert!(said.unwrap().starts_with(&format!("{n} of 25 ")), "{sent}"),
+            }
+        }
+    }
+    let refused = mcp.tool("send_message", ask(&child)).await.unwrap_err();
+    assert!(refused.contains("a thread above it"), "{refused}");
+
+    // The user sends an agent's queued prompt on: the child's count starts again, not that below.
+    let (_tx, _rx, w) = connect(&rig.pairing, None).await.unwrap();
+    let queued = w.snapshot.unwrap().queued;
+    let id = queued.iter().find(|p| p.thread_id == child).unwrap().id;
+    let now = Request::SendQueuedNow {
+        thread_id: child.clone(),
+        id,
+    };
+    assert_eq!(rig.call(now).await, Response::Ok);
+    // An agent's and an automation's prompt in the child do not either.
+    let sent = mcp.tool("send_message", ask(&child)).await.unwrap();
+    assert!(sent.get("automatic_prompts").is_none(), "{sent}");
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    for t in [&parent, &child] {
+        let req = automation(&rig, "tick [text]", every.clone(), t.clone());
+        let Response::Automation(a) = rig.call(req).await else {
+            panic!("expected automation")
+        };
+        let run = Request::RunAutomation { id: a.id };
+        assert_eq!(rig.call(run).await, Response::Ok);
+    }
+    assert!(mcp.tool("send_message", ask(&grandchild)).await.is_err());
+
+    let written = Request::QueuePrompt {
+        thread_id: parent.clone(),
+        text: "go on [text]".into(),
+    };
+    assert_eq!(rig.call(written).await, Response::Ok);
+    mcp.tool("send_message", ask(&grandchild)).await.unwrap();
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {
@@ -13613,6 +13679,73 @@ async fn a_limit_of_each_harness() {
     send(&mut rig, &grok, "[limit]").await;
     let s = next_stop(&mut rig, &grok).await.unwrap();
     assert_eq!(s.name, "7-day");
+    server.shutdown().await;
+}
+
+/// "Send now" on an agent's queued prompt, and "Go on", take the plan after a limit away and go
+/// at once. Neither is the user's own words, so the threads below keep their automatic count.
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_on_ends_a_planned_wait_but_resets_no_thread_below() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let grandchild = child_of(&mut rig, &child).await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let counts = |id: &ThreadId| -> Option<u32> {
+        let sql = "SELECT n FROM auto_turns WHERE thread_id = ?1";
+        db.query_row(sql, [&id.0], |r| r.get(0)).ok()
+    };
+    let spend = |id: &ThreadId| {
+        let sql = "INSERT OR REPLACE INTO auto_turns(thread_id, n) VALUES (?1, 25)";
+        db.execute(sql, [&id.0]).unwrap();
+    };
+    limited(&dir, 3600);
+    send(&mut rig, &child, "[text]").await;
+    next_stop(&mut rig, &child).await.unwrap();
+    assert!(plan(&mut rig, &child).await.resume_at.is_some());
+    not_limited(&dir);
+    let more = serde_json::json!({"thread_id": child.0, "text": "more [text]"});
+    let sent = mcp.tool("send_message", more).await.unwrap();
+    assert_eq!(sent["delivery"], "queued");
+    let (_tx, _rx, w) = connect(&rig.pairing, None).await.unwrap();
+    let queued = w.snapshot.unwrap().queued;
+    let id = queued.iter().find(|p| p.thread_id == child).unwrap().id;
+    spend(&child);
+    spend(&grandchild);
+    rig.events.clear();
+    let now = Request::SendQueuedNow {
+        thread_id: child.clone(),
+        id,
+    };
+    assert_eq!(rig.call(now).await, Response::Ok);
+    assert_eq!(next_stop(&mut rig, &child).await, None);
+    turn_of(&mut rig, &child).await;
+    let prompts = prompts_of(&mut rig, &child).await;
+    assert_eq!(prompts, ["[text]", "more [text]"]);
+    assert_eq!((counts(&child), counts(&grandchild)), (None, Some(25)));
+
+    limited(&dir, 3600);
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    next_stop(&mut rig, &child).await.unwrap();
+    assert_eq!(counts(&grandchild), None, "the user wrote above it");
+    assert!(plan(&mut rig, &child).await.resume_at.is_some());
+    not_limited(&dir);
+    spend(&child);
+    spend(&grandchild);
+    rig.events.clear();
+    let go = Request::GoOn {
+        thread_id: child.clone(),
+        provider: None,
+    };
+    assert_eq!(rig.call(go).await, Response::Ok);
+    turn_of(&mut rig, &child).await;
+    assert_eq!(resumed(&mut rig, &child).await, 1);
+    assert_eq!((counts(&child), counts(&grandchild)), (None, Some(25)));
     server.shutdown().await;
 }
 

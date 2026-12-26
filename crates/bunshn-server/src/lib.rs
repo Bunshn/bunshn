@@ -738,7 +738,8 @@ impl Core {
                     };
                     Box::pin(self.handle(switch)).await?;
                 }
-                lock(&self.store).user_wrote(&thread_id)?;
+                // The words are Bunshn's: the threads below keep their count.
+                lock(&self.store).user_sent_on(&thread_id)?;
                 let keep = IfRestarting::Queue { user: false };
                 self.start_prompt(thread_id, resume::GO_ON.to_owned(), keep)
                     .await?;

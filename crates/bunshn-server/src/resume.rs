@@ -347,7 +347,7 @@ impl Store {
         if !due || t.archived || t.settled_at.is_some() || t.status != ThreadStatus::Idle {
             return Err(bad("nothing is planned for this thread now"));
         }
-        self.charge_auto(thread)
+        self.charge_auto(thread).map(drop)
     }
 }
 
