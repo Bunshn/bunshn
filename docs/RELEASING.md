@@ -124,9 +124,9 @@ release. So whoever can change those two branches can have anything signed. The 
 hold the keys, `release` (desktop) and `release-mobile` (phone), are limited to `dev` and `main`, so a
 workflow on another branch or a pull request does not get them.
 
-Rulesets let only admins update `dev`. `main` changes through pull requests only, for admins too, and
-only an admin can merge one. GitHub may ask the admin to bypass the rules to merge: see first that
-`check` is green, as a bypass skips it too.
+Rulesets let only admins update `dev`. `main` changes through pull requests only, for admins too,
+and only with a green `check`, which nobody can bypass. Merging one also needs the admin's bypass of
+the rule that only admins update `main`.
 
 Whoever may write to the repository can still:
 

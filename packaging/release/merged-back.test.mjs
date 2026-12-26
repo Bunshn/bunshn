@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const script = fileURLToPath(new URL("merged-back.mjs", import.meta.url));
 const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -17,6 +17,9 @@ test("dev is stopped until a release of either product is merged back", (t) => {
   const commit = (message) => git("commit", "--quiet", "--allow-empty", "-m", message);
   const check = () => spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
 
+  // What a fetch leaves of main.
+  const publish = () => git("update-ref", "refs/remotes/origin/main", "main");
+
   git("init", "--quiet", "--initial-branch=main");
   commit("one");
   git("tag", "v0.9.0");
@@ -24,13 +27,28 @@ test("dev is stopped until a release of either product is merged back", (t) => {
   git("switch", "--quiet", "-c", "dev");
   commit("two");
   git("tag", "v0.11.0-dev.1"); // a test build is no release
+  publish();
+  assert.equal(check().status, 0);
+  // Tags that a writer makes elsewhere do not block: on a dev commit, and on one of no branch.
+  git("tag", "v9.0.0");
+  git("switch", "--quiet", "-c", "stray", "main");
+  commit("stray");
+  git("tag", "v9.0.1");
+  git("switch", "--quiet", "dev");
   assert.equal(check().status, 0);
 
   for (const tag of ["v0.10.0", "mobile-v0.2.0"]) {
     git("switch", "--quiet", "main");
     commit(tag);
     git("tag", tag);
+    publish();
     git("switch", "--quiet", "dev");
+    // Nor do they hide a release that is missing.
+    assert.equal(check().status, 1);
+    // Importing checks nothing.
+    const load = `await import(${JSON.stringify(pathToFileURL(script).href)})`;
+    const imported = spawnSync(process.execPath, ["--input-type=module", "-e", load], { cwd, env, encoding: "utf8" });
+    assert.deepEqual([imported.status, imported.stdout, imported.stderr], [0, "", ""]);
     const out = check();
     assert.equal(out.status, 1);
     assert.match(out.stdout, new RegExp(`merged back: ${tag}\\. Run: git fetch .* origin/main && git push origin HEAD:dev`));
