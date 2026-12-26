@@ -5978,6 +5978,79 @@ async fn closing_a_terminal_ends_its_programs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn watching_a_terminal_leaves_it_alone() {
+    let (data, dir) = (temp_dir("watch"), temp_dir("watch-work"));
+    let server = start_offline(&data).await;
+    let mut desk = Rig::new(server.pairing(), &dir).await;
+    let mut phone = Rig::new_existing(server.pairing(), &dir, desk.thread.clone()).await;
+    let thread_id = desk.thread.clone();
+    let watch = Request::WatchTerminal {
+        thread_id: thread_id.clone(),
+    };
+    let follow = |terminals| Request::Follow {
+        threads: Vec::new(),
+        terminals,
+    };
+    assert_eq!(phone.call(follow(Vec::new())).await, Response::Ok);
+    // It starts none.
+    assert!(phone.try_call(watch.clone()).await.is_err());
+    let open = Request::OpenTerminal {
+        thread_id: thread_id.clone(),
+        cols: 100,
+        rows: 30,
+    };
+    let opened = desk.call(open).await;
+    assert!(matches!(opened, Response::Terminal { fresh: true, .. }));
+    let size = |r: Response| match r {
+        Response::RunOpened { cols, rows, .. } => (cols, rows),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(size(phone.call(watch.clone()).await), (100, 30));
+    assert_eq!(size(desk.call(watch.clone()).await), (100, 30));
+
+    let echo = |word: &str| Request::TerminalInput {
+        thread_id: thread_id.clone(),
+        data: format!("\x1b[1;1Recho {word}\r").into_bytes(),
+    };
+    // Reads what comes until the terminal shows `word`; false if something else ends the wait.
+    async fn shows(rig: &mut Rig, word: &str) -> bool {
+        let mut out = Vec::new();
+        let until = terminal_until(&mut rig.rx, 0, &mut out, |e, _| {
+            matches!(e, EphemeralEvent::TerminalOutput { data, .. }
+                if String::from_utf8_lossy(data).contains(word))
+        });
+        tokio::time::timeout(Duration::from_secs(20), until)
+            .await
+            .is_ok()
+    }
+    desk.call(echo("first")).await;
+    assert!(shows(&mut desk, "first").await);
+    // The phone, which follows nothing, has heard none of it: the answer comes first.
+    let id = 1000;
+    let req = Request::ListProjects;
+    phone
+        .tx
+        .send(&ClientMsg::Request { id, req })
+        .await
+        .unwrap();
+    loop {
+        match phone.next_msg().await {
+            ServerMsg::Response { id: 1000, .. } => break,
+            ServerMsg::Ephemeral(e) => panic!("not followed: {e:?}"),
+            _ => {}
+        }
+    }
+    let shell = bunshn_protocol::TerminalOf {
+        thread_id: thread_id.clone(),
+        run: None,
+    };
+    phone.call(follow(vec![shell])).await;
+    desk.call(echo("second")).await;
+    assert!(shows(&mut phone, "second").await);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_runs_reattaches_and_closes() {
     let data = temp_dir("term");
     let work = temp_dir("term-work");
@@ -6380,23 +6453,73 @@ async fn agent_tools_stay_inside_their_access_scope() {
         thread_id: me.clone(),
         access: Some(access),
     };
-    use bunshn_protocol::AgentAccess::{All, Project, Tree};
+    use bunshn_protocol::AgentAccess::{All, Off, Project, Tree};
     let id = |t: &ThreadId| serde_json::json!({"thread_id": t.0});
     let msg = |t: &ThreadId| serde_json::json!({"thread_id": t.0, "text": "hi [text]"});
 
-    // Tree: a sibling is outside it, for every tool that names a thread.
+    // The sibling has something to look up: files sent with a message, and a changed file.
+    let on = std::mem::replace(&mut rig.thread, sibling.clone());
+    send_files(&mut rig, "zebra [fs write stripes.txt=one] [text]").await;
+    rig.thread = foreign.clone();
+    rig.prompt("zebra elsewhere [text]").await;
+    rig.wait_idle_after_turn().await;
+    rig.thread = on;
+    let look = async |mcp: &mut Mcp, t: &ThreadId| {
+        let read = mcp.tool("read_thread", id(t)).await.is_ok();
+        let changes = mcp.tool("read_changes", id(t)).await.is_ok();
+        let query = serde_json::json!({"query": "zebra"});
+        let found = mcp.say("search_threads", query).await.contains(&t.0);
+        assert_eq!((read, read), (changes, found));
+        read
+    };
+    let file = |message: &str| {
+        let message = message.parse::<i64>().unwrap();
+        serde_json::json!({"thread_id": sibling.0, "message": message, "file": "notes.txt"})
+    };
+
+    // Tree: a sibling can be read, and nothing else. Another project's thread is out of reach.
     assert_eq!(rig.call(set(Tree)).await, Response::Ok);
-    assert!(mcp.tool("read_thread", id(&sibling)).await.is_err());
-    assert!(mcp.tool("send_message", msg(&sibling)).await.is_err());
-    assert!(mcp.tool("interrupt_thread", id(&sibling)).await.is_err());
+    assert!(look(&mut mcp, &sibling).await && !look(&mut mcp, &foreign).await);
+    let said = mcp.say("read_thread", id(&sibling)).await;
+    let (head, _) = said
+        .split_once(", user of that thread] [attached: ")
+        .unwrap();
+    let message = head.rsplit_once('[').unwrap().1.to_owned();
+    let got = mcp.say("get_attachment", file(&message)).await;
+    let path = got.lines().find(|l| l.ends_with("notes.txt")).unwrap();
+    assert!(path.contains(&me.0) && Path::new(path).is_file(), "{got}");
+    let changes = mcp.say("read_changes", id(&sibling)).await;
+    assert!(changes.contains("stripes.txt +1 -0 (added)"), "{changes}");
+    let of = serde_json::json!({"thread_id": sibling.0, "message": message, "file": "stripes.txt"});
+    let changes = mcp.say("read_changes", of).await;
+    assert!(changes.contains("@@ -0 +1 @@\n+one"), "{changes}");
+    let act = [
+        "send_message",
+        "interrupt_thread",
+        "wait_thread",
+        "merge_thread",
+        "archive_thread",
+        "settle_thread",
+    ];
+    for tool in act {
+        assert!(mcp.tool(tool, msg(&sibling)).await.is_err(), "{tool}");
+    }
+    let listed = mcp.tool("list_threads", serde_json::json!({})).await;
+    assert!(!listed.unwrap().to_string().contains(&sibling.0));
+    // Off: nothing.
+    assert_eq!(rig.call(set(Off)).await, Response::Ok);
+    for tool in ["read_thread", "search_threads", "read_changes"] {
+        let args = serde_json::json!({"query": "zebra"});
+        assert!(mcp.tool(tool, args).await.is_err(), "{tool}");
+    }
+    assert!(mcp.tool("get_attachment", file(&message)).await.is_err());
     // Project: the sibling is in, another project's thread is not.
     assert_eq!(rig.call(set(Project)).await, Response::Ok);
-    assert!(mcp.tool("read_thread", id(&sibling)).await.is_ok());
-    assert!(mcp.tool("read_thread", id(&foreign)).await.is_err());
+    assert!(look(&mut mcp, &sibling).await && !look(&mut mcp, &foreign).await);
     assert!(mcp.tool("send_message", msg(&foreign)).await.is_err());
     // All reaches it.
     assert_eq!(rig.call(set(All)).await, Response::Ok);
-    assert!(mcp.tool("read_thread", id(&foreign)).await.is_ok());
+    assert!(look(&mut mcp, &foreign).await);
     server.shutdown().await;
 }
 
@@ -6748,7 +6871,9 @@ async fn agent_tools_spawn_wait_message_and_automate() {
         .await
         .unwrap();
     assert_eq!(done["status"], "idle", "{done}");
-    assert_eq!(done["last_reply"], "pong", "{done}");
+    let reply = done["last_reply"].as_str().unwrap();
+    assert!(reply.contains("agent of that thread] pong\nother-thread "));
+    assert!(reply.starts_with("notice: "), "{done}");
     let created = rig
         .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.id == child))
         .await;
@@ -6759,10 +6884,12 @@ async fn agent_tools_spawn_wait_message_and_automate() {
     assert_eq!(c.parent_id.as_ref(), Some(&parent));
 
     let read = mcp
-        .tool("read_thread", serde_json::json!({"thread_id": child.0}))
-        .await
-        .unwrap();
-    assert_eq!(read["messages"][1]["text"], "child work [text]", "{read}");
+        .say("read_thread", serde_json::json!({"thread_id": child.0}))
+        .await;
+    assert!(
+        read.contains("user of that thread] child work [text]"),
+        "{read}"
+    );
     let list = mcp
         .tool("list_threads", serde_json::json!({}))
         .await
@@ -8859,6 +8986,19 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
         id,
         op,
     };
+    // Who only watches leaves the size as it is.
+    let watch = rig.call(op(RunOp::Watch)).await;
+    assert!(
+        matches!(
+            watch,
+            Response::RunOpened {
+                cols: 120,
+                rows: 30,
+                ..
+            }
+        ),
+        "{watch:?}"
+    );
     // A client gets the output with the size it was written for.
     let open = op(RunOp::Open { cols: 90, rows: 20 });
     let Response::RunOpened {
@@ -9261,8 +9401,12 @@ async fn session_controls(mut rig: Rig, log: &str, compacted: &str, fresh: &str)
     };
     assert_eq!(notes(&rig.timeline().await), [COMPACTED]);
     // The next prompt is an ordinary turn again.
+    // It is told once that it can read back what it lost.
+    let told = || count("your context was compacted");
+    assert_eq!(told(), 0);
     rig.prompt("hello").await;
     assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert_eq!(told(), 1);
 
     // Restarted, it has its tools without a prompt, and the conversation goes on.
     let begun = count(fresh);
@@ -9282,6 +9426,7 @@ async fn session_controls(mut rig: Rig, log: &str, compacted: &str, fresh: &str)
     rig.prompt("hello").await;
     rig.wait_idle_after_turn().await;
     assert_eq!(count(fresh), begun, "the conversation goes on");
+    assert_eq!(told(), 1);
 
     // Cleared, by typing it: a new conversation, with the old messages still there.
     let before = rig.timeline().await.messages.len();
@@ -10717,21 +10862,21 @@ async fn a_long_reply_can_be_read_to_its_end() {
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
     loop {
         let args = serde_json::json!({"thread_id": child.0, "message": message, "offset": offset});
-        let part = mcp.tool("read_thread", args).await.unwrap();
-        let text = part["text"].as_str().unwrap();
-        assert!(text.len() <= 8000);
+        let part = mcp.say("read_thread", args).await;
+        assert!(part.len() <= 20_000);
+        let (_, text) = part.split_once("agent of that thread] ").unwrap();
+        let (text, rest) = text.split_once("\nother-thread ").unwrap();
         whole.push_str(text);
-        match part["next_offset"].as_u64() {
-            Some(next) => offset = next,
+        match rest.rsplit_once(", offset ") {
+            Some((_, next)) => offset = next.parse().unwrap(),
             None => break,
         }
     }
     assert_eq!(whole, reply);
     let args = serde_json::json!({"thread_id": child.0, "last": 1});
-    let listed = mcp.tool("read_thread", args).await.unwrap();
-    let text = listed["messages"][0]["text"].as_str().unwrap();
+    let text = mcp.say("read_thread", args).await;
     assert!(
-        text.contains(&format!("message {message}, offset 8000]")),
+        text.contains(&format!("more of it: message {message}, offset 8000")),
         "{text}"
     );
     server.shutdown().await;
@@ -12557,6 +12702,108 @@ async fn a_lost_session_starts_with_the_conversation() {
         server.shutdown().await;
     };
     let [a, b, c, d] = harnesses.map(one);
+    tokio::join!(a, b, c, d);
+}
+
+/// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What
+/// the harness was told since, and the note about the removal.
+async fn turn_then_no_worktree(
+    provider: Provider,
+    flag: Option<&str>,
+) -> (Server, Rig, String, String) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let (wt, _) = rig.worktree(&thread, None).await;
+    if provider != Provider::ClaudeCode {
+        switch(&mut rig, provider).await;
+    }
+    rig.prompt("zero means never retry [text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    if let Some(flag) = flag {
+        std::fs::write(dir.join(flag), "").unwrap();
+    }
+    let remove = Request::RemoveWorktree {
+        thread_id: thread,
+        delete_branch: true,
+        force: true,
+    };
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
+    let old = wt.to_string_lossy().into_owned();
+    let messages = rig.timeline().await.messages;
+    let note = messages.iter().rfind(|m| m.role == Role::System).unwrap();
+    (server, rig, old, note.text.clone())
+}
+
+/// The harness goes on in the main checkout with the session it had in the worktree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_follows_its_thread_out_of_a_worktree() {
+    let one = async |provider: Provider| {
+        let (server, mut rig, old, note) = turn_then_no_worktree(provider, None).await;
+        let whole = format!("{} keeps its whole session", provider.agent());
+        assert!(note.ends_with(&whole), "{note}");
+        assert_eq!(thread_now(&rig).await.handoff, None, "{provider:?}");
+        rig.prompt("go on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert!(handoffs(&mut rig).await.is_empty(), "{provider:?}");
+        let log = told(&rig, provider);
+        let did = match provider {
+            Provider::ClaudeCode => "--resume",
+            Provider::Codex => "resume ",
+            Provider::OpenCode => "move ses_",
+            Provider::Grok => "fork ",
+        };
+        assert!(log.contains(did), "{provider:?}: {log}");
+        assert!(log.contains("this thread now works in"), "{log}");
+        // Only Grok, which copies it, still has to name the old folder.
+        let named = log.replace("\\\\", "\\").contains(&old);
+        assert_eq!(named, provider == Provider::Grok, "{provider:?}: {log}");
+        // It stays there.
+        rig.prompt("and on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        assert_eq!(log.matches("this thread now works in").count(), 1);
+        server.shutdown().await;
+    };
+    let harnesses = [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::OpenCode,
+        Provider::Grok,
+    ];
+    let [a, b, c, d] = harnesses.map(one);
+    tokio::join!(a, b, c, d);
+}
+
+/// An OpenCode that stays in the old folder is caught, and so is a harness that finds nothing in
+/// the new one: the next prompt has the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_follow_is_handed_over() {
+    let one = async |(provider, flag): (Provider, &str)| {
+        let (server, mut rig, _, note) = turn_then_no_worktree(provider, Some(flag)).await;
+        if provider != Provider::ClaudeCode {
+            assert!(note.ends_with("main checkout"), "{provider:?}: {note}");
+            let waits = thread_now(&rig).await.handoff;
+            assert_eq!(waits, Some(HandoffReason::Folder), "{provider:?}");
+        }
+        rig.prompt("go on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let got = handoffs(&mut rig).await;
+        assert_eq!(got.len(), 1, "{provider:?}");
+        assert_eq!(got[0].info.reason, HandoffReason::Folder, "{provider:?}");
+        assert!(told(&rig, provider).contains("User: zero means never retry"));
+        server.shutdown().await;
+    };
+    let cases = [
+        (Provider::ClaudeCode, "fake-claude-forget"),
+        (Provider::Codex, "fake-forget"),
+        (Provider::OpenCode, "fake-stays"),
+        (Provider::Grok, "fake-forget"),
+    ];
+    let [a, b, c, d] = cases.map(one);
     tokio::join!(a, b, c, d);
 }
 

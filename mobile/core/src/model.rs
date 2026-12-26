@@ -2,6 +2,7 @@
 //! code here, so it is tested on its own.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use bunshn_client::asks::{Asked, Tree};
@@ -12,6 +13,7 @@ use bunshn_protocol::{
 };
 
 use crate::Link;
+use crate::attach::{Staged, Wait};
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
 use crate::strip::{Open, Reach, Said};
@@ -57,6 +59,13 @@ pub struct State {
     /// What is typed for each thread but not sent, and what the server has of it.
     pub unsent: HashMap<MessageTo, Unsent>,
     pub saved: Saved,
+    /// Files picked here, until the message they are for is sent; `store` has them on disk.
+    pub staged: Vec<Staged>,
+    pub store: PathBuf,
+    /// The messages that go once their files are there.
+    pub waits: HashMap<MessageTo, Wait>,
+    /// The texts that `store` has because the computer does not.
+    pub kept_texts: Vec<Unsent>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
     pub offers: Offers,
@@ -207,6 +216,7 @@ impl State {
     /// Something is gone for good: drop what is typed for it, and close its chat.
     fn forget(&mut self, gone: impl Fn(&MessageTo) -> bool) {
         self.unsent.retain(|to, _| !gone(to));
+        self.waits.retain(|to, _| !gone(to));
         if self.open.as_ref().is_some_and(gone) {
             self.close();
         }

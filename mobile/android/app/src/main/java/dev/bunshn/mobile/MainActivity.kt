@@ -51,9 +51,11 @@ import uniffi.bunshn_mobile_core.pairAddress
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as App
+    val picker = Picker(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        picker.restore(savedInstanceState)
         // Not again after a turn of the phone.
         if (savedInstanceState == null) handle(intent)
         show(app.prefs) { Root(app) }
@@ -64,8 +66,19 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
-    /** A `bunshn://pair` link offers to pair; a notification opens its thread, or what it asks. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        picker.save(outState)
+    }
+
+    /** A `bunshn://pair` link offers to pair; a notification opens its thread, or what it asks; what is
+      * shared waits for the user to say where it goes. */
     private fun handle(intent: Intent) {
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            // Back from the list of recent apps, it is an old one.
+            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) app.offer(intent)
+            return
+        }
         intent.data?.takeIf { it.scheme != App.OPEN }?.toString()?.let {
             if (pairAddress(it) != null) app.offered = it
             else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
@@ -126,6 +139,8 @@ private fun Root(app: App) {
     }
     val chat = remember(version, detail) { app.core.chat(detail) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    // The list is where the user says what another app's files are for.
+    LaunchedEffect(app.shared) { if (app.shared != null) settings = false }
     // Back from a chat, the list is where it was.
     val screens = rememberSaveableStateHolder()
     // The thread was deleted elsewhere: there is nowhere for the words to go.

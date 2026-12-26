@@ -123,6 +123,7 @@ struct Session {
     effort: Option<bunshn_protocol::Effort>,
     agent: Option<String>,
     folders: Vec<String>,
+    cwd: String,
     /// Started with `--resume`.
     resumed: bool,
     stdin: mpsc::UnboundedSender<String>,
@@ -294,6 +295,7 @@ impl ClaudeAdapter {
             effort: ctx.thread.effort,
             agent: ctx.thread.agent.clone(),
             folders,
+            cwd: ctx.cwd.clone(),
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
@@ -402,8 +404,10 @@ impl ClaudeAdapter {
             eprintln!("claude: resume failed; starting a new session");
             let ctx = {
                 let mut store = lock(&self.0.store);
-                store.lost_session(&s.thread_id);
-                store.ctx(&s.thread_id)
+                store
+                    .ctx(&s.thread_id)
+                    .inspect(|ctx| store.lost_session(ctx))
+                    .and_then(|_| store.ctx(&s.thread_id))
             };
             let ctx = match ctx {
                 Ok(ctx) => ThreadCtx { asked, ..ctx },
@@ -684,7 +688,7 @@ impl ClaudeAdapter {
                     st.replying = true;
                 }
                 if let Some(id) = v["session_id"].as_str()
-                    && let Err(e) = lock(&self.0.store).set_session_id(thread_id, id)
+                    && let Err(e) = lock(&self.0.store).set_session_id(thread_id, id, &s.cwd)
                 {
                     eprintln!("claude: failed to store session id: {e}");
                 }
@@ -1242,7 +1246,8 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.state().mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort
                     && s.agent == ctx.thread.agent
-                    && s.folders == ctx.extra_folders() =>
+                    && s.folders == ctx.extra_folders()
+                    && s.cwd == ctx.cwd =>
             {
                 begin(&s, &ctx, turn_id, text);
             }
@@ -1334,6 +1339,11 @@ impl ProviderAdapter for ClaudeAdapter {
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
         lock(&self.0.approvals).contains_key(approval_id)
+    }
+
+    /// `--resume` finds a session from any folder, so there is nothing to do before the next turn.
+    async fn move_session(&self, _ctx: &ThreadCtx) -> anyhow::Result<()> {
+        Ok(())
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {

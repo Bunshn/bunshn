@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
@@ -101,8 +102,24 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+    // Only a tap here says where shared files go.
+    val go = { open: () -> Unit ->
+        open()
+        app.placeShared()
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceDim, contentColor = MaterialTheme.colorScheme.onSurface,
+        topBar = {
+            app.shared?.let {
+                Box(Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Note(if (it.count > 0) R.drawable.file_text else R.drawable.pencil, "Choose a thread for ${it.what}") {
+                        IconButton({ app.drop() }, Modifier.size(32.dp)) {
+                            Icon(painterResource(R.drawable.x), "Do not attach", Modifier.size(16.dp), tint = muted)
+                        }
+                    }
+                }
+            }
+        },
         bottomBar = {
             Column(
                 Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp),
@@ -138,7 +155,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                         }
                     }
                     if (canStart) {
-                        Button({ app.core.newThread(null) }, Modifier.height(48.dp), shape = CircleShape) {
+                        Button({ go { app.core.newThread(null) } }, Modifier.height(48.dp), shape = CircleShape) {
                             Icon(painterResource(R.drawable.square_pen), null, Modifier.size(20.dp))
                             Text("New thread", Modifier.padding(start = 8.dp))
                         }
@@ -150,8 +167,8 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         LazyColumn(Modifier.padding(inner).fillMaxSize(), list) {
             items(rows) { row ->
                 when (row) {
-                    is ListItem.Project -> ProjectRow(row, { folders = row.id }) { app.core.newThread(row.id) }
-                    is ListItem.Unsent -> Line(0, { app.core.openUnsent(row.key) }) {
+                    is ListItem.Project -> ProjectRow(row, { folders = row.id }) { go { app.core.newThread(row.id) } }
+                    is ListItem.Unsent -> Line(0, { go { app.core.openUnsent(row.key) } }) {
                         Title(row.text)
                         Icon(
                             painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp), tint = muted,
@@ -171,7 +188,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
 
                     is ListItem.Thread -> Box {
                         val on = held?.id == row.id
-                        Line(row.depth.toInt(), { app.core.open(row.id) }, { held = row }, on) { ThreadLine(row) }
+                        Line(row.depth.toInt(), { go { app.core.open(row.id) } }, { held = row }, on) { ThreadLine(row) }
                         if (on) Menu(
                             app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
                         )

@@ -126,7 +126,7 @@ impl State {
         let roots = forest.roots();
         let new = |u: &&Unsent| {
             !matches!(u.to, MessageTo::Thread(_))
-                && !(u.text.trim().is_empty() && u.files.is_empty())
+                && !(u.text.trim().is_empty() && self.attached(&u.to).is_empty())
         };
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
         // Always in the same order.

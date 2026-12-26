@@ -37,7 +37,7 @@ pub fn host(addr: &str) -> &str {
 }
 
 /// In one go: if the phone goes off half-way, what the file had is still there.
-fn write_whole(file: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_whole(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let new = file.with_extension("new");
     let mut f = fs::File::create(&new)?;
     f.write_all(bytes)?;

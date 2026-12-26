@@ -307,9 +307,11 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         }
         ("POST", ["session"]) => {
             log(&format!("create {body}"));
-            let known = std::fs::read_to_string("fake-opencode.sessions").unwrap_or_default();
+            let sessions = common::shared("fake-opencode.sessions");
+            let known = std::fs::read_to_string(&sessions).unwrap_or_default();
             let id = format!("ses_fake{}", known.lines().count() + 1);
-            std::fs::write("fake-opencode.sessions", format!("{known}{id}\n")).unwrap();
+            let dir = body["location"]["directory"].as_str().unwrap_or_default();
+            common::append(&sessions, &format!("{id}\t{dir}"));
             let agent = body["agent"].as_str().unwrap_or("orchestrator");
             let model = if body["model"].is_object() {
                 body["model"].clone()
@@ -324,19 +326,31 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             .await
         }
         ("GET", ["session", id]) => {
-            let known = std::fs::read_to_string("fake-opencode.sessions").unwrap_or_default();
-            if known.lines().any(|l| l == *id) && !common::forgets(".") {
+            let sessions = common::shared("fake-opencode.sessions");
+            let dir = common::session_dir(&sessions, id);
+            if let Some(dir) = dir.filter(|_| !common::forgets(".")) {
                 log(&format!("resume {id}"));
                 let model = json!({"providerID": "opencode-go", "id": "glm-5.3-flash"});
                 respond(
                     &mut s,
                     200,
-                    &json!({"data": {"id": id, "agent": "orchestrator", "model": model}}),
+                    &json!({"data": {"id": id, "agent": "orchestrator", "model": model,
+                        "location": {"directory": dir}}}),
                 )
                 .await
             } else {
                 respond(&mut s, 404, &json!({"error": "not found"})).await
             }
+        }
+        ("POST", ["session", id, "move"]) => {
+            log(&format!("move {id} {body}"));
+            // With this file it says yes and stays where it is.
+            if !std::path::Path::new("fake-stays").exists() {
+                let dir = body["directory"].as_str().unwrap_or_default();
+                let sessions = common::shared("fake-opencode.sessions");
+                common::append(&sessions, &format!("{id}\t{dir}"));
+            }
+            respond(&mut s, 200, &json!({"data": {}})).await
         }
         ("POST", ["session", id, what @ ("agent" | "model")]) => {
             log(&format!("{what} {id} {body}"));
