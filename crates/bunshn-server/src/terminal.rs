@@ -35,6 +35,9 @@ const CHUNK: usize = 16 * 1024;
 const GATHER_GAP: Duration = Duration::from_millis(2);
 /// The longest output is held back while more keeps arriving.
 const GATHER_MAX: Duration = Duration::from_millis(8);
+/// How long a shell may take to end after a hangup, before it is killed.
+#[cfg(unix)]
+const HANGUP: Duration = Duration::from_secs(2);
 
 /// The next output to send: one read, plus any that follow it closely (each within
 /// `GATHER_GAP`, for at most `GATHER_MAX`, until it reaches `CHUNK` bytes). `None` once the pty
@@ -156,6 +159,24 @@ struct Term {
     pty: Mutex<Pty>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     out: Arc<Mutex<Scroll>>,
+    /// Closes once the shell has ended.
+    #[cfg(unix)]
+    ended: Mutex<Receiver<()>>,
+    #[cfg(unix)]
+    tree: crate::job::Tree,
+}
+
+#[cfg(unix)]
+impl Term {
+    /// Elsewhere than on Windows `killer` only hangs up, which a shell can ignore, and which bash
+    /// misses while it makes its prompt.
+    fn kill_if_it_stays(&self, until: Instant) {
+        let left = until.saturating_duration_since(Instant::now());
+        let left = lock(&self.ended).recv_timeout(left);
+        if left == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            self.tree.kill();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -230,10 +251,16 @@ impl Terminals {
                 data,
             });
         })?;
+        #[cfg(unix)]
+        let (runs, ended) = std::sync::mpsc::channel();
         let term = Arc::new(Term {
             pty: Mutex::new(pty),
             killer: Mutex::new(child.clone_killer()),
             out,
+            #[cfg(unix)]
+            ended: Mutex::new(ended),
+            #[cfg(unix)]
+            tree: crate::job::contain_pty(&*child),
         });
         map.insert(thread_id.clone(), term.clone());
         drop(map);
@@ -243,16 +270,22 @@ impl Terminals {
         let (store, map, id) = (self.store.clone(), self.map.clone(), thread_id.clone());
         std::thread::spawn(move || {
             let code = child.wait().ok().map(|s| s.exit_code() as i32);
+            #[cfg(unix)]
+            drop::<Sender<()>>(runs);
             {
                 let mut map = lock(&map);
                 if map.get(&id).is_some_and(|t| Arc::ptr_eq(t, &term)) {
                     map.remove(&id);
                 }
+                // Under the lock, so that it comes before all of a newer shell; once there is
+                // one, clients would take it for that one's end.
+                if !map.contains_key(&id) {
+                    lock(&store).ephemeral(EphemeralEvent::TerminalExited {
+                        thread_id: id,
+                        code,
+                    });
+                }
             }
-            lock(&store).ephemeral(EphemeralEvent::TerminalExited {
-                thread_id: id,
-                code,
-            });
             // After the event: older Windows waits here for the terminal's other programs.
             drop(term);
         });
@@ -299,20 +332,114 @@ impl Terminals {
         self.runs.close(thread_id);
     }
 
-    /// Kill the thread's shell, if any. `TerminalExited` follows.
+    /// Kill the thread's shell, if any. `TerminalExited` follows, unless a new one is open by then.
     pub fn close_shell(&self, thread_id: &ThreadId) {
         // Out of the map at once, so an open right after starts a fresh shell.
         let t = lock(&self.map).remove(thread_id);
         if let Some(t) = t {
             let _ = lock(&t.killer).kill();
+            #[cfg(unix)]
+            std::thread::spawn(move || t.kill_if_it_stays(Instant::now() + HANGUP));
         }
     }
 
+    /// End everything, before the server does. Shells have `HANGUP` for it, all together.
     pub fn close_all(&self) {
         self.runs.close_all();
         let all: Vec<_> = lock(&self.map).values().cloned().collect();
-        for t in all {
+        for t in &all {
             let _ = lock(&t.killer).kill();
         }
+        #[cfg(unix)]
+        {
+            let until = Instant::now() + HANGUP;
+            all.iter().for_each(|t| t.kill_if_it_stays(until));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::temp::temp_dir;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    struct Rig {
+        terms: Terminals,
+        dir: String,
+        events: broadcast::Receiver<EphemeralEvent>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let store = Store::open(&temp_dir("shells").join("t.db")).unwrap();
+            Self {
+                events: store.attach(None).unwrap().ephemeral,
+                terms: Terminals::new(Arc::new(Mutex::new(store))),
+                dir: temp_dir("shells-work").to_string_lossy().into_owned(),
+            }
+        }
+
+        fn open(&self, id: &ThreadId) -> Arc<Term> {
+            assert!(self.terms.open(id, &self.dir, 80, 24).unwrap().2);
+            self.terms.get(id).unwrap()
+        }
+
+        fn types(&self, id: &ThreadId, line: &str) {
+            let line = format!("{line}\r").into_bytes();
+            self.terms.input(id, line).unwrap();
+        }
+    }
+
+    fn ended(t: &Term) -> bool {
+        lock(&t.ended).recv_timeout(LONG) == Err(RecvTimeoutError::Disconnected)
+    }
+
+    /// "Restart" opens a new shell while the old one may still take its time.
+    #[test]
+    fn a_shell_that_ends_late_does_not_end_the_new_one() {
+        let mut rig = Rig::new();
+        let id = ThreadId("t".into());
+        let old = rig.open(&id);
+        lock(&rig.terms.map).remove(&id);
+        rig.open(&id);
+        old.tree.kill();
+        assert!(ended(&old));
+        rig.types(&id, "exit 7");
+        let code = loop {
+            if let EphemeralEvent::TerminalExited { code, .. } = rig.events.blocking_recv().unwrap()
+            {
+                break code;
+            }
+        };
+        assert_eq!(code, Some(7), "of the new shell");
+    }
+
+    #[test]
+    fn no_shell_outlives_the_server() {
+        let mut rig = Rig::new();
+        let ids = ["a", "b"].map(|id| ThreadId(id.into()));
+        let all = ids.each_ref().map(|id| {
+            let t = rig.open(id);
+            rig.types(id, "trap '' HUP; echo deaf-$((6*7))");
+            let mut said = Vec::new();
+            while !String::from_utf8_lossy(&said).contains("deaf-42") {
+                if let EphemeralEvent::TerminalOutput {
+                    thread_id, data, ..
+                } = rig.events.blocking_recv().unwrap()
+                    && thread_id == *id
+                {
+                    said.extend(data);
+                }
+            }
+            t
+        });
+        rig.terms.close_all();
+        assert!(all.iter().all(|t| ended(t)));
     }
 }

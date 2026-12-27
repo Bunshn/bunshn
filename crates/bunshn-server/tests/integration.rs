@@ -6781,6 +6781,40 @@ async fn archiving_a_thread_ends_its_shell() {
     server.shutdown().await;
 }
 
+/// Bash also misses a hangup that comes while it makes its prompt.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_ignores_the_hangup_ends_with_its_terminal() {
+    let (data, dir) = (temp_dir("hangup"), temp_dir("hangup-work"));
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    let open = Request::OpenTerminal {
+        thread_id: thread_id.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+    let input = Request::TerminalInput {
+        thread_id: thread_id.clone(),
+        data: b"trap '' HUP; echo deaf-$((6*7))\r".to_vec(),
+    };
+    rig.call(input).await;
+    terminal_until(&mut rig.rx, 0, &mut Vec::new(), |_, o| {
+        String::from_utf8_lossy(o).contains("deaf-42")
+    })
+    .await;
+    let close = Request::CloseTerminal {
+        thread_id: thread_id.clone(),
+    };
+    rig.call(close).await;
+    terminal_until(&mut rig.rx, 0, &mut Vec::new(), |ev, _| {
+        matches!(ev, EphemeralEvent::TerminalExited { thread_id: t, .. } if *t == thread_id)
+    })
+    .await;
+    server.shutdown().await;
+}
+
 /// Windows keeps a folder that a program runs in, so this fails while anything is left of the
 /// terminal: the shell, or a program it started.
 #[cfg(windows)]
