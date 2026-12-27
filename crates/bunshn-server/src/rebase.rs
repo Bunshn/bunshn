@@ -684,10 +684,11 @@ impl Place<'_> {
             self.meanwhile();
             // Git goes by size and time, and would refuse over a file that was only touched.
             let _ = git::run_git(root, &["update-index", "-q", "--refresh"], self.limit);
-            let out = git::run_git(root, &["reset", "-q", "--keep", to], self.limit)?;
+            let out = git::run_git(root, &["reset", "-q", "--keep", to], self.limit);
+            // Git moves the branch last: once there, all of it is done, whatever git said.
             match commit_of(root, "HEAD").as_deref() == Some(to) {
                 true => Ok(()),
-                false => bail!("git reset: {}", out.stderr.trim()),
+                false => bail!("git reset: {}", out?.stderr.trim()),
             }
         });
         if let Err(e) = moved {
@@ -1339,7 +1340,29 @@ mod tests {
         assert_eq!(left, kept_ref(&new));
     }
 
-    /// Git is killed at its time limit, or does not start: branch and files are as before.
+    /// Git is killed at its time limit, but had put the branch there: that is not called undone.
+    #[test]
+    fn a_branch_that_moved_before_the_time_limit_has_moved() {
+        let rig = Rig::new();
+        let (old, to) = (
+            rig.git(&["rev-parse", "HEAD"]),
+            rig.git(&["rev-parse", "main"]),
+        );
+        rig.write("open.txt", "open");
+        let mut place = rig.place();
+        place.limit = Duration::ZERO;
+        let (repo, there) = (rig.repo.clone(), to.clone());
+        place.meanwhile = Some(Box::new(move || {
+            git::ok(&repo, &["reset", "-q", "--keep", &there]).unwrap();
+        }));
+        assert_eq!(place.go_to(&to, false, || Ok(())).unwrap(), None);
+        assert_ne!(to, old);
+        assert_eq!(rig.git(&["rev-parse", "mine"]), to);
+        assert_eq!(rig.text("a.txt"), "main\n");
+        assert_eq!(rig.git(&["status", "--porcelain"]), "?? open.txt");
+    }
+
+    /// Git has no time left, and so does not start: branch and files are as before.
     #[test]
     fn a_rebase_that_takes_too_long_changes_nothing() {
         let repo = temp_dir("rebase-repo");

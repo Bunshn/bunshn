@@ -1176,7 +1176,7 @@ mod tests {
     use super::*;
     use crate::temp::temp_dir;
 
-    /// Git is killed at its time limit, or does not start: the files come back.
+    /// Git has no time left, and so does not start: the files come back.
     #[test]
     fn a_switch_that_takes_too_long_gives_the_files_back() {
         let repo = temp_dir("switch-repo");

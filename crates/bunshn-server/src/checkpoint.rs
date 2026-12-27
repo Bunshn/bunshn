@@ -341,6 +341,10 @@ fn spawn_collect(
     keep: bool,
     read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
 ) -> Result<Output> {
+    // On a busy computer it could be done before it is killed.
+    if timeout.is_zero() {
+        bail!("command timed out after 0s");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
