@@ -17,6 +17,14 @@ pub enum Opens {
     Windows,
 }
 
+impl Opens {
+    pub const ALL: [Self; 3] = [Self::Dock, Self::Tabs, Self::Windows];
+
+    fn is_dock(&self) -> bool {
+        *self == Self::Dock
+    }
+}
+
 /// A row of tabs, one of them in front. All but the dock are windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strip {
@@ -115,14 +123,13 @@ pub struct Places {
     dock_open: bool,
     #[serde(flatten)]
     dock: Tabs,
-    // Not saved while nothing draws windows: a tool would be gone with one.
-    #[serde(skip)]
+    #[serde(rename = "tools_open_in", skip_serializing_if = "Opens::is_dock")]
     opens: Opens,
     /// The window with tabs, while it is there.
-    #[serde(skip)]
+    #[serde(rename = "tools_window", skip_serializing_if = "Option::is_none")]
     tabs: Option<Tabs>,
     /// The tools with a window of their own.
-    #[serde(skip)]
+    #[serde(rename = "own_windows", skip_serializing_if = "Vec::is_empty")]
     own: Vec<PanelTab>,
 }
 
@@ -137,17 +144,34 @@ impl Places {
         }
     }
 
-    /// After a start: tools that show something of one session are gone, and the front tab is
-    /// always in the strip.
+    /// After a start: tools that show something of one session are gone, the front tab is always
+    /// in the strip, and each tool is in one place, whatever the file says.
     pub fn restore(&mut self) {
         let gone = |t: PanelTab| {
             use PanelTab::{Handoff, Log, Preview, Thread};
             matches!(t, Preview | Thread | Handoff | Log)
         };
+        let mut out: Vec<PanelTab> = Vec::new();
+        let mut keep = |t: &PanelTab| {
+            let new = Self::can_leave(*t) && !out.contains(t);
+            new.then(|| out.push(*t)).is_some()
+        };
+        self.own.retain(&mut keep);
+        if let Some(tabs) = &mut self.tabs {
+            tabs.all.retain(&mut keep);
+            tabs.front = tabs.shown();
+        }
+        self.tabs.take_if(|t| t.all.is_empty());
         let Tabs { front, all } = &mut self.dock;
-        all.retain(|&t| !gone(t));
+        all.retain(|t| !gone(*t) && !out.contains(t));
         all.dedup();
-        if gone(*front) {
+        let moved = out.contains(front);
+        if all.is_empty() && (moved || !self.dock_open) {
+            // The last one closed, or went out.
+            self.dock_open = false;
+            return;
+        }
+        if gone(*front) || moved {
             *front = all.first().copied().unwrap_or_default();
         }
         let front = *front;
@@ -181,7 +205,7 @@ impl Places {
     pub fn front(&self, strip: Strip) -> PanelTab {
         match strip {
             Strip::Dock => self.dock.shown(),
-            Strip::Tabs => self.tabs.as_ref().map(|t| t.front).unwrap_or_default(),
+            Strip::Tabs => self.tabs.as_ref().map(Tabs::shown).unwrap_or_default(),
             Strip::Own(tool) => tool,
         }
     }
@@ -224,19 +248,11 @@ impl Places {
     pub fn open(&mut self, tool: PanelTab) -> Strip {
         let to = match self.place(tool) {
             Some(here) => here,
-            None if self.opens == Opens::Dock || !can_leave(tool) => Strip::Dock,
+            None if self.opens == Opens::Dock || !Self::can_leave(tool) => Strip::Dock,
             None => self.window_for(tool),
         };
         self.put(tool, to);
         to
-    }
-
-    /// Give `tool` a tab in the dock, behind the front one, if it is closed. A hidden dock stays
-    /// hidden.
-    pub fn add_behind(&mut self, tool: PanelTab) {
-        if self.place(tool).is_none() {
-            self.dock.add(tool);
-        }
     }
 
     /// The tab that comes to the front of its strip when `tool`, now in front, leaves it. Bring it
@@ -293,18 +309,17 @@ impl Places {
     }
 }
 
-/// `tool` may be in a window. The others stay docked in every mode.
-fn can_leave(tool: PanelTab) -> bool {
-    use PanelTab::{Activity, Automations, Code, Context, Diff, Files, Scratch};
-    matches!(
-        tool,
-        Context | Scratch | Activity | Diff | Files | Code | Automations
-    )
-}
-
 /// What opens, moves and closes windows.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing draws windows yet"))]
 impl Places {
+    /// `tool` may be in a window. The others stay docked in every mode.
+    pub fn can_leave(tool: PanelTab) -> bool {
+        use PanelTab::{Activity, Automations, Code, Context, Diff, Files, Scratch};
+        matches!(
+            tool,
+            Context | Scratch | Activity | Diff | Files | Code | Automations
+        )
+    }
+
     pub fn opens(&self) -> Opens {
         self.opens
     }
@@ -318,7 +333,7 @@ impl Places {
 
     /// Out: `tool` goes from the dock to its window. Gives that, and what the dock has in front.
     pub fn take_out(&mut self, tool: PanelTab) -> Option<(Strip, Left)> {
-        if self.place(tool) != Some(Strip::Dock) || !can_leave(tool) {
+        if self.place(tool) != Some(Strip::Dock) || !Self::can_leave(tool) {
             return None;
         }
         let (_, left) = self.close(tool)?;
@@ -366,7 +381,8 @@ impl Places {
         let hidden = !self.dock_open;
         for strip in strips {
             for tool in self.tabs(strip).to_vec() {
-                let stays = strip == Strip::Dock && (opens == Opens::Dock || !can_leave(tool));
+                let stays =
+                    strip == Strip::Dock && (opens == Opens::Dock || !Self::can_leave(tool));
                 if stays {
                     continue;
                 }
@@ -489,17 +505,6 @@ mod tests {
         p.take_out(Files);
         assert_eq!([Diff, Files].map(|t| p.in_sight(t, true)), [true, true]);
         assert_eq!([Diff, Files].map(|t| p.in_sight(t, false)), [false, true]);
-    }
-
-    #[test]
-    fn a_tab_added_behind_changes_nothing_in_front() {
-        let mut p = dock(Opens::Dock, &[Diff]);
-        p.add_behind(Scratch);
-        p.add_behind(Scratch);
-        assert_eq!(seen(&p), "dock [Diff] Scratch");
-        p.show_dock(false);
-        p.add_behind(Files);
-        assert!(!p.dock_open());
     }
 
     // ---- out and back ---------------------------------------------------------------------
@@ -630,16 +635,14 @@ mod tests {
         let mut p = closed();
         p.show_dock(true);
         assert_eq!([Files, Context].map(|t| p.on_show(t)), [false, true]);
-        // The next one takes its place, also behind.
+        // The next one takes its place.
         let mut p = closed();
-        p.add_behind(Scratch);
-        p.show_dock(true);
+        p.open(Scratch);
         assert_eq!(seen(&p), "dock [Scratch]");
         p.set_opens(Opens::Tabs);
         assert_eq!(seen(&p), "tabs [Scratch]");
         let mut p = closed();
-        p.add_behind(Scratch);
-        p.show_dock(true);
+        p.open(Scratch);
         assert_eq!(p.take_out(Scratch).unwrap().1, Left::Nothing);
         assert!(!p.dock_open());
     }
@@ -757,5 +760,43 @@ mod tests {
         let mut p: Places = serde_json::from_str(file).unwrap();
         p.restore();
         assert_eq!(seen(&p), "dock Diff [Files]");
+    }
+
+    #[test]
+    fn windows_are_there_again_after_a_start() {
+        let again = |p: &Places| {
+            let mut p: Places = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
+            p.restore();
+            p
+        };
+        let mut p = dock(Opens::Tabs, &[Files]);
+        for tool in [Diff, Scratch, Context] {
+            p.open(tool);
+        }
+        p.open(Scratch);
+        assert_eq!(
+            seen(&again(&p)),
+            "dock [Files], tabs Diff [Scratch] Context"
+        );
+        assert_eq!(again(&p), p);
+        // The last one of the dock went out: the dock stays closed and empty.
+        let mut p = dock(Opens::Dock, &[Diff]);
+        p.take_out(Diff);
+        let p = again(&p);
+        assert_eq!(
+            (seen(&p).as_str(), p.tabs(Strip::Dock)),
+            ("own [Diff]", &[][..])
+        );
+    }
+
+    /// The file can be written by hand, or by another version.
+    #[test]
+    fn a_file_cannot_put_a_tool_in_two_places() {
+        let file = r#"{"details_open":true,"panel_tab":"diff","panel_tabs":["diff"],
+            "tools_window":{"panel_tab":"diff","panel_tabs":["diff","files","preview"]},
+            "own_windows":["diff","diff","log"]}"#;
+        let mut p: Places = serde_json::from_str(file).unwrap();
+        p.restore();
+        assert_eq!(seen(&p), "tabs [Files], own [Diff]");
     }
 }

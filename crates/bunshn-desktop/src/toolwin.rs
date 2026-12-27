@@ -1,0 +1,1004 @@
+//! The windows of the tools: each draws one strip of `place.rs`, and `windows.rs` holds it. All
+//! state is the app's; only the text boxes belong to the window they are made in, so they are made
+//! again, with their text, where their tool is drawn next.
+
+use gpui_kit::component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+    radio::{Radio, RadioGroup},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::keymap::{self, Cmd, with_hint};
+use crate::place::{Left, Opens, Places, Strip};
+use crate::settings::PanelTab;
+use crate::sidebar::icon;
+use crate::theme::{glyph, layout, palette, text};
+use crate::{BunshnApp, PANEL_LABELS, View, chrome, windows};
+
+/// Those of the tools that can have one, and the one with tabs.
+const WINDOWS: [Strip; 8] = [
+    Strip::Tabs,
+    Strip::Own(PanelTab::Context),
+    Strip::Own(PanelTab::Scratch),
+    Strip::Own(PanelTab::Activity),
+    Strip::Own(PanelTab::Diff),
+    Strip::Own(PanelTab::Files),
+    Strip::Own(PanelTab::Code),
+    Strip::Own(PanelTab::Automations),
+];
+
+/// Its place is saved under this: never rename one.
+fn name(strip: Strip) -> Option<windows::Name> {
+    Some(match strip {
+        Strip::Tabs => "tools",
+        Strip::Own(PanelTab::Context) => "session",
+        Strip::Own(PanelTab::Scratch) => "scratchpad",
+        Strip::Own(PanelTab::Activity) => "activity",
+        Strip::Own(PanelTab::Diff) => "diff",
+        Strip::Own(PanelTab::Files) => "files",
+        Strip::Own(PanelTab::Code) => "code",
+        Strip::Own(PanelTab::Automations) => "automations",
+        Strip::Dock | Strip::Own(_) => return None,
+    })
+}
+
+/// The size of a window that was never open.
+fn first_size(strip: Strip) -> Size<Pixels> {
+    match strip {
+        Strip::Tabs => size(px(900.), px(720.)),
+        _ => size(px(680.), px(640.)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often one of them was drawn.
+    static DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ToolWindow {
+    app: Entity<BunshnApp>,
+    strip: Strip,
+    focus: FocusHandle,
+}
+
+impl Render for ToolWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        DRAWN.with(|d| d.set(d.get() + 1));
+        // Shortcuts need a focused element, as in the main window.
+        if window.focused(cx).is_none() {
+            cx.defer_in(window, |this, window, cx| window.focus(&this.focus, cx));
+        }
+        let (strip, focus) = (self.strip, self.focus.clone());
+        self.app.update(cx, |app, cx| {
+            app.render_tool_window(strip, &focus, window, cx)
+        })
+    }
+}
+
+/// It takes no keyboard: who opened it for the user raises it too.
+fn open(app: Entity<BunshnApp>, strip: Strip, cx: &mut App) -> anyhow::Result<()> {
+    let Some(name) = name(strip) else {
+        return Ok(());
+    };
+    let mut options = chrome::window_options();
+    options.focus = false;
+    options.window_min_size = Some(size(px(360.), px(300.)));
+    if let (Strip::Own(tool), Some(bar)) = (strip, &mut options.titlebar) {
+        bar.title = Some(format!("{} - {}", tool.label(), chrome::app_name()).into());
+    }
+    windows::open(name, Some(first_size(strip)), options, cx, |window, cx| {
+        let its = app.downgrade();
+        windows::on_close(window, cx, move |window, cx| {
+            let _ = its.update(cx, |app, cx| app.tool_window_closed(strip, window, cx));
+            true
+        });
+        cx.new(|cx| ToolWindow {
+            app,
+            strip,
+            focus: cx.focus_handle(),
+        })
+    })?;
+    Ok(())
+}
+
+impl BunshnApp {
+    /// Open the windows that `Places` has and close the others. Called at each change of the app:
+    /// it does nothing while they are right.
+    pub(crate) fn sync_windows(&mut self, cx: &mut Context<Self>) {
+        let wrong = |places: &Places, cx: &App| -> Vec<Strip> {
+            let want = places.windows();
+            let there = |s: &Strip| name(*s).and_then(|n| windows::find(n, cx)).is_some();
+            let wrong = WINDOWS.iter().filter(|s| want.contains(s) != there(s));
+            wrong.copied().collect()
+        };
+        if !windows::ready(cx) || wrong(&self.settings.places, cx).is_empty() {
+            return;
+        }
+        let app = cx.entity();
+        // Drawing a window reads the app, which is at work now.
+        cx.defer(move |cx| {
+            for strip in wrong(&app.read(cx).settings.places, cx) {
+                if let Some(window) = name(strip).and_then(|n| windows::find(n, cx)) {
+                    let _ = window.update(cx, |_, window, cx| windows::close(window, cx));
+                } else if let Err(e) = open(app.clone(), strip, cx) {
+                    // Not tried again and again.
+                    app.update(cx, |app, cx| {
+                        app.settings.places.close_window(strip);
+                        app.error = Some(format!("Could not open a window: {e}"));
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    }
+
+    pub(crate) fn in_main_window(&self, window: &Window) -> bool {
+        window.window_handle() == self.main
+    }
+
+    /// The window that `tool` is drawn in: the main one for a closed tool too. None: its own is
+    /// about to open.
+    pub(crate) fn window_of(&self, tool: PanelTab, cx: &App) -> Option<AnyWindowHandle> {
+        let place = self.settings.places.place(tool);
+        match place.filter(|s| *s != Strip::Dock && windows::ready(cx)) {
+            Some(strip) => windows::find(name(strip)?, cx),
+            None => Some(self.main),
+        }
+    }
+
+    pub(crate) fn at_home(&self, tool: PanelTab, window: &Window, cx: &App) -> bool {
+        self.window_of(tool, cx) == Some(window.window_handle())
+    }
+
+    /// Do `f` in the window of `tool`, where its text boxes are: now if this is it.
+    pub(crate) fn in_tool(
+        &mut self,
+        tool: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.at_home(tool, window, cx) {
+            self.house(tool, window, cx);
+            return f(self, window, cx);
+        }
+        self.sync_windows(cx);
+        let app = cx.entity();
+        cx.defer(move |cx| {
+            let its = app.read(cx);
+            let home = its.window_of(tool, cx).unwrap_or(its.main);
+            let _ = home.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.house(tool, window, cx);
+                    f(app, window, cx)
+                })
+            });
+        });
+    }
+
+    /// Do `f` in the main window, for what the user did in a tool's that is about the chat. It
+    /// comes to the front then.
+    pub(crate) fn in_main(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.in_main_window(window) {
+            return f(self, window, cx);
+        }
+        let (app, main) = (cx.entity(), self.main);
+        windows::raise(main, cx);
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| f(app, window, cx))
+            });
+        });
+    }
+
+    /// The user asked for `tool`: its window comes to the front, with the keyboard.
+    pub(crate) fn raise_tool(&mut self, tool: PanelTab, cx: &mut Context<Self>) {
+        self.sync_windows(cx);
+        let app = cx.entity();
+        cx.defer(move |cx| {
+            if let Some(window) = app.read(cx).window_of(tool, cx) {
+                windows::raise(window, cx);
+            }
+        });
+    }
+
+    /// The text boxes of `tool` are made again if they belong to another window.
+    fn house(&mut self, tool: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        let here = window.window_handle();
+        let was = self.homes.insert(tool, here).unwrap_or(self.main);
+        if was == here {
+            return;
+        }
+        match tool {
+            PanelTab::Files => self.files_house(window, cx),
+            PanelTab::Scratch => self.pad_house(window, cx),
+            PanelTab::Diff => self.diff_house(window, cx),
+            PanelTab::Code => self.code.house(window, cx),
+            PanelTab::Automations => self.auto_house(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Before the front tool of `strip` is drawn in `window`: what it needs belongs to this
+    /// window, and is not older than what the server said.
+    pub(crate) fn ready(&mut self, strip: Strip, window: &mut Window, cx: &mut Context<Self>) {
+        let tool = self.front_tool(strip);
+        self.house(tool, window, cx);
+        self.comment_house(tool, window, cx);
+        match tool {
+            PanelTab::Files if self.files.stale => self.files_sync(window, cx),
+            PanelTab::Code if self.code.stale => self.code_sync(cx),
+            PanelTab::Scratch if self.pads.stale => self.pad_show(window, cx),
+            _ => {}
+        }
+    }
+
+    /// The user closed a window, or it went with its last tool: then none is left to close.
+    fn tool_window_closed(&mut self, strip: Strip, window: &Window, cx: &mut Context<Self>) {
+        let here = window.window_handle();
+        self.close_viewer_in(here, cx);
+        if !self.settings.places.close_window(strip).is_empty() {
+            self.save_settings();
+        }
+        cx.notify();
+    }
+
+    fn strip_of(&self, window: &Window, cx: &App) -> Strip {
+        let here = Some(window.window_handle());
+        let its = |s: &Strip| name(*s).and_then(|n| windows::find(n, cx)) == here;
+        WINDOWS.into_iter().find(its).unwrap_or(Strip::Dock)
+    }
+
+    /// The front tool of this window goes to a window, or back beside the chat.
+    pub(crate) fn move_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.strip_of(window, cx);
+        if from == Strip::Dock && (!self.settings.places.dock_open() || self.view != View::Chat) {
+            return;
+        }
+        let tool = self.front_tool(from);
+        if !Places::can_leave(tool) || self.settings.places.place(tool) != Some(from) {
+            return;
+        }
+        // Before `tool` goes, as when a tab closes.
+        if let Some(next) = self.settings.places.next_after(tool) {
+            self.pick_tab(next, window, cx);
+        }
+        if from == Strip::Dock {
+            let left = self.settings.places.take_out(tool);
+            if left.is_some_and(|(_, left)| left == Left::Nothing) {
+                self.settings.panel_max = false;
+            }
+        } else {
+            self.settings.places.take_back(tool);
+            self.view = View::Chat;
+        }
+        self.save_settings();
+        self.raise_tool(tool, cx);
+        cx.notify();
+    }
+
+    /// The setting: every open tool moves at once. No window takes the keyboard.
+    pub(crate) fn set_opens(&mut self, opens: Opens, cx: &mut Context<Self>) {
+        self.settings.places.set_opens(opens);
+        self.settings.panel_max &= self.settings.places.dock_open();
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Where tools open, for Settings.
+    pub(crate) fn render_opens(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let now = self.settings.places.opens();
+        RadioGroup::horizontal("tools-open-in")
+            .child(Radio::new("tools-dock").label("Dock"))
+            .child(Radio::new("tools-tabs").label("One window"))
+            .child(Radio::new("tools-windows").label("Own windows"))
+            .selected_index(Opens::ALL.iter().position(|o| *o == now))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| app.set_opens(Opens::ALL[*ix], cx)))
+    }
+
+    /// The button that moves the front tool of a strip, there and back.
+    pub(crate) fn render_move_button(&self, strip: Strip, cx: &mut Context<Self>) -> Button {
+        let (glyph, tip) = match strip {
+            Strip::Dock => ("picture-in-picture-2", "Own window"),
+            _ => ("panel-right", "Beside the chat"),
+        };
+        Button::new("move-tool")
+            .icon(icon(glyph))
+            .ghost()
+            .tooltip(with_hint(tip, Cmd::MoveTool, cx))
+            .on_click(cx.listener(|app, _, window, cx| app.move_tool(window, cx)))
+    }
+
+    fn render_tool_window(
+        &mut self,
+        strip: Strip,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ready(strip, window, cx);
+        let pal = palette(cx);
+        let width = window.viewport_size().width.as_f32();
+        let thread = self.selected_thread().cloned();
+        let tab = self.front_tool(strip);
+        let title = match (&thread, &self.draft) {
+            (Some(t), _) => t.title.clone(),
+            (None, Some(d)) => self.draft_title(d),
+            (None, None) => String::new(),
+        };
+        let own = matches!(strip, Strip::Own(_));
+        let name = own.then(|| {
+            div()
+                .id("tool-name")
+                .flex()
+                .flex_none()
+                .h_full()
+                .items_center()
+                .gap(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon(tab.glyph()).with_size(component::Size::Size(px(glyph::MD))))
+                .child(tab.label())
+                .when(self.has_dot(tab), |d| {
+                    // To what an agent shows there.
+                    let go = cx.listener(move |app, _, window, cx| app.pick_tab(tab, window, cx));
+                    d.child(crate::panel::dot(&pal))
+                        .cursor_pointer()
+                        .on_click(go)
+                })
+        });
+        let tabs = (!own).then(|| {
+            let tabs = self.render_tabs(strip, tab, width < PANEL_LABELS, cx);
+            let clip = div().flex().h_full().min_w_0().flex_shrink_0();
+            clip.max_w(relative(0.8)).overflow_hidden().child(tabs)
+        });
+        // No drag area holds what can be clicked.
+        let (dotted, name) = match self.has_dot(tab) {
+            true => (name, None),
+            false => (None, name),
+        };
+        let title = div()
+            .min_w_0()
+            .truncate()
+            .text_color(pal.muted_fg)
+            .child(title);
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(layout::TOPBAR))
+            .pl(px(chrome::reserved_left() + if own { 16. } else { 8. }))
+            .pr(px(chrome::reserved_right() + 8.))
+            .border_b_1()
+            .border_color(pal.border)
+            .text_size(px(text::MD))
+            .children(tabs)
+            .children(dotted)
+            .child(
+                chrome::drag_region(div())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(name.is_none(), |d| d.pl(px(12.)))
+                    .children(name)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .when(!own, |d| d.child(self.render_tools_menu(cx)))
+                    .child(self.render_move_button(strip, cx)),
+            );
+        let body = self.render_tab_body(tab, thread.as_ref(), width, cx);
+        let viewer = self.render_viewer(window, cx);
+        let root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .key_context("Bunshn")
+            .track_focus(focus)
+            .bg(pal.background)
+            .text_color(pal.foreground)
+            .text_size(px(self.settings.ui_font_size))
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    app.close_viewer_in(window.window_handle(), cx);
+                }
+            }))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&self.panel_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        crate::click_focus(|app| &app.panel_focus, cx),
+                    )
+                    .child(body),
+            )
+            .children(chrome::caption_buttons(&pal, window))
+            .children(viewer)
+            .children(self.render_open_in(window));
+        keymap::handlers(root, cx).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not the one of gpui-kit's glob import.
+    use core::prelude::v1::test;
+
+    use bunshn_protocol::{
+        DirEntry, FileText, Request, Response, ScratchPage, ShownPlace, ThreadId, ThreadStatus,
+    };
+    use gpui_kit::component::input::EditorState;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, WindowVisibility};
+
+    use super::*;
+    use crate::drawn;
+    use crate::settings::ScratchView;
+
+    use PanelTab::{Activity, Automations, Code, Context as Session, Diff, Files, Scratch};
+
+    fn id(n: usize) -> ThreadId {
+        ThreadId(format!("t{n}"))
+    }
+
+    /// The app with two threads, the first open, and a server that has every file.
+    struct Bunshn<'a> {
+        app: Entity<BunshnApp>,
+        cx: &'a mut VisualTestContext,
+        asked: async_channel::Receiver<crate::net::Cmd>,
+        main: AnyWindowHandle,
+    }
+
+    impl<'a> Bunshn<'a> {
+        fn new(cx: &'a mut TestAppContext) -> Self {
+            Self::with(Places::default(), cx)
+        }
+
+        fn with(places: Places, cx: &'a mut TestAppContext) -> Self {
+            let (app, cx) = drawn::app(cx);
+            let (cmds, asked) = async_channel::unbounded();
+            app.update_in(cx, |app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                app.put_project(env, drawn::project("p", "t9"));
+                app.envs[0].cmds = cmds;
+                app.envs[0].status = crate::net::Status::Connected;
+                app.threads = vec![drawn::working(1), drawn::working(2)];
+                for t in &mut app.threads {
+                    t.status = ThreadStatus::Idle;
+                }
+                app.settings.places = places;
+                app.settings.scratch_view = ScratchView::Source;
+                app.select(id(1), window, cx);
+                window.activate_window();
+            });
+            let main = app.read_with(cx, |app, _| app.main);
+            let mut b = Bunshn {
+                app,
+                cx,
+                asked,
+                main,
+            };
+            b.serve();
+            b
+        }
+
+        /// Answer what was asked. Gives the texts that were saved.
+        fn serve(&mut self) -> Vec<String> {
+            let mut saved = Vec::new();
+            self.cx.run_until_parked();
+            while let Ok(cmd) = self.asked.try_recv() {
+                let answer = match cmd.req {
+                    Request::ListDir { path, .. } if path.is_empty() => {
+                        Response::Dir(vec![DirEntry {
+                            name: "a.rs".into(),
+                            is_dir: false,
+                            size: 4,
+                        }])
+                    }
+                    Request::ReadFile { path, thread_id } => Response::File(FileText {
+                        path,
+                        size: 4,
+                        text: Some(format!("one\ntwo\n{thread_id:?}\n")),
+                        truncated: false,
+                        version: Some("1".into()),
+                    }),
+                    Request::WriteFile { text, .. } => {
+                        saved.push(text);
+                        let version = "2".into();
+                        Response::Written(bunshn_protocol::Written::Saved { version })
+                    }
+                    Request::GetScratch { .. } => Response::Scratch(vec![page(1, "# Plan\n")]),
+                    Request::SetScratch { text, .. } => {
+                        saved.push(text.clone());
+                        Response::Scratch(vec![page(2, &text)])
+                    }
+                    _ => continue,
+                };
+                let _ = cmd.reply.try_send(Ok(answer));
+                self.cx.run_until_parked();
+            }
+            saved
+        }
+
+        fn act<R>(
+            &mut self,
+            f: impl FnOnce(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) -> R,
+        ) -> R {
+            let (app, main) = (self.app.clone(), self.main);
+            let done = main.update(self.cx, |_, window, cx| {
+                app.update(cx, |app, cx| f(app, window, cx))
+            });
+            self.cx.run_until_parked();
+            done.unwrap()
+        }
+
+        /// The same in the window of `strip`.
+        fn act_in<R>(
+            &mut self,
+            strip: Strip,
+            f: impl FnOnce(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) -> R,
+        ) -> R {
+            let (app, at) = (self.app.clone(), self.find(strip).expect("no window"));
+            let done = at.update(self.cx, |_, window, cx| {
+                app.update(cx, |app, cx| f(app, window, cx))
+            });
+            self.cx.run_until_parked();
+            done.unwrap()
+        }
+
+        fn find(&mut self, strip: Strip) -> Option<AnyWindowHandle> {
+            self.cx.update(|_, cx| windows::find(name(strip)?, cx))
+        }
+
+        /// The windows of tools that are there.
+        fn there(&mut self) -> Vec<Strip> {
+            let all = WINDOWS.into_iter();
+            all.filter(|s| self.find(*s).is_some()).collect()
+        }
+
+        fn front(&mut self) -> Option<AnyWindowHandle> {
+            let all = self.cx.windows();
+            let active = |w: &AnyWindowHandle, cx: &mut VisualTestContext| {
+                w.update(cx, |_, w, _| w.is_window_active()).unwrap()
+            };
+            all.into_iter().find(|w| active(w, self.cx))
+        }
+
+        fn dots(&mut self) -> Vec<PanelTab> {
+            let dots = |app: &BunshnApp| app.offers.dots.iter().map(|(t, _)| *t).collect();
+            self.app.read_with(self.cx, |app, _| dots(app))
+        }
+
+        fn opens(&mut self, opens: Opens) {
+            self.act(|app, _, cx| app.set_opens(opens, cx));
+        }
+
+        /// Open `a.rs`, and type in it where it is.
+        fn type_in_file(&mut self, words: &str) {
+            self.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
+            self.serve();
+            self.write(words);
+        }
+
+        /// The editor of `a.rs`.
+        fn editor(&mut self) -> Entity<EditorState> {
+            let open = |app: &BunshnApp| app.file_editor(app.selected.as_ref()?, "a.rs");
+            self.app.read_with(self.cx, |app, _| open(app)).unwrap()
+        }
+
+        fn write(&mut self, words: &str) {
+            let e = self.editor();
+            let words = words.to_owned();
+            let home = self
+                .cx
+                .update(|_, cx| self.app.read(cx).window_of(Files, cx));
+            let _ = home.unwrap().update(self.cx, |_, window, cx| {
+                e.update(cx, |e, cx| {
+                    e.focus(window, cx);
+                    e.insert(words, window, cx);
+                })
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn text(&mut self) -> String {
+            let e = self.editor();
+            e.read_with(self.cx, |e, _| e.value().to_string())
+        }
+
+        fn second(&mut self) {
+            self.cx
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(1100));
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn page(version: i64, text: &str) -> ScratchPage {
+        ScratchPage {
+            id: 1,
+            text: text.into(),
+            version: version as _,
+            by: None,
+            mark: 0,
+            web: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_setting_moves_the_windows_and_takes_no_keyboard(cx: &mut TestAppContext) {
+        let mut b = Bunshn::with(Places::docked(&[Diff, Files, Session]), cx);
+        assert_eq!(b.there(), []);
+        b.opens(Opens::Windows);
+        let own = [Session, Diff, Files].map(Strip::Own);
+        assert_eq!(b.there(), own);
+        assert_eq!(b.front(), Some(b.main));
+        b.opens(Opens::Tabs);
+        assert_eq!(b.there(), [Strip::Tabs]);
+        assert_eq!(b.front(), Some(b.main));
+        b.opens(Opens::Dock);
+        assert_eq!(b.there(), []);
+        b.act(|app, _, _| assert_eq!(app.settings.places.tabs(Strip::Dock).len(), 3));
+    }
+
+    #[gpui_kit::test]
+    fn a_tool_goes_out_and_back(cx: &mut TestAppContext) {
+        let mut b = Bunshn::with(Places::docked(&[Diff, Files]), cx);
+        let run = |app: &mut BunshnApp, window: &mut Window, cx: &mut Context<BunshnApp>| {
+            app.run(Cmd::MoveTool, window, cx)
+        };
+        b.act(run);
+        assert_eq!(b.there(), [Strip::Own(Diff)]);
+        assert_eq!(b.front(), b.find(Strip::Own(Diff)), "the user asked for it");
+        b.act(|app, _, _| assert_eq!(app.settings.places.front(Strip::Dock), Files));
+        // The last one: the chat gets the room.
+        b.act(run);
+        b.act(|app, _, _| assert!(!app.settings.places.dock_open()));
+        b.act_in(Strip::Own(Diff), run);
+        assert_eq!(b.there(), [Strip::Own(Files)]);
+        assert_eq!(b.front(), Some(b.main));
+        b.act(|app, _, _| assert!(app.diff_open() && app.settings.places.dock_open()));
+        // Picked in the "+" menu, a tool in a window comes to the front.
+        b.act(|app, window, cx| app.pick_tab(Files, window, cx));
+        assert_eq!(b.front(), b.find(Strip::Own(Files)));
+    }
+
+    #[gpui_kit::test]
+    fn typed_text_in_a_file_goes_along(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.type_in_file("mine ");
+        let typed = b.text();
+        assert!(typed.starts_with("mine one"), "{typed}");
+        for opens in [Opens::Windows, Opens::Tabs, Opens::Dock] {
+            let old = b.editor();
+            b.opens(opens);
+            // In one window it may be behind another tab, and is not drawn there yet.
+            b.act(|app, window, cx| app.pick_tab(Files, window, cx));
+            assert_ne!(b.editor(), old, "{opens:?}: a box of its window");
+            assert_eq!(b.text(), typed, "{opens:?}");
+            let at = b.editor().read_with(b.cx, |e, _| e.selected_range());
+            assert_eq!(at, 5..5, "the cursor too");
+        }
+        // It is still the file's: what is typed now is saved.
+        b.serve();
+        b.opens(Opens::Windows);
+        b.write("and ");
+        b.act(|app, window, cx| app.save_shown(window, cx));
+        assert_eq!(b.serve().last().unwrap(), &b.text());
+    }
+
+    #[gpui_kit::test]
+    fn a_file_is_not_saved_while_the_user_types_in_its_window(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        b.type_in_file("mine ");
+        b.second();
+        assert_eq!(b.serve(), [""; 0], "in the middle of a word");
+        // Closing its window closes the tool. The text stays, and is saved.
+        let typed = b.text();
+        b.act_in(Strip::Own(Files), windows_close);
+        assert_eq!(b.there(), []);
+        b.act(|app, _, _| assert_eq!(app.settings.places.place(Files), None));
+        b.second();
+        assert_eq!(b.serve().last(), Some(&typed));
+        b.act(|app, window, cx| app.pick_tab(Files, window, cx));
+        assert_eq!(b.there(), [Strip::Own(Files)]);
+        assert_eq!(b.text(), typed);
+    }
+
+    /// What the close button does.
+    fn windows_close(_: &mut BunshnApp, window: &mut Window, cx: &mut Context<BunshnApp>) {
+        let at = window.window_handle();
+        cx.defer(move |cx| {
+            let _ = at.update(cx, |_, window, cx| windows::close(window, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_is_typed_in_a_window_is_kept_at_quit(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        let dir = std::env::temp_dir().join(format!("bunshn-toolwin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        b.app.update(b.cx, |app, _| app.load_unsent(&dir));
+        b.opens(Opens::Windows);
+        b.type_in_file("mine ");
+        // The server is gone, so only this computer's disk is left.
+        b.act(|app, _, cx| {
+            app.envs[0].status = crate::net::Status::Disconnected(String::new());
+            drop(app.save_unsent_at_quit(cx));
+        });
+        b.app.update(b.cx, |app, _| {
+            app.edits = Default::default();
+            app.load_edits();
+            let kept = app.unsaved_text(&(id(1), "a.rs".into()));
+            assert!(kept.unwrap().starts_with("mine one"));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_page_goes_along_and_news_go_to_its_window(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.act(|app, window, cx| app.pick_tab(Scratch, window, cx));
+        b.serve();
+        let editor = |b: &mut Bunshn| b.app.read_with(b.cx, |app, _| app.pad_editor()).unwrap();
+        let old = editor(&mut b);
+        old.update_in(b.cx, |e, window, cx| e.insert("mine ", window, cx));
+        b.cx.run_until_parked();
+        b.act(|app, window, cx| app.run(Cmd::MoveTool, window, cx));
+        let new = editor(&mut b);
+        assert_ne!(new, old);
+        let text = |b: &mut Bunshn| new.read_with(b.cx, |e, _| e.value().to_string());
+        assert_eq!(text(&mut b), "mine # Plan\n");
+        // The server is heard in the main window.
+        b.act(|app, window, cx| {
+            let changed = ScratchPage {
+                by: Some(id(2)),
+                ..page(5, "# Plan\nmore\n")
+            };
+            let ev = bunshn_protocol::EphemeralEvent::ScratchChanged {
+                thread_id: id(1),
+                page: changed,
+            };
+            let env = app.envs[0].cfg.id.clone();
+            app.apply(env, crate::net::NetEvent::Ephemeral(ev), window, cx);
+        });
+        assert_eq!(editor(&mut b), new, "no other box");
+        assert_eq!(text(&mut b), "mine # Plan\nmore\n");
+        b.act_in(Strip::Own(Scratch), windows_close);
+        b.second();
+        assert_eq!(b.serve(), ["mine # Plan\nmore\n"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_boxes_of_the_other_tools_go_along(cx: &mut TestAppContext) {
+        let mut b = Bunshn::with(Places::docked(&[Code, Automations, Diff]), cx);
+        b.act(|app, window, cx| {
+            let query = app.code.query.clone();
+            query.update(cx, |q, cx| q.set_value("needle", window, cx));
+            app.auto_form_named("Nightly", window, cx);
+            let c = bunshn_client::review::Comment::new("a.rs", 1..=1, false, vec!["one".into()]);
+            app.start_comment(Diff, c, window, cx);
+            app.review.type_in_draft("why?", window, cx);
+        });
+        for (opens, home) in [
+            (Opens::Windows, None),
+            (Opens::Tabs, Some(Strip::Tabs)),
+            (Opens::Dock, Some(Strip::Dock)),
+        ] {
+            b.opens(opens);
+            for tool in [Code, Automations, Diff] {
+                b.act(|app, window, cx| app.pick_tab(tool, window, cx));
+                let at = match home.unwrap_or(Strip::Own(tool)) {
+                    Strip::Dock => b.main,
+                    strip => b.find(strip).unwrap(),
+                };
+                b.act(|app, _, cx| {
+                    assert_eq!(app.homes.get(&tool).copied().unwrap_or(app.main), at);
+                    assert_eq!(app.code.query.read(cx).value(), "needle");
+                    assert_eq!(app.auto_name(cx).unwrap(), "Nightly");
+                    let to = app.unsent.to.clone().unwrap();
+                    let said = app.review.with_draft(&to, cx);
+                    assert_eq!(said[0].text, "why?", "{opens:?}");
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_windows_follow_the_open_thread(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        b.type_in_file("mine ");
+        let (typed, front) = (b.text(), b.front());
+        b.act(|app, window, cx| {
+            app.select(id(2), window, cx);
+            assert!(app.files.stale, "its own window loads it");
+        });
+        assert_eq!(b.serve().last(), Some(&typed), "saved as it is left");
+        b.act(|app, _, _| assert_eq!(app.files.thread, Some(id(2))));
+        assert_eq!(b.there(), [Strip::Own(Files)]);
+        b.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
+        b.serve();
+        assert!(b.text().contains("t2"));
+        b.act(|app, window, cx| app.select(id(1), window, cx));
+        b.serve();
+        assert!(b.text().contains("t1"));
+        assert_eq!(b.front(), front);
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_gives_a_dot_and_opens_nothing(cx: &mut TestAppContext) {
+        for opens in [Opens::Dock, Opens::Tabs, Opens::Windows] {
+            let mut b = Bunshn::new(cx);
+            b.opens(opens);
+            b.act(|app, window, cx| {
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                let place = ShownPlace::File {
+                    path: "a.rs".into(),
+                    line: Some(2),
+                };
+                app.agent_shows(&id(1), place, cx);
+            });
+            b.serve();
+            assert_eq!((b.there(), b.dots()), (vec![], vec![Files]));
+            assert_eq!(b.front(), Some(b.main));
+            b.act(|app, window, cx| {
+                assert!(!app.settings.places.any_on_show());
+                assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+                app.pick_tab(Files, window, cx);
+            });
+            b.serve();
+            assert_eq!(b.dots(), []);
+            let line = b.editor().read_with(b.cx, |e, _| e.cursor_position().line);
+            assert_eq!(line, 1, "{opens:?}: the dot leads there");
+            b.opens(Opens::Dock);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_window_closes_its_tools(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Tabs);
+        for tool in [Diff, Activity, Session] {
+            b.act(|app, window, cx| app.pick_tab(tool, window, cx));
+        }
+        b.act_in(Strip::Tabs, |app, window, cx| {
+            app.close_panel_tab(Session, window, cx)
+        });
+        assert_eq!(b.there(), [Strip::Tabs]);
+        b.act_in(Strip::Tabs, windows_close);
+        assert_eq!(b.there(), []);
+        b.act(|app, _, _| assert!(!app.settings.places.any_on_show()));
+        // Its last tab closes the window too.
+        b.act(|app, window, cx| app.pick_tab(Diff, window, cx));
+        assert_eq!(b.there(), [Strip::Tabs]);
+        b.act_in(Strip::Tabs, |app, window, cx| {
+            app.close_panel_tab(Diff, window, cx)
+        });
+        assert_eq!(b.there(), []);
+    }
+
+    #[gpui_kit::test]
+    fn the_windows_of_last_time_are_there_at_a_start(cx: &mut TestAppContext) {
+        let mut p = Places::docked(&[Diff, Files]);
+        p.take_out(Files);
+        let mut p: Places = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        p.restore();
+        let mut b = Bunshn::with(p, cx);
+        assert_eq!(b.there(), [Strip::Own(Files)]);
+        assert_eq!(b.front(), Some(b.main), "the keyboard stays there");
+        b.act(|app, _, _| assert!(app.diff_open()));
+    }
+
+    #[gpui_kit::test]
+    fn what_is_about_the_chat_goes_to_the_main_window(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        b.act(|app, window, cx| app.pick_tab(Diff, window, cx));
+        assert_ne!(b.front(), Some(b.main));
+        b.act_in(Strip::Own(Diff), |app, window, cx| {
+            app.select(id(2), window, cx)
+        });
+        assert_eq!(b.front(), Some(b.main));
+        b.act(|app, _, _| assert_eq!(app.selected, Some(id(2))));
+        b.act(|app, window, cx| app.pick_tab(Diff, window, cx));
+        b.act_in(Strip::Own(Diff), |app, window, cx| {
+            app.run(Cmd::NewThread, window, cx)
+        });
+        assert_eq!(b.front(), Some(b.main));
+        b.act(|app, window, cx| {
+            assert!(app.draft.is_some());
+            assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_tools_go_on_while_the_main_window_is_hidden(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        b.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
+        b.serve();
+        let main = b.main;
+        b.cx.simulate_window_visibility_change(main, WindowVisibility::Hidden);
+        // A turn ends: the file is read again, drawn by its own window.
+        b.act(|app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let ev = bunshn_protocol::Event::FilesReverted {
+                thread_id: id(1),
+                paths: Vec::new(),
+            };
+            app.apply(env, crate::net::NetEvent::Event(ev), window, cx);
+        });
+        let read = |r: Request| matches!(r, Request::ReadFile { .. });
+        let asked = std::iter::from_fn(|| b.asked.try_recv().ok());
+        assert!(asked.map(|c| c.req).any(read));
+        b.write("mine ");
+        assert!(b.text().starts_with("mine "));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn the_main_windows_close_hides_it_or_quits(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        let mut b = Bunshn::with(Places::docked(&[Files, Diff]), cx);
+        b.opens(Opens::Windows);
+        let tools = b.there();
+        assert_eq!(tools.len(), 2);
+        for to_tray in [true, false] {
+            let (hidden, quit) = (Cell::new(false), Cell::new(false));
+            let app = b.app.downgrade();
+            let may = b.cx.update(|window, cx| {
+                let (hide, end) = (|| hidden.set(true), |_: &mut App| quit.set(true));
+                crate::close_main(&app, to_tray, hide, end, window, cx)
+            });
+            b.serve();
+            assert!(!may, "the window itself is never closed");
+            assert_eq!((hidden.get(), quit.get()), (to_tray, !to_tray));
+            assert_eq!(b.there(), tools);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn idle_windows_are_not_drawn(cx: &mut TestAppContext) {
+        let mut b = Bunshn::with(Places::docked(&[Files, Diff, Session]), cx);
+        b.opens(Opens::Windows);
+        b.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
+        // Back in the chat, with the cursor still in the file.
+        let _ = b.main.update(b.cx, |_, window, _| window.activate_window());
+        for _ in 0..8 {
+            b.serve();
+            b.second();
+        }
+        let drawn = || DRAWN.with(|d| d.get());
+        let before = drawn();
+        assert!(before >= 3);
+        for _ in 0..10 {
+            b.second();
+        }
+        assert_eq!(drawn(), before, "nothing changed");
+        b.act(|_, _, cx| cx.notify());
+        assert_eq!(drawn(), before + 3, "each once");
+    }
+}

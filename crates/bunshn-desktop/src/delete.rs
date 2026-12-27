@@ -168,7 +168,6 @@ impl BunshnApp {
         self.activity_subs.retain(|id, _| live(id));
         self.auto_forms.retain(|id, _| live(id));
         self.files.kept.retain(|id, _| live(id));
-        self.offers.quiet.retain(live);
         self.collapsed.retain(live);
         self.forget_gone_pads();
     }

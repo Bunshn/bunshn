@@ -2,8 +2,6 @@
 //! its own toolbar. The user sizes the dock; maximise fills the window up to
 //! the sidebar.
 
-use std::collections::HashSet;
-
 use bunshn_protocol::{ShownPlace, Thread, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
@@ -17,7 +15,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
-use crate::place::{Left, Strip};
+use crate::place::{Left, Places, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -121,21 +119,15 @@ pub(crate) fn page_tab(
         })
 }
 
-/// What agents want to show in the panel.
+/// What agents want to show in the tools. Nothing opens by itself for it.
 #[derive(Default)]
 pub(crate) struct Offers {
     /// Tabs with something that is not on show: a dot stands for it, and leads to the place.
     pub dots: Vec<(PanelTab, Option<ShownPlace>)>,
-    /// What a turn changed, to show once it has ended.
+    /// What a turn changed, to point out once it has ended.
     pub at_end: Option<ShownPlace>,
-    /// An agent opened the panel, and the user has not used it since.
-    pub by_agent: bool,
-    /// The same for the terminal drawer.
-    pub term_by_agent: bool,
-    /// The command that an agent wants to show while another terminal is in front.
+    /// The command that an agent shows, while its terminal is not in front.
     pub run: Option<u64>,
-    /// Threads in which the user closed the panel, or an agent's terminal: there both stay closed.
-    pub quiet: HashSet<ThreadId>,
 }
 
 /// Something new is behind this.
@@ -159,7 +151,7 @@ impl PanelTab {
         PanelTab::Preview,
     ];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             PanelTab::Context => "Session",
             PanelTab::Activity => "Activity",
@@ -175,7 +167,7 @@ impl PanelTab {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    pub(crate) fn glyph(self) -> &'static str {
         match self {
             PanelTab::Context => "info",
             PanelTab::Activity => "activity",
@@ -190,6 +182,26 @@ impl PanelTab {
             PanelTab::Log => "scroll-text",
         }
     }
+}
+
+/// A line of the "+" menu: `new` puts a dot on it, `out` says that the tool is in a window.
+fn menu_item(label: String, new: bool, out: bool) -> PopupMenuItem {
+    let name = label.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let pal = palette(cx);
+        let size = gpui_kit::component::Size::Size(px(crate::theme::glyph::MD));
+        let mark = icon("picture-in-picture-2").with_size(size);
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap(px(8.))
+            .child(label.clone())
+            .when(new, |d| d.child(dot(&pal)))
+            .child(div().flex_1())
+            .when(out, |d| d.child(mark.text_color(pal.primary)))
+    })
+    .accessibility_label(name)
 }
 
 impl BunshnApp {
@@ -207,8 +219,10 @@ impl BunshnApp {
     /// Show or hide the tool panel (in the chat header while it is hidden, beside maximise
     /// while it is shown).
     pub(crate) fn render_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.settings.places.dock_open();
-        let news = !open && !self.offers.dots.is_empty();
+        let places = &self.settings.places;
+        let open = places.dock_open();
+        let docked = |t: &PanelTab| places.place(*t) == Some(Strip::Dock);
+        let news = !open && self.offers.dots.iter().any(|(t, _)| docked(t));
         let button = Button::new("toggle-details")
             .icon(icon("panel-right"))
             .ghost()
@@ -236,20 +250,21 @@ impl BunshnApp {
 
     /// The open thread's agent shows the user a place. In any other thread it waits as a button
     /// in the chat.
-    pub(crate) fn agent_shows(
-        &mut self,
-        id: &ThreadId,
-        place: ShownPlace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn agent_shows(&mut self, id: &ThreadId, place: ShownPlace, cx: &mut Context<Self>) {
         if self.selected.as_ref() != Some(id) {
             return;
         }
         let tab = match &place {
             ShownPlace::File { .. } => PanelTab::Files,
             ShownPlace::Page(_) => PanelTab::Scratch,
-            ShownPlace::Run(id) => return self.offer_run(*id, cx),
+            ShownPlace::Run(id) => {
+                let front = self.term_at().is_some_and(|(_, run)| run == *id);
+                if !(self.term_open && front) {
+                    self.offers.run = Some(*id);
+                    cx.notify();
+                }
+                return;
+            }
             ShownPlace::Diff { turn_id, .. } => {
                 let turn = self.turns.iter().find(|t| t.turn_id == *turn_id);
                 match turn.filter(|t| t.has_checkpoint) {
@@ -263,7 +278,7 @@ impl BunshnApp {
                 }
             }
         };
-        self.offer_tab(tab, Some(place), window, cx);
+        self.offer_tab(tab, Some(place), cx);
     }
 
     /// Open a place that an agent shows.
@@ -290,50 +305,29 @@ impl BunshnApp {
         }
     }
 
-    /// An agent has something for the open thread in `tab`, at `place` if it is one place. It
-    /// comes to the front if the user has nothing open there and did not close the panel in this
-    /// thread; otherwise a dot says so. True when it is in front.
+    pub(crate) fn has_dot(&self, tab: PanelTab) -> bool {
+        self.offers.dots.iter().any(|(t, _)| *t == tab)
+    }
+
+    /// An agent has something for the open thread in `tab`, at `place` if it is one place. A dot
+    /// says so, on the tab or on "+": the agent opens nothing, and nothing changes in front.
     pub(crate) fn offer_tab(
         &mut self,
         tab: PanelTab,
         place: Option<ShownPlace>,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.in_sight(tab) && place.is_none() {
-            return true;
-        }
-        let s = &mut self.settings;
-        let chat = self.view == crate::View::Chat;
-        let quiet = self
-            .selected
-            .as_ref()
-            .is_none_or(|id| self.offers.quiet.contains(id));
-        let free = self.offers.by_agent || !s.places.dock_open() && !quiet;
-        if chat && free {
-            // Maximised, it would cover the chat.
-            s.panel_max &= s.places.dock_open();
-            match place {
-                Some(place) => self.go_to(place, window, cx),
-                None => self.set_panel_tab(tab, window, cx),
-            }
-            self.offers.by_agent = true;
-            return true;
-        }
-        if s.places.place(tab).is_none() {
-            s.places.add_behind(tab);
-            self.save_settings();
+            return;
         }
         match self.offers.dots.iter_mut().find(|(t, _)| *t == tab) {
             Some((_, old)) => *old = place.or(old.take()),
             None => self.offers.dots.push((tab, place)),
         }
         cx.notify();
-        false
     }
 
-    /// Another thread comes on screen. A panel or a terminal that an agent opened and nobody used
-    /// goes with the old one.
+    /// Another thread comes on screen.
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
@@ -344,9 +338,6 @@ impl BunshnApp {
             self.offers.at_end = None;
             self.diff.go_to = None;
             self.offers.run = None;
-            if std::mem::take(&mut self.offers.term_by_agent) {
-                self.term_open = false;
-            }
             // What a command wrote is asked for again when it is on show.
             self.terms.retain(|(_, run), _| *run == 0);
         }
@@ -354,19 +345,12 @@ impl BunshnApp {
         if from != to {
             self.pad_seen(cx);
             self.offers.dots.clear();
-            if std::mem::take(&mut self.offers.by_agent) {
-                self.settings.places.show_dock(false);
-                self.settings.panel_max = false;
-                self.save_settings();
-            }
         }
     }
 
     /// The user closed the panel.
     pub(crate) fn hide_panel(&mut self) {
         self.settings.places.show_dock(false);
-        self.offers.by_agent = false;
-        self.offers.quiet.extend(self.selected.clone());
     }
 
     /// "+": the tool tabs to open (checked when in the strip), the terminal and git.
@@ -376,7 +360,11 @@ impl BunshnApp {
         let git_off = off || !self.connected();
         let term = self.term_open;
         let places = self.settings.places.clone();
-        Button::new("tools-menu")
+        let dots: Vec<PanelTab> = self.offers.dots.iter().map(|(t, _)| *t).collect();
+        let term_news = self.offers.run.is_some() && !term;
+        // An open tool has the dot at its own place.
+        let news = term_news || dots.iter().any(|t| places.place(*t).is_none());
+        let button = Button::new("tools-menu")
             .icon(icon("plus"))
             .ghost()
             .disabled(off)
@@ -394,15 +382,18 @@ impl BunshnApp {
                     if t == PanelTab::Preview {
                         continue;
                     }
-                    let label = match (t, hint(Cmd::ToggleDiff, cx)) {
-                        (PanelTab::Diff, Some(k)) => format!("Diff  {k}"),
-                        _ => t.label().to_owned(),
+                    let key = (t == PanelTab::Diff).then(|| hint(Cmd::ToggleDiff, cx));
+                    let label = match key.flatten() {
+                        Some(k) => format!("{}  {k}", t.label()),
+                        None => t.label().to_owned(),
                     };
                     let app = app.clone();
+                    let out = places.place(t).is_some_and(|s| s != Strip::Dock);
+                    let new = dots.contains(&t);
                     menu = menu.item(
-                        PopupMenuItem::new(label)
+                        menu_item(label, new, out)
                             .icon(icon(t.glyph()))
-                            .checked(places.is_open(t))
+                            .checked(places.is_open(t) && !out)
                             .on_click(move |_, window, cx| {
                                 app.update(cx, |a, cx| a.pick_tab(t, window, cx));
                             }),
@@ -411,10 +402,14 @@ impl BunshnApp {
                 let menu = menu
                     .separator()
                     .item(
-                        PopupMenuItem::new(format!(
-                            "Terminal  {}",
-                            hint(Cmd::ToggleTerminal, cx).unwrap_or_default()
-                        ))
+                        menu_item(
+                            format!(
+                                "Terminal  {}",
+                                hint(Cmd::ToggleTerminal, cx).unwrap_or_default()
+                            ),
+                            term_news,
+                            false,
+                        )
                         .icon(icon("terminal"))
                         .checked(term)
                         .on_click(on(|a, w, cx| a.toggle_terminal(w, cx))),
@@ -430,30 +425,40 @@ impl BunshnApp {
                     cx,
                     move |m, _, cx| BunshnApp::git_menu(git.clone(), m, cx),
                 )
-            })
+            });
+        let dot = news.then(|| dot(&palette(cx)).absolute().top(px(3.)).right(px(3.)));
+        div()
+            .relative()
+            .child(button)
+            .children(dot)
             .into_any_element()
     }
 
-    /// Bring `tab` to the front, opening it if it is closed, and loading what the tab needs.
+    /// The user wants `tab`: bring it to the front, opening it if it is closed, and load what it
+    /// needs.
     pub(crate) fn set_panel_tab(
         &mut self,
         tab: PanelTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.offers.by_agent = false;
         self.offers.dots.retain(|(t, _)| *t != tab);
         self.settings.places.open(tab);
+        if !self.at_home(tab, window, cx) {
+            self.raise_tool(tab, cx);
+        }
         match tab {
             PanelTab::Diff => {
-                self.sync_turn_sel(window, cx);
+                self.in_tool(tab, window, cx, |app, window, cx| {
+                    app.sync_turn_sel(window, cx)
+                });
                 self.refresh_diff(cx);
             }
-            PanelTab::Files => self.files_sync(window, cx),
+            PanelTab::Files => self.in_tool(tab, window, cx, Self::files_sync),
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity => self.activity_sync(cx),
-            PanelTab::Scratch => self.pad_show(window, cx),
+            PanelTab::Scratch => self.in_tool(tab, window, cx, Self::pad_show),
             PanelTab::Automations
             | PanelTab::Preview
             | PanelTab::Thread
@@ -503,7 +508,7 @@ impl BunshnApp {
     }
 
     /// The tool to draw in front of `strip`: one with nothing to show gives way.
-    fn front_tool(&self, strip: Strip) -> PanelTab {
+    pub(crate) fn front_tool(&self, strip: Strip) -> PanelTab {
         // Show the Preview tab while it has content.
         match self.settings.places.front(strip) {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
@@ -527,7 +532,7 @@ impl BunshnApp {
     }
 
     /// The tabs of `strip`, with `tab` in front.
-    fn render_tabs(
+    pub(crate) fn render_tabs(
         &self,
         strip: Strip,
         tab: PanelTab,
@@ -614,9 +619,7 @@ impl BunshnApp {
                         )
                     })
                     .when(!named, |d| d.tooltip(tip(name.to_string())))
-                    .when(self.offers.dots.iter().any(|(tab, _)| *tab == t), |d| {
-                        d.child(dot(&pal))
-                    })
+                    .when(self.has_dot(t), |d| d.child(dot(&pal)))
                     // Only the selected tab carries a close button; middle-click closes any tab.
                     .when(on, |d| d.child(close))
                     .on_mouse_down(
@@ -629,7 +632,7 @@ impl BunshnApp {
     }
 
     /// What `tab` shows, `width` px wide.
-    fn render_tab_body(
+    pub(crate) fn render_tab_body(
         &self,
         tab: PanelTab,
         thread: Option<&Thread>,
@@ -668,7 +671,10 @@ impl BunshnApp {
                     .id("panel-body")
                     .size_full()
                     .overflow_y_scroll()
-                    .track_scroll(&self.limits.scroll)
+                    .track_scroll(match tab {
+                        PanelTab::Activity => &self.activity_scroll,
+                        _ => &self.limits.scroll,
+                    })
                     .child(if tab == PanelTab::Context {
                         self.render_context(t, width, cx)
                     } else {
@@ -734,6 +740,9 @@ impl BunshnApp {
                             .items_center()
                             .gap_1()
                             .h_full()
+                            .when(Places::can_leave(tab) && has_tabs, |d| {
+                                d.child(self.render_move_button(Strip::Dock, cx))
+                            })
                             .when(has_tabs, |d| {
                                 d.child(
                                     Button::new("max-panel")
@@ -769,7 +778,6 @@ impl BunshnApp {
                         MouseButton::Left,
                         crate::click_focus(|app| &app.panel_focus, cx),
                     )
-                    .capture_any_mouse_down(cx.listener(|app, _, _, _| app.offers.by_agent = false))
                     .child(body),
             )
             .into_any_element()
@@ -784,7 +792,6 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use crate::drawn;
-    use crate::place::Strip;
     use crate::settings::PanelTab;
     use crate::timeline::{Item, ToolItem};
 
@@ -806,7 +813,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn what_a_turn_changed_is_shown_once_it_has_ended(cx: &mut TestAppContext) {
+    fn what_a_turn_changed_gets_a_dot_once_it_has_ended(cx: &mut TestAppContext) {
         let (app, cx) = drawn::app(cx);
         let (cmds, asked) = async_channel::unbounded();
         let [here, other] = ["t1", "t2"].map(|id| ThreadId(id.into()));
@@ -825,7 +832,7 @@ mod tests {
             truncated: false,
             hunks: Vec::new(),
         };
-        // The thread has these turns now. Gives the tab on show and the file it is at.
+        // The thread has these turns now. Gives the tabs with a dot.
         let now = |turns: &[TurnInfo], cx: &mut VisualTestContext| {
             app.update_in(cx, |app, window, cx| app.fetch_turns(window, cx));
             while let Ok(cmd) = asked.try_recv() {
@@ -838,9 +845,12 @@ mod tests {
                 cx.run_until_parked();
             }
             app.read_with(cx, |app, _| {
-                let p = &app.settings.places;
-                p.dock_open()
-                    .then(|| (p.front(Strip::Dock), app.diff.selected))
+                assert!(
+                    !app.settings.places.any_on_show(),
+                    "nothing opens by itself"
+                );
+                let dots = app.offers.dots.iter().map(|(t, _)| *t);
+                dots.collect::<Vec<_>>()
             })
         };
         let show = |n: u32, cx: &mut VisualTestContext| {
@@ -848,26 +858,24 @@ mod tests {
                 turn_id: TurnId(format!("turn {n}")),
                 path: Some("b.rs".into()),
             };
-            app.update_in(cx, |app, window, cx| {
-                app.agent_shows(&here, place, window, cx)
-            });
+            app.update(cx, |app, cx| app.agent_shows(&here, place, cx));
         };
         // A turn that changed nothing has nothing to show.
         now(&[turn(1, None)], cx);
         show(1, cx);
-        assert_eq!(now(&[turn(1, None)], cx), None);
-        assert_eq!(now(&[turn(1, Some(0))], cx), None);
+        assert_eq!(now(&[turn(1, None)], cx), []);
+        assert_eq!(now(&[turn(1, Some(0))], cx), []);
         // The call may be here before the window knows of the turn.
         show(2, cx);
-        assert_eq!(now(&[turn(1, Some(0)), turn(2, None)], cx), None);
+        assert_eq!(now(&[turn(1, Some(0)), turn(2, None)], cx), []);
         let done = [turn(1, Some(0)), turn(2, Some(2))];
-        assert_eq!(now(&done, cx), Some((PanelTab::Diff, 1)));
+        assert_eq!(now(&done, cx), [PanelTab::Diff]);
         // It does not wait for a user who went elsewhere meanwhile.
         show(3, cx);
         for id in [other, here.clone()] {
             app.update_in(cx, |app, window, cx| app.select(id, window, cx));
         }
-        assert_eq!(now(&[turn(3, Some(2))], cx), None);
+        assert_eq!(now(&[turn(3, Some(2))], cx), []);
     }
 
     #[gpui_kit::test]

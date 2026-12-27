@@ -197,6 +197,13 @@ fn band(half: Half, pal: &Palette) -> Hsla {
     }
 }
 
+fn own_box(typed: SharedString, window: &mut Window, cx: &mut App) -> Entity<TextareaState> {
+    cx.new(|cx| {
+        let state = TextareaState::new(window, cx);
+        state.auto_grow(2, 16).default_value(typed)
+    })
+}
+
 impl BunshnApp {
     pub(crate) fn put_merges(&mut self, env_id: &str, merges: Vec<OpenMerge>) {
         let envs = &self.project_env;
@@ -311,11 +318,13 @@ impl BunshnApp {
             app.conflicts.busy = false;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    let to = MessageTo::Thread(id.clone());
-                    app.add_typed(&to, &text, &files, window, cx);
-                    if app.selected.as_ref() == Some(&id) {
-                        app.input.update(cx, |i, cx| i.focus(window, cx));
-                    }
+                    app.in_main(window, cx, move |app, window, cx| {
+                        let to = MessageTo::Thread(id.clone());
+                        app.add_typed(&to, &text, &files, window, cx);
+                        if app.selected.as_ref() == Some(&id) {
+                            app.input.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                    });
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),
@@ -851,10 +860,7 @@ impl BunshnApp {
         let (path, ours, theirs) = (file.path.clone(), ours.clone(), theirs.clone());
         let both = format!("{ours}{theirs}").replace("\r\n", "\n");
         let both = both.strip_suffix('\n').unwrap_or(&both).to_owned();
-        let text = cx.new(|cx| {
-            let state = TextareaState::new(window, cx);
-            state.auto_grow(2, 16).default_value(both)
-        });
+        let text = own_box(both.into(), window, cx);
         text.update(cx, |t, cx| t.focus(window, cx));
         self.conflicts.own = Some(Own {
             path,
@@ -873,6 +879,14 @@ impl BunshnApp {
             });
         }
         cx.notify();
+    }
+
+    /// The box for the user's own text is drawn in `window` from now on.
+    pub(crate) fn own_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(own) = &mut self.conflicts.own {
+            let typed = own.text.read(cx).value();
+            own.text = own_box(typed, window, cx);
+        }
     }
 
     /// The shown file while it has places left.

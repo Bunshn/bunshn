@@ -25,12 +25,14 @@ use crate::settings::{PanelTab, ScratchView};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 use crate::timeline::Item;
-use crate::{BunshnApp, PANEL_LABELS};
+use crate::{BunshnApp, PANEL_LABELS, net::Reply};
 
 #[derive(Default)]
 pub(crate) struct Pads {
     /// By the thread at the top of the tree that shares the pages.
     all: HashMap<ThreadId, Pad>,
+    /// The page on show may be newer than its drawing. The window that has the tool draws it.
+    pub(crate) stale: bool,
     /// Draws the page again once typing pauses.
     redraw: Option<Task<()>>,
 }
@@ -282,7 +284,7 @@ impl BunshnApp {
         let req = Request::GetScratch {
             thread_id: top.clone(),
         };
-        self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
+        self.request_for(&env, req, window, cx, move |app, reply, window, cx| {
             // Without a reply the connection dropped, and it is asked again at the next.
             let Some(Ok(Response::Scratch(pages))) = reply else {
                 if reply.is_some()
@@ -308,6 +310,22 @@ impl BunshnApp {
             }
             app.pad_show(window, cx);
             cx.notify();
+        });
+    }
+
+    /// Like `request_to`: the answer goes on in the window that has the editors.
+    fn request_for(
+        &self,
+        env: &str,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.request_to(env, req, window, cx, |app, reply, window, cx| {
+            app.in_tool(PanelTab::Scratch, window, cx, |app, window, cx| {
+                done(app, reply, window, cx)
+            })
         });
     }
 
@@ -355,8 +373,8 @@ impl BunshnApp {
         if self.selected.as_ref().map(|id| self.top_of(id)).as_ref() != Some(top) {
             return;
         }
-        if news && self.offer_tab(PanelTab::Scratch, None, window, cx) && self.offers.by_agent {
-            self.scratch_turn(id);
+        if news {
+            self.offer_tab(PanelTab::Scratch, None, cx);
         }
         self.pad_show(window, cx);
         cx.notify();
@@ -403,7 +421,7 @@ impl BunshnApp {
             self.pad_page(&top, page, answer, window, cx);
         }
         for (env, top, id, req) in self.unsaved_pads() {
-            self.request_to(
+            self.request_for(
                 &env,
                 req,
                 window,
@@ -442,7 +460,12 @@ impl BunshnApp {
 
     /// Make what the shown page needs on screen: its editor, its drawing or both.
     pub(crate) fn pad_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pad_on_show() {
+        let on = self.pad_on_show();
+        self.pads.stale = !on || !self.at_home(PanelTab::Scratch, window, cx);
+        if self.pads.stale {
+            if on {
+                cx.notify();
+            }
             return;
         }
         let view = self.settings.scratch_view;
@@ -484,6 +507,27 @@ impl BunshnApp {
             });
         }
         self.pad_draw(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pad_editor(&self) -> Option<Entity<EditorState>> {
+        self.pad()?.sheet()?.editor.clone()
+    }
+
+    /// The editors are drawn in `window` from now on. Each is made when its page is shown, from
+    /// the text that the page has here.
+    pub(crate) fn pad_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sheet = self.pad().and_then(Pad::sheet);
+        let old = sheet.and_then(|s| s.editor.clone());
+        let picked = old.map(|e| e.read(cx).selected_range());
+        for s in self.pads.all.values_mut().flat_map(|p| &mut p.sheets) {
+            s.editor = None;
+        }
+        self.pad_show(window, cx);
+        let new = self.pad().and_then(Pad::sheet);
+        if let Some((e, picked)) = new.and_then(|s| s.editor.clone()).zip(picked) {
+            e.update(cx, |e, cx| e.set_selected_range(picked, cx));
+        }
     }
 
     fn pad_typed(&mut self, top: &ThreadId, id: i64, now: SharedString, cx: &mut Context<Self>) {
@@ -1233,7 +1277,7 @@ mod tests {
         pads.agent(1, "# Plan for today");
         pads.act(|app, window, cx| {
             let place = ShownPlace::Page(2);
-            app.agent_shows(&ThreadId("t0".into()), place, window, cx);
+            app.agent_shows(&ThreadId("t0".into()), place, cx);
             assert_eq!(app.pad().and_then(Pad::sheet).unwrap().id(), 1);
             app.close_panel_tab(PanelTab::Files, window, cx);
         });
@@ -1248,32 +1292,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_agents_page_opens_only_where_nothing_is_in_the_way(cx: &mut TestAppContext) {
+    fn an_agents_page_gets_a_dot_and_does_not_open(cx: &mut TestAppContext) {
         let mut pads = Pads::new(cx, "# Plan");
         let scratch = PanelTab::Scratch;
-        // The panel is closed: it opens on the page, whose new words are pointed out.
-        assert_eq!(pads.panel(), (None, vec![]));
         pads.agent(1, "# Plan for today");
-        assert_eq!(pads.panel(), (Some(scratch), vec![]));
+        assert_eq!(pads.panel(), (None, vec![scratch]));
         assert!(pads.sheet(|s, _| s.news.is_some()));
-        // A new page comes to the front, as the user has not touched the panel.
-        pads.agent(2, "# Two");
-        assert_eq!(pads.sheet(|s, _| s.id()), 2);
-        // It closes with the thread, and is not in the way in the next.
+        // Another tree has other pages. Back, the dot is there again.
         pads.act(|app, window, cx| app.select(ThreadId("t2".into()), window, cx));
-        pads.agent(1, "# Plan for tomorrow");
         assert_eq!(pads.panel(), (None, vec![]));
-        // Back, a dot says that there is something new. The user opens it, and stays on a page.
         pads.act(|app, window, cx| app.select(ThreadId("t1".into()), window, cx));
         assert_eq!(pads.panel(), (None, vec![scratch]));
+        // The user opens it, and stays on a page.
         pads.act(|app, window, cx| app.open_scratch(1, window, cx));
-        pads.agent(2, "# Two and more");
+        assert_eq!(pads.panel(), (Some(scratch), vec![]));
+        pads.agent(2, "# Two");
         assert_eq!(pads.sheet(|s, _| s.id()), 1);
         // A page that the agent shows waits behind a dot, which leads to it.
         let here = |pads: &mut Pads| (pads.sheet(|s, _| s.id()), pads.panel().1);
-        pads.act(|app, window, cx| {
+        pads.act(|app, _, cx| {
             let place = ShownPlace::Page(2);
-            app.agent_shows(&ThreadId("t1".into()), place, window, cx)
+            app.agent_shows(&ThreadId("t1".into()), place, cx)
         });
         assert_eq!(here(&mut pads), (1, vec![scratch]));
         pads.act(|app, window, cx| app.pick_tab(scratch, window, cx));

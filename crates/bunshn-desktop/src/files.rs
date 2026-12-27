@@ -111,11 +111,22 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
     out
 }
 
+fn put_diags(e: &mut EditorState, diags: &[LspDiagnostic], cx: &mut Context<EditorState>) {
+    if let Some(set) = e.diagnostics_mut() {
+        set.clear();
+        for d in diags {
+            set.push(to_editor(d));
+        }
+    }
+    e.refresh(cx);
+}
+
 use crate::BunshnApp;
 use crate::diagram::Kind;
 use crate::edits::put_text;
 use crate::image_gallery::label_pictures;
 use crate::linked_image;
+use crate::net::Reply;
 use crate::open_in::Place;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
@@ -414,6 +425,11 @@ impl BunshnApp {
         if !self.settings.places.on_show(PanelTab::Files) {
             return;
         }
+        if !self.at_home(PanelTab::Files, window, cx) {
+            // The editors are the window's that has the tool: it goes on when it is drawn.
+            self.files.stale = true;
+            return cx.notify();
+        }
         if self.files.thread != self.selected {
             self.put_files_away(window, cx);
             let old = std::mem::take(&mut self.files);
@@ -450,14 +466,41 @@ impl BunshnApp {
 
     /// Reload what changed on disk in the Files or Code tab, if it is on screen.
     pub(crate) fn reload_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != crate::View::Chat {
-            return;
-        }
-        if self.files.stale {
+        if self.files.stale && self.in_sight(PanelTab::Files) {
             self.files_sync(window, cx);
         }
-        if self.code.stale {
+        if self.code.stale && self.in_sight(PanelTab::Code) {
             self.code_sync(cx);
+        }
+    }
+
+    /// The editors are drawn in `window` from now on, with what is typed in them.
+    pub(crate) fn files_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.own_house(window, cx);
+        let Some(id) = self.files.thread.clone() else {
+            return;
+        };
+        for ix in 0..self.files.views.len() {
+            let v = &mut self.files.views[ix];
+            let Some(old) = v.editor.take() else { continue };
+            let key = (id.clone(), v.path.clone());
+            let (text, picked, scroll) = {
+                let e = old.read(cx);
+                (e.value(), e.selected_range(), e.scroll_offset())
+            };
+            // The line it was opened at is behind it: the cursor may have moved since.
+            let goto = v.goto.take();
+            self.file_text(&key, text.into(), window, cx);
+            let v = &mut self.files.views[ix];
+            v.goto = goto;
+            if let Some(e) = v.editor.clone() {
+                e.update(cx, |e, cx| {
+                    e.set_selected_range(picked, cx);
+                    e.set_scroll_offset(scroll, cx);
+                    put_diags(e, &v.diags, cx);
+                });
+            }
+            self.edit_marks(&key, cx);
         }
     }
 
@@ -598,7 +641,7 @@ impl BunshnApp {
             thread_id: key.0.clone(),
             path: key.1.clone(),
         };
-        self.request_in(req, window, cx, move |app, reply, window, cx| {
+        self.request_in_files(req, window, cx, move |app, reply, window, cx| {
             match reply {
                 Some(Ok(Response::File(f))) => app.file_read(&key, f, window, cx),
                 Some(Err(e)) => {
@@ -618,6 +661,21 @@ impl BunshnApp {
                 _ => {}
             }
             cx.notify();
+        });
+    }
+
+    /// Like `request_in`: the answer goes on in the window that has the editors.
+    pub(crate) fn request_in_files(
+        &self,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.request_in(req, window, cx, |app, reply, window, cx| {
+            app.in_tool(PanelTab::Files, window, cx, |app, window, cx| {
+                done(app, reply, window, cx)
+            })
         });
     }
 
@@ -691,8 +749,8 @@ impl BunshnApp {
             .cmds
             .clone();
         let wrap = self.settings.wrap_code;
-        // The user may be typing while an agent shows a file, or a comment on this one.
-        let focus = !self.offers.by_agent && !self.review.writing();
+        // The user may be typing a comment on this file.
+        let focus = !self.review.writing();
         let Some(v) = self.viewing(id, path) else {
             return;
         };
@@ -847,15 +905,7 @@ impl BunshnApp {
                 Some(Ok(Response::Diagnostics { diagnostics, .. })) => {
                     v.lsp_note = None;
                     if let Some(e) = &v.editor {
-                        e.update(cx, |s, cx| {
-                            if let Some(set) = s.diagnostics_mut() {
-                                set.clear();
-                                for d in &diagnostics {
-                                    set.push(to_editor(d));
-                                }
-                            }
-                            s.refresh(cx);
-                        });
+                        e.update(cx, |s, cx| put_diags(s, &diagnostics, cx));
                     }
                     v.hover_diags.borrow_mut().clone_from(&diagnostics);
                     v.diags = diagnostics;
@@ -944,6 +994,23 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.set_panel_tab(PanelTab::Files, window, cx);
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            app.show_file_at(path, line, column, window, cx)
+        });
+    }
+
+    fn show_file_at(
+        &mut self,
+        path: String,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Its window has not been drawn since another thread was opened.
+        if self.files.thread != self.selected {
+            self.files_sync(window, cx);
+        }
         let folders = self.thread_folders();
         let (mut dir, rest) = match in_folder(&folders, &path) {
             Some((folder, rest)) => (folder.to_owned(), rest),
@@ -1041,7 +1108,7 @@ impl BunshnApp {
             false,
             code.map(str::to_owned).collect(),
         );
-        self.start_comment(c, window, cx);
+        self.start_comment(PanelTab::Files, c, window, cx);
     }
 
     fn files_toggle_source(&mut self, cx: &mut Context<Self>) {
@@ -1113,7 +1180,7 @@ impl BunshnApp {
                     .min_h_0()
                     .child(self.render_tree_and_file(tree, cx)),
             )
-            .children(self.render_comment_dock(&pal, cx))
+            .children(self.render_comment_dock(PanelTab::Files, &pal, cx))
             .into_any_element()
     }
 
@@ -1844,7 +1911,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_agent_shows_a_line_and_takes_nothing_from_the_user(cx: &mut gpui_kit::TestAppContext) {
+    fn a_line_that_an_agent_shows_waits_behind_a_dot(cx: &mut gpui_kit::TestAppContext) {
         let (app, cx) = crate::drawn::app(cx);
         let (cmds, asked) = async_channel::unbounded();
         app.update_in(cx, |app, window, cx| {
@@ -1877,13 +1944,13 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
         };
         let show = |thread: usize, path: &str, line, cx: &mut gpui_kit::VisualTestContext| {
-            app.update_in(cx, |app, window, cx| {
+            app.update(cx, |app, cx| {
                 let id = app.threads[thread].id.clone();
                 let place = ShownPlace::File {
                     path: path.into(),
                     line: Some(line),
                 };
-                app.agent_shows(&id, place, window, cx);
+                app.agent_shows(&id, place, cx);
             });
         };
         // The line on show, whether the message box still has the keyboard, and the dots.
@@ -1910,34 +1977,34 @@ mod tests {
         show(1, "src/a.rs", 150, cx);
         serve(200, cx);
         assert_eq!(seen(cx), (String::new(), true, 0));
+        // Nothing opens, and the user types on.
         show(0, "src/a.rs", 150, cx);
         serve(200, cx);
-        assert_eq!(seen(cx), ("src/a.rs:150".into(), true, 0));
-        // The turn ends, and the file is read again: the line stays where it is.
-        app.update_in(cx, |app, window, cx| app.files_refresh(window, cx));
-        serve(200, cx);
-        assert_eq!(seen(cx), ("src/a.rs:150".into(), true, 0));
-        // A line that the file did not have before, and one that is asked for twice.
-        show(0, "src/a.rs", 250, cx);
-        serve(300, cx);
-        assert_eq!(seen(cx), ("src/a.rs:250".into(), true, 0));
-        show(0, "src/a.rs", 100, cx);
-        show(0, "src/a.rs", 100, cx);
-        serve(300, cx);
-        assert_eq!(seen(cx), ("src/a.rs:100".into(), true, 0));
-        // The user reads the file: the next one waits behind a dot, which leads to it.
-        app.update(cx, |app, _| app.offers.by_agent = false);
-        show(0, "src/b.rs", 200, cx);
-        serve(300, cx);
-        assert_eq!(seen(cx), ("src/a.rs:100".into(), true, 1));
+        assert_eq!(seen(cx), (String::new(), true, 1));
         let pick = |cx: &mut gpui_kit::VisualTestContext| {
             app.update_in(cx, |app, window, cx| {
                 app.pick_tab(PanelTab::Files, window, cx)
             });
             serve(300, cx);
         };
+        app.update(cx, |app, _| app.settings.panel_max = false);
         pick(cx);
-        assert_eq!(seen(cx), ("src/b.rs:200".into(), false, 0));
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), false, 0));
+        // The turn ends, and the file is read again: the line stays where it is.
+        app.update_in(cx, |app, window, cx| app.files_refresh(window, cx));
+        serve(200, cx);
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), false, 0));
+        // A line that the file did not have before, and one that is asked for twice.
+        show(0, "src/a.rs", 250, cx);
+        pick(cx);
+        assert_eq!(seen(cx), ("src/a.rs:250".into(), false, 0));
+        app.update_in(cx, |app, window, cx| {
+            for _ in 0..2 {
+                app.open_file_at("src/a.rs".into(), 99, 0, window, cx);
+            }
+        });
+        serve(300, cx);
+        assert_eq!(seen(cx), ("src/a.rs:100".into(), false, 0));
         // A line that is not there leads to the end.
         show(0, "src/b.rs", 5000, cx);
         pick(cx);

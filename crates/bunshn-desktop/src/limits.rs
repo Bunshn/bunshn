@@ -48,6 +48,7 @@ pub struct Limits {
     pub front: bool,
     /// The card to bring into view, for a moment: the cards above it are still being filled.
     reveal: Cell<Option<(&'static str, Instant)>>,
+    /// Of the Session tool.
     pub scroll: ScrollHandle,
 }
 

@@ -17,6 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
+use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon};
 
 const UNLOAD_AFTER: Duration = Duration::from_secs(300);
@@ -207,7 +208,7 @@ impl BunshnApp {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let go = this.update_in(cx, |app, window, cx| {
+                let go = this.update_at(cx, |app, window, cx| {
                     cx.notify();
                     let Phase::Recording { since, rec } = &app.dictation.phase else {
                         return false;
@@ -248,7 +249,7 @@ impl BunshnApp {
             })
             .await
             .unwrap_or_else(|| Err("transcription failed".into()));
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 app.dictation.last_used = Some(Instant::now());
                 match out {
@@ -288,7 +289,7 @@ impl BunshnApp {
         let heard = text.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 match reply {
                     Some(Ok(Response::Text(t))) if !t.trim().is_empty() => {

@@ -361,6 +361,10 @@ denies.
 Open tabs from the "+" menu in the panel header. The selected tab has a ×; middle-click closes
 any tab. The maximise button lets the panel take the chat's place.
 
+The button beside it (Ctrl+Shift+P) gives the tool a window of its own, and in that window brings it
+back. To have tools always open in windows, set **Settings > Appearance > Tools open in**. Closing a
+window closes its tools; "+" opens them again. Sub-thread and Preview stay in the panel.
+
 | Tab | Shows |
 |---|---|
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
@@ -382,9 +386,8 @@ scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs)
 
 - **Ask for it:** "show me where that happens".
 - The chat has a button for each place, so you can go back to it.
-- **It opens by itself** while the panel is closed, and never takes the keyboard from you. If you
-  have a tab open, or closed the panel in this thread, you see a dot instead, which leads to the
-  place.
+- **Nothing opens by itself.** A dot on the tool's tab, or on "+" while the tool is closed, leads to
+  the place.
 
 ### Scratchpad
 
@@ -399,8 +402,7 @@ of the project. A thread shares its scratchpad with all its sub-threads.
 - **Drawings** are Mermaid, in a code block that starts with three backticks and `mermaid`.
 - **What is new:** a page an agent changed has its logo on the tab, and the new words are
   highlighted until you type, turn the page or send a message.
-- **It opens by itself** when an agent writes on it while the panel is closed. If you have another
-  tab open, or closed the panel in this thread, you see a dot instead.
+- **A dot** on its tab or on "+" says that an agent wrote on it.
 
 The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
 file, or press **Save as note** for a short one.
@@ -655,6 +657,7 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+B | Toggle sidebar |
 | Ctrl+Shift+D | Toggle tool panel |
 | Ctrl+Shift+G | Toggle Diff tab |
+| Ctrl+Shift+P | Move the tool in front to its own window, or back |
 | Ctrl+J, Ctrl+` | Toggle terminal |
 | Ctrl+Shift+Space | Dictate (Windows and Linux) |
 | Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |

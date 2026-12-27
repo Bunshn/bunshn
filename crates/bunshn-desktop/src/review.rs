@@ -17,6 +17,7 @@ use crate::BunshnApp;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette};
+use crate::windows::KeepWindow as _;
 
 #[derive(Default)]
 pub(crate) struct Review {
@@ -33,6 +34,9 @@ struct Draft {
     /// The chip that is being changed, as it was.
     was: Option<Comment>,
     input: Entity<TextareaState>,
+    /// It is written under this tool: Diff, Files, or a sub-thread's chat.
+    tool: PanelTab,
+    window: AnyWindowHandle,
 }
 
 impl Draft {
@@ -106,6 +110,12 @@ impl Review {
         self.of(to).iter().any(|c| on(c, path, l))
     }
 
+    #[cfg(test)]
+    pub fn type_in_draft(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let input = &self.draft.as_ref().expect("no comment").input;
+        input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
+    }
+
     /// Whether a comment is being written.
     pub fn writing(&self) -> bool {
         self.draft.is_some()
@@ -121,6 +131,27 @@ impl Review {
 fn place(c: &Comment) -> String {
     let name = c.path.rsplit('/').next().unwrap_or(&c.path);
     format!("{name}:{}", c.lines())
+}
+
+fn comment_box(
+    typed: SharedString,
+    window: &mut Window,
+    cx: &mut Context<BunshnApp>,
+) -> Entity<TextareaState> {
+    let input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(2, 8)
+            .placeholder("Comment")
+            .submit_on_enter(true)
+            .default_value(typed)
+    });
+    cx.subscribe_at(&input, window, |app, _, ev: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { shift: false, .. } = ev {
+            app.add_comment(window, cx);
+        }
+    })
+    .detach();
+    input
 }
 
 /// A message of the user: what was typed, and under it the comments that came with it. `draw`
@@ -156,12 +187,13 @@ impl BunshnApp {
     /// Open an empty comment on some lines, for the next message of the open thread.
     pub(crate) fn start_comment(
         &mut self,
+        tool: PanelTab,
         c: Comment,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(to) = self.unsent.to.clone() {
-            self.write_comment(to, c, None, window, cx);
+            self.write_comment(to, tool, c, None, window, cx);
         }
     }
 
@@ -173,32 +205,51 @@ impl BunshnApp {
                 d.input.update(cx, |i, cx| i.focus(window, cx));
                 cx.notify();
             }
-            None => self.start_comment(c, window, cx),
+            None => self.start_comment(PanelTab::Diff, c, window, cx),
+        }
+    }
+
+    /// Before `tool` is drawn in `window`: a comment written under it has its box there. One
+    /// whose tool is out of sight goes on under this one.
+    pub(crate) fn comment_house(
+        &mut self,
+        tool: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here = window.window_handle();
+        let Some(d) = &self.review.draft else { return };
+        let its = matches!(tool, PanelTab::Diff | PanelTab::Files)
+            && self.unsent.to.as_ref() == Some(&d.to)
+            && (d.tool == tool || !self.in_sight(d.tool));
+        if !its || (d.tool, d.window) == (tool, here) {
+            return;
+        }
+        let moved = d.window != here;
+        let old = d.input.read(cx);
+        let (typed, picked) = (old.value(), old.selected_range());
+        let input = moved.then(|| {
+            let input = comment_box(typed, window, cx);
+            input.update(cx, |i, cx| i.set_selected_range(picked, cx));
+            input
+        });
+        if let Some(d) = &mut self.review.draft {
+            (d.tool, d.window) = (tool, here);
+            d.input = input.unwrap_or_else(|| d.input.clone());
         }
     }
 
     fn write_comment(
         &mut self,
         to: MessageTo,
+        tool: PanelTab,
         comment: Comment,
         was: Option<Comment>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.keep_comment(cx);
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 8)
-                .placeholder("Comment")
-                .submit_on_enter(true)
-                .default_value(comment.text.clone())
-        });
-        cx.subscribe_in(&input, window, |app, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                app.add_comment(window, cx);
-            }
-        })
-        .detach();
+        let input = comment_box(comment.text.clone().into(), window, cx);
         input.update(cx, |i, cx| {
             let end = comment.text.len();
             i.set_selected_range(end..end, cx);
@@ -209,6 +260,8 @@ impl BunshnApp {
             comment,
             was,
             input,
+            tool,
+            window: window.window_handle(),
         });
         cx.notify();
     }
@@ -230,7 +283,11 @@ impl BunshnApp {
 
     fn leave_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.review.draft = None;
-        self.input.update(cx, |i, cx| i.focus(window, cx));
+        if self.in_main_window(window) {
+            self.input.update(cx, |i, cx| i.focus(window, cx));
+        } else {
+            window.blur(cx);
+        }
         cx.notify();
     }
 
@@ -242,18 +299,25 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One for a sub-thread is written in its chat.
+        let mut tool = PanelTab::Thread;
         if self.unsent.to.as_ref() == Some(to) {
             let in_diff = self.diff_open() && self.diff.files.iter().any(|f| f.path == c.path);
             if in_diff || c.old {
-                if !in_diff {
-                    self.set_panel_tab(PanelTab::Diff, window, cx);
+                tool = PanelTab::Diff;
+                if !in_diff || !self.at_home(tool, window, cx) {
+                    self.set_panel_tab(tool, window, cx);
                 }
                 self.diff.reveal(&c, self.settings.diff_split);
             } else {
+                tool = PanelTab::Files;
                 self.open_file_at(c.path.clone(), c.first - 1, 0, window, cx);
             }
         }
-        self.write_comment(to.clone(), c.clone(), Some(c), window, cx);
+        let to = to.clone();
+        self.in_tool(tool, window, cx, move |app, window, cx| {
+            app.write_comment(to, tool, c.clone(), Some(c), window, cx)
+        });
     }
 
     /// The comments that go with the next message: click to change one, x to remove it.
@@ -360,8 +424,14 @@ impl BunshnApp {
         )
     }
 
-    /// The same, under the diff or the file.
-    pub(crate) fn render_comment_dock(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+    /// The same, under the diff or the file: `tool`.
+    pub(crate) fn render_comment_dock(
+        &self,
+        tool: PanelTab,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        self.review.draft.as_ref().filter(|d| d.tool == tool)?;
         let to = self.unsent.to.as_ref()?;
         let editor = self.render_comment_editor(to, cx)?;
         let dock = editor.flex_none().px_4().py_2();

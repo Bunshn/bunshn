@@ -64,6 +64,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Hides one window (mac.rs); already in the lock file through gpui.
+raw-window-handle = "0.6"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Window zoom (`zoom.rs`): the patched GPUI Linux backend (vendor/README.md).
 gpui-pre-linux = "=0.3.15"

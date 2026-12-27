@@ -332,11 +332,13 @@ impl BunshnApp {
             app.fixing = None;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    let here = app.selected.as_ref() == Some(&thread_id);
-                    app.add_typed(&MessageTo::Thread(thread_id), &text, &files, window, cx);
-                    if here {
-                        app.input.update(cx, |i, cx| i.focus(window, cx));
-                    }
+                    app.in_main(window, cx, move |app, window, cx| {
+                        let here = app.selected.as_ref() == Some(&thread_id);
+                        app.add_typed(&MessageTo::Thread(thread_id), &text, &files, window, cx);
+                        if here {
+                            app.input.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                    });
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),

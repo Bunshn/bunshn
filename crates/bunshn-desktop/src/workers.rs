@@ -631,12 +631,15 @@ impl BunshnApp {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.accent))
-                    .on_click(cx.listener(move |app, _, window, cx| match &of {
-                        Of::Thread(id) => app.select(id.clone(), window, cx),
-                        // It is in the chat of its own thread.
-                        _ if !own => app.select(under.clone(), window, cx),
-                        Of::Helper(call) => app.show_helper(call, cx),
-                        of => app.open_worker(of, window, cx),
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        let (of, under) = (of.clone(), under.clone());
+                        app.in_main(window, cx, move |app, window, cx| match &of {
+                            Of::Thread(id) => app.select(id.clone(), window, cx),
+                            // It is in the chat of its own thread.
+                            _ if !own => app.select(under, window, cx),
+                            Of::Helper(call) => app.show_helper(call, cx),
+                            of => app.open_worker(of, window, cx),
+                        })
                     }))
                     .child(div().pt(px(2.)).child(kind_icon(w, pal)))
                     .child(

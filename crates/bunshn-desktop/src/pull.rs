@@ -698,15 +698,18 @@ impl BunshnApp {
                 return;
             }
             match reply {
+                // Its tab is always docked.
                 Some(Ok(Response::CheckLog(Some(end)))) => {
-                    let text = cx.new(|cx| {
-                        let last = end.len();
-                        let mut t = TextareaState::new(window, cx).default_value(end);
-                        t.set_selected_range(last..last, cx);
-                        t
-                    });
-                    app.pull.log = Some(Log { name, url, text });
-                    app.set_panel_tab(PanelTab::Log, window, cx);
+                    app.in_main(window, cx, move |app, window, cx| {
+                        let text = cx.new(|cx| {
+                            let last = end.len();
+                            let mut t = TextareaState::new(window, cx).default_value(end);
+                            t.set_selected_range(last..last, cx);
+                            t
+                        });
+                        app.pull.log = Some(Log { name, url, text });
+                        app.set_panel_tab(PanelTab::Log, window, cx);
+                    })
                 }
                 Some(Ok(_)) => page(window, cx),
                 other => app.on_reply(other, cx),
@@ -729,14 +732,16 @@ impl BunshnApp {
             app.fixing = None;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    // Gone elsewhere meanwhile: the message waits in its box.
-                    if app.selected == from && from.as_ref() != Some(&id) {
-                        app.open_thread(id.clone(), window, cx);
-                    }
-                    app.add_typed(&MessageTo::Thread(id.clone()), &text, &files, window, cx);
-                    if app.selected.as_ref() == Some(&id) {
-                        app.input.update(cx, |i, cx| i.focus(window, cx));
-                    }
+                    app.in_main(window, cx, move |app, window, cx| {
+                        // Gone elsewhere meanwhile: the message waits in its box.
+                        if app.selected == from && from.as_ref() != Some(&id) {
+                            app.open_thread(id.clone(), window, cx);
+                        }
+                        app.add_typed(&MessageTo::Thread(id.clone()), &text, &files, window, cx);
+                        if app.selected.as_ref() == Some(&id) {
+                            app.input.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                    });
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),
@@ -910,9 +915,11 @@ impl BunshnApp {
                             .link()
                             .small()
                             .label("Git settings")
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.open_settings(Page::Git, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.in_main(window, cx, |app, _, cx| {
+                                    app.open_settings(Page::Git, cx)
+                                })
+                            })),
                     ),
             );
         }

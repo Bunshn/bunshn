@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::timeline::{Item, Row};
+use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, View, theme::palette};
 
 /// How long typing pauses before the server is asked.
@@ -189,7 +190,7 @@ impl BunshnApp {
         }
         // The field is focused once it is there.
         let input = self.find.input.clone();
-        cx.defer_in(window, move |_, window, cx| {
+        cx.defer_at(window, move |_, window, cx| {
             input.update(cx, |i, cx| {
                 i.focus(window, cx);
                 i.select_all(window, cx);

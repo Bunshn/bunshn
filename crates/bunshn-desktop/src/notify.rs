@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::cards::glyph;
 use crate::prefs::{card, heading, row};
 use crate::theme::{self, Palette};
+use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, View};
 
 /// At most one notification per this long; what arrives meanwhile is named in the next one.
@@ -356,7 +357,7 @@ impl BunshnApp {
         };
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 if let Some(b) = app.notes.flush(Instant::now()) {
                     show(&b, &app.settings.notify, window, cx);
                 }

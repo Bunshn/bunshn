@@ -74,6 +74,7 @@ commands! {
     ReadAloud "read-aloud" "Read the last reply aloud, or stop" ["ctrl-shift-r"] ["cmd-shift-r"]
     ToggleSidebar "toggle-sidebar" "Toggle sidebar" ["ctrl-b"] ["cmd-b"]
     ToggleDetails "toggle-details" "Toggle details panel" ["ctrl-shift-d"] ["cmd-shift-d"]
+    MoveTool "move-tool" "Tool to its own window, or back beside the chat" ["ctrl-shift-p"] ["cmd-shift-p"]
     ToggleDiff "toggle-diff" "Toggle diff panel" ["ctrl-shift-g"] ["cmd-shift-g"]
     // Cmd+` is the system's, for the windows of an app.
     ToggleTerminal "toggle-terminal" "Toggle terminal" ["ctrl-`", "ctrl-j"] ["cmd-j", "ctrl-`"]

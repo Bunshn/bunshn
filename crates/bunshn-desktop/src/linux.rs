@@ -287,7 +287,8 @@ pub fn show_window(window: &mut Window, cx: &mut App) {
     window.activate_window();
 }
 
-fn bring_back(window: &mut Window, cx: &mut App) {
+/// On the screen again after its close button hid it.
+pub fn bring_back(window: &mut Window, cx: &mut App) {
     if !cx.has_global::<Closing>() {
         return;
     }

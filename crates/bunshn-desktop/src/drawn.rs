@@ -30,6 +30,13 @@ pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTes
         app.settings.unread = Some("a test".into());
         app.settings_err_shown.set(true);
     });
+    let hears = app.downgrade();
+    cx.update(|_, cx| {
+        let tell = move |event, cx: &mut gpui_kit::App| {
+            let _ = hears.update(cx, |app, cx| app.window_event(event, cx));
+        };
+        crate::windows::install(Default::default(), tell, cx);
+    });
     (app, cx)
 }
 

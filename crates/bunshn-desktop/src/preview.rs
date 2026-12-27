@@ -33,6 +33,12 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Its web view is a part of that window.
+        if !self.in_main_window(window) {
+            return self.in_main(window, cx, |app, window, cx| {
+                app.open_preview(src, window, cx)
+            });
+        }
         let pal = palette(cx);
         let base = Base::of(&pal, cx.theme().is_dark(), pal.background);
         let html = document(&src, &base, true);

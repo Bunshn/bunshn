@@ -1824,6 +1824,7 @@ impl BunshnApp {
                         density,
                     ),
                     row(pal, "Chat width", None, chat_width),
+                    row(pal, "Tools open in", None, self.render_opens(cx)),
                     row(pal, "Tool panel tabs", None, tab_labels),
                 ],
             ))

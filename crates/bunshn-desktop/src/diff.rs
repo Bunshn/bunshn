@@ -16,17 +16,17 @@ use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     searchable_list::SearchableVec,
-    select::Select,
+    select::{Select, SelectEvent},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::BunshnApp;
 use crate::cards::glyph;
 use crate::composer::Opt;
 use crate::files::in_folder;
 use crate::image_gallery::MessageCache;
 use crate::picker::leaf;
+use crate::{BunshnApp, Choice};
 
 use crate::place::Strip;
 use crate::settings::PanelTab;
@@ -366,6 +366,28 @@ fn badge(pal: &theme::Palette, s: FileStatus) -> Div {
         .child(status_letter(s))
 }
 
+/// The one for the turn, and the one for the branch to compare with.
+pub(crate) fn selects(
+    window: &mut Window,
+    cx: &mut Context<BunshnApp>,
+) -> (Entity<Choice>, Entity<Choice>) {
+    let turn = crate::choice(crate::opts([]), window, cx);
+    cx.subscribe(&turn, |app, _, ev: &SelectEvent<_>, cx| {
+        if let SelectEvent::Confirm(Some(v)) = ev {
+            app.pick_turn(v.as_ref(), cx);
+        }
+    })
+    .detach();
+    let base = crate::choice(crate::opts([]), window, cx);
+    cx.subscribe(&base, |app, _, ev: &SelectEvent<_>, cx| {
+        if let SelectEvent::Confirm(Some(v)) = ev {
+            app.pick_diff_base(v.as_ref(), cx);
+        }
+    })
+    .detach();
+    (turn, base)
+}
+
 impl BunshnApp {
     // ---- turns ------------------------------------------------------------------------------
 
@@ -424,12 +446,19 @@ impl BunshnApp {
                     app.refresh_diff(cx);
                     app.refresh_latest(cx);
                     if let Some(place) = app.offers.at_end.take() {
-                        app.agent_shows(&id, place, window, cx);
+                        app.agent_shows(&id, place, cx);
                     }
                     cx.notify();
                 }
             },
         );
+    }
+
+    /// The selects are drawn in `window` from now on.
+    pub(crate) fn diff_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.turn_sel, self.diff_base_sel) = selects(window, cx);
+        self.sync_turn_sel(window, cx);
+        self.sync_diff_base(window, cx);
     }
 
     /// Fill the turn select with the turns that have a checkpoint.
@@ -802,7 +831,7 @@ impl BunshnApp {
             if s.more {
                 self.move_comment(c, window, cx);
             } else {
-                self.start_comment(c, window, cx);
+                self.start_comment(PanelTab::Diff, c, window, cx);
             }
             // The box takes its room from the diff, perhaps where the lines are. It is drawn with the
             // next frame, so the diff has its new height in the one after.
@@ -975,8 +1004,10 @@ impl BunshnApp {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
                         if let Some(text) = edit {
-                            app.restore(crate::unsent::message(id, text), window, cx);
-                            app.input.update(cx, |i, cx| i.focus(window, cx));
+                            app.in_main(window, cx, |app, window, cx| {
+                                app.restore(crate::unsent::message(id, text), window, cx);
+                                app.input.update(cx, |i, cx| i.focus(window, cx));
+                            });
                         }
                     }
                     None => {}
@@ -1200,7 +1231,7 @@ impl BunshnApp {
             .bg(pal.background)
             .child(toolbar)
             .child(body)
-            .children(self.render_comment_dock(&pal, cx))
+            .children(self.render_comment_dock(PanelTab::Diff, &pal, cx))
             .child(footer)
             .into_any_element()
     }

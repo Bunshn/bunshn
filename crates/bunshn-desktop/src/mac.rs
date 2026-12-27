@@ -1,5 +1,5 @@
-//! What a Mac expects of an app: a menu bar with its Cmd keys, a red button that hides the app
-//! while its agents go on, and a Quit that asks first. Quit in the Dock's own menu and logging out
+//! What a Mac expects of an app: a menu bar with its Cmd keys, a red button that hides the main
+//! window while the agents go on, and a Quit that asks first. Quit in the Dock's own menu and logging out
 //! do not ask: GPUI has no way to stop those.
 
 use gpui_kit::component::{
@@ -19,7 +19,8 @@ actions!(
         ShowAll,
         Minimize,
         ZoomWindow,
-        CloseWindow
+        CloseWindow,
+        ShowMain
     ]
 );
 
@@ -63,6 +64,9 @@ pub fn menus(cx: &mut App) {
             MenuItem::action("Zoom", ZoomWindow),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
+            MenuItem::separator(),
+            // The Dock icon brings it back only when no tool has a window.
+            MenuItem::action(crate::chrome::app_name(), ShowMain),
         ]),
     ]);
 }
@@ -71,6 +75,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     menus(cx);
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &ShowMain, cx| reopen(cx));
     on_front::<Minimize>(window, cx, |window, _| window.minimize_window());
     on_front::<ZoomWindow>(window, cx, |window, _| window.zoom_window());
     on_front::<CloseWindow>(window, cx, windows::close);
@@ -79,12 +84,57 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
         app.ask_to_quit(crate::net::owns_server(), window, cx)
     });
     windows::on_close(window, cx, move |window, cx| {
-        let _ = app.update(cx, |app, cx| hide(app, window, cx));
+        let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
+        order_out(window);
         false
     });
 }
 
-/// The Dock shows it again.
+/// Take the window off the screen, and leave the app's others there: GPUI can only hide them all.
+/// `windows::raise` brings it back.
+#[cfg(target_os = "macos")]
+fn order_out(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_char, c_void};
+    type Id = *mut c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+    let handle = HasWindowHandle::window_handle(window).map(|h| h.as_raw());
+    let Ok(RawWindowHandle::AppKit(view)) = handle else {
+        return;
+    };
+    // SAFETY: the view is alive as long as `window`, this is the main thread, and both messages
+    // are sent with the types they have: `- (NSWindow *)window` and `- (void)orderOut:(id)sender`.
+    unsafe {
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let get: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(send);
+        let tell: unsafe extern "C" fn(Id, Id, Id) = std::mem::transmute(send);
+        let its = get(view.ns_view.as_ptr(), sel_registerName(c"window".as_ptr()));
+        if !its.is_null() {
+            tell(
+                its,
+                sel_registerName(c"orderOut:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+/// Elsewhere this module is only there for its tests.
+#[cfg(not(target_os = "macos"))]
+fn order_out(_: &Window) {}
+
+/// A click on the Dock icon while no window is there.
+pub fn reopen(cx: &mut App) {
+    if let Some(main) = windows::find(windows::MAIN, cx) {
+        windows::raise(main, cx);
+    }
+}
+
+/// All windows. The Dock shows them again.
 fn hide(app: &mut BunshnApp, window: &mut Window, cx: &mut Context<BunshnApp>) {
     app.window_hidden(window, cx);
     cx.hide();
@@ -131,7 +181,7 @@ impl BunshnApp {
             return cx.quit();
         };
         self.quit_asked.set(true);
-        // It may be minimised.
+        // It may be minimised, or hidden.
         window.activate_window();
         let asked = self.quit_asked.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -198,7 +248,6 @@ mod tests {
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 
-    /// Hiding the app, which is what it does to the main window, would panic here.
     #[gpui_kit::test]
     fn close_window_closes_the_one_in_front(cx: &mut TestAppContext) {
         let (app, cx) = crate::drawn::app(cx);

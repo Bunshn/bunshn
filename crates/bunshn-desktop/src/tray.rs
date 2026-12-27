@@ -17,13 +17,13 @@ use windows_sys::Win32::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FindWindowW,
             FlashWindowEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic, IsZoomed, LoadImageW,
-            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-            SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE,
-            SW_SHOW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-            TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-            WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW,
-            WS_OVERLAPPED,
+            GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed,
+            LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW,
+            RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSMICON, SM_CYSMICON,
+            SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND,
+            WNDCLASSW, WS_OVERLAPPED,
         },
     },
 };
@@ -124,6 +124,16 @@ pub fn hwnd(window: &gpui_kit::Window) -> Option<HWND> {
 pub fn hide(main: HWND) {
     // SAFETY: `main` is our live window.
     unsafe { ShowWindow(main, SW_HIDE) };
+}
+
+/// On the screen again after [`hide`]. Any other window stays as it is.
+pub fn unhide(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window of this app.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+    }
 }
 
 /// Take the icon off the taskbar before the process exits (it lingers otherwise).
