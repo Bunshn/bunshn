@@ -16,11 +16,11 @@ use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitReading,
     LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
-    MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
-    PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
-    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
-    Usage, Wait, Workspace,
+    MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge,
+    PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError,
+    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, Snapshot,
+    Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall,
+    TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -31,6 +31,9 @@ use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
+use crate::merge::{Merging, Phase};
+use crate::moving::{Arrived, Moving};
+use crate::rebase::Done;
 use crate::shared::clean_text;
 
 pub type SeqEvent = (u64, Event);
@@ -320,6 +323,11 @@ CREATE TABLE IF NOT EXISTS moves(
     thread_id TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL,
     turn INTEGER NOT NULL, switched INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
+CREATE TABLE IF NOT EXISTS merges(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree TEXT, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rebases(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS moving(id TEXT PRIMARY KEY, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -397,6 +405,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "actions", "TEXT NOT NULL DEFAULT '[]'"),
     // `Project.setup` as JSON.
     ("projects", "setup", "TEXT NOT NULL DEFAULT ''"),
+    // 1 when updates rebase (`Project.update_method`).
+    ("projects", "rebase", "INTEGER NOT NULL DEFAULT 0"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
@@ -633,6 +643,10 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         steering: r.get(6)?,
         actions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
         setup: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        update_method: match r.get::<_, i64>(9)? {
+            0 => UpdateMethod::Merge,
+            _ => UpdateMethod::Rebase,
+        },
     })
 }
 
@@ -696,7 +710,7 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
 
 /// A project without a folder has its id for a path in the table, where each must be another.
 const PROJECT_COLS: &str = "id, CASE WHEN path = id THEN '' ELSE path END, name, \
-     default_thread_id, single_thread, folders, steering, actions, setup";
+     default_thread_id, single_thread, folders, steering, actions, setup, rebase";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -898,6 +912,8 @@ impl Store {
             setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
             goals: self.goals().map_err(|e| anyhow::anyhow!(e.message))?,
             goal_cap: self.goal_cap(),
+            merges: open_merges(&self.db)?,
+            rebased: live_rebases(&self.db)?,
         })
     }
 
@@ -1489,6 +1505,9 @@ impl Store {
                 folders,
             } => self.set_folders(&project_id, folders),
             Request::RenameProject { project_id, name } => self.rename_project(&project_id, &name),
+            Request::SetUpdateMethod { project_id, method } => {
+                self.set_update_method(&project_id, method)
+            }
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
@@ -1645,6 +1664,19 @@ impl Store {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }
+            | Request::StartMerge { .. }
+            | Request::SolveStash { .. }
+            | Request::PrepareMergeFix { .. }
+            | Request::GetConflict { .. }
+            | Request::ResolveConflict { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }
+            | Request::BringIn { .. }
+            | Request::UndoRebase { .. }
+            | Request::ForcePush { .. }
+            | Request::TakeRemote { .. }
+            | Request::PreviewMove { .. }
+            | Request::MoveThread { .. }
             | Request::GetPullRequest { .. }
             | Request::GetCheckLog { .. }
             | Request::PrepareCheckFix { .. }
@@ -1763,6 +1795,7 @@ impl Store {
                 steering: String::new(),
                 actions: Vec::new(),
                 setup: Default::default(),
+                update_method: UpdateMethod::Merge,
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -3120,6 +3153,7 @@ impl Store {
         if beside.iter().any(|t| self.held.contains(&t.id)) {
             return Err(bad("the checkout is already being changed"));
         }
+        self.no_merge(thread_id)?;
         self.held.insert(thread_id.clone());
         Ok(())
     }
@@ -3132,6 +3166,8 @@ impl Store {
         parent: &ThreadId,
         caller: Option<&ThreadId>,
     ) -> Result<(), ProtoError> {
+        self.no_merge(child)?;
+        self.no_merge(parent)?;
         let (c, p) = (self.ctx(child)?.thread, self.ctx(parent)?.thread);
         let inside =
             |t: &Thread, of: &Thread| t.project_id == of.project_id && t.workspace == of.workspace;
@@ -3205,6 +3241,12 @@ impl Store {
         switched: bool,
     ) -> Result<(), ProtoError> {
         let threads = self.checkout_threads(thread_id)?;
+        // What was found before is another question now.
+        if let Some(m) = self.merge_in(thread_id)?
+            && m.phase == Phase::Found
+        {
+            self.drop_merge(&m)?;
+        }
         self.mutate(|tx, events| {
             for t in &threads {
                 // Only a worktree has a `workspace_branch`: not a folder of the thread's own.
@@ -3528,6 +3570,125 @@ impl Store {
         })
     }
 
+    /// The merge with conflicts in the checkout of this thread.
+    pub fn merge_in(&self, thread_id: &ThreadId) -> Result<Option<Merging>, ProtoError> {
+        let t = self.ctx(thread_id)?.thread;
+        let all = merges_of(&self.db).map_err(internal)?;
+        Ok(all.into_iter().find(|m| m.open.is_in(&t)))
+    }
+
+    pub fn merges(&self) -> Result<Vec<Merging>, ProtoError> {
+        merges_of(&self.db).map_err(internal)
+    }
+
+    /// Refused while conflicts are being solved in this checkout: its files are then not what a
+    /// commit, a rewind or another merge takes them for.
+    pub fn no_merge(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        match self.merge_in(thread_id)? {
+            Some(m) if m.phase != Phase::Found && !m.open.committed => Err(bad(
+                "conflicts are being solved here; finish or undo that first",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record a merge, instead of the one its checkout had.
+    pub fn put_merge(&mut self, m: &Merging) -> Result<(), ProtoError> {
+        let json = serde_json::to_string(m).map_err(internal)?;
+        let (project, worktree) = (&m.open.project_id, &m.open.worktree);
+        self.mutate(|tx, events| {
+            tx.execute(
+                "DELETE FROM merges WHERE project_id = ?1 AND worktree IS ?2",
+                params![project.0, worktree],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "INSERT INTO merges(id, project_id, worktree, json) VALUES (?1, ?2, ?3, ?4)",
+                params![m.id, project.0, worktree, json],
+            )
+            .map_err(internal)?;
+            tell_merges(tx, events, project)
+        })
+    }
+
+    /// `new` instead of `old`, unless that has changed meanwhile.
+    pub fn update_merge(&mut self, old: &Merging, new: &Merging) -> Result<(), ProtoError> {
+        let json = |m| serde_json::to_string(m).map_err(internal);
+        let (was, now) = (json(old)?, json(new)?);
+        self.mutate(|tx, events| {
+            let set = "UPDATE merges SET json = ?3 WHERE id = ?1 AND json = ?2";
+            let n = tx.execute(set, [&old.id, &was, &now]).map_err(internal)?;
+            match n {
+                0 => Ok(()),
+                _ => tell_merges(tx, events, &old.open.project_id),
+            }
+        })
+    }
+
+    pub fn drop_merge(&mut self, m: &Merging) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM merges WHERE id = ?1", [&m.id])
+                .map_err(internal)?;
+            tell_merges(tx, events, &m.open.project_id)
+        })
+    }
+
+    /// Every rebase whose old commits are kept, oldest first.
+    pub fn rebases(&self) -> Result<Vec<Done>, ProtoError> {
+        rebases_of(&self.db).map_err(internal)
+    }
+
+    /// Record a rebase, or how it stands now. It is the last one of its branch if it is live.
+    pub fn put_rebase(&mut self, d: &Done) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let mut all = vec![d.clone()];
+            if d.live {
+                let mut others = rebases_of(tx).map_err(internal)?;
+                others.retain(|o| {
+                    let same = o.open.project_id == d.open.project_id;
+                    same && o.live && o.id != d.id && o.open.branch == d.open.branch
+                });
+                others.iter_mut().for_each(|o| o.live = false);
+                all.extend(others);
+            }
+            for d in all {
+                let json = serde_json::to_string(&d).map_err(internal)?;
+                tx.execute(
+                    "INSERT INTO rebases(id, project_id, json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET json = ?3",
+                    params![d.id, d.open.project_id.0, json],
+                )
+                .map_err(internal)?;
+            }
+            tell_rebased(tx, events, &d.open.project_id)
+        })
+    }
+
+    pub fn drop_rebase(&mut self, d: &Done) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM rebases WHERE id = ?1", [&d.id])
+                .map_err(internal)?;
+            tell_rebased(tx, events, &d.open.project_id)
+        })
+    }
+
+    /// While a rebase waits for its conflicts, HEAD is on no branch. For the user it still is.
+    pub fn name_branch(&self, thread_id: &ThreadId, status: &mut GitStatus) {
+        if status.branch.is_none()
+            && let Ok(Some(m)) = self.merge_in(thread_id)
+            && m.open.started
+            && m.rebase.is_some()
+        {
+            status.branch = Some(m.open.into);
+        }
+    }
+
+    /// Whether the checkout of this thread is held for a change.
+    pub fn is_held(&self, thread_id: &ThreadId) -> bool {
+        let threads = self.checkout_threads(thread_id).unwrap_or_default();
+        threads.iter().any(|t| self.held.contains(&t.id))
+    }
+
     pub fn release(&mut self, thread_id: &ThreadId) {
         self.held.remove(thread_id);
     }
@@ -3691,6 +3852,111 @@ impl Store {
             touch(tx, events, thread_id)?;
             thread_by_id(tx, thread_id)
         })
+    }
+
+    /// The end of a move, all at once: the threads work in the other folder from now on, and what
+    /// was kept for the case that it fails goes. Each keeps its provider session, which its
+    /// harness takes along at the next turn at the latest.
+    pub fn arrived(&mut self, m: &Moving, a: &Arrived<'_>) -> Result<(), ProtoError> {
+        let mut all = Vec::new();
+        for id in &m.threads {
+            let ctx = self.ctx(id)?;
+            let pending = match ctx.session_id {
+                None if self.turn_count(id)? > 0 => self.moved(&ctx)?,
+                _ => None,
+            };
+            all.push((ctx, pending));
+        }
+        let project = &all.first().ok_or_else(|| not_found("thread"))?.0;
+        let project_id = project.thread.project_id.clone();
+        self.mutate(|tx, events| {
+            for (ctx, pending) in &all {
+                let id = &ctx.thread.id;
+                if let Some(p) = pending {
+                    p.write(tx, id).map_err(internal)?;
+                }
+                let dir = ctx.session_id.is_some().then_some(&ctx.session_dir);
+                tx.execute(
+                    "UPDATE threads SET workspace_path = ?2,
+                            workspace_branch = iif(?2 IS NULL, NULL, ?3), branch = ?3,
+                            switched = 0, session_dir = ?4,
+                            base_branch = COALESCE(?5, base_branch),
+                            base_for = iif(?5 IS NULL, base_for, ?3)
+                     WHERE id = ?1",
+                    params![id.0, a.worktree, a.branch, dir, a.base],
+                )
+                .map_err(internal)?;
+                add_note(tx, id, &a.agents).map_err(internal)?;
+                if a.worktree.is_none() {
+                    // What waited for the worktree goes now.
+                    crate::setup::clear(tx, events, id)?;
+                }
+                // What is undone after a merge must be what was done after it.
+                if let Some((old, new)) = a.merged {
+                    tx.execute(
+                        "INSERT INTO moves(thread_id, old, new, turn, switched)
+                         SELECT ?1, ?2, ?3, MAX(rowid), 1 FROM turns WHERE thread_id = ?1
+                         HAVING MAX(rowid) IS NOT NULL",
+                        params![id.0, old, new],
+                    )
+                    .map_err(internal)?;
+                }
+                // Its stashes move with it, and a worktree that goes leaves none behind.
+                tx.execute(
+                    "UPDATE stashes SET worktree = ?2
+                     WHERE worktree IS ?3 AND (thread_id = ?1 OR ?2 IS NULL)",
+                    params![id.0, a.worktree, m.from()],
+                )
+                .map_err(internal)?;
+            }
+            if let Some(id) = a.stash {
+                tx.execute("DELETE FROM stashes WHERE id = ?1", [id])
+                    .map_err(internal)?;
+            }
+            put_moving(tx, m, a.leaves.as_ref()).map_err(internal)?;
+            let note = Event::MessageAppended {
+                thread_id: all[0].0.thread.id.clone(),
+                role: Role::System,
+                text: a.line.clone(),
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            for (ctx, _) in &all {
+                touch(tx, events, &ctx.thread.id)?;
+            }
+            Ok(())
+        })?;
+        self.tell_stashes(&project_id)
+    }
+
+    pub fn moving(&self) -> Result<Vec<Moving>, ProtoError> {
+        let all: Vec<String> = self
+            .db
+            .prepare("SELECT json FROM moving ORDER BY rowid")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(internal)?;
+        let read = |json: &String| {
+            let read = serde_json::from_str(json);
+            read.map_err(|e| eprintln!("a move cannot be read: {e}"))
+                .ok()
+        };
+        Ok(all.iter().filter_map(read).collect())
+    }
+
+    /// Record how far a move is, or with `None` that nothing is left to do about it.
+    pub fn put_moving(&self, m: &Moving, now: Option<&Moving>) -> Result<(), ProtoError> {
+        put_moving(&self.db, m, now).map_err(internal)
+    }
+
+    /// A stash that was taken in a worktree comes back in the local checkout, on `branch`.
+    pub fn rehome_stash(&self, id: &str, branch: &str) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE stashes SET worktree = NULL, branch = ?2, state = ?3 WHERE id = ?1",
+                params![id, branch, StashState::BringingBack as i64],
+            )
+            .map(drop)
+            .map_err(internal)
     }
 
     /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change. Not a
@@ -4541,6 +4807,40 @@ impl Store {
             )));
         }
         Ok((ctx, action.clone()))
+    }
+
+    fn set_update_method(
+        &mut self,
+        project_id: &ProjectId,
+        method: UpdateMethod,
+    ) -> Result<Response, ProtoError> {
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET rebase = ?2 WHERE id = ?1",
+                params![project_id.0, method == UpdateMethod::Rebase],
+            )
+            .map_err(internal)?;
+            let updated = Project {
+                update_method: method,
+                ..project
+            };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    pub fn update_method(&self, project_id: &ProjectId) -> UpdateMethod {
+        let rebase = "SELECT rebase FROM projects WHERE id = ?1";
+        let rebase = self.db.query_row(rebase, [&project_id.0], |r| r.get(0));
+        match rebase.unwrap_or(false) {
+            true => UpdateMethod::Rebase,
+            false => UpdateMethod::Merge,
+        }
     }
 
     /// The steering of the thread's project; empty when it has none.
@@ -5517,6 +5817,83 @@ fn stashes_of(db: &Connection, project: Option<&ProjectId>) -> rusqlite::Result<
     ))?
     .query_map([project.map(|p| &p.0)], stash_row)?
     .collect()
+}
+
+fn merges_of(db: &Connection) -> rusqlite::Result<Vec<Merging>> {
+    let all: Vec<String> = db
+        .prepare("SELECT json FROM merges ORDER BY rowid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let read = |json: &String| {
+        let read = serde_json::from_str(json);
+        read.map_err(|e| eprintln!("a merge cannot be read: {e}"))
+            .ok()
+    };
+    Ok(all.iter().filter_map(read).collect())
+}
+
+fn open_merges(db: &Connection) -> rusqlite::Result<Vec<OpenMerge>> {
+    let all = merges_of(db)?.into_iter();
+    Ok(all.filter(|m| !m.quiet()).map(|m| m.open).collect())
+}
+
+fn rebases_of(db: &Connection) -> rusqlite::Result<Vec<Done>> {
+    let all: Vec<String> = db
+        .prepare("SELECT json FROM rebases ORDER BY rowid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let read = |json: &String| {
+        let read = serde_json::from_str(json);
+        read.map_err(|e| eprintln!("a rebase cannot be read: {e}"))
+            .ok()
+    };
+    Ok(all.iter().filter_map(read).collect())
+}
+
+fn live_rebases(db: &Connection) -> rusqlite::Result<Vec<Rebased>> {
+    let all = rebases_of(db)?.into_iter();
+    Ok(all.filter(|d| d.live).map(|d| d.open).collect())
+}
+
+fn tell_rebased(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: &ProjectId,
+) -> Result<(), ProtoError> {
+    let mut rebased = live_rebases(tx).map_err(internal)?;
+    rebased.retain(|r| r.project_id == *project_id);
+    let project_id = project_id.clone();
+    append(
+        tx,
+        events,
+        Event::RebasedChanged {
+            project_id,
+            rebased,
+        },
+    )
+}
+
+fn tell_merges(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: &ProjectId,
+) -> Result<(), ProtoError> {
+    let mut merges = open_merges(tx).map_err(internal)?;
+    merges.retain(|m| m.project_id == *project_id);
+    let project_id = project_id.clone();
+    append(tx, events, Event::MergesChanged { project_id, merges })
+}
+
+fn put_moving(db: &Connection, m: &Moving, now: Option<&Moving>) -> rusqlite::Result<()> {
+    let Some(now) = now else {
+        let gone = db.execute("DELETE FROM moving WHERE id = ?1", [&m.id]);
+        return gone.map(drop);
+    };
+    let json = serde_json::to_string(now)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    let put = "INSERT INTO moving(id, json) VALUES (?1, ?2)
+               ON CONFLICT(id) DO UPDATE SET json = ?2";
+    db.execute(put, [&m.id, &json]).map(drop)
 }
 
 /// Add `note` to what the thread's agent is told in front of its next prompt.

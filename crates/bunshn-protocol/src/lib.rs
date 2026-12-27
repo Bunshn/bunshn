@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -116,6 +116,18 @@ pub struct Project {
     pub actions: Vec<ProjectAction>,
     /// What each new worktree gets before its thread starts (appended, v27).
     pub setup: ProjectSetup,
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v39).
+    pub update_method: UpdateMethod,
+}
+
+/// What becomes of a branch's own commits when others come in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateMethod {
+    #[default]
+    Merge,
+    /// They are made again on top. Merged all the same where that would harm somebody
+    /// (`BranchList::merges_why`).
+    Rebase,
 }
 
 /// How a new worktree of a project gets ready, beside the actions that run in each.
@@ -760,6 +772,10 @@ pub struct Snapshot {
     pub goals: Vec<Goal>,
     /// What a new goal starts with (appended, v31).
     pub goal_cap: GoalCap,
+    /// Every merge with conflicts that is found or under way (appended, v38).
+    pub merges: Vec<OpenMerge>,
+    /// Every rebase that can be undone or waits for a force-push (appended, v39).
+    pub rebased: Vec<Rebased>,
 }
 
 /// How the worktree of a thread is made ready.
@@ -2418,6 +2434,315 @@ pub enum Request {
     ListThreadNotes {
         thread_id: ThreadId,
     },
+    // Solving conflicts (appended together, v38). For a person's press only: agents have no tool
+    // for any of them.
+    /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
+    /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
+    /// away until the merge is finished or undone.
+    StartMerge {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// The same for a stash whose return conflicts (`Stash::conflicts`). Nothing is committed in
+    /// the end, and the stash stays until `FinishMerge`. Responds `Sync`.
+    SolveStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Get a message for the agent ready about what is left to solve. Sends nothing. Responds
+    /// `CheckFix`, without files.
+    PrepareMergeFix {
+        thread_id: ThreadId,
+    },
+    /// A file of the merge, taken apart at the places left. Responds `Conflicted`.
+    GetConflict {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// Solve a place of a file, or the whole file where it has no lines to choose from (`place`
+    /// is 0). Refused if the file is not at `version` any more. Responds `Conflicted`.
+    ResolveConflict {
+        thread_id: ThreadId,
+        path: String,
+        version: String,
+        place: u32,
+        keep: Keep,
+    },
+    /// Make the merge commit, once nothing is left to solve. Responds `Sync`.
+    FinishMerge {
+        thread_id: ThreadId,
+    },
+    /// Put the checkout back to before the merge; one that was only found is forgotten. Responds
+    /// `Ok`.
+    AbortMerge {
+        thread_id: ThreadId,
+    },
+    // Rebasing (appended together, v39). For a person's press only: agents have no tool for any
+    // of them.
+    /// Set `Project::update_method`. Responds `Ok`.
+    SetUpdateMethod {
+        project_id: ProjectId,
+        method: UpdateMethod,
+    },
+    /// `UpdateFromBase` (`MergeOf::Base`) or `Pull` (`MergeOf::Remote`) with the user's answer to
+    /// `SyncOutcome::OnRemote`. `Merge` while a rebase with conflicts is found or under way takes
+    /// that back first ("Merge instead"). Responds `Sync`.
+    BringIn {
+        thread_id: ThreadId,
+        what: MergeOf,
+        method: UpdateMethod,
+        stash: bool,
+    },
+    /// Go back to the commits from before the last rebase (`Rebased::undo`). Responds `Sync`.
+    UndoRebase {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Replace the branch's commits on the remote after a rebase (`Rebased::push`), only while it
+    /// is at the commit `expect` there. Responds `Ok`.
+    ForcePush {
+        thread_id: ThreadId,
+        expect: String,
+    },
+    /// After `SyncOutcome::Replaced`: keep the own commits as a new branch, and take the remote's.
+    /// Responds `Sync`.
+    TakeRemote {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    // Moving a thread (appended together, v40). For a person's press only: agents have no tool for
+    // it.
+    /// What `MoveThread` has to be asked about: to a worktree for a thread in the local checkout,
+    /// else back. Responds `MovePreview`.
+    PreviewMove {
+        thread_id: ThreadId,
+    },
+    /// Move an idle thread, and those of its sub-threads that work in the same folder, to a
+    /// worktree of its own, or all threads of a worktree back to the local checkout. Its session
+    /// goes along. Responds `Sync`: `Blocked` names the changed files of the local checkout, which
+    /// `stash` puts away; after `Conflicts` there is an [`OpenMerge`] in the worktree.
+    MoveThread {
+        thread_id: ThreadId,
+        to: MoveTo,
+        stash: bool,
+    },
+}
+
+/// Where `Request::MoveThread` goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveTo {
+    /// A new worktree on a new branch, from the commit the local checkout is on. These changed
+    /// files leave the local checkout with it.
+    Worktree { branch: String, files: Vec<String> },
+    /// The local checkout, which is switched to the worktree's branch.
+    Switch,
+    /// The local checkout as it is: the worktree's branch is merged into what is checked out.
+    Merge,
+}
+
+/// `Request::PreviewMove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovePreview {
+    /// The worktree's branch; a free name for one that is still to be made.
+    pub branch: String,
+    /// The branch the local checkout is on.
+    pub local: Option<String>,
+    /// The changed files where the thread works now.
+    pub files: Vec<MoveFile>,
+    /// The other threads that move along.
+    pub along: Vec<ThreadId>,
+    /// Those that are in the local checkout already, for the way back.
+    pub there: Vec<ThreadId>,
+    /// The changed files of the local checkout, for the way back.
+    pub in_the_way: Vec<InTheWay>,
+    /// The way back: the commits that a merge brings into `local`. Else those of `local` that are
+    /// on no remote, which the new branch has too.
+    pub commits: u32,
+    /// The commands that end.
+    pub stops: Vec<String>,
+    /// A terminal of the user ends too.
+    pub terminal: bool,
+    /// All that git ignores in the worktree, which goes with it: files, and folders with a `/`.
+    pub ignored: Vec<String>,
+    /// The files that git ignores and the new worktree gets a copy of.
+    pub copies: Vec<String>,
+    /// The repository's `.worktreeinclude` names them, not the project's own setting.
+    pub listed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveFile {
+    pub file: DirtyFile,
+    pub additions: u32,
+    pub deletions: u32,
+    /// A turn of the thread, or of one that moves along, changed it.
+    pub mine: bool,
+    /// The other threads whose turns changed it, the last one first.
+    pub others: Vec<ThreadId>,
+}
+
+/// A merge with conflicts in a checkout, from when they are found until it is finished or undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenMerge {
+    pub project_id: ProjectId,
+    /// Who asked. The other threads of the checkout have to do with it too.
+    pub thread_id: ThreadId,
+    /// The worktree, or the own folder of a thread, it is in; `None` for the project's checkout.
+    pub worktree: Option<String>,
+    pub what: MergeOf,
+    /// The branch that comes in, or the one the stash was taken on.
+    pub from: String,
+    /// The branch that is checked out.
+    pub into: String,
+    /// How many commits come in.
+    pub commits: u32,
+    /// `false`: only found, and no file was touched.
+    pub started: bool,
+    pub files: Vec<MergeFile>,
+    /// Somebody else made the merge commit, such as the agent. `FinishMerge` then leaves it at
+    /// that, and `AbortMerge` works until the next commit or push.
+    pub committed: bool,
+    /// It was cut off half way: `AbortMerge` is all that is left to do.
+    pub stuck: bool,
+    /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v39).
+    #[serde(default)]
+    pub step: Option<RebaseStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseStep {
+    /// The commit that is made again, counted from 1.
+    pub at: u32,
+    pub of: u32,
+    /// Its first line.
+    pub subject: String,
+}
+
+/// A branch that was rebased, while that can be undone or has to be pushed with force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebased {
+    pub project_id: ProjectId,
+    /// Who asked.
+    pub thread_id: ThreadId,
+    pub branch: String,
+    /// The branch it now stands on.
+    pub from: String,
+    /// How many commits were made again.
+    pub commits: u32,
+    /// `UndoRebase` works: until the next commit or push.
+    pub undo: bool,
+    pub push: Option<Replaces>,
+}
+
+impl Rebased {
+    /// Whether it is about the branch that `t` works on: git has a branch in one checkout only.
+    pub fn is_in(&self, t: &Thread) -> bool {
+        self.project_id == t.project_id && t.branch.as_ref() == Some(&self.branch)
+    }
+}
+
+/// What a force-push does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaces {
+    pub remote: String,
+    /// The branch's own commits here, and those on the remote that go.
+    pub commits: u32,
+    pub on_remote: u32,
+    /// For `ForcePush`.
+    pub expect: String,
+    /// Somebody pushed meanwhile: `Pull` first, and then a plain push will do.
+    pub moved: bool,
+}
+
+/// What the user is asked before commits that are on a remote are made again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseAsk {
+    pub branch: String,
+    pub remote: String,
+    /// The commits that get new ids, and how many of them are on the remote.
+    pub commits: u32,
+    pub on_remote: u32,
+}
+
+impl OpenMerge {
+    /// The places left, of all there were.
+    pub fn places(&self) -> (u32, u32) {
+        let sum = |n: fn(&MergeFile) -> u32| self.files.iter().map(n).sum();
+        (sum(|f| f.left), sum(|f| f.places))
+    }
+
+    /// Whether it is in the checkout that `t` works in.
+    pub fn is_in(&self, t: &Thread) -> bool {
+        self.project_id == t.project_id
+            && match (&self.worktree, &t.workspace) {
+                (None, Workspace::Main) => true,
+                (Some(at), Workspace::Worktree { path, .. } | Workspace::Folder { path }) => {
+                    at == path
+                }
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOf {
+    /// `UpdateFromBase`.
+    Base,
+    /// `Pull`.
+    Remote,
+    /// The parent's branch comes in here first, as `MergeIntoParent` found conflicts.
+    Parent,
+    /// A stash comes back: the files stay uncommitted.
+    Stash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeFile {
+    pub path: String,
+    /// The places both sides changed; 1 for a file that has no lines to choose from.
+    pub places: u32,
+    pub left: u32,
+    /// The last commit that comes in and changed it: its first line, and when (Unix ms).
+    pub last: Option<(String, i64)>,
+}
+
+/// `Request::GetConflict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: String,
+    /// For `ResolveConflict`.
+    pub version: String,
+    pub parts: Vec<ConflictPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPart {
+    /// Whole lines that are not, or no longer, in question.
+    Text(String),
+    /// A place, counted from 0 in the file, as each side has it.
+    Place { ours: String, theirs: String },
+    /// The whole file: one side deleted it, or it is no text.
+    Whole { ours: Side, theirs: Side },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Deleted,
+    /// Its size in bytes.
+    File(u64),
+}
+
+/// What becomes of a place both sides changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keep {
+    /// The checked-out branch's.
+    Ours,
+    /// What comes in.
+    Theirs,
+    /// Ours, then theirs.
+    Both,
+    Text(String),
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2482,6 +2807,10 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
+    /// `UpdateFromBase` rebases the branch (appended, v39).
+    pub rebases: bool,
+    /// Why it merges although the project is set to rebase (appended, v39).
+    pub merges_why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2511,8 +2840,15 @@ pub enum SyncOutcome {
     Done,
     /// These changed files are in the way; nothing was done.
     Blocked(Vec<InTheWay>),
-    /// These files conflict; nothing was done.
+    /// These files conflict; nothing was done. For an update or a pull there is an [`OpenMerge`]
+    /// now.
     Conflicts(Vec<String>),
+    /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
+    /// (appended, v39).
+    OnRemote(RebaseAsk),
+    /// The remote's branch was replaced from elsewhere, and this many commits are only here;
+    /// nothing was done. `TakeRemote` goes on (appended, v39).
+    Replaced(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2756,6 +3092,19 @@ impl Request {
             | Request::RetrySetup { thread_id }
             | Request::GetSharedActions { thread_id }
             | Request::TrustActions { thread_id, .. }
+            | Request::StartMerge { thread_id, .. }
+            | Request::SolveStash { thread_id, .. }
+            | Request::PrepareMergeFix { thread_id }
+            | Request::GetConflict { thread_id, .. }
+            | Request::ResolveConflict { thread_id, .. }
+            | Request::FinishMerge { thread_id }
+            | Request::AbortMerge { thread_id }
+            | Request::BringIn { thread_id, .. }
+            | Request::UndoRebase { thread_id, .. }
+            | Request::ForcePush { thread_id, .. }
+            | Request::TakeRemote { thread_id, .. }
+            | Request::PreviewMove { thread_id }
+            | Request::MoveThread { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2800,6 +3149,7 @@ impl Request {
             | Request::SuggestActions { .. }
             | Request::SetProjectSetup { .. }
             | Request::ForgetActionsTrust { .. }
+            | Request::SetUpdateMethod { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
@@ -2980,6 +3330,10 @@ pub enum Response {
     // Memory (appended, v36).
     Notes(Notes),
     Note(Note),
+    /// Appended, v38.
+    Conflicted(ConflictFile),
+    /// Appended, v40.
+    MovePreview(MovePreview),
 }
 
 /// What one file of a project offers as actions.
@@ -3346,6 +3700,16 @@ pub enum Event {
     NoteChanged {
         thread_id: ThreadId,
         card: NoteCard,
+    },
+    /// All merges with conflicts of a project now (appended, v38).
+    MergesChanged {
+        project_id: ProjectId,
+        merges: Vec<OpenMerge>,
+    },
+    /// All of a project's [`Rebased`] now (appended, v39).
+    RebasedChanged {
+        project_id: ProjectId,
+        rebased: Vec<Rebased>,
     },
 }
 

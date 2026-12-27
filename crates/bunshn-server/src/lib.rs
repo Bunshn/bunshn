@@ -30,6 +30,8 @@ mod limits;
 mod lookup;
 mod lsp;
 pub mod mcp;
+mod merge;
+mod moving;
 mod notes;
 mod oauth;
 mod opencode;
@@ -39,6 +41,7 @@ mod polish;
 pub mod port;
 mod provider;
 mod pull;
+mod rebase;
 mod repo_actions;
 mod resume;
 mod review;
@@ -1280,6 +1283,23 @@ impl Core {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }) => self.branch_request(req).await,
+            req @ (Request::StartMerge { .. }
+            | Request::SolveStash { .. }
+            | Request::PrepareMergeFix { .. }
+            | Request::GetConflict { .. }
+            | Request::ResolveConflict { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }) => self.merge_request(req).await,
+            req @ (Request::BringIn { .. }
+            | Request::UndoRebase { .. }
+            | Request::ForcePush { .. }
+            | Request::TakeRemote { .. }) => self.rebase_request(req).await,
+            Request::PreviewMove { thread_id } => self.preview_move(thread_id).await,
+            Request::MoveThread {
+                thread_id,
+                to,
+                stash,
+            } => self.move_thread(thread_id, to, stash).await,
             Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
             Request::MergePullRequest {
                 thread_id,
@@ -1548,6 +1568,7 @@ impl Core {
             }
             lock(&store).delete_rows(&doomed)?;
             branches::forget(&store, &doomed);
+            merge::sweep(&store);
             search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
@@ -1684,6 +1705,11 @@ impl Core {
             return false;
         }
         ctx.cwd = ctx.project_path.clone();
+        self.follow(ctx).await
+    }
+
+    /// The same to the folder where the thread is in `ctx`.
+    async fn follow(&self, ctx: store::ThreadCtx) -> bool {
         let moved = match ctx.thread.provider {
             Provider::ClaudeCode => self.claude.move_session(&ctx).await,
             Provider::OpenCode => self.opencode.move_session(&ctx).await,
@@ -1795,7 +1821,13 @@ impl Server {
 
         {
             let store = store.clone();
-            tokio::task::spawn_blocking(move || branches::recover(&store)).await?;
+            tokio::task::spawn_blocking(move || {
+                merge::recover(&store);
+                moving::recover(&store);
+                branches::recover(&store);
+                rebase::sweep(&store);
+            })
+            .await?;
         }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
@@ -2462,6 +2494,7 @@ fn lane(req: &Request) -> Lane {
         | Request::GetSharedActions { .. }
         | Request::TrustActions { .. }
         | Request::ForgetActionsTrust { .. }
+        | Request::GetConflict { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
@@ -2470,6 +2503,7 @@ fn lane(req: &Request) -> Lane {
         | Request::CommitHunks { .. }
         | Request::MergeIntoParent { .. }
         | Request::Push { .. }
+        | Request::ForcePush { .. }
         | Request::CreatePullRequest { .. }
         | Request::MergePullRequest { .. }
         | Request::SetAutoMerge { .. }
@@ -2500,6 +2534,16 @@ fn lane(req: &Request) -> Lane {
         | Request::RestoreStash { .. }
         | Request::StashToBranch { .. }
         | Request::DropStash { .. }
+        | Request::StartMerge { .. }
+        | Request::SolveStash { .. }
+        | Request::PrepareMergeFix { .. }
+        | Request::ResolveConflict { .. }
+        | Request::FinishMerge { .. }
+        | Request::AbortMerge { .. }
+        | Request::BringIn { .. }
+        | Request::UndoRebase { .. }
+        | Request::TakeRemote { .. }
+        | Request::MoveThread { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }

@@ -13,14 +13,17 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
-    BranchHolder, BranchInfo, BranchList, DirtyFile, FileDiff, InTheWay, MergeOutcome, ProtoError,
-    Request, Response, Stash, StashFate, SwitchTo, SyncOutcome, ThreadId, Workspace,
+    BranchHolder, BranchInfo, BranchList, DirtyFile, FileDiff, InTheWay, MergeOf, MergeOutcome,
+    ProtoError, Request, Response, Stash, StashFate, SwitchTo, SyncOutcome, ThreadId, UpdateMethod,
+    Workspace,
 };
 
 use crate::{
     Core,
     checkpoint::{Checkpoints, Target, run_with},
     git::{self, LOCAL, NETWORK, WORKTREE_ADD},
+    merge,
+    rebase::{self, How},
     stash::{self, Back, Vault},
     store::{Doomed, StashState, Store, ThreadCtx, bad, lock, now_ms},
     workspace::{git_err, lock_merges, repo_cwd},
@@ -34,19 +37,22 @@ const MAX_BRANCHES: usize = 2000;
 const FETCH_AGAIN: Duration = Duration::from_secs(60);
 
 /// A checkout that is held for a change.
-struct Place<'a> {
-    store: &'a Shared,
-    ctx: ThreadCtx,
+pub(crate) struct Place<'a> {
+    pub store: &'a Shared,
+    pub ctx: ThreadCtx,
     /// The top folder of the checkout.
-    root: PathBuf,
-    vault: Vault,
+    pub root: PathBuf,
+    pub vault: Vault,
     /// How long `git switch` may take.
-    limit: Duration,
+    pub limit: Duration,
+    /// What happens between the last look at the files and git's own.
+    #[cfg(test)]
+    pub meanwhile: Option<Box<dyn Fn()>>,
 }
 
 impl Core {
     pub(crate) async fn branch_request(&self, req: Request) -> Result<Response, ProtoError> {
-        let changed = match req {
+        match req {
             Request::ListBranchesDetailed { thread_id } => {
                 return self
                     .blocking_ok(move |store| list(store, &thread_id, None))
@@ -66,51 +72,61 @@ impl Core {
                 stash,
             } => {
                 self.changing(thread_id, move |p| p.switch(to, stash).map(Response::Sync))
-                    .await?
+                    .await
             }
             Request::Pull { thread_id, stash } => {
-                self.changing(thread_id, move |p| p.pull(stash).map(Response::Sync))
-                    .await?
+                self.changing(thread_id, move |p| p.pull(None, stash).map(Response::Sync))
+                    .await
             }
             Request::UpdateFromBase { thread_id, stash } => {
-                self.changing(thread_id, move |p| p.update(stash).map(Response::Sync))
-                    .await?
+                self.changing(thread_id, move |p| {
+                    p.update(None, stash).map(Response::Sync)
+                })
+                .await
             }
             Request::RestoreStash { thread_id, id } => {
                 self.changing(thread_id, move |p| p.restore(&id).map(Response::Sync))
-                    .await?
+                    .await
             }
             Request::StashToBranch { thread_id, id } => {
-                return self
-                    .blocking_ok(move |store| stash_to_branch(store, &thread_id, &id))
-                    .await;
+                self.blocking_ok(move |store| stash_to_branch(store, &thread_id, &id))
+                    .await
             }
             Request::DropStash { thread_id, id } => {
-                return self
-                    .blocking_ok(move |store| {
-                        with_stash(store, &thread_id, &id, |s, _| drop_stash(store, s))?;
-                        Ok(Response::Ok)
-                    })
-                    .await;
+                self.blocking_ok(move |store| {
+                    with_stash(store, &thread_id, &id, |s, _| drop_stash(store, s))?;
+                    Ok(Response::Ok)
+                })
+                .await
             }
-            _ => return Err(bad("not a branch request")),
-        };
-        let (res, held) = changed;
-        // What was sent to a thread of this checkout meanwhile is queued: nothing else sends it.
-        for id in held {
-            self.send_queued(&id).await;
+            _ => Err(bad("not a branch request")),
         }
-        res
     }
 
-    /// Do `work` on the thread's checkout while no agent and no merge is at work there. With what
-    /// it came to, the threads that were kept waiting.
-    async fn changing(
+    /// Do `work` on the thread's checkout while no agent and no merge is at work there.
+    pub(crate) async fn changing(
         &self,
         id: ThreadId,
         work: impl FnOnce(&Place<'_>) -> Result<Response> + Send + 'static,
-    ) -> Result<(Result<Response, ProtoError>, Vec<ThreadId>), ProtoError> {
-        self.blocking_ok(move |store| {
+    ) -> Result<Response, ProtoError> {
+        let alone = |p: &Place<'_>| {
+            lock(p.store).no_merge(p.id()).map_err(plain)?;
+            if let Some(what) = git::busy(&p.root)? {
+                bail!("a {what} is under way here; finish or abort it first");
+            }
+            Ok(())
+        };
+        self.holding(id, move |p| alone(p).and_then(|()| work(p)))
+            .await
+    }
+
+    /// Do `work` on the thread's checkout while no agent is at work there.
+    pub(crate) async fn holding(
+        &self,
+        id: ThreadId,
+        work: impl FnOnce(&Place<'_>) -> Result<Response> + Send + 'static,
+    ) -> Result<Response, ProtoError> {
+        let done = self.blocking_ok(move |store| {
             let ctx = lock(store).ctx(&id)?;
             let cwd = repo_cwd(&ctx)?;
             let repo = git::common_dir(&cwd).ok_or_else(|| bad("no repository"))?;
@@ -122,9 +138,6 @@ impl Core {
                 if lock(store).ctx(&id).map_err(plain)?.cwd != ctx.cwd {
                     bail!("the thread has moved; try again");
                 }
-                if let Some(what) = git::busy(&cwd)? {
-                    bail!("a {what} is under way here; finish or abort it first");
-                }
                 work(&Place::of(store, ctx)?)
             })();
             lock(store).release(&id);
@@ -132,41 +145,50 @@ impl Core {
             let threads = lock(store).checkout_threads(&id).unwrap_or_default();
             let held = threads.into_iter().map(|t| t.id).collect();
             Ok((done.map_err(git_err), held))
-        })
-        .await
+        });
+        let (res, held): (_, Vec<ThreadId>) = done.await?;
+        // What was sent to a thread of this checkout meanwhile is queued: nothing else sends it.
+        for id in held {
+            self.send_queued(&id).await;
+        }
+        res
     }
 }
 
-fn plain(e: ProtoError) -> anyhow::Error {
+pub(crate) fn plain(e: ProtoError) -> anyhow::Error {
     anyhow!(e.message)
 }
 
 /// Record the git status for all threads of the checkout, read once.
-fn refresh_all(store: &Shared, id: &ThreadId) {
+pub(crate) fn refresh_all(store: &Shared, id: &ThreadId) {
     let Ok(ctx) = lock(store).ctx(id) else { return };
     let worktree = matches!(ctx.thread.workspace, Workspace::Worktree { .. });
-    let status = match git::status(Path::new(&ctx.cwd), worktree) {
+    let mut status = match git::status(Path::new(&ctx.cwd), worktree) {
         Ok(status) => status,
         Err(e) => return eprintln!("git: status refresh failed: {e:#}"),
     };
     let mut s = lock(store);
+    s.name_branch(id, &mut status);
     for t in s.checkout_threads(id).unwrap_or_default() {
         if let Err(e) = s.set_branch(&t.id, status.branch.as_deref()) {
             eprintln!("git: status refresh failed: {}", e.message);
         }
         s.record_git_status(&t.id, status.clone());
     }
+    drop(s);
+    crate::merge::refresh(store, id);
+    rebase::refresh(store, id);
 }
 
 /// The worktree a thread is in, as its stashes name it.
-fn worktree(ctx: &ThreadCtx) -> Option<&str> {
+pub(crate) fn worktree(ctx: &ThreadCtx) -> Option<&str> {
     match &ctx.thread.workspace {
         Workspace::Worktree { path, .. } => Some(path),
         _ => None,
     }
 }
 
-fn files(n: u32) -> String {
+pub(crate) fn files(n: u32) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
@@ -181,13 +203,13 @@ pub(crate) fn contains(cwd: &Path, new: &str, old: &str) -> Result<bool> {
     Ok(git::run_git(cwd, &args, LOCAL)?.ok)
 }
 
-fn count(cwd: &Path, args: &[&str]) -> Result<u32> {
+pub(crate) fn count(cwd: &Path, args: &[&str]) -> Result<u32> {
     let args = [&["rev-list", "--count"], args].concat();
     git::ok(cwd, &args)?.parse().context("git rev-list")
 }
 
 /// The files that differ between two commits; `only` is a `--diff-filter`.
-fn differing(cwd: &Path, old: &str, new: &str, only: &str) -> Result<BTreeSet<String>> {
+pub(crate) fn differing(cwd: &Path, old: &str, new: &str, only: &str) -> Result<BTreeSet<String>> {
     let filter = format!("--diff-filter={only}");
     let mut args = vec!["diff-tree", "-r", "-z", "--no-renames", "--name-only"];
     if !only.is_empty() {
@@ -202,7 +224,7 @@ fn differing(cwd: &Path, old: &str, new: &str, only: &str) -> Result<BTreeSet<St
 }
 
 /// Whether `path` is one of `files`, a folder one of them is in, or below one of them.
-fn touches(files: &BTreeSet<String>, path: &str) -> bool {
+pub(crate) fn touches(files: &BTreeSet<String>, path: &str) -> bool {
     let below = format!("{path}/");
     files.contains(path)
         || path
@@ -211,8 +233,8 @@ fn touches(files: &BTreeSet<String>, path: &str) -> bool {
         || (files.range(below.clone()..).next()).is_some_and(|f| f.starts_with(&below))
 }
 
-/// Files that git ignores and that `new` would write over: a stash does not hold them.
-fn ignored_in_the_way(root: &Path, old: &str, new: &str) -> Result<Vec<String>> {
+/// Files that git ignores and that writing those at `new` would write over: a stash does not hold them.
+fn ignored_in_the_way(root: &Path, new: &BTreeSet<String>) -> Result<Vec<String>> {
     let there = |path: &str| {
         let above = path.match_indices('/').map(|(at, _)| &path[..at]);
         let file_above = above
@@ -223,9 +245,7 @@ fn ignored_in_the_way(root: &Path, old: &str, new: &str) -> Result<Vec<String>> 
             .or(found.then_some(path))
             .map(|p| format!("{p}\0"))
     };
-    let ask: String = (differing(root, old, new, "A")?.iter())
-        .filter_map(|p| there(p))
-        .collect();
+    let ask: String = new.iter().filter_map(|p| there(p)).collect();
     if ask.is_empty() {
         return Ok(Vec::new());
     }
@@ -234,8 +254,12 @@ fn ignored_in_the_way(root: &Path, old: &str, new: &str) -> Result<Vec<String>> 
     Ok(git::paths(&out.stdout))
 }
 
-fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {
-    let files = ignored_in_the_way(root, old, new)?;
+pub(crate) fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {
+    refuse_ignored_of(root, &differing(root, old, new, "A")?)
+}
+
+pub(crate) fn refuse_ignored_of(root: &Path, new: &BTreeSet<String>) -> Result<()> {
+    let files = ignored_in_the_way(root, new)?;
     let Some(first) = files.first() else {
         return Ok(());
     };
@@ -247,7 +271,7 @@ fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {
 }
 
 impl Place<'_> {
-    fn of(store: &Shared, ctx: ThreadCtx) -> Result<Place<'_>> {
+    pub fn of(store: &Shared, ctx: ThreadCtx) -> Result<Place<'_>> {
         let root = stash::top(Path::new(&ctx.cwd))?;
         let vault = vault(store, &ctx.thread.project_id.0);
         Ok(Place {
@@ -256,15 +280,25 @@ impl Place<'_> {
             root,
             vault,
             limit: WORKTREE_ADD,
+            #[cfg(test)]
+            meanwhile: None,
         })
     }
 
-    fn id(&self) -> &ThreadId {
+    /// The user's editor does not wait for us: a test says here what it does.
+    pub fn meanwhile(&self) {
+        #[cfg(test)]
+        if let Some(happens) = &self.meanwhile {
+            happens();
+        }
+    }
+
+    pub fn id(&self) -> &ThreadId {
         &self.ctx.thread.id
     }
 
     /// A line in the chat of the thread that asked, and a word to all agents of the checkout.
-    fn tell(&self, line: String, agents: &str) {
+    pub fn tell(&self, line: String, agents: &str) {
         let mut s = lock(self.store);
         let told = s
             .note(self.id(), line)
@@ -274,7 +308,7 @@ impl Place<'_> {
         }
     }
 
-    fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
+    pub fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
         let root = &self.root;
         let here = git::current_branch(root);
         let head = commit_of(root, "HEAD");
@@ -416,24 +450,40 @@ impl Place<'_> {
         Ok((name.clone(), Some(target), args.map(str::to_owned).to_vec()))
     }
 
-    fn pull(&self, stash: bool) -> Result<SyncOutcome> {
+    pub(crate) fn pull(&self, how: Option<UpdateMethod>, stash: bool) -> Result<SyncOutcome> {
         let args = ["rev-parse", "--symbolic-full-name", "@{upstream}"];
         let Ok(full) = git::ok(&self.root, &args) else {
             bail!("this branch follows none on a remote; push it first");
         };
-        self.bring_in(&full, "Pulled", stash)
+        if let Some(done) = self.pull_replaced(&full, stash)? {
+            return Ok(done);
+        }
+        let here = git::current_branch(&self.root).context("check out a branch first")?;
+        let waits = rebase::waiting(self.store, &self.ctx, &self.root, &here)?;
+        if waits.is_some_and(|w| !w.moved) {
+            bail!("the remote has nothing new, only the commits from before the rebase");
+        }
+        self.bring_in(MergeOf::Remote, &full, how, stash)
     }
 
-    fn update(&self, stash: bool) -> Result<SyncOutcome> {
+    pub(crate) fn update(&self, how: Option<UpdateMethod>, stash: bool) -> Result<SyncOutcome> {
         let here = git::current_branch(&self.root).context("check out a branch first")?;
-        let Some((name, full)) = base(self.store, self.id(), &self.root, &here) else {
+        let Some((_, full)) = update_base(self.store, self.id(), &self.root, &here) else {
             bail!("no other branch is known to update {here} from");
         };
-        self.bring_in(&full, &format!("Updated from {name}"), stash)
+        self.bring_in(MergeOf::Base, &full, how, stash)
     }
 
-    /// Merge the ref `full` into the branch that is checked out, or move straight forward to it.
-    fn bring_in(&self, full: &str, what: &str, stash: bool) -> Result<SyncOutcome> {
+    /// Merge the ref `full` into the branch that is checked out, or rebase that if `how` or else the
+    /// project says so. Move straight forward if that is all there is to do.
+    pub fn bring_in(
+        &self,
+        of: MergeOf,
+        full: &str,
+        how: Option<UpdateMethod>,
+        stash: bool,
+    ) -> Result<SyncOutcome> {
+        let what = merge::what(of, &merge::short(full));
         let root = &self.root;
         let here = git::current_branch(root).context("check out a branch first")?;
         let old = commit_of(root, "HEAD").context("there are no commits here yet")?;
@@ -442,10 +492,19 @@ impl Place<'_> {
             return Ok(SyncOutcome::Done);
         }
         let forward = contains(root, &new, &old)?;
+        let mut why = None;
         if !forward {
-            let conflicts = git::conflicts_with(root, full)?;
+            match rebase::how(self.store, &self.ctx, root, &here, of, &new, how)? {
+                How::Rebase => return self.rebase(of, full, stash, None),
+                How::Ask(ask) => return Ok(SyncOutcome::OnRemote(ask)),
+                How::Merge(because) => why = because,
+            }
+            let conflicts = merge::look(root, &new)?;
             if !conflicts.is_empty() {
-                return Ok(SyncOutcome::Conflicts(conflicts));
+                let names = conflicts.iter().map(|f| f.path.clone()).collect();
+                merge::found(self.store, &self.ctx, root, of, full, conflicts, None)
+                    .map_err(plain)?;
+                return Ok(SyncOutcome::Conflicts(names));
             }
         }
         refuse_ignored(root, &old, &new)?;
@@ -485,7 +544,10 @@ impl Place<'_> {
         }
         noted.map_err(plain)?;
         let s = if commits == 1 { "" } else { "s" };
-        let came = format!("{what}: {commits} commit{s}, {}", files(n));
+        let mut came = format!("{what}: {commits} commit{s}, {}", files(n));
+        if let Some(why) = why {
+            came += &format!(". Merged, not rebased: {why}");
+        }
         let agents = format!("Note: the user updated {here} in this checkout. {came}.");
         self.tell(came, &agents);
         if let Some(s) = away
@@ -497,7 +559,7 @@ impl Place<'_> {
     }
 
     /// The changed files that `matter`, and which other thread changed them last.
-    fn in_the_way(&self, matter: impl Fn(&str) -> bool) -> Result<Vec<InTheWay>> {
+    pub fn in_the_way(&self, matter: impl Fn(&str) -> bool) -> Result<Vec<InTheWay>> {
         let mut found = stash::changed(&self.root)?;
         found.retain(|f| matter(&f.path));
         let whose = self.whose(&found).unwrap_or_else(|e| {
@@ -514,17 +576,24 @@ impl Place<'_> {
     }
 
     fn whose(&self, files: &[DirtyFile]) -> Result<HashMap<String, ThreadId>> {
+        let threads = lock(self.store).checkout_threads(self.id());
+        if threads.map_err(plain)?.len() < 2 {
+            return Ok(HashMap::new());
+        }
+        let last = self.authors(files)?.into_iter().filter_map(|(path, ids)| {
+            let last = ids.into_iter().next()?;
+            (last != *self.id()).then_some((path, last))
+        });
+        Ok(last.collect())
+    }
+
+    /// The threads of this checkout whose turns changed these files, the last one first.
+    pub fn authors(&self, files: &[DirtyFile]) -> Result<HashMap<String, Vec<ThreadId>>> {
         let mut whose = HashMap::new();
-        let (threads, cp) = {
-            let s = lock(self.store);
-            (
-                s.checkout_threads(self.id()).map_err(plain)?,
-                s.checkpoints(),
-            )
-        };
-        if files.is_empty() || threads.len() < 2 {
+        if files.is_empty() {
             return Ok(whose);
         }
+        let cp = lock(self.store).checkpoints();
         let turns = lock(self.store).turns_beside(self.id()).map_err(plain)?;
         let pairs: Vec<_> = (turns.iter())
             .map(|(_, before, after)| (before.as_str(), after.as_str()))
@@ -532,16 +601,19 @@ impl Place<'_> {
         let changed = cp.changed_between(&self.ctx.thread.project_id.0, &pairs)?;
         // Snapshots name files from the project's folder, git from the top of the checkout.
         let prefix = git::ok(Path::new(&self.ctx.cwd), &["rev-parse", "--show-prefix"])?;
-        let mut last: HashMap<&str, &ThreadId> = HashMap::new();
+        let mut by: HashMap<&str, Vec<ThreadId>> = HashMap::new();
         for ((thread, ..), names) in turns.iter().zip(&changed) {
             for name in names {
-                last.entry(name).or_insert(thread);
+                let ids = by.entry(name).or_default();
+                if !ids.contains(thread) {
+                    ids.push(thread.clone());
+                }
             }
         }
         for f in files {
             let name = f.path.strip_prefix(&prefix).unwrap_or(&f.path);
-            if let Some(id) = last.get(name).filter(|id| **id != self.id()) {
-                whose.insert(f.path.clone(), (*id).clone());
+            if let Some(ids) = by.get(name) {
+                whose.insert(f.path.clone(), ids.clone());
             }
         }
         Ok(whose)
@@ -549,14 +621,28 @@ impl Place<'_> {
 
     /// Put all changes of the checkout away. Until [`Self::keep`] or [`Self::undo`] a server that
     /// starts again takes it that the step was cut off.
-    fn put_away(&self, branch: Option<&str>) -> Result<Option<Stash>> {
+    pub fn put_away(&self, branch: Option<&str>) -> Result<Option<Stash>> {
+        let Some(stash) = self.copy_away(branch, None)? else {
+            return Ok(None);
+        };
+        self.clear_away(&stash)?;
+        Ok(Some(stash))
+    }
+
+    /// The first half of [`Self::put_away`]: a copy of the changes, or of `only` these. Nothing is
+    /// changed in the checkout.
+    pub fn copy_away(
+        &self,
+        branch: Option<&str>,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Option<Stash>> {
         let branch = branch.context("check out a branch before you stash")?;
         let cp = lock(self.store).checkpoints();
         if let Err(e) = cp.keep(&self.ctx.target(), self.id()) {
             eprintln!("checkpoint: before a stash: {e:#}");
         }
         let id = uuid::Uuid::now_v7().to_string();
-        let Some(files) = self.vault.save(&id, &self.root)? else {
+        let Some(files) = self.vault.save_of(&id, &self.root, only)? else {
             return Ok(None);
         };
         let stash = Stash {
@@ -574,21 +660,27 @@ impl Place<'_> {
             self.vault.forget(&id)?;
             return Err(plain(e));
         }
-        match self.vault.clear(&id, &self.root) {
-            Ok(true) => Ok(Some(stash)),
+        Ok(Some(stash))
+    }
+
+    /// The second half: the changes leave the checkout. After an error all of them are there, and
+    /// the stash is gone or says why it is not.
+    pub fn clear_away(&self, stash: &Stash) -> Result<()> {
+        match self.vault.clear(&stash.id, &self.root) {
+            Ok(true) => Ok(()),
             Ok(false) => {
-                drop_stash(self.store, &stash).map_err(plain)?;
+                drop_stash(self.store, stash).map_err(plain)?;
                 bail!("a file changed meanwhile; try again")
             }
             Err(e) => {
-                self.undo(&stash)?;
+                self.undo(stash)?;
                 Err(e)
             }
         }
     }
 
     /// Bring back what [`Self::put_away`] took, as what it was for did not happen.
-    fn undo(&self, stash: &Stash) -> Result<()> {
+    pub fn undo(&self, stash: &Stash) -> Result<()> {
         let why = match self.vault.restore(&stash.id, &self.root, || Ok(())) {
             Ok(Back::Done) => return drop_stash(self.store, stash).map_err(plain),
             Ok(Back::Conflicts(files)) => {
@@ -603,7 +695,7 @@ impl Place<'_> {
         bail!("it failed, and the changed files are now in a stash: {why}")
     }
 
-    fn keep(&self, stash: &Stash, conflicts: &[String]) -> Result<()> {
+    pub fn keep(&self, stash: &Stash, conflicts: &[String]) -> Result<()> {
         lock(self.store)
             .set_stash(&stash.id, StashState::Kept, conflicts)
             .map_err(plain)
@@ -621,7 +713,7 @@ impl Place<'_> {
     }
 
     /// Bring a stash back. With conflicts it stays, and names them.
-    fn bring_back(&self, stash: &Stash) -> Result<Back> {
+    pub fn bring_back(&self, stash: &Stash) -> Result<Back> {
         let begin = || {
             lock(self.store)
                 .set_stash(&stash.id, StashState::BringingBack, &[])
@@ -652,15 +744,21 @@ impl Place<'_> {
     }
 
     fn restore(&self, id: &str) -> Result<SyncOutcome> {
+        let stash = self.stash_here(id)?;
+        Ok(match self.bring_back(&stash)? {
+            Back::Done => SyncOutcome::Done,
+            Back::Conflicts(files) => SyncOutcome::Conflicts(files),
+        })
+    }
+
+    /// The stash `id`, if this is the checkout it comes back in.
+    pub fn stash_here(&self, id: &str) -> Result<Stash> {
         let stash = find(self.store, &self.ctx, id).map_err(plain)?;
         // Where a server that is cut off now would go on.
         if home(self.store, &stash)? != Path::new(&self.ctx.cwd) {
             bail!("this stash belongs to another checkout; bring it back in its own thread");
         }
-        Ok(match self.bring_back(&stash)? {
-            Back::Done => SyncOutcome::Done,
-            Back::Conflicts(files) => SyncOutcome::Conflicts(files),
-        })
+        Ok(stash)
     }
 }
 
@@ -674,19 +772,19 @@ fn home(store: &Shared, stash: &Stash) -> Result<PathBuf> {
     }))
 }
 
-fn vault(store: &Shared, project_id: &str) -> Vault {
+pub(crate) fn vault(store: &Shared, project_id: &str) -> Vault {
     Vault::new(lock(store).data_dir(), project_id)
 }
 
 /// A stash of the thread's project.
-fn find(store: &Shared, ctx: &ThreadCtx, id: &str) -> Result<Stash, ProtoError> {
+pub(crate) fn find(store: &Shared, ctx: &ThreadCtx, id: &str) -> Result<Stash, ProtoError> {
     let all = lock(store).stashes(&ctx.thread.project_id)?;
     let found = all.into_iter().find(|s| s.id == id);
     found.ok_or_else(|| bad("this stash is gone"))
 }
 
 /// Delete a stash: its row first, as a row without files could not be brought back.
-fn drop_stash(store: &Shared, stash: &Stash) -> Result<(), ProtoError> {
+pub(crate) fn drop_stash(store: &Shared, stash: &Stash) -> Result<(), ProtoError> {
     lock(store).delete_stash(&stash.project_id, &stash.id)?;
     if let Err(e) = vault(store, &stash.project_id.0).forget(&stash.id) {
         eprintln!("stash: files left behind: {e:#}");
@@ -707,6 +805,12 @@ fn with_stash<T>(
     let project = PathBuf::from(lock(store).ctx(&of)?.project_path);
     let turn = git::common_dir(&project).map(|repo| lock_merges(&repo));
     let _turn = turn.as_ref().map(|t| lock(t));
+    let solved = |m: &merge::Merging| m.solves(id);
+    if lock(store).merges()?.iter().any(solved) {
+        return Err(bad(
+            "the conflicts of this stash are being solved; finish or undo that first",
+        ));
+    }
     work(&find(store, &ctx, id)?, &project)
 }
 
@@ -863,7 +967,12 @@ pub fn brought(
 
 /// What `UpdateFromBase` merges: the branch's name, and the ref, the remote's one unless the local
 /// one has all of it.
-fn base(store: &Shared, id: &ThreadId, cwd: &Path, here: &str) -> Option<(String, String)> {
+pub(crate) fn update_base(
+    store: &Shared,
+    id: &ThreadId,
+    cwd: &Path,
+    here: &str,
+) -> Option<(String, String)> {
     let known = lock(store).base_of(id, here);
     let known = known.or_else(|| git::default_branch(cwd))?;
     let there = |full: &str| commit_of(cwd, full).is_some();
@@ -976,12 +1085,20 @@ fn detailed(
         if let Ok(full) = git::ok(&root, &upstream) {
             list.behind = count(&root, &[&full, "--not", "HEAD"])?;
             list.ahead = count(&root, &["HEAD", "--not", &full])?;
+            // The commits from before a rebase are not news.
+            if let Some(push) = rebase::waiting(store, ctx, &root, here)? {
+                let old = push.expect.as_str();
+                list.behind = count(&root, &[&full, "--not", "HEAD", old])?;
+            }
         } else if list.remote.is_some() {
             list.ahead = count(&root, &["HEAD", "--not", "--remotes"])?;
         }
-        if let Some((name, full)) = base(store, &ctx.thread.id, &root, here) {
+        if let Some((name, full)) = update_base(store, &ctx.thread.id, &root, here) {
             list.base_behind = count(&root, &[&full, "--not", "HEAD"])?;
             list.base = Some(name);
+            if list.base_behind > 0 {
+                (list.rebases, list.merges_why) = rebase::plan(store, ctx, &root, here)?;
+            }
         }
     }
     list.current = current;
@@ -1023,7 +1140,7 @@ fn fetch(store: &Shared, id: &ThreadId) -> Result<Option<String>, ProtoError> {
     Ok(error)
 }
 
-fn fetch_from(cwd: &Path, remote: &str) -> Result<()> {
+pub(crate) fn fetch_from(cwd: &Path, remote: &str) -> Result<()> {
     let quiet = git::Quiet::of(cwd)?;
     let args = [
         "-c",

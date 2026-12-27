@@ -261,6 +261,10 @@ pub enum Row {
     /// The first message, which waits for the worktree, and the card of what is done to it.
     Waiting,
     Setup,
+    /// The conflicts in the thread's checkout.
+    Merge,
+    /// The branch was rebased, which can be undone or must be pushed.
+    Rebased,
 }
 
 /// How a run of steps is listed.
@@ -1403,6 +1407,18 @@ impl BunshnApp {
             row: Row::Failed(id),
             muted: false,
         }));
+        if self.merge_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Merge,
+                muted: false,
+            });
+        }
+        if self.rebased_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Rebased,
+                muted: false,
+            });
+        }
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
@@ -1650,6 +1666,14 @@ impl BunshnApp {
             Row::Failed(run) => self.render_failed_action(run, cx),
             Row::Waiting => self.render_waiting(cx),
             Row::Setup => self.render_setup(cx),
+            Row::Merge => match self.merge_on_screen() {
+                Some(m) => self.render_merge(m, cx),
+                None => div().into_any_element(),
+            },
+            Row::Rebased => match self.rebased_on_screen() {
+                Some(r) => self.render_rebased(r, cx),
+                None => div().into_any_element(),
+            },
         };
         self.chat_row()
             .when(ix > 0, |d| d.pt(px(14.)))
@@ -2275,6 +2299,8 @@ mod tests {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }
+                    Row::Merge => "merge".to_owned(),
+                    Row::Rebased => "rebased".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })

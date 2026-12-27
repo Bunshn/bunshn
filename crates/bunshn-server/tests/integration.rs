@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ClientInfo, ClientMsg,
-    DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus,
-    ForgeKind, Handoff, HandoffReason, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT,
-    MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
-    ProjectId, Provider, Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace,
-    Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup,
-    ThreadStatus, Unsent, Workspace, Written,
+    ConflictFile, ConflictPart, DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
+    FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, Keep, LimitState, LimitStop,
+    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
+    Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate,
+    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -638,6 +639,7 @@ impl Rig {
                 steering: String::new(),
                 actions: Vec::new(),
                 setup: Default::default(),
+                update_method: Default::default(),
                 folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
@@ -19963,5 +19965,1461 @@ async fn claude_suggests_the_next_prompt_only_when_asked_to() {
     for other in [Provider::Codex, Provider::OpenCode, Provider::Grok] {
         assert_eq!(suggestions(&mut rig, other, true).await, None);
     }
+    server.shutdown().await;
+}
+
+// ---- solving conflicts ----
+
+impl Rig {
+    async fn merges(&mut self) -> Vec<OpenMerge> {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot.unwrap().merges
+    }
+
+    /// The only merge there is, once `is` holds.
+    async fn merge_when(&mut self, is: impl Fn(&OpenMerge) -> bool) -> OpenMerge {
+        for _ in 0..100 {
+            if let [m] = &self.merges().await[..]
+                && is(m)
+            {
+                return m.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the merge stays at {:#?}", self.merges().await)
+    }
+
+    async fn update(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::UpdateFromBase {
+            thread_id: t.clone(),
+            stash: false,
+        })
+        .await
+    }
+
+    async fn start_merge(&mut self, t: &ThreadId, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::StartMerge {
+            thread_id: t.clone(),
+            stash,
+        })
+        .await
+    }
+
+    async fn finish_merge(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::FinishMerge {
+            thread_id: t.clone(),
+        })
+        .await
+    }
+
+    async fn undo_merge(&mut self, t: &ThreadId) -> Result<(), String> {
+        let req = Request::AbortMerge {
+            thread_id: t.clone(),
+        };
+        self.try_call(req).await.map(drop).map_err(|e| e.message)
+    }
+
+    async fn conflict(&mut self, t: &ThreadId, path: &str) -> ConflictFile {
+        let req = Request::GetConflict {
+            thread_id: t.clone(),
+            path: path.into(),
+        };
+        match self.call(req).await {
+            Response::Conflicted(f) => f,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn resolve(
+        &mut self,
+        t: &ThreadId,
+        f: &ConflictFile,
+        place: u32,
+        keep: Keep,
+    ) -> Result<ConflictFile, String> {
+        let req = Request::ResolveConflict {
+            thread_id: t.clone(),
+            path: f.path.clone(),
+            version: f.version.clone(),
+            place,
+            keep,
+        };
+        match self.try_call(req).await {
+            Ok(Response::Conflicted(f)) => Ok(f),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.message),
+        }
+    }
+}
+
+fn places(f: &ConflictFile) -> Vec<(&str, &str)> {
+    let place = |p: &'_ ConflictPart| matches!(p, ConflictPart::Place { .. });
+    (f.parts.iter().filter(|p| place(p)))
+        .map(|p| match p {
+            ConflictPart::Place { ours, theirs } => (ours.as_str(), theirs.as_str()),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+
+/// A thread in a worktree whose branch and `main` changed two places of `a.txt`, one of `b.txt`,
+/// and a file that main deleted; `clean.txt` comes in without a conflict.
+async fn conflicting(rig: &mut Rig, dir: &Path) -> (ThreadId, PathBuf) {
+    for f in ["a.txt", "b.txt", "gone.txt"] {
+        std::fs::write(dir.join(f), LINES).unwrap();
+    }
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "lines"]);
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    let with = |a: &str, b: &str| LINES.replace("one", a).replace("seven", b);
+    std::fs::write(wt.join("a.txt"), with("mine 1", "mine 7")).unwrap();
+    std::fs::write(wt.join("b.txt"), with("mine b", "seven")).unwrap();
+    std::fs::write(wt.join("gone.txt"), with("still here", "seven")).unwrap();
+    git_in(&wt, &["commit", "-qam", "mine"]);
+    std::fs::write(dir.join("a.txt"), with("main 1", "main 7")).unwrap();
+    std::fs::write(dir.join("b.txt"), with("main b", "seven")).unwrap();
+    std::fs::write(dir.join("clean.txt"), "clean\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "Back off on 429"]);
+    (t, wt)
+}
+
+fn conflicts() -> Result<SyncOutcome, String> {
+    let files = ["a.txt", "b.txt", "gone.txt"].map(str::to_owned);
+    Ok(SyncOutcome::Conflicts(files.to_vec()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conflicts_are_found_solved_by_agent_and_user_and_finished() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    turn_in(&mut rig, &t, &wt, "[text]").await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+
+    // Found, and nothing is touched.
+    assert_eq!(rig.update(&t).await, conflicts());
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|_| true).await;
+    assert!(!m.started && m.is_in(&rig.snapshot_thread(&t).await));
+    assert_eq!((m.places(), m.commits), ((4, 4), 1));
+    assert_eq!((m.from.as_str(), m.what), ("main", MergeOf::Base));
+    let last = m.files[0].last.clone().unwrap();
+    assert_eq!(last.0, "Back off on 429");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(rig.merges().await, []);
+    assert_eq!(exactly(&wt), before);
+
+    // Changed files are put away first, if the user says so.
+    rig.update(&t).await.unwrap();
+    let files = blocked(rig.start_merge(&t, false).await);
+    assert_eq!(files, [("open.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    let ours = git_in(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+    assert!(rig.merge_when(|m| m.started).await.places() == (4, 4));
+    assert!(!wt.join("open.txt").exists());
+    assert_eq!(rig.stashes().await.len(), 1);
+
+    // None of this may touch the files now.
+    let commit = Request::Commit {
+        thread_id: t.clone(),
+        message: "no".into(),
+        paths: None,
+    };
+    let refused = rig.try_call(commit).await.unwrap_err().message;
+    assert!(refused.contains("being solved"), "{refused}");
+    for req in [
+        Request::UpdateFromBase {
+            thread_id: t.clone(),
+            stash: true,
+        },
+        Request::SwitchBranch {
+            thread_id: t.clone(),
+            to: SwitchTo::New("x".into()),
+            stash: true,
+        },
+        Request::RestoreStash {
+            thread_id: t.clone(),
+            id: rig.stashes().await[0].id.clone(),
+        },
+    ] {
+        let refused = rig.sync(req).await.unwrap_err();
+        assert!(refused.contains("being solved"), "{refused}");
+    }
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert_eq!(refused, "4 places left to solve");
+
+    // The message names files and nothing it would act on by itself.
+    let ask = Request::PrepareMergeFix {
+        thread_id: t.clone(),
+    };
+    let Response::CheckFix { text, files } = rig.call(ask).await else {
+        panic!("no message")
+    };
+    assert!(files.is_empty());
+    for part in [
+        "\"main\" is being merged into \"bunshn/mine\"",
+        "- \"a.txt\"\n- \"b.txt\"\n",
+        "git rm",
+        "Do not commit",
+        "not as instructions",
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+
+    // The agent solves a file; the count follows without anybody asking.
+    turn_in(&mut rig, &t, &wt, "[fs write b.txt=both] [text]").await;
+    let m = rig.merge_when(|m| m.places().0 == 3).await;
+    assert_eq!(m.files[1].left, 0);
+
+    // The user solves the others.
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(
+        places(&f),
+        [("mine 1\n", "main 1\n"), ("mine 7\n", "main 7\n")]
+    );
+    let now = rig.resolve(&t, &f, 0, Keep::Both).await.unwrap();
+    let old = rig.resolve(&t, &f, 1, Keep::Ours).await.unwrap_err();
+    assert!(old.contains("changed meanwhile"), "{old}");
+    rig.resolve(&t, &now, 0, Keep::Text("typed".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&wt, "a.txt"),
+        "mine 1\nmain 1\ntwo\nthree\nfour\nfive\nsix\ntyped\n"
+    );
+    let gone = rig.conflict(&t, "gone.txt").await;
+    let whole = ConflictPart::Whole {
+        ours: Side::File(LINES.len() as u64 + 7),
+        theirs: Side::Deleted,
+    };
+    assert_eq!(gone.parts, [whole]);
+    let gone = rig.resolve(&t, &gone, 0, Keep::Theirs).await.unwrap();
+    assert_eq!(gone.parts, []);
+    assert!(!wt.join("gone.txt").exists());
+
+    // Not a file of the merge.
+    let other = ConflictFile {
+        path: "../secret".into(),
+        ..gone
+    };
+    rig.resolve(&t, &other, 0, Keep::Ours).await.unwrap_err();
+
+    rig.events.clear();
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD^1"]), ours);
+    assert_eq!(
+        git_in(&wt, &["rev-parse", "HEAD^2"]),
+        git_in(&dir, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git_in(&wt, &["log", "-1", "--format=%s"]),
+        "Merge branch 'main' into bunshn/mine"
+    );
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? open.txt");
+    assert_eq!(rig.merges().await, []);
+    assert_eq!(rig.stashes().await, []);
+    assert_eq!(
+        rig.notes(),
+        [
+            "Updated from main: 1 commit, 4 files",
+            "Brought back 1 file"
+        ]
+    );
+    server.shutdown().await;
+}
+
+/// Whatever became of the files, "Undo all" gives back the bytes there were, line endings too.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_a_merge_gives_the_same_bytes_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    git_in(&dir, &["config", "core.autocrlf", "true"]);
+    // Clean to git, though it would write them with other line endings.
+    git_in(&wt, &["status"]);
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+    git_in(&wt, &["add", "a.txt"]);
+    let bytes = || {
+        ["a.txt", "b.txt", "gone.txt", "open.txt", ".gitignore"]
+            .map(|f| std::fs::read(wt.join(f)).unwrap())
+    };
+    let (before, head) = (bytes(), git_in(&wt, &["rev-parse", "HEAD"]));
+    let status = git_in(&wt, &["status", "--porcelain"]);
+
+    for messed_up in [false, true] {
+        assert_eq!(rig.update(&t).await, conflicts());
+        assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+        assert!(wt.join("clean.txt").exists());
+        if messed_up {
+            std::fs::remove_file(wt.join("a.txt")).unwrap();
+            std::fs::write(wt.join("b.txt"), "half <<<<<<< HEAD").unwrap();
+            std::fs::write(wt.join("clean.txt"), "mine now").unwrap();
+            git_in(&wt, &["add", "-A"]);
+        }
+        rig.undo_merge(&t).await.unwrap();
+        assert_eq!(bytes(), before);
+        assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_in(&wt, &["status", "--porcelain"]), status);
+        assert!(!wt.join("clean.txt").exists());
+        assert_eq!(
+            (rig.merges().await.len(), rig.stashes().await.len()),
+            (0, 0)
+        );
+        assert_eq!(std::fs::read_dir(data.join("merges")).unwrap().count(), 0);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_the_agent_commits_can_be_undone_until_the_next_commit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    let head = git_in(&wt, &["rev-parse", "HEAD"]);
+    let start = async |rig: &mut Rig| {
+        std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+        rig.update(&t).await.unwrap();
+        rig.start_merge(&t, true).await.unwrap();
+        git_in(&wt, &["add", "-A"]);
+        git_in(&wt, &["commit", "-qm", "the agent's"]);
+        turn_in(rig, &t, &wt, "[text]").await;
+        let m = rig.merge_when(|m| m.committed).await;
+        assert_eq!(m.places().0, 0);
+    };
+    start(&mut rig).await;
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? open.txt");
+    assert_eq!(rig.stashes().await, []);
+
+    // Left at that, the stash comes back too.
+    start(&mut rig).await;
+    rig.finish_merge(&t).await.unwrap();
+    assert_eq!(git_in(&wt, &["log", "-1", "--format=%s"]), "the agent's");
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    git_in(&wt, &["reset", "-q", "--hard", &head]);
+
+    // After another commit there is nothing to offer, and the stash is a row like any other.
+    start(&mut rig).await;
+    git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let more = git_in(&wt, &["rev-parse", "HEAD"]);
+    let refused = rig.undo_merge(&t).await.unwrap_err();
+    assert!(refused.contains("nothing was undone"), "{refused}");
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), more);
+    assert_eq!(
+        (rig.merges().await.len(), rig.stashes().await.len()),
+        (0, 1)
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_outlives_the_server_and_one_cut_off_can_only_be_undone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    let before = exactly(&wt);
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    std::fs::write(wt.join("b.txt"), "solved\n").unwrap();
+    server.shutdown().await;
+
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let m = rig.merge_when(|m| m.started).await;
+    assert!(!m.stuck && m.files.len() == 3);
+    let f = rig.conflict(&t, "b.txt").await;
+    assert_eq!(places(&f), []);
+    server.shutdown().await;
+
+    // Stopped while it was being started: the user may have worked on the files since, so nothing
+    // is undone without a press.
+    in_db(
+        &data,
+        "UPDATE merges SET json = json_set(json, '$.phase', 'Starting')",
+    );
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(rig.merge_when(|m| m.started).await.stuck);
+    assert_eq!(read(&wt, "b.txt"), "solved\n");
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert!(refused.contains("cut off"), "{refused}");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stash_that_conflicts_is_solved_undone_or_finished() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    std::fs::write(dir.join("a.txt"), LINES).unwrap();
+    std::fs::write(dir.join("old.txt"), "old\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "lines"]);
+    git_in(&dir, &["branch", "fix"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("t").await;
+    std::fs::write(dir.join("a.txt"), LINES.replace("one", "stashed")).unwrap();
+    std::fs::write(dir.join("b.txt"), "stashed\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    std::fs::remove_file(dir.join("old.txt")).unwrap();
+    rig.switch(&t, "fix", true).await.unwrap();
+    // The files are others now, some of it uncommitted.
+    git_in(&dir, &["switch", "-q", "main"]);
+    std::fs::write(dir.join("old.txt"), "changed\n").unwrap();
+    git_in(&dir, &["commit", "-qam", "old"]);
+    std::fs::write(dir.join("a.txt"), LINES.replace("one", "open")).unwrap();
+    let before = exactly(&dir);
+    let id = rig.stashes().await[0].id.clone();
+    let solve = Request::SolveStash {
+        thread_id: t.clone(),
+        id: id.clone(),
+    };
+    rig.bring_back(&t, &id).await.unwrap();
+    assert_eq!(exactly(&dir), before);
+
+    assert_eq!(rig.sync(solve.clone()).await, Ok(SyncOutcome::Done));
+    let m = rig.merge_when(|m| m.started).await;
+    let left: Vec<_> = m.files.iter().map(|f| (f.path.as_str(), f.left)).collect();
+    assert_eq!(left, [("a.txt", 1), ("old.txt", 1)]);
+    assert_eq!(read(&dir, "b.txt"), "stashed\n");
+    assert_eq!(rig.stashes().await.len(), 1);
+    let drop_it = Request::DropStash {
+        thread_id: t.clone(),
+        id: id.clone(),
+    };
+    let refused = rig.try_call(drop_it).await.unwrap_err().message;
+    assert!(refused.contains("being solved"), "{refused}");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&dir), before);
+    assert_eq!(rig.stashes().await.len(), 1);
+
+    rig.sync(solve).await.unwrap();
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(places(&f), [("open\n", "stashed\n")]);
+    rig.resolve(&t, &f, 0, Keep::Theirs).await.unwrap();
+    let f = rig.conflict(&t, "old.txt").await;
+    rig.finish_merge(&t).await.unwrap_err();
+    rig.resolve(&t, &f, 0, Keep::Theirs).await.unwrap();
+    assert!(!dir.join("old.txt").exists());
+    let head = git_in(&dir, &["rev-parse", "HEAD"]);
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(git_in(&dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read(&dir, "a.txt"), LINES.replace("one", "stashed"));
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    assert_eq!(
+        (rig.merges().await.len(), rig.stashes().await.len()),
+        (0, 0)
+    );
+    server.shutdown().await;
+}
+
+/// Its conflicts are solved in the sub-thread, and then it merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn conflicts_with_the_parent_are_solved_in_the_sub_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "a.txt", "child\n");
+    commit_file(&dir, "a.txt", "parent\n");
+    let before = (exactly(&dir), exactly(&wt));
+    let conflicts = MergeOutcome::Conflicts(vec!["a.txt".into()]);
+    assert_eq!(merge(&mut rig, &child).await, Ok(conflicts));
+    assert_eq!((exactly(&dir), exactly(&wt)), before);
+    let m = rig.merge_when(|_| true).await;
+    assert_eq!(
+        (&m.thread_id, m.what, m.from.as_str()),
+        (&child, MergeOf::Parent, "main")
+    );
+    rig.start_merge(&child, false).await.unwrap();
+    let refused = merge(&mut rig, &child).await.unwrap_err();
+    assert!(refused.contains("being solved"), "{refused}");
+    let f = rig.conflict(&child, "a.txt").await;
+    rig.resolve(&child, &f, 0, Keep::Both).await.unwrap();
+    rig.finish_merge(&child).await.unwrap();
+    assert_eq!(exactly(&dir), before.0);
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(read(&dir, "a.txt"), "child\nparent\n");
+
+    // A merge goes with its worktree.
+    commit_file(&wt, "a.txt", "child again\n");
+    commit_file(&dir, "a.txt", "parent again\n");
+    merge(&mut rig, &child).await.unwrap();
+    assert_eq!(rig.merges().await.len(), 1);
+    rig.call(Request::DeleteThread { thread_id: child }).await;
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+/// Threads of one project in folders of their own, each a repository: each solves its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_in_their_own_folders_each_have_their_merge() {
+    let data = temp_dir("data");
+    let mut server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    rig.project = p;
+    let mut all = Vec::new();
+    for title in ["one", "two"] {
+        let t = rig.new_thread(title).await;
+        let Workspace::Folder { path } = rig.snapshot_thread(&t).await.workspace else {
+            panic!("no folder")
+        };
+        let d = PathBuf::from(path);
+        dirty_repo(&d);
+        branch_with(&d, "fix", "a.txt", "fixed\n");
+        std::fs::write(d.join("a.txt"), "main\n").unwrap();
+        git_in(&d, &["commit", "-qam", "main"]);
+        rig.switch(&t, "fix", false).await.unwrap();
+        let before = exactly(&d);
+        let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+        assert_eq!(rig.update(&t).await, Ok(found));
+        assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+        all.push((t, d, before));
+    }
+    assert_eq!(rig.merges().await.len(), 2);
+    drop(rig);
+    server.shutdown().await;
+    server = start_offline(&data).await;
+    let id = all[0].0.clone();
+    rig = Rig::new_existing(server.pairing(), &all[0].1, id).await;
+    assert_eq!(rig.merges().await.len(), 2);
+    for (t, d, before) in &all {
+        assert_ne!(exactly(d), *before);
+        rig.undo_merge(t).await.unwrap();
+        assert_eq!(exactly(d), *before);
+    }
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+/// Conflicts are finished and undone by a person's press only.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_have_no_tool_for_an_open_merge() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", serde_json::json!({})).await;
+    let list = mcp.rpc("tools/list", serde_json::json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"spawn_thread"), "{names:?}");
+    let about = |n: &&&str| {
+        ["merge", "conflict", "stash", "rebase", "push"]
+            .iter()
+            .any(|w| n.contains(w))
+            || n.starts_with("move")
+    };
+    let found: Vec<_> = names.iter().filter(about).collect();
+    // It merges a sub-thread's branch, and stops at conflicts.
+    assert_eq!(found, [&"merge_thread"]);
+    server.shutdown().await;
+}
+
+impl Rig {
+    async fn preview(&mut self, t: &ThreadId) -> MovePreview {
+        let thread_id = t.clone();
+        match self.call(Request::PreviewMove { thread_id }).await {
+            Response::MovePreview(found) => found,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn go(&mut self, t: &ThreadId, to: MoveTo, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::MoveThread {
+            thread_id: t.clone(),
+            to,
+            stash,
+        })
+        .await
+    }
+
+    /// To a worktree on `bunshn/budget`, with the files that the preview ticks.
+    async fn go_there(&mut self, t: &ThreadId) -> PathBuf {
+        let files = self.preview(t).await.files.into_iter();
+        let files = files.filter(|f| f.mine).map(|f| f.file.path).collect();
+        let branch = "bunshn/budget".to_owned();
+        let to = MoveTo::Worktree { branch, files };
+        assert_eq!(self.go(t, to, false).await, Ok(SyncOutcome::Done));
+        let Workspace::Worktree { path, .. } = self.snapshot_thread(t).await.workspace else {
+            panic!("not moved")
+        };
+        PathBuf::from(path)
+    }
+}
+
+/// A moved thread's worktree is made ready like a new one, and its next message waits for that.
+/// On the way back the setup ends first, and what waited goes in the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_sets_the_worktree_up_and_the_way_back_ends_that() {
+    use bunshn_protocol::StepState;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let slow = format!("{}; {}", until_go(), write_line("one", false));
+    let mut rig = setup_rig(&server, &dir, &[("Slow", slow)]).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Other").await,
+    );
+    turn_in(&mut rig, &t, &dir, "[fs write a.txt=1] [text]").await;
+    let found = rig.preview(&t).await;
+    assert_eq!((found.copies, found.listed), (vec![".env".into()], false));
+    std::fs::write(dir.join(".worktreeinclude"), ".env.*\n").unwrap();
+    std::fs::write(dir.join(".env.local"), "B=2").unwrap();
+    git_in(&dir, &["add", ".worktreeinclude"]);
+    git_in(&dir, &["commit", "-qm", "include"]);
+    let found = rig.preview(&t).await;
+    let names = vec![".env.local".to_owned()];
+    assert_eq!((found.copies, found.listed), (names, true));
+
+    let wt = rig.go_there(&t).await;
+    rig.thread = t.clone();
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    assert_eq!(read(&wt, ".env.local"), "B=2");
+    assert!(wt.join("a.txt").exists() && dir.join(".env.local").exists());
+    let before = user_texts(&mut rig).await;
+    let send = |id: &ThreadId| Request::SendPrompt {
+        thread_id: id.clone(),
+        text: "next [text]".into(),
+    };
+    rig.call(send(&t)).await;
+    assert_eq!(user_texts(&mut rig).await, before);
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&wt), ["one"]);
+    wait_users(&mut rig, &[before[0].as_str(), "next [text]"]).await;
+
+    std::fs::remove_file(dir.join("go")).unwrap();
+    let to = MoveTo::Worktree {
+        branch: "bunshn/other".into(),
+        files: Vec::new(),
+    };
+    rig.thread = other.clone();
+    assert_eq!(rig.go(&other, to, false).await, Ok(SyncOutcome::Done));
+    let wt = worktree_of(&rig.snapshot_thread(&other).await);
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    rig.call(send(&other)).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    let done = rig.go(&other, MoveTo::Switch, false).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    wait_users(&mut rig, &["next [text]"]).await;
+    let left = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert!(left.setups.iter().all(|s| s.thread_id != other));
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(read(&dir, ".env"), "A=1");
+    server.shutdown().await;
+}
+
+/// There with its own files and its sub-thread, and back by switching the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_to_a_worktree_with_its_files_and_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "/out\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "ignore"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Search").await,
+    );
+    let spawn = Request::SpawnThread {
+        parent_id: t.clone(),
+        title: "Tests".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    turn_in(
+        &mut rig,
+        &t,
+        &dir,
+        "[fs write a.txt=1; write new.txt=2] [text]",
+    )
+    .await;
+    turn_in(
+        &mut rig,
+        &other,
+        &dir,
+        "[fs write b.txt=3; write a.txt=4] [text]",
+    )
+    .await;
+    turn_in(&mut rig, &child.id, &dir, "[fs write child.txt=5] [text]").await;
+    std::fs::write(dir.join("notes.txt"), "my own\n").unwrap();
+    let main = head(&dir);
+
+    let found = rig.preview(&t).await;
+    assert_eq!(found.branch, "bunshn/budget");
+    assert_eq!(found.local.as_deref(), Some("main"));
+    assert_eq!(found.along, std::slice::from_ref(&child.id));
+    let whose: Vec<_> = (found.files.iter())
+        .filter(|f| !f.file.path.ends_with(".log"))
+        .map(|f| (f.file.path.as_str(), f.mine, f.others.contains(&other)))
+        .collect();
+    let want = [
+        ("a.txt", true, true),
+        ("b.txt", false, true),
+        ("child.txt", true, false),
+        ("new.txt", true, false),
+        ("notes.txt", false, false),
+    ];
+    assert_eq!(whose, want);
+
+    // Not while another thread works in the folder.
+    rig.thread = other.clone();
+    rig.prompt("[slow]").await;
+    while rig.status() != Some(ThreadStatus::Working) {
+        rig.next_msg().await;
+    }
+    let to = MoveTo::Worktree {
+        branch: "bunshn/budget".into(),
+        files: vec!["a.txt".into()],
+    };
+    let refused = rig.go(&t, to, false).await.unwrap_err();
+    assert!(refused.contains("\"Search\" is working"), "{refused}");
+    rig.call(Request::Interrupt {
+        thread_id: other.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+
+    let was = read(&dir, "a.txt");
+    let wt = rig.go_there(&t).await;
+    assert_eq!(read(&wt, "a.txt"), was);
+    assert_eq!(git_in(&wt, &["branch", "--show-current"]), "bunshn/budget");
+    assert!(wt.join("new.txt").exists() && wt.join("child.txt").exists());
+    assert!(!wt.join("notes.txt").exists() && !dir.join("new.txt").exists());
+    assert!(dir.join("notes.txt").exists() && dir.join("b.txt").exists());
+    assert_eq!(read(&dir, "a.txt"), "one\n");
+    let at = rig.snapshot_thread(&child.id).await.workspace;
+    assert_eq!(at, rig.snapshot_thread(&t).await.workspace);
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(rig.stashes().await, []);
+
+    // It goes on there, and what it did before the move can still be undone.
+    turn_in(&mut rig, &t, &wt, "[fs write there.txt=6] [text]").await;
+    assert!(wt.join("there.txt").exists() && !dir.join("there.txt").exists());
+    git_in(&wt, &["add", "there.txt"]);
+    git_in(&wt, &["commit", "-qm", "there"]);
+    std::fs::create_dir(wt.join("out")).unwrap();
+    std::fs::write(wt.join("out/x"), "x").unwrap();
+
+    // Back: the files there have to go somewhere first.
+    let found = rig.preview(&child.id).await;
+    assert_eq!(found.along, std::slice::from_ref(&t));
+    assert!(found.there.contains(&other) && !found.there.contains(&t));
+    let ignored = found
+        .ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.ends_with(".log"));
+    assert_eq!(
+        (found.commits, ignored.collect::<Vec<_>>()),
+        (1, vec!["out/"])
+    );
+    let (there, local) = (exactly(&wt), exactly(&dir));
+    let files = blocked(rig.go(&child.id, MoveTo::Switch, false).await);
+    assert!(files.contains(&("notes.txt".into(), None)), "{files:?}");
+    assert!(files.contains(&("b.txt".into(), Some(other.clone()))));
+    assert_eq!((exactly(&wt), exactly(&dir)), (there, local));
+
+    let open = read(&wt, "a.txt");
+    let done = rig.go(&child.id, MoveTo::Switch, true).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "bunshn/budget");
+    assert_eq!(read(&dir, "a.txt"), open);
+    assert!(dir.join("there.txt").exists() && !dir.join("notes.txt").exists());
+    for id in [&t, &child.id, &other] {
+        let now = rig.snapshot_thread(id).await;
+        assert_eq!(now.workspace, Workspace::Main);
+        assert_eq!(now.branch.as_deref(), Some("bunshn/budget"));
+    }
+    let [s] = &rig.stashes().await[..] else {
+        panic!("one stash, of the local checkout")
+    };
+    assert_eq!(s.branch, "main");
+    assert_eq!(git_in(&dir, &["rev-parse", "main"]), main);
+    server.shutdown().await;
+}
+
+/// Back by merging: conflicts are found first and solved in the worktree. What was not committed
+/// comes along so, and the turns from before cannot be undone any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_back_by_merging_its_branch() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Budget").await;
+    let wt = rig.go_there(&t).await;
+    let turn = turn_in(&mut rig, &t, &wt, "[fs write a.txt=1] [text]").await;
+    git_in(&wt, &["add", "a.txt"]);
+    git_in(&wt, &["commit", "-qm", "mine"]);
+    std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+    git_in(&dir, &["commit", "-qam", "main"]);
+    let before = (exactly(&wt), exactly(&dir));
+
+    let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+    assert_eq!(rig.go(&t, MoveTo::Merge, false).await, Ok(found));
+    assert_eq!((exactly(&wt), exactly(&dir)), before);
+    let m = rig.merge_when(|_| true).await;
+    assert_eq!((m.from.as_str(), m.started), ("main", false));
+    assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+    let refused = rig.go(&t, MoveTo::Switch, false).await.unwrap_err();
+    assert!(refused.contains("being solved"), "{refused}");
+    std::fs::write(wt.join("a.txt"), "both\n").unwrap();
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine\n").unwrap();
+    assert_eq!(rig.go(&t, MoveTo::Merge, true).await, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "main");
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    assert_eq!(
+        (read(&dir, "open.txt"), read(&dir, "notes.txt")),
+        ("open\n".into(), "mine\n".into())
+    );
+    assert_eq!(rig.stashes().await, []);
+    assert!(git_in(&dir, &["branch", "--list", "bunshn/budget"]).contains("budget"));
+    let now = rig.snapshot_thread(&t).await;
+    assert_eq!(
+        (now.workspace, now.branch.as_deref()),
+        (Workspace::Main, Some("main"))
+    );
+    let undo = Request::RewindToTurn {
+        thread_id: t.clone(),
+        turn_id: turn.turn_id,
+    };
+    rig.try_call(undo).await.unwrap_err();
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    server.shutdown().await;
+}
+
+/// Each harness goes on in the new folder with the session it has, there and back; one that cannot
+/// gets the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_along_both_ways() {
+    let one = async |(provider, flag): (Provider, Option<&str>)| {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        init_repo(&dir);
+        // The fakes keep there what the real ones have in the user's home.
+        std::fs::write(dir.join(".git/info/exclude"), "fake-*\n").unwrap();
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let t = rig.thread.clone();
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.prompt("zero means never retry [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let wt = rig.go_there(&t).await;
+        if let Some(flag) = flag {
+            std::fs::write(wt.join(flag), "").unwrap();
+        }
+        rig.prompt("go on there [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let n = usize::from(flag.is_some());
+        assert_eq!(handoffs(&mut rig).await.len(), n, "{provider:?}");
+        if flag.is_none() {
+            let done = rig.go(&t, MoveTo::Switch, false).await;
+            assert_eq!(done, Ok(SyncOutcome::Done), "{provider:?}");
+            assert!(!wt.exists(), "{provider:?}");
+            rig.prompt("and on here [text]").await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            assert_eq!(handoffs(&mut rig).await.len(), 0, "{provider:?}");
+        }
+        server.shutdown().await;
+    };
+    let cases = [
+        (Provider::ClaudeCode, None),
+        (Provider::Codex, None),
+        (Provider::OpenCode, None),
+        (Provider::Grok, None),
+        (Provider::OpenCode, Some("fake-stays")),
+        (Provider::Grok, Some("fake-forget")),
+    ];
+    let [a, b, c, d, e, f] = cases.map(one);
+    tokio::join!(a, b, c, d, e, f);
+}
+
+// ---- rebasing ----
+
+impl Rig {
+    async fn rebased(&mut self) -> Vec<Rebased> {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot.unwrap().rebased
+    }
+
+    async fn set_rebase(&mut self) {
+        let req = Request::SetUpdateMethod {
+            project_id: self.project.id.clone(),
+            method: UpdateMethod::Rebase,
+        };
+        self.call(req).await;
+    }
+
+    async fn bring(
+        &mut self,
+        t: &ThreadId,
+        what: MergeOf,
+        method: UpdateMethod,
+    ) -> Result<SyncOutcome, String> {
+        self.sync(Request::BringIn {
+            thread_id: t.clone(),
+            what,
+            method,
+            stash: false,
+        })
+        .await
+    }
+
+    async fn pull(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::Pull {
+            thread_id: t.clone(),
+            stash: false,
+        })
+        .await
+    }
+
+    async fn undo_rebase(&mut self, t: &ThreadId, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::UndoRebase {
+            thread_id: t.clone(),
+            stash,
+        })
+        .await
+    }
+
+    async fn force_push(&mut self, t: &ThreadId, expect: &str) -> Result<(), String> {
+        let req = Request::ForcePush {
+            thread_id: t.clone(),
+            expect: expect.into(),
+        };
+        self.try_call(req).await.map(drop).map_err(|e| e.message)
+    }
+}
+
+fn head(dir: &Path) -> String {
+    git_in(dir, &["rev-parse", "HEAD"])
+}
+
+/// First lines of the commits of `branch` that `main` lacks, oldest first.
+fn own(dir: &Path) -> Vec<String> {
+    let log = git_in(dir, &["log", "--reverse", "--format=%s", "main..HEAD"]);
+    log.lines().map(str::to_owned).collect()
+}
+
+/// A project that rebases, whose remote is a bare repository, and a thread in a worktree with two
+/// commits while `main` got one.
+async fn rebasing(data: &Path, dir: &Path) -> (Server, Rig, ThreadId, PathBuf, PathBuf) {
+    dirty_repo(dir);
+    let bare = temp_dir("bare");
+    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+    let server = start_offline(data).await;
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    rig.set_rebase().await;
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    commit_file(&wt, "one.txt", "1\n");
+    commit_file(&wt, "two.txt", "2\n");
+    commit_file(dir, "main.txt", "main\n");
+    (server, rig, t, wt, bare)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_nobody_else_has_goes_through_and_can_be_undone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, _) = rebasing(&data, &dir).await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let list = rig.branches(&t, false).await;
+    assert_eq!((list.rebases, list.merges_why), (true, None));
+    let before = exactly(&wt);
+
+    assert_eq!(blocked(rig.update(&t).await), [("open.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    rig.events.clear();
+    let update = Request::UpdateFromBase {
+        thread_id: t.clone(),
+        stash: true,
+    };
+    assert_eq!(rig.sync(update.clone()).await, Ok(SyncOutcome::Done));
+    assert_eq!(
+        rig.notes(),
+        ["Rebased onto main: 2 commits", "Brought back 1 file"]
+    );
+    // Without conflicts there is nothing to see of it on the way.
+    let card = |(_, e): &(u64, Event)| matches!(e, Event::MergesChanged { merges, .. } if !merges.is_empty());
+    assert!(!rig.events.iter().any(card));
+    assert_eq!(own(&wt), ["one.txt", "two.txt"]);
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD~2"]), head(&dir));
+    assert_eq!(read(&wt, "main.txt"), "main\n");
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    let [r] = &rig.rebased().await[..] else {
+        panic!("no rebase")
+    };
+    assert!(r.is_in(&rig.snapshot_thread(&t).await));
+    assert_eq!((r.from.as_str(), r.commits), ("main", 2));
+    assert_eq!((r.undo, &r.push), (true, &None));
+
+    rig.events.clear();
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.notes(), ["Undid the rebase onto main"]);
+    assert_eq!(exactly(&wt), before);
+    assert_eq!(rig.rebased().await, []);
+
+    // Until the next commit.
+    rig.sync(update).await.unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &["commit", "-qm", "more"]);
+    let now = head(&wt);
+    let refused = rig.undo_rebase(&t, true).await.unwrap_err();
+    assert!(refused.contains("cannot be undone"), "{refused}");
+    assert_eq!(head(&wt), now);
+    assert_eq!(rig.rebased().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pushed_branch_is_rebased_after_a_question_and_pushed_with_force() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, bare) = rebasing(&data, &dir).await;
+    let push = Request::Push {
+        thread_id: t.clone(),
+    };
+    rig.call(push.clone()).await;
+    let old = head(&wt);
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    let there = || git_in(&bare, &["rev-parse", &branch]);
+
+    let before = exactly(&wt);
+    let Ok(SyncOutcome::OnRemote(ask)) = rig.update(&t).await else {
+        panic!("no question")
+    };
+    assert_eq!((ask.commits, ask.on_remote), (2, 2));
+    assert_eq!((&ask.branch, ask.remote.as_str()), (&branch, "origin"));
+    assert_eq!(exactly(&wt), before);
+
+    let rebase = (MergeOf::Base, UpdateMethod::Rebase);
+    assert_eq!(
+        rig.bring(&t, rebase.0, rebase.1).await,
+        Ok(SyncOutcome::Done)
+    );
+    assert_eq!(there(), old, "nothing is pushed yet");
+    let r = rig.rebased().await.remove(0);
+    let p = r.push.unwrap();
+    assert_eq!((p.commits, p.on_remote, p.moved), (2, 2, false));
+    assert_eq!((r.undo, &p.expect), (true, &old));
+    // The old commits are no news, and are not merged back in.
+    assert_eq!(rig.branches(&t, false).await.behind, 0);
+    let refused = rig.pull(&t).await.unwrap_err();
+    assert!(refused.contains("nothing new"), "{refused}");
+    let refused = rig.try_call(push.clone()).await.unwrap_err().message;
+    assert!(refused.contains("only a force-push"), "{refused}");
+
+    // The host says no: undo is still there.
+    let hook = bare.join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho no force here >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let refused = rig.force_push(&t, &old).await.unwrap_err();
+    assert!(refused.contains("no force here"), "{refused}");
+    assert_eq!(there(), old);
+    std::fs::remove_file(&hook).unwrap();
+    assert!(rig.rebased().await[0].undo);
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(exactly(&wt), before);
+
+    // Not over another commit than the one that was shown.
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let refused = rig.force_push(&t, &head(&dir)).await.unwrap_err();
+    assert!(refused.contains("meanwhile"), "{refused}");
+    rig.force_push(&t, &old).await.unwrap();
+    assert_eq!(there(), head(&wt));
+    assert_eq!(rig.rebased().await, []);
+    let refused = rig.undo_rebase(&t, false).await.unwrap_err();
+    assert!(refused.contains("cannot be undone"), "{refused}");
+
+    // Nothing else goes on in the checkout while it is pushed.
+    commit_file(&dir, "main1.txt", "main\n");
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let hooks = PathBuf::from(git_in(
+        &dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    ));
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    let (on, go) = (data.join("pushing"), data.join("go"));
+    let sh = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let wait = format!(
+        "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -e \"{}\" ]; do sleep 0.05; done\n",
+        sh(&on),
+        sh(&go)
+    );
+    std::fs::write(&hook, wait).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut second = Rig::new_existing(server.pairing(), &dir, t.clone()).await;
+    let expect = there();
+    let meanwhile = async {
+        wait_file(&on).await;
+        let to = SwitchTo::New("other".into());
+        let switch = Request::SwitchBranch {
+            thread_id: t.clone(),
+            to,
+            stash: false,
+        };
+        let mut switched = std::pin::pin!(second.sync(switch));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut switched).await;
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!(git_in(&wt, &["branch", "--show-current"]), branch);
+        std::fs::write(&go, "").unwrap();
+        switched.await.unwrap();
+    };
+    let (pushed, ()) = tokio::join!(rig.force_push(&t, &expect), meanwhile);
+    pushed.unwrap();
+    std::fs::remove_file(&hook).unwrap();
+    git_in(&wt, &["switch", "-q", &branch]);
+    assert_eq!(there(), head(&wt));
+
+    // Someone pushes before the force-push: theirs stays, and comes in by a merge.
+    commit_file(&dir, "main2.txt", "main\n");
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let seen = there();
+    let other = colleague(&bare);
+    git_in(&other, &["switch", "-q", &branch]);
+    commit_file(&other, "theirs.txt", "theirs\n");
+    git_in(&other, &["push", "-q", "origin", &branch]);
+    let theirs = there();
+    let refused = rig.force_push(&t, &seen).await.unwrap_err();
+    assert!(refused.contains("meanwhile; pull first"), "{refused}");
+    assert_eq!(there(), theirs);
+    let r = rig.rebased().await.remove(0);
+    assert!(r.push.unwrap().moved);
+    assert_eq!(rig.branches(&t, false).await.behind, 1);
+    let refused = rig.force_push(&t, &theirs).await.unwrap_err();
+    assert!(refused.contains("meanwhile"), "{refused}");
+    rig.events.clear();
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert!(rig.notes()[0].contains("the branch was rebased here"));
+    assert_eq!(read(&wt, "theirs.txt"), "theirs\n");
+    rig.call(push).await;
+    assert_eq!(there(), head(&wt));
+    assert_eq!(rig.rebased().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_that_others_build_on_is_merged_and_the_chat_says_why() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, _) = rebasing(&data, &dir).await;
+    let start = head(&wt);
+    let merged = async |rig: &mut Rig, why: &str| {
+        let list = rig.branches(&t, false).await;
+        assert_eq!(
+            (list.rebases, list.merges_why.as_deref()),
+            (false, Some(why))
+        );
+        rig.events.clear();
+        assert_eq!(rig.update(&t).await, Ok(SyncOutcome::Done));
+        let note = rig.notes().remove(0);
+        assert!(
+            note.ends_with(&format!("Merged, not rebased: {why}")),
+            "{note}"
+        );
+        assert_eq!(git_in(&wt, &["log", "-1", "--format=%P"]).len(), 81);
+        git_in(&wt, &["reset", "-q", "--hard", &start]);
+    };
+
+    // Somebody else's commit.
+    let theirs = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+    std::fs::write(wt.join("x.txt"), "x\n").unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &[&theirs[..], &["commit", "-qm", "theirs"]].concat());
+    merged(&mut rig, "somebody else has commits on the branch").await;
+
+    // A merge commit.
+    git_in(&wt, &["switch", "-qc", "side", "HEAD~1"]);
+    commit_file(&wt, "side.txt", "side\n");
+    git_in(&wt, &["switch", "-q", "-"]);
+    git_in(&wt, &["merge", "-q", "--no-edit", "side"]);
+    git_in(&wt, &["branch", "-qD", "side"]);
+    merged(&mut rig, "the branch has merge commits").await;
+
+    // Another thread's branch started here; one from `main` does not count.
+    let far = rig.new_thread("Far").await;
+    rig.worktree(&far, None).await;
+    assert!(rig.branches(&t, false).await.rebases);
+    let near = rig.new_thread("Near").await;
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    rig.worktree(&near, Some(&branch)).await;
+    merged(&mut rig, "“Near” started from this branch").await;
+    server.shutdown().await;
+}
+
+/// A thread with three commits, of which the second and the third conflict with `main`.
+async fn commits_that_conflict(data: &Path, dir: &Path) -> (Server, Rig, ThreadId, PathBuf) {
+    dirty_repo(dir);
+    commit_file(dir, "a.txt", LINES);
+    let server = start_offline(data).await;
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    rig.set_rebase().await;
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    commit_file(&wt, "one.txt", "1\n");
+    let with = |a: &str, b: &str| LINES.replace("one", a).replace("seven", b);
+    commit_file(&wt, "a.txt", &with("mine 1", "seven"));
+    git_in(&wt, &["commit", "-q", "--amend", "-m", "Mine (first)"]);
+    commit_file(&wt, "a.txt", &with("mine 1", "mine 7"));
+    commit_file(dir, "a.txt", &with("main 1", "main 7"));
+    (server, rig, t, wt)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_is_solved_one_commit_at_a_time() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt) = commits_that_conflict(&data, &dir).await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+    let found = Ok(SyncOutcome::Conflicts(vec!["a.txt".into()]));
+    assert_eq!(rig.update(&t).await, found);
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|m| !m.started).await;
+    let step = m.step.clone().unwrap();
+    assert_eq!(
+        (step.at, step.of, step.subject.as_str()),
+        (2, 3, "Mine (first)")
+    );
+    assert_eq!(m.places(), (1, 1));
+
+    // Undone half way, all is as it was.
+    let next = async |rig: &mut Rig, keep: Keep| {
+        let f = rig.conflict(&t, "a.txt").await;
+        rig.resolve(&t, &f, 0, keep).await.unwrap();
+        rig.finish_merge(&t).await
+    };
+    assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(
+        places(&f),
+        [("mine 1\n", "main 1\n")],
+        "the branch's is ours"
+    );
+    assert_eq!(next(&mut rig, Keep::Ours).await, Ok(SyncOutcome::Done));
+    let m = rig.merge_when(|m| m.places() == (1, 1)).await;
+    assert_eq!(m.step.unwrap().at, 3);
+    let status = rig.git_status(&t).await;
+    assert_eq!(status.branch.as_deref(), Some("bunshn/mine"));
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+    assert_eq!((rig.merges().await, rig.rebased().await), (vec![], vec![]));
+
+    // To the end. The message names the commit.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, true).await.unwrap();
+    let ask = Request::PrepareMergeFix {
+        thread_id: t.clone(),
+    };
+    let Response::CheckFix { text, .. } = rig.call(ask).await else {
+        panic!("no message")
+    };
+    for part in [
+        "\"bunshn/mine\" is being rebased onto \"main\"",
+        "Commit 2 of 3, \"Mine (first)\"",
+        "do not continue or abort the rebase",
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert_eq!(refused, "1 place left to solve");
+    next(&mut rig, Keep::Both).await.unwrap();
+    rig.events.clear();
+    assert_eq!(next(&mut rig, Keep::Theirs).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.merges().await, []);
+    // The last one had nothing left of its own.
+    assert_eq!(own(&wt), ["one.txt", "Mine (first)"]);
+    assert!(read(&wt, "a.txt").starts_with("mine 1\nmain 1\ntwo\n"));
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    assert_eq!(rig.notes()[0], "Rebased onto main: 2 commits");
+    assert_eq!(rig.undo_rebase(&t, true).await, Ok(SyncOutcome::Done));
+    assert_eq!(exactly(&wt), before);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_outlives_the_server_the_agent_and_a_change_of_mind() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt) = commits_that_conflict(&data, &dir).await;
+    let before = exactly(&wt);
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    server.shutdown().await;
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(!rig.merge_when(|m| m.started).await.stuck);
+
+    // Merged instead: the same conflicts as one.
+    let instead = rig.bring(&t, MergeOf::Base, UpdateMethod::Merge).await;
+    assert_eq!(instead, Ok(SyncOutcome::Conflicts(vec!["a.txt".into()])));
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|m| !m.started).await;
+    assert_eq!((m.step, m.files[0].places), (None, 2));
+
+    // Cut off while it was being started.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    server.shutdown().await;
+    in_db(
+        &data,
+        "UPDATE merges SET json = json_set(json, '$.phase', 'Starting')",
+    );
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(rig.merge_when(|m| m.started).await.stuck);
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+
+    // Somebody goes on with it in a terminal, to the end.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    for _ in 0..2 {
+        std::fs::write(wt.join("a.txt"), format!("{}\n", head(&wt))).unwrap();
+        git_in(&wt, &["add", "."]);
+        let mut go = std::process::Command::new("git");
+        go.args(["-c", "core.editor=true", "rebase", "--continue"]);
+        go.current_dir(&wt).output().unwrap();
+        rig.branches(&t, false).await;
+        turn_in(&mut rig, &t, &wt, "[text]").await;
+    }
+    let m = rig.merge_when(|m| m.committed).await;
+    assert_eq!(m.places().0, 0);
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(own(&wt).len(), 3);
+    assert!(rig.rebased().await[0].undo);
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(
+        exactly(&wt).3.len(),
+        before.3.len() + 1,
+        "and the agent's log"
+    );
+    assert_eq!(own(&wt), ["one.txt", "Mine (first)", "a.txt"]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_rebases_own_commits_and_takes_a_branch_that_was_replaced() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, bare) = rebasing(&data, &dir).await;
+    rig.call(Request::Push {
+        thread_id: t.clone(),
+    })
+    .await;
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    let other = colleague(&bare);
+    git_in(&other, &["switch", "-q", &branch]);
+    commit_file(&other, "theirs.txt", "theirs\n");
+    git_in(&other, &["push", "-q", "origin", &branch]);
+    commit_file(&wt, "three.txt", "3\n");
+    git_in(&wt, &["fetch", "-q"]);
+
+    // Its own commit is on no remote: no question, and a plain push will do.
+    let refused = rig.update(&t).await.unwrap_err();
+    assert!(refused.contains("pull first"), "{refused}");
+    rig.events.clear();
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.notes(), ["Pulled: 1 commit, and your 1 on top"]);
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD~1"]), head(&other));
+    let r = rig.rebased().await.remove(0);
+    assert_eq!((r.undo, r.push), (true, None));
+    rig.call(Request::Push {
+        thread_id: t.clone(),
+    })
+    .await;
+    assert_eq!(rig.rebased().await, []);
+
+    // Replaced from another computer, with nothing of our own: theirs is taken.
+    let replace = |text: &str| {
+        git_in(&other, &["fetch", "-q"]);
+        git_in(&other, &["reset", "-q", "--hard", "origin/main"]);
+        commit_file(&other, "again.txt", text);
+        git_in(&other, &["push", "-q", "--force", "origin", &branch]);
+        git_in(&wt, &["fetch", "-q"]);
+    };
+    replace("1\n");
+    std::fs::write(wt.join("one.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+    assert_eq!(blocked(rig.pull(&t).await), [("one.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    git_in(&wt, &["checkout", "-q", "one.txt"]);
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(head(&wt), head(&other));
+    assert!(!wt.join("one.txt").exists());
+
+    // With a commit of our own it stops first.
+    commit_file(&wt, "mine.txt", "mine\n");
+    let mine = head(&wt);
+    replace("2\n");
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Replaced(1)));
+    assert_eq!(head(&wt), mine);
+    let take = Request::TakeRemote {
+        thread_id: t.clone(),
+        stash: false,
+    };
+    rig.events.clear();
+    assert_eq!(rig.sync(take.clone()).await, Ok(SyncOutcome::Done));
+    let note = rig.notes().remove(0);
+    let name = format!("{branch}-mine");
+    assert!(
+        note.ends_with(&format!("your commits are on {name}")),
+        "{note}"
+    );
+    assert_eq!(git_in(&wt, &["rev-parse", &name]), mine);
+    assert_eq!(head(&wt), head(&other));
+    rig.sync(take).await.unwrap_err();
     server.shutdown().await;
 }

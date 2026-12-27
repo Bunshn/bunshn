@@ -401,7 +401,7 @@ impl BunshnApp {
         let show_name = show_bar && used + bar_w + name_w <= card + 40.;
         let new_worktree = self.new_worktree();
         let ws_label = self.ws_label();
-        let can_ws = self.can_new_worktree();
+        let can_ws = self.can_new_worktree() || self.can_move();
         let thread = self.selected_thread();
         let branch = match (&self.draft, thread) {
             (_, Some(t)) => self.branch_of(t),

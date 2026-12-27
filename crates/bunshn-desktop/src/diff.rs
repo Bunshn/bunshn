@@ -1860,7 +1860,7 @@ fn drawn(text: &str, wrap: bool) -> String {
     s
 }
 
-fn line_text(text: &str, wrap: bool) -> Div {
+pub(crate) fn line_text(text: &str, wrap: bool) -> Div {
     div()
         .flex_1()
         .min_w_0()

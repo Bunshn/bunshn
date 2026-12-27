@@ -3,8 +3,8 @@
 //! Session tab, and as a card over the message box when one cannot come back.
 
 use bunshn_protocol::{
-    BranchHolder, BranchInfo, BranchList, InTheWay, ProjectId, Request, Response, Stash, StashFate,
-    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, Workspace,
+    BranchHolder, BranchInfo, BranchList, InTheWay, MergeOf, ProjectId, Request, Response, Stash,
+    StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, UpdateMethod, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
@@ -40,6 +40,11 @@ pub enum Act {
     Switch(SwitchTo),
     Pull,
     Update,
+    /// An update or a pull with the user's answer to how.
+    By(MergeOf, UpdateMethod),
+    UndoRebase,
+    /// Keep the own commits as a branch, and take the remote's.
+    TakeRemote,
 }
 
 impl Act {
@@ -52,6 +57,14 @@ impl Act {
             },
             Act::Pull => Request::Pull { thread_id, stash },
             Act::Update => Request::UpdateFromBase { thread_id, stash },
+            Act::By(what, method) => Request::BringIn {
+                thread_id,
+                what,
+                method,
+                stash,
+            },
+            Act::UndoRebase => Request::UndoRebase { thread_id, stash },
+            Act::TakeRemote => Request::TakeRemote { thread_id, stash },
         }
     }
 
@@ -59,7 +72,10 @@ impl Act {
         match self {
             Act::Switch(_) => "Stash and switch",
             Act::Pull => "Stash and pull",
-            Act::Update => "Stash and update",
+            Act::By(MergeOf::Remote, _) | Act::TakeRemote => "Stash and pull",
+            Act::By(_, UpdateMethod::Rebase) => "Stash and rebase",
+            Act::Update | Act::By(..) => "Stash and update",
+            Act::UndoRebase => "Stash and undo",
         }
     }
 }
@@ -110,6 +126,15 @@ impl BranchMenu {
         }
     }
 
+    pub(crate) fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Gives what it was.
+    pub(crate) fn set_running(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.running, on)
+    }
+
     fn list_of(&self, id: &ThreadId) -> Option<&BranchList> {
         let (of, list) = self.list.as_ref()?;
         (of == id).then_some(list)
@@ -157,6 +182,39 @@ pub(crate) fn stashes_of<'a>(all: &'a [Stash], t: &Thread) -> Vec<&'a Stash> {
     all.iter().filter(here).collect()
 }
 
+/// A line of the menu: `what` can be done, where, and its button. Without a `place`, `what` can be
+/// long, as with the name of a branch in it, and takes as many lines as it needs.
+fn sync_row(
+    glyph: &str,
+    what: String,
+    place: String,
+    button: impl IntoElement,
+    pal: &Palette,
+) -> AnyElement {
+    let what = div().font_weight(FontWeight::MEDIUM).child(what);
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(30.))
+        .px(px(8.))
+        .child(mark(glyph, pal.muted_fg));
+    let row = match place.is_empty() {
+        true => row.child(what.flex_1().min_w_0()),
+        false => row.child(what.flex_none()).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::text::SM))
+                .text_color(pal.muted_fg)
+                .child(place),
+        ),
+    };
+    row.child(div().flex_none().child(button))
+        .into_any_element()
+}
+
 impl BunshnApp {
     /// The other threads that a switch in the checkout of `t` moves too.
     fn also_moved(&self, t: &Thread) -> Vec<&Thread> {
@@ -170,13 +228,13 @@ impl BunshnApp {
         self.threads.iter().filter(same).collect()
     }
 
-    fn quoted(&self, id: &ThreadId) -> String {
+    pub(crate) fn quoted(&self, id: &ThreadId) -> String {
         let t = self.threads.iter().find(|t| &t.id == id);
         t.map_or_else(|| "another thread".to_owned(), |t| format!("“{}”", t.title))
     }
 
     /// Why nothing can be switched or updated just now.
-    fn branches_off(&self, t: &Thread, list: Option<&BranchList>) -> Option<String> {
+    pub(crate) fn branches_off(&self, t: &Thread, list: Option<&BranchList>) -> Option<String> {
         if t.status != ThreadStatus::Idle {
             return Some("after this turn".to_owned());
         }
@@ -295,12 +353,21 @@ impl BunshnApp {
                     }
                     return;
                 }
-                Some(Ok(Response::Sync(SyncOutcome::Conflicts(files)))) => {
+                // Nothing was changed; the card in the chat goes on from there.
+                Some(Ok(Response::Sync(SyncOutcome::Conflicts(_)))) => {
                     app.branch_menu.open = None;
-                    let note = Notification::error(conflict_text(&files))
-                        .title("Conflicts, nothing changed")
-                        .autohide(false);
-                    return window.push_notification(note, cx);
+                    if shown {
+                        app.tl_list.set_follow_mode(FollowMode::Tail);
+                    }
+                    return;
+                }
+                Some(Ok(Response::Sync(SyncOutcome::OnRemote(ask)))) => {
+                    app.branch_menu.open = None;
+                    return app.ask_rebase(thread, ask, stash, window, cx);
+                }
+                Some(Ok(Response::Sync(SyncOutcome::Replaced(own)))) => {
+                    app.branch_menu.open = None;
+                    return app.ask_replaced(thread, own, stash, window, cx);
                 }
                 Some(Err(e)) => e,
                 Some(Ok(_)) => return,
@@ -317,7 +384,12 @@ impl BunshnApp {
     }
 
     /// The files on disk are others now.
-    fn checkout_moved(&mut self, thread: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn checkout_moved(
+        &mut self,
+        thread: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.files.stale |= self.files.thread.as_ref() == Some(thread);
         self.code.stale |= self.code.thread.as_ref() == Some(thread);
         self.reload_stale(window, cx);
@@ -588,30 +660,7 @@ impl BunshnApp {
     ) -> Vec<AnyElement> {
         let remote = l.remote.clone().unwrap_or_default();
         let row = |glyph: &str, what: String, place: String, button: Button| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(30.))
-                .px(px(8.))
-                .child(mark(glyph, pal.muted_fg))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(what),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(place),
-                )
-                .child(button.outline().small())
-                .into_any_element()
+            sync_row(glyph, what, place, button.outline().small(), pal)
         };
         let act = |id: &'static str, label: &'static str, act: Act, cx: &mut Context<Self>| {
             let id_of = t.id.clone();
@@ -623,11 +672,18 @@ impl BunshnApp {
                     a.sync_branch(id_of.clone(), act.clone(), false, window, cx);
                 }))
         };
-        let blocked = |act: Act, cx: &mut Context<Self>| {
-            let (of, files) = self.branch_menu.blocked.as_ref()?;
-            (*of == act).then(|| {
+        // Under the row it began at, whichever way it goes on.
+        let blocked = |row: MergeOf, cx: &mut Context<Self>| {
+            let (act, files) = self.branch_menu.blocked.as_ref()?;
+            let of = match act {
+                Act::Pull | Act::TakeRemote => MergeOf::Remote,
+                Act::Update => MergeOf::Base,
+                Act::By(what, _) => *what,
+                Act::Switch(_) | Act::UndoRebase => return None,
+            };
+            (of == row).then(|| {
                 blocked_box(pal)
-                    .child(self.render_blocked(t, act, files, on, pal, cx))
+                    .child(self.render_blocked(t, act.clone(), files, on, pal, cx))
                     .into_any_element()
             })
         };
@@ -636,15 +692,39 @@ impl BunshnApp {
             let button = act("branch-pull", "Pull", Act::Pull, cx);
             let place = format!("on {remote}");
             rows.push(row("arrow-down", commits(l.behind, true), place, button));
-            rows.extend(blocked(Act::Pull, cx));
+            rows.extend(blocked(MergeOf::Remote, cx));
         }
         if let Some(base) = l.base.as_ref().filter(|_| l.base_behind > 0) {
-            let button = act("branch-update", "Update", Act::Update, cx);
+            let label = if l.rebases { "Rebase" } else { "Update" };
+            let mut button = act("branch-update", label, Act::Update, cx);
+            if l.rebases && l.behind > 0 {
+                button = button.disabled(true).tooltip("Pull first");
+            } else if let Some(why) = &l.merges_why {
+                button = button.tooltip(format!("Merges, not rebases: {why}"));
+            }
             let what = commits(l.base_behind, true);
             rows.push(row("git-merge", what, format!("on {base}"), button));
-            rows.extend(blocked(Act::Update, cx));
+            rows.extend(blocked(MergeOf::Base, cx));
         }
-        if l.ahead > 0 && l.remote.is_some() {
+        let rebased = self.rebased_in(t);
+        if let Some(r) = rebased.filter(|r| r.undo) {
+            let what = format!("Rebased onto {}", r.from);
+            let button = self.undo_button(t, cx);
+            rows.push(row("git-merge", what, String::new(), button));
+            if let Some((Act::UndoRebase, files)) = &self.branch_menu.blocked {
+                let act = Act::UndoRebase;
+                let files = self.render_blocked(t, act, files, on, pal, cx);
+                rows.push(blocked_box(pal).child(files).into_any_element());
+            }
+        }
+        if let Some((r, p)) = rebased.and_then(|r| Some((r, r.push.as_ref()?))) {
+            // Someone's new commits have the row for a pull.
+            if !p.moved {
+                let button = self.push_button(t, p, cx);
+                let what = crate::rebase::replaces(p, &r.branch);
+                rows.push(row("arrow-up", what, String::new(), button));
+            }
+        } else if l.ahead > 0 && l.remote.is_some() {
             let id = t.id.clone();
             let button = Button::new("branch-push")
                 .label("Push")
@@ -771,6 +851,52 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let small = px(theme::text::SM);
+        let back = match act {
+            Act::Switch(_) => "Stashed changes come back when you return to this branch.",
+            _ => "Stashed changes come back right after.",
+        };
+        let label = act.stash_label();
+        let (stash, commit) = ((t.id.clone(), act.clone()), (t.id.clone(), act));
+        self.render_in_the_way(blocked, pal)
+            .pl(px(30.))
+            .pr(px(10.))
+            .pb(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("stash-and-go")
+                            .primary()
+                            .small()
+                            .icon(icon("archive"))
+                            .label(label)
+                            .disabled(!on)
+                            .on_click(cx.listener(move |a, _, window, cx| {
+                                let (id, act) = stash.clone();
+                                a.sync_branch(id, act, true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("commit-and-go")
+                            .outline()
+                            .small()
+                            .icon(icon("git-commit-horizontal"))
+                            .label("Commit…")
+                            .disabled(!on)
+                            .on_click(cx.listener(move |a, _, window, cx| {
+                                let (id, act) = commit.clone();
+                                a.branch_menu.open = None;
+                                a.commit_then(id, act, window, cx)
+                            })),
+                    ),
+            )
+            .child(div().text_size(small).text_color(pal.muted_fg).child(back))
+    }
+
+    /// The changed files in the way, and whose they are.
+    pub(crate) fn render_in_the_way(&self, blocked: &[InTheWay], pal: &Palette) -> Div {
         const SHOWN: usize = 100;
         let n = blocked.len();
         let head = match n {
@@ -809,19 +935,10 @@ impl BunshnApp {
                         .child(self.quoted(id))
                 }))
         });
-        let back = match act {
-            Act::Switch(_) => "Stashed changes come back when you return to this branch.",
-            _ => "Stashed changes come back right after.",
-        };
-        let label = act.stash_label();
-        let (stash, commit) = ((t.id.clone(), act.clone()), (t.id.clone(), act));
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pl(px(30.))
-            .pr(px(10.))
-            .pb(px(8.))
             .child(
                 div()
                     .text_color(pal.warning_fg)
@@ -848,37 +965,6 @@ impl BunshnApp {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("stash-and-go")
-                            .primary()
-                            .small()
-                            .icon(icon("archive"))
-                            .label(label)
-                            .disabled(!on)
-                            .on_click(cx.listener(move |a, _, window, cx| {
-                                let (id, act) = stash.clone();
-                                a.sync_branch(id, act, true, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("commit-and-go")
-                            .outline()
-                            .small()
-                            .icon(icon("git-commit-horizontal"))
-                            .label("Commit…")
-                            .disabled(!on)
-                            .on_click(cx.listener(move |a, _, window, cx| {
-                                let (id, act) = commit.clone();
-                                a.branch_menu.open = None;
-                                a.commit_then(id, act, window, cx)
-                            })),
-                    ),
-            )
-            .child(div().text_size(small).text_color(pal.muted_fg).child(back))
     }
 
     // ---- stashes ------------------------------------------------------------------------------
@@ -1036,6 +1122,9 @@ impl BunshnApp {
     /// The card over the message box for a stash of this branch that conflicts with it.
     pub(crate) fn render_stash_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.selected_thread()?;
+        if self.merge_in(t).is_some() {
+            return None;
+        }
         let branch = self.branch_of(t)?;
         let s = stashes_of(&self.stashes, t).into_iter().rev().find(|s| {
             s.branch == branch && !s.conflicts.is_empty() && !self.branch_menu.aside.contains(&s.id)
@@ -1094,9 +1183,10 @@ impl BunshnApp {
                         .flex()
                         .gap(px(8.))
                         .pl(px(22.))
+                        .children(self.solve_buttons(t, Some(s.id.clone()), cx))
                         .child(
                             Button::new("stash-card-keep")
-                                .primary()
+                                .outline()
                                 .small()
                                 .icon(icon("git-branch-plus"))
                                 .label("Keep as a branch")
@@ -1228,7 +1318,7 @@ enum StashPlace {
     Gone,
 }
 
-fn mark(name: &str, colour: Hsla) -> AnyElement {
+pub(crate) fn mark(name: &str, colour: Hsla) -> AnyElement {
     icon(name)
         .with_size(Size::Size(px(theme::glyph::MD)))
         .text_color(colour)
@@ -1317,13 +1407,15 @@ impl Render for FateView {
 #[cfg(test)]
 mod tests {
     // Not all of it: gpui-kit's glob import has its own `test` attribute.
-    use super::{Act, FateView, Pick, Place, found, new_name, stashes_of};
+    use super::{Act, FateView, Pick, Place, found, new_name, stashes_of, sync_row};
     use crate::drawn::{self, working};
     use bunshn_protocol::{
         BranchInfo, BranchList, DirtyFile, DirtyStatus, InTheWay, ProjectId, Request, Response,
         Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, Workspace,
     };
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, Styled as _, TestAppContext, div, px,
+    };
 
     fn branch(name: &str, remote: bool) -> BranchInfo {
         BranchInfo {
@@ -1357,6 +1449,32 @@ mod tests {
             files: 2,
             conflicts: Vec::new(),
         }
+    }
+
+    /// The line names the whole branch that a force-push replaces, however long it is.
+    #[gpui_kit::test]
+    fn a_long_line_keeps_its_button_in_the_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&Default::default(), cx);
+        });
+        let cx = cx.add_empty_window();
+        let at = gpui_kit::point(px(0.), px(0.));
+        cx.draw(at, gpui_kit::size(px(320.), px(400.)), |_, cx| {
+            let button = div().debug_selector(|| "go".into()).w(px(90.)).h(px(24.));
+            let what = "3 commits replace 3 on origin/bunshn/a-branch-with-quite-a-long-name";
+            let pal = crate::theme::palette(cx);
+            div().w_full().child(sync_row(
+                "arrow-up",
+                what.into(),
+                String::new(),
+                button,
+                &pal,
+            ))
+        });
+        let go = cx.debug_bounds("go").expect("the button");
+        assert!(go.right() <= px(320.), "{go:?}");
+        assert_eq!(go.size.width, px(90.));
     }
 
     #[core::prelude::v1::test]

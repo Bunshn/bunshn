@@ -64,6 +64,9 @@ pub(crate) fn run_git_in(
         "for-each-ref",
         "rev-list",
         "check-ignore",
+        "commit-tree",
+        "update-ref",
+        "var",
     ];
     if args.first().is_some_and(|a| inert.contains(a)) {
         return run_with(command(cwd, args), stdin, timeout);
@@ -424,21 +427,90 @@ fn add_within(
         }
         n += 1;
     };
+    add_at(project, &path, &branch, base, timeout)?;
+    Ok((path, branch))
+}
+
+fn add_at(project: &Path, path: &Path, branch: &str, base: &str, timeout: Duration) -> Result<()> {
     let dir = path.to_string_lossy();
     let added = run_git(
         project,
-        &["worktree", "add", "-b", &branch, &dir, base],
+        &["worktree", "add", "--no-track", "-b", branch, &dir, base],
         timeout,
     );
     let err = match added {
-        Ok(out) if out.ok => return Ok((path, branch)),
+        Ok(out) if out.ok => return Ok(()),
         Ok(out) => anyhow!("git worktree add: {}", out.stderr.trim()),
         Err(e) => e,
     };
     // One cut off by the time limit is left behind, and locked.
     let _ = run_git(project, &["worktree", "unlock", &dir], LOCAL);
-    let _ = remove_worktree(project, &path, &branch, true, true);
+    let _ = remove_worktree(project, path, branch, still_at(project, branch, base), true);
     Err(err)
+}
+
+/// Whether the branch is at the commit `base`, so that deleting it loses nothing.
+pub fn still_at(project: &Path, branch: &str, base: &str) -> bool {
+    let of = |rev: String| ok(project, &["rev-parse", "--verify", "-q", &rev]).ok();
+    let tip = of(format!("refs/heads/{branch}^{{commit}}"));
+    tip.is_some() && tip == of(format!("{base}^{{commit}}"))
+}
+
+/// A name for the branch of a new worktree that no branch has, from a thread's title.
+pub fn free_branch(project: &Path, prefix: &str, title: &str) -> String {
+    let slug = slugify(title);
+    let names = (2..).map(|n| format!("{prefix}{slug}-{n}"));
+    std::iter::once(format!("{prefix}{slug}"))
+        .chain(names.take(1000))
+        .find(|b| !has_branch(project, b))
+        .unwrap_or_default()
+}
+
+pub fn has_branch(cwd: &Path, name: &str) -> bool {
+    let full = format!("refs/heads/{name}");
+    ok(cwd, &["rev-parse", "--verify", "-q", &full]).is_ok()
+}
+
+/// Like [`add_worktree`], on the new branch `branch` from the commit `base`. `begin` hears of the
+/// folder before git writes anything.
+pub fn add_worktree_on(
+    project: &Path,
+    root: &Path,
+    branch: &str,
+    base: &str,
+    begin: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    if !is_repo_root(project) {
+        bail!("project is not the root of a git repository");
+    }
+    let full = format!("refs/heads/{branch}");
+    if branch.starts_with('-')
+        || branch == "HEAD"
+        || !run_git(project, &["check-ref-format", &full], LOCAL)?.ok
+    {
+        bail!("git does not allow a branch to be called {branch}");
+    }
+    // The clean-up after a failure deletes the branch: it must be the one made here.
+    if has_branch(project, branch) {
+        bail!("there is a branch {branch} already");
+    }
+    let slug = slugify(branch.rsplit('/').next().unwrap_or(branch));
+    std::fs::create_dir_all(root)?;
+    let names = (2..).map(|n| format!("{slug}-{n}"));
+    for name in std::iter::once(slug.clone()).chain(names.take(1000)) {
+        let path = root.join(name);
+        match std::fs::create_dir(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => made?,
+        }
+        if let Err(e) = begin(&path) {
+            let _ = std::fs::remove_dir(&path);
+            return Err(e);
+        }
+        add_at(project, &path, branch, base, WORKTREE_ADD)?;
+        return Ok(path);
+    }
+    bail!("no folder is free for {branch}")
 }
 
 /// Remove a worktree (retrying briefly: on Windows an agent that was just stopped may still hold
@@ -468,8 +540,10 @@ pub fn remove_worktree(
         last = out.stderr.trim().to_owned();
         // On Windows an earlier attempt can delete the worktree's `.git` file and then stop at a
         // file still held open, leaving a folder git no longer calls a worktree: delete it here.
-        // Without `force` only after such an attempt: git began it because nothing would be lost.
-        if (force || attempt > 0) && last.contains("is not a working tree") {
+        if worktree.exists() && last.contains("is not a working tree") {
+            if !force && !holds_only(project, worktree, &format!("refs/heads/{branch}"))? {
+                bail!("{path} has files that are not on {branch}, and stays");
+            }
             let _ = std::fs::remove_dir_all(worktree);
         }
         // Already gone (e.g. deleted by hand): just forget it.
@@ -495,6 +569,51 @@ pub fn remove_worktree(
     } else {
         Ok(Some(out.stderr.trim().to_owned()))
     }
+}
+
+/// Whether all files in `folder`, which need not be a worktree any more, are as in the commit `rev`
+/// or ignored by git. Some may be missing; a missing `.gitignore` is put back to tell what that is.
+pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
+    // As git writes it: git does not take the `\\?\` form that `common_dir` gives on Windows.
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let git_dir = PathBuf::from(ok(project, &args)?);
+    let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
+    let quiet = Quiet::of(project)?;
+    let run = |args: &[&str], stdin: Option<&[u8]>| -> Result<Output> {
+        let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
+        quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+        cmd.env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", folder)
+            .env("GIT_INDEX_FILE", &index);
+        let out = run_with(cmd, stdin, WORKTREE_ADD)?;
+        if !out.ok {
+            bail!("git {}: {}", args[0], out.stderr.trim());
+        }
+        Ok(out)
+    };
+    let look = (|| {
+        run(&["read-tree", rev], None)?;
+        // A removal that stopped may have taken these first, and then what they ignore looks new.
+        let mut rules = Vec::new();
+        for path in paths(&run(&["ls-files", "-z"], None)?.stdout) {
+            let at = folder.join(&path);
+            if at.ends_with(".gitignore") && !at.exists() && at.parent().is_some_and(Path::is_dir) {
+                rules.extend_from_slice(path.as_bytes());
+                rules.push(0);
+            }
+        }
+        if !rules.is_empty() {
+            run(&["checkout-index", "-z", "--stdin"], Some(&rules))?;
+        }
+        let args = ["--porcelain", "-z", "--untracked-files=all", "--no-renames"];
+        run(&[&["status"], &args[..]].concat(), None)
+    })();
+    let _ = std::fs::remove_file(&index);
+    // What was staged is told from HEAD, which is the project's here: only the second column counts.
+    let lines = paths(&look?.stdout);
+    Ok(lines
+        .iter()
+        .all(|l| matches!(l.as_bytes().get(1), Some(b' ' | b'D'))))
 }
 
 /// Commit in `cwd` with the user's own identity. `paths: None` stages everything first.
@@ -822,6 +941,21 @@ pub fn push(cwd: &Path) -> Result<()> {
         bail!("git push: {}", out.stderr.trim());
     }
     Ok(())
+}
+
+/// Put `head` on the branch `theirs` (its full name) of `remote`, in place of the commit `expect`
+/// and of no other.
+pub(crate) fn push_over(
+    cwd: &Path,
+    remote: &str,
+    theirs: &str,
+    head: &str,
+    expect: &str,
+    timeout: Duration,
+) -> Result<Output> {
+    let lease = format!("--force-with-lease={theirs}:{expect}");
+    let what = format!("{head}:{theirs}");
+    run_hooked(cwd, &["push", &lease, "--", remote, &what], timeout)
 }
 
 /// The diff to describe in a commit message: tracked changes plus the names of new files,
@@ -1193,6 +1327,83 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert_eq!(add().unwrap().1, "bunshn/fix-it");
         // The next thread of that title has one of its own.
         assert_eq!(add().unwrap().1, "bunshn/fix-it-2");
+    }
+
+    /// Somebody made a branch of that name a moment before: the clean-up must not take it.
+    #[test]
+    fn a_failed_worktree_leaves_the_branch_of_somebody_else() {
+        let (dir, repo) = repo();
+        let base = ok(&repo, &["rev-parse", "HEAD"]).unwrap();
+        ok(&repo, &["switch", "-q", "-c", "theirs"]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = [
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+        ];
+        ok(&repo, &[&me[..], &commit, &["-m", "work"]].concat()).unwrap();
+        ok(&repo, &["switch", "-q", "-"]).unwrap();
+        let tree = dir.join("tree");
+        assert!(add_at(&repo, &tree, "theirs", base.trim(), WORKTREE_ADD).is_err());
+        assert!(has_branch(&repo, "theirs") && !tree.exists());
+    }
+
+    /// Its own commits have nothing to do with the branch it starts from.
+    #[test]
+    fn a_new_worktree_follows_no_remote_branch() {
+        let (dir, repo) = repo();
+        let me = repo.to_string_lossy();
+        ok(&repo, &["remote", "add", "origin", &me]).unwrap();
+        ok(&repo, &["fetch", "-q", "origin"]).unwrap();
+        let refs = ok(
+            &repo,
+            &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        );
+        let refs = refs.unwrap();
+        let base = refs
+            .lines()
+            .find(|r| r.contains('/') && !r.ends_with("HEAD"))
+            .unwrap();
+        let root = dir.join("trees");
+        let (tree, _) = add_worktree(&repo, &root, "bunshn/", "x", Some(base)).unwrap();
+        assert!(ok(&tree, &["rev-parse", "@{upstream}"]).is_err());
+    }
+
+    /// A folder that git no longer calls a worktree, as a removal stopped half way, can have been
+    /// worked in since.
+    #[test]
+    fn what_is_left_of_a_worktree_is_looked_at_before_it_goes() {
+        let (dir, repo) = repo();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        ok(&repo, &["add", "."]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "files"];
+        ok(&repo, &[&me[..], &commit].concat()).unwrap();
+        let tree = dir.join("tree");
+        let half_gone = || {
+            let add = ["worktree", "add", "-q", "-B", "b", &tree.to_string_lossy()];
+            ok(&repo, &add).unwrap();
+            std::fs::remove_file(tree.join(".git")).unwrap();
+            std::fs::remove_file(tree.join("b.txt")).unwrap();
+            std::fs::remove_file(tree.join(".gitignore")).unwrap();
+            ok(&repo, &["worktree", "prune"]).unwrap();
+            std::fs::write(tree.join("x.log"), "ignored").unwrap();
+        };
+        for (name, text) in [("a.txt", "work\n"), ("new.txt", "new\n")] {
+            half_gone();
+            std::fs::write(tree.join(name), text).unwrap();
+            let e = remove_worktree(&repo, &tree, "b", false, false).unwrap_err();
+            assert!(e.to_string().contains("stays"), "{e}");
+            assert_eq!(std::fs::read_to_string(tree.join(name)).unwrap(), text);
+            std::fs::remove_dir_all(&tree).unwrap();
+        }
+        half_gone();
+        remove_worktree(&repo, &tree, "b", false, false).unwrap();
+        assert!(!tree.exists());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to
