@@ -62,8 +62,8 @@ fun ProjectFolders(app: App, id: String, online: Boolean, onClose: () -> Unit) {
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     // Repositories in its own folder belong to it as they are.
-    val inside by produceState(emptyList<Folder>(), its.own.path, online) {
-        if (online) attempt({}) { value = app.core.look(its.own.path, id).inside.filter { it.git } }
+    val inside by produceState(emptyList<Folder>(), its.own?.path, online) {
+        its.own?.let { own -> if (online) attempt({}) { value = app.core.look(own.path, id).inside.filter { it.git } } }
     }
     Sheet(onClose) {
         if (adding) {
@@ -71,7 +71,11 @@ fun ProjectFolders(app: App, id: String, online: Boolean, onClose: () -> Unit) {
             return@Sheet
         }
         LazyColumn(Modifier.weight(1f, fill = false)) {
-            item { FolderLine(R.drawable.folder, its.own.name, "Agents start here") }
+            item {
+                val own = its.own
+                if (own != null) FolderLine(R.drawable.folder, own.name, "Agents start here")
+                else FolderLine(R.drawable.folder, "No folder", "Each thread works in an empty one of its own")
+            }
             items(inside) { FolderLine(R.drawable.folder_git_2, it.name, "", Modifier.padding(start = 29.dp)) }
             items(its.more, { it.path }) { folder ->
                 FolderLine(R.drawable.folder, folder.name, folder.path) {

@@ -18,6 +18,14 @@ pub struct Endpoint {
     pub auth: String,
 }
 
+/// The port in the line with which `opencode serve --hostname 127.0.0.1 --port 0` says that it
+/// listens. It picks the port itself: one picked for it could be taken before it gets there.
+pub fn listening_port(line: &str) -> Option<u16> {
+    let (_, at) = line.split_once("listening on http://127.0.0.1:")?;
+    let digits = at.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok().filter(|port| *port != 0)
+}
+
 impl Endpoint {
     fn head(&self, method: &str, path: &str, extra: &[(&str, &str)], len: Option<usize>) -> String {
         let mut h = format!(
@@ -251,6 +259,22 @@ pub fn encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_is_read_where_opencode_says_it_listens() {
+        let port = |line| listening_port(line);
+        // 2.6.7, and before.
+        assert_eq!(
+            port("server listening on http://127.0.0.1:65135"),
+            Some(65135)
+        );
+        let old = "opencode server listening on http://127.0.0.1:4096/";
+        assert_eq!(port(old), Some(4096));
+        // Only a server that nobody else can reach.
+        assert_eq!(port("server listening on http://0.0.0.0:4096"), None);
+        assert_eq!(port("server listening on http://127.0.0.1:0"), None);
+        assert_eq!(port("listening for changes"), None);
+    }
 
     #[test]
     fn base64_matches() {

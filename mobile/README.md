@@ -46,7 +46,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 18: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 25: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
 
 ## Build for Android
 
