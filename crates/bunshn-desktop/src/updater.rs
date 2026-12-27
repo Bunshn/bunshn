@@ -15,7 +15,7 @@ use crate::BunshnApp;
 use crate::prefs::row;
 use crate::sidebar::icon;
 use crate::theme::Palette;
-use crate::update::{self, Folder, Got, Version};
+use crate::update::{self, Folder, Got, Hold, Version};
 
 /// After the start, so that it is not in the way of it.
 const FIRST: Duration = Duration::from_secs(15);
@@ -24,6 +24,8 @@ const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a restart that another device asked for waits for files that would be lost. That
 /// device gives up after a minute (`RESTART` in the server's `update.rs`).
 const FILES: Duration = Duration::from_secs(30);
+
+const MOVE: &str = "Move Bunshn to Applications in Finder, then open it again.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum State {
@@ -49,7 +51,10 @@ impl State {
             State::Downloading(v) => format!("Downloading {v}…"),
             State::Newest => "Up to date".into(),
             State::Ready(v) => format!("{v} is ready. The next start of Bunshn installs it."),
-            State::Tell(v) => format!("{v} is out. This copy cannot replace itself."),
+            State::Tell(v) => match Folder::here().and_then(|f| f.hold()) {
+                Some(Hold::Move) => format!("{v} is out. {MOVE}"),
+                _ => format!("{v} is out. This copy cannot replace itself."),
+            },
             State::Failed(why) => format!("Could not update: {why}"),
         }
     }
@@ -78,11 +83,21 @@ pub(crate) enum Restart {
 impl BunshnApp {
     /// Look now and every few hours, while the setting is on.
     pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
+        // Said at the first start, before there is an update that it stops.
+        if Folder::here().is_some_and(|f| f.is_app() && f.hold() == Some(Hold::Move)) {
+            let first = self.settings_err.take();
+            let why = || format!("Bunshn cannot update itself here. {MOVE}");
+            self.settings_err.set(first.or_else(|| Some(why())));
+        }
         if update::current().is_none() {
             return;
         }
         if let Some(here) = Folder::here() {
-            if let Some(v) = here.ready() {
+            if here.is_app()
+                && let Some((v, why)) = here.stuck()
+            {
+                self.updates.state = State::Failed(format!("{v} could not be installed ({why})"));
+            } else if let Some(v) = here.ready() {
                 here.claim();
                 self.updates.state = State::Ready(v);
             } else if let Some((v, why)) = here.bad() {
@@ -321,7 +336,7 @@ impl BunshnApp {
 }
 
 pub(crate) fn restart(window: &mut Window, cx: &mut App) {
-    if let Err(e) = update::start_after_quit() {
+    if let Err(e) = update::start_after_quit(&crate::data_dir()) {
         let why = format!("Bunshn could not start again: {e:#}");
         window.push_notification(
             gpui_kit::component::notification::Notification::error(why),

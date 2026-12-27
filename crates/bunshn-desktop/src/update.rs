@@ -6,22 +6,17 @@ use std::{
     fs, io,
     path::Path,
     process::{Child, Command, Stdio},
-    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
 use bunshn_update::{
-    BACKUP, DESKTOP, KEYS, Programs, Swapped, probe, server_running, wait_for_server_end,
+    BACKUP, DESKTOP, KEYS, ON_TRIAL, Programs, Swapped, TRIAL, TRIED, probe, server_running,
+    unsettled, wait_for_server_end,
 };
-pub use bunshn_update::{CURRENT, Folder, Got, Version, current, find, page, program};
+pub use bunshn_update::{CURRENT, Folder, Got, Hold, Version, current, find, page, program};
 
-/// The new version runs with this until it has reached its server. Later versions must keep it,
-/// and `--version` of both programs: the version before them relies on both.
-const ON_TRIAL: &str = "--updated";
 /// Wait for the Bunshn that started this one to end (its end closes our stdin).
 const AFTER_QUIT: &str = "--after-quit";
-/// How long a new version may take to reach its server.
-const TRIAL: Duration = Duration::from_secs(120);
 
 fn given(flag: &str) -> bool {
     std::env::args().any(|a| a == flag)
@@ -31,7 +26,24 @@ fn given(flag: &str) -> bool {
 fn own_args() -> impl Iterator<Item = std::ffi::OsString> {
     std::env::args_os()
         .skip(1)
-        .filter(|a| a != ON_TRIAL && a != AFTER_QUIT)
+        .filter(|a| a != ON_TRIAL && a != AFTER_QUIT && a != TRIED)
+}
+
+/// The Bunshn that this one starts. Kept to the end of this program: its stdin closes then.
+static NEXT: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+
+fn keep(next: Child) {
+    *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+}
+
+/// macOS: the updater goes on when this program has ended, and opens Bunshn again.
+fn hand_over(here: &Folder, data: &Path) -> Result<()> {
+    let args = own_args().map(|a| a.into_string().ok());
+    let args: Option<Vec<_>> = args.collect();
+    // The updater does not run where this program does.
+    let data = std::path::absolute(data)?;
+    keep(here.hand_over(&data, &args.context("its arguments")?)?);
+    Ok(())
 }
 
 /// First thing in `main`: after "Restart to update", wait for the Bunshn that is quitting.
@@ -42,17 +54,18 @@ pub fn wait_for_quit(data: &Path) {
     }
 }
 
-/// Start this program again once this one has ended. The caller quits.
-pub fn start_after_quit() -> Result<()> {
-    static NEXT: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+/// Start this program again once this one has ended, with the update. The caller quits.
+pub fn start_after_quit(data: &Path) -> Result<()> {
+    if let Some(here) = Folder::here().filter(Folder::is_app) {
+        return hand_over(&here, data);
+    }
     let mut cmd = Command::new(program().context("this program's file")?);
     cmd.args(own_args())
         .arg(AFTER_QUIT)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Kept to the end of this program: its stdin closes then.
-    *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd.spawn()?);
+    keep(cmd.spawn()?);
     Ok(())
 }
 
@@ -83,6 +96,26 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
     if given(ON_TRIAL) || !here.at("").is_dir() {
         return false;
     }
+    let unsettled = |e: anyhow::Error| {
+        let why = unsettled(&e);
+        log(&why);
+        tell(&why);
+        true
+    };
+    if here.is_app() {
+        // Its updater has just opened this one: not again.
+        if given(TRIED) || !for_updater(&here, data) {
+            return false;
+        }
+        return match hand_over(&here, data) {
+            Ok(()) => true,
+            Err(e) if here.on_trial() => unsettled(e),
+            Err(e) => {
+                log(&format!("the updater does not start: {e:#}"));
+                false
+            }
+        };
+    }
     // The user may start Bunshn again while an update has no window yet. Going on would open the
     // data that it copies; so wait, and start what is there then.
     let Some(_lock) = here.lock("lock") else {
@@ -90,15 +123,6 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
             let _ = lock.lock();
         }
         return start(&here.dir().join(DESKTOP), false).is_ok();
-    };
-    let unsettled = |e: anyhow::Error| {
-        let why = format!(
-            "Bunshn could not undo an update that did not work: {e:#}.\n\nIt tries again at the \
-             next start. If that does not help, install Bunshn again; your threads are kept."
-        );
-        log(&why);
-        tell(&why);
-        true
     };
     match here.settle(data, current) {
         Ok(false) => {}
@@ -122,6 +146,7 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
         return false;
     };
     let programs = Programs {
+        seal: &|_| Ok(()),
         probe: &probe,
         start: &|p| start(p, true),
         trial: TRIAL,
@@ -143,6 +168,31 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
             false
         }
     }
+}
+
+/// macOS: whether the updater has something to do before a window opens.
+fn for_updater(here: &Folder, data: &Path) -> bool {
+    // At it now, or cut off.
+    let Some(_lock) = here.lock("lock") else {
+        return true;
+    };
+    if here.on_trial() {
+        return true;
+    }
+    here.sweep();
+    if server_running(data) {
+        return false;
+    }
+    let _ = fs::remove_dir_all(data.join(BACKUP));
+    let Some(_loading) = here.lock("loading") else {
+        return false;
+    };
+    if here.ready().is_none() {
+        here.discard();
+        return false;
+    }
+    // What macOS did not allow it will not allow now. The user can try again.
+    here.stuck().is_none()
 }
 
 /// There is no window yet.

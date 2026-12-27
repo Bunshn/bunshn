@@ -9,6 +9,8 @@
 //! new one is on trial, and Bunshn never opens on an unsettled one), `ok` (written by the new
 //! one), `bad` (a version that did not work here), and the locks `lock` (of a swap) and `loading`
 //! (of `package` and `ready`).
+//!
+//! On macOS that folder is not in the app, and the whole app is swapped: `app.rs`.
 
 use std::{
     fs, io,
@@ -21,7 +23,9 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_lite::io::AsyncReadExt as _;
 use ring::{digest, signature};
 
+mod app;
 mod system;
+pub use app::{Hold, updater};
 pub use system::system_program;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -42,6 +46,25 @@ pub const DESKTOP: &str = if cfg!(windows) {
 } else {
     "bunshn-desktop"
 };
+/// What replaces the app on macOS, in the app.
+pub const UPDATER: &str = "bunshn-updater";
+
+/// The new version runs with this until it has reached its server. Later versions must keep it,
+/// and `--version` of all programs: the version before them relies on both.
+pub const ON_TRIAL: &str = "--updated";
+/// macOS: this start comes from the updater, which has done what it can.
+pub const TRIED: &str = "--update-tried";
+/// How long a new version may take to reach its server.
+pub const TRIAL: Duration = Duration::from_secs(120);
+
+/// What the user reads when neither version is fit to be opened.
+pub fn unsettled(e: &anyhow::Error) -> String {
+    format!(
+        "Bunshn could not undo an update that did not work: {e:#}.\n\nIt tries again at the next \
+         start. If that does not help, install Bunshn again; your threads are kept."
+    )
+}
+
 /// What a swap replaces. The desktop comes last: until then the old one still starts, and mends
 /// a swap that was cut off. (On Windows a running program cannot be replaced in one step: if the
 /// computer goes off between the two renames of the desktop, it has to be installed again.)
@@ -57,15 +80,23 @@ pub fn current() -> Option<Version> {
     Version::parse(CURRENT)
 }
 
-/// The newest version to go to, in GitHub's answer: one release, or a list of them.
-fn newest(current: Version, answer: &[u8]) -> Result<Option<Version>> {
+/// The newest version to go to, in GitHub's answer: one release, or a list of them. With
+/// `need_list` only one that has the signed list of this system.
+fn newest(current: Version, answer: &[u8], need_list: bool) -> Result<Option<Version>> {
     let json: serde_json::Value = serde_json::from_slice(answer).context("not a release list")?;
     let list = match &json {
         serde_json::Value::Array(list) => list.as_slice(),
         one => std::slice::from_ref(one),
     };
-    let tags = list.iter().filter_map(|r| r["tag_name"].as_str());
-    Ok(current.newest(tags.filter_map(|t| t.strip_prefix('v'))))
+    let versions = list.iter().filter_map(|r| {
+        let tag = r["tag_name"].as_str()?.strip_prefix('v')?;
+        let has_list = || {
+            let name = list_name(Version::parse(tag)?);
+            r["assets"].as_array()?.iter().find(|a| a["name"] == name)
+        };
+        (!need_list || has_list().is_some()).then_some(tag)
+    });
+    Ok(current.newest(versions))
 }
 
 /// What a restart ends: "2 agents are working, 1 command is running".
@@ -115,9 +146,20 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The files for macOS come after the release, or not at all if their build failed, so they have
+/// a list of their own.
+const OWN_LIST: bool = cfg!(target_os = "macos");
+
+/// The signed list that names the download of this system.
+fn list_name(v: Version) -> String {
+    let system = if OWN_LIST { "-macos" } else { "" };
+    format!("bunshn-{v}{system}-update.txt")
+}
+
 /// The download of this system.
 fn package_name(v: Version) -> String {
-    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let zip = cfg!(any(windows, target_os = "macos"));
+    let end = if zip { "zip" } else { "tar.gz" };
     format!("{}.{end}", package_folder(v))
 }
 
@@ -231,7 +273,7 @@ impl Source {
         } else {
             format!("{api}/releases/latest")
         };
-        newest(current, &self.get(&url).await?)
+        newest(current, &self.get(&url).await?, OWN_LIST)
     }
 
     /// Where the files of `v` are.
@@ -242,7 +284,7 @@ impl Source {
 
     async fn list(&self, v: Version) -> Result<String> {
         let list = self
-            .get(&format!("{}/bunshn-{v}-update.txt", self.files(v)))
+            .get(&format!("{}/{}", self.files(v), list_name(v)))
             .await?;
         String::from_utf8(list).context("the list is not text")
     }
@@ -317,7 +359,22 @@ pub enum Got {
 
 #[derive(Debug, Clone)]
 pub struct Folder {
+    /// Of the programs.
     dir: PathBuf,
+    /// Of the updates.
+    files: PathBuf,
+    /// macOS: the app that the programs are in.
+    app: Option<PathBuf>,
+}
+
+/// `swap`: the versions and the data folder of an update on trial, or of one that nobody
+/// finished: the computer went off, say.
+struct Note {
+    from: Version,
+    to: Version,
+    /// The two apps.
+    apps: Option<(app::Id, app::Id)>,
+    data: PathBuf,
 }
 
 /// How a swap ended.
@@ -330,6 +387,8 @@ pub enum Swapped {
 
 /// What a swap does to programs, so that tests can use others.
 pub struct Programs<'a> {
+    /// The signature of a new app; asked for no other.
+    pub seal: &'a dyn Fn(&Path) -> Result<()>,
     /// Its `--version` must answer: it is whole and can run on this system.
     pub probe: &'a dyn Fn(&Path, Version) -> Result<()>,
     pub start: &'a dyn Fn(&Path) -> Result<Child>,
@@ -372,12 +431,33 @@ impl Folder {
         let exe = program()?;
         let dir = exe.parent()?.to_path_buf();
         let whole = exe.file_name()? == own && dir.join(other).is_file();
-        whole.then_some(Self { dir })
+        whole.then(|| Self::at_dir(dir))
     }
 
-    /// The programs in `dir` (tests).
+    /// The programs in `dir`.
     pub fn at_dir(dir: PathBuf) -> Self {
-        Self { dir }
+        let app = cfg!(target_os = "macos").then(|| app::of_programs(&dir));
+        match app.flatten() {
+            Some(app) => Self::of_app(app::files(&app), app),
+            None => Self {
+                files: dir.join(".update"),
+                dir,
+                app: None,
+            },
+        }
+    }
+
+    fn of_app(files: PathBuf, app: PathBuf) -> Self {
+        Self {
+            dir: app::programs(&app),
+            files,
+            app: Some(app),
+        }
+    }
+
+    /// Whether this is an app, which only the updater can replace.
+    pub fn is_app(&self) -> bool {
+        self.app.is_some()
     }
 
     /// Whether `v` is downloaded and newer than `current`.
@@ -387,7 +467,7 @@ impl Folder {
     }
 
     pub fn at(&self, name: &str) -> PathBuf {
-        self.dir.join(".update").join(name)
+        self.files.join(name)
     }
 
     /// A new version has not yet said that it works.
@@ -400,18 +480,30 @@ impl Folder {
         &self.dir
     }
 
-    /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), not
-    /// inside a macOS app, whose signature any new file breaks, and not where the user may not
-    /// write.
+    /// Whether Bunshn may replace its own files here.
     pub fn own(&self) -> bool {
-        let system = cfg!(unix) && self.dir.starts_with("/usr");
-        // A start through a link keeps the link's name: the check needs the real folder.
-        let app = fs::canonicalize(&self.dir).map_or(true, |d| d.ends_with("Contents/MacOS"));
-        !system
-            && !app
-            && fs::create_dir_all(self.at("")).is_ok()
+        self.hold().is_none()
+    }
+
+    /// Why it may not: not a package manager's files (the `.deb`), not single files inside a macOS
+    /// app, whose signature any new file breaks, and not where the user may not write.
+    pub fn hold(&self) -> Option<Hold> {
+        if let Some(app) = &self.app {
+            if let Some(hold) = app::hold(app, &self.files) {
+                return Some(hold);
+            }
+        } else {
+            let system = cfg!(unix) && self.dir.starts_with("/usr");
+            // A start through a link keeps the link's name: the check needs the real folder.
+            let app = fs::canonicalize(&self.dir).map_or(true, |d| d.ends_with("Contents/MacOS"));
+            if system || app {
+                return Some(Hold::Cannot);
+            }
+        }
+        let own = fs::create_dir_all(self.at("")).is_ok()
             && fs::write(self.at("probe"), "").is_ok()
-            && fs::remove_file(self.at("probe")).is_ok()
+            && fs::remove_file(self.at("probe")).is_ok();
+        (!own).then_some(Hold::Cannot)
     }
 
     pub fn lock(&self, name: &str) -> Option<fs::File> {
@@ -548,10 +640,23 @@ impl Folder {
         programs: &Programs<'_>,
     ) -> Result<Swapped> {
         let (to, asset) = self.ready_with(keys, from).context("nothing to install")?;
-        let unpacked = self.at("new").join(package_folder(to));
+        let unpacked = match &self.app {
+            Some(_) => self.swapped_app(),
+            None => self.at("new").join(package_folder(to)),
+        };
         let sound = check_file(&self.at("package"), &asset).and_then(|()| {
             fresh_dir(&self.at("new"))?;
             unpack(&self.at("package"), &self.at("new"))?;
+            if self.app.is_some() {
+                // Before anything in it runs.
+                (programs.seal)(&unpacked)?;
+                for p in [SERVER, DESKTOP, UPDATER] {
+                    let program = app::programs(&unpacked).join(p);
+                    (programs.probe)(&program, to).with_context(|| p.to_owned())?;
+                }
+                app::sync_all(&unpacked)?;
+                return Ok(());
+            }
             for p in [SERVER, DESKTOP] {
                 (programs.probe)(&unpacked.join(p), to).with_context(|| p.to_owned())?;
                 sync(&unpacked.join(p))?;
@@ -564,15 +669,31 @@ impl Folder {
             let _ = fs::remove_dir_all(self.at("new"));
             return Ok(Swapped::Back(why));
         }
+        let mut apps = String::new();
+        if let Some(app) = &self.app {
+            ensure!(
+                !app::marked(&unpacked),
+                "macOS would ask about it, so it has to be installed by hand"
+            );
+            let (old, new) = (app::id(app)?, app::id(&unpacked)?);
+            apps = format!("{old} {new}\n");
+        }
         fresh_dir(&self.at("old"))?;
         ensure!(!server_running(data), "a server has started");
         back_up(data).context("a copy of the data")?;
         let _ = fs::remove_file(self.at("ok"));
         let whose = data.to_str().context("the name of the data folder")?;
-        fs::write(self.at("swap.part"), format!("{from}\n{to}\n{whose}"))?;
+        let note = format!("{from}\n{to}\n{apps}{whose}");
+        fs::write(self.at("swap.part"), note)?;
         sync(&self.at("swap.part"))?;
         fs::rename(self.at("swap.part"), self.at("swap"))?;
-        for p in PARTS {
+        if let Some(app) = &self.app
+            && let Err(e) = app::exchange(app, &unpacked)
+        {
+            self.undo(data)?;
+            return Err(anyhow!(e).context("macOS did not let it replace the app"));
+        }
+        for p in self.parts() {
             let (place, new) = (self.dir.join(p), unpacked.join(p));
             if !new.exists() {
                 continue;
@@ -597,25 +718,51 @@ impl Folder {
         Ok(Swapped::Back(why))
     }
 
-    /// Wait until the new version has said that it works; end it if it does not.
+    /// What is replaced one by one. An app is replaced as a whole.
+    fn parts(&self) -> &'static [&'static str] {
+        if self.app.is_some() { &[] } else { &PARTS }
+    }
+
+    /// Where the new app is unpacked, and the old one is while the new one is on trial.
+    fn swapped_app(&self) -> PathBuf {
+        self.at("new").join(app::BUNDLE)
+    }
+
+    /// Wait until the new version has said that it works; end it if it does not. Only `ok` says
+    /// that it works: `child` may be macOS's `open`, whose end tells nothing.
     fn watch(&self, mut child: Child, to: Version, trial: Duration) -> Result<()> {
         let began = Instant::now();
         loop {
             // Before the look at `ok`: it may write that and end at once.
             let ended = child.try_wait()?;
-            if fs::read_to_string(self.at("ok")).is_ok_and(|v| v == to.to_string()) {
+            if self.says_ok(to) {
                 return Ok(());
             }
-            if let Some(status) = ended {
-                bail!("it ended before it was ready ({status})");
+            match (ended, &self.app) {
+                (Some(status), None) => bail!("it ended before it was ready ({status})"),
+                (Some(_), Some(app)) if app::windows(app).is_empty() => {
+                    // It may have written `ok` since the look at it.
+                    if self.says_ok(to) {
+                        return Ok(());
+                    }
+                    bail!("it ended before it was ready");
+                }
+                _ => {}
             }
             if began.elapsed() > trial {
+                if let Some(app) = &self.app {
+                    app::end_windows(app)?;
+                }
                 child.kill()?;
                 child.wait()?;
                 bail!("it was not ready after {} seconds", trial.as_secs());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn says_ok(&self, to: Version) -> bool {
+        fs::read_to_string(self.at("ok")).is_ok_and(|v| v == to.to_string())
     }
 
     /// The new version works: nothing goes back any more.
@@ -637,9 +784,21 @@ impl Folder {
     fn undo(&self, data: &Path) -> Result<()> {
         // Never under a server: it would go on with a database that is half another one.
         ensure!(wait_for_server_end(data), "a server still runs");
+        // Which app is where, its number tells. If the note does not, the app stays that is there:
+        // the data of before is good for both.
+        if let Some(app) = &self.app
+            && let Some(Note {
+                apps: Some((old, new)),
+                ..
+            }) = self.cut_off()
+            && app::id(app).ok() == Some(new)
+            && app::id(&self.swapped_app()).ok() == Some(old)
+        {
+            app::exchange(app, &self.swapped_app()).context("bringing the app back")?;
+        }
         let trash = self.at("new");
         fs::create_dir_all(&trash)?;
-        for p in PARTS {
+        for p in self.parts() {
             let (place, old) = (self.dir.join(p), self.at("old").join(p));
             if !old.exists() {
                 continue;
@@ -654,12 +813,37 @@ impl Folder {
         Ok(())
     }
 
-    /// The versions and the data folder of a swap that nobody finished: the computer went off, say.
-    fn cut_off(&self) -> Option<(Version, Version, PathBuf)> {
+    fn cut_off(&self) -> Option<Note> {
         let text = fs::read_to_string(self.at("swap")).ok()?;
-        let mut lines = text.splitn(3, '\n');
+        let mut lines = text.splitn(if self.app.is_some() { 4 } else { 3 }, '\n');
         let mut version = || Version::parse(lines.next()?);
-        Some((version()?, version()?, lines.next()?.into()))
+        let (from, to) = (version()?, version()?);
+        let apps = match &self.app {
+            Some(_) => {
+                let (old, new) = lines.next()?.split_once(' ')?;
+                Some((old.parse().ok()?, new.parse().ok()?))
+            }
+            None => None,
+        };
+        Some(Note {
+            from,
+            to,
+            apps,
+            data: lines.next()?.into(),
+        })
+    }
+
+    /// The app in its place is neither the old nor the new one, or the old one is gone: there is
+    /// nothing to bring back.
+    fn replaced_since(&self, note: &Note, current: Version) -> bool {
+        let (Some(app), Some((old, new))) = (&self.app, note.apps) else {
+            return current != note.from && current != note.to;
+        };
+        match app::id(app) {
+            Ok(here) if here == old => false,
+            Ok(here) if here == new => app::id(&self.swapped_app()).ok() != Some(old),
+            _ => true,
+        }
     }
 
     /// Settle such a swap. True when the version that runs now is not the one that stays.
@@ -667,15 +851,14 @@ impl Folder {
         if !self.at("swap").exists() {
             return Ok(false);
         }
-        let Some((from, to, data)) = self.cut_off() else {
+        let Some(note) = self.cut_off() else {
             self.undo(data)?;
             return Ok(true);
         };
         // Its own data, which may not be this Bunshn's.
-        let data = &data;
-        let works = fs::read_to_string(self.at("ok")).is_ok_and(|v| v == to.to_string());
+        let (to, data) = (note.to, &note.data);
         // Neither of the two: the user has installed another version since.
-        if works || (current != from && current != to) {
+        if self.says_ok(to) || self.replaced_since(&note, current) {
             self.finish(data);
             return Ok(false);
         }
@@ -706,10 +889,17 @@ fn fresh_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// The system's `tar`; the one of Windows reads zip files too.
+/// The system's `tar`; the one of Windows reads zip files too. On macOS what made the zip of the
+/// app.
 fn unpack(package: &Path, into: &Path) -> Result<()> {
-    let mut cmd = Command::new(system_program("tar")?);
-    cmd.arg("-xf").arg(package).arg("-C").arg(into);
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = Command::new(system_program("ditto")?);
+        cmd.args(["-x", "-k"]).arg(package).arg(into);
+    } else {
+        cmd = Command::new(system_program("tar")?);
+        cmd.arg("-xf").arg(package).arg("-C").arg(into);
+    }
     let done = quiet(&mut cmd).stdin(Stdio::null()).output()?;
     let why = String::from_utf8_lossy(&done.stderr);
     ensure!(done.status.success(), "unpacking: {}", why.trim());
@@ -943,7 +1133,7 @@ mod tests {
             {"tag_name":"v0.6.0-dev.10"},{"tag_name":"v0.7.0-rc.1"},{"tag_name":"nightly"},{},
             {"tag_name":"mobile-v9.9.9"},{"tag_name":"mobile-v9.9.9-dev.9"}]"#;
         let pick = |from: &str, answer: &[u8]| {
-            let found = newest(v(from), answer).unwrap();
+            let found = newest(v(from), answer, false).unwrap();
             found.map(|v| v.to_string())
         };
         assert_eq!(pick("0.5.0", list).as_deref(), Some("0.6.0"));
@@ -952,10 +1142,24 @@ mod tests {
         // A test build that GitHub calls the latest release, by a mistake there.
         assert_eq!(pick("0.5.0", br#"{"tag_name":"v0.6.0-dev.1"}"#), None);
         assert_eq!(pick("0.5.0", br#"{"tag_name":"v0.6.0"}"#).unwrap(), "0.6.0");
-        assert!(newest(v("0.5.0"), b"<html>").is_err());
+        assert!(newest(v("0.5.0"), b"<html>", false).is_err());
     }
 
-    struct Key(Ed25519KeyPair);
+    /// The files for macOS come later than the rest, or not at all.
+    #[test]
+    fn a_release_without_the_files_of_this_system_is_not_new() {
+        let (with, without) = (list_name(v("0.6.0-dev.2")), list_name(v("0.6.0-dev.1")));
+        let list = format!(
+            r#"[{{"tag_name":"v0.6.0-dev.3","assets":[{{"name":"{without}"}}]}},
+            {{"tag_name":"v0.6.0-dev.2","assets":[{{"name":"x"}},{{"name":"{with}"}}]}},
+            {{"tag_name":"v0.6.0-dev.4"}}]"#
+        );
+        let pick = |need| newest(v("0.5.0-dev.1"), list.as_bytes(), need).unwrap();
+        assert_eq!(pick(true), Some(v("0.6.0-dev.2")));
+        assert_eq!(pick(false), Some(v("0.6.0-dev.4")));
+    }
+
+    pub(crate) struct Key(Ed25519KeyPair);
 
     impl Key {
         fn new() -> Self {
@@ -964,7 +1168,7 @@ mod tests {
             Self(Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap())
         }
 
-        fn public(&self) -> String {
+        pub(crate) fn public(&self) -> String {
             hex(self.0.public_key().as_ref())
         }
 
@@ -1031,14 +1235,15 @@ mod tests {
     /// What `packaging/release/sign.mjs` wrote, with a key made for this test.
     #[test]
     fn reads_what_the_release_workflow_signs() {
-        let key = "54bf36255e395b06db2541e002f6d804a659c7e7b6c700f09c4532733162c440";
+        let key = "892a0fb06208bc95ac2955612c55238537df6a553b60e62e0bc7b7a6cd9bdea5";
         let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let list = format!(
-            "6ea0c01398c0ccba04c9217a385f19a75f6b7206214cb706209d225f54b5609e\
-             272cd193a9d5d6a2b8dc932c04153d8bd4b2d43e0776261462f697568078730e\n\
+            "1407c8d5173bee33e4adaeb37ceff681b876479bcf418da0f2067208d6a28797\
+             5fa1f8132d583a43533e924aa48b2b30995aca5b69a621ada5868c01595d7c04\n\
              bunshn 1.2.3-dev.4\n\
+             protocol 29\n\
              {sha} 5 bunshn-1.2.3-dev.4-linux-x86_64.tar.gz\n\
-             {sha} 5 bunshn-1.2.3-dev.4-macos-aarch64.tar.gz\n\
+             {sha} 5 bunshn-1.2.3-dev.4-macos-aarch64.zip\n\
              {sha} 5 bunshn-1.2.3-dev.4-windows-x86_64.zip\n"
         );
         let to = v("1.2.3-dev.4");
@@ -1048,12 +1253,12 @@ mod tests {
     }
 
     /// An installed 0.5.0 with some data, and 0.6.0 downloaded.
-    struct Install {
+    pub(crate) struct Install {
         root: PathBuf,
-        here: Folder,
-        data: PathBuf,
-        key: Key,
-        package: Vec<u8>,
+        pub(crate) here: Folder,
+        pub(crate) data: PathBuf,
+        pub(crate) key: Key,
+        pub(crate) package: Vec<u8>,
     }
 
     impl Drop for Install {
@@ -1063,14 +1268,36 @@ mod tests {
     }
 
     impl Install {
+        /// A folder of programs, and an app where apps can be told apart.
+        fn both(name: &str) -> Vec<Self> {
+            let app = cfg!(unix).then(|| Self::make(&format!("{name}-app"), true));
+            [Some(Self::new(name)), app].into_iter().flatten().collect()
+        }
+
         fn new(name: &str) -> Self {
+            Self::make(name, false)
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn app(name: &str) -> Self {
+            Self::make(name, true)
+        }
+
+        fn make(name: &str, app: bool) -> Self {
             let root = format!("bunshn-update-{name}-{}", std::process::id());
             let root = std::env::temp_dir().join(root);
             let _ = fs::remove_dir_all(&root);
-            let (dir, data) = (root.join("app"), root.join("data"));
+            let data = root.join("data");
+            let place = root.join("app").join(app::BUNDLE);
+            let here = if app {
+                Folder::of_app(root.join("files"), place)
+            } else {
+                Folder::at_dir(root.join("app"))
+            };
+            let dir = here.dir.clone();
             let write = |dir: &Path, what: &str| {
                 fs::create_dir_all(dir.join("licences")).unwrap();
-                for p in [SERVER, DESKTOP, "licences/MIT"] {
+                for p in [SERVER, DESKTOP, UPDATER, "licences/MIT"] {
                     fs::write(dir.join(p), what).unwrap();
                 }
             };
@@ -1084,17 +1311,22 @@ mod tests {
             fs::write(data.join(UNSENT_HERE).join("a"), "a file").unwrap();
 
             let to = v("0.6.0");
-            write(&root.join(package_folder(to)), "new");
+            let folder = if app {
+                app::BUNDLE.to_owned()
+            } else {
+                package_folder(to)
+            };
+            let new = root.join("new").join(&folder);
+            write(&if app { app::programs(&new) } else { new }, "new");
             let file = root.join(package_name(to));
             let packed = Command::new(system_program("tar").unwrap())
                 .args(["-a", "-cf"])
                 .arg(&file)
                 .arg("-C")
-                .arg(&root)
-                .arg(package_folder(to))
+                .arg(root.join("new"))
+                .arg(folder)
                 .status();
             assert!(packed.unwrap().success());
-            let here = Folder { dir };
             assert!(here.own());
             let package = fs::read(file).unwrap();
             let key = Key::new();
@@ -1108,7 +1340,7 @@ mod tests {
         }
 
         /// Hand over `bytes` as the download.
-        fn keep(&self, bytes: &[u8]) -> Result<()> {
+        pub(crate) fn keep(&self, bytes: &[u8]) -> Result<()> {
             let to = v("0.6.0");
             let list = self.key.list("0.6.0", &package_name(to), &self.package);
             let asset = signed_asset(&list, &self.key.public(), to, &package_name(to))?.unwrap();
@@ -1124,6 +1356,7 @@ mod tests {
 
         fn swap(&self, start: &dyn Fn(&Path) -> Result<Child>) -> Result<Swapped> {
             let programs = Programs {
+                seal: &sealed,
                 probe: &|p, _| {
                     ensure!(fs::read_to_string(p)? == "new", "not the new one");
                     Ok(())
@@ -1137,6 +1370,7 @@ mod tests {
 
         fn install(&self) -> Result<Swapped> {
             let programs = Programs {
+                seal: &sealed,
                 probe: &|_, _| Ok(()),
                 start: &|_| panic!("nothing was swapped"),
                 trial: Duration::from_millis(500),
@@ -1158,13 +1392,13 @@ mod tests {
             fs::write(unsent.join("b"), "new").unwrap();
         }
 
-        fn programs(&self) -> String {
+        pub(crate) fn programs(&self) -> String {
             [SERVER, "licences/MIT", DESKTOP]
                 .map(|p| fs::read_to_string(self.here.dir.join(p)).unwrap())
                 .join(" ")
         }
 
-        fn is_as_before(&self) {
+        pub(crate) fn is_as_before(&self) {
             assert_eq!(self.programs(), "old old old");
             let read = |f: &str| fs::read_to_string(self.data.join(f)).ok();
             assert_eq!(read("bunshn.db").as_deref(), Some("old db"));
@@ -1177,6 +1411,11 @@ mod tests {
             assert_eq!(read("unsent-here/list.json").as_deref(), Some("old list"));
             assert!(!self.data.join(BACKUP).exists() && !self.here.at("swap").exists());
         }
+    }
+
+    fn sealed(app: &Path) -> Result<()> {
+        ensure!(app::programs(app).is_dir(), "not an app");
+        Ok(())
     }
 
     fn ends_at_once() -> Result<Child> {
@@ -1207,7 +1446,8 @@ mod tests {
         let app = std::env::temp_dir().join(app);
         let dir = app.join("Contents").join("MacOS");
         fs::create_dir_all(&dir).unwrap();
-        let own = Folder::at_dir(dir.clone()).own();
+        // On a Mac it may replace the whole app.
+        let own = Folder::at_dir(dir.clone()).own() && !cfg!(target_os = "macos");
         let empty = fs::read_dir(&dir).unwrap().next().is_none();
         fs::remove_dir_all(&app).unwrap();
         assert!(!own && empty);
@@ -1223,7 +1463,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let link = root.join("bin");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        let own = Folder::at_dir(link).own();
+        let here = Folder::at_dir(link);
+        assert_eq!(here.is_app(), cfg!(target_os = "macos"));
+        let own = here.own() && !here.is_app();
         let empty = fs::read_dir(&dir).unwrap().next().is_none();
         fs::remove_dir_all(&root).unwrap();
         assert!(!own && empty);
@@ -1231,26 +1473,27 @@ mod tests {
 
     #[test]
     fn a_damaged_download_is_never_ready() {
-        let i = Install::new("damaged");
-        let mut changed = i.package.clone();
-        changed[40] ^= 1;
-        assert!(i.keep(&changed).is_err() && !i.ready());
-        let cut = &i.package[..i.package.len() - 1];
-        assert!(i.keep(cut).is_err() && !i.ready());
-        assert!(i.keep(b"").is_err() && !i.ready());
-        i.keep(&i.package).unwrap();
-        assert!(i.ready());
-        // Changed between the download and the start.
-        fs::write(i.here.at("package"), &changed).unwrap();
-        let end = i.swap(&|_| panic!("started a changed package"));
-        assert!(matches!(end.unwrap(), Swapped::Back(_)));
-        i.is_as_before();
-        assert!(!i.ready());
-        // And its list, by one who does not have the key.
-        i.keep(&i.package).unwrap();
-        let list = Key::new().list("0.6.0", &package_name(v("0.6.0")), &i.package);
-        fs::write(i.here.at("ready"), list).unwrap();
-        assert!(!i.ready());
+        for i in Install::both("damaged") {
+            let mut changed = i.package.clone();
+            changed[40] ^= 1;
+            assert!(i.keep(&changed).is_err() && !i.ready());
+            let cut = &i.package[..i.package.len() - 1];
+            assert!(i.keep(cut).is_err() && !i.ready());
+            assert!(i.keep(b"").is_err() && !i.ready());
+            i.keep(&i.package).unwrap();
+            assert!(i.ready());
+            // Changed between the download and the start.
+            fs::write(i.here.at("package"), &changed).unwrap();
+            let end = i.swap(&|_| panic!("started a changed package"));
+            assert!(matches!(end.unwrap(), Swapped::Back(_)));
+            i.is_as_before();
+            assert!(!i.ready());
+            // And its list, by one who does not have the key.
+            i.keep(&i.package).unwrap();
+            let list = Key::new().list("0.6.0", &package_name(v("0.6.0")), &i.package);
+            fs::write(i.here.at("ready"), list).unwrap();
+            assert!(!i.ready());
+        }
     }
 
     #[test]
@@ -1265,98 +1508,102 @@ mod tests {
 
     #[test]
     fn a_version_that_works_stays() {
-        let i = Install::new("works");
-        i.keep(&i.package).unwrap();
-        let end = i.swap(&|_| {
-            i.migrate();
-            fs::write(i.here.at("ok"), "0.6.0")?;
-            ends_at_once()
-        });
-        // Also when the user has quit it since.
-        assert_eq!(end.unwrap(), Swapped::New);
-        assert_eq!(i.programs(), "new new new");
-        let db = fs::read_to_string(i.data.join("bunshn.db")).unwrap();
-        assert_eq!(db, "new db");
-        assert!(i.here.dir.join("mine.txt").exists());
-        assert!(!i.data.join(BACKUP).exists() && !i.here.at("old").exists() && !i.ready());
-        assert!(!i.here.settle(&i.data, v("0.6.0")).unwrap());
-        assert_eq!(i.programs(), "new new new");
+        for i in Install::both("works") {
+            i.keep(&i.package).unwrap();
+            let end = i.swap(&|_| {
+                i.migrate();
+                fs::write(i.here.at("ok"), "0.6.0")?;
+                ends_at_once()
+            });
+            // Also when the user has quit it since.
+            assert_eq!(end.unwrap(), Swapped::New);
+            assert_eq!(i.programs(), "new new new");
+            let db = fs::read_to_string(i.data.join("bunshn.db")).unwrap();
+            assert_eq!(db, "new db");
+            assert!(i.here.is_app() || i.here.dir.join("mine.txt").exists());
+            assert!(!i.data.join(BACKUP).exists() && !i.here.at("old").exists() && !i.ready());
+            assert!(!i.here.settle(&i.data, v("0.6.0")).unwrap());
+            assert_eq!(i.programs(), "new new new");
+        }
     }
 
     #[test]
     fn a_version_that_does_not_start_goes_back() {
-        let i = Install::new("broken");
-        let starts: [&dyn Fn() -> Result<Child>; 3] =
-            [&ends_at_once, &hangs, &|| bail!("Windows blocks it")];
-        for start in starts {
-            i.keep(&i.package).unwrap();
-            assert_eq!(i.here.bad(), None);
-            let end = i.swap(&|_| {
-                i.migrate();
-                start()
-            });
-            assert!(matches!(end.unwrap(), Swapped::Back(_)));
-            i.is_as_before();
-            // Not tried again at the next start.
-            assert!(!i.ready() && i.here.bad().unwrap().0 == v("0.6.0"));
+        for i in Install::both("broken") {
+            let starts: [&dyn Fn() -> Result<Child>; 3] =
+                [&ends_at_once, &hangs, &|| bail!("Windows blocks it")];
+            for start in starts {
+                i.keep(&i.package).unwrap();
+                assert_eq!(i.here.bad(), None);
+                let end = i.swap(&|_| {
+                    i.migrate();
+                    start()
+                });
+                assert!(matches!(end.unwrap(), Swapped::Back(_)));
+                i.is_as_before();
+                // Not tried again at the next start.
+                assert!(!i.ready() && i.here.bad().unwrap().0 == v("0.6.0"));
+            }
         }
     }
 
     #[test]
     fn what_was_typed_on_trial_is_set_aside() {
-        let i = Install::new("typed");
-        for n in 1..=2 {
-            i.keep(&i.package).unwrap();
-            let end = i.swap(&|_| {
-                i.migrate();
-                ends_at_once()
-            });
-            assert!(matches!(end.unwrap(), Swapped::Back(_)));
-            i.is_as_before();
-            let aside = i.data.join(format!("unsent-here-unread-{n}"));
-            assert_eq!(fs::read_to_string(aside.join("b")).unwrap(), "new");
-        }
-        let told = || fs::read_to_string(i.data.join(UNSENT_UNDONE)).unwrap();
-        assert_eq!(told(), "unsent-here-unread-1\nunsent-here-unread-2\n");
+        for i in Install::both("typed") {
+            for n in 1..=2 {
+                i.keep(&i.package).unwrap();
+                let end = i.swap(&|_| {
+                    i.migrate();
+                    ends_at_once()
+                });
+                assert!(matches!(end.unwrap(), Swapped::Back(_)));
+                i.is_as_before();
+                let aside = i.data.join(format!("unsent-here-unread-{n}"));
+                assert_eq!(fs::read_to_string(aside.join("b")).unwrap(), "new");
+            }
+            let told = || fs::read_to_string(i.data.join(UNSENT_UNDONE)).unwrap();
+            assert_eq!(told(), "unsent-here-unread-1\nunsent-here-unread-2\n");
 
-        // Nothing new in it, also when an undo that was cut off runs again: nothing to keep.
-        back_up(&i.data).unwrap();
-        fs::remove_file(i.data.join(UNSENT_HERE).join("a")).unwrap();
-        put_back(&i.data).unwrap();
-        put_back(&i.data).unwrap();
-        assert!(!i.data.join("unsent-here-unread-3").exists());
-        assert_eq!(told().lines().count(), 2);
-        fs::remove_dir_all(i.data.join(BACKUP)).unwrap();
-        i.is_as_before();
+            // Nothing new in it, also when an undo that was cut off runs again: nothing to keep.
+            back_up(&i.data).unwrap();
+            fs::remove_file(i.data.join(UNSENT_HERE).join("a")).unwrap();
+            put_back(&i.data).unwrap();
+            put_back(&i.data).unwrap();
+            assert!(!i.data.join("unsent-here-unread-3").exists());
+            assert_eq!(told().lines().count(), 2);
+            fs::remove_dir_all(i.data.join(BACKUP)).unwrap();
+            i.is_as_before();
+        }
     }
 
     /// It may hold the database of the new version open.
     #[test]
     fn nothing_goes_back_under_a_running_server() {
-        let i = Install::new("server");
-        i.keep(&i.package).unwrap();
-        let lock = fs::File::create(i.data.join(bunshn_protocol::SERVER_LOCK)).unwrap();
-        lock.lock().unwrap();
-        let end = i.swap(&|_| panic!("started beside a server"));
-        assert!(end.is_err() && !i.here.at("swap").exists());
-        drop(lock);
-        i.is_as_before();
+        for i in Install::both("server") {
+            i.keep(&i.package).unwrap();
+            let lock = fs::File::create(i.data.join(bunshn_protocol::SERVER_LOCK)).unwrap();
+            lock.lock().unwrap();
+            let end = i.swap(&|_| panic!("started beside a server"));
+            assert!(end.is_err() && !i.here.at("swap").exists());
+            drop(lock);
+            i.is_as_before();
 
-        let held = std::cell::RefCell::new(None);
-        let end = i.swap(&|_| {
-            i.migrate();
-            let lock = fs::File::create(i.data.join(bunshn_protocol::SERVER_LOCK))?;
-            lock.lock()?;
-            held.replace(Some(lock));
-            ends_at_once()
-        });
-        assert!(end.is_err() && i.here.at("swap").exists());
-        let db = || fs::read_to_string(i.data.join("bunshn.db")).unwrap();
-        assert_eq!(db(), "new db");
-        // The next start, when it has ended.
-        held.take();
-        assert!(i.here.settle(&i.data, v("0.6.0")).unwrap());
-        i.is_as_before();
+            let held = std::cell::RefCell::new(None);
+            let end = i.swap(&|_| {
+                i.migrate();
+                let lock = fs::File::create(i.data.join(bunshn_protocol::SERVER_LOCK))?;
+                lock.lock()?;
+                held.replace(Some(lock));
+                ends_at_once()
+            });
+            assert!(end.is_err() && i.here.at("swap").exists());
+            let db = || fs::read_to_string(i.data.join("bunshn.db")).unwrap();
+            assert_eq!(db(), "new db");
+            // The next start, when it has ended.
+            held.take();
+            assert!(i.here.settle(&i.data, v("0.6.0")).unwrap());
+            i.is_as_before();
+        }
     }
 
     #[cfg(windows)]
@@ -1427,17 +1674,126 @@ mod tests {
 
     #[test]
     fn a_download_that_cannot_be_installed_says_why_and_stays() {
-        let i = Install::new("stuck");
+        for i in Install::both("stuck") {
+            i.keep(&i.package).unwrap();
+            // No room for the copy of the data: a file stands where its folder goes.
+            fs::write(i.data.join(BACKUP), "in the way").unwrap();
+            assert!(i.install().is_err());
+            let (to, why) = i.here.stuck().unwrap();
+            assert_eq!(to, v("0.6.0"));
+            assert!(why.starts_with("a copy of the data"), "{why}");
+            // Nothing changed, and the next start tries again.
+            assert!(i.ready() && i.here.bad().is_none() && !i.here.on_trial());
+            i.here.forget_stuck();
+            assert_eq!(i.here.stuck(), None);
+        }
+    }
+
+    /// An app whose update went off after the copy of the data: before the two apps changed places,
+    /// or after.
+    #[cfg(unix)]
+    fn cut_off_app(name: &str, swapped: bool) -> Install {
+        let i = Install::app(name);
+        let place = i.here.app.clone().unwrap();
+        fresh_dir(&i.here.at("new")).unwrap();
+        fs::rename(i.root.join("new").join(app::BUNDLE), i.here.swapped_app()).unwrap();
+        back_up(&i.data).unwrap();
+        let (old, new) = (app::id(&place), app::id(&i.here.swapped_app()));
+        let (old, new, whose) = (old.unwrap(), new.unwrap(), i.data.display());
+        fs::write(
+            i.here.at("swap"),
+            format!("0.5.0\n0.6.0\n{old} {new}\n{whose}"),
+        )
+        .unwrap();
+        if swapped {
+            app::exchange(&place, &i.here.swapped_app()).unwrap();
+            i.migrate();
+        }
+        i
+    }
+
+    /// The version that asks does not matter: the updater may be of either.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_of_an_app_that_was_cut_off_is_undone() {
+        for (swapped, asks) in [(false, "0.5.0"), (true, "0.5.0"), (true, "0.6.0")] {
+            let i = cut_off_app("cut-app", swapped);
+            i.here.settle(&i.data, v(asks)).unwrap();
+            i.is_as_before();
+            assert_eq!(i.here.bad().unwrap().0, v("0.6.0"));
+        }
+        // Off in the middle of the way back: the old app is there, and the data not yet.
+        let i = cut_off_app("cut-back", true);
+        app::exchange(i.here.app.as_ref().unwrap(), &i.here.swapped_app()).unwrap();
+        i.here.settle(&i.data, v("0.5.0")).unwrap();
+        i.is_as_before();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_is_not_of_the_update_stays() {
+        let db = |i: &Install| fs::read_to_string(i.data.join("bunshn.db")).unwrap();
+        // It had said that it works.
+        let i = cut_off_app("cut-ok", true);
+        fs::write(i.here.at("ok"), "0.6.0").unwrap();
+        i.here.settle(&i.data, v("0.6.0")).unwrap();
+        assert_eq!(
+            (i.programs().as_str(), db(&i).as_str()),
+            ("new new new", "new db")
+        );
+
+        // The user has put another one there since.
+        let i = cut_off_app("cut-other", true);
+        let place = i.here.app.clone().unwrap();
+        fs::rename(&place, i.root.join("trash")).unwrap();
+        fs::create_dir_all(app::programs(&place).join("licences")).unwrap();
+        for p in [SERVER, DESKTOP, "licences/MIT"] {
+            fs::write(i.here.dir.join(p), "other").unwrap();
+        }
+        i.here.settle(&i.data, v("0.5.0")).unwrap();
+        assert_eq!(
+            (i.programs().as_str(), db(&i).as_str()),
+            ("other other other", "new db")
+        );
+        assert!(!i.here.on_trial());
+
+        // The old one is gone, so there is nothing to go back to.
+        let i = cut_off_app("cut-lost", true);
+        fs::remove_dir_all(i.here.swapped_app()).unwrap();
+        i.here.settle(&i.data, v("0.6.0")).unwrap();
+        assert_eq!(
+            (i.programs().as_str(), db(&i).as_str()),
+            ("new new new", "new db")
+        );
+
+        // The note does not say which is which: the app stays, with data that either can open.
+        let i = cut_off_app("cut-note", true);
+        fs::write(i.here.at("swap"), "").unwrap();
+        i.here.settle(&i.data, v("0.6.0")).unwrap();
+        assert_eq!(
+            (i.programs().as_str(), db(&i).as_str()),
+            ("new new new", "old db")
+        );
+        assert!(!i.here.on_trial());
+    }
+
+    /// Whatever its signature and the list say, an app that macOS would refuse is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_with_a_broken_seal_is_not_started() {
+        let i = Install::app("seal");
         i.keep(&i.package).unwrap();
-        // No room for the copy of the data: a file stands where its folder goes.
-        fs::write(i.data.join(BACKUP), "in the way").unwrap();
-        assert!(i.install().is_err());
-        let (to, why) = i.here.stuck().unwrap();
-        assert_eq!(to, v("0.6.0"));
-        assert!(why.starts_with("a copy of the data"), "{why}");
-        // Nothing changed, and the next start tries again.
-        assert!(i.ready() && i.here.bad().is_none() && !i.here.on_trial());
-        i.here.forget_stuck();
-        assert_eq!(i.here.stuck(), None);
+        let programs = Programs {
+            seal: &|_| bail!("a sealed resource is missing"),
+            probe: &|_, _| panic!("ran it"),
+            start: &|_| panic!("started it"),
+            trial: Duration::ZERO,
+        };
+        let done = i.here.swap(&i.data, &i.key.public(), v("0.5.0"), &programs);
+        assert_eq!(
+            done.unwrap(),
+            Swapped::Back("a sealed resource is missing".into())
+        );
+        i.is_as_before();
     }
 }
