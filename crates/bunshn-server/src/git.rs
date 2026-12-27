@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
 use crate::checkpoint::{Output, run_with, system_curl};
