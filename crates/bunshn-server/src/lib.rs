@@ -156,8 +156,9 @@ enum IfRestarting {
     /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
     /// stands.
     Resume,
-    /// The user has a thread that a usage limit stopped go on now, in Bunshn's words.
-    GoOn,
+    /// The user has a thread that a usage limit stopped go on now, in Bunshn's words. `goal`: the
+    /// limit stopped its goal too, which goes on with it.
+    GoOn { goal: bool },
     /// It works on the thread's goal, because a user said so (`goal.rs`). `again`: by itself,
     /// since the user changed the goal, unless it was stopped meanwhile.
     Goal { again: bool },
@@ -309,7 +310,7 @@ impl Core {
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
-            IfRestarting::Resume | IfRestarting::GoOn => false,
+            IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
             IfRestarting::Goal { .. } => true,
         };
         let mut text = text;
@@ -353,18 +354,22 @@ impl Core {
             }
             // A goal that a usage limit held up goes on with its thread, if it is the user or the
             // user's plan that has it go on. Not by the text: anybody can write that.
-            let by_user = matches!(keep, IfRestarting::Resume | IfRestarting::GoOn);
-            let held = by_user
-                && (store.goal(&thread_id))
-                    .is_some_and(|g| g.status == bunshn_protocol::GoalStatus::Limited);
+            let by_user = matches!(keep, IfRestarting::Resume | IfRestarting::GoOn { .. });
+            let held = match keep {
+                IfRestarting::Resume => store.goal_limited(&thread_id),
+                IfRestarting::GoOn { goal } => goal,
+                _ => false,
+            };
             if store.restarting {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
                     IfRestarting::Resume => Ok(()),
                     // From the queue it would go on without its goal.
-                    IfRestarting::GoOn if !held => store.queue_prompt(&thread_id, &text, false),
-                    IfRestarting::GoOn | IfRestarting::Goal { .. } => {
+                    IfRestarting::GoOn { goal: false } => {
+                        store.queue_prompt(&thread_id, &text, false)
+                    }
+                    IfRestarting::GoOn { .. } | IfRestarting::Goal { .. } => {
                         Err(bad("Bunshn is restarting to update"))
                     }
                 };
@@ -817,6 +822,8 @@ impl Core {
                 thread_id,
                 provider,
             } => {
+                // Asked first: what follows takes the limit away, and pauses the goal.
+                let goal = lock(&self.store).goal_limited(&thread_id);
                 if let Some(provider) = provider {
                     let switch = Request::SetThreadProvider {
                         thread_id: thread_id.clone(),
@@ -828,7 +835,8 @@ impl Core {
                 // The words are Bunshn's: the threads below keep their count.
                 lock(&self.store).user_sent_on(&thread_id)?;
                 let go = resume::GO_ON.to_owned();
-                self.start_prompt(thread_id, go, IfRestarting::GoOn).await?;
+                self.start_prompt(thread_id, go, IfRestarting::GoOn { goal })
+                    .await?;
                 Ok(Response::Ok)
             }
             Request::Interrupt { thread_id } => {

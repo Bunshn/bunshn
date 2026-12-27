@@ -16023,6 +16023,14 @@ async fn goal_rests(rig: &mut Rig) -> Goal {
     g
 }
 
+/// Wait until the goal of the rig's thread, which waited for a limit, works again.
+async fn goal_goes_on(rig: &mut Rig) {
+    let works = |e: &Event| matches!(e, Event::GoalChanged { goal: Some(g), .. } if g.status == GoalStatus::Working);
+    rig.wait_event(works).await;
+    let at = rig.events.iter().position(|(_, e)| works(e)).unwrap();
+    rig.events.drain(..=at);
+}
+
 /// Wait until round `n` runs.
 async fn in_round(rig: &mut Rig, n: u32) {
     rig.wait_event(|e| match e {
@@ -16351,9 +16359,14 @@ async fn nobody_but_the_user_goes_on_with_a_limited_goal() {
     let goals = |rig: &Rig| count(&rig.fake_log(), "goal, blocks");
     assert_eq!(goals(&rig), 0);
     let status = |g: Option<Goal>| g.unwrap().status;
-    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Limited);
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Paused);
 
     // Paused while it waits, also "Go on now" leaves it.
+    limited(&dir, 3600);
+    rig.events.clear();
+    rig.prompt("/goal soon [met 2]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    not_limited(&dir);
     let (thread_id, provider) = (other.clone(), None);
     let go = Request::GoOn {
         thread_id: thread_id.clone(),
@@ -16381,7 +16394,47 @@ async fn nobody_but_the_user_goes_on_with_a_limited_goal() {
         provider,
     })
     .await;
+    goal_goes_on(&mut rig).await;
     assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Met);
+    server.shutdown().await;
+}
+
+/// The user took the plan back. An agent's message then runs into the limit again, which is
+/// planned anew: the thread goes on after it, but not with the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_goal_stays_so_after_the_next_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.turn("hi").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let other = new_thread(&mut rig, "other").await;
+    rig.thread = other.clone();
+    rig.call(Request::SetAutoResume { on: true }).await;
+    limited(&dir, 3600);
+    rig.prompt("/goal soon [met 2]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    let thread_id = other.clone();
+    rig.call(Request::CancelResume { thread_id }).await;
+    let status = |g: Option<Goal>| g.unwrap().status;
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Paused);
+
+    rig.events.clear();
+    let args = serde_json::json!({"name": "send_message",
+        "arguments": {"thread_id": other.0, "text": "[text] and?"}});
+    let v = mcp.rpc("tools/call", args).await;
+    assert_ne!(v["result"]["isError"], true, "{v}");
+    let planned = |e: &Event| {
+        matches!(e, Event::LimitStopChanged { thread_id, stop: Some(s) }
+            if *thread_id == other && s.resume_at.is_some())
+    };
+    rig.wait_event(planned).await;
+    not_limited(&dir);
+    rig.events.clear();
+    plans_due(&data, 1000);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(resumed(&mut rig, &other).await, 1);
+    assert_eq!(count(&rig.fake_log(), "goal, blocks"), 0);
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Paused);
     server.shutdown().await;
 }
 
@@ -16580,6 +16633,7 @@ async fn a_goal_waits_for_a_usage_limit() {
     rig.events.clear();
     rig.call(Request::ResumeAtReset { thread_id: id }).await;
     plans_due(&data, 1000);
+    goal_goes_on(&mut rig).await;
     let g = goal_rests(&mut rig).await;
     assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 3));
     let log = rig.fake_log();
