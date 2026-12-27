@@ -52,6 +52,8 @@ Every harness implements `ProviderAdapter` (`crates/bunshn-server/src/provider.r
 
 Events go through `checkpoint::emit`, which holds back `TurnCompleted` until the after-turn checkpoint exists. Store the harness's session id with `Store::set_session_id` so the next start can resume.
 
+**Never shorten** a tool's `output_excerpt` or `input_summary` in an adapter. Report them whole: the store takes keys out and then cuts them (`Store::shorten`). Half a key, left by an earlier cut, would not be found.
+
 ### ACP agent: write an `AcpSpec`
 
 If Foo speaks the Agent Client Protocol over stdio, write `crates/bunshn-server/src/foo.rs` with one `spec()` function, as `grok.rs` and `opencode.rs` do. `AcpAdapter` (`acp_adapter.rs`) does the rest: process per thread, `initialize`, `session/new` or `session/load`, model and effort config options, agents (session modes), approvals, cancel with a kill after `CANCEL_GRACE` (5 s), usage and plans.

@@ -47,7 +47,7 @@ fn forges(store: &Arc<Mutex<Store>>, clients: &[forge::Client]) -> Response {
     let projects = lock(store).projects().unwrap_or_default();
     let hosts: Vec<String> = projects
         .iter()
-        .filter_map(|p| git::remote_url(Path::new(&p.path)))
+        .filter_map(|p| git::remote_url(Path::new(p.folder()?)))
         .filter_map(|url| forge::parse_remote(&url))
         .map(|r| r.host)
         .collect();

@@ -27,12 +27,10 @@ use crate::{
     store::{Store, ThreadCtx, bad, lock},
 };
 
-pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 /// An approval carries its input whole, since the user says yes to all of it. This is far more
 /// than an agent writes in one call, and fits a frame; the card says when it was not enough.
 const APPROVAL_JSON_MAX: usize = 1024 * 1024;
-pub(crate) const SUMMARY_MAX: usize = 160;
 /// How long an agent may take to end a cancelled turn before its process is killed.
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1034,12 +1032,11 @@ impl AcpAdapter {
             thread_id: s.thread_id.clone(),
             approval_id,
             tool_name: "ExitPlanMode".to_owned(),
-            input_summary: truncate(
-                plan.lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Exit plan mode"),
-                SUMMARY_MAX,
-            ),
+            input_summary: plan
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Exit plan mode")
+                .to_owned(),
             input_json: approval_json(&json!({"plan": plan})),
             call_id: params["toolCallId"].as_str().map(str::to_owned),
         });
@@ -1244,7 +1241,8 @@ fn finish_tool(
         thread_id: thread_id.clone(),
         call_id: call_id.to_owned(),
         ok: status == "completed",
-        output_excerpt: truncate(&tool_output(u), OUTPUT_EXCERPT_MAX),
+        // Whole: the store takes keys out, then cuts it.
+        output_excerpt: tool_output(u),
     })
 }
 
@@ -1320,7 +1318,7 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
     }
 }
 
-/// One-line description of a tool call for cards and approval prompts.
+/// One-line description of a tool call for cards and approval prompts. The store cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     let text = [
         "command",
@@ -1337,7 +1335,7 @@ pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     .find_map(|k| input[k].as_str())
     .or((!title.is_empty()).then_some(title))
     .unwrap_or(name);
-    truncate(text.lines().next().unwrap_or_default(), SUMMARY_MAX)
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 impl ProviderAdapter for AcpAdapter {
@@ -1648,6 +1646,9 @@ mod tests {
         );
         assert_eq!(summarize("read", "title", &Value::Null), "title");
         assert_eq!(summarize("read", "", &Value::Null), "read");
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        assert_eq!(summarize("shell", "", &json!({"command": long})), long);
     }
 
     #[test]
