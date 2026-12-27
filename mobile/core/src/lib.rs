@@ -13,6 +13,7 @@ mod folders;
 mod git;
 mod kept;
 mod list;
+mod live;
 mod log;
 mod memory;
 mod model;
@@ -81,6 +82,8 @@ pub trait Listener: Send + Sync {
     /// What `computer` asks the user may have changed: `Core::review` says which notifications are
     /// to go, and what there is to say instead.
     fn waiting(&self, computer: String);
+    /// `Core::glance` has changed.
+    fn glance(&self);
 }
 
 /// A computer the phone is paired with.
@@ -313,6 +316,8 @@ enum Pending {
     Upload(u64, bool),
     /// What a thread asks (`State::asked`).
     Asks(ThreadId),
+    /// Whether a chat was last written to from here (`Live::checked`).
+    Live(Box<live::Mine>),
     /// What there is to complete in a message box.
     Commands(ProjectId, Provider),
     /// Goes back into its box once this is done: it is taken out of the queue, or its turn undone.
@@ -343,6 +348,9 @@ struct Inner {
     watched: u64,
     /// What was announced of what each computer asks, by its id.
     told: HashMap<String, Told>,
+    /// What was sent from here to each computer, by its id, and what the app was last told of it.
+    live: HashMap<String, live::Live>,
+    shown: live::Glance,
     /// The id of the computer `net` is for.
     computer: String,
     /// Which connection `net` is; what an earlier one still says is not for the screen.
@@ -546,6 +554,7 @@ impl Inner {
         self.saving = false;
         self.keep_here();
         self.save_pads();
+        self.keep_pads(false);
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
@@ -720,7 +729,12 @@ impl Inner {
         let to = &u.to.clone();
         self.state.saved.sending(to);
         let req = message_request(&u, self.busy(to));
+        self.live().wrote(to, &u.text);
         self.request(req, Pending::Sent(u));
+    }
+
+    fn live(&mut self) -> &mut live::Live {
+        self.live.entry(self.computer.clone()).or_default()
     }
 
     /// A thread is on a message, or one is on its way to it.
@@ -736,6 +750,7 @@ impl Inner {
         self.state.saved.sent(&u.to);
         match reply {
             Some(Ok(Response::Thread(t))) => {
+                self.live().made(&u.to, &u.text, &t.id);
                 if self.state.started(u, t) {
                     self.load(true);
                 }
@@ -744,6 +759,7 @@ impl Inner {
             lost => {
                 if let Some(Err(e)) = lost {
                     self.error = e.message;
+                    self.live().refused(&u.to, &u.text);
                 }
                 self.state.restore(u);
             }
@@ -1126,7 +1142,7 @@ fn on_net(
     computer: &str,
     msg: NetMsg,
 ) {
-    let tell = {
+    let (tell, glance) = {
         let mut news = Vec::new();
         let mut guard = lock(inner);
         let me = &mut *guard;
@@ -1136,6 +1152,9 @@ fn on_net(
                 me.new_token(dir, computer, p.token, false);
             }
             return;
+        }
+        if !matches!(msg, NetMsg::Offline(_)) {
+            me.live().hears();
         }
         let before = me.state.waiting();
         // A whole list may end what was asked before this app was started.
@@ -1158,6 +1177,12 @@ fn on_net(
                 if let Some(s) = snapshot {
                     news = me.state.take(s);
                     me.kept_listed();
+                    if let Some(live) = me.live.get_mut(computer) {
+                        live.listed(&me.state);
+                    }
+                }
+                for (page, mine) in me.live().unsure() {
+                    me.request(page, Pending::Live(Box::new(mine)));
                 }
                 me.state.unsent_listed(unsent);
                 // Before what is typed on them is saved: whether the last save arrived shows then.
@@ -1179,6 +1204,7 @@ fn on_net(
                 }
                 me.hang_up();
                 me.keep_here();
+                me.keep_pads(true);
             }
             NetMsg::Paired(pairing) => {
                 me.computers.put(pairing);
@@ -1232,6 +1258,9 @@ fn on_net(
                 }
                 me.kept_event(&e);
                 me.state.git_heard(&e);
+                if let Some(live) = me.live.get_mut(computer) {
+                    live.note(&e, &me.state);
+                }
                 news.extend(me.state.hear(e));
                 // What went on before the app was started is not news.
                 if !me.state.listed {
@@ -1268,6 +1297,7 @@ fn on_net(
                     }
                     (Pending::Sent(u), result) => me.sent(u, Some(result)),
                     (Pending::Unqueued(u), Ok(_)) => {
+                        me.live().refused(&u.to, &u.text);
                         me.state.restore(u);
                         me.save();
                     }
@@ -1333,6 +1363,15 @@ fn on_net(
                     (Pending::Asks(id), Ok(Response::TimelinePage { timeline, .. })) => {
                         news.extend(me.state.asked(id, Some(&timeline.approvals)));
                     }
+                    (Pending::Live(mine), reply) => {
+                        let chat = match reply {
+                            Ok(Response::TimelinePage { timeline, .. }) => Some(timeline),
+                            _ => None,
+                        };
+                        if let Some(live) = me.live.get_mut(computer) {
+                            live.checked(*mine, chat, &me.state);
+                        }
+                    }
                     (Pending::Read(thread), reply) => me.have_read(&thread, reply),
                     (Pending::Below(asked, said), Err(e)) => {
                         if let Some(why) = me.state.put_back(asked, said, &e.message) {
@@ -1378,9 +1417,12 @@ fn on_net(
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
-        tell
+        (tell, me.new_glance())
     };
     listener.changed();
+    if glance {
+        listener.glance();
+    }
     tell.tell(listener, computer);
 }
 
@@ -1648,6 +1690,7 @@ impl Core {
         {
             let mut me = lock(&self.inner);
             me.save();
+            me.keep_pads(true);
             me.write_list();
             me.pair_error.clear();
             if !code {
@@ -1735,6 +1778,7 @@ impl Core {
                 return;
             };
             me.save();
+            me.keep_pads(true);
             me.write_list();
             me.pair_error.clear();
             me.computers.current = Some(id);
@@ -1765,6 +1809,7 @@ impl Core {
             kept::delete(&mut me, &self.dir, &id);
             me.watches.remove(&id);
             me.told.remove(&id);
+            me.live.remove(&id);
             me.pair_error.clear();
             me.save_computers(&self.dir);
             if me.computer == id {
@@ -1774,8 +1819,10 @@ impl Core {
                 }
             }
             me.keep_here();
+            me.new_glance();
         }
         self.listener.changed();
+        self.listener.glance();
         // Nothing that it asks can be answered from here any more.
         self.listener.waiting(id);
     }
@@ -2059,6 +2106,7 @@ impl Core {
     pub fn save(&self) {
         let mut me = lock(&self.inner);
         me.save();
+        me.keep_pads(true);
         me.write_list();
     }
 
@@ -2535,8 +2583,8 @@ mod tests {
     use crate::strip::{Reach, Sheet};
     use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
-        DiffScope, ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
-        TurnId,
+        DiffScope, ErrorCode, Message, PermissionMode, PlanEntry, PlanStatus, ProjectId, Role,
+        STEERED, Snapshot, ThreadOrigin, ThreadSetup, Timeline, TurnId,
     };
     use std::time::Instant;
 
@@ -2581,6 +2629,8 @@ mod tests {
         // The thread of each redraw: background asks redraw from their own, at any time.
         Mutex<Vec<std::thread::ThreadId>>,
         Mutex<Vec<Alert>>,
+        // How often what shows outside the app has changed.
+        Mutex<u32>,
     );
 
     impl Listener for Told {
@@ -2595,6 +2645,9 @@ mod tests {
         }
         fn waiting(&self, computer: String) {
             self.2.lock().unwrap().push(computer);
+        }
+        fn glance(&self) {
+            *self.5.lock().unwrap() += 1;
         }
     }
 
@@ -2719,6 +2772,283 @@ mod tests {
     fn gone() -> NetMsg {
         let why = "gone".into();
         NetMsg::Offline(Link::Offline { why })
+    }
+
+    fn said(thread: &str, text: &str, how: Option<&str>) -> NetMsg {
+        NetMsg::Event(Event::MessageAppended {
+            thread_id: tid(thread),
+            role: Role::User,
+            text: text.into(),
+            message_id: how.map(str::to_owned),
+        })
+    }
+
+    fn turns(id: &str, status: ThreadStatus) -> NetMsg {
+        NetMsg::Event(Event::ThreadUpdated(Thread {
+            status,
+            ..thread(id, "p", 5)
+        }))
+    }
+
+    fn plans(thread: &str, done: usize, of: usize) -> NetMsg {
+        let status = |i| match i {
+            i if i < done => PlanStatus::Completed,
+            i if i == done => PlanStatus::InProgress,
+            _ => PlanStatus::Pending,
+        };
+        let entry = |i| PlanEntry {
+            content: format!("Task {}", i + 1),
+            status: status(i),
+        };
+        NetMsg::Event(Event::PlanUpdated {
+            thread_id: tid(thread),
+            entries: (0..of).map(entry).collect(),
+        })
+    }
+
+    fn ended(thread: &str) -> NetMsg {
+        NetMsg::Event(Event::TurnCompleted {
+            thread_id: tid(thread),
+            turn_id: TurnId("t".into()),
+            ok: true,
+            error: None,
+            usage: None,
+        })
+    }
+
+    impl Phone {
+        /// Write to a thread. The computer has it; its turn may still have to begin.
+        fn writes(&self, thread: &str, words: &str) {
+            let mut me = lock(&self.core.inner);
+            me.post(text(to(thread), words));
+        }
+
+        /// Write to a thread, whose turn begins with that.
+        fn begins(&self, thread: &str, words: &str) {
+            self.writes(thread, words);
+            self.hear(said(thread, words, None));
+            self.hear(turns(thread, ThreadStatus::Working));
+        }
+
+        /// The leading thread, what of its plan, how many work and how many need the user.
+        fn glance(&self) -> (String, u32, u32, u32, u32) {
+            let g = self.core.glance();
+            let lead = g.lead.map(|l| (l.thread_id, l.at, l.of));
+            let (id, at, of) = lead.unwrap_or_default();
+            (id, at, of, g.working, g.needs_you)
+        }
+
+        /// The computer answers what it is asked of a chat: these are its last messages.
+        fn chats(&self, last: &[(&str, &str, Option<&str>)]) {
+            while let Ok((id, req)) = self.requests.try_recv() {
+                let Request::GetTimelinePage { thread_id, .. } = req else {
+                    continue;
+                };
+                let its = last.iter().filter(|(t, ..)| *t == thread_id.0);
+                let timeline = Timeline {
+                    messages: its
+                        .map(|(_, text, how)| Message {
+                            id: 1,
+                            thread_id: thread_id.clone(),
+                            role: Role::User,
+                            text: (*text).into(),
+                            created_at: 7,
+                            message_id: how.map(str::to_owned),
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let page = Response::TimelinePage {
+                    timeline,
+                    more: false,
+                    users_before: 0,
+                };
+                self.hear(NetMsg::Response(id, Ok(page)));
+            }
+        }
+    }
+
+    fn list(threads: &[(&str, ThreadStatus)]) -> NetMsg {
+        let of = |(id, status): &(&str, ThreadStatus)| Thread {
+            status: *status,
+            ..thread(id, "p", 5)
+        };
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: threads.iter().map(of).collect(),
+            ..Default::default()
+        };
+        NetMsg::Online(Some(snapshot), vec![])
+    }
+
+    #[test]
+    fn live_progress_is_of_what_this_phone_wrote_to_last() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        let phone = Phone::new(vec![]);
+        let nothing = (String::new(), 0, 0, 0, 0);
+        // Begun on the desktop.
+        phone.hear(said("a", "from there", None));
+        phone.hear(turns("a", Working));
+        assert_eq!(phone.glance(), nothing);
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+
+        phone.begins("a", "one");
+        assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
+        // By the computer's clock.
+        assert_eq!(phone.core.glance().lead.unwrap().since, 5);
+        let told = *phone.told.5.lock().unwrap();
+        phone.hear(plans("a", 2, 5));
+        assert_eq!(phone.glance(), ("a".into(), 3, 5, 1, 0));
+        assert_eq!(phone.core.glance().lead.unwrap().task, "Task 3");
+        // The same again is no news.
+        phone.hear(plans("a", 2, 5));
+        assert_eq!(*phone.told.5.lock().unwrap(), told + 1);
+
+        // The one written to last leads.
+        std::thread::sleep(Duration::from_millis(3));
+        phone.begins("b", "two");
+        assert_eq!(phone.glance(), ("b".into(), 0, 0, 2, 0));
+        // One that waits for the user does not work.
+        phone.hear(turns("b", NeedsYou));
+        assert_eq!(phone.glance(), ("a".into(), 3, 5, 1, 1));
+        phone.hear(turns("b", Working));
+        // What joins a turn begins none, from wherever it came.
+        phone.hear(said("b", "and this", Some(STEERED)));
+        assert_eq!(phone.glance().3, 2);
+
+        // The desktop, an automation or a sub-thread began the next turn.
+        phone.hear(ended("b"));
+        phone.hear(said("b", "from there", None));
+        phone.hear(turns("b", Working));
+        assert_eq!(phone.glance(), ("a".into(), 3, 5, 1, 0));
+        // All tasks done, but it still works.
+        phone.hear(plans("a", 5, 5));
+        assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
+        phone.hear(ended("a"));
+        assert_eq!(phone.glance(), nothing);
+    }
+
+    #[test]
+    fn live_progress_waits_for_the_turn_of_a_queued_message() {
+        let phone = Phone::new(vec![]);
+        phone.hear(said("a", "from there", None));
+        phone.hear(turns("a", ThreadStatus::Working));
+        phone.writes("a", "next");
+        assert_eq!(phone.glance().3, 0);
+        phone.hear(ended("a"));
+        phone.hear(said("a", "next", None));
+        phone.hear(turns("a", ThreadStatus::Working));
+        assert_eq!(phone.glance().3, 1);
+        // One steered from here is over: the same words on the desktop are not from here.
+        phone.writes("a", "yes");
+        phone.hear(said("a", "yes", Some(STEERED)));
+        phone.hear(ended("a"));
+        phone.hear(said("a", "yes", None));
+        phone.hear(turns("a", ThreadStatus::Working));
+        assert_eq!(phone.glance().3, 0);
+        // Nor are those of one that was refused.
+        phone.asked();
+        phone.writes("b", "go");
+        let (_, id) = phone.asked();
+        let no = ProtoError {
+            code: ErrorCode::BadRequest,
+            message: "No".into(),
+        };
+        phone.hear(NetMsg::Response(id, Err(no)));
+        phone.hear(said("b", "go", None));
+        phone.hear(turns("b", ThreadStatus::Working));
+        assert_eq!(phone.glance().3, 0);
+    }
+
+    #[test]
+    fn live_progress_of_a_new_thread_but_not_of_a_side_chat() {
+        let phone = Phone::new(vec![]);
+        let made = |id: &str, origin| {
+            NetMsg::Event(Event::ThreadCreated(Thread {
+                origin,
+                status: ThreadStatus::Working,
+                ..thread(id, "p", 5)
+            }))
+        };
+        let first = |words: &str| {
+            let new = MessageTo::New(ProjectId("p".into()));
+            lock(&phone.core.inner).post(text(new, words));
+        };
+        first("build it");
+        phone.hear(made("new", None));
+        phone.hear(said("new", "build it", None));
+        assert_eq!(phone.glance(), ("new".into(), 0, 0, 1, 0));
+        first("what is this");
+        phone.hear(made("side", Some(ThreadOrigin::Side)));
+        phone.hear(said("side", "what is this", None));
+        assert_eq!(phone.glance(), ("new".into(), 0, 0, 1, 0));
+    }
+
+    #[test]
+    fn live_progress_is_asked_for_after_a_gap() {
+        use ThreadStatus::{Idle, Working};
+        let phone = Phone::new(vec![]);
+        phone.begins("a", "one");
+        phone.begins("b", "two");
+        // Away: the bar stops, and says since when.
+        phone.hear(gone());
+        let lead = phone.core.glance().lead.unwrap();
+        assert!(lead.heard.is_some_and(|at| at > 0));
+        // The desktop wrote to "b" meanwhile.
+        phone.asked();
+        phone.hear(list(&[("a", Working), ("b", Working)]));
+        phone.chats(&[
+            ("a", "one", None),
+            ("a", "steer", Some(STEERED)),
+            ("b", "from there", None),
+        ]);
+        assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
+        let lead = phone.core.glance().lead.unwrap();
+        assert_eq!((lead.since, lead.heard), (7, None));
+
+        // What is repeated of earlier changes nothing until the computer has answered.
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        phone.hear(said("a", "older", None));
+        phone.hear(ended("a"));
+        assert_eq!(phone.glance().3, 1);
+        phone.chats(&[("a", "one", None)]);
+        assert_eq!(phone.glance().3, 1);
+
+        // It ended meanwhile.
+        phone.hear(gone());
+        phone.hear(list(&[("a", Idle), ("b", Working)]));
+        assert_eq!(phone.glance().3, 0);
+    }
+
+    #[test]
+    fn live_progress_goes_on_when_another_computer_is_on_screen() {
+        let phone = Phone::new(vec![]);
+        phone.begins("a", "one");
+        let core = &phone.core;
+        let a = lock(&core.inner).computer.clone();
+        // As if "a" had been left: its watch hears a whole list first.
+        let mut live = lock(&core.inner).live.remove(&a).unwrap();
+        let mut state = State::default();
+        let working = Thread {
+            status: ThreadStatus::Working,
+            ..thread("a", "p", 5)
+        };
+        state.take(Snapshot {
+            threads: vec![working],
+            ..Default::default()
+        });
+        live.listed(&state);
+        let asked = live.unsure();
+        assert_eq!(asked.len(), 1);
+        // The answer was lost: what was known stays.
+        live.checked(asked.into_iter().next().unwrap().1, None, &state);
+        lock(&core.inner).live.insert(a.clone(), live);
+        assert_eq!(phone.glance().3, 1);
+        // Forgotten, it shows nothing.
+        core.forget(a);
+        assert_eq!(phone.glance().3, 0);
     }
 
     #[test]

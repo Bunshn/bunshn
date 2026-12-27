@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use bunshn_protocol::{Approval, ToolCall, TurnInfo};
+use bunshn_protocol::{Approval, ScratchPage, ToolCall, TurnInfo};
 
 use super::*;
 
@@ -791,4 +791,89 @@ fn a_draft_typed_since_the_list_was_kept_is_there_once() {
     assert_eq!(phone.core.text(), "half a day");
     phone.hear(NetMsg::Online(None, vec![text(to("a"), "half")]));
     assert_eq!(phone.core.text(), "half a day");
+}
+
+#[test]
+fn what_was_written_on_a_page_outlives_the_app() {
+    let sheet = |id, version, text: &str| ScratchPage {
+        id,
+        text: text.into(),
+        version,
+        by: None,
+        mark: 0,
+        web: false,
+    };
+    for keep in [true, false] {
+        let phone = read(&["a"]);
+        let (core, id) = (&phone.core, "aa".repeat(32));
+        core.keep_chats(keep);
+        core.open("a".into());
+        phone.asked();
+        core.read_scratchpad("a".into());
+        phone.pages(phone.asks_pages(), vec![sheet(1, 1, "a"), sheet(2, 1, "b")]);
+        core.scratch_typed("a".into(), 2, "b, mine".into());
+        assert!(core.has_unsent(id.clone()));
+        // The save is on its way when the connection drops, and then Android ends the app.
+        core.save();
+        let (_, _, mark) = phone.saves().unwrap();
+        phone.hear(gone());
+
+        let phone = start(phone.stop());
+        let core = &phone.core;
+        assert!(core.has_unsent(id.clone()));
+        core.open("a".into());
+        core.read_scratchpad("a".into());
+        phone.settled();
+        let pages = core.scratchpad("a".into()).pages;
+        let ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
+        assert_eq!(ids, if keep { vec![1, 2] } else { vec![2] });
+        assert_eq!(phone.words(2), "b, mine");
+
+        // The computer had the save, and an agent has written since: nothing is there twice.
+        let phone = start(phone.stop());
+        let core = &phone.core;
+        phone.hear(NetMsg::Online(Some(snapshot(&["a"])), vec![]));
+        let theirs = ScratchPage {
+            mark,
+            ..sheet(2, 3, "b, mine\nand more")
+        };
+        phone.pages(phone.asks_pages(), vec![sheet(1, 1, "a"), theirs]);
+        assert_eq!(phone.words(2), "b, mine\nand more");
+        assert_eq!(phone.saves(), None);
+        assert!(!core.has_unsent(id.clone()));
+        assert_eq!(core.scratchpad("a".into()).pages.len(), 2);
+
+        // Not for a thread that is gone.
+        core.scratch_typed("a".into(), 2, "new".into());
+        core.save();
+        phone.hear(gone());
+        let phone = start(phone.stop());
+        phone.hear(NetMsg::Online(Some(snapshot(&["b"])), vec![]));
+        assert!(!phone.core.has_unsent(id.clone()));
+    }
+}
+
+#[test]
+fn what_was_written_on_a_page_goes_with_its_computer() {
+    let phone = read(&["a"]);
+    let id = "aa".repeat(32);
+    phone.core.open("a".into());
+    phone.asked();
+    phone.core.read_scratchpad("a".into());
+    let sheet = ScratchPage {
+        id: 1,
+        text: "a".into(),
+        version: 1,
+        by: None,
+        mark: 0,
+        web: false,
+    };
+    phone.pages(phone.asks_pages(), vec![sheet]);
+    phone.core.scratch_typed("a".into(), 1, "mine".into());
+    phone.hear(gone());
+    let store = attach::store(&phone.core.dir, &id);
+    assert!(attach::holds(&store));
+    phone.core.forget(id);
+    phone.core.save();
+    assert!(!store.exists());
 }

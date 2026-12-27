@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bunshn_client::scratch::{self, added};
+use bunshn_client::scratch::{self, added, task};
 use bunshn_protocol::{
     EphemeralEvent, MAX_SCRATCH, MessageTo, ProtoError, Request, Response, ScratchPage, ThreadId,
     ThreadOrigin, Unsent, page_title,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::model::{self, DiagramKind, State};
 use crate::{Core, CoreError, Inner, Pending, both, draw_diagram, failed, lock};
@@ -152,6 +153,16 @@ impl Sheet {
     }
 }
 
+/// What was written here and the computer may not have, as the phone keeps it (`kept`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Typed {
+    top: ThreadId,
+    /// The page as the computer last had it, and the text sent there since.
+    page: ScratchPage,
+    sent: Option<(u64, String)>,
+    now: String,
+}
+
 impl Pad {
     fn sheet(&mut self, id: i64) -> Option<&mut Sheet> {
         self.sheets.iter_mut().find(|s| s.id() == id)
@@ -227,12 +238,51 @@ impl Pads {
         its.collect()
     }
 
+    /// For the storage: what is written here and may be nowhere else.
+    pub fn typed(&self) -> Vec<Typed> {
+        let its = |(top, s): (&ThreadId, &Sheet)| Typed {
+            top: top.clone(),
+            page: s.page.kept().clone(),
+            sent: s.page.sent().cloned(),
+            now: s.now.clone(),
+        };
+        let all = self.all.iter();
+        let all = all.flat_map(|(top, p)| p.sheets.iter().map(move |s| (top, s)));
+        let mut all: Vec<_> = all.filter(|(_, s)| !s.saved()).map(its).collect();
+        all.sort_by(|a, b| (&a.top.0, a.page.id).cmp(&(&b.top.0, b.page.id)));
+        all
+    }
+
+    /// The app was ended with these. The rest of their pages is not known yet.
+    pub fn take_typed(&mut self, typed: Vec<Typed>) {
+        for t in typed {
+            let sheet = Sheet {
+                now: t.now,
+                page: scratch::Page::again(t.page.clone(), t.sent),
+                ..Sheet::new(t.page)
+            };
+            self.all.entry(t.top).or_default().sheets.push(sheet);
+        }
+    }
+
+    /// The storage has none of the pages: what was written here is all there is.
+    pub fn only_typed(&mut self, top: &ThreadId, at: i64) {
+        if let Some(pad) = self.all.get_mut(top).filter(|p| !p.sheets.is_empty()) {
+            // Never 0, which says that the computer has listed them.
+            (pad.loaded, pad.at) = (true, at.max(1));
+        }
+    }
+
     /// What the storage has of them. The computer may have said more by now.
     pub fn read(&mut self, top: &ThreadId, pages: Vec<ScratchPage>, at: i64) {
         let Some(pad) = self.all.get_mut(top).filter(|p| !p.loaded) else {
             return;
         };
-        pad.sheets = pages.into_iter().map(Sheet::new).collect();
+        // What was written here since is newer.
+        let typed = |id| pad.sheets.iter().any(|s| s.id() == id);
+        let pages: Vec<_> = pages.into_iter().filter(|p| !typed(p.id)).collect();
+        pad.sheets.extend(pages.into_iter().map(Sheet::new));
+        pad.sheets.sort_by_key(Sheet::id);
         (pad.loaded, pad.at) = (true, at);
     }
 }
@@ -292,8 +342,8 @@ impl Inner {
         }
         if online {
             self.fetch_pad(top.clone(), None);
-        } else if !pad.loaded {
-            self.read_kept_pad(top);
+        } else if !pad.loaded && !self.read_kept_pad(top) {
+            self.state.pads.only_typed(top, self.kept.at);
         }
     }
 
@@ -325,7 +375,17 @@ impl Inner {
             Ok(Response::Scratch(pages)) => pages,
             Ok(_) => return,
             Err(e) => {
+                if let Some(pad) = self.state.pads.all.get_mut(&top) {
+                    let asked = pad.sheets.iter_mut().filter(|s| asked.contains(&s.id()));
+                    asked.for_each(|s| s.page.answered());
+                    // Opened again, the pages are asked for again.
+                    pad.asked = pad.loaded;
+                }
                 self.state.pads.error = e.message;
+                // A save finds out what is there too; one that has just failed would again.
+                if failed.is_none() {
+                    self.save_pads();
+                }
                 return;
             }
         };
@@ -356,6 +416,7 @@ impl Inner {
             Some((_, why)) => self.state.pads.error = why,
             None => self.save_pads(),
         }
+        self.keep_pads(false);
     }
 
     /// The answer to a save.
@@ -372,6 +433,7 @@ impl Inner {
                     self.kept.write_soon();
                 }
                 self.save_pads();
+                self.keep_pads(false);
             }
             Ok(_) => {}
             Err(e) => self.fetch_pad(top, Some((id, e.message))),
@@ -391,6 +453,7 @@ impl Inner {
                     format!("“{title}” was deleted, with what you had just written on it.");
             }
             self.kept.write_soon();
+            self.keep_pads(false);
         }
     }
 
@@ -416,8 +479,12 @@ impl Inner {
     pub(crate) fn pads_back(&mut self) {
         let open = self.state.open_thread().map(|t| self.state.top(&t.id));
         self.state.pads.ask_again();
+        let threads = &self.state.threads;
         let pads = &mut self.state.pads.all;
-        pads.retain(|top, p| Some(top) == open.as_ref() || !p.saved());
+        // What was written for a thread that is gone has nowhere to go.
+        pads.retain(|top, p| {
+            Some(top) == open.as_ref() || !p.saved() && threads.iter().any(|t| t.id == *top)
+        });
         let tops: Vec<ThreadId> = pads.keys().cloned().collect();
         for top in tops {
             if let Some(pad) = self.state.pads.all.get_mut(&top) {
@@ -452,29 +519,6 @@ impl Inner {
             _ => None,
         }
     }
-}
-
-/// Where a line is a task: the byte of its mark, whether it is done, and where its words begin.
-fn task(line: &str) -> Option<(usize, bool, usize)> {
-    let indent = line.len() - line.trim_start().len();
-    let rest = &line[indent..];
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let bullet = match digits {
-        0 => rest.starts_with(['-', '*', '+']).then_some(1),
-        1..=9 => rest[digits..].starts_with(['.', ')']).then_some(digits + 1),
-        _ => None,
-    }?;
-    let after = &rest[bullet..];
-    let gap = after.len() - after.trim_start().len();
-    let at = indent + bullet + gap;
-    let done = match line.get(at..at + 3)? {
-        "[ ]" => false,
-        "[x]" | "[X]" => true,
-        _ => return None,
-    };
-    let words = &line[at + 3..];
-    let fits = gap > 0 && (words.is_empty() || words.starts_with([' ', '\t']));
-    fits.then(|| (at + 1, done, line.len() - words.trim_start().len()))
 }
 
 fn is_fence(line: &str) -> bool {

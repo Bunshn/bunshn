@@ -40,6 +40,11 @@ jobs:
         timeout-minutes: 25
         run: cargo test --workspace --locked --no-fail-fast
 
+  install:
+    uses: ./.github/workflows/install.yml
+    with:
+      os: '["macos-26"]'
+
   # Bunshn.app, as a user would get it, opened on this Mac.
   app:
     runs-on: macos-26

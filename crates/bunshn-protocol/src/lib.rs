@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -31,7 +31,7 @@ pub const STEERED: &str = "steer";
 /// says an agent got the conversation. Its text says the same in plain words (appended, v16).
 pub const HANDOFF: &str = "handoff:";
 /// Before the number of a card (`NoteCard::id`) in the `message_id` of the system message that says
-/// what an agent did with a note. Its text says the same in plain words (appended, v30).
+/// what an agent did with a note. Its text says the same in plain words (appended, v31).
 pub const NOTE: &str = "note:";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
@@ -379,7 +379,7 @@ pub struct Handoff {
     /// Tool calls whose output stayed behind.
     pub tool_calls: u32,
     /// `info.from` had a memory of its own, which stayed behind. Not so while Bunshn's is on
-    /// (appended, v31).
+    /// (appended, v32).
     #[serde(default = "yes")]
     pub own_memory: bool,
 }
@@ -1187,11 +1187,11 @@ pub struct Timeline {
     pub plan_after_message_id: Option<i64>,
     /// The handoffs that its messages name (`HANDOFF`; appended, v16).
     pub handoffs: Vec<HandedOver>,
-    /// The cards about notes that its messages name (`NOTE`; appended, v30).
+    /// The cards about notes that its messages name (`NOTE`; appended, v31).
     pub notes: Vec<NoteCard>,
 }
 
-// Memory (v30).
+// Memory (v31).
 
 /// Longest title and text of a note, in characters, and how many files it can be about.
 pub const MAX_NOTE_TITLE: usize = 120;
@@ -2220,7 +2220,15 @@ pub enum Request {
         base: Option<String>,
         text: String,
     },
-    // Memory (appended, v30).
+    /// How the limit `LimitWindow::short` of this harness's account filled up until the reset at
+    /// `resets_at`, from the readings of the last eight days. The harness is not asked. Responds
+    /// `LimitHistory` (appended, v30).
+    LimitHistory {
+        provider: Provider,
+        name: String,
+        resets_at: Option<i64>,
+    },
+    // Memory (appended, v31).
     /// All notes of one scope, with those deleted in the last 30 days. Responds `Notes`.
     ListNotes(NoteScope),
     /// The user writes a note: a new one, or `id`, which must still be at version `base`. What
@@ -2258,7 +2266,7 @@ pub enum Request {
         on: bool,
     },
     /// The notes whose titles the thread's session started with, or got since. Responds `Notes`,
-    /// with whether memory is on for the thread (appended, v31).
+    /// with whether memory is on for the thread (appended, v32).
     ListThreadNotes {
         thread_id: ThreadId,
     },
@@ -2618,6 +2626,7 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
+            | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
@@ -2800,7 +2809,9 @@ pub enum Response {
     SharedActions(SharedActions),
     /// Appended, v29.
     Written(Written),
-    // Memory (appended, v30).
+    /// Oldest first (appended, v30).
+    LimitHistory(Vec<LimitReading>),
+    // Memory (appended, v31).
     Notes(Notes),
     Note(Note),
 }
@@ -3150,7 +3161,7 @@ pub enum Event {
     },
     /// An agent did something with a note, or what became of it changed: the card with this id is
     /// new, or replaces the one there was. A new one comes right before the `MessageAppended`
-    /// that says so in words (appended, v30).
+    /// that says so in words (appended, v31).
     NoteChanged {
         thread_id: ThreadId,
         card: NoteCard,
@@ -3261,6 +3272,18 @@ pub struct AccountLimits {
     pub read_at: i64,
     /// The server's clock when it sent this, for a client whose clock differs.
     pub now: i64,
+    /// A hash of the account, the same on every machine that is signed in to it, to show it once;
+    /// `None` when the harness does not say which it is (appended, v30).
+    pub account: Option<String>,
+}
+
+/// What was used of a limit at one time (`Response::LimitHistory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitReading {
+    /// Unix ms of the server's clock.
+    pub at: i64,
+    /// As `LimitWindow::used`.
+    pub used: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
