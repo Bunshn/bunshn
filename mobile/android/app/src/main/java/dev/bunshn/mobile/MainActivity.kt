@@ -140,8 +140,18 @@ private fun Root(app: App) {
     }
     val chat = remember(version, detail) { app.core.chat(detail) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var search by rememberSaveable { mutableStateOf(false) }
+    var automations by rememberSaveable { mutableStateOf(false) }
+    var today by rememberSaveable { mutableStateOf(false) }
     // The list is where the user says what another app's files are for.
-    LaunchedEffect(app.shared) { if (app.shared != null) settings = false }
+    LaunchedEffect(app.shared) {
+        if (app.shared != null) {
+            settings = false
+            search = false
+            automations = false
+            today = false
+        }
+    }
     // Back from a chat, the list is where it was.
     val screens = rememberSaveableStateHolder()
     // The thread was deleted elsewhere: there is nowhere for the words to go.
@@ -157,8 +167,22 @@ private fun Root(app: App) {
         app.pairing || link == Link.Unpaired -> PairScreen(app, version)
         settings -> SettingsScreen(app, version) { settings = false }
         chat != null -> ChatScreen(app, chat, link, version)
+        // Back from a chat, what was found is still there.
+        search -> screens.SaveableStateProvider("search") {
+            SearchScreen(app, version) {
+                search = false
+                screens.removeState("search")
+            }
+        }
+        automations -> AutomationsScreen(app, link, version) { automations = false }
+        today -> screens.SaveableStateProvider("today") {
+            TodayScreen(app, version) {
+                today = false
+                screens.removeState("today")
+            }
+        }
         else -> screens.SaveableStateProvider("threads") {
-            ThreadsScreen(app, link, version) { settings = true }
+            ThreadsScreen(app, link, version, { search = true }, { automations = true }, { today = true }) { settings = true }
         }
     }
     app.update.Dialogs()

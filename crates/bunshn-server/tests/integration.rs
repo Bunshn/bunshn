@@ -9501,6 +9501,28 @@ fn automation(
     }))
 }
 
+/// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_saved_twice_with_its_own_id_is_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut req = automation(&rig, "go", every, rig.thread.clone());
+    if let Request::SaveAutomation(a) = &mut req {
+        a.id = "its-own".into();
+    }
+    for _ in 0..2 {
+        let Response::Automation(a) = rig.call(req.clone()).await else {
+            panic!("expected automation")
+        };
+        assert_eq!(a.id, "its-own");
+    }
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
+    assert_eq!(w.snapshot.unwrap().automations.len(), 1);
+    server.shutdown().await;
+}
+
 /// An agent makes no automation that prompts where more is done without the user than in its own
 /// thread. The user may, and one that is there keeps running.
 #[tokio::test(flavor = "multi_thread")]

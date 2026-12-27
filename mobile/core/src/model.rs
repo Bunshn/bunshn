@@ -9,12 +9,13 @@ use bunshn_client::aloud::{CODE, DIAGRAM, plain};
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
-    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
+    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo,
+    Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
     VoiceState,
 };
 
 use crate::Link;
+use crate::around::Around;
 use crate::attach::{Staged, Wait};
 use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
@@ -51,6 +52,7 @@ pub struct State {
     pub threads: Vec<Thread>,
     /// The messages that wait for the end of their thread's turn, oldest first.
     pub queued: Vec<QueuedPrompt>,
+    pub automations: Vec<Automation>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     /// Where what is dictated on the home screen goes, while its sheet is up.
@@ -82,6 +84,7 @@ pub struct State {
     pub git: Git,
     pub commands: Commands,
     pub pads: Pads,
+    pub around: Around,
     /// The place that an agent showed last, until the user has opened it or put it away.
     pub pointed: Option<Pointed>,
     /// Goes up when the card of a question gets answers that were not filled in on it.
@@ -150,8 +153,9 @@ impl State {
     }
 
     /// To the thread list.
-    fn close(&mut self) {
+    pub fn close(&mut self) {
         self.open = None;
+        self.around.close();
         self.reading = None;
         self.trail.clear();
         self.logs.clear();
@@ -187,6 +191,7 @@ impl State {
         self.projects = s.projects;
         self.threads = s.threads;
         self.queued = s.queued;
+        self.automations = s.automations;
         if let Some(to) = &self.open
             && self.project_of(to).is_none()
         {
@@ -252,7 +257,10 @@ impl State {
             open.read.hear(&e);
         }
         self.keep_said();
-        self.notes += u32::from(matches!(e, Event::NoteChanged { .. }));
+        if let Event::NoteChanged { thread_id, card } = &e {
+            self.notes += 1;
+            self.part_note(thread_id, card);
+        }
         if let Event::ApprovalResolved { approval_id, .. } = &e {
             self.answering.remove(approval_id);
             self.unheard.remove(approval_id);
@@ -264,8 +272,11 @@ impl State {
                     None => self.projects.push(p),
                 }
             }
+            Event::AutomationSaved(a) => self.automation_saved(a),
+            Event::AutomationDeleted { id } => self.automations.retain(|a| a.id != id),
             Event::ProjectRemoved { project_id } => {
                 self.projects.retain(|p| p.id != project_id);
+                self.automations.retain(|a| a.project_id != project_id);
                 self.forget(|to| *to == MessageTo::New(project_id.clone()));
             }
             Event::ThreadCreated(t) | Event::ThreadUpdated(t) => {

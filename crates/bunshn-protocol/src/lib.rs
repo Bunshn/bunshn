@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -34,7 +34,7 @@ pub const HANDOFF: &str = "handoff:";
 /// (appended, v31).
 pub const GOAL_NOTE: &str = "goal";
 /// Before the number of a card (`NoteCard::id`) in the `message_id` of the system message that says
-/// what an agent did with a note. Its text says the same in plain words (appended, v35).
+/// what an agent did with a note. Its text says the same in plain words (appended, v36).
 pub const NOTE: &str = "note:";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
@@ -384,7 +384,7 @@ pub struct Handoff {
     /// Tool calls whose output stayed behind.
     pub tool_calls: u32,
     /// `info.from` had a memory of its own, which stayed behind. Not so while Bunshn's is on
-    /// (appended, v36).
+    /// (appended, v37).
     #[serde(default = "yes")]
     pub own_memory: bool,
 }
@@ -1273,11 +1273,11 @@ pub struct Timeline {
     pub plan_after_message_id: Option<i64>,
     /// The handoffs that its messages name (`HANDOFF`; appended, v16).
     pub handoffs: Vec<HandedOver>,
-    /// The cards about notes that its messages name (`NOTE`; appended, v35).
+    /// The cards about notes that its messages name (`NOTE`; appended, v36).
     pub notes: Vec<NoteCard>,
 }
 
-// Memory (v35).
+// Memory (v36).
 
 /// Longest title and text of a note, in characters, and how many files it can be about.
 pub const MAX_NOTE_TITLE: usize = 120;
@@ -2366,7 +2366,17 @@ pub enum Request {
     CancelVoiceDownload,
     /// Delete every voice and the model from the disk and the memory.
     RemoveVoice,
-    // Memory (appended, v35).
+    /// The message `at` of a thread, with up to `before` messages before it and `after` behind it,
+    /// and their tool calls. With fewer than `after` behind it, the page ends with the newest.
+    /// Responds `TimelinePage`; `NotFound` if the thread does not have that message (appended,
+    /// v35).
+    GetTimelineAround {
+        thread_id: ThreadId,
+        at: i64,
+        before: u32,
+        after: u32,
+    },
+    // Memory (appended, v36).
     /// All notes of one scope, with those deleted in the last 30 days. Responds `Notes`.
     ListNotes(NoteScope),
     /// The user writes a note: a new one, or `id`, which must still be at version `base`. What
@@ -2404,7 +2414,7 @@ pub enum Request {
         on: bool,
     },
     /// The notes whose titles the thread's session started with, or got since. Responds `Notes`,
-    /// with whether memory is on for the thread (appended, v36).
+    /// with whether memory is on for the thread (appended, v37).
     ListThreadNotes {
         thread_id: ThreadId,
     },
@@ -2707,6 +2717,7 @@ impl Request {
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
             | Request::GetTimelinePage { thread_id, .. }
+            | Request::GetTimelineAround { thread_id, .. }
             | Request::FindInThread { thread_id, .. }
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }
@@ -2966,7 +2977,7 @@ pub enum Response {
     PromptSuggestions(bool),
     /// Appended, v33.
     Voice(VoiceState),
-    // Memory (appended, v35).
+    // Memory (appended, v36).
     Notes(Notes),
     Note(Note),
 }
@@ -3331,7 +3342,7 @@ pub enum Event {
     GoalDefaultsChanged(GoalCap),
     /// An agent did something with a note, or what became of it changed: the card with this id is
     /// new, or replaces the one there was. A new one comes right before the `MessageAppended`
-    /// that says so in words (appended, v35).
+    /// that says so in words (appended, v36).
     NoteChanged {
         thread_id: ThreadId,
         card: NoteCard,

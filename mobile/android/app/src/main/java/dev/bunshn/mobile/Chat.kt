@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -56,6 +58,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -172,8 +176,9 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
+    var finding by rememberSaveable(chat.key) { mutableStateOf(false) }
     if (app.voiceAsk) VoiceDialog(app, version)
-    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { finding = true }) { sheet = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
@@ -202,7 +207,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         },
         bottomBar = {
             val strip = remember(version) { core.strip() }
-            Column {
+            if (finding) FindBar(app, version, online, chat.error) { finding = false }
+            else Column {
                 strip?.let { AskStrip(app, it) }
                 PointStrip(app, version, online, go)
                 Composer(
@@ -281,7 +287,35 @@ private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
 private fun Messages(
     app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier,
 ) {
-    val list = rememberLazyListState()
+    var went by rememberSaveable { mutableIntStateOf(0) }
+    // Each part of a long chat is a list of its own.
+    key(chat.part) { Part(app, chat, online, version, sent, look, modifier, went) { went = it } }
+}
+
+/** The end of a chat or, after a search, a part before that. `went` is the last message that this went
+ * to, of those that the chat was sent to. */
+@Composable
+private fun Part(
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier, went: Int, onWent: (Int) -> Unit,
+) {
+    // The "end" item is before them.
+    val spot = if (chat.spot.isEmpty() || chat.went.toInt() == went) 0 else chat.items.asReversed().indexOfFirst { it.key == chat.spot } + 1
+    val list = rememberLazyListState(spot)
+    LaunchedEffect(spot, chat.went) {
+        if (spot == 0) return@LaunchedEffect
+        // With what was said before and after it.
+        list.scrollToItem(spot, -list.layoutInfo.viewportSize.height / 3)
+        onWent(chat.went.toInt())
+    }
+    val inPart = chat.part > 0u
+    LaunchedEffect(inPart && spot == 0, chat.newer, online) {
+        if (!inPart || spot != 0) return@LaunchedEffect
+        snapshotFlow { list.firstVisibleItemIndex }.collect {
+            if (chat.newer != null) {
+                if (it < 4) app.core.later()
+            } else if (it == 0) app.core.latest()
+        }
+    }
     var seen by remember { mutableIntStateOf(sent) }
     LaunchedEffect(sent) {
         if (sent != seen) list.scrollToItem(0)
@@ -291,7 +325,7 @@ private fun Messages(
     // so where one is there, hold on to the next item instead.
     remember(chat.items) {
         val shown = Snapshot.withoutReadObservation { list.layoutInfo.visibleItemsInfo }
-        if (shown.firstOrNull()?.key.isCard()) {
+        if (shown.firstOrNull()?.key.let { it.isCard() || it == LATER }) {
             val keys = chat.items.asReversed().map { it.key }
             shown.firstOrNull { !it.key.isCard() && it.key in keys }?.let {
                 // The "end" item is before them.
@@ -299,16 +333,24 @@ private fun Messages(
             }
         }
     }
-    LazyColumn(
-        modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
+    Box(modifier.fillMaxSize()) { LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
         contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
         reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
     ) {
         // The list stays where its lowest item is: at the end, that is this one.
-        item("end") { if (chat.status == Status.WORKING) Working(app) }
+        item(if (chat.newer == null) "end" else LATER) {
+            if (chat.newer != null && online) Box(Modifier.fillMaxWidth(), Alignment.Center) { Spinner(20.dp) }
+            else if (chat.status == Status.WORKING && !inPart) Working(app)
+        }
         items(chat.items.asReversed(), { it.key }) {
             val undone = Modifier.alpha(.5f).semantics(true) { stateDescription = "Rewound" }
-            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version, look, it.said) }
+            val mark = MaterialTheme.colorScheme.primary.copy(alpha = .1f)
+            val here = if (it.key == chat.spot) Modifier.drawWithContent {
+                drawContent()
+                drawRoundRect(mark, cornerRadius = CornerRadius(14.dp.toPx()))
+            } else Modifier
+            Box(if (it.undone) here.then(undone) else here) { ItemRow(app, it.item, online, version, look, it.said) }
         }
         chat.first?.let { first ->
             item {
@@ -317,7 +359,15 @@ private fun Messages(
             }
         }
     }
+        if (inPart) FilledTonalButton({ app.core.latest() }, Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
+            Icon(painterResource(R.drawable.chevron_down), null, Modifier.padding(end = 6.dp).size(18.dp))
+            Text("Back to latest")
+        }
+    }
 }
+
+/** The place of the messages behind the part that is shown. */
+private const val LATER = "later"
 
 private fun Any?.isCard() = this is String && startsWith("thread ")
 
