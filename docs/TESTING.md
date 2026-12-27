@@ -222,7 +222,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
 
-### 14. Dictation (Windows)
+### 14. Dictation (Windows and Linux)
 
 - [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.
 - [ ] Press again: the text is inserted at the cursor (7 s of speech in about 1–2 s).

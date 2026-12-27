@@ -1,5 +1,5 @@
 //! Plays speech on the default speaker through the Windows wave mapper (winmm `waveOut`), faster
-//! or slower at the same pitch. Other platforms report `Error::Unsupported`.
+//! or slower at the same pitch, and on Linux through the player the system has (`programs`). Other platforms report `Error::Unsupported`.
 
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -9,7 +9,7 @@ use std::sync::{
 use crate::Error;
 
 #[derive(Default)]
-struct Control {
+pub(crate) struct Control {
     stop: AtomicBool,
     speed: AtomicU32,
     paused: Mutex<bool>,
@@ -17,21 +17,40 @@ struct Control {
 }
 
 impl Control {
-    fn stopped(&self) -> bool {
+    pub(crate) fn new(speed: f32) -> Self {
+        Self {
+            speed: speed.to_bits().into(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
-    #[cfg(windows)]
-    fn paused(&self) -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn paused(&self) -> bool {
         *self.paused.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sleep until it goes on, or stops.
-    #[cfg(windows)]
-    fn wait(&self) {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn wait(&self) {
         let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
         let waits = |paused: &mut bool| *paused && !self.stopped();
         drop(self.changed.wait_while(paused, waits));
+    }
+
+    pub(crate) fn pause(&self, pause: bool) {
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn stop(&self) {
+        // With the lock held, a thread that is about to wait does not miss it.
+        let _paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Relaxed);
+        self.changed.notify_all();
     }
 }
 
@@ -47,8 +66,7 @@ impl Playing {
         speed: f32,
         ended: impl FnOnce(Result<(), Error>) + Send + 'static,
     ) -> Result<Self, Error> {
-        let control = Arc::new(Control::default());
-        control.speed.store(speed.to_bits(), Ordering::Relaxed);
+        let control = Arc::new(Control::new(speed));
         let c = control.clone();
         std::thread::Builder::new()
             .name("bunshn-speaker".into())
@@ -62,8 +80,7 @@ impl Playing {
     }
 
     pub fn pause(&self, pause: bool) {
-        *self.0.paused.lock().unwrap_or_else(|e| e.into_inner()) = pause;
-        self.0.changed.notify_all();
+        self.0.pause(pause);
     }
 
     /// From the next tenth of a second on.
@@ -74,10 +91,7 @@ impl Playing {
 
 impl Drop for Playing {
     fn drop(&mut self) {
-        // With the lock held, a thread that is about to wait does not miss it.
-        let _paused = self.0.paused.lock().unwrap_or_else(|e| e.into_inner());
-        self.0.stop.store(true, Ordering::Relaxed);
-        self.0.changed.notify_all();
+        self.0.stop();
     }
 }
 
@@ -88,7 +102,7 @@ const SEEK: isize = 240;
 
 /// Speech at another speed and the same pitch: pieces of it overlap, each taken from where it
 /// continues the wave of the last one best (WSOLA). At speed 1 it is the speech itself.
-struct Stretch {
+pub(crate) struct Stretch {
     pcm: Vec<i16>,
     /// Where the next piece belongs.
     at: f64,
@@ -97,7 +111,7 @@ struct Stretch {
 }
 
 impl Stretch {
-    fn new(pcm: Vec<i16>) -> Self {
+    pub(crate) fn new(pcm: Vec<i16>) -> Self {
         Self {
             pcm,
             at: 0.,
@@ -146,7 +160,7 @@ impl Stretch {
     }
 
     /// About 60 ms; empty at the end.
-    fn fill(&mut self, c: &Control) -> Vec<i16> {
+    pub(crate) fn fill(&mut self, c: &Control) -> Vec<i16> {
         let mut out = Vec::with_capacity(4 * HOP);
         let speed = f32::from_bits(c.speed.load(Ordering::Relaxed));
         while out.len() < 4 * HOP && self.hop(speed, &mut out) {}
@@ -154,7 +168,37 @@ impl Stretch {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+impl Stretch {
+    pub(crate) fn place(&self) -> (f64, isize) {
+        (self.at, self.next)
+    }
+
+    pub(crate) fn go(&mut self, (at, next): (f64, isize)) {
+        (self.at, self.next) = (at, next);
+    }
+
+    /// Back by `samples` that were made and not heard.
+    pub(crate) fn back(&mut self, samples: f64, c: &Control) {
+        let speed = f32::from_bits(c.speed.load(Ordering::Relaxed)).clamp(0.5, 3.);
+        let at = (self.at - samples * f64::from(speed)).max(0.);
+        self.go((at, at as isize));
+    }
+}
+
+/// Why this computer cannot play, as far as it shows before it is tried.
+pub fn missing() -> Option<Error> {
+    #[cfg(target_os = "linux")]
+    if crate::programs::no_player() {
+        return Some(Error::NoPlayer);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+use crate::programs::play;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn play(_rate: u32, _pcm: &mut Stretch, _c: &Control) -> Result<(), Error> {
     Err(Error::Unsupported)
 }

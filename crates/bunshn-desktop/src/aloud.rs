@@ -180,6 +180,10 @@ impl BunshnApp {
         if again || !self.can_read(key) {
             return;
         }
+        // Before the voice is downloaded for nothing.
+        if let Some(why) = no_player() {
+            return self.aloud_fail(&why, cx);
+        }
         let Some(thread) = self.selected.clone() else {
             return;
         };
@@ -1029,6 +1033,11 @@ fn voice_label(id: &str) -> String {
 }
 
 type Ended = async_channel::Sender<Result<(), String>>;
+
+fn no_player() -> Option<String> {
+    let missing = bunshn_dictate::play::missing().filter(|_| !cfg!(test));
+    missing.map(|e| e.to_string())
+}
 
 #[cfg(not(test))]
 fn play(audio: Audio, speed: f32, ended: Ended) -> Result<Sound, String> {

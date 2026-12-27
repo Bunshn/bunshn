@@ -252,14 +252,15 @@ sub-threads in any project. It cannot be archived or deleted.
   project. Up/Down, Enter or Tab to pick, Esc to close.
 - **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
   worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
-- **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
+- **Dictation** (Windows and Linux): the mic button or Ctrl+Shift+Space starts recording; press again
   to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
   the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
   a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
   harness (with no tools) to rewrite the text; if that fails you get the raw transcript. Press
   the button during a rewrite to use your words as heard. You cannot open another thread until
   the words are in. A recording ends after 10 minutes, or when you close the window to the tray;
-  the words so far are kept.
+  the words so far are kept. On Linux it needs `pw-record`, `parec` or `arecord`, which most
+  desktops have; if not, install the package `pulseaudio-utils`.
 
 ## Approvals and questions
 
@@ -564,7 +565,7 @@ A check asks GitHub for the list of releases, and says nothing about you or your
 
 ### Reading replies aloud
 
-On Windows for now. The speaker button under a reply, or Ctrl+Shift+R for the last one, reads it in
+On Windows and Linux (there with `pw-play`, `paplay` or `aplay`). The speaker button under a reply, or Ctrl+Shift+R for the last one, reads it in
 English. The first time Bunshn asks before it downloads the voice (318 MB); Settings > Voice removes it again. The computer
 you sit at speaks, also for threads on other machines. The paragraph you hear is marked, and the
 bar above the message box goes back, pauses, goes on and changes the speed. **After every reply**
@@ -586,8 +587,8 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+D | Toggle tool panel |
 | Ctrl+Shift+G | Toggle Diff tab |
 | Ctrl+J, Ctrl+` | Toggle terminal |
-| Ctrl+Shift+Space | Dictate (Windows) |
-| Ctrl+Shift+R | Read the last reply aloud, or stop (Windows) |
+| Ctrl+Shift+Space | Dictate (Windows and Linux) |
+| Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
 | Ctrl+=, Ctrl++ | Zoom in (Windows) |
 | Ctrl+- | Zoom out (Windows) |
 | Ctrl+0 | Reset zoom (Windows) |

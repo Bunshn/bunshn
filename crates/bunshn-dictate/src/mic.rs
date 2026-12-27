@@ -1,8 +1,9 @@
 //! Microphone capture at 16 kHz mono through the Windows wave mapper (winmm `waveIn`), which
-//! converts from the device's own format. Other platforms report `Error::Unsupported`.
+//! converts from the device's own format, and on Linux through the recorder the system has
+//! (`programs`). Other platforms report `Error::Unsupported`.
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::thread::JoinHandle;
@@ -16,6 +17,7 @@ pub const MAX_SECONDS: usize = 600;
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
+    failed: Arc<OnceLock<&'static str>>,
     thread: Option<JoinHandle<Vec<f32>>>,
 }
 
@@ -25,14 +27,16 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU32::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (s, l) = (stop.clone(), level.clone());
+        let failed = Arc::new(OnceLock::new());
+        let (s, l, f) = (stop.clone(), level.clone(), failed.clone());
         let thread = std::thread::Builder::new()
             .name("bunshn-mic".into())
-            .spawn(move || capture(&s, &l, tx))?;
+            .spawn(move || capture(&s, &l, &f, tx))?;
         match rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop,
                 level,
+                failed,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -46,6 +50,11 @@ impl Recorder {
     /// Peak level of the last buffer, 0..1.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Why nothing more is recorded, if it broke off. What was recorded before is kept.
+    pub fn failed(&self) -> Option<&'static str> {
+        self.failed.get().copied()
     }
 
     /// Stop and return the recorded 16 kHz samples.
@@ -67,10 +76,32 @@ impl Drop for Recorder {
     }
 }
 
-#[cfg(not(windows))]
+/// Why this computer cannot record, as far as it shows before it is tried.
+pub fn missing() -> Option<Error> {
+    #[cfg(target_os = "linux")]
+    if crate::programs::no_recorder() {
+        return Some(Error::NoRecorder);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn capture(
+    stop: &AtomicBool,
+    level: &AtomicU32,
+    failed: &OnceLock<&'static str>,
+    ready: std::sync::mpsc::Sender<Result<(), Error>>,
+) -> Vec<f32> {
+    crate::programs::record(stop, level, ready, |why| {
+        let _ = failed.set(why);
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn capture(
     _stop: &AtomicBool,
     _level: &AtomicU32,
+    _failed: &OnceLock<&'static str>,
     ready: std::sync::mpsc::Sender<Result<(), Error>>,
 ) -> Vec<f32> {
     let _ = ready.send(Err(Error::Unsupported));
@@ -81,6 +112,7 @@ fn capture(
 fn capture(
     stop: &AtomicBool,
     level: &AtomicU32,
+    _failed: &OnceLock<&'static str>,
     ready: std::sync::mpsc::Sender<Result<(), Error>>,
 ) -> Vec<f32> {
     use std::ptr::{addr_of, addr_of_mut, null_mut};
