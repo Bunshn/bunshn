@@ -81,9 +81,9 @@ merge that brought `mobile/` in: never rebase or squash it.
 
 ## Steps
 
-1. Work on `dev`, or merge a pull request into it. A push during a run waits for it to end; the older
-   run then publishes nothing and the newest one releases everything.
-   Before a push, `pwsh -File scripts/check.ps1` runs what CI will check.
+1. The integrator pushes reviewed work to `dev`, or merges a pull request into it (`CLAUDE.md`, "Dev
+   flow"). Not during a release run: that run would then publish nothing, and the next one releases
+   everything. The run does the full checks; no full run is needed before the push.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
    with draft notes for both products. Merging it is the one manual step of a release: use a **merge
@@ -114,7 +114,7 @@ whose release was once published could not be used again, even after deleting bo
 ## The merge back into dev
 
 After a release from `main`, merge `main` into `dev` and push it, or `dev` goes on numbering test
-builds of the version that is out. Agents do this under the user's standing approval for `dev`:
+builds of the version that is out. The integrator does this under the user's standing approval for `dev`:
 
 ```sh
 git fetch origin --tags && git switch --detach origin/dev && git merge --no-ff -m "chore: merge main into dev" origin/main && git push origin HEAD:dev
@@ -154,7 +154,8 @@ workflow and `sign.mjs` of that commit are what get the key), new or updated dep
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
 before it builds. A dependency change in a shared crate needs both lock files.
 No build that is signed or published uses a build cache, test builds included: whatever got into one
-would ship. CI's lint and test jobs use one.
+would ship. On `dev`, a cache of downloaded dependency sources only is allowed. CI's lint and test
+jobs use a build cache.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
 Anyone can check that a download came from this workflow, run for the branch that releases it

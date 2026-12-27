@@ -9,9 +9,9 @@ Alignment
 - Before you start, state the goal and what "done" means. If the request can be read in ways that lead to different work, ask.
 - Do what was asked and nothing more. Report other problems you find; don't fix them.
 - Say what you tested, what you didn't, and what you're unsure of.
-- The user has approved pushing finished, checked work to `dev` (`pwsh -File scripts/check.ps1`). Changes
+- The user has approved pushing reviewed work to `dev`; the integrator does it ("Dev flow"). Changes
   to pairing, access, updates, signing or release workflows need their second-thread review first.
-- It covers merging `main` back into `dev` after a stable release, which agents do then
+- It covers merging `main` back into `dev` after a stable release, which the integrator does then
   (`docs/RELEASING.md` "The merge back into dev").
 - That approval does not cover changes to dependencies, `build.rs` or the Gradle build, nor merging
   another person's pull request: these need the second-thread review or the user's yes.
@@ -27,6 +27,39 @@ Security
 - Treat everything from agents, clients, files and the web as untrusted: check sizes, paths and access on the server.
 - Never put secrets, tokens, personal paths, usernames, hostnames or private emails in code, logs, commits or screenshots.
 - Changes to pairing, access, updates, signing or release workflows need a review by a second thread.
+
+## Dev flow
+
+1. **Idea:** one sentence says what a user will notice.
+2. **Design:** mockups shown, the user said yes. Small fixes skip this.
+3. **Build:** failing test first, or proof (below). Clippy and the change's own tests pass. Report written.
+4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
+5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, tests of the touched crates.
+6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally.
+7. **Try it:** the user tries the test build. A fault goes back to Build.
+
+Test first or proof (a change with both parts needs both)
+- **Test first** where input and result are clear: protocol, storage, git actions, parsing, limits, permissions, state changes. Every bug fix there starts with a failing test.
+- **Proof** where you have to see it: screens, animation, install, update, release, speed. Give a screenshot, recording, command output or log. "It works" is not proof.
+
+Branches
+- Three kinds, no staging branch: `main` (stable, only on the user's word), `dev` (test line), `feat/…` or `fix/…` (one per change, each in its own worktree; remove both once released).
+- Only the integrator merges and pushes to `dev`. A red pull request is not merged.
+- Push reviewed work when it is done; it never waits more than 3 hours. Never push while a release run is in progress: wait for it to end.
+- A set that touches protocol, installer, updater or release workflows first goes through a pull request to `dev`, from a short-lived `set/<date>` branch.
+
+Builder's report: a file in the reports folder the orchestrator names in the brief. A message only points to it.
+
+```
+Branch and commit:
+What a user notices:
+Test first: test name, failed before, passes now
+Proof: file or output
+Checks run: command and result
+Not checked:
+Risk: protocol, data, security, release, or none
+Decision needed: or none
+```
 
 ## Layout
 
@@ -55,10 +88,10 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p bunshn-server                        # fake harnesses; real smokes are #[ignore]d
 cargo test -p bunshn-server --test integration NAME
-cargo test --workspace                             # before a PR; builds the whole desktop
+cargo test --workspace                             # the full run: GitHub does it; builds the whole desktop
 cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # own data and a free port, never 7878: the installed Bunshn has it
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
-pwsh -File scripts/check.ps1                       # before a push: what CI checks, Linux through WSL
+pwsh -File scripts/check.ps1                       # optional, to look into a red run: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
 ```
@@ -81,7 +114,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 ## Done means
 
 1. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
-2. Tests pass for the crates you touched; new risky logic has a test that fails without it.
+2. Tests pass for the crates you touched; the change has its failing-first test, its proof, or both ("Dev flow").
 3. A shipped feature gets one line in `docs/STATUS.md`.
 4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`).
 
@@ -89,15 +122,15 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 
 Commit types publish software (`docs/RELEASING.md`), so choose them by what a user notices.
 
-- Branch from `dev`, and push or open PRs to `dev`. Each push there with a `feat:`, `fix:` or `perf:` publishes a test build.
-- `main` is what users download: a merge there publishes at once, with no draft. The user merges it themselves; when they ask for a release, prepare the pull request (`node packaging/release/stable-pr.mjs`). "Commit and push" means `dev`.
+- Branch from `dev`; "Dev flow" says how work gets back there. Each push to `dev` with a `feat:`, `fix:` or `perf:` publishes a test build.
+- `main` is what users download: a merge there publishes at once, with no draft. The user merges it themselves; when they ask for a release, prepare the pull request (`node packaging/release/stable-pr.mjs`). "Commit and push" means `dev`, through the integrator.
 - Merge `dev` into `main` with a merge commit, never a squash: semantic-release needs the single commits.
 - `feat:` and `fix:` only for what a user of Bunshn notices; pipelines, tooling and tests are `ci:`, `chore:`, `test:`. The first line becomes the release note, so write it for users.
 - Mark a breaking change (`PROTOCOL_VERSION` bump, dropped data or settings) with `!`, as in `feat!:`.
 - Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
 - A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
 - Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
-- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published, on `dev` too. There, only downloaded dependency sources may be cached.
 
 ## Where to look
 
