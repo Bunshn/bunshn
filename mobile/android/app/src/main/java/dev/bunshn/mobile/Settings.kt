@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -121,6 +122,12 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             Toggle("Notify when a turn ends", prefs.notifyFinished, "Questions always notify") {
                 prefs.notifyFinished = it
             }
+            Toggle("Thread titles on the widget", prefs.widgetTitles, "Off, it shows only how many") {
+                prefs.widgetTitles = it
+                // Also while the computer is away: titles must not stay.
+                app.widgets.draw()
+            }
+            LaunchedEffect(prefs.theme, prefs.palette) { app.widgets.redraw() }
 
             Gap()
             Toggle("Read replies aloud", prefs.readAloud, "Your computer downloads a voice once, 312 MB") {

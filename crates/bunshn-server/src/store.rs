@@ -3107,28 +3107,54 @@ impl Store {
         Ok(())
     }
 
-    /// The user saved `path`. The agents of the checkout are told once, however often that was.
-    pub fn tell_edited(&mut self, thread_id: &ThreadId, path: &str) -> Result<(), ProtoError> {
+    /// The threads of the project that work in the folder `root`, be it as their checkout or as
+    /// one of the project's other folders, which worktrees share. With each, how its clients
+    /// name the file `rel` in it.
+    pub fn threads_at(
+        &self,
+        project_id: &ProjectId,
+        root: &Path,
+        rel: &str,
+    ) -> Result<Vec<(ThreadId, String)>, ProtoError> {
+        let rel = rel.replace('\\', "/");
+        let mut found = Vec::new();
+        for t in self.threads()? {
+            if t.project_id != *project_id {
+                continue;
+            }
+            // One without a folder works nowhere.
+            let Ok(ctx) = self.ctx(&t.id) else { continue };
+            if Path::new(&ctx.cwd) == root {
+                found.push((t.id, rel.clone()));
+            } else if let Some(f) = ctx.folders.iter().find(|f| Path::new(f) == root) {
+                found.push((t.id, format!("{}/{rel}", f.replace('\\', "/"))));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The user saved the file that these threads name so. Their agents are told once, however
+    /// often that was.
+    pub fn tell_edited(&mut self, threads: &[(ThreadId, String)]) -> Result<(), ProtoError> {
         let hidden = |c: &char| c.is_control() || bunshn_client::words::hides(*c);
-        let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
-        let note = format!("Note: the user edited the file `{path}` since your last turn.");
-        for t in self.checkout_threads(thread_id)? {
+        for (id, path) in threads {
+            let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
+            let note = format!("Note: the user edited the file `{path}` since your last turn.");
             let get = "SELECT rewind_note FROM threads WHERE id = ?1";
             let told: Option<String> = self
                 .db
-                .query_row(get, [&t.id.0], |r| r.get(0))
+                .query_row(get, [&id.0], |r| r.get(0))
                 .map_err(internal)?;
             if !told.is_some_and(|told| told.lines().any(|l| l == note)) {
-                add_note(&self.db, &t.id, &note).map_err(internal)?;
+                add_note(&self.db, id, &note).map_err(internal)?;
             }
         }
         Ok(())
     }
 
-    /// Refused while the thread's checkout is being removed or changed.
-    pub fn checkout_free(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let mut its = self.checkout_threads(thread_id)?.into_iter();
-        match its.any(|t| self.held.contains(&t.id)) {
+    /// Refused while one of these threads' files are being removed or changed.
+    pub fn none_held(&self, threads: &[(ThreadId, String)]) -> Result<(), ProtoError> {
+        match threads.iter().any(|(id, _)| self.held.contains(id)) {
             true => Err(bad("the checkout is being changed")),
             false => Ok(()),
         }
@@ -5675,11 +5701,32 @@ mod tests {
         let Response::Thread(beside) = beside else {
             panic!("thread")
         };
-        s.checkout_free(&t).unwrap();
+        let free = |s: &Store, root: &Path| {
+            let at = s.threads_at(&p.id, root, "a").unwrap();
+            s.none_held(&at).is_ok()
+        };
+        let own = PathBuf::from(s.ctx(&t).unwrap().cwd);
+        assert!(free(&s, &own));
         s.hold_checkout(&beside.id).unwrap();
-        assert!(s.checkout_free(&t).is_err());
+        assert!(!free(&s, &own));
         s.release(&beside.id);
-        s.checkout_free(&t).unwrap();
+        assert!(free(&s, &own));
+
+        // A thread in a worktree of its own shares the project's other folders, and only those.
+        let more = crate::temp::temp_dir("held-more");
+        let more = crate::folders::canonical(&more).unwrap();
+        s.set_folders(&p.id, vec![more.to_string_lossy().into_owned()])
+            .unwrap();
+        s.db.execute(
+            "UPDATE threads SET workspace_path = '/tree', workspace_branch = 'b' WHERE id = ?1",
+            [&beside.id.0],
+        )
+        .unwrap();
+        assert_eq!(s.ctx(&beside.id).unwrap().cwd, "/tree");
+        s.hold(&beside.id).unwrap();
+        assert!(free(&s, &own) && !free(&s, &more));
+        s.release(&beside.id);
+        assert!(free(&s, &more));
     }
 
     #[test]

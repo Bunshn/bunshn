@@ -18,6 +18,7 @@ use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
 use crate::pads::Pads;
 use crate::places::Pointed;
+use crate::quick::Aim;
 use crate::runs::Commands;
 use crate::setup::Offers;
 use crate::strip::{Open, Reach};
@@ -48,6 +49,8 @@ pub struct State {
     pub queued: Vec<QueuedPrompt>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
+    /// Where what is dictated on the home screen goes, while its sheet is up.
+    pub quick: Option<Aim>,
     /// The chats that Back returns to, the last one first to come.
     trail: Vec<ThreadId>,
     /// The chats of the open thread, of those on the trail, and of the sub-threads of all these.
