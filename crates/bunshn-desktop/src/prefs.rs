@@ -1061,11 +1061,12 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// Defaults for everything but the paired environments.
+    /// Defaults for everything but the paired environments and where the windows are.
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let envs = std::mem::take(&mut self.settings.environments);
         self.settings = crate::settings::Settings {
             environments: envs,
+            windows: std::mem::take(&mut self.settings.windows),
             ..Default::default()
         };
         self.save_settings();

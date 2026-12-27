@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::{BunshnApp, keymap::Settings};
+use crate::{BunshnApp, keymap::Settings, windows};
 
 actions!(
     bunshn,
@@ -71,14 +71,14 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     menus(cx);
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    on::<Minimize>(&app, window, cx, |_, window, _| window.minimize_window());
-    on::<ZoomWindow>(&app, window, cx, |_, window, _| window.zoom_window());
+    on_front::<Minimize>(window, cx, |window, _| window.minimize_window());
+    on_front::<ZoomWindow>(window, cx, |window, _| window.zoom_window());
+    on_front::<CloseWindow>(window, cx, windows::close);
     on::<HideApp>(&app, window, cx, hide);
-    on::<CloseWindow>(&app, window, cx, hide);
     on::<Quit>(&app, window, cx, |app, window, cx| {
         app.ask_to_quit(crate::net::owns_server(), window, cx)
     });
-    window.on_window_should_close(cx, move |window, cx| {
+    windows::on_close(window, cx, move |window, cx| {
         let _ = app.update(cx, |app, cx| hide(app, window, cx));
         false
     });
@@ -105,6 +105,18 @@ fn on<A: Action>(
             let _ = window.update(cx, |_, window, cx| {
                 app.update(cx, |app, cx| run(app, window, cx))
             });
+        });
+    });
+}
+
+/// Do `run` for the action `A` in the window in front, or in the main one, `window`.
+fn on_front<A: Action>(window: &Window, cx: &mut App, run: fn(&mut Window, &mut App)) {
+    let main = window.window_handle();
+    cx.on_action(move |_: &A, cx| {
+        // As above.
+        cx.defer(move |cx| {
+            let window = windows::front(cx).unwrap_or(main);
+            let _ = window.update(cx, |_, window, cx| run(window, cx));
         });
     });
 }
@@ -142,7 +154,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_kit::{App, AppContext as _, TestAppContext, VisualTestContext, Window};
 
     use crate::BunshnApp;
 
@@ -184,5 +196,24 @@ mod tests {
         cx.update(|window, cx| window.close_dialog(cx));
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Hiding the app, which is what it does to the main window, would panic here.
+    #[gpui_kit::test]
+    fn close_window_closes_the_one_in_front(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let tool = cx.update(|window, cx| {
+            crate::windows::install(Default::default(), |_, _| {}, cx);
+            super::install(app.downgrade(), window, cx);
+            let options = crate::chrome::window_options();
+            let empty = |_: &mut Window, cx: &mut App| cx.new(|_| gpui_kit::EmptyView);
+            crate::windows::open("tool", None, options, cx, empty).unwrap()
+        });
+        let _ = tool.update(cx, |_, window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.dispatch_action(&super::CloseWindow));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| crate::windows::find("tool", cx).is_none()));
+        assert_eq!(cx.windows().len(), 1);
     }
 }

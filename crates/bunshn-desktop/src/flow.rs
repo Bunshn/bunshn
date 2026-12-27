@@ -408,11 +408,11 @@ impl BunshnApp {
 
     // The next thread that needs the user.
 
-    /// The chat on screen is read, while the user has this window in front: the server keeps that,
-    /// for the next start and the user's other devices. Coming to the front draws the window, which
-    /// asks again.
-    pub(crate) fn mark_read(&mut self, window: &Window) {
-        if !window.is_window_active() {
+    /// The chat on screen is read, while the user has a window of Bunshn in front: the server
+    /// keeps that, for the next start and the user's other devices. Coming to the front draws the
+    /// chat, which asks again.
+    pub(crate) fn mark_read(&mut self, window: &Window, cx: &App) {
+        if !crate::windows::in_front(window, cx) {
             return;
         }
         let open = self.selected.clone().filter(|_| self.view == View::Chat);
@@ -734,7 +734,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{MessageTo, QueuedPrompt, Request, Role, ThreadId, ThreadStatus, Unsent};
-    use gpui_kit::{App, TestAppContext};
+    use gpui_kit::{App, AppContext as _, TestAppContext, Window};
 
     use super::{Busy, busy_send, next_up, side_question};
     use crate::BunshnApp;
@@ -817,8 +817,8 @@ mod tests {
             app.select(ThreadId("t1".into()), window, cx);
             for next in ["t3", "t2"] {
                 app.next_needing(window, cx);
-                app.mark_read(window);
-                app.mark_read(window);
+                app.mark_read(window, cx);
+                app.mark_read(window, cx);
                 assert_eq!(app.selected.as_ref().unwrap().0, next);
             }
         });
@@ -861,7 +861,15 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(read(), 0);
-        cx.update(|window, _| window.activate_window());
+        // Beside it, a tool in a window of Bunshn's own is in front.
+        cx.update(|_, cx| {
+            use crate::windows;
+            windows::install(Default::default(), |_, _| {}, cx);
+            let options = crate::chrome::window_options();
+            let empty = |_: &mut Window, cx: &mut App| cx.new(|_| gpui_kit::EmptyView);
+            let tool = windows::open("tool", None, options, cx, empty).unwrap();
+            let _ = tool.update(cx, |_, window, _| window.activate_window());
+        });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(read(), 1);

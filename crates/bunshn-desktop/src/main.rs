@@ -92,6 +92,8 @@ mod trust;
 mod unsent;
 mod update;
 mod updater;
+mod window_place;
+mod windows;
 mod workers;
 mod zoom;
 
@@ -535,10 +537,6 @@ impl BunshnApp {
         })
         .detach();
         let find = find::Find::new(window, cx);
-        cx.observe_window_activation(window, |app, window, cx| {
-            app.limits_front(window.is_window_active(), cx)
-        })
-        .detach();
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -1915,7 +1913,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.mark_read(window);
+        self.mark_read(window, cx);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
@@ -2259,6 +2257,11 @@ impl BunshnApp {
         self.kids.list.remeasure();
         #[cfg(windows)]
         tray::set_close_to_tray(self.settings.close_to_tray);
+        self.write_settings();
+    }
+
+    /// For what changes nothing in the chat.
+    fn write_settings(&self) {
         match self.settings.save(&self.data_dir) {
             Ok(()) => self.settings_err_shown.set(false),
             // Shown once per run of failures (next render), not on every save.
@@ -2266,6 +2269,22 @@ impl BunshnApp {
                 .settings_err
                 .set(Some(format!("Could not save settings (desktop.json): {e}"))),
             Err(_) => {}
+        }
+    }
+
+    fn window_event(&mut self, event: windows::Event, cx: &mut Context<Self>) {
+        match event {
+            windows::Event::Front(front) => {
+                self.limits_front(front, cx);
+                if front {
+                    // The chat beside the window in front is read now.
+                    cx.notify();
+                }
+            }
+            windows::Event::Moved(name, place) => {
+                self.settings.windows.insert(name.to_owned(), place);
+                self.write_settings();
+            }
         }
     }
 
@@ -2434,17 +2453,13 @@ fn valid_instance(name: &str) -> bool {
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let Some(hwnd) = window.window_handle().ok().and_then(|h| match h.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
-        _ => None,
-    }) else {
+    let Some(hwnd) = tray::hwnd(window) else {
         return;
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
     let app = view.clone();
-    window.on_window_should_close(cx, move |window, cx| {
+    windows::on_close(window, cx, move |window, cx| {
         if tray::close_to_tray() {
             tray::hide(hwnd);
             let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
@@ -2534,10 +2549,20 @@ fn main() {
         zoom::apply(settings.zoom);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
-        open_window(chrome::window_options(), cx, |window, cx| {
+        let app = std::rc::Rc::new(std::cell::OnceCell::<WeakEntity<BunshnApp>>::new());
+        let hears = app.clone();
+        let tell = move |event, cx: &mut App| {
+            if let Some(app) = hears.get() {
+                let _ = app.update(cx, |app, cx| app.window_event(event, cx));
+            }
+        };
+        windows::install(settings.windows.clone(), tell, cx);
+        let options = chrome::window_options();
+        windows::open(windows::MAIN, None, options, cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
             view.update(cx, |app, cx| app.start_updates(cx));
             let weak = view.downgrade();
+            let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]
             mac::keys(cx);
             keymap::bind(&view.read(cx).settings.keys.clone(), cx);

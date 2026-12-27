@@ -258,11 +258,9 @@ struct Closing {
 
 impl Global for Closing {}
 
-/// The window's close button, whoever draws it.
-pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(app) = cx.try_global::<Closing>().map(|c| c.app.clone()) else {
-        return window.remove_window();
-    };
+/// The main window's close button, whoever draws it.
+fn close(window: &mut Window, cx: &mut App) {
+    let app = cx.global::<Closing>().app.clone();
     let stays = app.update(cx, |app, cx| {
         // A desktop that cannot minimise would leave a button that does nothing.
         let stays = app.settings.close_to_tray && window.window_controls().minimize;
@@ -312,7 +310,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
         x11,
         hidden: None,
     });
-    window.on_window_should_close(cx, |window, cx| {
+    crate::windows::on_close(window, cx, |window, cx| {
         close(window, cx);
         false
     });
