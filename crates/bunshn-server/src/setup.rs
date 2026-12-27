@@ -132,8 +132,26 @@ pub fn begin(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError>
     })
 }
 
+/// The files that a new worktree of the thread's project gets a copy of, and whether the
+/// repository's own list names them. None if they cannot be told: the setup then says why.
+pub fn to_copy(
+    store: &Arc<Mutex<Store>>,
+    id: &ThreadId,
+) -> Result<(Vec<String>, bool), ProtoError> {
+    let project = project_of(&lock(store), id)?;
+    let Some(folder) = project.folder().map(Path::new) else {
+        return Ok((Vec::new(), false));
+    };
+    let listed = actions::read(folder, INCLUDE).is_some();
+    let mut files = chosen(folder, &project.setup.copy).unwrap_or_default();
+    files.retain(|f| fs::symlink_metadata(folder.join(f)).is_ok_and(|m| m.is_file()));
+    Ok((files, listed))
+}
+
 /// `Request::RetrySetup`: what is done stays done; the rest is as the project has it now.
 pub fn retry(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
+    // The worktree may be about to go.
+    lock(store).checkout_free(id)?;
     let mut steps = steps_of(store, id)?;
     let mut st = lock(store);
     let old = st.setup(id).filter(|s| s.ended_at.is_some() && !s.ok());
@@ -511,17 +529,8 @@ impl Drop for Copying<'_> {
 
 // ---- copying ----
 
-/// Copy what git ignores in `project` and its `.worktreeinclude`, else `own`, names, to the
-/// worktree at `to`. Never over a file that is there, and never through a link: the worktree's
-/// files are the repository's, and a link in it could lead anywhere. At most `max` bytes, and only
-/// while `go` says so. Gives the files copied.
-fn copy(
-    project: &Path,
-    to: &Path,
-    own: &[String],
-    max: u64,
-    go: &dyn Fn() -> bool,
-) -> anyhow::Result<Vec<String>> {
+/// What git ignores in `project` and its `.worktreeinclude`, else `own`, names.
+fn chosen(project: &Path, own: &[String]) -> anyhow::Result<Vec<String>> {
     let ignored = |by: Vec<String>| {
         let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
         args.extend(by.iter().map(String::as_str));
@@ -552,6 +561,20 @@ fn copy(
         let mut parts = Path::new(f).components();
         !f.ends_with('/') && parts.all(|c| matches!(c, Component::Normal(_)))
     });
+    Ok(files)
+}
+
+/// Copy the files that are [`chosen`] to the worktree at `to`. Never over a file that is there, and
+/// never through a link: the worktree's files are the repository's, and a link in it could lead
+/// anywhere. At most `max` bytes, and only while `go` says so. Gives the files copied.
+fn copy(
+    project: &Path,
+    to: &Path,
+    own: &[String],
+    max: u64,
+    go: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<String>> {
+    let files = chosen(project, own)?;
     let size = |f: &String| fs::symlink_metadata(project.join(f)).map_or(0, |m| m.len());
     let all: u64 = files.iter().map(size).sum();
     let mb = |bytes: u64| bytes.div_ceil(1_000_000);

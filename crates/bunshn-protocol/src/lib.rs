@@ -2222,6 +2222,10 @@ pub struct MovePreview {
     pub terminal: bool,
     /// What git ignores in the worktree, which goes with it: files, and folders with a `/`.
     pub ignored: Vec<String>,
+    /// The files that git ignores and the new worktree gets a copy of.
+    pub copies: Vec<String>,
+    /// The repository's `.worktreeinclude` names them, not the project's own setting.
+    pub listed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -17864,6 +17864,69 @@ impl Rig {
     }
 }
 
+/// A moved thread's worktree is made ready like a new one, and its next message waits for that.
+/// On the way back the setup ends first, and what waited goes in the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_sets_the_worktree_up_and_the_way_back_ends_that() {
+    use bunshn_protocol::StepState;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let slow = format!("{}; {}", until_go(), write_line("one", false));
+    let mut rig = setup_rig(&server, &dir, &[("Slow", slow)]).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Other").await,
+    );
+    turn_in(&mut rig, &t, &dir, "[fs write a.txt=1] [text]").await;
+    let found = rig.preview(&t).await;
+    assert_eq!((found.copies, found.listed), (vec![".env".into()], false));
+    std::fs::write(dir.join(".worktreeinclude"), ".env.*\n").unwrap();
+    std::fs::write(dir.join(".env.local"), "B=2").unwrap();
+    git_in(&dir, &["add", ".worktreeinclude"]);
+    git_in(&dir, &["commit", "-qm", "include"]);
+    let found = rig.preview(&t).await;
+    let names = vec![".env.local".to_owned()];
+    assert_eq!((found.copies, found.listed), (names, true));
+
+    let wt = rig.go_there(&t).await;
+    rig.thread = t.clone();
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    assert_eq!(read(&wt, ".env.local"), "B=2");
+    assert!(wt.join("a.txt").exists() && dir.join(".env.local").exists());
+    let before = user_texts(&mut rig).await;
+    let send = |id: &ThreadId| Request::SendPrompt {
+        thread_id: id.clone(),
+        text: "next [text]".into(),
+    };
+    rig.call(send(&t)).await;
+    assert_eq!(user_texts(&mut rig).await, before);
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&wt), ["one"]);
+    wait_users(&mut rig, &[before[0].as_str(), "next [text]"]).await;
+
+    std::fs::remove_file(dir.join("go")).unwrap();
+    let to = MoveTo::Worktree {
+        branch: "bunshn/other".into(),
+        files: Vec::new(),
+    };
+    rig.thread = other.clone();
+    assert_eq!(rig.go(&other, to, false).await, Ok(SyncOutcome::Done));
+    let wt = worktree_of(&rig.snapshot_thread(&other).await);
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    rig.call(send(&other)).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    let done = rig.go(&other, MoveTo::Switch, false).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    wait_users(&mut rig, &["next [text]"]).await;
+    let left = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert!(left.setups.iter().all(|s| s.thread_id != other));
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(read(&dir, ".env"), "A=1");
+    server.shutdown().await;
+}
+
 /// There with its own files and its sub-thread, and back by switching the local checkout.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_moves_to_a_worktree_with_its_files_and_back() {

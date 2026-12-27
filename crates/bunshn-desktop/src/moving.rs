@@ -330,6 +330,18 @@ impl MoveView {
         }
         let mut lines = self.render_along(pal, cx);
         lines.extend(self.render_stops(", which run in the old folder", pal));
+        if !self.found.copies.is_empty() {
+            let mut parts = vec![(false, "Copies".to_owned())];
+            parts.extend(coded(&self.found.copies, 3));
+            parts.extend(match self.found.listed {
+                true => vec![
+                    (false, "as".to_owned()),
+                    (true, ".worktreeinclude".to_owned()),
+                ],
+                false => vec![(false, "as set for the project".to_owned())],
+            });
+            lines.push(line("copy", pal.muted_fg, parts, pal));
+        }
         if let (n @ 1.., Some(local)) = (self.found.commits, &self.found.local) {
             let them = if n == 1 { "is" } else { "are" };
             let parts = vec![

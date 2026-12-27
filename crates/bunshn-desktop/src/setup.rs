@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use bunshn_client::words::{fmt_secs, shorten_cmd};
 use bunshn_protocol::{
-    MAX_COPY_PATTERNS, Project, ProjectId, ProjectSetup, QueuedPrompt, Request, SetupState,
+    MAX_COPY_PATTERNS, Project, ProjectId, ProjectSetup, QueuedPrompt, Request, Role, SetupState,
     SetupStep, SetupWork, StepState, ThreadId,
 };
 use gpui_kit::component::{
@@ -22,7 +22,7 @@ use crate::cards::{glyph, mono};
 use crate::prefs::{card, row};
 use crate::sidebar::{icon, spinner};
 use crate::theme::{self, Palette, palette};
-use crate::timeline::{At, Row, TlRow, now_ms};
+use crate::timeline::{At, Item, Row, TlRow, now_ms};
 use crate::trust::Then;
 
 /// "Copied .env, .env.local and 3 more".
@@ -49,11 +49,12 @@ fn locked(s: &SetupStep) -> Option<&str> {
     }
 }
 
-/// `rows` with the card of `s`: under the message that `waits`, else under the first one.
-fn with_setup(mut rows: Vec<TlRow>, waits: bool) -> Vec<TlRow> {
+/// `rows` with the card of `s`: under the message that `waits`, else under the first one. At the
+/// end, if the thread was `moved` into the worktree in the middle of its conversation.
+fn with_setup(mut rows: Vec<TlRow>, waits: bool, moved: bool) -> Vec<TlRow> {
     let new = |row| TlRow { row, muted: false };
     let first = rows.iter().position(|r| matches!(r.row, Row::User(..)));
-    match first {
+    match first.filter(|_| !moved) {
         // Its first message is further up than what is loaded.
         Some(_) if rows.iter().any(|r| r.row == Row::LoadEarlier) => {}
         Some(ix) => rows.insert(ix + 1, new(Row::Setup)),
@@ -98,7 +99,18 @@ impl BunshnApp {
         match self.setup_here() {
             // Nothing had to be copied, and that was all.
             Some(s) if s.ok() && self.setup_steps(s).next().is_none() => rows,
-            Some(_) => with_setup(rows, self.first_waiting().is_some()),
+            Some(s) => {
+                let last = self.tl.items.iter().rev().find_map(|i| match i {
+                    Item::Msg {
+                        role: Role::User,
+                        at,
+                        ..
+                    } => Some(*at),
+                    _ => None,
+                });
+                let moved = last.is_some_and(|at| at < s.started_at);
+                with_setup(rows, self.first_waiting().is_some(), moved)
+            }
             None => rows,
         }
     }
@@ -475,9 +487,25 @@ mod tests {
     };
     use gpui_kit::TestAppContext;
 
-    use super::copied;
+    use super::{copied, with_setup};
     use crate::drawn;
-    use crate::timeline::Row;
+    use crate::timeline::{At, Row, TlRow};
+
+    /// After a move the conversation is long, and its first message far up or not loaded.
+    #[core::prelude::v1::test]
+    fn the_setup_of_a_moved_thread_stands_at_the_end() {
+        let rows = |first: Row| {
+            let rows = [first, Row::User(At { ix: 0, key: 0 }, 0)];
+            rows.map(|row| TlRow { row, muted: false }).to_vec()
+        };
+        let place = |first, moved| {
+            let rows = with_setup(rows(first), true, moved);
+            rows.iter().position(|r| r.row == Row::Setup)
+        };
+        assert_eq!(place(Row::LoadEarlier, false), None);
+        assert_eq!(place(Row::LoadEarlier, true), Some(3));
+        assert_eq!(place(Row::Error, true), Some(3));
+    }
 
     #[core::prelude::v1::test]
     fn copied_files_are_named_as_far_as_there_is_room() {

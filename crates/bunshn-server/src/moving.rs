@@ -33,7 +33,7 @@ use crate::{
         refuse_ignored_of, vault,
     },
     git::{self, LOCAL, WORKTREE_ADD},
-    merge,
+    merge, setup,
     stash::{self, Back},
     store::{StashState, Store, ThreadCtx, bad, lock},
     workspace::{git_err, lock_merges, repo_cwd},
@@ -139,6 +139,16 @@ impl Core {
             Begun::Out(outcome) => return Ok(Response::Sync(outcome)),
             Begun::Go(held) => held,
         };
+        if held.leaves.is_some() {
+            // Nothing is copied into the worktree any more while its files leave.
+            let threads = held.threads.clone();
+            let halted = self
+                .blocking_ok(move |store| threads.iter().try_for_each(|t| setup::halt(store, t)));
+            if let Err(e) = halted.await {
+                self.let_go(&held, None).await?;
+                return Err(e);
+            }
+        }
         for t in &held.threads {
             self.end_session(t).await;
         }
@@ -174,11 +184,27 @@ impl Core {
                 }
             }
         }
+        let new = held.leaves.is_none() && matches!(done, Ok(SyncOutcome::Done));
+        self.let_go(&held, new.then_some(id)).await?;
+        done.map(Response::Sync)
+    }
+
+    /// The checkouts are free again. The worktree that `new` just got is made ready before
+    /// anything is sent to it.
+    async fn let_go(&self, held: &Held, new: Option<ThreadId>) -> Result<(), ProtoError> {
         let ids = held.held.clone();
         let queued = self.blocking_ok(move |store| {
             let mut all = Vec::new();
             for id in &ids {
                 lock(store).release(id);
+            }
+            // Not before: no command runs in a checkout that is held.
+            if let Some(id) = &new
+                && let Err(e) = setup::begin(store, id)
+            {
+                eprintln!("setup after a move: {}", e.message);
+                let line = format!("The worktree was not made ready: {}", e.message);
+                let _ = lock(store).note(id, line);
             }
             for id in &ids {
                 refresh_all(store, id);
@@ -190,7 +216,7 @@ impl Core {
         for id in queued.await? {
             self.send_queued(&id).await;
         }
-        done.map(Response::Sync)
+        Ok(())
     }
 
     fn close_all_of(&self, threads: &[ThreadId]) {
@@ -268,6 +294,8 @@ fn preview(store: &Shared, id: &ThreadId) -> Result<(MovePreview, Vec<ThreadId>)
                 if !git::ok(&here.root, &["remote"])?.is_empty() {
                     found.commits = count(&here.root, &["HEAD", "--not", "--remotes"])?;
                 }
+                (found.copies, found.listed) = setup::to_copy(store, id).map_err(plain)?;
+                found.copies.truncate(NAMED);
             }
             Workspace::Worktree { .. } => {
                 let to = local(store, &ctx, &there)?;

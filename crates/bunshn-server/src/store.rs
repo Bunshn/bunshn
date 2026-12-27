@@ -3664,6 +3664,10 @@ impl Store {
                 )
                 .map_err(internal)?;
                 add_note(tx, id, &a.agents).map_err(internal)?;
+                if a.worktree.is_none() {
+                    // What waited for the worktree goes now.
+                    crate::setup::clear(tx, events, id)?;
+                }
                 // What is undone after a merge must be what was done after it.
                 if let Some((old, new)) = a.merged {
                     tx.execute(
