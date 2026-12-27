@@ -20,6 +20,7 @@ use smol::channel::{Sender, bounded};
 
 use crate::chat::{Ask, one_line, replaces, unsaid};
 use crate::computers::id as id_of;
+use crate::kept;
 use crate::log;
 use crate::model::State;
 use crate::net::{Net, NetMsg};
@@ -392,7 +393,7 @@ impl State {
     /// Take a whole list in the place of the events of a long time away, and say what is worth an
     /// alert. What waits already in the first one is for `Core::review`.
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
-        let known = !self.threads.is_empty();
+        let known = self.listed && !self.threads.is_empty();
         let news = s.threads.iter().filter_map(|t| turned(self, t));
         let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
@@ -628,6 +629,8 @@ pub struct Watch {
     /// Tells it from an earlier one to the same computer.
     no: u64,
     pub renewed: bool,
+    /// How often in a row the computer said that it does not know this phone.
+    refused: u32,
     pub state: State,
     pending: HashMap<u64, Asked>,
     /// What waits for a connection: dropped when there is one, which wakes it.
@@ -640,6 +643,7 @@ impl Watch {
             net,
             no,
             renewed: false,
+            refused: 0,
             state: State::default(),
             pending: HashMap::new(),
             until_online: Vec::new(),
@@ -665,6 +669,7 @@ impl Watch {
         let news = match msg {
             NetMsg::Online(snapshot, _) => {
                 self.state.conn = Link::Online;
+                self.refused = 0;
                 // None of its chats is on screen.
                 self.net.send(Request::Follow {
                     threads: Vec::new(),
@@ -675,6 +680,10 @@ impl Watch {
                 snapshot.map_or_else(Vec::new, |s| self.state.take(s))
             }
             NetMsg::Offline(link) => {
+                self.refused = match link {
+                    Link::Unknown => self.refused + 1,
+                    _ => 0,
+                };
                 self.state.conn = link;
                 self.pending.clear();
                 return Vec::new();
@@ -828,7 +837,7 @@ pub fn watch_others(
         let token = saved_token(inner, &id);
         let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
         let computer = id.clone();
-        let net = Net::start(pairing, token, me.down.clone(), MOST, move |msg| {
+        let net = Net::start(pairing, token, me.down.clone(), MOST, 0, move |msg| {
             on_watch(&inner, &listener, &dir, no, &computer, msg)
         });
         me.watches.insert(id, Watch::new(net, no));
@@ -865,6 +874,11 @@ pub fn on_watch(
         let listed = matches!(msg, NetMsg::Online(Some(_), _));
         let news = w.hear(msg);
         let moved = w.state.conn != link;
+        // Once may be a token that was swapped at this moment.
+        if w.refused == 2 {
+            kept::delete_chats(&mut me, dir, computer);
+        }
+        me.kept_sweep();
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
         me.telling(computer, &tell);
         me.watches.insert(computer.to_owned(), w);
