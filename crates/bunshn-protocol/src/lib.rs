@@ -18,7 +18,8 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 28;
+/// No release speaks 24.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -91,6 +92,8 @@ pub struct ApprovalId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
+    /// Empty for a project without a folder (v25): each of its threads has one of its own
+    /// ([`Workspace::Folder`]). See [`Self::folder`].
     pub path: String,
     pub name: String,
     /// The project's always-present default thread (PLAN §9); empty only for "No project"
@@ -103,9 +106,9 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
-    /// The commands the user saved, in their order (appended, v25).
+    /// The commands the user saved, in their order (appended, v26).
     pub actions: Vec<ProjectAction>,
-    /// What each new worktree gets before its thread starts (appended, v26).
+    /// What each new worktree gets before its thread starts (appended, v27).
     pub setup: ProjectSetup,
 }
 
@@ -130,7 +133,7 @@ pub struct ProjectAction {
     /// One line for the shell that `Request::Run` commands have too.
     pub run: String,
     /// It also runs by itself in every new worktree, before the thread's first message goes to
-    /// the agent (appended, v26).
+    /// the agent (appended, v27).
     #[serde(default)]
     pub new_worktree: bool,
 }
@@ -176,6 +179,11 @@ impl Project {
     /// ([`Workspace::Folder`]).
     pub fn main_thread(&self) -> Option<&ThreadId> {
         Some(&self.default_thread_id).filter(|id| !id.0.is_empty())
+    }
+
+    /// The folder its agents start in, if it has one. "No project" has none.
+    pub fn folder(&self) -> Option<&str> {
+        (self.main_thread().is_some() && !self.path.is_empty()).then_some(&self.path)
     }
 }
 
@@ -506,7 +514,7 @@ pub struct FileText {
     /// Only the first `text.len()` bytes were read (large file).
     pub truncated: bool,
     /// What `Request::WriteFile` calls this content. `None`: the file cannot be edited here, as
-    /// it is cut off, binary or not UTF-8 (appended, v28). `text` has no byte-order mark.
+    /// it is cut off, binary or not UTF-8 (appended, v29). `text` has no byte-order mark.
     pub version: Option<String>,
 }
 
@@ -586,8 +594,8 @@ pub enum Workspace {
     Main,
     /// A git worktree owned by the server (`<data>/worktrees/<project>/<thread>`).
     Worktree { path: String, branch: String },
-    /// The own folder of a thread with no project (`<data>/threads/<thread>`), which its
-    /// sub-threads share. It is deleted with the thread.
+    /// The own folder of a thread with no project, or of one whose project had no folder when it
+    /// started (`<data>/threads/<thread>`), which its sub-threads share. It is deleted with the thread.
     Folder { path: String },
 }
 
@@ -729,7 +737,7 @@ pub struct Snapshot {
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
     /// The worktrees that are being made ready, or were for their thread's last turn (appended,
-    /// v26).
+    /// v27).
     pub setups: Vec<SetupState>,
 }
 
@@ -770,7 +778,7 @@ pub enum SetupWork {
     /// Run an action of the project, as it was when the setup began.
     Action { name: String, run: String },
     /// Run an action of the repository's own file (`SharedActions`), as the file had it when the
-    /// setup began (appended, v27).
+    /// setup began (appended, v28).
     Shared { name: String, run: String },
 }
 
@@ -783,7 +791,7 @@ pub enum StepState {
     Failed(String),
     /// A `SetupWork::Shared` that the user has not trusted as the file is now. While
     /// `SetupState.waits` the setup ends here, until `Request::TrustActions`; else it goes on
-    /// without it (appended, v27).
+    /// without it (appended, v28).
     Locked,
 }
 
@@ -967,10 +975,10 @@ pub struct Run {
     /// The last line it has written that is not blank.
     pub last_line: String,
     /// The name of the project's action that the user started with it; `None`: a command of the
-    /// agent (appended, v25).
+    /// agent (appended, v26).
     pub action: Option<String>,
     /// It gets a new worktree ready (`SetupState`), which nobody pressed a button for (appended,
-    /// v26).
+    /// v27).
     pub setup: bool,
 }
 
@@ -1715,8 +1723,8 @@ pub enum Request {
         keys: Vec<(String, Secret)>,
     },
     /// Set `Project.folders`, in this order. A new one must exist, and no folder may hold another
-    /// one or the project's own. Agents get them with their next turn. Broadcast as
-    /// `ProjectUpdated`; responds `Ok`.
+    /// one or the project's own. Agents get them with their next turn. In a project without a
+    /// folder the first one becomes `Project.path`. Broadcast as `ProjectUpdated`; responds `Ok`.
     SetProjectFolders {
         project_id: ProjectId,
         folders: Vec<String>,
@@ -1997,7 +2005,12 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
-    /// Replace the actions of a project. Responds `Ok` (appended, v25, as the next three).
+    /// A project without a folder. Its threads each work in an empty one of their own. Responds
+    /// `Project`; events as for `AddProject` (appended, v25).
+    NewProject {
+        name: String,
+    },
+    /// Replace the actions of a project. Responds `Ok` (appended, v26, as the next three).
     SetProjectActions {
         project_id: ProjectId,
         actions: Vec<ProjectAction>,
@@ -2020,7 +2033,7 @@ pub enum Request {
         thread_id: ThreadId,
         id: u64,
     },
-    /// Replace what each new worktree of a project gets. Responds `Ok` (appended, v26, as the
+    /// Replace what each new worktree of a project gets. Responds `Ok` (appended, v27, as the
     /// next two).
     SetProjectSetup {
         project_id: ProjectId,
@@ -2036,7 +2049,7 @@ pub enum Request {
         thread_id: ThreadId,
     },
     /// What the repository in the thread's folder brings as actions. Responds `SharedActions`
-    /// (appended, v27, as the next two).
+    /// (appended, v28, as the next two).
     GetSharedActions {
         thread_id: ThreadId,
     },
@@ -2056,7 +2069,7 @@ pub enum Request {
     /// Save a file that the user edited: `path` as in `ReadFile`, `text` with lines that end in
     /// `\n` (each keeps the line end that it has in the file). Written only if the file still is
     /// the version `base`; without a `base` only if there is none. Replies `Response::Written`
-    /// (appended, v28).
+    /// (appended, v29).
     WriteFile {
         thread_id: ThreadId,
         path: String,
@@ -2404,6 +2417,7 @@ impl Request {
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
+            | Request::NewProject { .. }
             | Request::CreateThread { .. }
             | Request::AnswerApproval { .. }
             | Request::ListHarnesses
@@ -2586,11 +2600,11 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
-    /// The files that offer something, each with what it offers (appended, v25).
+    /// The files that offer something, each with what it offers (appended, v26).
     ActionSuggestions(Vec<SuggestedActions>),
-    /// Appended, v27.
-    SharedActions(SharedActions),
     /// Appended, v28.
+    SharedActions(SharedActions),
+    /// Appended, v29.
     Written(Written),
 }
 
@@ -2928,12 +2942,12 @@ pub enum Event {
         stashes: Vec<Stash>,
     },
     /// How the thread's worktree is being made ready now; `None`: nothing to say about it any
-    /// more (appended, v26).
+    /// more (appended, v27).
     SetupChanged {
         thread_id: ThreadId,
         setup: Option<SetupState>,
     },
-    /// What of the project's `SHARED_ACTIONS_FILE` is trusted has changed (appended, v27).
+    /// What of the project's `SHARED_ACTIONS_FILE` is trusted has changed (appended, v28).
     SharedActionsChanged {
         project_id: ProjectId,
     },
@@ -3024,7 +3038,7 @@ pub enum EphemeralEvent {
     /// A harness was asked how much of its plan is used (appended, v19).
     PlanLimitsChanged(AccountLimits),
     /// A client saved this file, whose content is `version` now (`Request::WriteFile`). The one
-    /// that saved it gets this too. What agents write is not told (appended, v28).
+    /// that saved it gets this too. What agents write is not told (appended, v29).
     FileChanged {
         thread_id: ThreadId,
         path: String,

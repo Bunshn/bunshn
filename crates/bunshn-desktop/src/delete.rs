@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use bunshn_client::words::deleted_with;
-use bunshn_protocol::{ProjectId, Request, ThreadId};
+use bunshn_protocol::{ProjectId, Request, ThreadId, Workspace};
 use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
 use gpui_kit::{Context, ParentElement as _, Window};
 
@@ -64,14 +64,23 @@ impl BunshnApp {
         let Some(p) = self.projects.iter().find(|p| p.id == id) else {
             return;
         };
-        let (name, path) = (p.name.clone(), p.path.clone());
-        let n = self.threads.iter().filter(|t| t.project_id == id).count();
-        let description = format!(
-            "Its {} are deleted with their conversations, scratchpads, checkpoints and history, \
-             and their worktrees and their branches are removed. This cannot be undone. The folder \
-             {path}, its files and your own branches are untouched.",
-            count(n, "thread")
+        let name = p.name.clone();
+        let its: Vec<_> = self.threads.iter().filter(|t| t.project_id == id).collect();
+        let own = its
+            .iter()
+            .any(|t| matches!(t.workspace, Workspace::Folder { .. }));
+        let gone = format!(
+            "Its {} are deleted with their conversations, {}scratchpads, checkpoints and history",
+            count(its.len(), "thread"),
+            if own { "files, " } else { "" }
         );
+        let description = match p.folder() {
+            Some(path) => format!(
+                "{gone}, and their worktrees and their branches are removed. This cannot be \
+                 undone. The folder {path}, its files and your own branches are untouched."
+            ),
+            None => format!("{gone}. This cannot be undone."),
+        };
         let fate = FateView::new(&self.doomed_stashes(Err(&id)), cx);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {

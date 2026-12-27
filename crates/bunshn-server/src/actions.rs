@@ -69,7 +69,9 @@ pub fn suggest(store: &Arc<Mutex<Store>>, project_id: &ProjectId) -> Result<Resp
         .into_iter()
         .find(|p| p.id == *project_id && p.main_thread().is_some())
         .ok_or_else(|| bad("no such project"))?;
-    let root = Path::new(&p.path);
+    let Some(root) = p.folder().map(Path::new) else {
+        return Ok(Response::ActionSuggestions(Vec::new()));
+    };
     let mut found = [
         ("package.json", scripts(root)),
         ("Cargo.toml", crates(root)),
@@ -251,6 +253,7 @@ fn message(run: &Run, name: &str, code: i32, attached: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bunshn_protocol::Request;
 
     fn action(name: &str, run: &str) -> ProjectAction {
         ProjectAction {
@@ -258,6 +261,20 @@ mod tests {
             run: run.into(),
             new_worktree: false,
         }
+    }
+
+    /// Not what lies where the server runs: here, this crate's own `Cargo.toml`.
+    #[test]
+    fn a_project_without_a_folder_offers_nothing() {
+        assert!(Path::new("Cargo.toml").exists());
+        let dir = crate::temp::temp_dir("actions");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let name = "Trip".to_owned();
+        let Response::Project(p) = s.handle(Request::NewProject { name }).unwrap() else {
+            panic!("project")
+        };
+        let offers = suggest(&Arc::new(Mutex::new(s)), &p.id).unwrap();
+        assert_eq!(offers, Response::ActionSuggestions(Vec::new()));
     }
 
     #[test]

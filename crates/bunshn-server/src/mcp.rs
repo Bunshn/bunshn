@@ -507,16 +507,26 @@ pub(crate) fn delegate_reminder(rule: &str) -> &'static str {
 const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
 deleted with the thread. Put what the user should see on the scratchpad rather than in files.";
 
+/// The same in a project that had no folder when the thread started.
+const NO_FOLDER: &str = " You work in a folder of this thread's own, which is deleted with the \
+thread. Put what the user should see on the scratchpad rather than in files.";
+
 fn instructions(core: &Core, caller: &ThreadId) -> String {
     let store = lock(&core.store);
     core.ruled(caller, delegate_rule(&store, caller).is_some());
     let ctx = store.ctx(caller).ok();
-    let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
+    let thread = ctx.as_ref().map(|c| &c.thread);
     let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
     let more = if let Some(rule) = delegate_rule(&store, caller) {
         rule
-    } else if matches!(workspace, Some(Workspace::Folder { .. })) {
-        NO_PROJECT
+    } else if let Some(t) = thread
+        && matches!(t.workspace, Workspace::Folder { .. })
+    {
+        if store.no_project(t).unwrap_or(true) {
+            NO_PROJECT
+        } else {
+            NO_FOLDER
+        }
     } else {
         ""
     };
@@ -582,6 +592,12 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         props[key] = json!({"type": "string", "description": what});
         json!({"type": "object", "properties": props, "required": [key]})
     };
+    let mut added = with_settings(
+        "path",
+        "Absolute path of the folder, on the server's machine.",
+    );
+    added["properties"]["name"] = json!({"type": "string", "description": "Instead of `path`: the name of a project without a folder. Each of its threads works in an empty one of its own."});
+    added["required"] = json!([]);
     let mut out = vec![
         json!({
             "name": "list_threads",
@@ -654,8 +670,8 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "add_project",
-            "description": "Add an existing folder to Bunshn as a project, with settings if given. Returns the project. Needs All access.",
-            "inputSchema": with_settings("path", "Absolute path of the folder, on the server's machine."),
+            "description": "Add an existing folder to Bunshn as a project, or with `name` instead of `path` make one without a folder, with settings if given. Returns the project. Needs All access.",
+            "inputSchema": added,
         }),
         json!({
             "name": "update_project",
@@ -1487,7 +1503,7 @@ impl Scope {
     }
 
     /// The caller may prompt, interrupt or wait on `id` (never itself).
-    fn reach(&self, id: &str) -> Result<&Thread, String> {
+    pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
         if t.id == self.me.id {
             return Err("that is your own thread".into());
@@ -1702,7 +1718,14 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let settings = ProjectSettings::from(args)?;
             let id = if name == "add_project" {
-                add_project(core, arg_str(args, "path")?).await?
+                match (args["path"].as_str(), args["name"].as_str()) {
+                    (Some(path), None) => add_project(core, path).await?,
+                    (None, Some(name)) => {
+                        let name = name.to_owned();
+                        added(Box::pin(core.handle(Request::NewProject { name })).await)?
+                    }
+                    _ => return Err("give either path or name".into()),
+                }
             } else {
                 find_project(core, arg_str(args, "project")?)?
             };
@@ -1732,12 +1755,12 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let threads = scope.threads.iter().filter(|t| t.project_id == id).count();
             // Also in bypass: the conversations do not come back.
-            let shown = json!({"project": p.name, "folder": p.path, "threads": threads});
+            let shown = json!({"project": p.name, "folder": p.folder(), "threads": threads});
             core.shared.confirm(caller, name, &shown).await?;
             Box::pin(core.handle(Request::RemoveProject { project_id: id }))
                 .await
                 .map_err(|e| e.message)?;
-            Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.path}))
+            Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.folder()}))
         }
         "archive_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
@@ -1957,8 +1980,8 @@ async fn add_project(core: &Core, path: &str) -> Result<ProjectId, String> {
     let path = tokio::task::spawn_blocking(move || {
         let path = crate::folders::canonical(&path).map_err(|e| format!("{e:#}"))?;
         let same = |p: &&Project| {
-            p.main_thread().is_some()
-                && crate::folders::canonical(Path::new(&p.path)).is_ok_and(|c| c == path)
+            p.folder()
+                .is_some_and(|f| crate::folders::canonical(Path::new(f)).is_ok_and(|c| c == path))
         };
         match projects.iter().find(same) {
             Some(p) => Err(format!("already a project: {} ({})", p.name, p.id.0)),
@@ -1967,7 +1990,11 @@ async fn add_project(core: &Core, path: &str) -> Result<ProjectId, String> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    match Box::pin(core.handle(Request::AddProject { path })).await {
+    added(Box::pin(core.handle(Request::AddProject { path })).await)
+}
+
+fn added(answer: Result<Response, ProtoError>) -> Result<ProjectId, String> {
+    match answer {
         Ok(Response::Project(p)) => Ok(p.id),
         Ok(_) => Err("unexpected answer".into()),
         Err(e) => Err(e.message),
@@ -1982,7 +2009,7 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
     json!({
         "id": p.id.0,
         "name": p.name,
-        "path": p.path,
+        "path": p.folder(),
         "folders": p.folders,
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,

@@ -73,7 +73,8 @@ pub fn checked(setup: ProjectSetup) -> Result<ProjectSetup, String> {
 /// turn comes.
 fn steps(p: &Project, reading: Option<&Reading>) -> Vec<SetupStep> {
     let own = !p.setup.copy.is_empty();
-    let copy = own || actions::read(Path::new(&p.path), INCLUDE).is_some();
+    let copy = |folder| own || actions::read(Path::new(folder), INCLUDE).is_some();
+    let copy = p.folder().is_some_and(copy);
     let copy = copy.then(|| SetupWork::Copy {
         files: Vec::new(),
         count: 0,
@@ -421,7 +422,8 @@ impl Core {
             let Workspace::Worktree { path, .. } = &ctx.thread.workspace else {
                 return Err("the thread has no worktree any more".to_owned());
             };
-            let (from, to) = (Path::new(&project.path), Path::new(path));
+            let from = project.folder().ok_or("the project has no folder")?;
+            let (from, to) = (Path::new(from), Path::new(path));
             // "Start anyway", the end of the setup and that of the server stop it.
             let go = || {
                 let s = lock(&store).setup(&id).filter(|s| s.started_at == at);
@@ -668,6 +670,28 @@ mod tests {
     /// As the server copies.
     fn copy(project: &Path, to: &Path, own: &[String]) -> anyhow::Result<Vec<String>> {
         super::copy(project, to, own, BYTES_MAX, &|| true)
+    }
+
+    /// Not from where the server runs: here, this crate's own folder.
+    #[test]
+    fn a_project_without_a_folder_copies_nothing() {
+        assert!(Path::new("Cargo.toml").exists());
+        let mut p = Project {
+            id: bunshn_protocol::ProjectId("p".into()),
+            path: String::new(),
+            name: "Trip".into(),
+            default_thread_id: ThreadId("t".into()),
+            single_thread: false,
+            folders: Vec::new(),
+            steering: String::new(),
+            actions: Vec::new(),
+            setup: ProjectSetup {
+                copy: vec!["Cargo.toml".into()],
+            },
+        };
+        assert_eq!(steps(&p, None), []);
+        p.path = "/p".into();
+        assert!(matches!(steps(&p, None)[0].work, SetupWork::Copy { .. }));
     }
 
     #[test]

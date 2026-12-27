@@ -20,6 +20,9 @@ use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::palette;
 
+/// Said where the folder of a project would be.
+pub(crate) const NO_FOLDER: &str = "No folder";
+
 pub struct FolderPicker {
     app: WeakEntity<BunshnApp>,
     list: Option<FolderList>,
@@ -489,8 +492,24 @@ impl Render for FolderPicker {
             .child(
                 div()
                     .flex()
-                    .justify_end()
                     .gap(px(8.))
+                    .when(self.to.is_none(), |d| {
+                        d.child(
+                            Button::new("pick-none")
+                                .ghost()
+                                .label("Without a folder…")
+                                .disabled(busy)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    let env_id = v.env_id.clone();
+                                    window.close_dialog(cx);
+                                    let open = |a: &mut BunshnApp, cx: &mut Context<BunshnApp>| {
+                                        a.open_new_project(env_id, window, cx)
+                                    };
+                                    v.app.update(cx, open).ok();
+                                })),
+                        )
+                    })
+                    .child(div().flex_1())
                     .child(
                         Button::new("pick-cancel")
                             .label("Cancel")
@@ -570,17 +589,18 @@ impl Render for ProjectFolders {
             .max_h(px(360.))
             .overflow_y_scroll();
         if let Some(p) = &project {
-            rows = rows
-                .child(
-                    row("folder", leaf(&p.path))
-                        .child(note(p.path.clone()))
-                        .child(crate::sidebar::tag(&pal, "agents start here")),
-                )
-                .children(
-                    self.inside
-                        .iter()
-                        .map(|name| row("folder-git-2", name).pl(px(30.))),
-                );
+            let own = match p.folder() {
+                Some(path) => row("folder", leaf(path))
+                    .child(note(path.to_owned()))
+                    .child(crate::sidebar::tag(&pal, "agents start here")),
+                None => row("folder", NO_FOLDER)
+                    .child(note("Each thread works in an empty one of its own".into())),
+            };
+            rows = rows.child(own).children(
+                self.inside
+                    .iter()
+                    .map(|name| row("folder-git-2", name).pl(px(30.))),
+            );
             for (i, f) in p.folders.iter().enumerate() {
                 let folder = f.clone();
                 rows = rows.child(
@@ -631,7 +651,7 @@ impl BunshnApp {
         self.projects
             .iter()
             .rev()
-            .filter(|p| p.main_thread().is_some())
+            .filter(|p| p.folder().is_some())
             .find(|p| self.project_env.get(&p.id).is_some_and(|id| id == env_id))
             .and_then(|p| {
                 let t = p.path.trim_end_matches(['/', '\\']);
@@ -682,10 +702,12 @@ impl BunshnApp {
     ) {
         let Some(p) = self.project(&id) else { return };
         let title = format!("{} folders", p.name);
-        let path = Some(p.path.clone());
-        let browse = self
-            .env_of_project(&id)
-            .dispatch(Request::BrowseFolders { path });
+        let path = p.folder().map(str::to_owned);
+        let browse = path.and_then(|path| {
+            let path = Some(path);
+            let env = self.env_of_project(&id);
+            env.dispatch(Request::BrowseFolders { path })
+        });
         let app = cx.entity();
         let view = cx.new(|cx| {
             cx.observe(&app, |_, _, cx| cx.notify()).detach();
@@ -708,6 +730,62 @@ impl BunshnApp {
         window.open_dialog(cx, move |d, _, _| {
             d.title(title.clone()).w(px(520.)).child(view.clone())
         });
+    }
+
+    /// Ask for the name of a project without a folder, and make it.
+    fn open_new_project(&mut self, env_id: EnvId, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let field = input.clone();
+        let app = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, input, env_id) = (app.clone(), input.clone(), env_id.clone());
+            alert
+                .title("Project without a folder")
+                .description(
+                    "Each thread works in an empty folder of its own. You can add a folder later.",
+                )
+                .child(Input::new(&input))
+                .confirm()
+                .ok_text("Create")
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    let name = input.read(cx).value().trim().to_owned();
+                    if name.is_empty() {
+                        return false;
+                    }
+                    app.update(cx, |app, cx| {
+                        app.new_project(env_id.clone(), name, window, cx)
+                    });
+                    true
+                })
+        });
+        field.update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    fn new_project(
+        &mut self,
+        env_id: EnvId,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = self
+            .env(&env_id)
+            .and_then(|env| env.dispatch(Request::NewProject { name }));
+        let Some(reply) = reply else {
+            self.error = Some("Could not reach the selected machine".into());
+            cx.notify();
+            return;
+        };
+        wait_for_reply(reply, window, cx, move |app, reply, window, cx| {
+            match reply {
+                Some(Ok(Response::Project(p))) => app.project_added(env_id, p, window, cx),
+                Some(Err(e)) => app.error = Some(e),
+                _ => app.error = Some("The server did not answer".into()),
+            }
+            cx.notify();
+        })
+        .detach();
     }
 
     /// A project was added: list it and open its default thread for a first prompt.
