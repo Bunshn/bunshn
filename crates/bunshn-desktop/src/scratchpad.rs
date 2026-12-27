@@ -25,7 +25,7 @@ use crate::settings::{PanelTab, ScratchView};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 use crate::timeline::Item;
-use crate::{BunshnApp, PANEL_LABELS, View};
+use crate::{BunshnApp, PANEL_LABELS};
 
 #[derive(Default)]
 pub(crate) struct Pads {
@@ -163,9 +163,7 @@ impl BunshnApp {
     }
 
     fn pad_on_show(&self) -> bool {
-        self.view == View::Chat
-            && self.settings.details_open
-            && self.settings.panel_tab == PanelTab::Scratch
+        self.in_sight(PanelTab::Scratch)
     }
 
     /// The text of the page on show, and whether some of it can be from the web.
@@ -600,8 +598,8 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// Add an empty page and write on it.
-    fn add_scratch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Add an empty page and write on it, in a tab `width` px wide.
+    fn add_scratch(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(top) = self.selected.as_ref().map(|id| self.top_of(id)) else {
             return;
         };
@@ -626,7 +624,7 @@ impl BunshnApp {
                 app.scratch_turn(id);
             }
             if app.settings.scratch_view == ScratchView::Page {
-                app.settings.scratch_view = match app.panel_w >= PANEL_LABELS {
+                app.settings.scratch_view = match width >= PANEL_LABELS {
                     true => ScratchView::Both,
                     false => ScratchView::Source,
                 };
@@ -714,15 +712,12 @@ impl BunshnApp {
         }
     }
 
-    /// Width of the drawn page, px.
-    pub(crate) fn scratch_room(&self) -> f32 {
-        match self.settings.scratch_view {
-            ScratchView::Both => self.panel_w / 2.,
-            _ => self.panel_w,
-        }
-    }
-
-    pub(crate) fn render_scratch(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The Scratchpad tab, `width` px wide.
+    pub(crate) fn render_scratch(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.scratch_room.set(match self.settings.scratch_view {
+            ScratchView::Both => width / 2.,
+            _ => width,
+        });
         let pal = palette(cx);
         let note = |text: &'static str| {
             div()
@@ -789,7 +784,7 @@ impl BunshnApp {
             .ghost()
             .small()
             .tooltip("New page")
-            .on_click(cx.listener(|app, _, window, cx| app.add_scratch(window, cx)));
+            .on_click(cx.listener(move |app, _, window, cx| app.add_scratch(width, window, cx)));
         let tabs = crate::panel::page_tabs("scratch-tabs", &pad.tabs)
             .flex_initial()
             .children(tabs);
@@ -863,7 +858,7 @@ impl BunshnApp {
                 .min_w_0()
                 .h_full()
                 .px_0()
-                .child(self.linked(page, Some(""), &pal, cx))
+                .child(self.linked(page, Some((PanelTab::Scratch, "")), &pal, cx))
         });
         div()
             .flex()
@@ -904,6 +899,7 @@ mod tests {
 
     use super::{Pad, Sheet};
     use crate::net::{Cmd, Status};
+    use crate::place::Strip;
     use crate::settings::{PanelTab, ScratchView};
     use crate::timeline::{Item, ToolItem};
     use crate::{BunshnApp, drawn};
@@ -1063,9 +1059,9 @@ mod tests {
         /// What the panel shows: its tab, unless it is closed, and the tabs with a dot.
         fn panel(&mut self) -> (Option<PanelTab>, Vec<PanelTab>) {
             self.app.read_with(self.cx, |app, _| {
-                let s = &app.settings;
+                let p = &app.settings.places;
                 (
-                    s.details_open.then_some(s.panel_tab),
+                    p.dock_open().then(|| p.front(Strip::Dock)),
                     app.offers.dots.iter().map(|(t, _)| *t).collect(),
                 )
             })

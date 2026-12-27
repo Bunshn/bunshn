@@ -436,9 +436,7 @@ mod tests {
                 t.status = ThreadStatus::Idle;
             }
             app.select(ThreadId("t1".into()), window, cx);
-            app.settings.details_open = true;
-            app.settings.panel_tabs = vec![PanelTab::Diff];
-            app.settings.panel_tab = PanelTab::Diff;
+            app.settings.places = crate::place::Places::docked(&[PanelTab::Diff]);
         });
         show(&app, false, cx);
         (app, asked, cx)

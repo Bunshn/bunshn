@@ -61,6 +61,7 @@ mod pairphone;
 mod palette;
 mod panel;
 mod picker;
+mod place;
 mod prefs;
 mod preview;
 mod projects;
@@ -322,6 +323,10 @@ struct BunshnApp {
     chat_w: f32,
     /// Width of the tool panel in the last render.
     panel_w: f32,
+    /// Width of the file viewer, and of the Scratchpad's drawn page, from their last render: their
+    /// diagrams are drawn after it.
+    file_room: std::cell::Cell<f32>,
+    scratch_room: std::cell::Cell<f32>,
     /// How the Files tab reads Markdown pages (`files::page_extensions`), and the Scratchpad.
     page_ext: gpui_kit::component::text::MarkdownExtensions,
     scratch_ext: gpui_kit::component::text::MarkdownExtensions,
@@ -643,8 +648,10 @@ impl BunshnApp {
             sidebar_shown: true,
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
-            page_ext: files::page_extensions(cx.weak_entity(), Self::file_room),
-            scratch_ext: files::page_extensions(cx.weak_entity(), Self::scratch_room),
+            file_room: Default::default(),
+            scratch_room: Default::default(),
+            page_ext: files::page_extensions(cx.weak_entity(), |app| app.file_room.get()),
+            scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
             html: Default::default(),
@@ -1979,7 +1986,7 @@ impl Render for BunshnApp {
         let sidebar_w = self.sidebar_width(cx);
         let in_overview = self.view == View::Overview;
         // The Overview has its own inspector instead of the tool panel.
-        let open = self.settings.details_open && !in_overview;
+        let open = self.settings.places.dock_open() && !in_overview;
         let max = open && self.settings.panel_max;
         let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
@@ -2086,8 +2093,10 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = (open && !settings)
-            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
+        let panel = (open && !settings).then(|| {
+            let compact = !max && dock_w < PANEL_LABELS;
+            self.render_panel(selected.as_ref(), compact, self.panel_w, cx)
+        });
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(window, cx),
@@ -2219,10 +2228,12 @@ impl BunshnApp {
     /// takes the chat's place instead, and the Overview has none.
     fn dock_kind(&self) -> Option<layout::Dock> {
         let s = &self.settings;
-        (s.details_open && !s.panel_max && self.view != View::Overview).then_some(layout::Dock {
-            min: PANEL_MIN,
-            max: PANEL_MAX,
-        })
+        (s.places.dock_open() && !s.panel_max && self.view != View::Overview).then_some(
+            layout::Dock {
+                min: PANEL_MIN,
+                max: PANEL_MAX,
+            },
+        )
     }
 
     /// Current sidebar width (the user can drag it); the default until it has been measured.
@@ -2296,15 +2307,17 @@ impl BunshnApp {
                 self.save_settings();
                 cx.notify();
             }
-            Key::ToggleDetails if self.settings.details_open => {
+            Key::ToggleDetails if self.settings.places.dock_open() => {
                 self.hide_panel();
                 self.save_settings();
                 cx.notify();
             }
             Key::ToggleDetails => {
-                let (s, new) = (&self.settings, self.offers.dots.first().map(|(t, _)| t));
-                let last = (!s.panel_tabs.is_empty()).then_some(&s.panel_tab);
-                let tab = new.or(last).copied().unwrap_or_default();
+                let new = self.offers.dots.first().map(|(t, _)| *t);
+                let places = &self.settings.places;
+                let last = !places.tabs(place::Strip::Dock).is_empty();
+                let last = last.then(|| places.front(place::Strip::Dock));
+                let tab = new.or(last).unwrap_or_default();
                 self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),

@@ -17,6 +17,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
+use crate::place::{Left, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -194,13 +195,19 @@ impl PanelTab {
 impl BunshnApp {
     /// The panel is showing the Diff tab.
     pub(crate) fn diff_open(&self) -> bool {
-        self.settings.details_open && self.settings.panel_tab == PanelTab::Diff
+        self.settings.places.on_show(PanelTab::Diff)
+    }
+
+    /// `tab` is what the user sees of its strip.
+    pub(crate) fn in_sight(&self, tab: PanelTab) -> bool {
+        let chat = self.view == crate::View::Chat;
+        self.settings.places.in_sight(tab, chat)
     }
 
     /// Show or hide the tool panel (in the chat header while it is hidden, beside maximise
     /// while it is shown).
     pub(crate) fn render_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.settings.details_open;
+        let open = self.settings.places.dock_open();
         let news = !open && !self.offers.dots.is_empty();
         let button = Button::new("toggle-details")
             .icon(icon("panel-right"))
@@ -293,19 +300,19 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let s = &mut self.settings;
-        let chat = self.view == crate::View::Chat;
-        if chat && s.details_open && s.panel_tab == tab && place.is_none() {
+        if self.in_sight(tab) && place.is_none() {
             return true;
         }
+        let s = &mut self.settings;
+        let chat = self.view == crate::View::Chat;
         let quiet = self
             .selected
             .as_ref()
             .is_none_or(|id| self.offers.quiet.contains(id));
-        let free = self.offers.by_agent || !s.details_open && !quiet;
+        let free = self.offers.by_agent || !s.places.dock_open() && !quiet;
         if chat && free {
             // Maximised, it would cover the chat.
-            s.panel_max &= s.details_open;
+            s.panel_max &= s.places.dock_open();
             match place {
                 Some(place) => self.go_to(place, window, cx),
                 None => self.set_panel_tab(tab, window, cx),
@@ -313,8 +320,8 @@ impl BunshnApp {
             self.offers.by_agent = true;
             return true;
         }
-        if !s.panel_tabs.contains(&tab) {
-            s.panel_tabs.push(tab);
+        if s.places.place(tab).is_none() {
+            s.places.add_behind(tab);
             self.save_settings();
         }
         match self.offers.dots.iter_mut().find(|(t, _)| *t == tab) {
@@ -348,7 +355,7 @@ impl BunshnApp {
             self.pad_seen(cx);
             self.offers.dots.clear();
             if std::mem::take(&mut self.offers.by_agent) {
-                self.settings.details_open = false;
+                self.settings.places.show_dock(false);
                 self.settings.panel_max = false;
                 self.save_settings();
             }
@@ -357,7 +364,7 @@ impl BunshnApp {
 
     /// The user closed the panel.
     pub(crate) fn hide_panel(&mut self) {
-        self.settings.details_open = false;
+        self.settings.places.show_dock(false);
         self.offers.by_agent = false;
         self.offers.quiet.extend(self.selected.clone());
     }
@@ -368,8 +375,7 @@ impl BunshnApp {
         let off = self.selected.is_none();
         let git_off = off || !self.connected();
         let term = self.term_open;
-        let open_tabs = self.settings.panel_tabs.clone();
-        let panel_open = self.settings.details_open;
+        let places = self.settings.places.clone();
         Button::new("tools-menu")
             .icon(icon("plus"))
             .ghost()
@@ -396,7 +402,7 @@ impl BunshnApp {
                     menu = menu.item(
                         PopupMenuItem::new(label)
                             .icon(icon(t.glyph()))
-                            .checked(panel_open && open_tabs.contains(&t))
+                            .checked(places.is_open(t))
                             .on_click(move |_, window, cx| {
                                 app.update(cx, |a, cx| a.pick_tab(t, window, cx));
                             }),
@@ -428,7 +434,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// Open the panel on `tab`, loading what the tab needs.
+    /// Bring `tab` to the front, opening it if it is closed, and loading what the tab needs.
     pub(crate) fn set_panel_tab(
         &mut self,
         tab: PanelTab,
@@ -437,11 +443,7 @@ impl BunshnApp {
     ) {
         self.offers.by_agent = false;
         self.offers.dots.retain(|(t, _)| *t != tab);
-        self.settings.panel_tab = tab;
-        self.settings.details_open = true;
-        if !self.settings.panel_tabs.contains(&tab) {
-            self.settings.panel_tabs.push(tab);
-        }
+        self.settings.places.open(tab);
         match tab {
             PanelTab::Diff => {
                 self.sync_turn_sel(window, cx);
@@ -462,7 +464,7 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// Remove `tab` from the strip; the panel hides when it was the last one.
+    /// Close `tab` where it is; the panel hides when it was the last one.
     pub(crate) fn close_panel_tab(
         &mut self,
         tab: PanelTab,
@@ -481,48 +483,59 @@ impl BunshnApp {
         if tab == PanelTab::Log {
             self.pull.log = None;
         }
-        let tabs = &mut self.settings.panel_tabs;
-        let Some(i) = tabs.iter().position(|&t| t == tab) else {
-            cx.notify();
-            return;
-        };
-        tabs.remove(i);
-        if self.settings.panel_tab == tab {
-            match tabs.get(i.saturating_sub(1)).or(tabs.first()).copied() {
-                Some(next) => return self.pick_tab(next, window, cx),
-                None => {
-                    self.hide_panel();
-                    self.settings.panel_max = false;
-                }
+        match self.settings.places.close(tab) {
+            None => {
+                cx.notify();
+                return;
             }
+            Some((_, Left::Front(next))) => return self.pick_tab(next, window, cx),
+            Some((Strip::Dock, Left::Nothing)) => {
+                self.hide_panel();
+                self.settings.panel_max = false;
+            }
+            Some(_) => {}
         }
         self.save_settings();
         cx.notify();
     }
 
-    /// The right panel: the tab strip (caption-button high, with maximise), then the tab.
-    pub(crate) fn render_panel(
-        &self,
-        thread: Option<&Thread>,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
+    /// The tool to draw in front of `strip`: one with nothing to show gives way.
+    fn front_tool(&self, strip: Strip) -> PanelTab {
+        let places = &self.settings.places;
+        let tabs = places.tabs(strip);
         // Show the Preview tab while it has content.
-        let tab = match self.settings.panel_tab {
+        match places.front(strip) {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
             PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
             PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
-            t if !self.settings.panel_tabs.contains(&t) => self
-                .settings
-                .panel_tabs
-                .first()
-                .copied()
-                .unwrap_or_default(),
+            t if !tabs.contains(&t) => tabs.first().copied().unwrap_or_default(),
             t => t,
-        };
-        let max = self.settings.panel_max;
+        }
+    }
+
+    /// The tabs of `strip` with something to show.
+    fn shown_tabs(&self, strip: Strip) -> Vec<PanelTab> {
+        let tabs = self.settings.places.tabs(strip);
+        tabs.iter()
+            .copied()
+            .filter(|&t| t != PanelTab::Preview || self.preview.is_some())
+            .filter(|&t| t != PanelTab::Thread || self.kid_in_panel().is_some())
+            .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
+            .filter(|&t| t != PanelTab::Log || self.pull.log.is_some())
+            .collect()
+    }
+
+    /// The tabs of `strip`, with `tab` in front.
+    fn render_tabs(
+        &self,
+        strip: Strip,
+        tab: PanelTab,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let shown = self.shown_tabs(strip);
         // The sub-thread tab is named after the sub-thread it shows.
         let kid_title = self
             .kid_in_panel()
@@ -530,95 +543,101 @@ impl BunshnApp {
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
-        let shown = self
-            .settings
-            .panel_tabs
-            .iter()
-            .copied()
-            .filter(|&t| t != PanelTab::Preview || self.preview.is_some())
-            .filter(|&t| t != PanelTab::Thread || kid_title.is_some())
-            .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
-            .filter(|&t| t != PanelTab::Log || self.pull.log.is_some());
-        let has_tabs = shown.clone().next().is_some();
         let labels = self.settings.tab_labels;
-        let tabs = div().flex().h_full().min_w_0().children(shown.map(|t| {
-            let on = t == tab;
-            // A narrow panel names only the open tab, so the strip clears the caption buttons.
-            let named = match labels {
-                crate::settings::TabLabels::Text => true,
-                crate::settings::TabLabels::Icons => false,
-                crate::settings::TabLabels::Both => on || !compact,
-            };
-            let name = match (&kid_title, t) {
-                (Some(title), PanelTab::Thread) => title.clone(),
-                _ => SharedString::from(t.label()),
-            };
-            let group = SharedString::from(format!("panel-tab-{}", t.label()));
-            let close = div()
-                .id(SharedString::from(format!("close-tab-{}", t.label())))
-                .flex()
-                .flex_none()
-                .items_center()
-                .rounded(px(4.))
-                .text_color(pal.muted_fg)
-                .hover(|s| s.bg(pal.border).text_color(pal.foreground))
-                .tooltip(tip(format!("Close {name}")))
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    cx.stop_propagation();
-                    app.close_panel_tab(t, window, cx)
-                }))
-                .child(
-                    icon("x")
-                        .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM))),
-                );
-            div()
-                .id(group)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h_full()
-                // The sub-thread's name gives way, so its close button stays in view.
-                .when(t == PanelTab::Thread, |d| d.min_w_0())
-                .px(px(if compact { 10. } else { 8. }))
-                .border_b_2()
-                .border_color(if on { pal.primary } else { transparent_black() })
-                .text_size(px(crate::theme::text::MD))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if on { pal.foreground } else { pal.muted_fg })
-                .cursor_pointer()
-                .hover(|s| s.text_color(pal.foreground))
-                .when(labels != crate::settings::TabLabels::Text, |d| {
-                    d.child(
-                        icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(
-                            crate::theme::glyph::MD,
-                        ))),
+        div()
+            .flex()
+            .h_full()
+            .min_w_0()
+            .children(shown.into_iter().map(|t| {
+                let on = t == tab;
+                // A narrow panel names only the open tab, so the strip clears the caption buttons.
+                let named = match labels {
+                    crate::settings::TabLabels::Text => true,
+                    crate::settings::TabLabels::Icons => false,
+                    crate::settings::TabLabels::Both => on || !compact,
+                };
+                let name = match (&kid_title, t) {
+                    (Some(title), PanelTab::Thread) => title.clone(),
+                    _ => SharedString::from(t.label()),
+                };
+                let group = SharedString::from(format!("panel-tab-{}", t.label()));
+                let close =
+                    div()
+                        .id(SharedString::from(format!("close-tab-{}", t.label())))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded(px(4.))
+                        .text_color(pal.muted_fg)
+                        .hover(|s| s.bg(pal.border).text_color(pal.foreground))
+                        .tooltip(tip(format!("Close {name}")))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            cx.stop_propagation();
+                            app.close_panel_tab(t, window, cx)
+                        }))
+                        .child(icon("x").with_size(gpui_kit::component::Size::Size(px(
+                            crate::theme::glyph::SM,
+                        ))));
+                div()
+                    .id(group)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h_full()
+                    // The sub-thread's name gives way, so its close button stays in view.
+                    .when(t == PanelTab::Thread, |d| d.min_w_0())
+                    .px(px(if compact { 10. } else { 8. }))
+                    .border_b_2()
+                    .border_color(if on { pal.primary } else { transparent_black() })
+                    .text_size(px(crate::theme::text::MD))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if on { pal.foreground } else { pal.muted_fg })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(pal.foreground))
+                    .when(labels != crate::settings::TabLabels::Text, |d| {
+                        d.child(
+                            icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(
+                                crate::theme::glyph::MD,
+                            ))),
+                        )
+                    })
+                    .when(named, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("tab-name-{}", t.label())))
+                                .max_w(px(180.))
+                                .min_w_0()
+                                .truncate()
+                                .child(name.clone())
+                                // A sub-thread's name is often cut short.
+                                .when(t == PanelTab::Thread, |d| d.tooltip(tip(name.to_string()))),
+                        )
+                    })
+                    .when(!named, |d| d.tooltip(tip(name.to_string())))
+                    .when(self.offers.dots.iter().any(|(tab, _)| *tab == t), |d| {
+                        d.child(dot(&pal))
+                    })
+                    // Only the selected tab carries a close button; middle-click closes any tab.
+                    .when(on, |d| d.child(close))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |app, _, window, cx| app.close_panel_tab(t, window, cx)),
                     )
-                })
-                .when(named, |d| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("tab-name-{}", t.label())))
-                            .max_w(px(180.))
-                            .min_w_0()
-                            .truncate()
-                            .child(name.clone())
-                            // A sub-thread's name is often cut short.
-                            .when(t == PanelTab::Thread, |d| d.tooltip(tip(name.to_string()))),
-                    )
-                })
-                .when(!named, |d| d.tooltip(tip(name.to_string())))
-                .when(self.offers.dots.iter().any(|(tab, _)| *tab == t), |d| {
-                    d.child(dot(&pal))
-                })
-                // Only the selected tab carries a close button; middle-click closes any tab.
-                .when(on, |d| d.child(close))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |app, _, window, cx| app.close_panel_tab(t, window, cx)),
-                )
-                .on_click(cx.listener(move |app, _, window, cx| app.pick_tab(t, window, cx)))
-        }));
-        let body: AnyElement = match thread {
+                    .on_click(cx.listener(move |app, _, window, cx| app.pick_tab(t, window, cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// What `tab` shows, `width` px wide.
+    fn render_tab_body(
+        &self,
+        tab: PanelTab,
+        thread: Option<&Thread>,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
             _ if tab == PanelTab::Thread => self.render_kid_panel(cx),
             _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
@@ -636,10 +655,10 @@ impl BunshnApp {
             Some(t) => match tab {
                 // Diff and Files lay out and scroll their own parts.
                 PanelTab::Diff => self.render_diff_body(cx),
-                PanelTab::Files => self.render_files(cx),
+                PanelTab::Files => self.render_files(width, cx),
                 PanelTab::Code => self.render_code(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
-                PanelTab::Scratch => self.render_scratch(cx),
+                PanelTab::Scratch => self.render_scratch(width, cx),
                 PanelTab::Context
                 | PanelTab::Activity
                 | PanelTab::Preview
@@ -651,13 +670,30 @@ impl BunshnApp {
                     .overflow_y_scroll()
                     .track_scroll(&self.limits.scroll)
                     .child(if tab == PanelTab::Context {
-                        self.render_context(t, cx)
+                        self.render_context(t, width, cx)
                     } else {
                         self.render_activity(cx)
                     })
                     .into_any_element(),
             },
-        };
+        }
+    }
+
+    /// The right panel, `width` px wide: the tab strip (caption-button high, with maximise), then
+    /// the tab.
+    pub(crate) fn render_panel(
+        &self,
+        thread: Option<&Thread>,
+        compact: bool,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let max = self.settings.panel_max;
+        let has_tabs = !self.shown_tabs(Strip::Dock).is_empty();
+        let tab = self.front_tool(Strip::Dock);
+        let tabs = self.render_tabs(Strip::Dock, tab, compact, cx);
+        let body = self.render_tab_body(tab, thread, width, cx);
         div()
             .flex()
             .flex_col()
@@ -748,6 +784,7 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use crate::drawn;
+    use crate::place::Strip;
     use crate::settings::PanelTab;
     use crate::timeline::{Item, ToolItem};
 
@@ -801,8 +838,9 @@ mod tests {
                 cx.run_until_parked();
             }
             app.read_with(cx, |app, _| {
-                let s = &app.settings;
-                s.details_open.then_some((s.panel_tab, app.diff.selected))
+                let p = &app.settings.places;
+                p.dock_open()
+                    .then(|| (p.front(Strip::Dock), app.diff.selected))
             })
         };
         let show = |n: u32, cx: &mut VisualTestContext| {

@@ -244,9 +244,7 @@ impl BunshnApp {
 
     /// The side panel is open on this sub-thread's chat.
     pub(crate) fn kid_beside(&self, id: &ThreadId) -> bool {
-        self.settings.details_open
-            && self.settings.panel_tab == PanelTab::Thread
-            && self.kids.panel.as_ref() == Some(id)
+        self.settings.places.on_show(PanelTab::Thread) && self.kids.panel.as_ref() == Some(id)
     }
 
     /// Bring the panel's list in line with its sub-thread's rows.

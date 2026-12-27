@@ -400,7 +400,7 @@ impl BunshnApp {
     /// The thread whose sub-threads the Activity tab is adding in, if it is doing so.
     fn activity_root(&self) -> Option<&ThreadId> {
         let s = &self.settings;
-        let on = s.details_open && s.panel_tab == PanelTab::Activity && !s.activity_alone;
+        let on = s.places.on_show(PanelTab::Activity) && !s.activity_alone;
         self.selected.as_ref().filter(|_| on)
     }
 

@@ -471,7 +471,7 @@ impl BunshnApp {
 
     pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.diff_open() {
-            self.settings.details_open = false;
+            self.settings.places.show_dock(false);
             self.save_settings();
             cx.notify();
         } else {
@@ -638,7 +638,7 @@ impl BunshnApp {
             self.latest = None;
             return;
         };
-        if !self.settings.details_open {
+        if !self.settings.places.any_on_show() {
             return;
         }
         if self
