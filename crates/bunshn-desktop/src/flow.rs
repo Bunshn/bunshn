@@ -33,6 +33,10 @@ pub(crate) struct Flow {
     editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
     /// What the message box says while it is empty.
     placeholder: String,
+    /// It says nothing: there is room for a suggestion.
+    pub(crate) blank: bool,
+    /// What each thread's harness thinks comes next (`suggest.rs`).
+    pub(crate) suggested: std::collections::HashMap<ThreadId, String>,
 }
 
 /// What a message does to a thread that works.
@@ -70,9 +74,10 @@ impl Busy {
     }
 }
 
-/// What Enter does (`other`: with Ctrl) while `t` works.
-fn busy_send(t: &Thread, steer_by_default: bool, other: bool) -> Busy {
-    match (steer_by_default != other, t.provider.steers()) {
+/// What Enter does (`other`: with Ctrl) while `t` works. A goal takes a message on every
+/// harness, at the latest with its next round.
+fn busy_send(t: &Thread, goal: bool, steer_by_default: bool, other: bool) -> Busy {
+    match (steer_by_default != other, goal || t.provider.steers()) {
         (false, _) => Busy::Queue,
         (true, true) => Busy::Steer,
         (true, false) => Busy::StopAndSend,
@@ -153,11 +158,12 @@ pub(crate) fn is_side(t: &Thread) -> bool {
     t.origin == Some(ThreadOrigin::Side)
 }
 
-/// What the card of a side chat says it is. Grok cannot be held to reading but by its Plan mode.
+/// What the card of a side chat says it is. Grok and Antigravity cannot be held to reading but by
+/// their Plan mode.
 pub(crate) fn side_label(t: &Thread) -> &'static str {
     match (t.provider, t.permission_mode) {
-        (Provider::Grok, PermissionMode::Plan) => "Side chat in Plan mode",
-        (Provider::Grok, _) => "Side chat that can change files",
+        (Provider::Grok | Provider::Antigravity, PermissionMode::Plan) => "Side chat in Plan mode",
+        (Provider::Grok | Provider::Antigravity, _) => "Side chat that can change files",
         _ => "Side chat",
     }
 }
@@ -173,7 +179,8 @@ impl BunshnApp {
         if typed.starts_with('/') {
             return Some(Busy::Queue);
         }
-        Some(busy_send(t, self.settings.steer_by_default, other))
+        let goal = self.goal_works(id);
+        Some(busy_send(t, goal, self.settings.steer_by_default, other))
     }
 
     /// The button beside Stop: what a message does while the turn runs.
@@ -229,6 +236,7 @@ impl BunshnApp {
                 }
                 says
             }
+            None if self.suggestion(cx).is_some() => String::new(),
             None => PLACEHOLDER.to_owned(),
         };
         if self.flow.placeholder == says {
@@ -236,8 +244,10 @@ impl BunshnApp {
         }
         self.flow.placeholder.clone_from(&says);
         let input = self.input.clone();
-        cx.defer_in(window, move |_, window, cx| {
+        cx.defer_in(window, move |app, window, cx| {
+            app.flow.blank = says.is_empty();
             input.update(cx, |i, cx| i.set_placeholder(says, window, cx));
+            cx.notify();
         });
     }
 
@@ -436,7 +446,10 @@ impl BunshnApp {
         let unread: Vec<ThreadId> = unread.into_iter().map(|t| t.id.clone()).collect();
         let mut needs: Vec<&Thread> = threads
             .iter()
-            .filter(|t| t.status == ThreadStatus::NeedsYou && !below.contains(&t.id))
+            .filter(|t| {
+                t.status == ThreadStatus::NeedsYou && !below.contains(&t.id)
+                    || !t.archived && self.goal_asks(&t.id)
+            })
             .collect();
         needs.sort_by_key(|t| t.updated_at);
         let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
@@ -483,7 +496,25 @@ impl BunshnApp {
                 },
             );
         }
-        (!chips.is_empty()).then(|| div().flex().flex_wrap().gap(px(4.)).children(chips))
+        if chips.is_empty() {
+            return None;
+        }
+        // All its rounds are one turn, so they wait for its end.
+        let after = self.goal_works(id).then(|| {
+            div()
+                .text_size(px(crate::theme::text::SM))
+                .text_color(crate::theme::palette(cx).muted_fg)
+                .child("After the goal")
+        });
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(after)
+                .children(chips),
+        )
     }
 
     fn render_queue_chip(
@@ -518,7 +549,9 @@ impl BunshnApp {
         // A slash command only runs between turns.
         let now = match busy {
             Some(_) if p.text.starts_with('/') => None,
-            Some(t) if !t.provider.steers() => Some("Stop the turn and send now"),
+            Some(t) if !t.provider.steers() && !self.goal_works(&t.id) => {
+                Some("Stop the turn and send now")
+            }
             _ => Some("Send now"),
         };
         let (thread_id, id) = (p.thread_id.clone(), p.id);
@@ -717,13 +750,16 @@ mod tests {
         use bunshn_protocol::Provider;
         let mut t = working(1);
         t.provider = Provider::Codex;
-        assert_eq!(busy_send(&t, false, false), Busy::Queue);
-        assert_eq!(busy_send(&t, false, true), Busy::Steer);
-        assert_eq!(busy_send(&t, true, false), Busy::Steer);
-        assert_eq!(busy_send(&t, true, true), Busy::Queue);
+        assert_eq!(busy_send(&t, false, false, false), Busy::Queue);
+        assert_eq!(busy_send(&t, false, false, true), Busy::Steer);
+        assert_eq!(busy_send(&t, false, true, false), Busy::Steer);
+        assert_eq!(busy_send(&t, false, true, true), Busy::Queue);
         t.provider = Provider::Grok;
-        assert_eq!(busy_send(&t, true, false), Busy::StopAndSend);
-        assert_eq!(busy_send(&t, false, false), Busy::Queue);
+        assert_eq!(busy_send(&t, false, true, false), Busy::StopAndSend);
+        assert_eq!(busy_send(&t, false, false, false), Busy::Queue);
+        // Its goal takes the message without being stopped.
+        assert_eq!(busy_send(&t, true, true, false), Busy::Steer);
+        assert_eq!(busy_send(&t, true, false, false), Busy::Queue);
     }
 
     #[test]

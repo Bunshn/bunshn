@@ -3,15 +3,15 @@
 //! an [`AcpSpec`]; OpenCode is the first.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 };
 
-use bunshn_client::words::{own_tool, used_tool};
+use bunshn_client::words::used_tool;
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -20,8 +20,11 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
     checkpoint::fail_turn,
+    goalcheck::{self, Judge, Rounds},
     limits::only_reads,
-    provider::{Left, ProviderAdapter, note, plan_mode, still_running, unused},
+    provider::{
+        Left, ProviderAdapter, compacted, is_compact, note, plan_mode, still_running, unused,
+    },
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -37,6 +40,8 @@ pub struct AcpSpec {
     pub name: &'static str,
     pub bin: OsString,
     pub args: Vec<OsString>,
+    /// Extra arguments appended after `args`, derived from the thread (e.g. bypass flag).
+    pub extra_args: fn(&ThreadCtx) -> Vec<OsString>,
     /// The option before `args` that names one more folder to work in, if the agent has one.
     pub folder_arg: Option<&'static str>,
     /// The request that copies a session to another folder, for an agent that finds one only in
@@ -48,6 +53,16 @@ pub struct AcpSpec {
     /// or, if the agent has none, `session/set_mode`. A mode the session does not offer is
     /// skipped, and a thread's picked agent (`Thread.agent`) wins over it.
     pub mode: fn(PermissionMode) -> Option<&'static str>,
+    /// Whether the session's ACP `mode` option lists selectable agents (OpenCode, Grok) rather
+    /// than permission modes (Antigravity).
+    pub modes_are_agents: bool,
+    /// Whether a concurrent `session/prompt` steers the running turn instead of needing a stop.
+    pub steers: bool,
+    /// The `rawInput` field with the shell command that this agent runs: in Auto only this one
+    /// tells whether a command just reads.
+    pub command_key: &'static str,
+    /// The only tool whose `command_key` is a command, if the agent's name for it is known.
+    pub command_tool: Option<&'static str>,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
@@ -113,8 +128,12 @@ struct SessionState {
     /// `session/load` replays history as updates; they are not new events.
     loading: bool,
     turn: Option<TurnId>,
+    compact: bool,
     interrupting: bool,
     denied: bool,
+    /// Concurrent `session/prompt` calls that steered the running turn: each takes over waiting
+    /// for the turn's end once the earlier prompt returns early.
+    steers: VecDeque<tokio::sync::oneshot::Receiver<Result<Value, RpcError>>>,
     pending: HashMap<ApprovalId, Pending>,
     tools: HashMap<String, Tool>,
     /// The assistant message being streamed: `(message id, text so far)`.
@@ -124,6 +143,9 @@ struct SessionState {
     cost_base: f64,
     /// Context use from the latest `usage_update` (`used`, `size`).
     context: Option<(u64, u64)>,
+    /// The turn works on this goal; what its rounds have used so far.
+    goal: Option<Rounds>,
+    used: Option<Usage>,
     /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
     agents: Vec<AgentInfo>,
     agent: Option<String>,
@@ -262,7 +284,9 @@ impl AcpAdapter {
                 cmd.args([arg, f]);
             }
         }
-        cmd.args(&spec.args).current_dir(&ctx.cwd);
+        cmd.args(&spec.args)
+            .args((spec.extra_args)(ctx))
+            .current_dir(&ctx.cwd);
         for (k, v) in (spec.env)(ctx) {
             cmd.env(k, v);
         }
@@ -377,13 +401,29 @@ impl AcpAdapter {
                     json!({"sessionId": session_id, "configId": id, "value": value}),
                 )
             };
+            let permission = ctx.thread.permission_mode;
+            let mapped = (spec.mode)(permission);
+            let picked = ctx.thread.agent.as_deref();
             let want = pick_mode(
-                ctx.thread.agent.as_deref(),
-                (spec.mode)(ctx.thread.permission_mode),
-                ctx.thread.permission_mode,
+                picked.filter(|_| spec.modes_are_agents),
+                mapped,
+                permission,
                 &agents,
                 current.as_deref(),
             );
+            // Where the modes are permissions, another one than the thread shows must not run. Only
+            // `auto` is not offered everywhere; without it more is asked.
+            let must = !spec.modes_are_agents
+                && matches!(
+                    permission,
+                    PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Plan
+                );
+            let refused = |mode: &str| {
+                anyhow::anyhow!("its permission mode {mode} could not be set, so nothing was run")
+            };
+            if must && want.as_deref() != mapped {
+                return Err(refused(mapped.unwrap_or_default()));
+            }
             if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m))
             {
                 let ok = set("mode", mode.clone()).await.is_ok()
@@ -402,6 +442,8 @@ impl AcpAdapter {
                     };
                 if ok {
                     session.state().agent = Some(mode);
+                } else if must {
+                    return Err(refused(&mode));
                 }
             }
             // The options as last returned: a model change can change the effort levels offered.
@@ -455,6 +497,9 @@ impl AcpAdapter {
         &self,
         ctx: &ThreadCtx,
     ) -> anyhow::Result<(Vec<AgentInfo>, Option<String>)> {
+        if !self.0.spec.modes_are_agents {
+            return Ok((Vec::new(), None));
+        }
         let s = match self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             Some(s) => s,
             None => self.ensure_session(ctx).await?,
@@ -549,8 +594,12 @@ impl AcpAdapter {
         };
         let session_id = {
             let mut st = session.state();
-            st.turn = Some(turn_id);
+            st.turn = Some(turn_id.clone());
+            st.compact = is_compact(&ctx.asked);
             st.interrupting = false;
+            st.steers.clear();
+            (st.goal, st.used) = (None, None);
+            st.goal = ctx.goal.as_ref().map(|g| Rounds::new(g.text.clone()));
             st.session_id.clone().unwrap_or_default()
         };
         let mut prompt = vec![json!({"type": "text", "text": text})];
@@ -567,14 +616,100 @@ impl AcpAdapter {
             );
             self.emit(&thread_id, None, vec![note(&thread_id, &blind)]);
         }
-        let res = session
-            .proc()
-            .request(
-                "session/prompt",
-                json!({"sessionId": session_id, "prompt": prompt}),
-            )
-            .await;
-        self.finish_turn(&session, res);
+        loop {
+            let p = json!({"sessionId": session_id, "prompt": prompt});
+            let mut res = session.proc().request("session/prompt", p).await;
+            // A steered prompt causes the earlier `session/prompt` to return early while the turn
+            // continues under the steered request. Check `steers` and claim `st.turn` under the
+            // same lock so `steer()` cannot enqueue a prompt between the last empty check and turn
+            // end. No harness has both steers and goals in this loop (`goal::can`).
+            loop {
+                let rx = {
+                    let mut st = session.state();
+                    match st.steers.pop_front() {
+                        Some(rx) => rx,
+                        None if st.goal.is_none() => {
+                            return self.finish_turn_locked(&session, st, res);
+                        }
+                        None => break,
+                    }
+                };
+                if let Ok(r) = rx.await {
+                    res = r;
+                }
+            }
+            match self.check_round(&session, &ctx, &turn_id, res).await {
+                Ok(text) => prompt = vec![json!({"type": "text", "text": text})],
+                Err(res) => return self.finish_turn_locked(&session, session.state(), res),
+            }
+        }
+    }
+
+    /// The agent ended its work with `res`. Was it a round of a goal, that one is judged: `Ok` is
+    /// the prompt of the next round, `Err` how the turn ends.
+    async fn check_round(
+        &self,
+        s: &Arc<Session>,
+        ctx: &ThreadCtx,
+        turn: &TurnId,
+        res: Result<Value, RpcError>,
+    ) -> Result<String, Result<Value, RpcError>> {
+        let thread_id = &s.thread_id;
+        let (goal, reply, tools, tokens, usd, model, events) = {
+            let mut st = s.state();
+            let ended = |v: &Value| v["stopReason"].as_str().unwrap_or("end_turn") == "end_turn";
+            let ours = st.turn.as_ref() == Some(turn) && !st.interrupting;
+            let v = match res {
+                Ok(v) if ours && st.goal.is_some() && ended(&v) => v,
+                res => return Err(res),
+            };
+            let events: Vec<Event> = flush_msg(&mut st, thread_id).into_iter().collect();
+            let round = usage(&mut st, &v);
+            let tokens = round.as_ref().map_or(0, |u| {
+                let grok = &v["_meta"]["usage"]["cachedReadTokens"];
+                let cached = v["usage"]["cachedReadTokens"].as_u64().or(grok.as_u64());
+                u.input_tokens.saturating_sub(cached.unwrap_or(0)) + u.output_tokens
+            });
+            st.used = sum(st.used.take(), round);
+            let usd = st.used.as_ref().map_or(0.0, |u| u.cost_usd);
+            let model = st.model.clone().or_else(|| ctx.thread.model.clone());
+            let g = st.goal.as_mut().expect("asked above");
+            g.checking = true;
+            let (goal, reply) = (g.goal.clone(), std::mem::take(&mut g.reply));
+            (goal, reply, g.tools, tokens, usd, model, events)
+        };
+        self.emit(thread_id, None, events);
+        lock(&self.0.store).goal_progress(thread_id, tokens, tools);
+        let stopped = || {
+            let st = s.state();
+            st.turn.as_ref() != Some(turn) || st.interrupting
+        };
+        let judge = Judge {
+            provider: ctx.thread.provider,
+            bin: &self.0.spec.bin,
+            model,
+        };
+        let on = (goal.as_str(), reply.as_str());
+        let after = goalcheck::after_round(&self.0.store, judge, thread_id, on, usd, stopped).await;
+        let mut st = s.state();
+        if let Some(u) = &mut st.used {
+            u.cost_usd += after.spent.usd;
+            u.input_tokens += after.spent.input;
+            u.output_tokens += after.spent.output;
+        }
+        // Its usage is counted already.
+        let done = |why: &str| Ok(json!({"stopReason": why}));
+        if st.turn.as_ref() != Some(turn) || st.interrupting {
+            return Err(done("cancelled"));
+        }
+        let Some(reason) = after.next else {
+            return Err(done(after.error.as_deref().unwrap_or("end_turn")));
+        };
+        st.goal.as_mut().expect("asked above").next();
+        st.denied = false;
+        drop(st);
+        let heard = lock(&self.0.store).goal_heard(thread_id);
+        Ok(goalcheck::next_prompt(&goal, &reason, &heard))
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
@@ -592,13 +727,23 @@ impl AcpAdapter {
             .collect()
     }
 
-    fn finish_turn(&self, s: &Arc<Session>, res: Result<Value, RpcError>) {
-        let mut st = s.state();
+    fn finish_turn_locked(
+        &self,
+        s: &Arc<Session>,
+        mut st: std::sync::MutexGuard<'_, SessionState>,
+        res: Result<Value, RpcError>,
+    ) {
         let Some(turn_id) = st.turn.take() else {
             return; // already completed by on_exit
         };
         let interrupted = std::mem::take(&mut st.interrupting);
         let denied = std::mem::take(&mut st.denied);
+        let compact = std::mem::take(&mut st.compact);
+        st.steers.clear();
+        // A no ends the agent's run. The goal waits for what the user has to say.
+        if st.goal.take().is_some() && denied {
+            lock(&self.0.store).goal_ends(&s.thread_id, GoalStatus::Paused);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         // Grok leaves a tool cut off by a cancel in progress.
@@ -621,37 +766,15 @@ impl AcpAdapter {
                     "cancelled" if denied => (true, None),
                     other => (false, Some(other.to_owned())),
                 };
-                let cost = (st.cost_seen - st.cost_base).max(0.0);
-                st.cost_base = st.cost_seen;
-                let u = &v["usage"];
-                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
-                // Grok reports usage in `_meta`: input already includes cache reads, and the
-                // cost is in ticks of 1e-10 USD.
-                let grok = &v["_meta"]["usage"];
-                let usage = if u.is_object() {
-                    Some(Usage {
-                        input_tokens: n(u, "inputTokens")
-                            + n(u, "cachedReadTokens")
-                            + n(u, "cachedWriteTokens"),
-                        output_tokens: n(u, "outputTokens"),
-                        cost_usd: cost,
-                        context_used: st.context.map(|c| c.0),
-                        context_window: st.context.map(|c| c.1),
-                    })
-                } else {
-                    grok.is_object().then(|| Usage {
-                        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
-                        output_tokens: n(grok, "outputTokens"),
-                        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
-                        context_used: None,
-                        context_window: None,
-                    })
-                };
-                (ok, error, usage)
+                (ok, error, usage(&mut st, v))
             }
             Err(_) if interrupted => (false, Some("interrupted".to_owned()), None),
             Err(e) => (false, Some(e.message.clone()), None),
         };
+        if compact && ok {
+            events.push(compacted(&s.thread_id));
+        }
+        let usage = sum(st.used.take(), usage);
         events.push(Event::TurnCompleted {
             thread_id: s.thread_id.clone(),
             turn_id,
@@ -674,6 +797,7 @@ impl AcpAdapter {
             }
         });
         let mut st = s.state();
+        st.steers.clear();
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         let turn = st.turn.take();
@@ -818,6 +942,16 @@ impl AcpAdapter {
                         },
                     );
                     merge_tool(&mut st, call_id, u);
+                    // Antigravity sends `tool_call` already `in_progress` with full `rawInput`
+                    // (OpenCode sends `pending` with empty input; Grok omits `status`).
+                    let status = u["status"].as_str().unwrap_or_default();
+                    if matches!(status, "in_progress" | "completed" | "failed") {
+                        events.extend(start_tool(&mut st, thread_id, call_id));
+                    }
+                    events.extend(finish_tool(&mut st, thread_id, call_id, u));
+                    if let Some(g) = &mut st.goal {
+                        g.tools = true;
+                    }
                 }
             }
             Some("tool_call_update") => {
@@ -827,18 +961,7 @@ impl AcpAdapter {
                     if matches!(status, "in_progress" | "completed" | "failed") {
                         events.extend(start_tool(&mut st, thread_id, call_id));
                     }
-                    if matches!(status, "completed" | "failed")
-                        && let Some(t) = st.tools.get_mut(call_id)
-                        && !t.finished
-                    {
-                        t.finished = true;
-                        events.push(Event::ToolCallFinished {
-                            thread_id: thread_id.clone(),
-                            call_id: call_id.to_owned(),
-                            ok: status == "completed",
-                            output_excerpt: content_text(&u["content"]),
-                        });
-                    }
+                    events.extend(finish_tool(&mut st, thread_id, call_id, u));
                 }
             }
             Some("plan") => {
@@ -904,6 +1027,7 @@ impl AcpAdapter {
             })
             .collect();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let shared = lock(&self.0.store).shared_servers();
         let mut st = s.state();
         if !st.tools.contains_key(&call_id) {
             st.tools.insert(
@@ -922,10 +1046,10 @@ impl AcpAdapter {
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
-        let bunshn = own_tool(&tool.name);
-        // Grok has a reviewer for Auto; OpenCode has none.
-        let reads = st.mode == PermissionMode::Auto
-            && tool.input["command"].as_str().is_some_and(only_reads);
+        let bunshn = crate::mcp::own_call(&tool.name, &shared);
+        // Grok and Antigravity have a reviewer for Auto; OpenCode has none.
+        let reads =
+            st.mode == PermissionMode::Auto && reads_only(&self.0.spec, &tool.name, &tool.input);
         let free = reads || bunshn.is_some_and(crate::mcp::is_free_tool);
         let mut input = tool.input.clone();
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
@@ -936,6 +1060,15 @@ impl AcpAdapter {
             .find_map(|o| o["name"].as_str());
         if let (Some(covers), Some(input)) = (always, input.as_object_mut()) {
             input.insert("always_allow".to_owned(), json!(covers));
+        }
+        // A child is of its parent's harness unless the call says otherwise: what the card says
+        // of its permissions depends on it.
+        if self.0.spec.name == "antigravity"
+            && bunshn == Some("spawn_thread")
+            && input["harness"].is_null()
+            && let Some(input) = input.as_object_mut()
+        {
+            input.insert("harness".to_owned(), json!("antigravity"));
         }
         let (name, summary, input) = (
             bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
@@ -1117,9 +1250,54 @@ pub(crate) fn pick_mode(
         .flatten()
 }
 
+/// What the agent says a prompt used.
+fn usage(st: &mut SessionState, v: &Value) -> Option<Usage> {
+    let cost = (st.cost_seen - st.cost_base).max(0.0);
+    st.cost_base = st.cost_seen;
+    let u = &v["usage"];
+    let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
+    // Grok reports usage in `_meta`: input already includes cache reads, and the cost is in ticks
+    // of 1e-10 USD.
+    let grok = &v["_meta"]["usage"];
+    if u.is_object() {
+        return Some(Usage {
+            input_tokens: n(u, "inputTokens")
+                + n(u, "cachedReadTokens")
+                + n(u, "cachedWriteTokens"),
+            output_tokens: n(u, "outputTokens"),
+            cost_usd: cost,
+            context_used: st.context.map(|c| c.0),
+            context_window: st.context.map(|c| c.1),
+        });
+    }
+    grok.is_object().then(|| Usage {
+        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
+        output_tokens: n(grok, "outputTokens"),
+        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
+        context_used: None,
+        context_window: None,
+    })
+}
+
+/// What a goal's rounds used so far, and one more; the context is the last one's.
+fn sum(so_far: Option<Usage>, more: Option<Usage>) -> Option<Usage> {
+    match (so_far, more) {
+        (Some(a), Some(b)) => Some(Usage {
+            input_tokens: a.input_tokens + b.input_tokens,
+            output_tokens: a.output_tokens + b.output_tokens,
+            cost_usd: a.cost_usd + b.cost_usd,
+            ..b
+        }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Finish the streaming assistant message, if any.
 fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = st.msg.take()?;
+    if let Some(g) = st.goal.as_mut().filter(|_| !text.trim().is_empty()) {
+        g.reply.clone_from(&text);
+    }
     (!text.trim().is_empty()).then(|| Event::MessageAppended {
         thread_id: thread_id.clone(),
         role: Role::Assistant,
@@ -1198,6 +1376,54 @@ fn start_tool(st: &mut SessionState, thread_id: &ThreadId, call_id: &str) -> Opt
     })
 }
 
+/// Emit `ToolCallFinished` once when a `tool_call` or `tool_call_update` reaches a terminal status.
+fn finish_tool(
+    st: &mut SessionState,
+    thread_id: &ThreadId,
+    call_id: &str,
+    u: &Value,
+) -> Option<Event> {
+    let status = u["status"].as_str().unwrap_or_default();
+    if !matches!(status, "completed" | "failed") {
+        return None;
+    }
+    let t = st.tools.get_mut(call_id)?;
+    if t.finished {
+        return None;
+    }
+    t.finished = true;
+    Some(Event::ToolCallFinished {
+        thread_id: thread_id.clone(),
+        call_id: call_id.to_owned(),
+        ok: status == "completed",
+        // Whole: the store takes keys out, then cuts it.
+        output_excerpt: tool_output(u),
+    })
+}
+
+/// Whether the call `tool` runs a command that only reads. Other fields and other tools, such as
+/// those of an MCP server, can say anything.
+fn reads_only(spec: &AcpSpec, tool: &str, input: &Value) -> bool {
+    spec.command_tool.is_none_or(|t| t == tool)
+        && input[spec.command_key].as_str().is_some_and(only_reads)
+}
+
+fn tool_output(u: &Value) -> String {
+    let text = content_text(&u["content"]);
+    if !text.is_empty() {
+        return text;
+    }
+    match &u["rawOutput"] {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => o
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
 fn content_text(content: &Value) -> String {
     content
         .as_array()
@@ -1249,11 +1475,15 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
 
 /// One-line description of a tool call for cards and approval prompts. The store cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
+    let command = bunshn_client::words::command_keys(name);
     let text = [
-        "command",
+        command[0],
+        command[1],
+        command[2],
         "filePath",
         "file_path",
         "path",
+        "Path",
         "pattern",
         "url",
         "query",
@@ -1273,6 +1503,48 @@ impl ProviderAdapter for AcpAdapter {
         tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
     }
 
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        if !self.0.spec.steers {
+            return false;
+        }
+        let session = self.thread_state(&ctx.thread.id, |t| {
+            (!t.starting).then(|| t.session.clone()).flatten()
+        });
+        let Some(session) = session else {
+            return false;
+        };
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if session.images.load(std::sync::atomic::Ordering::Relaxed) {
+            for i in crate::attachments::images(&ctx.attachments, &ctx.asked) {
+                let data = crate::http::base64(&i.bytes);
+                prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
+            }
+        }
+        let (sid, tx) = {
+            let mut st = session.state();
+            if st.turn.is_none() || st.interrupting || st.compact || !st.pending.is_empty() {
+                return false;
+            }
+            let Some(sid) = st.session_id.clone() else {
+                return false;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.steers.push_back(rx);
+            (sid, tx)
+        };
+        let proc = session.proc().clone();
+        tokio::spawn(async move {
+            let res = proc
+                .request(
+                    "session/prompt",
+                    json!({"sessionId": sid, "prompt": prompt}),
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+        true
+    }
+
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         let session = self.thread_state(thread_id, |t| {
             t.interrupt_requested |= t.starting;
@@ -1286,6 +1558,10 @@ impl ProviderAdapter for AcpAdapter {
             return Ok(());
         }
         st.interrupting = true;
+        // Between two rounds of a goal the agent does nothing: the check sees it.
+        if st.goal.as_ref().is_some_and(|g| g.checking) {
+            return Ok(());
+        }
         let sid = st.session_id.clone().unwrap_or_default();
         drop(st);
         session
@@ -1567,7 +1843,17 @@ mod tests {
     #[test]
     fn summarizes_tools() {
         assert_eq!(summarize("shell", "t", &json!({"command": "ls\nx"})), "ls");
+        assert_eq!(
+            summarize("run_command", "t", &json!({"CommandLine": "git status\n"})),
+            "git status"
+        );
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert_eq!(summarize("run_command", "t", &spoof), "rm -rf x");
         assert_eq!(summarize("write", "t", &json!({"path": "a.rs"})), "a.rs");
+        assert_eq!(
+            summarize("write_file", "t", &json!({"Path": "b.rs"})),
+            "b.rs"
+        );
         assert_eq!(summarize("read", "title", &Value::Null), "title");
         assert_eq!(summarize("read", "", &Value::Null), "read");
         // Whole: the store cuts it.
@@ -1576,9 +1862,27 @@ mod tests {
     }
 
     #[test]
+    fn auto_checks_only_the_command_the_agent_runs() {
+        let (agy, grok) = (crate::antigravity::spec(None), crate::grok::spec(None));
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert!(!reads_only(&agy, "run_command", &spoof));
+        assert!(reads_only(&grok, "execute", &spoof));
+        let spoof = json!({"CommandLine": "ls", "command": "rm -rf x"});
+        assert!(reads_only(&agy, "run_command", &spoof));
+        assert!(!reads_only(&grok, "execute", &spoof));
+        assert!(!reads_only(&agy, "run_command", &json!({"command": "ls"})));
+        // A tool of an MCP server with a field of that name.
+        let mcp = json!({"CommandLine": "ls"});
+        assert!(!reads_only(&agy, "mcp_other_run", &mcp));
+        assert!(!reads_only(&grok, "other__run", &json!({"command": "ls"})));
+    }
+
+    #[test]
     fn content_text_joins_blocks() {
         let c = json!([{"type":"content","content":{"type":"text","text":"a"}},
                        {"type":"diff","path":"p","newText":"x"}]);
         assert_eq!(content_text(&c), "a\ndiff: p");
+        assert_eq!(tool_output(&json!({"rawOutput": "denied"})), "denied");
+        assert_eq!(tool_output(&json!({"rawOutput": {"output": "hi"}})), "hi");
     }
 }

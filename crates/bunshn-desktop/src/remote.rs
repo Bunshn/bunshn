@@ -131,6 +131,7 @@ impl BunshnApp {
         self.envs.retain(|e| e.cfg.id != id);
         self.settings.environments.retain(|e| e.id != id);
         self.save_settings();
+        self.edits_of_env(id);
         self.replace_env_state(id, Vec::new(), Vec::new());
         if self.add_env == id {
             self.add_env = env::LOCAL.to_owned();

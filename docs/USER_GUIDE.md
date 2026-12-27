@@ -233,6 +233,22 @@ sub-threads in any project. It cannot be archived or deleted.
   waits for it; until then it is only in the app. Files are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
+- **Goals**: `/goal` and what must be true at the end, such as
+  `/goal all tests pass`. The agent works round after round until a check of its harness says it
+  is so. OpenCode and Grok have no such check, so Bunshn asks the thread's model after each round
+  whether the agent's last message shows it; that one small call counts towards the cap. Grok says
+  what a round cost only at its end, so there one long round can go over the cap. The strip above the message box shows the round, the time and the cost. It stops at 25
+  rounds or $10, for Codex and wherever the work has no price at 10 million tokens, and asks whether to go on; the numbers for new
+  goals are in Settings > General. On a subscription the cost is what the tokens would cost, not a
+  bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
+  strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
+  rounds. What you queue meanwhile goes after the goal, unless you send it now. When a goal of
+  Claude Code ends, what it left running, such as a development server, ends too; the chat says so.
+  Settling the thread pauses its goal after the round that runs.
+- **Suggested next prompt** (Claude Code): turn it on in Settings > Providers. After a reply the
+  empty message box then shows in grey what you may want to ask next. Tab puts it in the box;
+  typing or Esc removes it. It is never sent by itself. Each one is one more request from your
+  plan, so it pauses once a limit of your plan is at 75%.
 - **Queue or steer while a turn runs:** Enter queues the prompt, Ctrl+Enter gives it to the
   running turn at once. Settings > Appearance > Steer the running turn swaps the two; the button beside
   Stop says what Enter does. Grok takes nothing into a running turn: it is stopped, then gets the
@@ -256,14 +272,15 @@ sub-threads in any project. It cannot be archived or deleted.
   project. Up/Down, Enter or Tab to pick, Esc to close.
 - **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
   worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
-- **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
+- **Dictation** (Windows and Linux): the mic button or Ctrl+Shift+Space starts recording; press again
   to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
   the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
   a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
   harness (with no tools) to rewrite the text; if that fails you get the raw transcript. Press
   the button during a rewrite to use your words as heard. You cannot open another thread until
   the words are in. A recording ends after 10 minutes, or when you close the window to the tray;
-  the words so far are kept.
+  the words so far are kept. On Linux it needs `pw-record`, `parec` or `arecord`, which most
+  desktops have; if not, install the package `pulseaudio-utils`.
 
 ## Approvals and questions
 
@@ -543,11 +560,12 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 
 ## Notifications and tray
 
-- **Close button** (Windows): hides Bunshn to the tray. The server and its agents keep running.
+- **Close button** (Windows, Linux): hides Bunshn to the tray. The server and its agents keep
+  running. On a Linux desktop without a tray (plain GNOME), and on Wayland, it minimises the window.
   Turn off Settings > Notifications > Keep running in the tray to make it quit instead.
-- **Tray menu** (Windows): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
-  finished (off at first), a turn failed, a limit stops a thread or it goes on again. Sub-threads tell
+  finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
   you only when they need you. Click a notification to open its thread; for a request, the top
   thread with the request open.
 - **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
@@ -560,11 +578,11 @@ Ctrl+, opens settings. Esc closes them.
 
 | Page | Contains |
 |---|---|
-| General | sidebar, details panel, archive settled threads, [updates](#updates) |
+| General | sidebar, details panel, archive settled threads, where new goals stop, [updates](#updates) |
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
-| Providers | each harness per environment: installed version or "not found", on or off |
-| Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
+| Providers | each harness per environment: installed version or "not found", on or off; for Claude Code, whether it suggests the next prompt |
+| Voice | [reading aloud](#reading-replies-aloud): the English voice, its speed, every reply; dictation: the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
 | Keybindings | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
@@ -586,6 +604,14 @@ the old one comes back with your data as it was. The Linux `.deb` only tells you
 Turn it off with **Update automatically**: then only **Look now** checks.
 A check asks GitHub for the list of releases, and says nothing about you or your projects.
 
+### Reading replies aloud
+
+On Windows and Linux (there with `pw-play`, `paplay` or `aplay`). The speaker button under a reply, or Ctrl+Shift+R for the last one, reads it in
+English. The first time Bunshn asks before it downloads the voice (318 MB); Settings > Voice removes it again. The computer
+you sit at speaks, also for threads on other machines. The paragraph you hear is marked, and the
+bar above the message box goes back, pauses, goes on and changes the speed. **After every reply**
+reads each new reply of the open thread by itself.
+
 ## Keyboard shortcuts
 
 These are the defaults; change them in Settings > Keybindings. On macOS they have Cmd in place of
@@ -602,7 +628,8 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+D | Toggle tool panel |
 | Ctrl+Shift+G | Toggle Diff tab |
 | Ctrl+J, Ctrl+` | Toggle terminal |
-| Ctrl+Shift+Space | Dictate (Windows) |
+| Ctrl+Shift+Space | Dictate (Windows and Linux) |
+| Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
 | Ctrl+=, Ctrl++ | Zoom in (Windows) |
 | Ctrl+- | Zoom out (Windows) |
 | Ctrl+0 | Reset zoom (Windows) |
@@ -641,6 +668,6 @@ build on macOS, but these features are Windows-only today:
 |---|---|
 | Dictation (microphone capture) | not available |
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
-| Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
+| Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
 | Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

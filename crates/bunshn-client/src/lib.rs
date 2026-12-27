@@ -2,11 +2,13 @@
 //! byte stream (e.g. `ssh host bunshn-server --stdio`), carrying framed messages.
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
+pub mod aloud;
 pub mod asks;
 pub mod choices;
 pub mod complete;
 pub mod edit;
 pub mod find;
+pub mod goals;
 pub mod here;
 pub mod limits;
 pub mod notes;

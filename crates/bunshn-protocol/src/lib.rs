@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -30,8 +30,11 @@ pub const STEERED: &str = "steer";
 /// Before the number of a handoff (`HandedOver::id`) in the `message_id` of the system message that
 /// says an agent got the conversation. Its text says the same in plain words (appended, v16).
 pub const HANDOFF: &str = "handoff:";
+/// The `message_id` of a system message about the thread's goal: how a round ended, or the goal
+/// (appended, v31).
+pub const GOAL_NOTE: &str = "goal";
 /// Before the number of a card (`NoteCard::id`) in the `message_id` of the system message that says
-/// what an agent did with a note. Its text says the same in plain words (appended, v31).
+/// what an agent did with a note. Its text says the same in plain words (appended, v35).
 pub const NOTE: &str = "note:";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
@@ -204,6 +207,7 @@ pub enum Provider {
     OpenCode,
     Codex,
     Grok,
+    Antigravity,
 }
 
 impl Provider {
@@ -220,6 +224,7 @@ impl Provider {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -379,7 +384,7 @@ pub struct Handoff {
     /// Tool calls whose output stayed behind.
     pub tool_calls: u32,
     /// `info.from` had a memory of its own, which stayed behind. Not so while Bunshn's is on
-    /// (appended, v32).
+    /// (appended, v36).
     #[serde(default = "yes")]
     pub own_memory: bool,
 }
@@ -751,6 +756,10 @@ pub struct Snapshot {
     /// The worktrees that are being made ready, or were for their thread's last turn (appended,
     /// v27).
     pub setups: Vec<SetupState>,
+    /// The last goal of each thread that had one (appended, v31).
+    pub goals: Vec<Goal>,
+    /// What a new goal starts with (appended, v31).
+    pub goal_cap: GoalCap,
 }
 
 /// How the worktree of a thread is made ready.
@@ -805,6 +814,83 @@ pub enum StepState {
     /// `SetupState.waits` the setup ends here, until `Request::TrustActions`; else it goes on
     /// without it (appended, v28).
     Locked,
+}
+
+/// What a thread works towards, round after round, until a check of its harness says that it is
+/// so. Only a user starts one or raises its cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub thread_id: ThreadId,
+    /// What must be true at the end.
+    pub text: String,
+    pub status: GoalStatus,
+    pub cap: GoalCap,
+    /// Oldest first; the last one runs while the goal is `Working`.
+    pub rounds: Vec<GoalRound>,
+    /// Spent so far, with the sub-threads: what has a price, in US cents,
+    pub cents: u32,
+    /// and the tokens of what has none.
+    pub tokens: u64,
+}
+
+/// Where a goal stops, whichever comes first. Totals for the whole goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCap {
+    pub rounds: u32,
+    /// US cents.
+    pub cents: u32,
+    /// Of work that has no price (Codex).
+    pub tokens: u64,
+}
+
+impl Default for GoalCap {
+    fn default() -> Self {
+        Self {
+            rounds: 25,
+            cents: 1000,
+            tokens: 10_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalStatus {
+    Working,
+    /// The user paused it, or stopped its turn.
+    Paused,
+    /// A usage limit stops the thread (`LimitStop`); it goes on with the thread.
+    Limited,
+    /// At its rounds, money or tokens.
+    Capped,
+    /// Rounds that got nowhere.
+    Stuck,
+    /// Its turn failed, or the server ended meanwhile.
+    Failed,
+    // From here on it is over.
+    Met,
+    /// The harness says that it cannot be met.
+    Unmet,
+    /// Over, and the harness did not say how.
+    Ended,
+}
+
+impl GoalStatus {
+    /// It can still go on.
+    pub fn open(self) -> bool {
+        !matches!(self, Self::Met | Self::Unmet | Self::Ended)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRound {
+    /// From 1.
+    pub number: u32,
+    /// Unix ms.
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub tokens: u64,
+    /// Why it was not enough; empty when the harness did not say.
+    pub reason: String,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1187,11 +1273,11 @@ pub struct Timeline {
     pub plan_after_message_id: Option<i64>,
     /// The handoffs that its messages name (`HANDOFF`; appended, v16).
     pub handoffs: Vec<HandedOver>,
-    /// The cards about notes that its messages name (`NOTE`; appended, v31).
+    /// The cards about notes that its messages name (`NOTE`; appended, v35).
     pub notes: Vec<NoteCard>,
 }
 
-// Memory (v31).
+// Memory (v35).
 
 /// Longest title and text of a note, in characters, and how many files it can be about.
 pub const MAX_NOTE_TITLE: usize = 120;
@@ -1684,7 +1770,8 @@ pub enum Request {
         pcm: Vec<i16>,
     },
     /// Text to speech on the server's machine: at most `MAX_SPEAK_CHARS` of plain English,
-    /// in a Kokoro voice ("bf_emma"). Responds `Audio`.
+    /// in a Kokoro voice ("bf_emma"). Responds `Audio`. Refused while the voice is not there
+    /// (`GetVoice`).
     Speak {
         text: String,
         voice: String,
@@ -2228,7 +2315,58 @@ pub enum Request {
         name: String,
         resets_at: Option<i64>,
     },
-    // Memory (appended, v31).
+    // Goals (appended together, v31).
+    /// Without `cap`: give the idle thread a new goal, with the machine's cap, which starts at
+    /// once. With `cap`: change the one it has; its counts go on, and a round that runs starts
+    /// again. Responds `Ok`, or `GoalWouldEnd` unless `anyway`.
+    SetGoal {
+        thread_id: ThreadId,
+        text: String,
+        cap: Option<GoalCap>,
+        anyway: bool,
+    },
+    /// End the running turn and keep the goal. Responds `Ok`.
+    PauseGoal {
+        thread_id: ThreadId,
+    },
+    /// Go on with a goal that is not working, with `cap` as its new one. Responds `Ok`.
+    ResumeGoal {
+        thread_id: ThreadId,
+        cap: Option<GoalCap>,
+    },
+    /// Forget the goal; a turn that works on it ends. Responds `Ok`.
+    ClearGoal {
+        thread_id: ThreadId,
+    },
+    /// The cap of new goals on this machine. Responds `Ok`.
+    SetGoalDefaults(GoalCap),
+    // Suggested prompts (appended together, v32).
+    /// Whether the harness suggests the next prompt after a reply, on this machine. Off at first:
+    /// each one is a request more from the user's plan. Responds `Ok`; an error for a harness that
+    /// has none.
+    SetPromptSuggestions {
+        provider: Provider,
+        on: bool,
+    },
+    /// Responds `PromptSuggestions`.
+    GetPromptSuggestions {
+        provider: Provider,
+    },
+    /// Whether this server can `Speak` in `voice`. Responds `Voice`, as the next three
+    /// (appended, v33).
+    GetVoice {
+        voice: String,
+    },
+    /// Fetch what `voice` still needs, for which the user was asked: nothing else starts it.
+    /// `VoiceProgress` tells how it goes on.
+    DownloadVoice {
+        voice: String,
+    },
+    /// End the download and delete what had arrived.
+    CancelVoiceDownload,
+    /// Delete every voice and the model from the disk and the memory.
+    RemoveVoice,
+    // Memory (appended, v35).
     /// All notes of one scope, with those deleted in the last 30 days. Responds `Notes`.
     ListNotes(NoteScope),
     /// The user writes a note: a new one, or `id`, which must still be at version `base`. What
@@ -2266,7 +2404,7 @@ pub enum Request {
         on: bool,
     },
     /// The notes whose titles the thread's session started with, or got since. Responds `Notes`,
-    /// with whether memory is on for the thread (appended, v32).
+    /// with whether memory is on for the thread (appended, v36).
     ListThreadNotes {
         thread_id: ThreadId,
     },
@@ -2575,6 +2713,10 @@ impl Request {
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
             | Request::MarkRead { thread_id }
+            | Request::SetGoal { thread_id, .. }
+            | Request::PauseGoal { thread_id }
+            | Request::ResumeGoal { thread_id, .. }
+            | Request::ClearGoal { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }
@@ -2628,6 +2770,13 @@ impl Request {
             | Request::PlanLimits { .. }
             | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
+            | Request::SetGoalDefaults(_)
+            | Request::SetPromptSuggestions { .. }
+            | Request::GetPromptSuggestions { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2811,7 +2960,13 @@ pub enum Response {
     Written(Written),
     /// Oldest first (appended, v30).
     LimitHistory(Vec<LimitReading>),
-    // Memory (appended, v31).
+    /// What runs in the thread's background and would end if the goal started (appended, v31).
+    GoalWouldEnd(Vec<String>),
+    /// `Request::SetPromptSuggestions` (appended, v32).
+    PromptSuggestions(bool),
+    /// Appended, v33.
+    Voice(VoiceState),
+    // Memory (appended, v35).
     Notes(Notes),
     Note(Note),
 }
@@ -3159,9 +3314,24 @@ pub enum Event {
     SharedActionsChanged {
         project_id: ProjectId,
     },
+    /// The thread's goal as it is now; `None`: it was cleared (appended, v31).
+    GoalChanged {
+        thread_id: ThreadId,
+        goal: Option<Goal>,
+    },
+    /// A round of the goal began, went on or ended; `cents` and `tokens` are the goal's
+    /// (appended, v31).
+    GoalRound {
+        thread_id: ThreadId,
+        round: GoalRound,
+        cents: u32,
+        tokens: u64,
+    },
+    /// `Request::SetGoalDefaults` (appended, v31).
+    GoalDefaultsChanged(GoalCap),
     /// An agent did something with a note, or what became of it changed: the card with this id is
     /// new, or replaces the one there was. A new one comes right before the `MessageAppended`
-    /// that says so in words (appended, v31).
+    /// that says so in words (appended, v35).
     NoteChanged {
         thread_id: ThreadId,
         card: NoteCard,
@@ -3259,6 +3429,29 @@ pub enum EphemeralEvent {
         path: String,
         version: String,
     },
+    /// What the harness thinks the user will ask next, after the thread's last reply. One line, at
+    /// most 200 characters. Only the user may send it (appended, v32).
+    PromptSuggested {
+        thread_id: ThreadId,
+        text: String,
+    },
+    /// How the download of a voice goes on, or that it or a removal ended (appended, v33).
+    VoiceProgress(VoiceState),
+}
+
+/// The files that `Request::Speak` needs for one voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceState {
+    /// `bytes` are to be fetched. `why`: how the last download failed, in words for the user.
+    Missing {
+        bytes: u64,
+        why: Option<String>,
+    },
+    Downloading {
+        got: u64,
+        bytes: u64,
+    },
+    Ready,
 }
 
 /// How much of its plan the account that a harness is signed in to has used.

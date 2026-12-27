@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::asks::Tree;
+use bunshn_client::{asks::Tree, words::permit};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
     ThreadId, ThreadStatus, Workspace,
@@ -320,6 +320,24 @@ impl State {
     /// What a thread asks first: that is what its alert is about.
     fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
         self.asks.get(id)?.list.first()
+    }
+
+    /// What a thread that waits for the user wants, in a few words that say nothing of what it is about.
+    pub fn asks_for(&self, id: &ThreadId) -> String {
+        let Some(a) = self.first_ask(id) else {
+            return "Needs you".to_owned();
+        };
+        if !a.questions.is_empty() {
+            return "Asks a question".to_owned();
+        }
+        let glyph = permit(&a.tool_name, "", &a.input_json, &|id| id.to_owned()).glyph;
+        let asks = match glyph {
+            "terminal" => "Asks to run a command",
+            "file-pen" => "Asks to change a file",
+            "list-checks" => "Asks to go ahead with its plan",
+            _ => "Asks for permission",
+        };
+        asks.to_owned()
     }
 
     fn needs_you(&self, id: &ThreadId) -> bool {

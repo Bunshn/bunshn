@@ -177,6 +177,13 @@ impl Core {
         thread: &ThreadId,
         text: String,
     ) -> Result<(bool, u32), ProtoError> {
+        if bunshn_client::goals::command(&text).is_some() {
+            return Err(bad("only the user gives a thread a goal"));
+        }
+        // Whoever reads the chat would take it for the user's.
+        if text.trim() == crate::resume::GO_ON {
+            return Err(bad("only the user has a thread go on in these words"));
+        }
         let (idle, count) = {
             let st = lock(&self.store);
             let count = st.charge_auto(thread)?;
@@ -334,6 +341,11 @@ impl Core {
         text: String,
     ) -> Result<(), ProtoError> {
         lock(&self.store).user_wrote(thread)?;
+        // It begins with the words of the agent that asked.
+        let text = match bunshn_client::goals::command(&text) {
+            Some(_) => format!("Answer: {text}"),
+            None => text,
+        };
         match self.send_prompt(thread.clone(), text.clone()).await {
             Err(e) if e.code == ErrorCode::BadRequest => {}
             sent => return sent,
@@ -351,7 +363,8 @@ impl Core {
     }
 
     /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
-    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
+    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next. In
+    /// Bunshn's own goal loop it goes along with the next round.
     /// `user`: they wrote it themselves.
     pub(crate) async fn steer(
         &self,
@@ -376,15 +389,16 @@ impl Core {
                 return lock(&self.store).steered(thread, &text);
             }
         }
-        let idle = {
+        let (idle, heard) = {
             let mut st = lock(&self.store);
             st.queue_first(thread, &text, user)?;
             // A turn that ended before the insert left the queue to us.
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+            let idle = st.ctx(thread)?.thread.status == ThreadStatus::Idle;
+            (idle, !idle && !command && st.goal_hears(thread)?)
         };
         if idle {
             self.send_queued(thread).await;
-        } else if working && !command && !ctx.thread.provider.steers() {
+        } else if working && !command && !heard && !ctx.thread.provider.steers() {
             self.stop_turn(thread).await?;
         }
         self.claude.make_way(thread);
@@ -415,8 +429,15 @@ impl Core {
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)
                 .await
             {
-                // `/clear` starts no turn, so the one behind it goes now.
-                Ok(()) if crate::commands::is_clear(&next.text) => continue,
+                // `/clear` starts no turn, nor may `/goal`, so the one behind it goes now.
+                Ok(())
+                    if crate::commands::is_clear(&next.text)
+                        || bunshn_client::goals::command(&next.text).is_some()
+                            && (lock(&self.store).ctx(thread_id))
+                                .is_ok_and(|c| c.thread.status == ThreadStatus::Idle) =>
+                {
+                    continue;
+                }
                 Ok(()) => {}
                 // Still busy (a user prompt won the race): keep it at the front.
                 Err(e) => {
@@ -477,6 +498,9 @@ impl Core {
         }
         // Before the next one is taken off the queue.
         let more = lock(&self.store).more_asked(thread_id);
+        if self.goal_turn_ended(thread_id).await {
+            return;
+        }
         self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);

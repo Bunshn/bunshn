@@ -228,6 +228,11 @@ fn kind(name: &str) -> Kind {
     }
 }
 
+/// It changes files, or runs a command that can.
+pub(crate) fn writes(name: &str) -> bool {
+    matches!(kind(name), Kind::Shell | Kind::Edit)
+}
+
 /// A tool's name as shown.
 fn label(name: &str) -> &str {
     own_tool(name).unwrap_or(name)
@@ -1171,6 +1176,7 @@ impl BunshnApp {
             .flex_col()
             .gap(px(8.))
             .p_3()
+            .children(self.render_rounds(&pal))
             .children(parts.next())
             .child(list)
             .children(parts)
@@ -1192,6 +1198,7 @@ mod tests {
             id: None,
             key: 0,
             steered: false,
+            goal: false,
         }
     }
 

@@ -13,10 +13,11 @@ $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f  # a folder name may have
 if (-not $IsWindows) { $env:CFLAGS = $env:CXXFLAGS = "-ffile-prefix-map=$HOME=~" }
 Set-Location (Join-Path $PSScriptRoot '..')
 $programs = 'bunshn-server', 'bunshn-desktop'
+if ($IsMacOS) { $programs += 'bunshn-updater' }  # replaces the app
 $exe = $IsWindows ? '.exe' : ''
 $cargo = Join-Path $HOME ".cargo/bin/cargo$exe"  # plain `cargo` may be a broken shim
 if ($IsMacOS -and -not (Test-Path $cargo)) { $cargo = 'cargo' }  # the CI Mac has it elsewhere
-& $cargo build --release --locked ($programs | ForEach-Object { '-p', $_, '--bin', $_ })
+& $cargo build --release --locked ($programs | ForEach-Object { '-p', ($_ -replace 'updater$', 'update'), '--bin', $_ })
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $target = (& $cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory

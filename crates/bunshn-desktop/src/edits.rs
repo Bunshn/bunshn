@@ -230,7 +230,13 @@ impl BunshnApp {
     }
 
     /// The server's answer to `ReadFile` is `f`. Gives what the editor has to show.
-    pub(crate) fn edit_read(&mut self, key: &Key, f: &FileText, cx: &App) -> String {
+    pub(crate) fn edit_read(
+        &mut self,
+        key: &Key,
+        f: &FileText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         let text = plain(f.text.as_deref().unwrap_or_default());
         // One that this device cannot give back as it was is only read.
         let version = f.version.clone().filter(|_| plain(&text) == text);
@@ -239,8 +245,7 @@ impl BunshnApp {
         let env = self.edit_env(&key.0).map(|e| e.cfg.id.clone());
         let moved = self.edits.all.get(key).is_some_and(|o| o.folder != folder);
         if moved {
-            self.edits.all.remove(key);
-            self.edits.news += 1;
+            self.edit_lost(key, window, cx);
         }
         let Some(o) = self.edits.all.get_mut(key) else {
             if let Some(version) = version {
@@ -503,7 +508,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.edit_read(key, f, cx);
+        let text = self.edit_read(key, f, window, cx);
         match self.edit_box(key) {
             Some(e) => put_text(&e, &text, window, cx),
             None => {
@@ -534,8 +539,11 @@ impl BunshnApp {
 
     /// The thread works in another folder now, where the path is another file.
     fn edit_lost(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
-        self.edits.all.remove(key);
+        let lost = self.edits.all.remove(key).is_some_and(|o| o.unsaved);
         self.edits.news += 1;
+        if !lost {
+            return;
+        }
         let why = format!(
             "The thread left the folder of {}: what was not saved there is gone",
             key.1
@@ -690,6 +698,12 @@ impl BunshnApp {
                 self.read_file(&key, window, cx);
             }
         }
+    }
+
+    /// The server was removed from the app: what was not saved there goes, also from the disk.
+    pub(crate) fn edits_of_env(&mut self, env: &str) {
+        self.edits.all.retain(|_, o| o.env != env);
+        self.edits.news += 1;
     }
 
     pub(crate) fn edits_of_gone(&mut self, id: &ThreadId) {
@@ -963,7 +977,7 @@ mod tests {
     use super::{At, Key, bars};
     use crate::{
         BunshnApp, drawn,
-        net::{Cmd, Status},
+        net::{Cmd, NetEvent, Status},
     };
 
     /// The server's side: one file, whose text is its version too.
@@ -1239,11 +1253,11 @@ mod tests {
         disk.serve(cx);
         assert_eq!(seen(&app, &key, cx), ("me a\nb\nc\n".into(), true));
         assert_eq!(disk.text.as_deref(), Some("a\nb\nc\n"));
-        // The connection is there again, and the user had left the file.
+        // The connection is there again after a break too short for a new snapshot, and the user
+        // had left the file.
         app.update_in(cx, |app, window, cx| {
-            app.envs[0].status = Status::Connected;
             let env = app.envs[0].cfg.id.clone();
-            app.edits_live(&env, window, cx);
+            app.apply(env, NetEvent::Status(Status::Connected), window, cx);
         });
         disk.serve(cx);
         assert_eq!(disk.text.as_deref(), Some("me a\nb\nc\n"));
@@ -1264,6 +1278,69 @@ mod tests {
         });
         disk.serve(cx);
         assert_eq!(disk.text.as_deref(), Some("me a\nb\nc\n"));
+        let told = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                window.notifications(cx).len()
+            })
+        };
+        assert_eq!(told(cx), 1);
+
+        // The same when the file is only read again there. Without text to lose, nothing is said.
+        let move_to = |path: &str, cx: &mut VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                app.threads[0].workspace = bunshn_protocol::Workspace::Worktree {
+                    path: path.into(),
+                    branch: "b".into(),
+                };
+                app.read_file(&key, window, cx);
+            });
+        };
+        move_to("/other", cx);
+        disk.serve(cx);
+        typed(&app, &key, 0, "more ", cx);
+        disk.text = Some("theirs\n".into());
+        move_to("/third", cx);
+        disk.serve(cx);
+        assert_eq!(seen(&app, &key, cx), ("theirs\n".into(), false));
+        assert_eq!(told(cx), 2);
+        move_to("/fourth", cx);
+        disk.serve(cx);
+        assert_eq!(told(cx), 2);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_unsaved_on_a_removed_server_goes_from_the_disk(cx: &mut gpui_kit::TestAppContext) {
+        let (app, _, key, cx) = start("a\n", cx);
+        let data = std::env::temp_dir().join(format!("bunshn-edits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let store = bunshn_client::here::Store::open(&data).store.unwrap();
+        app.update(cx, |app, _| app.unsent.store = Some(store.into()));
+        // As it is taken up from the last run: one there, and one on this computer.
+        let kept = |env: &str| bunshn_client::here::Edited {
+            env: env.into(),
+            thread: key.0.clone(),
+            path: format!("{env}.rs"),
+            folder: "/p".into(),
+            base: bunshn_client::edit::Base {
+                version: Some("v".into()),
+                text: String::new(),
+            },
+            text: "mine\n".into(),
+        };
+        let both = [kept("box"), kept("local")];
+        app.update_in(cx, |app, window, cx| {
+            let store = app.unsent.store.clone().unwrap();
+            store.write_edited(1, &both).unwrap();
+            app.load_edits();
+            app.edits.news = 1;
+            app.remove_environment("box", window, cx);
+            app.edits_to_write(cx).unwrap()();
+            assert_eq!(store.read_edited(), [kept("local")]);
+            app.unsent.store = None;
+        });
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[core::prelude::v1::test]

@@ -1,8 +1,8 @@
 //! How much of its plan a harness's account has used (`Request::PlanLimits`), as the harness
 //! itself says: Claude's `get_usage` control request, Codex `account/rateLimits/read`, OpenCode's
-//! `/api/experimental/usage/limits`, Grok's `x.ai/billing`. None of them runs a model. A harness
-//! that runs already is asked; else one is started for the question and stopped again. The
-//! credentials stay with the harness.
+//! `/api/experimental/usage/limits`, Grok's `x.ai/billing`, Antigravity's `agy -p /usage`. None of
+//! them runs a model. A harness that runs already is asked; else one is started for the question
+//! and stopped again. The credentials stay with the harness.
 
 use std::{
     ffi::OsString,
@@ -52,7 +52,7 @@ fn hashed(p: Provider, id: &[&str]) -> Option<String> {
 /// The last reading of each harness. The lock is held while one is asked, so that several
 /// clients cause one reading.
 #[derive(Default)]
-pub struct Plans([tokio::sync::Mutex<Option<AccountLimits>>; 4]);
+pub struct Plans([tokio::sync::Mutex<Option<AccountLimits>>; 5]);
 
 impl Plans {
     fn of(&self, p: Provider) -> &tokio::sync::Mutex<Option<AccountLimits>> {
@@ -61,6 +61,7 @@ impl Plans {
             Provider::OpenCode => 1,
             Provider::Codex => 2,
             Provider::Grok => 3,
+            Provider::Antigravity => 4,
         }]
     }
 }
@@ -114,17 +115,19 @@ fn fresh(r: &AccountLimits, again: Option<Duration>, now: i64) -> bool {
 }
 
 /// Whether `windows` can be of the account that `last` was read from: a limit that was not reset
-/// since still has its reset at the same time.
+/// since still has its reset at the same time. Once all were, nothing says whose they are.
 fn same_account(last: &AccountLimits, windows: &[LimitWindow], now: i64) -> bool {
     let LimitState::Known(before) = &last.state else {
         return false;
     };
     let open = |w: &&LimitWindow| w.resets_at.is_some_and(|at| at > now);
-    before.iter().filter(open).all(|b| {
-        let same = |w: &&LimitWindow| w.short == b.short;
-        let resets = windows.iter().find(same).and_then(|w| w.resets_at);
-        resets.is_some_and(|at| (at - b.resets_at.unwrap_or(0)).abs() < SAME_RESET)
-    })
+    let mut open = before.iter().filter(open).peekable();
+    open.peek().is_some()
+        && open.all(|b| {
+            let same = |w: &&LimitWindow| w.short == b.short;
+            let resets = windows.iter().find(same).and_then(|w| w.resets_at);
+            resets.is_some_and(|at| (at - b.resets_at.unwrap_or(0)).abs() < SAME_RESET)
+        })
 }
 
 impl Core {
@@ -194,7 +197,9 @@ impl Core {
             account,
         };
         *slot = Some(read.clone());
-        lock(&self.store).ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
+        let mut store = lock(&self.store);
+        store.limits_were_read(&read);
+        store.ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
         read
     }
 
@@ -215,6 +220,7 @@ impl Core {
                 let rpc = self.grok.running()?;
                 Some(ask_grok(&rpc).await)
             }
+            Provider::Antigravity => None,
         }
     }
 
@@ -244,6 +250,7 @@ impl Core {
                     "clientInfo": {"name": "bunshn", "version": env!("CARGO_PKG_VERSION")}});
                 with_rpc(cmd, start, async |rpc| ask_grok(rpc).await).await
             }
+            Provider::Antigravity => new_antigravity(&bin, &dir).await,
         }
     }
 }
@@ -577,6 +584,110 @@ fn grok(v: &Value) -> Reading {
     (plan, LimitState::Known(vec![w]), None)
 }
 
+// Antigravity.
+
+/// Runs `agy -p /usage --output-format json`, which returns the account's quota groups without
+/// invoking a model (`num_turns: 0`).
+async fn new_antigravity(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
+    let mut cmd = crate::defaults::command(bin, dir);
+    cmd.args(["-p", "/usage", "--output-format", "json"]);
+    let out = tokio::time::timeout(TIMEOUT, crate::job::output(cmd))
+        .await
+        .map_err(|_| NO_ANSWER)?
+        .map_err(|_| NOT_STARTED)?;
+    if !out.status.success() {
+        return Err(REFUSED.into());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| NO_ANSWER)?;
+    Ok(antigravity(&v))
+}
+
+fn agy_group_label(name: &str) -> &str {
+    let name = name.trim();
+    name.strip_suffix(" Models")
+        .or_else(|| name.strip_suffix(" models"))
+        .unwrap_or(name)
+}
+
+/// Match tokens for an Antigravity quota group: family words from its title plus the display names
+/// listed after `:` in its description.
+fn agy_group_models(name: &str, description: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let s: String = s.trim().chars().take(60).collect();
+        if !s.is_empty() && !out.iter().any(|m: &String| m.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    };
+    for word in name.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() >= 3
+            && !matches!(
+                word.to_ascii_lowercase().as_str(),
+                "model" | "models" | "and" | "the" | "for" | "with" | "other" | "all"
+            )
+        {
+            push(word);
+        }
+    }
+    if let Some((_, list)) = description.and_then(|d| d.split_once(':')) {
+        for item in list.split(',') {
+            push(item);
+        }
+    }
+    out
+}
+
+fn antigravity(v: &Value) -> Reading {
+    if v["status"].as_str().is_some_and(|s| s != "SUCCESS") {
+        // Its own words of an error are not for the clients.
+        return failed(&REFUSED.into());
+    }
+    let groups = v["command"]["data"]["groups"].as_array();
+    let multi = groups.is_some_and(|g| g.len() > 1);
+    let mut windows = Vec::new();
+    for g in groups.into_iter().flatten() {
+        let group_name = g["name"].as_str().unwrap_or_default();
+        let label = agy_group_label(group_name);
+        let models = if multi {
+            agy_group_models(group_name, g["description"].as_str())
+        } else {
+            Vec::new()
+        };
+        let from = windows.len();
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            let Some(rem) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            let percent = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+            let raw_win = b["window"].as_str().unwrap_or_default();
+            let (minutes, fallback) = match raw_win {
+                "5h" => (Some(300), ""),
+                "weekly" => (Some(10080), ""),
+                "daily" => (Some(1440), ""),
+                other if !other.is_empty() => (None, other),
+                _ => (None, b["name"].as_str().unwrap_or("limit")),
+            };
+            let mut w = window(minutes, fallback, percent);
+            w.resets_at = b["reset_time"]
+                .as_str()
+                .and_then(rfc3339)
+                .filter(|&ms| ms > 0);
+            if multi && !label.is_empty() {
+                limit_to(&mut w, label);
+                if !models.is_empty() {
+                    w.models = models.clone();
+                }
+            }
+            windows.push(w);
+        }
+        windows[from..].sort_by_key(|w| w.minutes.unwrap_or(u32::MAX));
+    }
+    if windows.is_empty() {
+        return unknown("Antigravity named no limit.");
+    }
+    (None, LimitState::Known(windows), None)
+}
+
 /// A window of `minutes`, named by its length, else `name`.
 fn window(minutes: Option<u32>, name: &str, percent: f64) -> LimitWindow {
     let (short, long) = match minutes {
@@ -765,6 +876,70 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_answers() {
+        let mut v = fixture!("antigravity/usage.json");
+        let w = known(antigravity(&v));
+        assert_eq!(
+            named(&w),
+            [
+                ("5h Gemini", "5-hour, Gemini", 64),
+                ("7d Gemini", "7 days, Gemini", 229),
+                ("5h Claude and GPT", "5-hour, Claude and GPT", 0),
+                ("7d Claude and GPT", "7 days, Claude and GPT", 0),
+            ]
+        );
+        assert!(w[0].resets_at.is_some());
+        assert!(w[1].resets_at.is_some());
+        // Unix epoch 0 means no active window yet, not an already-expired reset.
+        assert_eq!(w[2].resets_at, None);
+        assert_eq!(w[3].resets_at, None);
+        let gemini = bunshn_client::limits::Model {
+            id: Some("gemini-4-neon"),
+            name: Some("Gemini Neon"),
+        };
+        let orch = bunshn_client::limits::Model {
+            id: Some("gemini-pro-orchestrator"),
+            name: None,
+        };
+        let claude = bunshn_client::limits::Model {
+            id: Some("claude-opus-5-5"),
+            name: Some("Claude Opus 5.5"),
+        };
+        assert!(bunshn_client::limits::counts(&w[0], gemini));
+        assert!(bunshn_client::limits::counts(&w[0], orch));
+        assert!(!bunshn_client::limits::counts(&w[0], claude));
+        assert!(bunshn_client::limits::counts(&w[2], claude));
+        assert!(!bunshn_client::limits::counts(&w[2], gemini));
+        // A single group applies to every model without suffixing the label.
+        v["command"]["data"]["groups"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        v["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = json!(0.0);
+        let w = known(antigravity(&v));
+        assert_eq!(named(&w), [("5h", "5-hour", 64), ("7d", "7 days", 1000)]);
+        assert!(w[0].models.is_empty() && w[1].full);
+        // Its own words of an error stay out: they can name an account.
+        let err = json!({"status": "ERROR", "response": "a@b.c is not signed in"});
+        assert_eq!(why(antigravity(&err)), REFUSED.0);
+        assert!(why(antigravity(&json!({"status": "SUCCESS"}))).contains("named no limit"));
+    }
+
+    /// Run with `cargo test -p bunshn-server --lib -- --ignored real_antigravity_limits --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_antigravity_limits() {
+        let dir = crate::temp::temp_dir("agy-limits");
+        let bin = crate::antigravity::spec(None).bin;
+        let reading = new_antigravity(&bin, &dir).await.unwrap();
+        eprintln!("antigravity limits: {reading:?}");
+        assert!(
+            matches!(reading.1, LimitState::Known(ref w) if !w.is_empty()),
+            "expected quota windows from agy -p /usage: {reading:?}"
+        );
+    }
+
+    #[test]
     fn another_account_has_other_resets() {
         let at = |short: &str, resets_at| LimitWindow {
             short: short.into(),
@@ -784,6 +959,9 @@ mod tests {
         assert!(same(&[at("5h", None), at("7d", Some(9_020_000))]));
         assert!(!same(&[at("5h", Some(50)), at("7d", Some(20_000_000))]));
         assert!(!same(&[at("5h", Some(50))]));
+        // All were, so it can be anybody's.
+        let later = [at("5h", None), at("7d", Some(19_000_000))];
+        assert!(!same_account(&last, &later, 10_000_000));
     }
 
     #[test]

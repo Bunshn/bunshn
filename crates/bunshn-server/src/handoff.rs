@@ -463,6 +463,8 @@ fn unread_rules(provider: Provider, folder: &Path) -> Option<&'static str> {
         Provider::OpenCode => (has("AGENTS.md") && has("CLAUDE.md")).then_some("CLAUDE.md"),
         Provider::ClaudeCode => (has("AGENTS.md") && has("CLAUDE.md")).then_some("AGENTS.md"),
         Provider::Grok => None,
+        // Antigravity loads GEMINI.md and AGENTS.md, not CLAUDE.md.
+        Provider::Antigravity => has("CLAUDE.md").then_some("CLAUDE.md"),
     }
 }
 
@@ -539,6 +541,7 @@ impl Store {
                 Provider::OpenCode,
                 Provider::Codex,
                 Provider::Grok,
+                Provider::Antigravity,
             ];
             let to = all.into_iter().find(|p| provider_name(*p) == name)?;
             Some((None, to))

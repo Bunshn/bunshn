@@ -3,10 +3,12 @@
 //! that. The new text is written beside the file first and then takes its place, so a full disk
 //! or a crash leaves the old one. Its contents go to no log and no error.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use bunshn_client::edit::keep_ends;
@@ -16,6 +18,62 @@ use crate::files::{BOM, READ_MAX, read_file, resolve, version_of};
 
 /// One save at a time: two clients that saw the same version cannot both be first.
 static SAVING: Mutex<()> = Mutex::new(());
+
+/// The folders that `tidy` has looked through since the server started.
+static TIDIED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// The user opens the file: clean up what a crash left beside it, and remember its rights in
+/// case it is deleted and saved again.
+pub fn opened(root: &Path, rel: &str) {
+    if let Ok(path) = resolve(root, rel)
+        && let Some(folder) = path.parent()
+    {
+        tidy(folder);
+        #[cfg(unix)]
+        rights::remember(&path);
+    }
+}
+
+/// Remove what saves that were cut off left in the folder, once in a run of the server. Only
+/// where the file itself is there: else it may be all that is left of it.
+fn tidy(folder: &Path) {
+    let mut tidied = TIDIED.lock().unwrap_or_else(|p| p.into_inner());
+    if tidied.contains(folder) {
+        return;
+    }
+    let mut all = true;
+    for e in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(of) = name.to_str().and_then(beside_of) else {
+            continue;
+        };
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() || !folder.join(of).is_file() {
+            continue;
+        }
+        // Another server may be saving there right now.
+        let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(60)) {
+            let _ = fs::remove_file(e.path());
+        } else {
+            all = false;
+        }
+    }
+    if all {
+        tidied.insert(folder.to_owned());
+    }
+}
+
+/// The name of the file that a save put `name` beside.
+fn beside_of(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('.')?;
+    let name = name
+        .strip_suffix(".tmp")
+        .or_else(|| name.strip_suffix(".old"))?;
+    let (of, id) = name.rsplit_once('.')?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (!of.is_empty() && id.len() == 32 && id.bytes().all(hex)).then_some(of)
+}
 
 /// Save `text`, whose lines end in `\n`, as the file `rel` in `root`. `base` is the version that
 /// was edited; `None` makes a file that must not be there.
@@ -84,9 +142,14 @@ pub fn write_file(root: &Path, rel: &str, base: Option<&str>, text: &str) -> Res
     let mut open = fs::OpenOptions::new();
     let file = open.write(true).create_new(true).open(&beside.0);
     let mut file = file.with_context(|| format!("could not write beside {rel}"))?;
-    if base.is_some() {
-        same_rights(&path, &file).with_context(|| format!("could not keep the rights of {rel}"))?;
+    match base {
+        Some(_) => same_rights(&path, &file),
+        #[cfg(unix)]
+        None => rights::give(&path, &file),
+        #[cfg(not(unix))]
+        None => Ok(()),
     }
+    .with_context(|| format!("could not keep the rights of {rel}"))?;
     file.write_all(new.as_bytes())
         .and_then(|()| file.sync_all())
         .with_context(|| format!("could not write {rel}"))?;
@@ -99,7 +162,13 @@ pub fn write_file(root: &Path, rel: &str, base: Option<&str>, text: &str) -> Res
         (Ok(_), _) => return Ok(Written::Changed(read_file(root, rel)?)),
         (Err(e), _) => return Err(e).with_context(|| format!("reading {rel}")),
     }
-    swap(&beside.0, &path, base.is_some()).with_context(|| format!("could not write {rel}"))?;
+    if let Err(e) = swap(&beside.0, &path, base.is_some()) {
+        if base.is_some() && !path.exists() {
+            // All that is left of it.
+            std::mem::forget(beside);
+        }
+        return Err(e).with_context(|| format!("could not write {rel}"));
+    }
     Ok(Written::Saved { version })
 }
 
@@ -141,6 +210,36 @@ fn same_rights(old: &Path, new: &fs::File) -> std::io::Result<()> {
     new.set_permissions(old.permissions())
 }
 
+/// The rights that files had when they were last opened: one that was deleted is saved again with
+/// them, so that a `.env` only its owner could read stays that.
+#[cfg(unix)]
+mod rights {
+    use std::collections::HashMap;
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);
+
+    pub fn remember(path: &Path) {
+        let Ok(meta) = fs::metadata(path) else { return };
+        let mut known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+        if known.len() >= 10_000 {
+            known.clear();
+        }
+        known.insert(path.to_owned(), meta.permissions().mode() & 0o777);
+    }
+
+    pub fn give(path: &Path, new: &File) -> std::io::Result<()> {
+        let known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+        match known.get(path) {
+            Some(mode) => new.set_permissions(Permissions::from_mode(*mode)),
+            None => Ok(()),
+        }
+    }
+}
+
 /// `ReplaceFileW` keeps them.
 #[cfg(windows)]
 fn same_rights(_: &Path, _: &fs::File) -> std::io::Result<()> {
@@ -155,25 +254,39 @@ fn swap(new: &Path, old: &Path, _: bool) -> std::io::Result<()> {
 /// The access rules, attributes and streams of the old file stay.
 #[cfg(windows)]
 fn swap(new: &Path, old: &Path, there: bool) -> std::io::Result<()> {
+    match there {
+        true => swap_by(new, old, replace),
+        false => fs::rename(new, old),
+    }
+}
+
+/// `replace` can fail with the old file moved away already (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`):
+/// then it goes back.
+#[cfg(windows)]
+fn swap_by(
+    new: &Path,
+    old: &Path,
+    replace: impl FnOnce(&Path, &Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let was = new.with_extension("old");
+    let done = replace(old, new, &was);
+    if done.is_err() && !old.exists() {
+        fs::rename(&was, old)?;
+    }
+    let _ = fs::remove_file(&was);
+    done
+}
+
+/// Put `new` in the place of `old`, which stays as `was`.
+#[cfg(windows)]
+fn replace(old: &Path, new: &Path, was: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    if !there {
-        return fs::rename(new, old);
-    }
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-    let (old, new) = (wide(old), wide(new));
+    let (old, new, was) = (wide(old), wide(new), wide(was));
     let none = std::ptr::null();
-    // SAFETY: both paths end in a zero and live until the call returns; the rest may be null.
-    let done = unsafe {
-        ReplaceFileW(
-            old.as_ptr(),
-            new.as_ptr(),
-            none,
-            0,
-            none.cast(),
-            none.cast(),
-        )
-    };
+    // SAFETY: the paths end in a zero and live until the call returns; the rest may be null.
+    let done = unsafe { ReplaceFileW(old.as_ptr(), new.as_ptr(), was.as_ptr(), 0, none, none) };
     match done {
         0 => Err(std::io::Error::last_os_error()),
         _ => Ok(()),
@@ -261,6 +374,86 @@ mod tests {
         let there = write_file(&d, "a.txt", None, "other\n").unwrap();
         assert!(matches!(there, Written::Changed(_)));
         assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"mine\n");
+    }
+
+    /// However far the system got before it failed, the old file is there afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_that_fails_leaves_the_old_file() {
+        let d = folder("write");
+        let (old, new) = (d.join("a.txt"), d.join(".a.txt.0.tmp"));
+        let failed = || Err(std::io::Error::from_raw_os_error(1177));
+        let moved = |old: &Path, _: &Path, was: &Path| {
+            fs::rename(old, was).unwrap();
+            failed()
+        };
+        for moves in [false, true] {
+            fs::write(&new, "new").unwrap();
+            let done = match moves {
+                true => swap_by(&new, &old, moved),
+                false => swap_by(&new, &old, |_, _, _| failed()),
+            };
+            assert_eq!(done.unwrap_err().raw_os_error(), Some(1177));
+            assert_eq!(fs::read(&old).unwrap(), b"one\r\ntwo\r\n");
+            assert_eq!(fs::read(&new).unwrap(), b"new");
+            assert_eq!(left(&d), [".a.txt.0.tmp", ".git", "a.txt", "sub"]);
+        }
+        // It cannot be put back: neither is thrown away.
+        let gone = |old: &Path, _: &Path, _: &Path| {
+            fs::remove_file(old).unwrap();
+            failed()
+        };
+        assert!(swap_by(&new, &old, gone).is_err());
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+    }
+
+    #[test]
+    fn what_a_crash_left_goes_when_the_file_is_opened() {
+        let d = folder("write");
+        let id = "0123456789abcdef0123456789abcdef";
+        let put = |name: String, old: bool| {
+            let file = fs::File::create(d.join(name)).unwrap();
+            let ago = Duration::from_secs(if old { 3600 } else { 0 });
+            file.set_modified(std::time::SystemTime::now() - ago)
+                .unwrap();
+        };
+        put(format!(".a.txt.{id}.tmp"), true);
+        put(format!(".a.txt.{id}.old"), true);
+        // Its file is gone, it is not one of these, or it may be in use.
+        let stay = [
+            format!(".a.txt.{}.tmp", id.replace('0', "f")),
+            format!(".gone.{id}.old"),
+            ".a.txt.1.tmp".to_owned(),
+            format!("a.txt.{id}.tmp"),
+        ];
+        for (n, name) in stay.iter().enumerate() {
+            put(name.clone(), n > 0);
+        }
+        opened(&d, "a.txt");
+        let mut want: Vec<&str> = stay.iter().map(|s| &**s).collect();
+        want.extend([".git", "a.txt", "sub"]);
+        want.sort();
+        assert_eq!(left(&d), want);
+        // The one that was in use is looked at again.
+        put(stay[0].clone(), true);
+        opened(&d, "a.txt");
+        assert!(!d.join(&stay[0]).exists() && d.join(&stay[1]).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_file_is_saved_again_with_its_rights() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = folder("write");
+        let env = d.join(".env");
+        fs::write(&env, "A=1\n").unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
+        opened(&d, ".env");
+        fs::remove_file(&env).unwrap();
+        let made = write_file(&d, ".env", None, "A=2\n").unwrap();
+        assert!(matches!(made, Written::Saved { .. }));
+        let mode = fs::metadata(&env).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     /// Of two saves of the same version, exactly one is taken.

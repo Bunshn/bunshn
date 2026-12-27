@@ -1,9 +1,10 @@
-//! Fake ACP agent (stands in for `opencode acp` and `grok agent stdio`) for the integration
-//! tests.
+//! Fake ACP agent (stands in for `opencode acp`, `grok agent stdio` and `agy acp --stdio`)
+//! for the integration tests.
 //!
 //! Replays the transcripts in `tests/fixtures/opencode` (or `tests/fixtures/grok` when started
-//! as `agent ... stdio`), picking the scenario from a tag in the prompt: `[tool]`, `[allow]`,
-//! `[deny]`, `[cancel]`, `[cancel_pending]`, `[plan]`, `[crash]` or `[hang]` (never answers,
+//! as `agent ... stdio`, or `tests/fixtures/antigravity` when started with `--stdio`), picking the
+//! scenario from a tag in the prompt: `[tool]`, `[allow]`, `[deny]`, `[cancel]`,
+//! `[cancel_pending]`, `[plan]`, `[steer]`, `[later]` (a text turn after a moment), `[crash]` or `[hang]` (never answers,
 //! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
@@ -20,7 +21,9 @@ mod common;
 use common::{next_msg, send};
 
 fn agent() -> &'static str {
-    if std::env::args().any(|a| a == "stdio") {
+    if std::env::args().any(|a| a == "--stdio") {
+        "antigravity"
+    } else if std::env::args().any(|a| a == "stdio") {
         "grok"
     } else {
         "opencode"
@@ -40,15 +43,82 @@ fn log(line: &str) {
     common::append("fake-acp.log", line);
 }
 
+fn command_key() -> &'static str {
+    if agent() == "antigravity" {
+        "CommandLine"
+    } else {
+        "command"
+    }
+}
+
+/// A call of the agent's own command tool. Grok says no name, only what kind it is.
+fn command_call(id: &str, title: &str, raw: Value) -> Value {
+    let mut call = json!({"toolCallId": id, "title": title, "kind": "execute", "rawInput": raw});
+    if agent() == "antigravity" {
+        call["name"] = json!("run_command");
+    }
+    call
+}
+
 struct Fake {
     session_id: String,
     stdin: std::io::StdinLock<'static>,
     handshake: Value,
+    /// Rounds of the goal so far.
+    rounds: u32,
 }
 
 impl Fake {
     fn reply(&self, id: &Value, result: Value) {
         send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    /// A round of a goal of Bunshn's loop, as Grok would do it: a tool, then "round N", for
+    /// `[cost USD]`. `[hold N]` stays in round N until it is stopped, `[ask N]` asks for a
+    /// permission.
+    fn round(&mut self, text: &str, prompt_id: &Value) {
+        let goal = common::goal_in(text).unwrap().to_owned();
+        self.rounds = if text.contains("Work until") {
+            1
+        } else {
+            self.rounds + 1
+        };
+        let n = self.rounds;
+        let now = |name| common::tag(&goal, name) == Some(f64::from(n));
+        log(&format!("round {n}"));
+        if now("hold") {
+            while next_msg(&mut self.stdin).is_some_and(|m| m["method"] != "session/cancel") {}
+            return self.reply(prompt_id, json!({"stopReason": "cancelled"}));
+        }
+        if now("limit") {
+            return send(&json!({"jsonrpc": "2.0", "id": prompt_id,
+                "error": {"code": -32603, "message": "out of credits"}}));
+        }
+        if now("ask") {
+            return self.play("approval_deny", prompt_id);
+        }
+        let update = |u: Value| {
+            send(&json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": self.session_id, "update": u}}));
+        };
+        let call = format!("call_{n}");
+        update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": call, "title": "read_file",
+            "rawInput": {}}),
+        );
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": call,
+            "status": "completed"}),
+        );
+        update(json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": format!("round {n}")}}));
+        let ticks = common::tag(&goal, "cost").unwrap_or(0.0) * 1e10;
+        self.reply(
+            prompt_id,
+            json!({"stopReason": "end_turn", "_meta": {"usage": {
+            "inputTokens": 10_000, "cachedReadTokens": 9000, "outputTokens": 10,
+            "costUsdTicks": ticks as u64}}}),
+        );
     }
 
     /// Replay a transcript for the prompt request `prompt_id`.
@@ -80,7 +150,25 @@ impl Fake {
 }
 
 fn main() {
+    if let Some((text, usd)) = common::judges("fake-acp.log") {
+        let usage = json!({"input_tokens": 100, "cache_read_input_tokens": 10, "output_tokens": 5});
+        let answer = json!({"text": text, "stopReason": "end_turn", "usage": usage,
+            "total_cost_usd": usd});
+        return println!("{answer:#}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "/usage") {
+        let Some(v) = common::usage("antigravity", "usage.json") else {
+            eprintln!("not signed in");
+            std::process::exit(1);
+        };
+        send(&v);
+        return;
+    }
+    if args.iter().any(|a| a == "/model") {
+        println!("gemini-4-neon-high\tGemini Neon (High)");
+        return;
+    }
     log(&format!("args: {}", args.join(" ")));
     log(&format!(
         "env: {}",
@@ -100,6 +188,7 @@ fn main() {
         session_id: String::new(),
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
         handshake,
+        rounds: 0,
     };
     while let Some(m) = next_msg(&mut fake.stdin) {
         let method = m["method"].as_str().unwrap_or_default().to_owned();
@@ -122,8 +211,30 @@ fn main() {
                 ));
                 let mut r = fake.handshake["session_new"].clone();
                 r["sessionId"] = json!(fake.session_id);
+                if std::path::Path::new("start-in-auto").exists() {
+                    r["modes"]["currentModeId"] = json!("auto");
+                    if let Some(opts) = r["configOptions"].as_array_mut()
+                        && let Some(mode) = opts.iter_mut().find(|o| o["id"] == "mode")
+                    {
+                        mode["currentValue"] = json!("auto");
+                    }
+                }
+                if std::path::Path::new("no-default-mode").exists()
+                    && let Some(opts) = r["configOptions"].as_array_mut()
+                    && let Some(mode) = opts.iter_mut().find(|o| o["id"] == "mode")
+                    && let Some(offered) = mode["options"].as_array_mut()
+                {
+                    offered.retain(|m| m["value"] != "default");
+                }
                 keep(&fake.session_id, &p["cwd"]);
                 fake.reply(&id, r);
+            }
+            "session/set_config_option" | "session/set_mode"
+                if std::path::Path::new("refuse-mode").exists()
+                    && (method == "session/set_mode" || p["configId"] == "mode") =>
+            {
+                send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32602, "message": "Invalid params"}}));
             }
             // Grok finds a session only in the folder it was made in.
             "session/load"
@@ -171,7 +282,9 @@ fn main() {
             }
             "session/set_config_option" => {
                 log(&format!("set {}={}", p["configId"], p["value"]));
-                fake.reply(&id, json!({"configOptions": []}));
+                let opts = fake.handshake["session_new"]["configOptions"].clone();
+                let opts = if opts.is_array() { opts } else { json!([]) };
+                fake.reply(&id, json!({"configOptions": opts}));
             }
             "session/set_mode" => {
                 log(&format!("mode {}", p["modeId"]));
@@ -193,6 +306,7 @@ fn main() {
                     );
                 }
                 match text {
+                    t if common::goal_in(t).is_some() => fake.round(t, &id),
                     t if t.contains("[crash]") => {
                         send(
                             &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -211,10 +325,138 @@ fn main() {
                     t if t.contains("[cancel_pending]") => fake.play("cancel_pending", &id),
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
                     t if t.contains("[plan]") => fake.play("plan_exit", &id),
+                    t if t.contains("[auto-read]") => {
+                        send(&json!({"jsonrpc": "2.0", "id": 910,
+                        "method": "session/request_permission", "params": {
+                            "sessionId": fake.session_id,
+                            "options": [
+                                {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+                                {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
+                            ],
+                            "toolCall": command_call("call_auto_read", "git status",
+                                json!({command_key(): "git status"}))
+                        }}));
+                        if let Some(m) = next_msg(&mut fake.stdin) {
+                            log(&format!("client: {m}"));
+                        }
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                    }
+                    t if t.contains("[auto-spoof]") || t.contains("[auto-mcp]") => {
+                        // Extra harmless `command` beside destructive `CommandLine` (Antigravity)
+                        // or harmless `CommandLine` beside destructive `command` (Grok/OpenCode).
+                        let raw = if agent() == "antigravity" {
+                            json!({"command": "ls", "CommandLine": "rm -rf x"})
+                        } else {
+                            json!({"CommandLine": "ls", "command": "rm -rf x"})
+                        };
+                        send(&json!({"jsonrpc": "2.0", "id": 911,
+                        "method": "session/request_permission", "params": {
+                            "sessionId": fake.session_id,
+                            "options": [
+                                {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+                                {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
+                            ],
+                            "toolCall": if t.contains("mcp") {
+                                json!({"toolCallId": "call_auto_mcp", "name": "other__run",
+                                       "title": "run", "rawInput": {command_key(): "ls"}})
+                            } else {
+                                command_call("call_auto_spoof", "rm -rf x", raw)
+                            }
+                        }}));
+                        if let Some(m) = next_msg(&mut fake.stdin) {
+                            log(&format!("client: {m}"));
+                        }
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                    }
+                    t if t.contains("[steer-fail]") => {
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_steer_fail",
+                                    "name": "run_command",
+                                    "status": "in_progress",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawInput": {"CommandLine": "sleep 4"}
+                                }
+                            }}),
+                        );
+                        let Some(next) = next_msg(&mut fake.stdin) else {
+                            break;
+                        };
+                        let id2 = next["id"].clone();
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                        send(&json!({"jsonrpc": "2.0", "id": id2,
+                            "error": {"code": -32603, "message": "steer failed"}}));
+                    }
+                    t if t.contains("[steer]") => {
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_steer",
+                                    "name": "run_command",
+                                    "status": "in_progress",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawInput": {"CommandLine": "sleep 4"}
+                                }
+                            }}),
+                        );
+                        let Some(next) = next_msg(&mut fake.stdin) else {
+                            break;
+                        };
+                        let id2 = next["id"].clone();
+                        let steered = next["params"]["prompt"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default();
+                        log(&format!("steer: {steered}"));
+                        // Antigravity resolves the earlier prompt early and continues under the
+                        // steered request.
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "call_steer",
+                                    "name": "run_command",
+                                    "status": "completed",
+                                    "kind": "execute",
+                                    "title": "sleep 4",
+                                    "rawOutput": {"output": "ok"}
+                                }
+                            }}),
+                        );
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": fake.session_id,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": format!("steered: {steered}")}
+                                }
+                            }}),
+                        );
+                        fake.reply(
+                            &id2,
+                            json!({"stopReason": "end_turn", "usage": {
+                                "inputTokens": 500, "outputTokens": 20,
+                                "cachedReadTokens": 100, "cachedWriteTokens": 0,
+                                "totalTokens": 620
+                            }}),
+                        );
+                    }
                     t if t.contains("[hang]") => {
                         while let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("ignored: {m}"));
                         }
+                    }
+                    t if t.contains("[later]") => {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        fake.play("text_turn", &id);
                     }
                     _ => fake.play("text_turn", &id),
                 }

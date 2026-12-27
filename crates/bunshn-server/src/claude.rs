@@ -9,8 +9,9 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, PlanEntry, PlanStatus,
-    ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, PermissionMode, PlanEntry,
+    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer,
+    TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -91,6 +92,14 @@ struct SessionState {
     limit: Option<(String, Option<i64>)>,
     /// Claude waits for that reset itself, in the open turn.
     waits: bool,
+    /// The turn works on this goal, whose check has not said yet how it ends.
+    goal: Option<crate::goal::GoalRun>,
+    /// Bunshn ends that turn, not the user.
+    stopping: bool,
+    /// Claude itself ended the rounds at the number it was given.
+    at_rounds: bool,
+    /// A goal that the session may still hold is being cleared; this prompt waits for it.
+    clearing: Option<Value>,
 }
 
 impl SessionState {
@@ -103,6 +112,10 @@ impl SessionState {
         self.compacted = None;
         self.limit = None;
         self.waits = false;
+        self.goal = None;
+        self.stopping = false;
+        self.at_rounds = false;
+        self.clearing = None;
     }
 
     /// Whether the open turn has its reply and only waits for background agents.
@@ -147,6 +160,10 @@ struct Session {
     cwd: String,
     /// Started with `--resume`.
     resumed: bool,
+    /// Started for a goal, with what is left of its cap: good for no other prompt.
+    goal: bool,
+    /// Started to suggest the next prompt after a reply.
+    suggests: bool,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
@@ -185,6 +202,8 @@ struct ThreadState {
 struct Inner {
     store: Arc<Mutex<Store>>,
     bin: OsString,
+    /// Claude's own folder, with the files of its sessions.
+    home: std::path::PathBuf,
     threads: Mutex<HashMap<ThreadId, ThreadState>>,
     approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
     next_generation: std::sync::atomic::AtomicU64,
@@ -199,8 +218,15 @@ pub fn mcp_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::Pat
 pub struct ClaudeAdapter(Arc<Inner>);
 
 impl ClaudeAdapter {
-    pub fn new(store: Arc<Mutex<Store>>, bin: Option<OsString>) -> Self {
+    pub fn new(
+        store: Arc<Mutex<Store>>,
+        bin: Option<OsString>,
+        home: Option<std::path::PathBuf>,
+    ) -> Self {
+        let set = || std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
         Self(Arc::new(Inner {
+            home: (home.or_else(|| set().map(Into::into)))
+                .unwrap_or_else(|| crate::shared::home().join(".claude")),
             store,
             bin: bin.unwrap_or_else(resolve_bin),
             threads: Mutex::default(),
@@ -287,6 +313,20 @@ impl ClaudeAdapter {
             cmd.arg("--settings").arg(settings.to_string());
         }
         cmd.arg("--allowedTools").arg(allowed.join(","));
+        // Only the user gives a thread a goal.
+        cmd.args(["--disallowedTools", "SetGoal"]);
+        if let Some(goal) = &ctx.goal {
+            // Claude's own stops, should Bunshn miss a round or a cost: it counts what this process
+            // spends, and allows one round more than the number.
+            cmd.arg("--max-budget-usd")
+                .arg(format!("{:.4}", goal.usd.max(0.0001)));
+            let blocks = goal.rounds.saturating_sub(1).max(1);
+            cmd.env("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", blocks.to_string());
+        }
+        let suggests = self.wants_suggestions(ctx);
+        if suggests {
+            cmd.arg("--prompt-suggestions");
+        }
         match &ctx.session_id {
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
@@ -327,6 +367,8 @@ impl ClaudeAdapter {
             memory,
             cwd: ctx.cwd.clone(),
             resumed: ctx.session_id.is_some(),
+            goal: ctx.goal.is_some(),
+            suggests,
             stdin: tx,
             tree: crate::job::contain(&child),
             stderr_tail: Arc::default(),
@@ -452,6 +494,7 @@ impl ClaudeAdapter {
         {
             let text = st.prompt.take().unwrap_or_default();
             let asked = std::mem::take(&mut st.asked);
+            let goal = st.goal.take();
             drop(st);
             eprintln!("claude: resume failed; starting a new session");
             let ctx = {
@@ -465,6 +508,11 @@ impl ClaudeAdapter {
                 Ok(ctx) => ThreadCtx { asked, ..ctx },
                 Err(e) => return fail_turn(&self.0.store, &s.thread_id, turn_id, e.message),
             };
+            // The conversation cannot go along with `/goal`, which would take it for the goal.
+            if goal.is_some() {
+                let why = crate::goal::NO_TALK.to_owned();
+                return fail_turn(&self.0.store, &s.thread_id, turn_id, why);
+            }
             let again = |on: Option<bool>| {
                 let mut threads = lock(&self.0.threads);
                 let t = threads.entry(s.thread_id.clone()).or_default();
@@ -584,6 +632,15 @@ impl ClaudeAdapter {
         }
     }
 
+    /// What runs in the background of the thread, and would end with its Claude.
+    pub fn background(&self, thread_id: &ThreadId) -> Vec<String> {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .map(|s| s.state().background.clone())
+            .unwrap_or_default()
+    }
+
     /// Whether something runs in the background of the thread, which Claude replies to later.
     pub fn has_background(&self, thread_id: &ThreadId) -> bool {
         lock(&self.0.threads)
@@ -681,6 +738,81 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Claude's check says that the goal is not met yet. The line's own field says so; the reason
+    /// stands behind `Stop hook feedback:` and the goal.
+    fn round_over(&self, s: &Arc<Session>, v: &Value) {
+        let thread_id = &s.thread_id;
+        let Some(goal) = s.state().goal.clone() else {
+            // Not one of Bunshn's, so nothing would stop it.
+            let mut store = lock(&self.0.store);
+            let _ = store.arm_goal(thread_id, true);
+            let _ = store.note(thread_id, crate::goal::FOREIGN.to_owned());
+            drop(store);
+            return self.stop(s);
+        };
+        let said = tool_result_text(&v["message"]["content"]);
+        let said = said.trim_start_matches("Stop hook feedback:").trim();
+        let reason = said
+            .strip_prefix(&format!("[{}]:", goal.text))
+            .unwrap_or(said)
+            .trim();
+        if !lock(&self.0.store).goal_next(thread_id, reason) {
+            return self.stop(s);
+        }
+        self.goal_cost(s);
+    }
+
+    /// Ask what the goal's turn has cost so far, and stop it at the cap.
+    fn goal_cost(&self, s: &Arc<Session>) {
+        let (tx, answer) = oneshot::channel();
+        let id = format!("{USAGE}{}", uuid::Uuid::new_v4());
+        s.state().asks.insert(id.clone(), tx);
+        s.send(json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "get_usage"}}));
+        let (this, s) = (self.clone(), s.clone());
+        tokio::spawn(async move {
+            let answer = tokio::time::timeout(ASK_TIMEOUT, answer).await;
+            // Unknown: the cap Claude was started with still holds, and its tokens count as long
+            // as no cost is known.
+            let usd = match answer {
+                Ok(Ok(r)) => r["response"]["session"]["total_cost_usd"].as_f64(),
+                _ => None,
+            };
+            let usd = usd.unwrap_or(0.0);
+            if s.state().goal.is_none() {
+                return;
+            }
+            if !lock(&this.0.store).goal_cost(&s.thread_id, usd) {
+                this.stop(&s);
+            }
+        });
+    }
+
+    /// End the turn of `s`, which works on a goal.
+    fn stop(&self, s: &Session) {
+        s.state().stopping = true;
+        let (this, id) = (self.clone(), s.thread_id.clone());
+        tokio::spawn(async move {
+            if let Err(e) = this.interrupt(&id).await {
+                eprintln!("claude: {}", e.message);
+            }
+        });
+    }
+
+    /// The goal's turn is about to end with this result: how the goal ended.
+    fn goal_over(&self, s: &Session, st: &mut SessionState, v: &Value, ok: bool) {
+        let Some(goal) = st.goal.take() else { return };
+        let how = if v["subtype"] == "error_max_budget_usd" || st.at_rounds {
+            GoalStatus::Capped
+        } else if ok {
+            let session = v["session_id"].as_str().unwrap_or_default();
+            verdict(&self.0.home, session, &goal.text)
+        } else {
+            return;
+        };
+        lock(&self.0.store).goal_ends(&s.thread_id, how);
+    }
+
     fn handle_line(&self, s: &Arc<Session>, v: &Value) {
         let thread_id = &s.thread_id;
         // Output of the model's own subagents is shown through their Task tool call only.
@@ -691,6 +823,14 @@ impl ClaudeAdapter {
             if tools.any(|b| b["name"].as_str().is_none_or(crate::lookup::is_web)) {
                 lock(&self.0.store).web_below(thread_id);
             }
+        }
+        if s.state().clearing.is_some()
+            && matches!(
+                v["type"].as_str(),
+                Some("stream_event" | "assistant" | "user")
+            )
+        {
+            return;
         }
         if v["type"] == "user"
             && let Some((id, last)) = timer(&v["tool_use_result"])
@@ -723,6 +863,7 @@ impl ClaudeAdapter {
                     let _ = tx.send(r.clone());
                 }
             }
+            Some("system") if v["key"] == "stop-hook-block-cap" => s.state().at_rounds = true,
             Some("system") if v["subtype"] == "compact_boundary" => {
                 let left = v["compact_metadata"]["post_tokens"].as_u64();
                 s.state().compacted = Some(left);
@@ -804,6 +945,15 @@ impl ClaudeAdapter {
                             self.emit(thread_id, None, vec![over]);
                         }
                     }
+                    // One model call of the goal's round.
+                    Some("message_delta") if s.state().goal.is_some() => {
+                        let n = |k: &str| ev["usage"][k].as_u64().unwrap_or(0);
+                        let used = n("input_tokens")
+                            + n("cache_creation_input_tokens")
+                            + n("cache_read_input_tokens")
+                            + n("output_tokens");
+                        lock(&self.0.store).goal_progress(thread_id, used, false);
+                    }
                     // An empty delta still opens the "Thinking…" row when the summary is omitted.
                     Some("content_block_start") if ev["content_block"]["type"] == "thinking" => {
                         let message_id = v["api_message_id"]
@@ -856,6 +1006,12 @@ impl ClaudeAdapter {
             }
             // Not the model's words but Claude's, for a limit that the thread's card tells of.
             Some("assistant") if v["error"].is_string() && s.state().limit.is_some() => {}
+            // "Goal set: …": the prompt says so.
+            Some("assistant")
+                if v["message"]["model"] == "<synthetic>"
+                    && s.state().goal.is_some()
+                    && tool_result_text(&v["message"]["content"]).starts_with("Goal set:") => {}
+            Some("user") if !nested && v["goal_not_met"] == true => self.round_over(s, v),
             Some("assistant") if !nested => {
                 let message_id = v["message"]["id"].as_str().map(str::to_owned);
                 let mut events = Vec::new();
@@ -874,6 +1030,9 @@ impl ClaudeAdapter {
                             }
                         }
                         Some("tool_use") => {
+                            if s.state().goal.is_some() {
+                                lock(&self.0.store).goal_progress(thread_id, 0, true);
+                            }
                             events.push(Event::ToolCallStarted {
                                 thread_id: thread_id.clone(),
                                 call_id: block["id"].as_str().unwrap_or_default().to_owned(),
@@ -950,6 +1109,11 @@ impl ClaudeAdapter {
                 }
             }
             Some("result") => self.handle_result(s, v),
+            // Too late once the next turn began.
+            Some("prompt_suggestion") if s.state().turn.is_none() => {
+                let text = v["suggestion"].as_str().unwrap_or_default();
+                lock(&self.0.store).suggest(thread_id, text);
+            }
             _ => {}
         }
     }
@@ -969,7 +1133,8 @@ impl ClaudeAdapter {
             .get(&s.thread_id)
             .is_some_and(|t| t.always.contains(&always_key(&tool_name, &input)));
         // A question always waits for the user, even if its tool was once allowed for good.
-        let free = bunshn_client::words::own_tool(&tool_name).is_some_and(crate::mcp::is_free_tool);
+        let shared = lock(&self.0.store).shared_servers();
+        let free = crate::mcp::own_call(&tool_name, &shared).is_some_and(crate::mcp::is_free_tool);
         if (always || free) && tool_name != ASK_USER {
             s.send(allow_response(&request_id, &input));
             return;
@@ -1098,6 +1263,17 @@ impl ClaudeAdapter {
             s.kill();
             return;
         }
+        if let Some(prompt) = st.clearing.take() {
+            if let Err(e) = lock(&self.0.store).arm_goal(&s.thread_id, false) {
+                eprintln!("claude: {}", e.message);
+            }
+            st.cost_base = v["total_cost_usd"].as_f64().unwrap_or(st.cost_base);
+            if st.interrupting {
+                return self.end_turn(s, st, Some("interrupted".to_owned()));
+            }
+            s.send(prompt);
+            return;
+        }
         // The reply to a prompt behind this one is still to come.
         st.replying = st.behind;
         st.woke = None;
@@ -1151,7 +1327,10 @@ impl ClaudeAdapter {
         if st.behind {
             return;
         }
-        let ok = v["subtype"] == "success" && !v["is_error"].as_bool().unwrap_or(false);
+        // Claude calls it a success too when a goal's round is interrupted.
+        let ok = v["subtype"] == "success"
+            && !v["is_error"].as_bool().unwrap_or(false)
+            && !(st.goal.is_some() && st.interrupting);
         // Why it did not compact, such as too little to sum up, stands in the result alone.
         if ok
             && compact
@@ -1177,6 +1356,7 @@ impl ClaudeAdapter {
             });
             return;
         }
+        self.goal_over(s, &mut st, v, ok);
         // The turn goes on with its agents, unless a prompt waits for it to end.
         if ok && st.agents && !(st.only_waits() && lock(&self.0.store).has_queued(&s.thread_id)) {
             return;
@@ -1195,7 +1375,27 @@ impl ClaudeAdapter {
                     .to_owned(),
             )
         };
+        let capped = v["subtype"] == "error_max_budget_usd";
+        let error = error.filter(|_| !(s.goal && (capped || st.stopping)));
+        // Claude still holds the goal, and would go on with one that is not met by itself. What
+        // ran before the goal was named as it began; what it started since is named in the chat.
+        let ends = s.goal && {
+            let mut store = lock(&self.0.store);
+            let armed = store.goal_armed(&s.thread_id);
+            if armed {
+                store.goal_takes(&s.thread_id, st.background.clone());
+            }
+            armed
+        };
         self.end_turn(s, st, error);
+        if ends {
+            s.kill();
+        }
+    }
+
+    /// A goal goes on by itself: there is nothing to suggest.
+    fn wants_suggestions(&self, ctx: &ThreadCtx) -> bool {
+        ctx.goal.is_none() && lock(&self.0.store).wants_suggestion(&ctx.thread)
     }
 
     /// Start a process for `ctx` and send it the turn.
@@ -1211,7 +1411,7 @@ impl ClaudeAdapter {
                 if let Some(before) = before {
                     before.kill();
                 }
-                begin(&s, ctx, turn_id, text);
+                begin(&self.0.store, &s, ctx, turn_id, text);
             }
             Err(e) => fail_turn(
                 &self.0.store,
@@ -1332,7 +1532,10 @@ impl ClaudeAdapter {
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
-        let text = crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await;
+        let text = match ctx.goal {
+            Some(_) => text,
+            None => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
+        };
         let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
@@ -1350,9 +1553,14 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.folders == ctx.extra_folders()
                     // A new process would end what runs in the background: the switch can wait.
                     && (s.memory == memory || self.works_on(&thread_id, &s))
-                    && s.cwd == ctx.cwd =>
+                    && s.cwd == ctx.cwd
+                    // Not worth what it runs in the background, which would end with it.
+                    && (s.suggests == self.wants_suggestions(&ctx)
+                        || !s.state().background.is_empty())
+                    && !s.goal
+                    && ctx.goal.is_none() =>
             {
-                begin(&s, &ctx, turn_id, text);
+                begin(&self.0.store, &s, &ctx, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {
@@ -1514,16 +1722,91 @@ impl ProviderAdapter for ClaudeAdapter {
 
 /// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
 /// says what became of it (`command_lifecycle`).
-fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
-    let message = user_message(ctx, &turn_id.0, &text);
+fn begin(store: &Mutex<Store>, s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
+    let mut message = user_message(ctx, &turn_id.0, &text);
+    let armed = {
+        let store = lock(store);
+        let id = &ctx.thread.id;
+        match ctx.goal {
+            // Before Claude has it. A new one takes the place of an old one.
+            Some(_) => {
+                if let Err(e) = store.arm_goal(id, true) {
+                    eprintln!("claude: {}", e.message);
+                }
+                false
+            }
+            None => store.goal_armed(id),
+        }
+    };
     {
         let mut st = s.state();
         st.open(turn_id);
         st.replying = true;
         st.prompt = Some(text);
         st.asked = ctx.asked.clone();
+        st.goal = ctx.goal.clone();
+        if armed {
+            // Free, and answered at once. The prompt follows on its result.
+            let clear = user_message(ctx, &uuid::Uuid::new_v4().to_string(), "/goal clear");
+            st.clearing = Some(std::mem::replace(&mut message, clear));
+        }
     }
     s.send(message);
+}
+
+/// How Claude's check judged `goal` last: only its session file says it. A small wait, since the
+/// file is written while the result is on its way.
+fn verdict(home: &std::path::Path, session: &str, goal: &str) -> GoalStatus {
+    // The name comes from the harness and becomes a path.
+    if uuid::Uuid::parse_str(session).is_err() {
+        return GoalStatus::Ended;
+    }
+    let name = format!("{session}.jsonl");
+    let dirs = std::fs::read_dir(home.join("projects"));
+    let file = dirs
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|d| d.path().join(&name))
+        .find(|f| f.is_file());
+    let Some(file) = file else {
+        return GoalStatus::Ended;
+    };
+    for _ in 0..5 {
+        if let Some(how) = tail(&file).and_then(|t| judged(&t, goal)) {
+            return how;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    GoalStatus::Ended
+}
+
+/// The end of a file that can be very long.
+fn tail(file: &std::path::Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const END: u64 = 512 * 1024;
+    let mut f = std::fs::File::open(file).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(END))).ok()?;
+    let mut bytes = Vec::new();
+    f.take(END).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last `goal_status` about `goal` in a session file, if it says that the goal is over.
+fn judged(lines: &str, goal: &str) -> Option<GoalStatus> {
+    let status = |l: &str| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        let a = &v["attachment"];
+        (a["type"] == "goal_status" && a["condition"] == goal).then(|| a.clone())
+    };
+    let mut last = lines.lines().rev().filter(|l| l.contains("goal_status"));
+    let last = last.find_map(status)?;
+    match (&last["met"], &last["failed"]) {
+        (Value::Bool(true), _) => Some(GoalStatus::Met),
+        (_, Value::Bool(true)) => Some(GoalStatus::Unmet),
+        _ => None,
+    }
 }
 
 /// `text` as Claude reads it from its input, named `uuid`.
@@ -1740,6 +2023,24 @@ mod tests {
         let out = with_answers(&input, &[vec!["a".into()], vec!["x".into(), "y".into()]]);
         assert_eq!(out["answers"], json!({"Which?": "a", "Features?": "x, y"}));
         assert_eq!(out["questions"], input["questions"]);
+    }
+
+    #[test]
+    fn how_claude_judged_a_goal() {
+        let lines = include_str!("../tests/fixtures/claude/goal_status.jsonl");
+        let numbers = "the assistant has said the numbers one to three, one number per reply";
+        assert_eq!(judged(lines, numbers), Some(GoalStatus::Met));
+        let sums = "it is proven that 2+2=5 in ordinary arithmetic";
+        assert_eq!(judged(lines, sums), Some(GoalStatus::Unmet));
+        // Not yet, and another goal's verdict.
+        let early: String = lines.lines().take(3).map(|l| format!("{l}\n")).collect();
+        assert_eq!(judged(&early, numbers), None);
+        assert_eq!(judged(lines, "something else"), None);
+        // The end of a file can begin in the middle of a line.
+        assert_eq!(judged(&lines[40..], sums), Some(GoalStatus::Unmet));
+        // A name that is no session leads nowhere.
+        let home = std::path::Path::new("no-such-folder");
+        assert_eq!(verdict(home, "../secret", sums), GoalStatus::Ended);
     }
 
     #[test]

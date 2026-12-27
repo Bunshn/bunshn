@@ -66,7 +66,7 @@ jobs:
       - run: pwsh -File scripts/release-build.ps1
       - name: Package
         run: |
-          cp target/release/bunshn-server target/release/bunshn-desktop "$DIR"
+          cp target/release/bunshn-{server,desktop,updater} "$DIR"
           sh packaging/macos/package.sh "$DIR" "$VERSION"
       - name: Start the app
         timeout-minutes: 10
@@ -87,3 +87,43 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  # Two versions, and the first one updates itself to the second. With a key made here, which ends
+  # with this Mac: the release's key is in an environment that this workflow does not name.
+  update:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      OLD: 0.0.1-dev.5
+      NEW: 0.0.1-dev.6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Throwaway key
+        run: node packaging/release/sign.mjs new-key "$RUNNER_TEMP/key.pem" > crates/bunshn-update/update-keys.txt
+      - run: pwsh -File scripts/release-notices.ps1 -Out "$RUNNER_TEMP/notices"
+      - name: Build both versions
+        run: |
+          was=0.0.0-dev
+          for v in "$OLD" "$NEW"; do
+            perl -pi -e "s/^version = \"\Q$was\E\"/version = \"$v\"/" Cargo.toml
+            grep -qx "version = \"$v\"" Cargo.toml
+            cargo update --workspace
+            pwsh -File scripts/release-build.ps1
+            dir=bunshn-$v-macos-aarch64
+            cp -R "$RUNNER_TEMP/notices" "$dir"
+            cp target/release/bunshn-{server,desktop,updater} "$dir"
+            sh packaging/macos/package.sh "$dir" "$v"
+            was=$v
+          done
+      - run: cargo build -p bunshn-client --example ask_update --features smol
+      - name: Update
+        timeout-minutes: 20
+        run: >
+          bash packaging/macos/update-test.sh "bunshn-$OLD-macos-aarch64.zip" "bunshn-$NEW-macos-aarch64.zip"
+          "$RUNNER_TEMP/key.pem" target/debug/examples/ask_update "$RUNNER_TEMP/update"

@@ -37,7 +37,7 @@ pub enum Page {
     Memory,
     Providers,
     Tools,
-    Dictation,
+    Voice,
     Notifications,
     Keybindings,
     Environments,
@@ -53,7 +53,7 @@ impl Page {
         Page::Memory,
         Page::Providers,
         Page::Tools,
-        Page::Dictation,
+        Page::Voice,
         Page::Notifications,
         Page::Keybindings,
         Page::Environments,
@@ -69,7 +69,7 @@ impl Page {
             Page::Memory => "Memory",
             Page::Providers => "Providers",
             Page::Tools => "Tools",
-            Page::Dictation => "Dictation",
+            Page::Voice => "Voice",
             Page::Notifications => "Notifications",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
@@ -86,7 +86,7 @@ impl Page {
             Page::Memory => "notebook-pen",
             Page::Providers => "plug",
             Page::Tools => "wrench",
-            Page::Dictation => "mic",
+            Page::Voice => "mic",
             Page::Notifications => "bell",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
@@ -138,6 +138,8 @@ pub struct PrefSelects {
     forges: Vec<bunshn_protocol::Forge>,
     /// Asked since the Git page was last opened.
     git_asked: bool,
+    /// The same of the Providers page.
+    pub(crate) suggests_asked: bool,
     /// The computer the Git page is about.
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
@@ -399,6 +401,7 @@ impl PrefSelects {
             git: None,
             forges: Vec::new(),
             git_asked: false,
+            suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
             memory: crate::memory::MemoryPage::new(window, cx),
@@ -500,10 +503,13 @@ impl BunshnApp {
         self.view = crate::View::Settings;
         self.page = page;
         self.prefs.git_asked = false;
+        self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         self.prefs.memory.asked = false;
-        if page == Page::Environments {
-            self.look_at_servers(cx);
+        match page {
+            Page::Environments => self.look_at_servers(cx),
+            Page::Voice => self.voice_look(cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -559,8 +565,11 @@ impl BunshnApp {
                     app.page = p;
                     app.prefs.git_asked = false;
                     app.prefs.memory.asked = false;
-                    if p == Page::Environments {
-                        app.look_at_servers(cx);
+                    app.prefs.suggests_asked = false;
+                    match p {
+                        Page::Environments => app.look_at_servers(cx),
+                        Page::Voice => app.voice_look(cx),
+                        _ => {}
                     }
                     cx.notify();
                 }))
@@ -621,7 +630,7 @@ impl BunshnApp {
             Page::Memory => self.page_memory(&pal, window, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
-            Page::Dictation => self.page_dictation(&pal, cx),
+            Page::Voice => self.page_voice(&pal, cx),
             Page::Notifications => self.page_notifications(&pal, cx),
             Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
@@ -701,7 +710,24 @@ impl BunshnApp {
             }))
     }
 
-    fn page_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn page_voice(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let part = |title: &'static str| {
+            div()
+                .mt(px(22.))
+                .mb(px(8.))
+                .text_size(px(theme::text::MD))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title)
+        };
+        div()
+            .child(part("Read aloud"))
+            .child(card(pal, self.aloud_rows(pal, cx)))
+            .child(part("Dictation"))
+            .child(self.card_dictation(pal, cx))
+            .into_any_element()
+    }
+
+    fn card_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.settings.dictation;
         let rewrites = d.mode.instruction(&d.custom).is_some();
         let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
@@ -756,7 +782,7 @@ impl BunshnApp {
                 self.render_settings_pick(PickTarget::Dictation, 300., cx),
             ));
         }
-        div().mt(px(22.)).child(card(pal, rows)).into_any_element()
+        card(pal, rows)
     }
 
     fn page_environments(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1364,9 +1390,19 @@ impl BunshnApp {
             let what = "Threads that a usage limit stopped, when it resets within a day";
             rows.push(row(pal, &title, (i == 0).then_some(what), switch));
         }
+        let goals = self.goal_defaults(pal).into_iter().enumerate();
+        let goals: Vec<_> = goals
+            .map(|(i, (title, fields))| {
+                let what = "Whichever comes first. Tokens count where the harness gives no price";
+                row(pal, &title, (i == 0).then_some(what), fields)
+            })
+            .collect();
         div()
             .mt(px(22.))
             .child(card(pal, rows))
+            .when(!goals.is_empty(), |d| {
+                d.child(heading("Goals", pal)).child(card(pal, goals))
+            })
             .child(heading("Updates", pal))
             .child(card(pal, self.update_rows(pal, cx)))
             .into_any_element()
@@ -1822,6 +1858,9 @@ impl BunshnApp {
     }
 
     fn page_providers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if !self.prefs.suggests_asked {
+            self.fetch_suggests(cx);
+        }
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
             let p = h.provider;
@@ -1869,51 +1908,72 @@ impl BunshnApp {
                     cx.notify();
                 }));
             let model = self.render_settings_pick(PickTarget::Default(p), 240., cx);
+            // Below the harness, where its name begins.
+            let suggests = match p == crate::suggest::HARNESS {
+                true => self.suggest_switches(cx),
+                false => Vec::new(),
+            };
+            let suggests = suggests
+                .into_iter()
+                .enumerate()
+                .map(|(i, (title, switch))| {
+                    let what = "One more request after each reply, from your plan";
+                    let row = div()
+                        .ml(px(32.))
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .child(row(pal, &title, (i == 0).then_some(what), switch));
+                    div().ml_4().child(row)
+                });
             rows.push(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .min_h(px(56.))
-                    .px(px(16.))
-                    .py(px(8.))
                     .child(
                         div()
-                            .flex_none()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(pal.accent)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(
-                                icon(crate::providers::glyph(p))
-                                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                    .text_color(pal.muted_fg),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .gap_4()
+                            .min_h(px(56.))
+                            .px(px(16.))
+                            .py(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(crate::theme::text::MD))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(h.name),
+                                    .flex_none()
+                                    .size(px(32.))
+                                    .rounded(px(8.))
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon(crate::providers::glyph(p))
+                                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                                            .text_color(pal.muted_fg),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(crate::theme::text::SM))
-                                    .text_color(pal.muted_fg)
-                                    .child(status),
-                            ),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::text::MD))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(h.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::text::SM))
+                                            .text_color(pal.muted_fg)
+                                            .child(status),
+                                    ),
+                            )
+                            .child(div().flex().flex_col().items_end().child(model))
+                            .child(switch),
                     )
-                    .child(div().flex().flex_col().items_end().child(model))
-                    .child(switch)
+                    .children(suggests)
                     .into_any_element(),
             );
         }

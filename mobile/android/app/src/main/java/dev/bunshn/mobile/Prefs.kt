@@ -1,6 +1,7 @@
 package dev.bunshn.mobile
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,7 +74,7 @@ class Prefs(context: Context) {
     /** Multiplies the phone's own text size. */
     var textScale by Saved("textScale", 1f)
 
-    /** Read each finished reply aloud. Off at first: it makes the server download a 312 MB voice. */
+    /** Read each finished reply aloud. The computer needs a voice for it (`App.readAloud`). */
     var readAloud by Saved("readAloud", false)
 
     /** A chat opens with the mic, not the text box. */
@@ -92,6 +93,9 @@ class Prefs(context: Context) {
     /** What notifications were last measured for. */
     var noteSize by Saved("noteSize", "")
     var notifyFinished by Saved("notifyFinished", true)
+
+    /** The widget names the threads, not only how many there are. */
+    var widgetTitles by Saved("widgetTitles", true)
 
     /** The mic to record with when it is there: "auto", "phone", "wired" or "bluetooth". */
     var mic by Saved("mic", "auto")
@@ -136,6 +140,14 @@ private fun brand(palette: String, dark: Boolean): (String) -> Color {
 
 /** The colour of notifications, which are light or dark as Android is. */
 fun Prefs.accent(night: Boolean) = brand(palette, night)("primary").toArgb()
+
+/** The colours of what the app draws outside its window. */
+fun Prefs.paints(context: Context): (String) -> Int {
+    val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    val dark = theme == "dark" || theme != "light" && night == Configuration.UI_MODE_NIGHT_YES
+    val colours = brand(palette, dark)
+    return { colours(it).toArgb() }
+}
 
 @Composable
 fun paint(palette: String, dark: Boolean) = remember(palette, dark) { brand(palette, dark) }

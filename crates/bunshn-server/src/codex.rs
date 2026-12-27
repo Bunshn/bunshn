@@ -15,9 +15,9 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, ModelInfo, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Question, QuestionOption, Role, Thread, ThreadId, ThreadStatus,
-    ToolServer, ToolServerState, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, ModelInfo, PermissionMode,
+    PlanEntry, PlanStatus, ProtoError, Question, QuestionOption, Role, Thread, ThreadId,
+    ThreadStatus, ToolServer, ToolServerState, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -142,9 +142,26 @@ struct Run {
     compacting: bool,
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
     abandoned: HashSet<String>,
+    /// Turns given up before Codex named them.
+    unnamed: HashSet<TurnId>,
     /// Commands that went on when their turn ended, such as a development server.
     left: HashMap<String, String>,
+    /// The turn works on this goal. Codex begins a turn of its own for every round of it; to
+    /// Bunshn all of them are one.
+    goal: Option<Rounds>,
 }
+
+/// Codex at work on a goal of Bunshn's.
+struct Rounds {
+    run: crate::goal::GoalRun,
+    /// Codex's word for how the goal is.
+    status: String,
+    /// Between two rounds: Codex is about to begin the next one.
+    between: bool,
+}
+
+/// Codex begins the next round of a goal at once. Later than this it does not.
+const NEXT_ROUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `codexErrorInfo` of an error that is a usage limit.
 const LIMIT_REACHED: &str = "usageLimitExceeded";
@@ -414,6 +431,10 @@ impl CodexAdapter {
         let thread_id = ctx.thread.id.clone();
         let opened = async {
             let proc = self.ensure_proc().await?;
+            // Before Codex opens it: it goes on with a goal by itself then, without a cap.
+            if lock(&self.0.store).goal_armed(&thread_id) {
+                self.disarm(&proc, &ctx).await?;
+            }
             let id = self.open_thread(&proc, &ctx).await?;
             anyhow::Ok((proc, id))
         };
@@ -449,6 +470,11 @@ impl CodexAdapter {
             r.error = None;
             r.limited = false;
             r.compacting = is_compact(&text);
+            r.goal = ctx.goal.clone().map(|run| Rounds {
+                run,
+                status: "active".to_owned(),
+                between: false,
+            });
             r.interrupting = std::mem::take(&mut r.interrupt_requested);
             r.interrupting
         });
@@ -495,9 +521,12 @@ impl CodexAdapter {
                 let id = res["turn"]["id"].as_str().map(str::to_owned);
                 // An interrupt that came in before Codex named the turn is sent now.
                 let late = self.run(&thread_id, |r| {
-                    if r.turn.as_ref() != Some(&turn_id) {
-                        // Given up before Codex named it: drop what it still sends.
+                    if r.unnamed.remove(&turn_id) {
+                        // Drop what it still sends.
                         r.abandoned.extend(id.clone());
+                    }
+                    // Given up, or over already: a quick turn may end before this runs.
+                    if r.turn.as_ref() != Some(&turn_id) {
                         return false;
                     }
                     r.codex_turn = id.clone();
@@ -505,11 +534,228 @@ impl CodexAdapter {
                 });
                 if late && let Some(id) = id {
                     self.send_interrupt(&proc, &codex_thread, &id);
+                } else if let Some(goal) = &ctx.goal {
+                    // During the turn, which has the thread's settings: those after it keep them.
+                    self.give_goal(&proc, &ctx.thread.id, &codex_thread, goal)
+                        .await;
                 }
             }
             // Also on a process exit (-1); only this turn, which `on_exit` may already have ended.
             Err(e) => self.finish_turn(&thread_id, Some(&turn_id), "failed", Some(e.message)),
         }
+    }
+
+    /// Take the goal away that the thread's Codex thread may still have.
+    async fn disarm(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        if let Some(id) = &ctx.session_id {
+            let p = json!({"threadId": id, "origin": "user"});
+            match proc.rpc.request("thread/goal/clear", p).await {
+                Ok(_) => {}
+                Err(e) if e.code == -1 => anyhow::bail!("thread/goal/clear: {e}"),
+                // It no longer has the thread, or never had goals.
+                Err(e) => eprintln!("codex: thread/goal/clear: {e}"),
+            }
+        }
+        let off = lock(&self.0.store).arm_goal(&ctx.thread.id, false);
+        off.map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// Give Codex the goal that the running turn works on.
+    async fn give_goal(
+        &self,
+        proc: &Arc<Proc>,
+        thread_id: &ThreadId,
+        codex: &str,
+        goal: &crate::goal::GoalRun,
+    ) {
+        let armed = lock(&self.0.store).arm_goal(thread_id, true);
+        let set = async {
+            armed.map_err(|e| e.message)?;
+            let p = json!({"threadId": codex, "objective": goal.text, "tokenBudget": goal.tokens,
+                "status": "active", "origin": "user"});
+            let set = proc.rpc.request("thread/goal/set", p).await;
+            set.map_err(|e| format!("Codex did not take the goal: {}", e.message))?;
+            if goal.rounds <= 1 {
+                self.pause_goal(proc, codex).await?;
+            }
+            Ok::<_, String>(())
+        };
+        if let Err(e) = set.await {
+            let _ = lock(&self.0.store).note(thread_id, e);
+            lock(&self.0.store).goal_ends(thread_id, GoalStatus::Failed);
+            self.end_goal(thread_id, true);
+        }
+    }
+
+    /// The round that runs is the last one.
+    async fn pause_goal(&self, proc: &Proc, codex: &str) -> Result<(), String> {
+        let p = json!({"threadId": codex, "status": "paused", "origin": "user"});
+        let set = proc.rpc.request("thread/goal/set", p).await;
+        set.map(drop)
+            .map_err(|e| format!("Codex did not pause the goal: {}", e.message))
+    }
+
+    /// No other round: take the goal from Codex, and with `now` stop the round that runs.
+    fn end_goal(&self, thread_id: &ThreadId, now: bool) {
+        let codex = self.run(thread_id, |r| r.codex_thread.clone());
+        let (this, thread_id) = (self.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            let proc = this.0.proc.lock().await.clone();
+            if let (Some(proc), Some(codex)) = (proc, codex) {
+                // `disarm` asks again before the next turn, so a failure here is no matter.
+                let p = json!({"threadId": codex, "origin": "user"});
+                if let Err(e) = proc.rpc.request("thread/goal/clear", p).await {
+                    eprintln!("codex: thread/goal/clear: {e}");
+                }
+            }
+            if now && let Err(e) = this.interrupt(&thread_id).await {
+                eprintln!("codex: {}", e.message);
+            }
+        });
+    }
+
+    /// [`Self::next_round`], with what the round leaves put in order.
+    fn round_ended(&self, thread_id: &ThreadId) -> bool {
+        let said = self.run(thread_id, |r| {
+            r.goal.as_ref()?;
+            flush_msg(r, thread_id)
+        });
+        self.emit(thread_id, None, said.into_iter().collect());
+        self.next_round(thread_id)
+    }
+
+    /// A Codex turn of the goal ended well. False: that was the last round, or no goal's, and
+    /// Bunshn's turn is to end.
+    fn next_round(&self, thread_id: &ThreadId) -> bool {
+        let status = self.run(thread_id, |r| {
+            let g = r.goal.as_ref()?;
+            // A question ends the rounds: the user is to answer it first.
+            let asks = !r.asked.is_empty();
+            Some(if asks {
+                "asks".to_owned()
+            } else {
+                g.status.clone()
+            })
+        });
+        let Some(status) = status else {
+            return false;
+        };
+        if status == "usageLimited" {
+            self.run(thread_id, |r| r.limited = true);
+            let why = "The usage limit is reached".to_owned();
+            self.finish(thread_id, "failed", Some(why));
+            return true;
+        }
+        let mut store = lock(&self.0.store);
+        let ends = match status.as_str() {
+            "complete" => Some(GoalStatus::Met),
+            "blocked" => Some(GoalStatus::Unmet),
+            "budgetLimited" => Some(GoalStatus::Capped),
+            "asks" => Some(GoalStatus::Paused),
+            // Active, or paused by Bunshn for the last round.
+            _ => None,
+        };
+        if let Some(how) = ends {
+            store.goal_ends(thread_id, how);
+            return false;
+        }
+        if !store.goal_next(thread_id, "") {
+            return false;
+        }
+        drop(store);
+        let turn = self.run(thread_id, |r| {
+            r.codex_turn = None;
+            if let Some(g) = &mut r.goal {
+                g.between = true;
+            }
+            r.turn.clone()
+        });
+        let (this, thread_id) = (self.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NEXT_ROUND).await;
+            let waits = this.run(&thread_id, |r| {
+                r.turn == turn && r.goal.as_ref().is_some_and(|g| g.between)
+            });
+            if waits {
+                this.finish(&thread_id, "completed", None);
+            }
+        });
+        true
+    }
+
+    /// `turn/started`: a round of the goal, or a turn nobody asked for.
+    fn turn_started(&self, rpc: &Arc<AcpProcess>, thread_id: &ThreadId, p: &Value) {
+        let Some(id) = p["turn"]["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let codex = p["threadId"].as_str().unwrap_or_default().to_owned();
+        let now = lock(&self.0.store).goal(thread_id);
+        let full = now.is_none_or(|n| n.rounds.len() >= n.cap.rounds as usize);
+        let (known, last) = self.run(thread_id, |r| {
+            if r.turn.is_none() {
+                return (false, false);
+            }
+            let Some(g) = r.goal.as_mut().filter(|g| g.between) else {
+                return (true, false);
+            };
+            g.between = false;
+            r.codex_turn = Some(id.clone());
+            (true, full)
+        });
+        if !known {
+            // Only a goal has Codex begin by itself, and none is at work.
+            let (rpc, p) = (rpc.clone(), json!({"threadId": codex, "turnId": id}));
+            tokio::spawn(async move { drop(rpc.request("turn/interrupt", p).await) });
+        } else if last {
+            let (this, thread_id) = (self.clone(), thread_id.clone());
+            tokio::spawn(async move {
+                let Some(proc) = this.0.proc.lock().await.clone() else {
+                    return;
+                };
+                if let Err(e) = this.pause_goal(&proc, &codex).await {
+                    eprintln!("codex: {e}");
+                    this.end_goal(&thread_id, false);
+                }
+            });
+        }
+    }
+
+    /// `thread/goal/updated`. The model can set a goal itself, without a budget: that one goes.
+    fn goal_updated(&self, thread_id: &ThreadId, goal: &Value) {
+        let status = goal["status"].as_str().unwrap_or_default();
+        let ours = |run: &crate::goal::GoalRun| {
+            goal["objective"].as_str().map(str::trim) == Some(run.text.trim())
+                && goal["tokenBudget"].as_u64() == Some(run.tokens)
+        };
+        let (mine, over) = self.run(thread_id, |r| {
+            let Some(g) = r.goal.as_mut() else {
+                return (false, false);
+            };
+            if !ours(&g.run) {
+                return (false, false);
+            }
+            g.status = status.to_owned();
+            (true, g.between && status != "active")
+        });
+        if over {
+            // Between two rounds: no other turn ends.
+            if !self.next_round(thread_id) {
+                self.finish(thread_id, "completed", None);
+            }
+        }
+        if mine || status != "active" {
+            return;
+        }
+        // Late news of the goal that just ended.
+        let known = lock(&self.0.store).goal(thread_id);
+        if known.is_some_and(|k| goal["objective"].as_str().map(str::trim) == Some(k.text.trim()))
+            && self.run(thread_id, |r| r.goal.is_none())
+        {
+            return self.end_goal(thread_id, false);
+        }
+        let _ = lock(&self.0.store).arm_goal(thread_id, true);
+        let _ = lock(&self.0.store).note(thread_id, crate::goal::FOREIGN.to_owned());
+        self.end_goal(thread_id, false);
     }
 
     /// `text` as the input of a turn, with the images and skills it names.
@@ -584,6 +830,7 @@ impl CodexAdapter {
             return;
         };
         r.codex_turn = None;
+        let goal = r.goal.take().is_some();
         let interrupting = std::mem::take(&mut r.interrupting);
         let mut events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         // Tools cut off by an interrupt never complete.
@@ -641,6 +888,9 @@ impl CodexAdapter {
             status = ThreadStatus::NeedsYou;
         }
         drop(runs);
+        if goal {
+            self.end_goal(thread_id, false);
+        }
         self.emit(thread_id, Some(status), events);
     }
 
@@ -685,7 +935,10 @@ impl CodexAdapter {
             if r.turn.as_ref() != Some(turn_id) || !r.interrupting {
                 return None;
             }
-            r.abandoned.extend(r.codex_turn.clone());
+            match r.codex_turn.clone() {
+                Some(t) => r.abandoned.insert(t),
+                None => r.unnamed.insert(turn_id.clone()),
+            };
             Some((
                 r.generation,
                 r.pending.values().cloned().collect::<Vec<_>>(),
@@ -719,6 +972,11 @@ impl CodexAdapter {
                 if let Some(t) = self.thread_of(&params)
                     && !self.is_abandoned(&t, &params)
                 {
+                    if method == "turn/started"
+                        && let Some(rpc) = rpc.get()
+                    {
+                        self.turn_started(rpc, &t, &params);
+                    }
                     self.handle_notification(&t, &method, &params);
                 }
             }
@@ -784,6 +1042,9 @@ impl CodexAdapter {
             }
             return;
         }
+        if method == "thread/goal/updated" {
+            return self.goal_updated(thread_id, &p["goal"]);
+        }
         if method == "turn/completed" {
             let turn = &p["turn"];
             let matches = self.run(thread_id, |r| {
@@ -797,6 +1058,9 @@ impl CodexAdapter {
                     self.run(thread_id, |r| r.limited = true);
                 }
                 let error = turn["error"]["message"].as_str().map(str::to_owned);
+                if turn["status"] == "completed" && self.round_ended(thread_id) {
+                    return;
+                }
                 self.finish(
                     thread_id,
                     turn["status"].as_str().unwrap_or("completed"),
@@ -816,6 +1080,8 @@ impl CodexAdapter {
         };
         let mut events = Vec::new();
         let mut delta = None;
+        // The tokens that the goal's round used, and whether it used a tool.
+        let mut used = (0, false);
         match method {
             "turn/started" if r.compacting && r.codex_turn.is_none() => {
                 r.codex_turn = p["turn"]["id"].as_str().map(str::to_owned);
@@ -861,6 +1127,7 @@ impl CodexAdapter {
             "item/started" => {
                 let item = &p["item"];
                 if let Some(t) = describe(item) {
+                    used.1 |= r.goal.is_some();
                     events.extend(flush_msg(r, thread_id));
                     let call_id = item["id"].as_str().unwrap_or_default().to_owned();
                     r.tools.insert(
@@ -934,6 +1201,11 @@ impl CodexAdapter {
                 });
                 u.input_tokens += n("inputTokens") + n("cacheWriteInputTokens");
                 u.output_tokens += n("outputTokens");
+                if r.goal.is_some() {
+                    // As Codex counts them for its budget.
+                    let new = n("inputTokens").saturating_sub(n("cachedInputTokens"));
+                    used.0 = new + n("outputTokens");
+                }
                 // The last call's total is what the context holds now.
                 u.context_used = last["totalTokens"].as_u64().or(u.context_used);
                 u.context_window = p["tokenUsage"]["modelContextWindow"]
@@ -966,6 +1238,9 @@ impl CodexAdapter {
             _ => {}
         }
         drop(runs);
+        if used != (0, false) {
+            lock(&self.0.store).goal_progress(thread_id, used.0, used.1);
+        }
         if let Some(d) = delta {
             lock(&self.0.store).ephemeral(d);
         }
@@ -1484,11 +1759,25 @@ impl ProviderAdapter for CodexAdapter {
             }
             let turn = r.turn.clone()?;
             r.interrupting = true;
-            Some((turn, r.codex_thread.clone().zip(r.codex_turn.clone())))
+            let (goal, between) = (r.goal.is_some(), r.goal.as_ref().is_some_and(|g| g.between));
+            let known = r.codex_thread.clone().zip(r.codex_turn.clone());
+            Some((turn, known, goal, between))
         });
-        let Some((turn_id, known)) = target else {
+        let Some((turn_id, known, goal, between)) = target else {
             return Ok(());
         };
+        if between {
+            // The round that may be on its way is stopped as it begins.
+            self.finish(thread_id, "interrupted", None);
+            return Ok(());
+        }
+        if goal && let Some(p) = self.0.proc.lock().await.clone() {
+            // First, or Codex begins the next round.
+            let codex = self.run(thread_id, |r| r.codex_thread.clone());
+            let clear = json!({"threadId": codex, "origin": "user"});
+            let clear = p.rpc.request("thread/goal/clear", clear);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), clear).await;
+        }
         if let Some((thread, turn)) = known
             && let Some(p) = self.0.proc.lock().await.clone()
         {

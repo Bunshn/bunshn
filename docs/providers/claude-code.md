@@ -152,6 +152,22 @@ Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the
 
 While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project. Snapshots leave that file out (`checkpoint.rs` `EXCLUDE`), so it is no change of the turn and a rewind does not delete it.
 
+## Goals
+
+`/goal <text>` as a user message (2.1.358, tried live; `goal_met.ndjson`, `goal_status.jsonl`). A small model judges after each round, from the conversation only.
+
+- All rounds are one turn. After a round that is not enough comes a `user` line with `goal_not_met: true` and the reason; the next round follows by itself.
+- The result does not say whether the goal was met. The session's file does (`~/.claude/projects/*/<session>.jsonl`, `attachment.type == "goal_status"` with `met` or `failed`). Bunshn reads its end; without it the goal is just "over".
+- `--max-budget-usd` ends the turn with `error_max_budget_usd`, after the reply that went over. The process then refuses every other prompt, so it is given only to a process started for the goal, with what is left, and the process ends with the goal.
+- `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` limits the rounds: Claude stops after that many and one more.
+- `get_usage` answers while a goal works, with what the session has cost so far.
+- The goal stays in the session when its turn is interrupted or the process ends, and goes on with the next prompt. So Bunshn sends `/goal clear` first (free, answered at once).
+- The model has a tool to set a goal itself: `--disallowedTools SetGoal`, always.
+
+## Suggested prompts
+
+With `--prompt-suggestions` Claude sends `{"type":"prompt_suggestion","suggestion":"..."}` about a second after a `result` (2.1.358, tried live). It is one more request to the thread's model, mostly from the cache, and is in the next `total_cost_usd`. None came after the first two replies of a session. There is no switch for a running process: Bunshn starts it anew for the next prompt, unless something runs in its background.
+
 ## Mapping to Bunshn events
 
 | Claude | Bunshn |
