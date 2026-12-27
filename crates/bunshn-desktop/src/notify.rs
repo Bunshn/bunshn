@@ -255,6 +255,11 @@ impl BunshnApp {
                 error,
                 ..
             } => {
+                // While its sub-threads work it is not finished: their reports have it go on.
+                let works = || bunshn_client::workers::works_below(&self.threads);
+                if *ok && works().contains_key(thread_id) {
+                    return;
+                }
                 let kind = if *ok { Kind::Finished } else { Kind::Failed };
                 let what = line(error.as_deref().unwrap_or_default());
                 self.note(thread_id, kind, what, None, window, cx);
@@ -792,6 +797,8 @@ mod tests {
         let (app, cx) = app(cx);
         assert_eq!(hear(&app, cx, vec![ended("t2", None)]), []);
         set(&app, cx, |n| n.finished = true);
+        assert_eq!(hear(&app, cx, vec![ended("t2", None)]), [], "its own works");
+        app.update(cx, |app, _| app.threads[2].status = ThreadStatus::Idle);
         let said = one("Turn finished", "Thread 2");
         assert_eq!(hear(&app, cx, vec![ended("t2", None)]), said);
         assert_eq!(hear(&app, cx, vec![ended("t3", None)]), [], "a sub-thread");

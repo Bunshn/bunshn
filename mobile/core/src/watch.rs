@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::{asks::Tree, words::permit};
+use bunshn_client::{asks::Tree, words::permit, workers::works_below};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
     ThreadId, ThreadStatus, Workspace,
@@ -122,15 +122,17 @@ pub enum Place {
 /// What came of something heard: a thread, and whether it asks something.
 pub type News = Option<(ThreadId, bool)>;
 
-/// Whether a thread that turns into `t` is worth an alert.
-fn turned(state: &State, t: &Thread) -> News {
+/// Whether a thread that turns into `t` is worth an alert. `all`: the threads as they are then.
+fn turned(state: &State, t: &Thread, all: &[Thread]) -> News {
     let was = state
         .thread(&t.id)
         .map_or(ThreadStatus::Idle, |old| old.status);
     let needs_you = t.status == ThreadStatus::NeedsYou;
     // A sub-thread reports to its parent: only what it asks is for the user.
     let ended = t.status == ThreadStatus::Idle && t.parent_id.is_none();
-    (was != t.status && (needs_you || ended)).then(|| (t.id.clone(), needs_you))
+    // While its sub-threads work it is not finished: their reports have it go on.
+    let ended = || ended && !works_below(all).contains_key(&t.id);
+    (was != t.status && (needs_you || ended())).then(|| (t.id.clone(), needs_you))
 }
 
 /// The start of `text`, at most `most` characters.
@@ -394,7 +396,7 @@ impl State {
     /// Apply an event, and say what it is worth.
     pub fn hear(&mut self, e: Event) -> News {
         let news = match &e {
-            Event::ThreadUpdated(t) => turned(self, t),
+            Event::ThreadUpdated(t) => turned(self, t, &self.threads),
             _ => None,
         };
         let of = log::of(&e).cloned();
@@ -413,7 +415,7 @@ impl State {
     /// alert. What waits already in the first one is for `Core::review`.
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
         let known = self.listed && !self.threads.is_empty();
-        let news = s.threads.iter().filter_map(|t| turned(self, t));
+        let news = s.threads.iter().filter_map(|t| turned(self, t, &s.threads));
         let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
         self.listed = true;
