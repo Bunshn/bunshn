@@ -35,6 +35,7 @@ mod polish;
 pub mod port;
 mod provider;
 mod pull;
+mod rebase;
 mod resume;
 mod review;
 mod runs;
@@ -1095,6 +1096,10 @@ impl Core {
             | Request::ResolveConflict { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => self.merge_request(req).await,
+            req @ (Request::BringIn { .. }
+            | Request::UndoRebase { .. }
+            | Request::ForcePush { .. }
+            | Request::TakeRemote { .. }) => self.rebase_request(req).await,
             Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
             Request::MergePullRequest {
                 thread_id,
@@ -1602,6 +1607,7 @@ impl Server {
             tokio::task::spawn_blocking(move || {
                 merge::recover(&store);
                 branches::recover(&store);
+                rebase::sweep(&store);
             })
             .await?;
         }
@@ -2214,6 +2220,7 @@ fn lane(req: &Request) -> Lane {
         | Request::CommitHunks { .. }
         | Request::MergeIntoParent { .. }
         | Request::Push { .. }
+        | Request::ForcePush { .. }
         | Request::CreatePullRequest { .. }
         | Request::MergePullRequest { .. }
         | Request::SetAutoMerge { .. }
@@ -2250,6 +2257,9 @@ fn lane(req: &Request) -> Lane {
         | Request::ResolveConflict { .. }
         | Request::FinishMerge { .. }
         | Request::AbortMerge { .. }
+        | Request::BringIn { .. }
+        | Request::UndoRebase { .. }
+        | Request::TakeRemote { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }

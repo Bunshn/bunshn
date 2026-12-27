@@ -4,7 +4,7 @@
 
 use bunshn_protocol::{
     ConflictFile, ConflictPart, InTheWay, Keep, MergeFile, MergeOf, OpenMerge, PermissionMode,
-    ProjectId, Request, Response, Side, SyncOutcome, Thread, ThreadId, ThreadStatus,
+    ProjectId, Request, Response, Side, SyncOutcome, Thread, ThreadId, ThreadStatus, UpdateMethod,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -121,6 +121,12 @@ fn title(m: &OpenMerge) -> String {
         MergeOf::Stash => "Bringing back",
         _ => "Bringing in",
     };
+    if m.step.is_some() && m.stuck {
+        return format!("The rebase onto {what} was cut off");
+    }
+    if m.step.is_some() && m.committed {
+        return format!("The rebase onto {what} was finished, but not by you");
+    }
     if m.stuck {
         return format!("{bringing} {what} was cut off");
     }
@@ -128,6 +134,7 @@ fn title(m: &OpenMerge) -> String {
         return format!("The merge of {what} was committed, but not by you");
     }
     match m.started {
+        true if m.step.is_some() => format!("Rebasing onto {what}"),
         true => format!("{bringing} {what}"),
         false => format!("{} and this branch changed the same lines", their_name(m)),
     }
@@ -339,11 +346,15 @@ impl BunshnApp {
 
     fn confirm_undo(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity();
+        let rebase = self.merge_of(&id).is_some_and(|m| m.step.is_some());
+        let what = if rebase { "rebase" } else { "merge" };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, id) = (app.clone(), id.clone());
             alert
-                .title("Undo the merge?")
-                .description("What was solved so far is lost. The files are as before the merge.")
+                .title(format!("Undo the {what}?"))
+                .description(format!(
+                    "What was solved so far is lost. The files are as before the {what}."
+                ))
                 .confirm()
                 .ok_text("Undo all")
                 .ok_variant(ButtonVariant::Danger)
@@ -415,6 +426,7 @@ impl BunshnApp {
         let off = self.solving_off(t);
         let (left, all) = m.places();
         let going = m.started && !m.stuck && !m.committed;
+        let step = m.step.as_ref().filter(|_| !m.stuck && !m.committed);
         let aside = match going {
             true if left > 0 => Some((format!("{left} of {} left", places(all)), pal.warning_fg)),
             false if !m.started && m.commits > 0 => {
@@ -426,6 +438,14 @@ impl BunshnApp {
                 Some((format!("{} commit{s}{from}", m.commits), pal.muted_fg))
             }
             _ => None,
+        };
+        // "Commit 2 of 3" is what counts for a rebase, and then the places.
+        let aside = match (step, aside) {
+            (Some(s), Some((places, tone))) if going => {
+                Some((format!("Commit {} of {} · {places}", s.at, s.of), tone))
+            }
+            (Some(s), _) => Some((format!("Commit {} of {}", s.at, s.of), pal.muted_fg)),
+            (None, aside) => aside,
         };
         let note = match (m.stuck, m.committed) {
             (true, _) => Some("Undo all puts the files back to before it."),
@@ -463,7 +483,10 @@ impl BunshnApp {
             acts.push(press("merge-finish", "Keep it", finish, true, cx).primary());
             press("merge-undo", "Undo", abort, true, cx).ghost()
         } else if m.started {
-            let done = press("merge-finish", "Finish", finish, left == 0, cx).icon(icon("check"));
+            let more = step.is_some_and(|s| s.at < s.of);
+            let label = if more { "Next commit" } else { "Finish" };
+            let glyph = if more { "arrow-right" } else { "check" };
+            let done = press("merge-finish", label, finish, left == 0, cx).icon(icon(glyph));
             acts.push(match left {
                 0 => done.primary(),
                 _ => done.outline(),
@@ -486,6 +509,18 @@ impl BunshnApp {
             }
             press("merge-aside", "Not now", abort, true, cx).ghost()
         };
+        let instead = step.filter(|_| blocked.is_none()).map(|_| {
+            let (id, act) = (t.id.clone(), Act::By(m.what, UpdateMethod::Merge));
+            Button::new("merge-instead")
+                .outline()
+                .small()
+                .label("Merge instead")
+                .disabled(off.is_some() || self.branch_menu.running())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.sync_branch(id.clone(), act.clone(), false, window, cx)
+                }))
+        });
+        acts.extend(instead);
         let files = (m.files.iter().take(SHOWN).enumerate())
             .map(|(ix, f)| self.render_merge_file(ix, f, going, &pal, cx));
         let more = m.files.len().saturating_sub(SHOWN);
@@ -1134,6 +1169,7 @@ mod tests {
             }],
             committed: false,
             stuck: false,
+            step: None,
         }
     }
 

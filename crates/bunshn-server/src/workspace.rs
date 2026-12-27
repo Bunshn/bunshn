@@ -112,12 +112,14 @@ fn is_worktree(ctx: &ThreadCtx) -> bool {
 pub fn refresh(store: &Arc<Mutex<Store>>, thread_id: &ThreadId) -> Result<GitStatus, ProtoError> {
     let ctx = ctx(store, thread_id)?;
     let cwd = repo_cwd(&ctx)?;
-    let status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
+    let mut status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
     let mut s = lock(store);
+    s.name_branch(thread_id, &mut status);
     s.set_branch(thread_id, status.branch.as_deref())?;
     s.record_git_status(thread_id, status.clone());
     drop(s);
     crate::merge::refresh(store, thread_id);
+    crate::rebase::refresh(store, thread_id);
     Ok(status)
 }
 
@@ -206,8 +208,10 @@ impl Core {
                 self.blocking_ok(move |store| {
                     let ctx = ctx(store, &thread_id)?;
                     let cwd = repo_cwd(&ctx)?;
-                    let status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
-                    lock(store).set_branch(&thread_id, status.branch.as_deref())?;
+                    let mut status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
+                    let mut s = lock(store);
+                    s.name_branch(&thread_id, &mut status);
+                    s.set_branch(&thread_id, status.branch.as_deref())?;
                     Ok(Response::GitStatus(status))
                 })
                 .await
@@ -352,7 +356,15 @@ impl Core {
             }
             Request::Push { thread_id } => {
                 self.blocking_ok(move |store| {
-                    let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    let ctx = ctx(store, &thread_id)?;
+                    let cwd = repo_cwd(&ctx)?;
+                    let here = git::current_branch(&cwd).unwrap_or_default();
+                    let waits = crate::rebase::waiting(store, &ctx, &cwd, &here);
+                    if waits.map_err(git_err)?.is_some_and(|w| !w.moved) {
+                        return Err(bad(format!(
+                            "{here} was rebased: only a force-push replaces its commits there"
+                        )));
+                    }
                     git::push(&cwd).map_err(git_err)?;
                     refresh(store, &thread_id)?;
                     Ok(Response::Ok)

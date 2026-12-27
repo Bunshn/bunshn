@@ -1832,6 +1832,7 @@ mod tests {
             default_thread_id: ThreadId(default.into()),
             single_thread: false,
             steering: String::new(),
+            update_method: Default::default(),
             folders: Vec::new(),
         }
     }

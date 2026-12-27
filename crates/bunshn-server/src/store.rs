@@ -15,10 +15,11 @@ use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
     MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
-    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
-    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState,
+    Project, ProjectId, ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role,
+    STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage,
+    Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -29,6 +30,7 @@ use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
 use crate::merge::{Merging, Phase};
+use crate::rebase::Done;
 
 pub type SeqEvent = (u64, Event);
 
@@ -284,6 +286,8 @@ CREATE TABLE IF NOT EXISTS moves(
 CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
 CREATE TABLE IF NOT EXISTS merges(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree TEXT, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rebases(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -355,6 +359,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
+    // 1 when updates rebase (`Project.update_method`).
+    ("projects", "rebase", "INTEGER NOT NULL DEFAULT 0"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
@@ -574,6 +580,10 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         single_thread: r.get::<_, i64>(4)? != 0,
         folders: folder_list(&r.get::<_, String>(5)?),
         steering: r.get(6)?,
+        update_method: match r.get::<_, i64>(7)? {
+            0 => UpdateMethod::Merge,
+            _ => UpdateMethod::Rebase,
+        },
     })
 }
 
@@ -635,7 +645,8 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools, handoff, unread_at, pr_checks";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
+const PROJECT_COLS: &str =
+    "id, path, name, default_thread_id, single_thread, folders, steering, rebase";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -826,7 +837,8 @@ impl Store {
             limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
-            merges: merges_of(&self.db)?.into_iter().map(|m| m.open).collect(),
+            merges: open_merges(&self.db)?,
+            rebased: live_rebases(&self.db)?,
         })
     }
 
@@ -1367,6 +1379,9 @@ impl Store {
                 folders,
             } => self.set_folders(&project_id, folders),
             Request::RenameProject { project_id, name } => self.rename_project(&project_id, &name),
+            Request::SetUpdateMethod { project_id, method } => {
+                self.set_update_method(&project_id, method)
+            }
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
@@ -1486,6 +1501,10 @@ impl Store {
             | Request::ResolveConflict { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }
+            | Request::BringIn { .. }
+            | Request::UndoRebase { .. }
+            | Request::ForcePush { .. }
+            | Request::TakeRemote { .. }
             | Request::GetPullRequest { .. }
             | Request::GetCheckLog { .. }
             | Request::PrepareCheckFix { .. }
@@ -1580,6 +1599,7 @@ impl Store {
                 single_thread: false,
                 folders: Vec::new(),
                 steering: String::new(),
+                update_method: UpdateMethod::Merge,
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -3236,6 +3256,56 @@ impl Store {
         })
     }
 
+    /// Every rebase whose old commits are kept, oldest first.
+    pub fn rebases(&self) -> Result<Vec<Done>, ProtoError> {
+        rebases_of(&self.db).map_err(internal)
+    }
+
+    /// Record a rebase, or how it stands now. It is the last one of its branch if it is live.
+    pub fn put_rebase(&mut self, d: &Done) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let mut all = vec![d.clone()];
+            if d.live {
+                let mut others = rebases_of(tx).map_err(internal)?;
+                others.retain(|o| {
+                    let same = o.open.project_id == d.open.project_id;
+                    same && o.live && o.id != d.id && o.open.branch == d.open.branch
+                });
+                others.iter_mut().for_each(|o| o.live = false);
+                all.extend(others);
+            }
+            for d in all {
+                let json = serde_json::to_string(&d).map_err(internal)?;
+                tx.execute(
+                    "INSERT INTO rebases(id, project_id, json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET json = ?3",
+                    params![d.id, d.open.project_id.0, json],
+                )
+                .map_err(internal)?;
+            }
+            tell_rebased(tx, events, &d.open.project_id)
+        })
+    }
+
+    pub fn drop_rebase(&mut self, d: &Done) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM rebases WHERE id = ?1", [&d.id])
+                .map_err(internal)?;
+            tell_rebased(tx, events, &d.open.project_id)
+        })
+    }
+
+    /// While a rebase waits for its conflicts, HEAD is on no branch. For the user it still is.
+    pub fn name_branch(&self, thread_id: &ThreadId, status: &mut GitStatus) {
+        if status.branch.is_none()
+            && let Ok(Some(m)) = self.merge_in(thread_id)
+            && m.open.started
+            && m.rebase.is_some()
+        {
+            status.branch = Some(m.open.into);
+        }
+    }
+
     /// Whether the checkout of this thread is held for a change.
     pub fn is_held(&self, thread_id: &ThreadId) -> bool {
         let threads = self.checkout_threads(thread_id).unwrap_or_default();
@@ -4133,6 +4203,40 @@ impl Store {
             append(tx, events, Event::ProjectUpdated(updated))?;
             Ok(Response::Ok)
         })
+    }
+
+    fn set_update_method(
+        &mut self,
+        project_id: &ProjectId,
+        method: UpdateMethod,
+    ) -> Result<Response, ProtoError> {
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET rebase = ?2 WHERE id = ?1",
+                params![project_id.0, method == UpdateMethod::Rebase],
+            )
+            .map_err(internal)?;
+            let updated = Project {
+                update_method: method,
+                ..project
+            };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    pub fn update_method(&self, project_id: &ProjectId) -> UpdateMethod {
+        let rebase = "SELECT rebase FROM projects WHERE id = ?1";
+        let rebase = self.db.query_row(rebase, [&project_id.0], |r| r.get(0));
+        match rebase.unwrap_or(false) {
+            true => UpdateMethod::Rebase,
+            false => UpdateMethod::Merge,
+        }
     }
 
     /// The steering of the thread's project; empty when it has none.
@@ -5043,14 +5147,53 @@ fn merges_of(db: &Connection) -> rusqlite::Result<Vec<Merging>> {
     Ok(all.iter().filter_map(read).collect())
 }
 
+fn open_merges(db: &Connection) -> rusqlite::Result<Vec<OpenMerge>> {
+    let all = merges_of(db)?.into_iter();
+    Ok(all.filter(|m| !m.quiet()).map(|m| m.open).collect())
+}
+
+fn rebases_of(db: &Connection) -> rusqlite::Result<Vec<Done>> {
+    let all: Vec<String> = db
+        .prepare("SELECT json FROM rebases ORDER BY rowid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let read = |json: &String| {
+        let read = serde_json::from_str(json);
+        read.map_err(|e| eprintln!("a rebase cannot be read: {e}"))
+            .ok()
+    };
+    Ok(all.iter().filter_map(read).collect())
+}
+
+fn live_rebases(db: &Connection) -> rusqlite::Result<Vec<Rebased>> {
+    let all = rebases_of(db)?.into_iter();
+    Ok(all.filter(|d| d.live).map(|d| d.open).collect())
+}
+
+fn tell_rebased(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: &ProjectId,
+) -> Result<(), ProtoError> {
+    let mut rebased = live_rebases(tx).map_err(internal)?;
+    rebased.retain(|r| r.project_id == *project_id);
+    let project_id = project_id.clone();
+    append(
+        tx,
+        events,
+        Event::RebasedChanged {
+            project_id,
+            rebased,
+        },
+    )
+}
+
 fn tell_merges(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     project_id: &ProjectId,
 ) -> Result<(), ProtoError> {
-    let mut merges: Vec<_> = (merges_of(tx).map_err(internal)?.into_iter())
-        .map(|m| m.open)
-        .collect();
+    let mut merges = open_merges(tx).map_err(internal)?;
     merges.retain(|m| m.project_id == *project_id);
     let project_id = project_id.clone();
     append(tx, events, Event::MergesChanged { project_id, merges })

@@ -910,10 +910,13 @@ impl BunshnApp {
             );
         }
         let ahead = self.git.get(&t.id).map_or(0, |g| g.ahead);
-        if ahead > 0 {
+        let up = glyph("arrow-up", theme::glyph::MD, pal.muted_fg).into_any_element();
+        if let Some(p) = self.replacing(t) {
+            let line = row(up, crate::rebase::replaces(p)).child(self.push_button(t, p, cx));
+            body = body.child(line.debug_selector(|| "pull-force".into()));
+        } else if ahead > 0 {
             let id = t.id.clone();
             let s = if ahead == 1 { "" } else { "s" };
-            let up = glyph("arrow-up", theme::glyph::MD, pal.muted_fg).into_any_element();
             body = body.child(
                 div()
                     .debug_selector(|| "pull-push".into())

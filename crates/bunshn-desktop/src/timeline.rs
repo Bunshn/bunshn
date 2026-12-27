@@ -248,6 +248,8 @@ pub enum Row {
     Kid(u64),
     /// The conflicts in the thread's checkout.
     Merge,
+    /// The branch was rebased, which can be undone or must be pushed.
+    Rebased,
 }
 
 /// How a run of steps is listed.
@@ -1328,6 +1330,12 @@ impl BunshnApp {
                 muted: false,
             });
         }
+        if self.rebased_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Rebased,
+                muted: false,
+            });
+        }
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
@@ -1545,6 +1553,10 @@ impl BunshnApp {
             Row::Kid(key) => self.render_kid(key, cx),
             Row::Merge => match self.merge_on_screen() {
                 Some(m) => self.render_merge(m, cx),
+                None => div().into_any_element(),
+            },
+            Row::Rebased => match self.rebased_on_screen() {
+                Some(r) => self.render_rebased(r, cx),
                 None => div().into_any_element(),
             },
         };
@@ -2101,6 +2113,7 @@ mod tests {
                         format!("kid-{}", id.unwrap_or("?"))
                     }
                     Row::Merge => "merge".to_owned(),
+                    Row::Rebased => "rebased".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })

@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -103,6 +103,18 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v25).
+    pub update_method: UpdateMethod,
+}
+
+/// What becomes of a branch's own commits when others come in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateMethod {
+    #[default]
+    Merge,
+    /// They are made again on top. Merged all the same where that would harm somebody
+    /// (`BranchList::merges_why`).
+    Rebase,
 }
 
 impl Project {
@@ -650,6 +662,8 @@ pub struct Snapshot {
     pub stashes: Vec<Stash>,
     /// Every merge with conflicts that is found or under way (appended, v24).
     pub merges: Vec<OpenMerge>,
+    /// Every rebase that can be undone or waits for a force-push (appended, v25).
+    pub rebased: Vec<Rebased>,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1899,6 +1913,39 @@ pub enum Request {
     AbortMerge {
         thread_id: ThreadId,
     },
+    // Rebasing (appended together, v25). For a person's press only: agents have no tool for any
+    // of them.
+    /// Set `Project::update_method`. Responds `Ok`.
+    SetUpdateMethod {
+        project_id: ProjectId,
+        method: UpdateMethod,
+    },
+    /// `UpdateFromBase` (`MergeOf::Base`) or `Pull` (`MergeOf::Remote`) with the user's answer to
+    /// `SyncOutcome::OnRemote`. `Merge` while a rebase with conflicts is found or under way takes
+    /// that back first ("Merge instead"). Responds `Sync`.
+    BringIn {
+        thread_id: ThreadId,
+        what: MergeOf,
+        method: UpdateMethod,
+        stash: bool,
+    },
+    /// Go back to the commits from before the last rebase (`Rebased::undo`). Responds `Sync`.
+    UndoRebase {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Replace the branch's commits on the remote after a rebase (`Rebased::push`), only while it
+    /// is at the commit `expect` there. Responds `Ok`.
+    ForcePush {
+        thread_id: ThreadId,
+        expect: String,
+    },
+    /// After `SyncOutcome::Replaced`: keep the own commits as a new branch, and take the remote's.
+    /// Responds `Sync`.
+    TakeRemote {
+        thread_id: ThreadId,
+        stash: bool,
+    },
 }
 
 /// A merge with conflicts in a checkout, from when they are found until it is finished or undone.
@@ -1924,6 +1971,65 @@ pub struct OpenMerge {
     pub committed: bool,
     /// It was cut off half way: `AbortMerge` is all that is left to do.
     pub stuck: bool,
+    /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v25).
+    #[serde(default)]
+    pub step: Option<RebaseStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseStep {
+    /// The commit that is made again, counted from 1.
+    pub at: u32,
+    pub of: u32,
+    /// Its first line.
+    pub subject: String,
+}
+
+/// A branch that was rebased, while that can be undone or has to be pushed with force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebased {
+    pub project_id: ProjectId,
+    /// Who asked.
+    pub thread_id: ThreadId,
+    pub branch: String,
+    /// The branch it now stands on.
+    pub from: String,
+    /// How many commits were made again.
+    pub commits: u32,
+    /// `UndoRebase` works: until the next commit or push.
+    pub undo: bool,
+    pub push: Option<Replaces>,
+}
+
+impl Rebased {
+    /// Whether it is about the branch that `t` works on: git has a branch in one checkout only.
+    pub fn is_in(&self, t: &Thread) -> bool {
+        self.project_id == t.project_id && t.branch.as_ref() == Some(&self.branch)
+    }
+}
+
+/// What a force-push does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaces {
+    pub remote: String,
+    /// The branch's own commits here, and those on the remote that go.
+    pub commits: u32,
+    pub on_remote: u32,
+    /// For `ForcePush`.
+    pub expect: String,
+    /// Somebody pushed meanwhile: `Pull` first, and then a plain push will do.
+    pub moved: bool,
+}
+
+/// What the user is asked before commits that are on a remote are made again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseAsk {
+    pub branch: String,
+    pub remote: String,
+    /// The commits that get new ids, and how many of them are on the remote.
+    pub commits: u32,
+    pub on_remote: u32,
 }
 
 impl OpenMerge {
@@ -2066,6 +2172,10 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
+    /// `UpdateFromBase` rebases the branch (appended, v25).
+    pub rebases: bool,
+    /// Why it merges although the project is set to rebase (appended, v25).
+    pub merges_why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2098,6 +2208,12 @@ pub enum SyncOutcome {
     /// These files conflict; nothing was done. For an update or a pull there is an [`OpenMerge`]
     /// now.
     Conflicts(Vec<String>),
+    /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
+    /// (appended, v25).
+    OnRemote(RebaseAsk),
+    /// The remote's branch was replaced from elsewhere, and this many commits are only here;
+    /// nothing was done. `TakeRemote` goes on (appended, v25).
+    Replaced(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2335,6 +2451,10 @@ impl Request {
             | Request::ResolveConflict { thread_id, .. }
             | Request::FinishMerge { thread_id }
             | Request::AbortMerge { thread_id }
+            | Request::BringIn { thread_id, .. }
+            | Request::UndoRebase { thread_id, .. }
+            | Request::ForcePush { thread_id, .. }
+            | Request::TakeRemote { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2366,6 +2486,7 @@ impl Request {
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
             | Request::SetProjectSteering { .. }
+            | Request::SetUpdateMethod { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
@@ -2855,6 +2976,11 @@ pub enum Event {
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
+    },
+    /// All of a project's [`Rebased`] now (appended, v25).
+    RebasedChanged {
+        project_id: ProjectId,
+        rebased: Vec<Rebased>,
     },
 }
 

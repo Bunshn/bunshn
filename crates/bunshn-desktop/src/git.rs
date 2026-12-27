@@ -151,11 +151,11 @@ pub(crate) fn wait_for_reply<V: 'static>(
     })
 }
 
-fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::success(text), cx);
 }
 
-fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::error(text), cx);
 }
 
@@ -461,6 +461,9 @@ impl BunshnApp {
                 if st.dirty_files.len() == 1 { "" } else { "s" }
             )))
             .separator();
+        let force = thread
+            .as_ref()
+            .and_then(|t| Some((t.id.clone(), a.replacing(t)?.expect.clone())));
         let can_push = st.remote_url.is_some()
             && st.branch.is_some()
             && (st.ahead > 0 || st.upstream.is_none());
@@ -471,12 +474,21 @@ impl BunshnApp {
                     .disabled(st.dirty_files.is_empty())
                     .on_click(go(GitCmd::Commit)),
             )
-            .item(
-                PopupMenuItem::new("Push")
+            .item(match force {
+                Some((id, expect)) => PopupMenuItem::new("Force-push")
+                    .icon(icon("upload"))
+                    .on_click({
+                        let app = app.clone();
+                        move |_, window, cx| {
+                            let (id, expect) = (id.clone(), expect.clone());
+                            app.update(cx, |a, cx| a.force_push(id, expect, window, cx))
+                        }
+                    }),
+                None => PopupMenuItem::new("Push")
                     .icon(icon("upload"))
                     .disabled(!can_push)
                     .on_click(go(GitCmd::Push)),
-            )
+            })
             .item(
                 PopupMenuItem::new("Create pull request…")
                     .icon(icon("git-pull-request-create"))

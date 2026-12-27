@@ -64,6 +64,9 @@ pub(crate) fn run_git_in(
         "for-each-ref",
         "rev-list",
         "check-ignore",
+        "commit-tree",
+        "update-ref",
+        "var",
     ];
     if args.first().is_some_and(|a| inert.contains(a)) {
         return run_with(command(cwd, args), stdin, timeout);
@@ -822,6 +825,21 @@ pub fn push(cwd: &Path) -> Result<()> {
         bail!("git push: {}", out.stderr.trim());
     }
     Ok(())
+}
+
+/// Put `head` on the branch `theirs` (its full name) of `remote`, in place of the commit `expect`
+/// and of no other.
+pub(crate) fn push_over(
+    cwd: &Path,
+    remote: &str,
+    theirs: &str,
+    head: &str,
+    expect: &str,
+    timeout: Duration,
+) -> Result<Output> {
+    let lease = format!("--force-with-lease={theirs}:{expect}");
+    let what = format!("{head}:{theirs}");
+    run_hooked(cwd, &["push", &lease, "--", remote, &what], timeout)
 }
 
 /// The diff to describe in a commit message: tracked changes plus the names of new files,

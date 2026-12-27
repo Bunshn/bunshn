@@ -3,8 +3,8 @@
 //! Session tab, and as a card over the message box when one cannot come back.
 
 use bunshn_protocol::{
-    BranchHolder, BranchInfo, BranchList, InTheWay, ProjectId, Request, Response, Stash, StashFate,
-    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, Workspace,
+    BranchHolder, BranchInfo, BranchList, InTheWay, MergeOf, ProjectId, Request, Response, Stash,
+    StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, UpdateMethod, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
@@ -40,6 +40,11 @@ pub enum Act {
     Switch(SwitchTo),
     Pull,
     Update,
+    /// An update or a pull with the user's answer to how.
+    By(MergeOf, UpdateMethod),
+    UndoRebase,
+    /// Keep the own commits as a branch, and take the remote's.
+    TakeRemote,
 }
 
 impl Act {
@@ -52,6 +57,14 @@ impl Act {
             },
             Act::Pull => Request::Pull { thread_id, stash },
             Act::Update => Request::UpdateFromBase { thread_id, stash },
+            Act::By(what, method) => Request::BringIn {
+                thread_id,
+                what,
+                method,
+                stash,
+            },
+            Act::UndoRebase => Request::UndoRebase { thread_id, stash },
+            Act::TakeRemote => Request::TakeRemote { thread_id, stash },
         }
     }
 
@@ -59,7 +72,10 @@ impl Act {
         match self {
             Act::Switch(_) => "Stash and switch",
             Act::Pull => "Stash and pull",
-            Act::Update => "Stash and update",
+            Act::By(MergeOf::Remote, _) | Act::TakeRemote => "Stash and pull",
+            Act::By(_, UpdateMethod::Rebase) => "Stash and rebase",
+            Act::Update | Act::By(..) => "Stash and update",
+            Act::UndoRebase => "Stash and undo",
         }
     }
 }
@@ -108,6 +124,15 @@ impl BranchMenu {
             error: None,
             aside: Vec::new(),
         }
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Gives what it was.
+    pub(crate) fn set_running(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.running, on)
     }
 
     fn list_of(&self, id: &ThreadId) -> Option<&BranchList> {
@@ -302,6 +327,14 @@ impl BunshnApp {
                         app.tl_list.set_follow_mode(FollowMode::Tail);
                     }
                     return;
+                }
+                Some(Ok(Response::Sync(SyncOutcome::OnRemote(ask)))) => {
+                    app.branch_menu.open = None;
+                    return app.ask_rebase(thread, ask, stash, window, cx);
+                }
+                Some(Ok(Response::Sync(SyncOutcome::Replaced(own)))) => {
+                    app.branch_menu.open = None;
+                    return app.ask_replaced(thread, own, stash, window, cx);
                 }
                 Some(Err(e)) => e,
                 Some(Ok(_)) => return,
@@ -629,11 +662,18 @@ impl BunshnApp {
                     a.sync_branch(id_of.clone(), act.clone(), false, window, cx);
                 }))
         };
-        let blocked = |act: Act, cx: &mut Context<Self>| {
-            let (of, files) = self.branch_menu.blocked.as_ref()?;
-            (*of == act).then(|| {
+        // Under the row it began at, whichever way it goes on.
+        let blocked = |row: MergeOf, cx: &mut Context<Self>| {
+            let (act, files) = self.branch_menu.blocked.as_ref()?;
+            let of = match act {
+                Act::Pull | Act::TakeRemote => MergeOf::Remote,
+                Act::Update => MergeOf::Base,
+                Act::By(what, _) => *what,
+                Act::Switch(_) | Act::UndoRebase => return None,
+            };
+            (of == row).then(|| {
                 blocked_box(pal)
-                    .child(self.render_blocked(t, act, files, on, pal, cx))
+                    .child(self.render_blocked(t, act.clone(), files, on, pal, cx))
                     .into_any_element()
             })
         };
@@ -642,15 +682,39 @@ impl BunshnApp {
             let button = act("branch-pull", "Pull", Act::Pull, cx);
             let place = format!("on {remote}");
             rows.push(row("arrow-down", commits(l.behind, true), place, button));
-            rows.extend(blocked(Act::Pull, cx));
+            rows.extend(blocked(MergeOf::Remote, cx));
         }
         if let Some(base) = l.base.as_ref().filter(|_| l.base_behind > 0) {
-            let button = act("branch-update", "Update", Act::Update, cx);
+            let label = if l.rebases { "Rebase" } else { "Update" };
+            let mut button = act("branch-update", label, Act::Update, cx);
+            if l.rebases && l.behind > 0 {
+                button = button.disabled(true).tooltip("Pull first");
+            } else if let Some(why) = &l.merges_why {
+                button = button.tooltip(format!("Merges, not rebases: {why}"));
+            }
             let what = commits(l.base_behind, true);
             rows.push(row("git-merge", what, format!("on {base}"), button));
-            rows.extend(blocked(Act::Update, cx));
+            rows.extend(blocked(MergeOf::Base, cx));
         }
-        if l.ahead > 0 && l.remote.is_some() {
+        let rebased = self.rebased_in(t);
+        if let Some(r) = rebased.filter(|r| r.undo) {
+            let what = format!("Rebased onto {}", r.from);
+            let button = self.undo_button(t, cx);
+            rows.push(row("git-merge", what, String::new(), button));
+            if let Some((Act::UndoRebase, files)) = &self.branch_menu.blocked {
+                let act = Act::UndoRebase;
+                let files = self.render_blocked(t, act, files, on, pal, cx);
+                rows.push(blocked_box(pal).child(files).into_any_element());
+            }
+        }
+        if let Some(p) = rebased.and_then(|r| r.push.as_ref()) {
+            // Someone's new commits have the row for a pull.
+            if !p.moved {
+                let button = self.push_button(t, p, cx);
+                let what = crate::rebase::replaces(p);
+                rows.push(row("arrow-up", what, String::new(), button));
+            }
+        } else if l.ahead > 0 && l.remote.is_some() {
             let id = t.id.clone();
             let button = Button::new("branch-push")
                 .label("Push")
