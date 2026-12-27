@@ -6,7 +6,7 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 use gpui_kit::*;
 
 use crate::{
-    window_place::{Monitor, Place, Places, Spot, spot},
+    window_place::{Monitor, Place, Places, Spot, spot, unplaced},
     zoom,
 };
 
@@ -99,10 +99,17 @@ pub fn open<V: Render>(
     let main = main.and_then(|w| w.at);
     let saved = windows.places.get(name);
     let first = first.map(|s| s.map(|v| v * zoom::now()));
-    if let Some(spot) = spot(saved, first, main.as_ref(), &monitors(cx)) {
-        let bounds = spot.bounds.map(|v| v / zoom::of_screens());
-        options.display_id = Some(spot.monitor);
-        options.window_bounds = Some(if spot.maximized {
+    let to = if cx.compositor_name() == "Wayland" {
+        unplaced(saved, first).map(|(size, max)| (Bounds::new(Point::default(), size), max))
+    } else {
+        spot(saved, first, main.as_ref(), &monitors(cx)).map(|spot| {
+            options.display_id = Some(spot.monitor);
+            (spot.bounds, spot.maximized)
+        })
+    };
+    if let Some((bounds, maximized)) = to {
+        let bounds = bounds.map(|v| v / zoom::of_screens());
+        options.window_bounds = Some(if maximized {
             WindowBounds::Maximized(bounds)
         } else {
             WindowBounds::Windowed(bounds)
@@ -162,8 +169,11 @@ pub fn raise(window: AnyWindowHandle, cx: &mut App) {
     });
 }
 
-/// Before the window closes, by whatever way: `may` can keep it open, or save what is in it.
-/// GPUI has room for one such handler a window, and this module has it.
+/// Before the window closes by its close button, the system or [`close`]: `may` can keep it open, or
+/// save what is in it. GPUI has room for one such handler a window, and this module has it.
+///
+/// Quitting Bunshn does not come through here, and it ends every window. Text typed in one must be
+/// saved then too, by whoever owns it (`cx.on_app_quit`, as `BunshnApp` does for unsent messages).
 pub fn on_close(
     window: &Window,
     cx: &mut App,

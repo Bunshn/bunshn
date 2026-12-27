@@ -81,6 +81,17 @@ pub fn spot(
     })
 }
 
+/// Its size alone, and if it is maximised, for a system that puts windows where it likes. It is not
+/// made to fit: Wayland's screens are measured by their scale rounded up, so they look smaller than
+/// they are.
+pub fn unplaced(
+    saved: Option<&Place>,
+    first: Option<Size<Pixels>>,
+) -> Option<(Size<Pixels>, bool)> {
+    let size = saved.map(Place::size).or(first)?;
+    Some((size, saved.is_some_and(|p| p.maximized)))
+}
+
 /// The saved place, if some of it is still on its monitor.
 fn back<'a>(place: &Place, monitors: &'a [Monitor]) -> Option<(&'a Monitor, Bounds<Pixels>)> {
     let monitor = monitors.iter().find(|m| m.name == place.monitor)?;
@@ -223,6 +234,24 @@ mod tests {
         let was = place("m1", 1800., 900., 700., 600.);
         let want = at(1, rect(1220., 440., 700., 600.));
         assert_eq!(spot(Some(&was), None, None, &two()), Some(want));
+    }
+
+    /// Wayland counts 2560 x 1440 at 125% as 1280 x 720.
+    #[core::prelude::v1::test]
+    fn without_a_place_to_choose_the_size_is_not_cut_to_the_screen() {
+        let mut was = place("m1", 0., 0., 1900., 1000.);
+        was.maximized = true;
+        let cut = spot(
+            Some(&was),
+            None,
+            None,
+            &[monitor(1, rect(0., 0., 1280., 720.))],
+        );
+        assert!(cut.unwrap().bounds.size.width < px(1900.));
+        let whole = size(px(1900.), px(1000.));
+        assert_eq!(unplaced(Some(&was), None), Some((whole, true)));
+        assert_eq!(unplaced(None, Some(whole)), Some((whole, false)));
+        assert_eq!(unplaced(None, None), None);
     }
 
     #[core::prelude::v1::test]

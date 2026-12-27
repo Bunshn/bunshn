@@ -580,7 +580,13 @@ impl WindowsWindow {
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
             unsafe { SetWindowPlacement(hwnd, &placement)? };
+            // Bunshn patch: on a monitor with another scale, `WM_DPICHANGED` has sized it once
+            // more, though the placement was already in that monitor's pixels.
+            if unsafe { GetDpiForWindow(hwnd) } != dpi {
+                unsafe { SetWindowPlacement(hwnd, &placement)? };
+            }
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
