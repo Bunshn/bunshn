@@ -308,6 +308,12 @@ impl Core {
 }
 
 impl Search {
+    /// Nothing of a computer is shown any more, nor what it still answers.
+    pub fn forget(&mut self, computer: &str) {
+        self.of.retain(|o| o.computer != computer);
+        self.old.retain(|h| h.computer != computer);
+    }
+
     #[cfg(test)]
     pub fn look_for(&mut self, query: &str) {
         self.query = query.to_owned();

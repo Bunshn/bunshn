@@ -147,11 +147,8 @@ fn what_the_form_says_is_saved_and_the_rest_stays() {
             let sent = loop {
                 let (id, req) = phone.requests.recv_blocking().unwrap();
                 if let Request::SaveAutomation(a) = req {
-                    let mut saved = (*a).clone();
-                    if saved.id.is_empty() {
-                        saved.id = "new".into();
-                    }
-                    phone.hear(NetMsg::Response(id, Ok(Response::Automation(saved))));
+                    let saved = Response::Automation((*a).clone());
+                    phone.hear(NetMsg::Response(id, Ok(saved)));
                     break *a;
                 }
             };
@@ -188,7 +185,7 @@ fn what_the_form_says_is_saved_and_the_rest_stays() {
         ("Look at v1.2 of the shop", "q")
     );
     assert_eq!(sent.target, AutomationTarget::Thread(tid("n")));
-    let run = Request::RunAutomation { id: "new".into() };
+    let run = Request::RunAutomation { id: sent.id };
     assert_eq!(phone.asked().0, [run]);
     assert_eq!(core.automations().len(), 2);
 
@@ -197,6 +194,47 @@ fn what_the_form_says_is_saved_and_the_rest_stays() {
     phone.hear(NetMsg::Event(Event::AutomationDeleted { id: "a".into() }));
     assert!(smol::block_on(core.save_automation(form, false)).is_err());
     assert!(phone.asked().0.is_empty());
+}
+
+#[test]
+fn a_new_one_that_is_saved_again_after_a_lost_answer_is_still_one() {
+    let phone = with(vec![]);
+    let core = &phone.core;
+    let mut form = core.automation_form(String::new(), "Go".into()).unwrap();
+    let next = core.automation_form(String::new(), "Go".into()).unwrap();
+    assert!(!form.id.is_empty() && form.id != next.id);
+    // What the computer is asked to save; its answer is lost.
+    let lost = |form: AutoForm| {
+        std::thread::scope(|s| {
+            let saving = s.spawn(move || smol::block_on(core.save_automation(form, true)));
+            let sent = loop {
+                if let Request::SaveAutomation(a) = phone.requests.recv_blocking().unwrap().1 {
+                    break *a;
+                }
+            };
+            phone.hear(gone());
+            assert!(saving.join().unwrap().is_err());
+            sent
+        })
+    };
+    let first = lost(form.clone());
+    phone.hear(NetMsg::Online(None, vec![]));
+    // Again before the phone has heard of it, and after.
+    assert_eq!(lost(form.clone()), first);
+    phone.hear(NetMsg::Online(None, vec![]));
+    let saved = Automation {
+        last_run: Some(5),
+        ..first.clone()
+    };
+    phone.hear(NetMsg::Event(Event::AutomationSaved(saved.clone())));
+    form.text = "Go on".into();
+    let again = Automation {
+        prompt: "Go on".into(),
+        name: "Go on".into(),
+        ..saved
+    };
+    assert_eq!(lost(form), again);
+    assert_eq!(core.automations().len(), 1);
 }
 
 #[test]

@@ -42,7 +42,8 @@ impl Inner {
             match on {
                 true => self.request(req, Pending::Reply(tx)),
                 false => {
-                    self.until_online.push(wake);
+                    self.asks_wait.retain(|w| !w.is_closed());
+                    self.asks_wait.push(wake);
                     if let Some(net) = &self.net {
                         net.wake();
                     }
@@ -57,6 +58,7 @@ impl Inner {
         match on {
             true => w.request(req, Asked::Reply(tx)),
             false => {
+                w.until_online.retain(|w| !w.is_closed());
                 w.until_online.push(wake);
                 w.wake();
             }

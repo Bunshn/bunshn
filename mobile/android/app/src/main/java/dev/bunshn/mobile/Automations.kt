@@ -273,7 +273,9 @@ private fun AutomationForm(
     val dictation = app.dictation
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
-    val isNew = start.id.isEmpty()
+    val isNew = start.isNew
+    // The same when the phone is turned: a second Save is of the same one.
+    val id by rememberSaveable { mutableStateOf(start.id) }
     var edited by rememberSaveable { mutableStateOf(start.text) }
     val text = words ?: edited
     val type = { it: String -> if (words == null) edited = it else onWords(it) }
@@ -310,7 +312,7 @@ private fun AutomationForm(
         }
     }
     val form = AutoForm(
-        start.id, text,
+        id, isNew, text,
         if (isDaily) AutoWhen.Daily(minute.toUShort(), days.toUByte())
         else AutoWhen.Every(((count.toLongOrNull() ?: 0L) * UNITS[unit].second).coerceIn(0, Int.MAX_VALUE.toLong()).toUInt()),
         target(where),
@@ -418,11 +420,6 @@ private fun AutomationForm(
                 Text(says.agent, color = if (says.like.isEmpty()) colours.onSurface else muted, fontSize = 14.sp, lineHeight = 19.sp)
             }
         }
-        Text(
-            if (says.alone) "It works while you are away, and does everything without asking."
-            else "It works while you are away. What it may not do alone waits for you as a notification.",
-            Modifier.padding(top = 10.dp), if (says.alone) colours.tertiary else muted, fontSize = 13.sp, lineHeight = 18.sp,
-        )
     }
     Column(Modifier.imePadding().padding(top = 14.dp), Arrangement.spacedBy(10.dp)) {
         ErrorNote(dictation.error)
@@ -433,6 +430,11 @@ private fun AutomationForm(
         }
         ErrorNote(error)
         if (says.wrong.isNotEmpty()) Text(says.wrong, color = colours.error, fontSize = 14.sp)
+        Text(
+            if (says.alone) "It works while you are away, and does everything without asking."
+            else "It works while you are away. What it may not do alone waits for you as a notification.",
+            color = if (says.alone) colours.tertiary else muted, fontSize = 13.sp, lineHeight = 18.sp,
+        )
         val ready = online && !saving && says.wrong.isEmpty() && text.isNotBlank() && !dictation.writing
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Primary("Save", ready) { save(false) }
