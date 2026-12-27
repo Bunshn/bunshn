@@ -331,6 +331,26 @@ for (const shell of shells) {
       }
     });
 
+    test("the stable line refuses a test build that is marked as the latest release", async () => {
+      const was = latest;
+      latest = release("1.1.0-dev.10");
+      try {
+        await refuses(shell, {}, /names a test build, 1\.1\.0-dev\.10, as the latest release/);
+      } finally {
+        latest = was;
+      }
+    });
+
+    test("refuses what does not come by the protocol of the address", async () => {
+      const was = served;
+      served = served.replace(`${base}/releases`, "https://127.0.0.1:1/releases");
+      try {
+        await refuses(shell, { version: "1.0.0" }, windows ? /not secure: http:/ : /download failed: .*rotocol "?http/);
+      } finally {
+        served = was;
+      }
+    });
+
     test("refuses another processor", () =>
       refuses(shell, {
         env: windows ? { PROCESSOR_ARCHITECTURE: "ARM64" } : mac ? shim("sysctl", "echo 0") : shim("uname", '[ "$1" = -m ] && echo aarch64 || echo Linux'),
@@ -397,6 +417,14 @@ for (const shell of shells) {
       if (linux) assert.deepEqual(fs.readdirSync(join(home, ".local/bin")), []);
       assert.equal(fs.readFileSync(join(data, "bunshn.db"), "utf8"), "threads\n");
       if (windows && !ci) execFileSync("reg", ["add", UNINSTALL, "/v", "InstallLocation", "/d", app, "/f"]);
+    });
+
+    if (!windows) test("leaves a folder that is not Bunshn's alone", async () => {
+      fs.mkdirSync(app, { recursive: true });
+      fs.writeFileSync(join(app, "mine.txt"), "mine\n");
+      await refuses(shell, { uninstall: true }, /not a Bunshn install/);
+      await refuses(shell, {}, /not a Bunshn install/);
+      fs.rmSync(app, { recursive: true });
     });
   });
 }

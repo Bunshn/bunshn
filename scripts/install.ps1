@@ -48,8 +48,17 @@ param([switch]$Dev, [string]$Version, [switch]$Uninstall)
         try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-', '' }
         finally { $stream.Dispose() }
     }
+    # Only by the protocol of the address above (https): Windows PowerShell follows a redirect to http.
+    function Get-Web([string]$url, [string]$to) {
+        $more = if ($to) { @{ OutFile = $to; PassThru = $true } } else { @{} }
+        $answer = Invoke-WebRequest -UseBasicParsing $url @more
+        $from = $answer.BaseResponse.ResponseUri  # Windows PowerShell; the next line is PowerShell 7
+        if (-not $from) { $from = $answer.BaseResponse.RequestMessage.RequestUri }
+        if ($from.Scheme -ne ([uri]$api).Scheme) { throw "It came from an address that is not secure: $($from.Scheme)://$($from.Host)" }
+        $answer
+    }
     function Save-File([string]$url, [string]$to) {
-        try { Invoke-WebRequest -UseBasicParsing $url -OutFile $to }
+        try { $null = Get-Web $url $to }
         catch {
             if ([int]$_.Exception.Response.StatusCode -eq 404) {
                 throw "There is no $($url.Split('/')[-1]), so this script cannot check Bunshn ${Version}: it is not out, or older than such signatures. See $page"
@@ -88,7 +97,7 @@ param([switch]$Dev, [string]$Version, [switch]$Uninstall)
         # 1. The version. What GitHub says here is not trusted: the signed list has to name it too.
         $given = [bool]$Version
         if (-not $given) {
-            try { $releases = Invoke-RestMethod -UseBasicParsing $(if ($Dev) { "${api}?per_page=100" } else { "$api/latest" }) }
+            try { $releases = (Get-Web $(if ($Dev) { "${api}?per_page=100" } else { "$api/latest" })).Content | ConvertFrom-Json }
             catch { throw "GitHub did not say which versions there are. Try again later. ($($_.Exception.Message))" }
             $Version = if ($Dev) {
                 # The highest test build that has a file for Windows.
@@ -97,6 +106,8 @@ param([switch]$Dev, [string]$Version, [switch]$Uninstall)
                 } | ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { ConvertTo-Order $_ } | Select-Object -Last 1
             } else { "$($releases.tag_name)" -replace '^v', '' }
             if (-not (ConvertTo-Order $Version)) { throw "There is no version for this system yet: $page" }
+            # Whoever can edit the releases can mark a test build "latest"; its signature is good.
+            if (-not $Dev -and $Version -like '*-dev.*') { throw "GitHub names a test build, $Version, as the latest release, so it was not installed. For test builds, use -Dev." }
             if (Test-Path -LiteralPath "$dir\bunshn-server.exe") {
                 $old = try { Get-Said "$dir\bunshn-server.exe" } catch { '' }  # one that does not run is repaired
                 if ((ConvertTo-Order $old) -gt (ConvertTo-Order $Version)) {

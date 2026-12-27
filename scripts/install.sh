@@ -125,6 +125,10 @@ main() {
         *) fail 'Bunshn runs on Linux, macOS and Windows. For Windows there is install.ps1.' ;;
     esac
     stop_if_running
+    # Before anything replaces or deletes it.
+    if [ -e "$app" ] || [ -L "$app" ]; then
+        [ -f "$app$inside/bunshn-desktop" ] || fail "$app is not a Bunshn install; move it away first."
+    fi
 
     if [ -n "$uninstall" ]; then
         if [ "$system" = macos ]; then
@@ -157,9 +161,6 @@ main() {
             if [ -e "$bin/$p" ] && [ ! -L "$bin/$p" ]; then fail "$bin/$p is a file of yours; move it away first."; fi
         done
     fi
-    if [ -e "$app" ] || [ -L "$app" ]; then
-        [ -f "$app$inside/bunshn-desktop" ] || fail "$app is not a Bunshn install; move it away first."
-    fi
 
     mkdir -p "${app%/*}"
     # Beside the target, so that the last step is a rename.
@@ -187,6 +188,10 @@ main() {
             version=$(awk -F'"' '/^[ \t]*"tag_name"[ \t]*:/ { print substr($4, 2); exit }' "$temp/fields")
         fi
         is_version "$version" || fail "There is no version for this system yet: $page"
+        # Whoever can edit the releases can mark a test build "latest"; its signature is good.
+        case $version in
+            *-dev.*) [ -n "$dev" ] || fail "GitHub names a test build, $version, as the latest release, so it was not installed. For test builds, use --dev." ;;
+        esac
     fi
     if [ -f "$app$inside/bunshn-server" ] && [ -z "$chosen" ]; then
         old=$(said "$app$inside/bunshn-server")
