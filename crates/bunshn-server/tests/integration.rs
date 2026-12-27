@@ -9828,6 +9828,50 @@ async fn an_agent_is_found_through_the_login_shell() {
     assert!(found.version.is_some());
 }
 
+/// As on macOS, where the desktop starts it from a thread that has the signals blocked: it would
+/// never hear that a child has ended either.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_started_with_blocked_signals_takes_them() {
+    use std::os::unix::process::CommandExt as _;
+    let data = temp_dir("signals");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"));
+    cmd.arg("--data-dir").arg(&data);
+    cmd.args(["--addr", "127.0.0.1:0"]);
+    // SAFETY: only async-signal-safe calls, on a set of its own.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            match libc::sigprocmask(libc::SIG_SETMASK, &all, std::ptr::null_mut()) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while load_pairing(&data).is_err() {
+        assert!(std::time::Instant::now() < until, "it did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // SAFETY: takes numbers only; the child is not waited for yet.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if std::time::Instant::now() > until {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ended, "it did not hear SIGTERM");
+}
+
 /// `--owned`: the server exits once its stdin (the desktop) closes, releasing the data dir.
 #[tokio::test(flavor = "multi_thread")]
 async fn owned_server_exits_when_stdin_closes() {

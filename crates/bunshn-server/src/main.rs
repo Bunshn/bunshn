@@ -27,6 +27,8 @@ fn main() -> Result<()> {
         let bt = std::backtrace::Backtrace::force_capture();
         eprintln!("panic: {info}\n{bt}");
     }));
+    #[cfg(unix)]
+    take_signals();
     #[cfg(windows)]
     win_path::refresh();
     #[cfg(target_os = "macos")]
@@ -35,6 +37,20 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// A program starts with the signals blocked that its parent's thread had blocked, and hands that
+/// on. On macOS the desktop starts this one from a thread of the system's pool, which blocks nearly
+/// all: no end of a child would be noticed (SIGCHLD), and agents would not see a SIGTERM. Before
+/// any other thread starts, as those inherit it too.
+#[cfg(unix)]
+fn take_signals() {
+    // SAFETY: `none` is set before it is read and outlives the calls.
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
 }
 
 async fn run() -> Result<()> {
