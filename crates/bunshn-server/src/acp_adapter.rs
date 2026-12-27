@@ -11,7 +11,7 @@ use std::{
 
 use bunshn_client::words::{own_tool, used_tool};
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
     checkpoint::fail_turn,
+    goalcheck::{self, Judge, Rounds},
     limits::only_reads,
     provider::{Left, ProviderAdapter, note, plan_mode, still_running, unused},
     store::{Store, ThreadCtx, bad, lock},
@@ -124,6 +125,9 @@ struct SessionState {
     cost_base: f64,
     /// Context use from the latest `usage_update` (`used`, `size`).
     context: Option<(u64, u64)>,
+    /// The turn works on this goal; what its rounds have used so far.
+    goal: Option<Rounds>,
+    used: Option<Usage>,
     /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
     agents: Vec<AgentInfo>,
     agent: Option<String>,
@@ -549,8 +553,10 @@ impl AcpAdapter {
         };
         let session_id = {
             let mut st = session.state();
-            st.turn = Some(turn_id);
+            st.turn = Some(turn_id.clone());
             st.interrupting = false;
+            (st.goal, st.used) = (None, None);
+            st.goal = ctx.goal.as_ref().map(|g| Rounds::new(g.text.clone()));
             st.session_id.clone().unwrap_or_default()
         };
         let mut prompt = vec![json!({"type": "text", "text": text})];
@@ -567,14 +573,81 @@ impl AcpAdapter {
             );
             self.emit(&thread_id, None, vec![note(&thread_id, &blind)]);
         }
-        let res = session
-            .proc()
-            .request(
-                "session/prompt",
-                json!({"sessionId": session_id, "prompt": prompt}),
-            )
-            .await;
-        self.finish_turn(&session, res);
+        loop {
+            let p = json!({"sessionId": session_id, "prompt": prompt});
+            let res = session.proc().request("session/prompt", p).await;
+            match self.check_round(&session, &ctx, &turn_id, res).await {
+                Ok(text) => prompt = vec![json!({"type": "text", "text": text})],
+                Err(res) => return self.finish_turn(&session, res),
+            }
+        }
+    }
+
+    /// The agent ended its work with `res`. Was it a round of a goal, that one is judged: `Ok` is
+    /// the prompt of the next round, `Err` how the turn ends.
+    async fn check_round(
+        &self,
+        s: &Arc<Session>,
+        ctx: &ThreadCtx,
+        turn: &TurnId,
+        res: Result<Value, RpcError>,
+    ) -> Result<String, Result<Value, RpcError>> {
+        let thread_id = &s.thread_id;
+        let (goal, reply, tools, tokens, usd, model, events) = {
+            let mut st = s.state();
+            let ended = |v: &Value| v["stopReason"].as_str().unwrap_or("end_turn") == "end_turn";
+            let ours = st.turn.as_ref() == Some(turn) && !st.interrupting;
+            let v = match res {
+                Ok(v) if ours && st.goal.is_some() && ended(&v) => v,
+                res => return Err(res),
+            };
+            let events: Vec<Event> = flush_msg(&mut st, thread_id).into_iter().collect();
+            let round = usage(&mut st, &v);
+            let tokens = round.as_ref().map_or(0, |u| {
+                let grok = &v["_meta"]["usage"]["cachedReadTokens"];
+                let cached = v["usage"]["cachedReadTokens"].as_u64().or(grok.as_u64());
+                u.input_tokens.saturating_sub(cached.unwrap_or(0)) + u.output_tokens
+            });
+            st.used = sum(st.used.take(), round);
+            let usd = st.used.as_ref().map_or(0.0, |u| u.cost_usd);
+            let model = st.model.clone().or_else(|| ctx.thread.model.clone());
+            let g = st.goal.as_mut().expect("asked above");
+            g.checking = true;
+            let (goal, reply) = (g.goal.clone(), std::mem::take(&mut g.reply));
+            (goal, reply, g.tools, tokens, usd, model, events)
+        };
+        self.emit(thread_id, None, events);
+        lock(&self.0.store).goal_progress(thread_id, tokens, tools);
+        let stopped = || {
+            let st = s.state();
+            st.turn.as_ref() != Some(turn) || st.interrupting
+        };
+        let judge = Judge {
+            provider: ctx.thread.provider,
+            bin: &self.0.spec.bin,
+            model,
+        };
+        let on = (goal.as_str(), reply.as_str());
+        let after = goalcheck::after_round(&self.0.store, judge, thread_id, on, usd, stopped).await;
+        let mut st = s.state();
+        if let Some(u) = &mut st.used {
+            u.cost_usd += after.spent.usd;
+            u.input_tokens += after.spent.input;
+            u.output_tokens += after.spent.output;
+        }
+        // Its usage is counted already.
+        let done = |why: &str| Ok(json!({"stopReason": why}));
+        if st.turn.as_ref() != Some(turn) || st.interrupting {
+            return Err(done("cancelled"));
+        }
+        let Some(reason) = after.next else {
+            return Err(done(after.error.as_deref().unwrap_or("end_turn")));
+        };
+        st.goal.as_mut().expect("asked above").next();
+        st.denied = false;
+        drop(st);
+        let heard = lock(&self.0.store).goal_heard(thread_id);
+        Ok(goalcheck::next_prompt(&goal, &reason, &heard))
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
@@ -599,6 +672,10 @@ impl AcpAdapter {
         };
         let interrupted = std::mem::take(&mut st.interrupting);
         let denied = std::mem::take(&mut st.denied);
+        // A no ends the agent's run. The goal waits for what the user has to say.
+        if st.goal.take().is_some() && denied {
+            lock(&self.0.store).goal_ends(&s.thread_id, GoalStatus::Paused);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         // Grok leaves a tool cut off by a cancel in progress.
@@ -621,37 +698,12 @@ impl AcpAdapter {
                     "cancelled" if denied => (true, None),
                     other => (false, Some(other.to_owned())),
                 };
-                let cost = (st.cost_seen - st.cost_base).max(0.0);
-                st.cost_base = st.cost_seen;
-                let u = &v["usage"];
-                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
-                // Grok reports usage in `_meta`: input already includes cache reads, and the
-                // cost is in ticks of 1e-10 USD.
-                let grok = &v["_meta"]["usage"];
-                let usage = if u.is_object() {
-                    Some(Usage {
-                        input_tokens: n(u, "inputTokens")
-                            + n(u, "cachedReadTokens")
-                            + n(u, "cachedWriteTokens"),
-                        output_tokens: n(u, "outputTokens"),
-                        cost_usd: cost,
-                        context_used: st.context.map(|c| c.0),
-                        context_window: st.context.map(|c| c.1),
-                    })
-                } else {
-                    grok.is_object().then(|| Usage {
-                        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
-                        output_tokens: n(grok, "outputTokens"),
-                        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
-                        context_used: None,
-                        context_window: None,
-                    })
-                };
-                (ok, error, usage)
+                (ok, error, usage(&mut st, v))
             }
             Err(_) if interrupted => (false, Some("interrupted".to_owned()), None),
             Err(e) => (false, Some(e.message.clone()), None),
         };
+        let usage = sum(st.used.take(), usage);
         events.push(Event::TurnCompleted {
             thread_id: s.thread_id.clone(),
             turn_id,
@@ -810,6 +862,9 @@ impl AcpAdapter {
                         },
                     );
                     merge_tool(&mut st, call_id, u);
+                    if let Some(g) = &mut st.goal {
+                        g.tools = true;
+                    }
                 }
             }
             Some("tool_call_update") => {
@@ -1112,9 +1167,54 @@ pub(crate) fn pick_mode(
         .flatten()
 }
 
+/// What the agent says a prompt used.
+fn usage(st: &mut SessionState, v: &Value) -> Option<Usage> {
+    let cost = (st.cost_seen - st.cost_base).max(0.0);
+    st.cost_base = st.cost_seen;
+    let u = &v["usage"];
+    let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
+    // Grok reports usage in `_meta`: input already includes cache reads, and the cost is in ticks
+    // of 1e-10 USD.
+    let grok = &v["_meta"]["usage"];
+    if u.is_object() {
+        return Some(Usage {
+            input_tokens: n(u, "inputTokens")
+                + n(u, "cachedReadTokens")
+                + n(u, "cachedWriteTokens"),
+            output_tokens: n(u, "outputTokens"),
+            cost_usd: cost,
+            context_used: st.context.map(|c| c.0),
+            context_window: st.context.map(|c| c.1),
+        });
+    }
+    grok.is_object().then(|| Usage {
+        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
+        output_tokens: n(grok, "outputTokens"),
+        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
+        context_used: None,
+        context_window: None,
+    })
+}
+
+/// What a goal's rounds used so far, and one more; the context is the last one's.
+fn sum(so_far: Option<Usage>, more: Option<Usage>) -> Option<Usage> {
+    match (so_far, more) {
+        (Some(a), Some(b)) => Some(Usage {
+            input_tokens: a.input_tokens + b.input_tokens,
+            output_tokens: a.output_tokens + b.output_tokens,
+            cost_usd: a.cost_usd + b.cost_usd,
+            ..b
+        }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Finish the streaming assistant message, if any.
 fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = st.msg.take()?;
+    if let Some(g) = st.goal.as_mut().filter(|_| !text.trim().is_empty()) {
+        g.reply.clone_from(&text);
+    }
     (!text.trim().is_empty()).then(|| Event::MessageAppended {
         thread_id: thread_id.clone(),
         role: Role::Assistant,
@@ -1265,6 +1365,10 @@ impl ProviderAdapter for AcpAdapter {
             return Ok(());
         }
         st.interrupting = true;
+        // Between two rounds of a goal the agent does nothing: the check sees it.
+        if st.goal.as_ref().is_some_and(|g| g.checking) {
+            return Ok(());
+        }
         let sid = st.session_id.clone().unwrap_or_default();
         drop(st);
         session

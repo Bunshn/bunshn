@@ -1,6 +1,7 @@
 //! Goals: a thread works in rounds until its harness's own check says that the goal is met. All
-//! rounds are one turn. Claude (`claude.rs`) and Codex (`codex.rs`) loop by themselves; what is
-//! here counts, and says when they must stop.
+//! rounds are one turn. Claude (`claude.rs`) and Codex (`codex.rs`) loop by themselves, for
+//! OpenCode and Grok Bunshn does (`goalcheck.rs`); what is here counts, and says when they must
+//! stop.
 //!
 //! Spending while nobody looks, so:
 //! - Only a user's request starts a goal or raises its cap. `/goal` in a prompt that anybody else
@@ -22,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Core, IfRestarting,
+    Core, IfRestarting, goalcheck,
     store::{SeqEvent, Store, ThreadCtx, append, bad, internal, lock, now_ms, record},
 };
 
@@ -75,6 +76,9 @@ struct Held {
     /// The harness's process ends with the turn, and these with it.
     #[serde(default)]
     takes: Option<Vec<String>>,
+    /// Queued prompts that the next round takes along (Bunshn's loop only).
+    #[serde(default)]
+    heard: Vec<i64>,
 }
 
 /// What a harness needs to know of a goal it is to work on, with what is left of the cap.
@@ -93,6 +97,7 @@ impl GoalRun {
     pub fn prompt(&self, p: Provider) -> String {
         match p {
             Provider::ClaudeCode => format!("/goal {}", self.text),
+            _ if goalcheck::loops(p) => goalcheck::first_prompt(&self.text, self.first),
             _ if self.first => self.text.clone(),
             _ => format!("Go on with this goal: {}", self.text),
         }
@@ -121,6 +126,7 @@ impl Held {
             since: 0,
             unpriced: 0,
             takes: None,
+            heard: Vec::new(),
         }
     }
 
@@ -187,7 +193,10 @@ impl Held {
         };
         Some(match g.status {
             GoalStatus::Met => format!("Goal met {after}{cost}."),
-            GoalStatus::Unmet => format!("The goal cannot be met, {after}{cost}."),
+            GoalStatus::Unmet => match g.rounds.last().map_or("", |r| r.reason.as_str()) {
+                "" => format!("The goal cannot be met, {after}{cost}."),
+                why => format!("The goal cannot be met, {after}{cost}: {why}"),
+            },
             GoalStatus::Ended => format!("The goal is over, {after}{cost}."),
             GoalStatus::Capped if self.spent() => {
                 format!("Paused at {}, {after}.", stops_at(g, p))
@@ -288,6 +297,12 @@ fn say(
     record(tx, events, note)
 }
 
+/// A reason is a model's words.
+fn cut(reason: &str) -> String {
+    let shown = bunshn_client::words::visible(reason);
+    shown.chars().take(REASON_MAX).collect()
+}
+
 /// The running round is over, and `reason` is why that was not enough.
 fn close_round(
     tx: &Transaction<'_>,
@@ -301,10 +316,7 @@ fn close_round(
         return Ok(());
     };
     r.ended_at = Some(now);
-    r.reason = bunshn_client::words::visible(reason)
-        .chars()
-        .take(REASON_MAX)
-        .collect();
+    r.reason = cut(reason);
     let mut line = format!("Round {} \u{b7} {}", r.number, time(round_ms(r, now)));
     if !r.reason.is_empty() {
         line += &format!(" \u{b7} Not yet: {}", r.reason);
@@ -513,9 +525,6 @@ fn check_cap(cap: &GoalCap) -> Result<(), ProtoError> {
 /// Whether the thread can work on a goal at all.
 fn can(ctx: &ThreadCtx) -> Result<(), ProtoError> {
     let t = &ctx.thread;
-    if !matches!(t.provider, Provider::ClaudeCode | Provider::Codex) {
-        return Err(bad("goals work with Claude Code and Codex"));
-    }
     if t.origin == Some(ThreadOrigin::Side) {
         return Err(bad("a side chat has no goal of its own"));
     }
@@ -600,6 +609,19 @@ impl Store {
         })
     }
 
+    /// What failed the turn that worked on the goal was a usage limit after all.
+    pub(crate) fn goal_limited(&mut self, thread: &ThreadId) {
+        let done = self.mutate(|tx, events| {
+            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Failed);
+            let Some(mut h) = h else { return Ok(()) };
+            h.goal.status = GoalStatus::Limited;
+            put(tx, events, &h)
+        });
+        if let Err(e) = done {
+            eprintln!("goal: {}", e.message);
+        }
+    }
+
     /// The process that works on the goal ends with its turn, and `running` with it.
     pub(crate) fn goal_takes(&mut self, thread: &ThreadId, running: Vec<String>) {
         let done = self.mutate(|tx, _| {
@@ -647,6 +669,7 @@ impl Store {
             h.goal.status = GoalStatus::Working;
             (h.ending, h.again, h.idle) = (None, false, 0);
             h.takes = None;
+            h.heard.clear();
             h.since = h.goal.rounds.len();
             h.open_round(now_ms());
             put(tx, events, &h)
@@ -753,6 +776,59 @@ impl Store {
         if let Err(e) = done {
             eprintln!("goal: {}", e.message);
         }
+    }
+
+    /// [`Self::goal_ends`], as Bunshn's own check found for `reason`.
+    pub(crate) fn goal_judged(&mut self, thread: &ThreadId, how: GoalStatus, reason: &str) {
+        let done = self.mutate(|tx, _| {
+            let Some(mut h) = find(tx, thread)?.filter(Held::working) else {
+                return Ok(());
+            };
+            if let Some(r) = h.goal.rounds.last_mut() {
+                r.reason = cut(reason);
+            }
+            write(tx, &h)
+        });
+        if let Err(e) = done {
+            eprintln!("goal: {}", e.message);
+        }
+        self.goal_ends(thread, how);
+    }
+
+    /// The user wants the first queued prompt read now: the goal's next round takes it along.
+    /// False when no goal works on the thread in Bunshn's loop.
+    pub(crate) fn goal_hears(&mut self, thread: &ThreadId) -> Result<bool, ProtoError> {
+        let first = self.first_queued(thread);
+        let loops = goalcheck::loops(self.ctx(thread)?.thread.provider);
+        self.mutate(|tx, _| {
+            let h = find(tx, thread)?.filter(|h| loops && h.working());
+            let (Some(mut h), Some(id)) = (h, first) else {
+                return Ok(false);
+            };
+            h.heard.push(id);
+            write(tx, &h).map(|()| true)
+        })
+    }
+
+    /// What the round that begins takes along, out of the queue and into the chat.
+    pub(crate) fn goal_heard(&mut self, thread: &ThreadId) -> Vec<String> {
+        let heard = self.mutate(|tx, _| {
+            let Some(mut h) = find(tx, thread)?.filter(|h| !h.heard.is_empty()) else {
+                return Ok(Vec::new());
+            };
+            let heard = std::mem::take(&mut h.heard);
+            write(tx, &h).map(|()| heard)
+        });
+        let mut texts = Vec::new();
+        for id in heard.unwrap_or_default() {
+            // One that the user took back meanwhile is not there.
+            if let Ok(p) = self.take_queued(thread, id)
+                && let Err(e) = self.steered(thread, &p.text).map(|()| texts.push(p.text))
+            {
+                eprintln!("goal: {}", e.message);
+            }
+        }
+        texts
     }
 
     /// The goals above `thread` that work and are at their cap, by what `thread` spent.

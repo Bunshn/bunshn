@@ -419,6 +419,7 @@ impl Core {
             Some(_) => st.limit_known(thread, w),
             None => {
                 let e = stopped(thread, name_of(w), w.resets_at, false);
+                st.goal_limited(thread);
                 st.emit(thread, None, vec![e])
             }
         };

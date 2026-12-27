@@ -254,11 +254,9 @@ impl BunshnApp {
 
     /// `/goal` is offered here.
     pub(crate) fn can_have_goal(&self) -> bool {
-        let its = |p| matches!(p, Provider::ClaudeCode | Provider::Codex);
         match (&self.draft, self.selected_thread()) {
-            (Some(d), _) => its(d.provider),
-            (None, Some(t)) => its(t.provider) && !is_side(t),
-            _ => false,
+            (Some(_), _) => true,
+            (None, t) => t.is_some_and(|t| !is_side(t)),
         }
     }
 

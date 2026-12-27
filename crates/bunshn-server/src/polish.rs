@@ -16,7 +16,7 @@ use crate::store::bad;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// OpenCode config for one-shot calls: every permission denied, so no tool runs.
-const OPENCODE_DENY: &str = r#"{"permission":{"*":"deny"}}"#;
+pub const OPENCODE_DENY: &str = r#"{"permission":{"*":"deny"}}"#;
 
 /// The full prompt: the mode's instruction, then the transcript.
 pub fn prompt(instruction: &str, text: &str) -> String {

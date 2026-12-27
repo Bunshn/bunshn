@@ -44,11 +44,61 @@ struct Fake {
     session_id: String,
     stdin: std::io::StdinLock<'static>,
     handshake: Value,
+    /// Rounds of the goal so far.
+    rounds: u32,
 }
 
 impl Fake {
     fn reply(&self, id: &Value, result: Value) {
         send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    /// A round of a goal of Bunshn's loop, as Grok would do it: a tool, then "round N", for
+    /// `[cost USD]`. `[hold N]` stays in round N until it is stopped, `[ask N]` asks for a
+    /// permission.
+    fn round(&mut self, text: &str, prompt_id: &Value) {
+        let goal = common::goal_in(text).unwrap().to_owned();
+        self.rounds = if text.contains("Work until") {
+            1
+        } else {
+            self.rounds + 1
+        };
+        let n = self.rounds;
+        let now = |name| common::tag(&goal, name) == Some(f64::from(n));
+        log(&format!("round {n}"));
+        if now("hold") {
+            while next_msg(&mut self.stdin).is_some_and(|m| m["method"] != "session/cancel") {}
+            return self.reply(prompt_id, json!({"stopReason": "cancelled"}));
+        }
+        if now("limit") {
+            return send(&json!({"jsonrpc": "2.0", "id": prompt_id,
+                "error": {"code": -32603, "message": "out of credits"}}));
+        }
+        if now("ask") {
+            return self.play("approval_deny", prompt_id);
+        }
+        let update = |u: Value| {
+            send(&json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": self.session_id, "update": u}}));
+        };
+        let call = format!("call_{n}");
+        update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": call, "title": "read_file",
+            "rawInput": {}}),
+        );
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": call,
+            "status": "completed"}),
+        );
+        update(json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": format!("round {n}")}}));
+        let ticks = common::tag(&goal, "cost").unwrap_or(0.0) * 1e10;
+        self.reply(
+            prompt_id,
+            json!({"stopReason": "end_turn", "_meta": {"usage": {
+            "inputTokens": 10_000, "cachedReadTokens": 9000, "outputTokens": 10,
+            "costUsdTicks": ticks as u64}}}),
+        );
     }
 
     /// Replay a transcript for the prompt request `prompt_id`.
@@ -80,6 +130,12 @@ impl Fake {
 }
 
 fn main() {
+    if let Some((text, usd)) = common::judges("fake-acp.log") {
+        let usage = json!({"input_tokens": 100, "cache_read_input_tokens": 10, "output_tokens": 5});
+        let answer = json!({"text": text, "stopReason": "end_turn", "usage": usage,
+            "total_cost_usd": usd});
+        return println!("{answer:#}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
     log(&format!(
@@ -100,6 +156,7 @@ fn main() {
         session_id: String::new(),
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
         handshake,
+        rounds: 0,
     };
     while let Some(m) = next_msg(&mut fake.stdin) {
         let method = m["method"].as_str().unwrap_or_default().to_owned();
@@ -185,6 +242,7 @@ fn main() {
                     log(&format!("part: {} {}", part["type"], part["mimeType"]));
                 }
                 match text {
+                    t if common::goal_in(t).is_some() => fake.round(t, &id),
                     t if t.contains("[crash]") => {
                         send(
                             &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
