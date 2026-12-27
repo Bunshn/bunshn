@@ -540,7 +540,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
-            Self::show_commit(view, window, cx);
+            Self::show_commit(view, true, window, cx);
         }
     }
 
@@ -554,7 +554,7 @@ impl BunshnApp {
     ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
             view.update(cx, |v, _| v.then = Some(Then::Act(act)));
-            Self::show_commit(view, window, cx);
+            Self::show_commit(view, true, window, cx);
         }
     }
 
@@ -568,12 +568,17 @@ impl BunshnApp {
     ) {
         if let Some(view) = self.commit_view(local, window, cx) {
             view.update(cx, |v, _| v.then = Some(Then::Move(moves)));
-            Self::show_commit(view, window, cx);
+            // An answer opens it: the user may be writing by now.
+            let takes = !self.writes(window, cx);
+            self.open_beside(window, cx, |window, cx| {
+                Self::show_commit(view, takes, window, cx)
+            });
         }
     }
 
-    fn show_commit(view: Entity<CommitView>, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = std::cell::Cell::new(true);
+    /// `takes`: its message gets the keyboard.
+    fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
+        let focus = std::cell::Cell::new(takes);
         let msg = view.read(cx).msg.clone();
         window.open_dialog(cx, move |d, window, cx| {
             if focus.replace(false) {

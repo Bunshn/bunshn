@@ -317,6 +317,27 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// The user pressed it outside the menu: what it asks gets the keyboard, unless they write by
+    /// then.
+    pub(crate) fn press_sync(
+        &mut self,
+        thread: ThreadId,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.blur(cx);
+        self.sync_branch(thread, act, false, window, cx);
+    }
+
+    /// For a question that comes in its place: the menu's own text box is gone with it.
+    fn menu_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_menu.open = None;
+        if self.branch_menu.search.focus_handle(cx).is_focused(window) {
+            window.blur(cx);
+        }
+    }
+
     /// Do it, or show what is in the way.
     pub(crate) fn sync_branch(
         &mut self,
@@ -362,11 +383,11 @@ impl BunshnApp {
                     return;
                 }
                 Some(Ok(Response::Sync(SyncOutcome::OnRemote(ask)))) => {
-                    app.branch_menu.open = None;
+                    app.menu_to_question(window, cx);
                     return app.ask_rebase(thread, ask, stash, window, cx);
                 }
                 Some(Ok(Response::Sync(SyncOutcome::Replaced(own)))) => {
-                    app.branch_menu.open = None;
+                    app.menu_to_question(window, cx);
                     return app.ask_replaced(thread, own, stash, window, cx);
                 }
                 Some(Err(e)) => e,

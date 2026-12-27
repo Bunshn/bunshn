@@ -1957,12 +1957,16 @@ impl BunshnApp {
         cx: &mut App,
         open: impl FnOnce(&mut Window, &mut App),
     ) {
-        let writes = window.has_focused_input(cx) || self.term_focus.is_focused(window);
-        let at = window.focused(cx).filter(|_| writes);
+        let at = window.focused(cx).filter(|_| self.writes(window, cx));
         open(window, cx);
         if let Some(at) = at {
             window.focus(&at, cx);
         }
+    }
+
+    /// The user is in a text box or the terminal.
+    pub(crate) fn writes(&self, window: &mut Window, cx: &mut App) -> bool {
+        window.has_focused_input(cx) || self.term_focus.is_focused(window)
     }
 }
 

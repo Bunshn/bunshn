@@ -108,7 +108,7 @@ impl MemoryPage {
     }
 
     /// The user changed the open note and did not save it.
-    fn changed(&self, cx: &App) -> bool {
+    pub(crate) fn changed(&self, cx: &App) -> bool {
         self.open.is_some() && self.typed(cx) != self.shown
     }
 
@@ -1451,6 +1451,62 @@ mod tests {
             app.prefs.memory.open = None;
         });
         assert!(quits(cx));
+    }
+
+    /// Another device asked for the restart: who is at this one may be typing.
+    #[gpui_kit::test]
+    fn a_remote_restart_leaves_the_note_and_the_keyboard(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::component::WindowExt as _;
+        let (app, cx) = crate::drawn::main_window(cx);
+        let main = cx.update(|window, _| window.window_handle());
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, crate::drawn::project("p", "t1"));
+            app.threads = vec![crate::drawn::working(1)];
+            app.selected = Some(ThreadId("t1".into()));
+            app.open_settings(Page::Memory, cx)
+        });
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let mut there = VisualTestContext::from_window(window, cx);
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.memory.open = Some((1, 3));
+            let text = app.prefs.memory.text.clone();
+            text.update(cx, |s, cx| s.set_value("Half", window, cx));
+            app.page = Page::General;
+        });
+        // Not `update_in`: that takes the window that drew the app last.
+        let in_main = |cx: &mut VisualTestContext,
+                       run: &dyn Fn(
+            &mut crate::BunshnApp,
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<crate::BunshnApp>,
+        )| {
+            cx.update(|window, cx| app.update(cx, |app, cx| run(app, window, cx)));
+            cx.run_until_parked();
+        };
+        in_main(cx, &|app, window, cx| {
+            window.activate_window();
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+        });
+        let writes = |app: &crate::BunshnApp, window: &gpui_kit::Window, cx: &gpui_kit::App| {
+            app.input.read(cx).focus_handle(cx).is_focused(window)
+        };
+        assert_eq!(cx.update(|_, cx| crate::windows::front(cx)), Some(main));
+        in_main(cx, &|app, window, cx| assert!(writes(app, window, cx)));
+        for _ in 0..2 {
+            in_main(cx, &|app, window, cx| {
+                app.updates.asked = Some(std::time::Instant::now());
+                app.restart_if_asked(window, cx);
+            });
+        }
+        assert_eq!(cx.update(|_, cx| crate::windows::front(cx)), Some(main));
+        in_main(cx, &|app, window, cx| {
+            assert!(writes(app, window, cx));
+            assert_eq!(window.notifications(cx).len(), 1, "it is said, once");
+            assert!(app.page == Page::General && app.prefs.memory.changed(cx));
+        });
     }
 
     /// The close button of the main window, as the tray has it.

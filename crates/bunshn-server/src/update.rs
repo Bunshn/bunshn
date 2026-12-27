@@ -418,6 +418,8 @@ impl Core {
                 .map(|j| j.now);
             let Some(now) = now else { return Ok(()) };
             if now || self.at_work().holds.is_empty() {
+                // One of an earlier time says nothing about this one.
+                folder.take_refusal();
                 match commit(&self.updates.state, &self.store, id) {
                     None => return Ok(()),
                     Some(true) => break,
@@ -428,10 +430,18 @@ impl Core {
         }
         let restarting = Restarting(self.store.clone());
         // The app quits, and this server with it.
-        tokio::time::sleep(restart).await;
+        let refused = async {
+            loop {
+                tokio::time::sleep(WAIT).await;
+                if let Some(why) = folder.take_refusal() {
+                    return why;
+                }
+            }
+        };
+        let why = tokio::time::timeout(restart, refused).await;
         drop(restarting);
         self.resync().await;
-        anyhow::bail!("the Bunshn app there did not restart")
+        anyhow::bail!(why.unwrap_or_else(|_| "the Bunshn app there did not restart".into()))
     }
 
     fn cancel(&self, setup: &Setup) {

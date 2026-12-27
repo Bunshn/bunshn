@@ -8,15 +8,19 @@ use bunshn_protocol::ThreadStatus;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::AlertDialog,
+    notification::Notification,
     switch::Switch,
 };
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::prefs::row;
+use crate::prefs::{Page, row};
+use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
 use crate::theme::Palette;
 use crate::update::{self, Folder, Got, Hold, Version};
+use crate::windows;
 
 /// After the start, so that it is not in the way of it.
 const FIRST: Duration = Duration::from_secs(15);
@@ -290,7 +294,7 @@ impl BunshnApp {
             _ => return None,
         };
         let open = |app: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            app.open_settings(crate::prefs::Page::General, cx)
+            app.open_settings(Page::General, cx)
         };
         Some(
             Button::new("update")
@@ -318,10 +322,35 @@ impl BunshnApp {
 
     pub(crate) fn restart_if_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.asked_restart() {
+            Some(Restart::Now) if self.note_waits(cx) => self.refuse_restart(window, cx),
             Some(Restart::Now) => restart(window, cx),
             Some(Restart::Ask) => self.restart_to_update(window, cx),
             None => {}
         }
+    }
+
+    /// A half-written note in Settings would stop the restart.
+    fn note_waits(&self, cx: &App) -> bool {
+        windows::find(SETTINGS, cx).is_some() && self.prefs.memory.changed(cx)
+    }
+
+    /// Another device asked, so nothing is raised over what the user here is doing. Both are told.
+    fn refuse_restart(&self, window: &mut Window, cx: &mut Context<Self>) {
+        struct NoteWaits;
+        if let Some(here) = Folder::here() {
+            here.refuse("a note in Settings there is not saved yet");
+        }
+        let app = cx.entity().downgrade();
+        let text = "A note in Settings is not saved. The next start installs the update.";
+        let note = Notification::warning(text)
+            .title("Bunshn did not restart to update")
+            .id::<NoteWaits>()
+            .autohide(false)
+            .on_click(move |_, _, cx| {
+                app.update(cx, |app, cx| app.open_settings(Page::Memory, cx))
+                    .ok();
+            });
+        window.push_notification(note, cx);
     }
 
     /// Quit and start again. Asks first if that ends work on this computer.
@@ -329,10 +358,12 @@ impl BunshnApp {
         if !crate::net::owns_server() {
             let why = "The server on this computer was not started by this window. The update can \
                        be installed once that server has ended and Bunshn starts again.";
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                alert
-                    .title("Bunshn cannot restart its server")
-                    .description(why)
+            self.open_beside(window, cx, move |window, cx| {
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    alert
+                        .title("Bunshn cannot restart its server")
+                        .description(why)
+                })
             });
             return;
         }
@@ -343,7 +374,7 @@ impl BunshnApp {
             State::Stuck(..) => "",
             _ => " If you wait, the next start of Bunshn installs the update.",
         };
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        let ask = move |alert: AlertDialog, _: &mut Window, _: &mut App| {
             alert
                 .title("Restart Bunshn now?")
                 .description(format!("{work}. A restart ends that.{later}"))
@@ -354,7 +385,9 @@ impl BunshnApp {
                     restart(window, cx);
                     true
                 })
-        });
+        };
+        // Another device may have asked for it.
+        self.open_beside(window, cx, |window, cx| window.open_alert_dialog(cx, ask));
     }
 
     /// What the end of this app and its server ends, in words.
@@ -396,7 +429,7 @@ pub(crate) fn restart(window: &Window, cx: &mut App) {
             return true;
         };
         let why = format!("Bunshn could not start again: {e:#}");
-        let why = gpui_kit::component::notification::Notification::error(why);
+        let why = Notification::error(why);
         let _ = window.update(cx, |_, window, cx| window.push_notification(why, cx));
         false
     });

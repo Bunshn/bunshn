@@ -132,6 +132,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.blur(cx);
         let req = Request::GetGitStatus {
             thread_id: local.clone(),
         };
@@ -1018,6 +1019,29 @@ mod tests {
             |req| {
                 let found = Response::MovePreview(MovePreview::default());
                 matches!(req, Request::PreviewMove { .. }).then_some(found)
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_commit_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        let t1 = || ThreadId("t1".into());
+        drawn::asks_beside(
+            cx,
+            false,
+            |app, window, cx| app.commit_and_move(t1(), t1(), window, cx),
+            |req| {
+                let status = GitStatus {
+                    branch: Some("main".into()),
+                    upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                    dirty_files: vec![dirty("a.txt")],
+                    is_worktree: false,
+                    remote_url: None,
+                    default_branch: None,
+                };
+                matches!(req, Request::GetGitStatus { .. }).then(|| Response::GitStatus(status))
             },
         );
     }

@@ -9,6 +9,7 @@ use bunshn_protocol::{
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
+    dialog::{AlertDialog, Dialog},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -150,7 +151,7 @@ impl BunshnApp {
             true => button
                 .label("Pull")
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.sync_branch(id.clone(), Act::Pull, false, window, cx)
+                    app.press_sync(id.clone(), Act::Pull, window, cx)
                 })),
             false => button
                 .icon(icon("arrow-up"))
@@ -219,7 +220,7 @@ impl BunshnApp {
         let t = self.threads.iter().find(|t| t.id == thread);
         let rows = touched(t.and_then(|t| t.pr.as_ref()));
         let app = cx.entity();
-        window.open_dialog(cx, move |d, _, cx| {
+        let ask = move |d: Dialog, _: &mut Window, cx: &mut App| {
             let pal = palette(cx);
             let gets = match ask.commits {
                 1 => "gets a new id for its commit.".to_owned(),
@@ -283,7 +284,8 @@ impl BunshnApp {
                             .child(button("rebase-go", "Rebase", UpdateMethod::Rebase).primary()),
                     ),
             )
-        });
+        };
+        self.open_beside(window, cx, |window, cx| window.open_dialog(cx, ask));
     }
 
     /// The remote's branch was replaced from elsewhere, and `own` commits are only here.
@@ -296,7 +298,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let app = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        let ask = move |alert: AlertDialog, _: &mut Window, _: &mut App| {
             let (app, thread) = (app.clone(), thread.clone());
             let (only, them) = match own {
                 1 => ("is", "it"),
@@ -319,7 +321,8 @@ impl BunshnApp {
                     });
                     true
                 })
-        });
+        };
+        self.open_beside(window, cx, |window, cx| window.open_alert_dialog(cx, ask));
     }
 }
 
@@ -508,5 +511,26 @@ mod tests {
             Request::ForcePush { thread_id, expect }
         );
         assert!(next().is_none(), "one press, one push");
+    }
+
+    #[gpui_kit::test]
+    fn the_questions_take_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        let ask = RebaseAsk {
+            branch: "mine".into(),
+            remote: "origin".into(),
+            commits: 3,
+            on_remote: 2,
+        };
+        for asks in [SyncOutcome::OnRemote(ask), SyncOutcome::Replaced(2)] {
+            drawn::asks_beside(
+                cx,
+                false,
+                |app, window, cx| app.press_sync(ThreadId("t1".into()), Act::Update, window, cx),
+                |req| {
+                    let asked = matches!(req, Request::UpdateFromBase { .. });
+                    asked.then(|| Response::Sync(asks.clone()))
+                },
+            );
+        }
     }
 }

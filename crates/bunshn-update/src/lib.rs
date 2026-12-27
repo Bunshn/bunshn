@@ -590,6 +590,19 @@ impl Folder {
         self.at("claimed").exists()
     }
 
+    /// The window was asked to restart and does not: `why`, for the server that waits for it.
+    pub fn refuse(&self, why: &str) {
+        let _ = fs::write(self.at("refused.part"), why)
+            .and_then(|()| fs::rename(self.at("refused.part"), self.at("refused")));
+    }
+
+    /// Why the window did not restart, once.
+    pub fn take_refusal(&self) -> Option<String> {
+        let why = fs::read_to_string(self.at("refused")).ok()?;
+        let _ = fs::remove_file(self.at("refused"));
+        Some(why)
+    }
+
     /// Forget the download.
     pub fn discard(&self) {
         for f in ["ready", "package", "part", "claimed"] {

@@ -503,7 +503,7 @@ impl BunshnApp {
                     if app.selected.as_ref() != Some(&id) {
                         app.open_thread(id.clone(), window, cx);
                     }
-                    app.sync_branch(id.clone(), Act::Update, false, window, cx);
+                    app.press_sync(id.clone(), Act::Update, window, cx);
                 });
                 let b = button("pull-update")
                     .icon(icon("git-merge"))
