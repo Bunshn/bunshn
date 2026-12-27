@@ -112,6 +112,12 @@ impl BunshnApp {
             let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
             hits.splice(0..0, own.into_iter().map(Hit::command));
         }
+        if self.can_have_goal() {
+            let goal = crate::goal::command();
+            hits.retain(|h| h.label != goal.text);
+            let own = matches(std::slice::from_ref(goal), c.sigil, &c.query);
+            hits.splice(0..0, own.into_iter().map(Hit::command));
+        }
         if c.sigil == '@'
             && let Some(found) = &self.found
             && self.unsent.to.as_ref() == Some(&found.to)
@@ -265,10 +271,18 @@ impl BunshnApp {
     pub(crate) fn complete_keys(&self, el: Div, cx: &mut Context<Self>) -> Div {
         el.capture_action(cx.listener(|a, _: &MoveUp, w, cx| a.complete_key(Key::Up, w, cx)))
             .capture_action(cx.listener(|a, _: &MoveDown, w, cx| a.complete_key(Key::Down, w, cx)))
-            .capture_action(cx.listener(|a, _: &Escape, w, cx| a.complete_key(Key::Close, w, cx)))
-            .capture_action(
-                cx.listener(|a, _: &IndentInline, w, cx| a.complete_key(Key::Accept, w, cx)),
-            )
+            .capture_action(cx.listener(
+                |a, _: &Escape, w, cx| match a.suggestion_key(false, w, cx) {
+                    true => cx.stop_propagation(),
+                    false => a.complete_key(Key::Close, w, cx),
+                },
+            ))
+            .capture_action(cx.listener(|a, _: &IndentInline, w, cx| {
+                match a.suggestion_key(true, w, cx) {
+                    true => cx.stop_propagation(),
+                    false => a.complete_key(Key::Accept, w, cx),
+                }
+            }))
             .capture_action(cx.listener(|a, e: &Enter, w, cx| {
                 if !e.shift && !e.secondary {
                     a.complete_key(Key::Accept, w, cx)

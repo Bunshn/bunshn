@@ -93,6 +93,11 @@ fn is_svg(src: &str) -> bool {
 /// start offset (None for other fences), and the fence's start offset.
 type OpenFence<'a> = (char, usize, Option<(Kind, &'a str, usize)>, usize);
 
+/// Whether a fence with this word is drawn as a diagram.
+pub fn is_diagram(info: &str) -> bool {
+    Kind::from_info(info).is_some()
+}
+
 /// Splits markdown into text and closed diagram fences. Other fences are left in the text, so a
 /// diagram fence shown inside them stays code. An unclosed diagram fence stays text.
 pub fn split(text: &str) -> Vec<Segment<'_>> {

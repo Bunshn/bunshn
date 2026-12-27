@@ -33,7 +33,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `list_projects` | The projects with their folder and settings. Needs All access, as do the next three |
 | `add_project` | Adds an existing folder (`path`, absolute) as a project, or with `name` instead makes one without a folder, with the settings of `update_project` if given |
-| `update_project` | Changes a project's settings: `one_main_thread`, `steering` (the user's standing instructions for its threads), and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle) |
+| `update_project` | Changes a project's settings: `one_main_thread`, `steering` (the user's standing instructions for its threads), and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle; a main thread in Default gets Antigravity, which edits without asking there, only from an agent that may do so itself) |
 | `remove_project` | Removes a project with its threads and automations; the folder stays. The server always asks the user, also in Bypass; Plan refuses. Not for the caller's own project |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |

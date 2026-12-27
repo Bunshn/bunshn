@@ -7,6 +7,9 @@ mod math;
 mod mel;
 pub mod mic;
 mod model;
+pub mod play;
+#[cfg(target_os = "linux")]
+mod programs;
 
 pub use mel::SAMPLE_RATE;
 pub use model::Model;
@@ -27,7 +30,13 @@ pub enum Error {
     Format(String),
     #[error("{0}")]
     Mic(String),
-    #[error("microphone capture is only built for Windows so far")]
+    #[error("{0}")]
+    Speaker(String),
+    #[error("this computer has no program to record sound: install the package pulseaudio-utils")]
+    NoRecorder,
+    #[error("this computer has no program to play sound: install the package pulseaudio-utils")]
+    NoPlayer,
+    #[error("sound is only built for Windows and Linux so far")]
     Unsupported,
     #[error("could not run curl to download the model: {0}")]
     Curl(std::io::Error),

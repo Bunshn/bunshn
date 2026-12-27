@@ -1,0 +1,265 @@
+{
+ "initialize": {
+  "protocolVersion": 1,
+  "agentCapabilities": {
+   "loadSession": true,
+   "promptCapabilities": {
+    "image": true,
+    "audio": false,
+    "embeddedContext": true
+   },
+   "sessionCapabilities": {
+    "resume": {},
+    "close": {},
+    "load": {},
+    "list": {},
+    "additionalDirectories": {}
+   },
+   "auth": {
+    "logout": {}
+   }
+  },
+  "agentInfo": {
+   "name": "Antigravity ACP Server",
+   "version": "1.5.18"
+  },
+  "authMethods": [
+   {
+    "id": "oauth-personal",
+    "name": "Log in with Google",
+    "description": "Log in with your Google account"
+   },
+   {
+    "id": "gemini-api-key",
+    "name": "Gemini API key",
+    "description": "Use an API key with Gemini Developer API"
+   }
+  ]
+ },
+ "session_new": {
+  "sessionId": "ses_FIXTURE",
+  "modes": {
+   "currentModeId": "default",
+   "availableModes": [
+    {
+     "id": "default",
+     "name": "Default",
+     "description": "Ask before edits and commands, per your permission settings."
+    },
+    {
+     "id": "accept-edits",
+     "name": "Accept edits",
+     "description": "Approve file edits in the workspace without asking."
+    },
+    {
+     "id": "auto",
+     "name": "Auto",
+     "description": "Approve edits and safe commands; ask before irreversible actions."
+    },
+    {
+     "id": "plan",
+     "name": "Plan",
+     "description": "Plan carefully before executing a task."
+    }
+   ]
+  },
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "gemini-4-neon",
+    "options": [
+     {
+      "value": "gemini-4-neon",
+      "name": "Gemini Neon"
+     },
+     {
+      "value": "gemini-4-carbon",
+      "name": "Gemini Carbon"
+     },
+     {
+      "value": "gemini-helium",
+      "name": "Gemini Helium"
+     },
+     {
+      "value": "gemini-4-hydrogen",
+      "name": "Gemini Hydrogen"
+     },
+     {
+      "value": "gemini-pro-orchestrator-neon",
+      "name": "Orchestrator (Neon)"
+     },
+     {
+      "value": "gemini-pro-orchestrator",
+      "name": "Orchestrator (Carbon)"
+     }
+    ]
+   },
+   {
+    "id": "thought_level",
+    "name": "Thinking Level",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "high",
+    "options": [
+     {
+      "value": "low",
+      "name": "Low"
+     },
+     {
+      "value": "medium",
+      "name": "Medium"
+     },
+     {
+      "value": "high",
+      "name": "High"
+     },
+     {
+      "value": "xhigh",
+      "name": "Extra"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "default",
+      "name": "Default",
+      "description": "Ask before edits and commands, per your permission settings."
+     },
+     {
+      "value": "accept-edits",
+      "name": "Accept edits",
+      "description": "Approve file edits in the workspace without asking."
+     },
+     {
+      "value": "auto",
+      "name": "Auto",
+      "description": "Approve edits and safe commands; ask before irreversible actions."
+     },
+     {
+      "value": "plan",
+      "name": "Plan",
+      "description": "Plan carefully before executing a task."
+     }
+    ]
+   }
+  ]
+ },
+ "session_load": {
+  "sessionId": "ses_FIXTURE",
+  "modes": {
+   "currentModeId": "default",
+   "availableModes": [
+    {
+     "id": "default",
+     "name": "Default"
+    },
+    {
+     "id": "accept-edits",
+     "name": "Accept edits"
+    },
+    {
+     "id": "auto",
+     "name": "Auto"
+    },
+    {
+     "id": "plan",
+     "name": "Plan"
+    }
+   ]
+  },
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "gemini-4-neon",
+    "options": [
+     {
+      "value": "gemini-4-neon",
+      "name": "Gemini Neon"
+     },
+     {
+      "value": "gemini-4-carbon",
+      "name": "Gemini Carbon"
+     },
+     {
+      "value": "gemini-helium",
+      "name": "Gemini Helium"
+     },
+     {
+      "value": "gemini-4-hydrogen",
+      "name": "Gemini Hydrogen"
+     },
+     {
+      "value": "gemini-pro-orchestrator-neon",
+      "name": "Orchestrator (Neon)"
+     },
+     {
+      "value": "gemini-pro-orchestrator",
+      "name": "Orchestrator (Carbon)"
+     }
+    ]
+   },
+   {
+    "id": "thought_level",
+    "name": "Thinking Level",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "high",
+    "options": [
+     {
+      "value": "low",
+      "name": "Low"
+     },
+     {
+      "value": "medium",
+      "name": "Medium"
+     },
+     {
+      "value": "high",
+      "name": "High"
+     },
+     {
+      "value": "xhigh",
+      "name": "Extra"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "default",
+      "name": "Default"
+     },
+     {
+      "value": "accept-edits",
+      "name": "Accept edits"
+     },
+     {
+      "value": "auto",
+      "name": "Auto"
+     },
+     {
+      "value": "plan",
+      "name": "Plan"
+     }
+    ]
+   }
+  ]
+ }
+}

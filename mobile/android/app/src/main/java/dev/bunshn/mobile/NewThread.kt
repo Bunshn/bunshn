@@ -73,6 +73,7 @@ fun mark(harness: String) = when (harness) {
     "claude" -> R.drawable.claude
     "opencode" -> R.drawable.opencode
     "codex" -> R.drawable.codex
+    "antigravity" -> R.drawable.antigravity
     else -> R.drawable.grok
 }
 

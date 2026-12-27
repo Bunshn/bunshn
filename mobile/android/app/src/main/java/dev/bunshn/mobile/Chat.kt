@@ -106,6 +106,7 @@ import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
+import uniffi.bunshn_mobile_core.Voice
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -158,6 +159,10 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         if (finished && speakOn && !listening) {
             app.speaking++
             try {
+                val voice = core.voice()
+                // Not downloaded unasked; while it arrives, nothing is read.
+                if (voice is Voice.Missing) app.voiceAsk = true
+                if (voice != Voice.Ready) return@LaunchedEffect
                 for (text in core.speakable()) play(core.speak(text))
             } catch (e: CancellationException) {
                 throw e
@@ -172,6 +177,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
     var finding by rememberSaveable(chat.key) { mutableStateOf(false) }
+    if (app.voiceAsk) VoiceDialog(app, version)
     if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { finding = true }) { sheet = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
@@ -189,7 +195,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton({ prefs.readAloud = !speakOn }) {
+                    IconButton({ app.readAloud(!speakOn) { error = it } }) {
                         Icon(
                             painterResource(if (speakOn) R.drawable.volume_2 else R.drawable.volume_x), "Read replies aloud",
                             tint = if (speakOn) MaterialTheme.colorScheme.primary

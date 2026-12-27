@@ -46,6 +46,7 @@ use std::{
 };
 
 use attach::{At, Picked};
+use bunshn_client::aloud::VOICE;
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
@@ -55,7 +56,7 @@ use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
     ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread, ThreadId,
-    ThreadStatus, Unsent, UpdateAsk,
+    ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -68,7 +69,6 @@ use review::StepView;
 use setup::{Completing, Learn, Offers, Part, Pick};
 use watch::{Alert, Room, Tell, Told, Watch, watch_others};
 
-const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
 const PAGE: u32 = 100;
 /// Why there is no answer to what was asked: it may have been done.
@@ -2558,6 +2558,27 @@ impl Core {
         }
     }
 
+    /// Whether the computer has a voice to read with.
+    pub async fn voice(&self) -> Result<Voice, CoreError> {
+        let voice = VOICE.to_owned();
+        self.voice_after(Request::GetVoice { voice }).await
+    }
+
+    /// Have the computer download its voice. The user said yes to that.
+    pub async fn download_voice(&self) -> Result<Voice, CoreError> {
+        let voice = VOICE.to_owned();
+        self.voice_after(Request::DownloadVoice { voice }).await
+    }
+
+    pub async fn cancel_voice(&self) -> Result<Voice, CoreError> {
+        self.voice_after(Request::CancelVoiceDownload).await
+    }
+
+    /// What the computer last said of its voice.
+    pub fn voice_now(&self) -> Option<Voice> {
+        lock(&self.inner).state.voice.clone().map(Voice::from)
+    }
+
     /// Text to speech on the server.
     pub async fn speak(&self, text: String) -> Result<Audio, CoreError> {
         let voice = VOICE.to_owned();
@@ -2567,11 +2588,50 @@ impl Core {
                 pcm: pcm.into_iter().flat_map(i16::to_le_bytes).collect(),
             }),
             Ok(_) => Err(failed("Unexpected answer")),
-            Err(e) if e.code == ErrorCode::Downloading => Err(failed(
-                "Your computer is downloading a voice, once (312 MB). Replies are read aloud when \
-                 it is there.",
-            )),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Core {
+    async fn voice_after(&self, req: Request) -> Result<Voice, CoreError> {
+        let Response::Voice(state) = self.ask(req).await? else {
+            return Err(failed("Unexpected answer"));
+        };
+        lock(&self.inner).state.voice = Some(state.clone());
+        self.listener.changed();
+        Ok(state.into())
+    }
+}
+
+/// The voice of the computer, in MB.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+pub enum Voice {
+    /// `why`: how the last download failed, or empty.
+    Missing {
+        mb: u32,
+        why: String,
+    },
+    Downloading {
+        got: u32,
+        mb: u32,
+    },
+    Ready,
+}
+
+impl From<VoiceState> for Voice {
+    fn from(s: VoiceState) -> Self {
+        let mb = |bytes: u64| (bytes >> 20) as u32;
+        match s {
+            VoiceState::Missing { bytes, why } => Self::Missing {
+                mb: mb(bytes),
+                why: why.unwrap_or_default(),
+            },
+            VoiceState::Downloading { got, bytes } => Self::Downloading {
+                got: mb(got),
+                mb: mb(bytes),
+            },
+            VoiceState::Ready => Self::Ready,
         }
     }
 }
@@ -4717,7 +4777,7 @@ mod tests {
         let missing = |p: Pick| p.missing;
         let harnesses = core.picks(Part::Harness, "".into()).into_iter();
         let harnesses = harnesses.map(missing);
-        assert!(harnesses.eq([false, true, true, true]));
+        assert!(harnesses.eq([false, true, true, true, true]));
         // A list that does not come is no error to show: there is the built-in one.
         let (code, message) = (ErrorCode::Internal, "broken".to_owned());
         answer(id, Err(ProtoError { code, message }));
