@@ -1061,7 +1061,13 @@ mod tests {
                         continue;
                     }
                     assert_eq!(r.thread().workspace, Workspace::Main, "{what}");
-                    assert_eq!(exactly(&r.repo).0, there.0, "{what}");
+                    // Git writes a file without changes with the line endings of this computer.
+                    let but_ignore = |mut files: BTreeMap<String, Vec<u8>>| {
+                        files.remove(".gitignore");
+                        files
+                    };
+                    let now = but_ignore(exactly(&r.repo).0);
+                    assert_eq!(now, but_ignore(there.0), "{what}");
                     let on = if merges { "main" } else { "bunshn/retry" };
                     assert_eq!(git::current_branch(&r.repo).as_deref(), Some(on));
                     assert!(git::has_branch(&r.repo, "bunshn/retry"), "{what}");
