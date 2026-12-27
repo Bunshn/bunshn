@@ -1945,6 +1945,7 @@ mod tests {
         assert!(!repo.join("far.txt").exists());
         std::fs::write(repo.join("sub/a.txt"), "both\n").unwrap();
         std::fs::write(repo.join("gone.txt"), "kept\n").unwrap();
+        git::ok(&repo, &["add", "--sparse", "gone.txt"]).unwrap();
         assert_eq!(place.finish_merge().unwrap(), SyncOutcome::Done);
         for (name, text) in [
             ("far.txt", "new"),
