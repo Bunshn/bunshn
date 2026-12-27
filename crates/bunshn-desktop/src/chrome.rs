@@ -114,6 +114,9 @@ pub fn caption_buttons(pal: &Palette, window: &Window) -> Option<AnyElement> {
                 match area {
                     WindowControlArea::Min => window.minimize_window(),
                     WindowControlArea::Max => window.zoom_window(),
+                    #[cfg(target_os = "linux")]
+                    _ => crate::linux::close(window, cx),
+                    #[cfg(not(target_os = "linux"))]
                     _ => window.remove_window(),
                 }
             })

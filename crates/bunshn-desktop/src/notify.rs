@@ -391,7 +391,7 @@ impl BunshnApp {
                 cx.notify();
             }));
         let mut how = vec![row(pal, "While Bunshn is in front", None, front)];
-        // Elsewhere the system decides about the sound, and there is no tray yet.
+        // Elsewhere the system decides about the sound.
         if cfg!(windows) {
             let sound = switch("notify-sound", on, |n| &mut n.sound, cx);
             how.push(row(pal, "Sound", None, sound));
@@ -401,17 +401,22 @@ impl BunshnApp {
             let mark = switch("notify-mark", on, |n| &mut n.mark, cx);
             how.push(row(pal, "Mark the taskbar button", None, mark));
         }
-        if cfg!(windows) {
+        if !cfg!(target_os = "macos") {
             let tray = self.switch(
                 "close-to-tray",
                 self.settings.close_to_tray,
                 cx,
                 |app, v, _, _| app.settings.close_to_tray = v,
             );
+            #[cfg(target_os = "linux")]
+            let no_tray = (!crate::linux::in_tray())
+                .then_some("This desktop has no tray for it: the window is minimised instead");
+            #[cfg(not(target_os = "linux"))]
+            let no_tray = None;
             how.push(row(
                 pal,
                 "Keep running in the tray when the window closes",
-                None,
+                no_tray,
                 tray,
             ));
         }
@@ -482,6 +487,9 @@ pub fn listen(app: WeakEntity<BunshnApp>, window: &Window, cx: &App) {
         let id = ThreadId(said.tag.to_string());
         window
             .update(cx, |_, window, cx| {
+                #[cfg(target_os = "linux")]
+                crate::linux::show_window(window, cx);
+                #[cfg(not(target_os = "linux"))]
                 window.activate_window();
                 app.update(cx, |app, cx| {
                     // The tag has no room for the request: the first one it still waits with.

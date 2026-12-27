@@ -447,7 +447,8 @@ pub struct Settings {
     pub dictation: DictationSettings,
     pub chat_width: ChatWidth,
     pub chat_detail: ChatDetail,
-    /// The window's close button hides it to the tray (Windows) rather than quitting.
+    /// The window's close button hides it to the tray (or minimises it, on a Linux without one)
+    /// rather than quitting.
     pub close_to_tray: bool,
     /// UI and chat font family; empty is the bundled Inter.
     pub ui_font: String,
