@@ -18,7 +18,8 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 25;
+/// No release speaks 24.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -91,6 +92,8 @@ pub struct ApprovalId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
+    /// Empty for a project without a folder (v25): each of its threads has one of its own
+    /// ([`Workspace::Folder`]). See [`Self::folder`].
     pub path: String,
     pub name: String,
     /// The project's always-present default thread (PLAN §9); empty only for "No project"
@@ -103,7 +106,7 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
-    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v25).
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v27).
     pub update_method: UpdateMethod,
 }
 
@@ -123,6 +126,11 @@ impl Project {
     /// ([`Workspace::Folder`]).
     pub fn main_thread(&self) -> Option<&ThreadId> {
         Some(&self.default_thread_id).filter(|id| !id.0.is_empty())
+    }
+
+    /// The folder its agents start in, if it has one. "No project" has none.
+    pub fn folder(&self) -> Option<&str> {
+        (self.main_thread().is_some() && !self.path.is_empty()).then_some(&self.path)
     }
 }
 
@@ -518,8 +526,8 @@ pub enum Workspace {
     Main,
     /// A git worktree owned by the server (`<data>/worktrees/<project>/<thread>`).
     Worktree { path: String, branch: String },
-    /// The own folder of a thread with no project (`<data>/threads/<thread>`), which its
-    /// sub-threads share. It is deleted with the thread.
+    /// The own folder of a thread with no project, or of one whose project had no folder when it
+    /// started (`<data>/threads/<thread>`), which its sub-threads share. It is deleted with the thread.
     Folder { path: String },
 }
 
@@ -660,9 +668,9 @@ pub struct Snapshot {
     pub auto_resume: bool,
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
-    /// Every merge with conflicts that is found or under way (appended, v24).
+    /// Every merge with conflicts that is found or under way (appended, v26).
     pub merges: Vec<OpenMerge>,
-    /// Every rebase that can be undone or waits for a force-push (appended, v25).
+    /// Every rebase that can be undone or waits for a force-push (appended, v27).
     pub rebased: Vec<Rebased>,
 }
 
@@ -1588,8 +1596,8 @@ pub enum Request {
         keys: Vec<(String, Secret)>,
     },
     /// Set `Project.folders`, in this order. A new one must exist, and no folder may hold another
-    /// one or the project's own. Agents get them with their next turn. Broadcast as
-    /// `ProjectUpdated`; responds `Ok`.
+    /// one or the project's own. Agents get them with their next turn. In a project without a
+    /// folder the first one becomes `Project.path`. Broadcast as `ProjectUpdated`; responds `Ok`.
     SetProjectFolders {
         project_id: ProjectId,
         folders: Vec<String>,
@@ -1870,7 +1878,12 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
-    // Solving conflicts (appended together, v24). For a person's press only: agents have no tool
+    /// A project without a folder. Its threads each work in an empty one of their own. Responds
+    /// `Project`; events as for `AddProject` (appended, v25).
+    NewProject {
+        name: String,
+    },
+    // Solving conflicts (appended together, v26). For a person's press only: agents have no tool
     // for any of them.
     /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
     /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
@@ -1913,7 +1926,7 @@ pub enum Request {
     AbortMerge {
         thread_id: ThreadId,
     },
-    // Rebasing (appended together, v25). For a person's press only: agents have no tool for any
+    // Rebasing (appended together, v27). For a person's press only: agents have no tool for any
     // of them.
     /// Set `Project::update_method`. Responds `Ok`.
     SetUpdateMethod {
@@ -1972,7 +1985,7 @@ pub struct OpenMerge {
     /// It was cut off half way: `AbortMerge` is all that is left to do.
     pub stuck: bool,
     /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
-    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v25).
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v27).
     #[serde(default)]
     pub step: Option<RebaseStep>,
 }
@@ -2172,9 +2185,9 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
-    /// `UpdateFromBase` rebases the branch (appended, v25).
+    /// `UpdateFromBase` rebases the branch (appended, v27).
     pub rebases: bool,
-    /// Why it merges although the project is set to rebase (appended, v25).
+    /// Why it merges although the project is set to rebase (appended, v27).
     pub merges_why: Option<String>,
 }
 
@@ -2209,10 +2222,10 @@ pub enum SyncOutcome {
     /// now.
     Conflicts(Vec<String>),
     /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
-    /// (appended, v25).
+    /// (appended, v27).
     OnRemote(RebaseAsk),
     /// The remote's branch was replaced from elsewhere, and this many commits are only here;
-    /// nothing was done. `TakeRemote` goes on (appended, v25).
+    /// nothing was done. `TakeRemote` goes on (appended, v27).
     Replaced(u32),
 }
 
@@ -2464,6 +2477,7 @@ impl Request {
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
+            | Request::NewProject { .. }
             | Request::CreateThread { .. }
             | Request::AnswerApproval { .. }
             | Request::ListHarnesses
@@ -2643,7 +2657,7 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
-    /// Appended, v24.
+    /// Appended, v26.
     Conflicted(ConflictFile),
 }
 
@@ -2972,12 +2986,12 @@ pub enum Event {
         project_id: ProjectId,
         stashes: Vec<Stash>,
     },
-    /// All merges with conflicts of a project now (appended, v24).
+    /// All merges with conflicts of a project now (appended, v26).
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
     },
-    /// All of a project's [`Rebased`] now (appended, v25).
+    /// All of a project's [`Rebased`] now (appended, v27).
     RebasedChanged {
         project_id: ProjectId,
         rebased: Vec<Rebased>,

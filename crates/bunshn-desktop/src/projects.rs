@@ -234,7 +234,7 @@ impl BunshnApp {
                             .font_family(theme::mono())
                             .text_size(px(theme::text::SM))
                             .text_color(pal.muted_fg)
-                            .child(p.path.clone()),
+                            .child(p.folder().unwrap_or(crate::picker::NO_FOLDER).to_owned()),
                     ),
             )
             .child(shift(true, cx))

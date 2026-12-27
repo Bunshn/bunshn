@@ -489,7 +489,7 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Add a project?",
             "Added project",
             "Adding project",
-            s("path"),
+            field(v, &["path", "name"]).unwrap_or_default().to_owned(),
         ),
         "update_project" => (
             "settings",
