@@ -596,6 +596,26 @@ fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_diff_shortcut_hides_only_a_dock_with_the_diff(cx: &mut TestAppContext) {
+    use crate::place::{Places, Strip};
+    let (app, cx) = app(cx);
+    app.update_in(cx, |app, window, cx| {
+        app.settings.places = Places::docked(&[PanelTab::Files, PanelTab::Diff]);
+        app.toggle_diff(window, cx);
+        assert!(app.diff_open());
+        app.toggle_diff(window, cx);
+        assert!(!app.settings.places.dock_open());
+        // In a window, the dock is not its own.
+        app.settings.places = Places::docked(&[PanelTab::Files, PanelTab::Diff]);
+        app.settings.places.take_out(PanelTab::Diff);
+        app.toggle_diff(window, cx);
+        assert!(app.settings.places.dock_open() && app.diff_open());
+        let place = app.settings.places.place(PanelTab::Diff);
+        assert_eq!(place, Some(Strip::Own(PanelTab::Diff)));
+    });
+}
+
+#[gpui_kit::test]
 fn a_long_diff_line_wraps_until_turned_off(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     let line = |text: String| DiffLine {

@@ -64,6 +64,9 @@ impl Tabs {
     }
 
     fn add(&mut self, tool: PanelTab) {
+        if self.all.is_empty() {
+            self.front = tool;
+        }
         if !self.all.contains(&tool) {
             self.all.push(tool);
         }
@@ -74,20 +77,31 @@ impl Tabs {
         self.front = tool;
     }
 
-    /// The one before a front tab that goes takes its place.
+    /// The one on screen: a front tab that closed as the last one is not.
+    fn shown(&self) -> PanelTab {
+        let there = self.all.contains(&self.front).then_some(self.front);
+        there.or(self.all.first().copied()).unwrap_or_default()
+    }
+
+    /// The one before a front tab that goes takes its place, or else the one after it.
+    fn next_after(&self, tool: PanelTab) -> Option<PanelTab> {
+        let i = self.all.iter().position(|&t| t == tool)?;
+        let next = if i == 0 { 1 } else { i - 1 };
+        let next = self.all.get(next).copied();
+        next.filter(|_| self.front == tool)
+    }
+
     fn remove(&mut self, tool: PanelTab) -> Option<Left> {
         let i = self.all.iter().position(|&t| t == tool)?;
+        let next = self.next_after(tool);
         self.all.remove(i);
-        if self.front != tool {
-            return Some(Left::Same);
-        }
-        let next = self.all.get(i.saturating_sub(1)).or(self.all.first());
         Some(match next {
-            Some(&next) => {
+            Some(next) => {
                 self.front = next;
                 Left::Front(next)
             }
-            None => Left::Nothing,
+            None if self.all.is_empty() => Left::Nothing,
+            None => Left::Same,
         })
     }
 }
@@ -163,10 +177,10 @@ impl Places {
         }
     }
 
-    /// The tab in front. A dock without tabs still names the one that was closed last.
+    /// The tab in front. A dock without tabs shows the Session tab.
     pub fn front(&self, strip: Strip) -> PanelTab {
         match strip {
-            Strip::Dock => self.dock.front,
+            Strip::Dock => self.dock.shown(),
             Strip::Tabs => self.tabs.as_ref().map(|t| t.front).unwrap_or_default(),
             Strip::Own(tool) => tool,
         }
@@ -190,7 +204,7 @@ impl Places {
     pub fn in_sight(&self, tool: PanelTab, chat: bool) -> bool {
         self.own.contains(&tool)
             || self.tabs.as_ref().is_some_and(|t| t.front == tool)
-            || chat && self.dock_open && self.dock.front == tool
+            || chat && self.dock_open && self.dock.shown() == tool
     }
 
     /// Any tool is on show.
@@ -222,6 +236,16 @@ impl Places {
     pub fn add_behind(&mut self, tool: PanelTab) {
         if self.place(tool).is_none() {
             self.dock.add(tool);
+        }
+    }
+
+    /// The tab that comes to the front of its strip when `tool`, now in front, leaves it. Bring it
+    /// there before `tool` leaves: it is not on show until then, so nothing in it counts as read.
+    pub fn next_after(&self, tool: PanelTab) -> Option<PanelTab> {
+        match self.place(tool)? {
+            Strip::Dock => self.dock.next_after(tool),
+            Strip::Tabs => self.tabs.as_ref()?.next_after(tool),
+            Strip::Own(_) => None,
         }
     }
 
@@ -327,10 +351,11 @@ impl Places {
     }
 
     /// Another setting: every open tool moves to where it says. The tabs of a hidden dock are not
-    /// open: they close, rather than turn into windows.
-    pub fn set_opens(&mut self, opens: Opens) {
+    /// open: they close, rather than turn into windows. Gives those that closed.
+    pub fn set_opens(&mut self, opens: Opens) -> Vec<PanelTab> {
+        let mut closed = Vec::new();
         if self.opens == opens {
-            return;
+            return closed;
         }
         self.opens = opens;
         let strips = [Strip::Dock].into_iter().chain(self.windows());
@@ -346,7 +371,9 @@ impl Places {
                     continue;
                 }
                 self.close(tool);
-                if strip != Strip::Dock || !hidden {
+                if strip == Strip::Dock && hidden {
+                    closed.push(tool);
+                } else {
                     self.open(tool);
                 }
             }
@@ -354,6 +381,7 @@ impl Places {
         if let Some(front) = front {
             self.open(front);
         }
+        closed
     }
 }
 
@@ -574,6 +602,49 @@ mod tests {
     }
 
     #[test]
+    fn the_next_tab_is_known_before_the_front_one_closes() {
+        let mut p = dock(Opens::Dock, &[Context, Diff, Files]);
+        assert_eq!(p.next_after(Context), Some(Diff));
+        assert_eq!(p.next_after(Files), None, "behind");
+        p.open(Files);
+        assert_eq!(p.next_after(Files), Some(Diff));
+        assert_eq!(
+            dock(Opens::Dock, &[Diff]).next_after(Diff),
+            None,
+            "the last"
+        );
+        let mut p = dock(Opens::Tabs, &[]);
+        p.open(Diff);
+        p.open(Files);
+        assert_eq!(p.next_after(Files), Some(Diff));
+    }
+
+    #[test]
+    fn a_tool_closed_last_is_nowhere() {
+        let closed = || {
+            let mut p = dock(Opens::Dock, &[Files]);
+            p.close(Files);
+            p
+        };
+        // An empty dock draws the Session tab.
+        let mut p = closed();
+        p.show_dock(true);
+        assert_eq!([Files, Context].map(|t| p.on_show(t)), [false, true]);
+        // The next one takes its place, also behind.
+        let mut p = closed();
+        p.add_behind(Scratch);
+        p.show_dock(true);
+        assert_eq!(seen(&p), "dock [Scratch]");
+        p.set_opens(Opens::Tabs);
+        assert_eq!(seen(&p), "tabs [Scratch]");
+        let mut p = closed();
+        p.add_behind(Scratch);
+        p.show_dock(true);
+        assert_eq!(p.take_out(Scratch).unwrap().1, Left::Nothing);
+        assert!(!p.dock_open());
+    }
+
+    #[test]
     fn a_closed_window_closes_all_its_tools() {
         let mut p = dock(Opens::Tabs, &[Context]);
         p.open(Diff);
@@ -629,11 +700,22 @@ mod tests {
         for opens in [Opens::Tabs, Opens::Windows] {
             let mut p = dock(Opens::Dock, &[Diff, Files]);
             p.show_dock(false);
-            p.set_opens(opens);
+            assert_eq!(p.set_opens(opens), [Diff, Files], "closed");
             assert_eq!(seen(&p), "");
             // Its tools open where the setting says now.
             assert_ne!(p.open(Diff), Strip::Dock);
         }
+    }
+
+    #[test]
+    fn a_setting_that_moves_the_tools_closes_none() {
+        let mut p = dock(Opens::Dock, &[Diff, Preview]);
+        assert_eq!(p.set_opens(Opens::Windows), []);
+        assert_eq!(p.set_opens(Opens::Dock), []);
+        // What cannot leave stays in a hidden dock.
+        p.show_dock(false);
+        assert_eq!(p.set_opens(Opens::Tabs), [Diff]);
+        assert_eq!(p.place(Preview), Some(Strip::Dock));
     }
 
     #[test]

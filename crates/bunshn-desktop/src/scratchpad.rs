@@ -1223,6 +1223,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_closed_tab_leads_to_the_shown_page_past_an_unread_one(cx: &mut TestAppContext) {
+        let mut pads = Pads::new(cx, "# Plan");
+        pads.act(|app, window, cx| {
+            app.set_panel_tab(PanelTab::Scratch, window, cx);
+            app.set_panel_tab(PanelTab::Files, window, cx);
+        });
+        pads.agent(2, "# Two");
+        pads.agent(1, "# Plan for today");
+        pads.act(|app, window, cx| {
+            let place = ShownPlace::Page(2);
+            app.agent_shows(&ThreadId("t0".into()), place, window, cx);
+            assert_eq!(app.pad().and_then(Pad::sheet).unwrap().id(), 1);
+            app.close_panel_tab(PanelTab::Files, window, cx);
+        });
+        assert_eq!(pads.sheet(|s, _| s.id()), 2);
+        assert_eq!(pads.panel(), (Some(PanelTab::Scratch), vec![]));
+        pads.app.read_with(pads.cx, |app, _| {
+            let first = &app.pad().unwrap().sheets[0];
+            assert!(first.id() == 1 && first.news.is_some(), "still unread");
+            let files = app.settings.places.place(PanelTab::Files);
+            assert_eq!(files, None);
+        });
+    }
+
+    #[gpui_kit::test]
     fn an_agents_page_opens_only_where_nothing_is_in_the_way(cx: &mut TestAppContext) {
         let mut pads = Pads::new(cx, "# Plan");
         let scratch = PanelTab::Scratch;

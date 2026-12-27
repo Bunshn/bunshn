@@ -483,12 +483,15 @@ impl BunshnApp {
         if tab == PanelTab::Log {
             self.pull.log = None;
         }
+        // Before `tab` goes: picking marks as read what was on show until now.
+        if let Some(next) = self.settings.places.next_after(tab) {
+            self.pick_tab(next, window, cx);
+        }
         match self.settings.places.close(tab) {
             None => {
                 cx.notify();
                 return;
             }
-            Some((_, Left::Front(next))) => return self.pick_tab(next, window, cx),
             Some((Strip::Dock, Left::Nothing)) => {
                 self.hide_panel();
                 self.settings.panel_max = false;
@@ -501,15 +504,12 @@ impl BunshnApp {
 
     /// The tool to draw in front of `strip`: one with nothing to show gives way.
     fn front_tool(&self, strip: Strip) -> PanelTab {
-        let places = &self.settings.places;
-        let tabs = places.tabs(strip);
         // Show the Preview tab while it has content.
-        match places.front(strip) {
+        match self.settings.places.front(strip) {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
             PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
             PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
-            t if !tabs.contains(&t) => tabs.first().copied().unwrap_or_default(),
             t => t,
         }
     }
