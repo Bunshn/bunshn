@@ -5,6 +5,8 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use bunshn_client::find::enough;
+pub(crate) use bunshn_client::find::near;
 use bunshn_protocol::{
     Request, Response, Role, SearchResults, Snippet, Thread, ThreadHits, ThreadId, ThreadPart,
 };
@@ -78,28 +80,6 @@ pub(crate) fn lines(hits: &ThreadHits) -> impl Iterator<Item = Line<'_>> {
         snippet: &m.snippet,
         at: Some(m.created_at),
     }))
-}
-
-/// A single letter finds too much, unless it is a whole word, as in Chinese or Japanese.
-fn enough(query: &str) -> bool {
-    query.chars().count() > 1 || !query.is_ascii()
-}
-
-/// A snippet that has its first match within `lead` characters, for a narrow place.
-pub(crate) fn near(s: &Snippet, lead: usize) -> Snippet {
-    let first = s.marks.first().map_or(0, |m| m.0 as usize);
-    let from = s.text[..first].char_indices().rev().take(lead).last();
-    let from = from.map_or(first, |(i, _)| i);
-    if from <= '…'.len_utf8() {
-        return s.clone();
-    }
-    // From the start of a word, if one starts there.
-    let from = s.text[from..first].find(' ').map_or(from, |i| from + i + 1);
-    let by = |at: u32| at - from as u32 + '…'.len_utf8() as u32;
-    Snippet {
-        text: format!("…{}", &s.text[from..]),
-        marks: s.marks.iter().map(|&(a, b)| (by(a), by(b))).collect(),
-    }
 }
 
 /// A snippet with its matches in the colour that the palette marks them with.
@@ -240,21 +220,8 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
-    use bunshn_client::find;
     use bunshn_protocol::{AboutHit, MessageHit};
     use gpui_kit::TestAppContext;
-
-    #[test]
-    fn a_narrow_place_starts_close_to_the_match() {
-        let long = "one two three four five six seven needle and more";
-        let s = find::snippet(long, &find::terms("needle"));
-        let short = near(&s, 12);
-        assert_eq!(short.text, "…six seven needle and more");
-        let (a, b) = short.marks[0];
-        assert_eq!(&short.text[a as usize..b as usize], "needle");
-        assert_eq!(near(&s, 200), s);
-        assert!(enough("ab") && enough("検") && !enough("a"));
-    }
 
     fn hits(id: &str, at: Option<i64>, about: Option<ThreadPart>) -> ThreadHits {
         let snippet = Snippet {
