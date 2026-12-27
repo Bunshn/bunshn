@@ -41,7 +41,7 @@ async function run(t, { release = {}, sha = "abc", v = version, store = digest, 
   t.after(() => (server.close(), rmSync(dir, { recursive: true })));
   const output = join(dir, "output");
   writeFileSync(output, "");
-  const env = { ...process.env, GITHUB_API_URL: base, GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "abc", GITHUB_TOKEN: "t0ken", GITHUB_OUTPUT: output };
+  const env = { ...process.env, GITHUB_API_URL: base, GITHUB_REPOSITORY: "o/r", COMMIT: "abc", GITHUB_SHA: "newer", GITHUB_TOKEN: "t0ken", GITHUB_OUTPUT: output };
   const child = spawn(process.execPath, [script, v, dir], { env });
   let out = "";
   for (const s of [child.stdout, child.stderr]) s.on("data", (d) => (out += d));
@@ -50,7 +50,7 @@ async function run(t, { release = {}, sha = "abc", v = version, store = digest, 
 }
 const uploads = (list) => list.map((name) => `POST /upload/7/assets?name=${name}`);
 
-test("the files are added to the release of the run, the list last", async (t) => {
+test("the files are added to the release of their commit, the list last", async (t) => {
   const { code, out, sent, added } = await run(t);
   assert.equal(code, 0, out);
   assert.deepEqual(sent, uploads(names));

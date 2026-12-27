@@ -1,6 +1,6 @@
-// Adds the macOS files to the release of this run, once that is out (docs/RELEASING.md "macOS").
+// Adds the macOS files to the release they were built for (docs/RELEASING.md "macOS").
 // Plain Node, no packages: its token may write to releases.
-//   node add-macos.mjs VERSION FOLDER
+//   COMMIT=... node add-macos.mjs VERSION FOLDER
 // It adds three files to v<VERSION> and changes nothing else: no other release, and no file that is
 // there. A release that is not out is left alone. Run again, it adds what is missing.
 import { createHash } from "node:crypto";
@@ -8,7 +8,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [version, folder] = process.argv.slice(2);
-const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_SHA: commit, GITHUB_TOKEN: token } = process.env;
+const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, COMMIT: commit, GITHUB_TOKEN: token } = process.env;
 if (!/^\d+\.\d+\.\d+-dev\.\d+$/.test(version)) throw new Error(`not a test build: ${version}`);
 if (!api || !repo || !commit || !token) throw new Error("only for the release workflow");
 

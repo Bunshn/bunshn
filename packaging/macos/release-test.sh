@@ -38,7 +38,7 @@ ended() { ! runs bunshn-desktop && ! runs bunshn-server && ! runs bunshn-updater
 settled() { ! runs bunshn-updater && runs bunshn-desktop && runs bunshn-server; }
 logged() { grep -qsF "$1" "$out/data/desktop.log"; }
 file() { compgen -G "$updates/*/$1" > /dev/null; }
-ready() { cat "$updates"/*/ready 2> /dev/null | grep -qx "bunshn $new"; }
+ready() { cat "$updates"/*/ready 2> /dev/null | grep -q '^bunshn '; }
 said() { "$app/Contents/MacOS/$1" --version | awk '{ print $NF }'; }
 start() { open -n "$app" --args --data-dir "$out/data"; }
 # Its server ends by itself.
@@ -81,6 +81,13 @@ if ! within 60 ready && ! file part && ! file package; then
 fi
 within 240 ready || fail "$old has not downloaded $new"
 stop
+# It takes the newest there is, and the macOS files of two releases may come in any order.
+got=$(sed -n 's/^bunshn //p' "$updates"/*/ready)
+if [ "$got" != "$new" ]; then
+    [ "$(before "$got" <<< "$new"$'\n'"$got")" = "$new" ] || fail "$old has downloaded $got, not $new"
+    echo "::warning::Update not tested: $got has its macOS files already, and its own run tests the update to it"
+    exit 0
+fi
 
 echo 'Downloaded and signed; starting again, which installs it'
 start
