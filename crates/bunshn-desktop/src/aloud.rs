@@ -484,9 +484,12 @@ impl BunshnApp {
     }
 
     fn aloud_again(&mut self, cx: &mut Context<Self>) {
-        self.aloud.failed = None;
-        match self.aloud.voice {
-            Some(VoiceState::Missing { .. }) => self.voice_download(cx),
+        let failed = self.aloud.failed.take();
+        match &self.aloud.voice {
+            // The user said yes to the download that failed. Any other failure is no yes.
+            Some(VoiceState::Missing { why, .. }) if why.is_some() && *why == failed => {
+                self.voice_download(cx)
+            }
             _ => self.voice_look(cx),
         }
     }
@@ -1300,6 +1303,21 @@ mod tests {
         assert!(matches!(
             next(&local).unwrap().req,
             Request::DownloadVoice { .. }
+        ));
+        // Another failure is no yes to a download.
+        app.update(cx, |app, _| {
+            app.aloud.voice = Some(VoiceState::Missing {
+                bytes: 334_000_000,
+                why: None,
+            })
+        });
+        act(&app, cx, |app, cx| {
+            app.aloud_fail("The server is gone.", cx)
+        });
+        act(&app, cx, |app, cx| app.aloud_again(cx));
+        assert!(matches!(
+            next(&local).unwrap().req,
+            Request::GetVoice { .. }
         ));
     }
 
