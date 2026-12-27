@@ -60,7 +60,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,48 +70,6 @@ import uniffi.bunshn_mobile_core.Hold
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Queued
 import uniffi.bunshn_mobile_core.Status
-import uniffi.bunshn_mobile_core.Task
-import uniffi.bunshn_mobile_core.TaskState
-
-/** What the agent is on: its subagents, and the task in hand of its plan. A tap shows all of both. */
-@Composable
-private fun Progress(agents: List<String>, tasks: List<Task>) {
-    if (agents.isEmpty() && tasks.isEmpty()) return
-    var open by rememberSaveable { mutableStateOf(false) }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val line = @Composable { icon: Int, text: String, now: Boolean, count: String ->
-        Row(
-            Modifier.heightIn(min = 26.dp).padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val style = MaterialTheme.typography.bodyMedium
-            Icon(painterResource(icon), null, Modifier.size(16.dp), tint = muted)
-            Text(
-                text, Modifier.weight(1f), if (now) MaterialTheme.colorScheme.onSurface else muted, style = style,
-                fontWeight = if (now) FontWeight.Medium else null, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Text(count, color = muted, style = style)
-        }
-    }
-    Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Show less" else "Show all") { open = !open }) {
-        for ((i, agent) in (if (open) agents else agents.take(1)).withIndex()) {
-            line(R.drawable.bot, agent, true, if (i == 0 && agents.size > 1) "${agents.size}" else "")
-        }
-        if (tasks.isEmpty()) return@Column
-        val count = "${tasks.count { it.state == TaskState.DONE }}/${tasks.size}"
-        if (!open) {
-            val now = tasks.firstOrNull { it.state == TaskState.ACTIVE } ?: tasks.first { it.state != TaskState.DONE }
-            line(R.drawable.layers, now.text, true, count)
-        } else for ((i, task) in tasks.withIndex()) {
-            val icon = when (task.state) {
-                TaskState.DONE -> R.drawable.circle_check
-                TaskState.ACTIVE -> R.drawable.circle_dot
-                TaskState.PENDING -> R.drawable.circle
-            }
-            line(icon, task.text, task.state == TaskState.ACTIVE, if (i == 0) count else "")
-        }
-    }
-}
 
 /** Messages that wait for the end of the turn. A tap takes one back into the message box, which is
  * right under them unless `alone`. */
@@ -271,16 +228,20 @@ fun ColumnScope.WritingDown(dictation: Dictation, hold: Hold?, onDrop: () -> Uni
     }
 }
 
-/** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
+/** The bottom of a chat: what goes on, then a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 fun Composer(
     app: App,
     chat: Chat,
+    version: Int,
+    asked: Boolean,
     draft: String,
     link: Link,
     error: String,
     onDraft: (String) -> Unit,
     onSend: () -> Unit,
+    onRequest: () -> Unit,
+    onWork: () -> Unit,
 ) {
     val dictation = app.dictation
     val recording = dictation.listening
@@ -325,7 +286,7 @@ fun Composer(
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Progress(chat.agents, chat.tasks)
+        WorkingBar(app, chat, version, asked, onRequest, onWork)
         LinkNote(app, link)
         ErrorNote(error)
         WritingDown(dictation, chat.hold)

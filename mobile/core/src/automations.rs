@@ -187,6 +187,15 @@ fn on_day(next: (i64, i64), now: (i64, i64)) -> String {
     }
 }
 
+/// "at 16:40", "on Wed 21:00" by the phone's clock.
+pub fn at(at: i64, now: i64, phone: &dyn Fn(i64) -> i32) -> String {
+    let (day, minute) = local(at, phone(at));
+    match day == local(now, phone(now)).0 {
+        true => format!("at {}", clock(minute)),
+        false => format!("on {} {}", &DAYS[weekday(day)][..3], clock(minute)),
+    }
+}
+
 /// A name for what the user did not name: how the text starts.
 fn named(text: &str) -> String {
     let line = text.trim().lines().next().unwrap_or_default();

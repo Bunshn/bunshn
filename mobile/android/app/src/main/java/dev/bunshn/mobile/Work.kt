@@ -1,0 +1,378 @@
+package dev.bunshn.mobile
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import uniffi.bunshn_mobile_core.Branch
+import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.LineMark
+import uniffi.bunshn_mobile_core.Status
+import uniffi.bunshn_mobile_core.Task
+import uniffi.bunshn_mobile_core.TaskState
+import uniffi.bunshn_mobile_core.Worker
+import uniffi.bunshn_mobile_core.WorkerKind
+import uniffi.bunshn_mobile_core.WorkerState
+import uniffi.bunshn_mobile_core.WorkingLine
+import uniffi.bunshn_mobile_core.timeSince
+
+fun WorkerKind.icon() = when (this) {
+    WorkerKind.SUB_THREAD -> R.drawable.split
+    WorkerKind.HELPER -> R.drawable.bot
+    WorkerKind.COMMAND -> R.drawable.terminal
+}
+
+fun Branch.icon() = when (this) {
+    Branch.SUB_THREAD -> R.drawable.split
+    Branch.FORK -> R.drawable.git_fork
+    Branch.SIDE -> R.drawable.message_circle
+}
+
+private fun WorkerState.over() = when (this) {
+    WorkerState.DONE, WorkerState.FAILED, WorkerState.STOPPED, WorkerState.ENDED -> true
+    WorkerState.WORKING, WorkerState.NEEDS_YOU, WorkerState.BELOW -> false
+}
+
+@Composable
+private fun StateMark(state: WorkerState, asking: UInt) = Box(Modifier.size(18.dp), Alignment.Center) {
+    val colours = MaterialTheme.colorScheme
+    val mark = @Composable { icon: Int, what: String, tint: Color ->
+        Icon(painterResource(icon), what, Modifier.size(17.dp), tint = tint)
+    }
+    when (state) {
+        WorkerState.WORKING -> Spinner()
+        WorkerState.NEEDS_YOU -> Dot()
+        WorkerState.BELOW -> Ring(asking, false)
+        WorkerState.DONE -> mark(R.drawable.circle_check, "Done", colours.secondary)
+        WorkerState.FAILED -> mark(R.drawable.circle_x, "Failed", colours.error)
+        WorkerState.STOPPED -> mark(R.drawable.circle_stop, "Stopped", colours.onSurfaceVariant)
+        WorkerState.ENDED -> mark(R.drawable.circle, "Ended", colours.onSurfaceVariant)
+    }
+}
+
+/** A worker in two lines: its kind on the left, how it stands on the right. */
+@Composable
+private fun WorkerLine(worker: Worker, modifier: Modifier = Modifier) = Row(modifier, Arrangement.spacedBy(12.dp)) {
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    Icon(
+        painterResource(worker.kind.icon()), null, Modifier.padding(top = 2.dp).size(18.dp),
+        tint = if (worker.state.over()) muted else colours.onSurface,
+    )
+    Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                worker.title, Modifier.weight(1f), fontWeight = FontWeight.Medium,
+                fontFamily = if (worker.kind == WorkerKind.COMMAND) LocalCodeFont.current else null,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+            )
+            val since = worker.since
+            val time by produceState(worker.time, worker) {
+                value = worker.time
+                while (since != null) {
+                    delay(1000)
+                    value = timeSince(since)
+                }
+            }
+            if (time.isNotEmpty()) Text(time, color = muted, style = small, maxLines = 1)
+            StateMark(worker.state, worker.asking)
+        }
+        Text(
+            buildAnnotatedString {
+                withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append(worker.about) }
+                if (worker.line.isNotEmpty()) withStyle(
+                    if (worker.state == WorkerState.FAILED) SpanStyle(colours.error) else SpanStyle(),
+                ) { append(" · ${worker.line}") }
+            },
+            color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = small,
+        )
+    }
+}
+
+/** Under a row: a thread further down that waits for the user. */
+@Composable
+private fun Below(app: App, thread: String, who: String, modifier: Modifier = Modifier) = Row(
+    modifier.fillMaxWidth().clickable(onClickLabel = "Answer", role = Role.Button) { app.core.showAsk(thread) }.heightIn(min = 48.dp),
+    Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+) {
+    val colours = MaterialTheme.colorScheme
+    Dot()
+    Text(buildAnnotatedString {
+        withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append(who) }
+        withStyle(SpanStyle(colours.onSurfaceVariant)) { append(" needs you") }
+    }, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+    Text("Answer", color = colours.primary, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+}
+
+/** Workers that were started one after another, in one frame. A tap opens one. */
+@Composable
+fun WorkerBlock(app: App, rows: List<Worker>, online: Boolean, onOpen: ((Worker) -> Unit)) {
+    val colours = MaterialTheme.colorScheme
+    var all by rememberSaveable { mutableStateOf(false) }
+    val older = rows.count { it.folds }
+    Surface(Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colours.outlineVariant)) {
+        Column {
+            if (older > 0) Row(
+                Modifier.fillMaxWidth().clickable { all = !all }.heightIn(min = 40.dp).padding(horizontal = 12.dp),
+                Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painterResource(if (all) R.drawable.chevron_down else R.drawable.chevron_right), if (all) "Fold" else "Show them",
+                    Modifier.size(18.dp), tint = colours.onSurfaceVariant,
+                )
+                Text(
+                    if (all) "$older finished" else "$older more finished", color = colours.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            rows.filter { all || !it.folds }.forEachIndexed { i, worker ->
+                key(worker.key) {
+                    if (i > 0 || older > 0) HorizontalDivider(Modifier.padding(start = 42.dp), color = colours.outlineVariant)
+                    Column(Modifier.clickable(role = Role.Button) { onOpen(worker) }.padding(12.dp, 10.dp)) {
+                        WorkerLine(worker)
+                        val under = Modifier.padding(start = 30.dp, top = 6.dp)
+                        if (worker.question.isNotEmpty()) Question(worker.question, under)
+                        worker.ask?.let { AskBox(app, it, online, under) }
+                        if (worker.asking > 0u) Below(app, worker.id, worker.below, Modifier.padding(start = 30.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** What a finished reply ends with. One of more than three lines loses its start, never its end. */
+@Composable
+private fun Question(text: String, modifier: Modifier) {
+    var from by remember(text) { mutableIntStateOf(0) }
+    Text(
+        if (from == 0) text else "…" + text.substring(from), modifier, style = MaterialTheme.typography.bodyMedium, maxLines = 3,
+        onTextLayout = {
+            val next = text.indexOf(' ', from + 1)
+            if (it.hasVisualOverflow && next > 0) from = next + 1
+        },
+    )
+}
+
+/** A fork or a side chat: one plain line, as neither is work of this chat. */
+@Composable
+fun BesideLine(app: App, item: Item.Beside, online: Boolean) = Column {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { if (!app.held()) app.core.open(item.threadId) }.heightIn(min = 32.dp),
+        Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(item.`is`.icon()), null, Modifier.size(16.dp), tint = muted)
+        Text(
+            "${if (item.`is` == Branch.SIDE) "Side chat" else "Fork"} · ${item.title}", Modifier.weight(1f, fill = false),
+            color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        when {
+            item.status == Status.NEEDS_YOU -> Dot()
+            item.asking > 0u -> Ring(item.asking, false)
+            item.status == Status.WORKING -> Spinner()
+        }
+    }
+    item.ask?.let { AskBox(app, it, online) }
+    if (item.asking > 0u) Below(app, item.threadId, item.below)
+}
+
+/** Above the message box: what the chat does now and what works below it, and under that the plan.
+ * With `asked` a request has its own row there, and the plan gives way. */
+@Composable
+fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: () -> Unit, onWork: () -> Unit) = key(chat.key) {
+    val core = app.core
+    val line by produceState(core.workingLine(), version) {
+        value = core.workingLine()
+        while (value != null) {
+            delay(1000)
+            value = core.workingLine()
+        }
+    }
+    val now = line
+    val plan = chat.tasks.isNotEmpty() && !asked
+    val colours = MaterialTheme.colorScheme
+    val waits = now?.mark == LineMark.NEEDS_YOU
+    if (now != null || plan) Surface(
+        Modifier.fillMaxWidth(), RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (waits) colours.tertiary else colours.outlineVariant),
+    ) {
+        Column {
+            now?.let {
+                val opens = waits || it.below.isNotEmpty() || it.mark == LineMark.WAITS
+                Now(it, if (opens) (if (waits) onRequest else onWork) else null)
+            }
+            if (now != null && plan) HorizontalDivider(Modifier.padding(start = 42.dp), color = colours.outlineVariant)
+            if (plan) Plan(chat.tasks)
+        }
+    }
+}
+
+@Composable
+private fun Now(line: WorkingLine, onOpen: (() -> Unit)?) {
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    val body = MaterialTheme.typography.bodyMedium
+    val small = MaterialTheme.typography.bodySmall
+    val what = if (line.mark == LineMark.NEEDS_YOU) "Show the request" else "Show the work"
+    Row(
+        Modifier.fillMaxWidth().then(if (onOpen != null) Modifier.clickable(onClickLabel = what, onClick = onOpen) else Modifier)
+            .padding(12.dp, 9.dp),
+        Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.size(18.dp, 20.dp), Alignment.Center) {
+            when (line.mark) {
+                LineMark.WORKS -> Spinner()
+                LineMark.NEEDS_YOU -> Dot()
+                LineMark.LIMIT -> Icon(painterResource(R.drawable.clock), null, Modifier.size(17.dp), tint = muted)
+                LineMark.WAITS -> Icon(painterResource(R.drawable.hourglass), null, Modifier.size(17.dp), tint = muted)
+            }
+        }
+        Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(line.lead, fontWeight = FontWeight.Medium, style = body, maxLines = 1)
+                Text(
+                    line.what, Modifier.weight(1f), if (line.code) colours.onSurface else muted, style = if (line.code) small else body,
+                    fontFamily = if (line.code) LocalCodeFont.current else null, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (line.time.isNotEmpty()) Text(line.time, color = muted, style = small, maxLines = 1)
+            }
+            if (line.below.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), Arrangement.spacedBy(12.dp)) {
+                    for (its in line.below) Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(painterResource(its.kind.icon()), null, Modifier.size(14.dp), tint = muted)
+                        Text(its.text, color = muted, style = small, maxLines = 1)
+                    }
+                }
+                Icon(painterResource(R.drawable.chevron_up), null, Modifier.size(16.dp), tint = muted)
+            }
+        }
+    }
+}
+
+/** The step in hand of the agent's plan. A tap shows all of them. */
+@Composable
+private fun Plan(tasks: List<Task>) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    val body = MaterialTheme.typography.bodyMedium
+    Column(
+        Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Show less" else "Show all") { open = !open }.padding(12.dp, 8.dp)
+            .then(if (open) Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()) else Modifier),
+        Arrangement.spacedBy(6.dp),
+    ) {
+        val line = @Composable { icon: Int, name: String, text: String, on: Boolean, count: String ->
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(icon), null, Modifier.size(18.dp).padding(1.dp), tint = muted)
+                Text(
+                    buildAnnotatedString {
+                        if (name.isNotEmpty()) withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append("$name  ") }
+                        append(text)
+                    },
+                    Modifier.weight(1f), if (on) colours.onSurface else muted, style = body, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (count.isNotEmpty()) Text(count, color = muted, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        val done = tasks.count { it.state == TaskState.DONE }
+        val now = tasks.firstOrNull { it.state == TaskState.ACTIVE } ?: tasks.firstOrNull { it.state != TaskState.DONE }
+        line(R.drawable.list_checks, "Plan", if (open) "" else now?.text ?: "", false, "${minOf(done + 1, tasks.size)} of ${tasks.size}")
+        if (open) for (task in tasks) {
+            val icon = when (task.state) {
+                TaskState.DONE -> R.drawable.circle_check
+                TaskState.ACTIVE -> R.drawable.circle_dot
+                TaskState.PENDING -> R.drawable.circle
+            }
+            line(icon, "", task.text, task.state == TaskState.ACTIVE, "")
+        }
+    }
+}
+
+/** Everything that works below the open chat, each under the thread it works for, and what did. */
+@Composable
+fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> Unit) {
+    val list by produceState(app.core.work(), version) {
+        value = app.core.work()
+        // The last line of a command is no news for the rest of the app.
+        while (value.going > 0u) {
+            delay(1000)
+            value = app.core.work()
+        }
+    }
+    Sheet(onClose) { close ->
+        val muted = MaterialTheme.colorScheme.onSurfaceVariant
+        val small = MaterialTheme.typography.bodySmall
+        Row(Modifier.padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Work", Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(list.headline, color = muted, style = small)
+        }
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            if (list.rows.isEmpty()) Text("Nothing works below this chat.", color = muted, style = small)
+            list.rows.forEachIndexed { i, row ->
+                key(row.worker.key) {
+                    if (i == list.going.toInt()) {
+                        if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                        Text("Finished", Modifier.padding(vertical = 4.dp), color = muted, fontWeight = FontWeight.Medium, style = small)
+                    }
+                    Row(Modifier.height(IntrinsicSize.Min)) {
+                        repeat(row.depth.toInt().coerceAtMost(6)) {
+                            Box(Modifier.width(24.dp).fillMaxHeight().padding(start = 9.dp)) {
+                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                        }
+                        WorkerLine(row.worker, Modifier.weight(1f).clickable(role = Role.Button) {
+                            onOpen(row.worker)
+                            close()
+                        }.padding(vertical = 9.dp))
+                    }
+                }
+            }
+            if (list.more > 0u) Text("${list.more} more finished", Modifier.padding(vertical = 6.dp), color = muted, style = small)
+        }
+    }
+}

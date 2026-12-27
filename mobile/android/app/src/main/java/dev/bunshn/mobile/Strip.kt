@@ -61,6 +61,7 @@ fun AskStrip(app: App, strip: Strip) {
             Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
         ) {
             Dot()
+            Icon(painterResource(strip.`is`.icon()), null, Modifier.size(17.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // The last name has its room first: the others are shortened.

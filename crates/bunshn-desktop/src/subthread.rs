@@ -1,13 +1,10 @@
-//! Sub-threads in their parent's chat: one card per child, where its latest turn began. The card
-//! shows that turn (its prompt, its work, then what runs, the reply or why it failed) and asks the
-//! child's question; a click opens the child's chat in the side panel.
+//! Sub-threads in their parent's chat: where their rows go (`workers.rs` draws them), what they
+//! ask there, and the chat of one in the side panel.
 
 use std::collections::HashMap;
 
-use bunshn_client::review::{brief, split};
-use bunshn_client::words::{
-    UNFINISHED, describe, ended_verb, error_text, fmt_secs, one_line, shorten,
-};
+use bunshn_client::review::split;
+use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
 use bunshn_protocol::{
     ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
@@ -21,11 +18,10 @@ use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
 use crate::settings::PanelTab;
-use crate::sidebar::{icon, spinner};
+use crate::sidebar::spinner;
 use crate::theme::palette;
-use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash, now_ms};
+use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem};
 use crate::{BunshnApp, TIMELINE_PAGE};
-use bunshn_client::words::run_summary;
 
 /// The selected thread's sub-threads as the chat shows them.
 pub(crate) struct Kids {
@@ -52,42 +48,6 @@ impl Default for Kids {
             list: ListState::new(0, ListAlignment::Top, px(600.)),
         }
     }
-}
-
-/// Where the latest turn's items begin. `None`: its prompt is older than the loaded page.
-fn turn_at(tl: &TimelineState) -> Option<usize> {
-    let start = tl.turn_start(tl.items.len());
-    let asked = tl.items.get(start).is_some_and(Item::is_user);
-    (asked || !tl.more).then_some(start)
-}
-
-/// The prompt that started the latest turn, as one line.
-fn prompt(tl: &TimelineState) -> Option<String> {
-    match tl.items.get(turn_at(tl)?)? {
-        Item::Msg {
-            role: Role::User,
-            text,
-            ..
-        } => Some(match ChildReport::parse(text) {
-            Some(report) => report.heading(),
-            None => brief(&bunshn_protocol::split_attachments(text).1)
-                .split_whitespace()
-                .take(60)
-                .collect::<Vec<_>>()
-                .join(" "),
-        }),
-        _ => None,
-    }
-}
-
-/// The finished steps of the latest turn; none when part of the turn is not loaded.
-fn work(tl: &TimelineState) -> Vec<&ToolItem> {
-    turn_at(tl).map_or_else(Vec::new, |start| {
-        tl.steps(start..tl.items.len(), start, &[])
-            .map(|(_, t)| t)
-            .filter(|t| t.ok.is_some())
-            .collect()
-    })
 }
 
 /// A reply as running text, without its Markdown marks, code blocks and tables: what comes
@@ -169,35 +129,12 @@ pub(crate) fn result_line(
     (running.or_else(latest).unwrap_or_default(), String::new())
 }
 
-/// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken so far.
-/// What is not known, and the number of an only turn, is left out.
-pub(crate) fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
-    let number = (turns.len() > 1).then(|| format!("Turn {}", turns.len()));
-    let took = turns.last().and_then(|t| {
-        // Turns that do not match the thread's state are about to be fetched again.
-        let end = match (running, t.finished_at) {
-            (true, None) => now,
-            (false, Some(end)) => end,
-            _ => return None,
-        };
-        let secs = (end - t.started_at) / 1000;
-        (t.started_at > 0 && secs > 0).then(|| fmt_secs(secs))
-    });
-    let parts: Vec<_> = number.into_iter().chain(took).collect();
-    parts.join(" \u{b7} ")
-}
-
 /// Where in time the card goes: where the latest turn began. A first turn began with the thread.
 fn placed_at(created_at: i64, turns: &[TurnInfo]) -> i64 {
     match turns {
         [_, .., last] => last.started_at.max(created_at),
         _ => created_at,
     }
-}
-
-/// Text in at most `lines` lines, cut with an ellipsis.
-fn clamped(text: String, lines: usize) -> Div {
-    div().w_full().line_clamp(lines).text_ellipsis().child(text)
 }
 
 impl BunshnApp {
@@ -227,6 +164,7 @@ impl BunshnApp {
                     self.kids.turns.get(&t.id).map_or(&[], Vec::as_slice),
                 ),
                 title: &t.title,
+                beside: bunshn_client::workers::beside(t).is_some(),
             })
             .collect();
         kids.sort_by_key(|k| k.at);
@@ -423,245 +361,48 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The card of the sub-thread with this row key.
-    pub(crate) fn render_kid(&self, key: u64, cx: &mut Context<Self>) -> AnyElement {
+    /// What a thread under the open one asks, unless its chat beside this one asks it already.
+    pub(crate) fn kid_ask(&self, t: &Thread) -> Option<&ApprovalItem> {
+        let needs = t.status == ThreadStatus::NeedsYou && !self.kid_beside(&t.id);
+        let tl = self.kids.tl.get(&t.id).filter(|_| needs)?;
+        tl.first_approval()
+    }
+
+    /// The line under a thread's row that says who asks further down, with the way to answer.
+    pub(crate) fn kid_below(&self, t: &Thread, key: u64, cx: &mut Context<Self>) -> Option<Div> {
         let pal = palette(cx);
-        let Some(t) = self
-            .kid_threads()
-            .into_iter()
-            .find(|t| hash(&t.id.0) == key)
-        else {
-            return div().into_any_element();
+        let (who, below_n) = self.below_kid(&t.id);
+        let (who, under) = (who?, t.id.clone());
+        let more = match below_n {
+            0 | 1 => "needs you".to_owned(),
+            n => format!("and {} more need you", n - 1),
         };
-        let tl = self.kids.tl.get(&t.id);
-        let needs = t.status == ThreadStatus::NeedsYou;
-        let root = self.thread_dir(t);
-        let ask = tl.and_then(|tl| tl.first_approval()).filter(|_| needs);
-        // Who asks further down, and how many do.
-        let (below, below_n) = self.below_kid(&t.id);
-        // Asked here, unless its chat beside this one asks it already.
-        let (ask, beside) = match ask {
-            Some(a) if self.kid_beside(&t.id) => (None, Some(a)),
-            a => (a, None),
-        };
-        let step = |tool: &ToolItem| {
-            describe(&tool.name, &tool.summary, &tool.input_json, &root, &|id| {
-                self.thread_label(id)
-            })
-        };
-        let (state, question) = match (t.status, tl) {
-            (ThreadStatus::NeedsYou, _) => {
-                let asks = beside.map_or_else(String::new, |a| match a.questions.first() {
-                    Some(q) => one_line(&q.question),
-                    None => one_line(&shorten(&a.summary, &root)),
-                });
-                (asks, String::new())
-            }
-            (status, Some(tl)) => result_line(tl, status == ThreadStatus::Working, |tool| {
-                let d = step(tool);
-                let verb = tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
-                format!("{verb} {}", d.target)
-            }),
-            (_, None) => Default::default(),
-        };
-        let said = !state.is_empty() || !question.is_empty();
-        let asked = tl.and_then(prompt).map(|p| format!("Asked: {p}"));
-        let words: Vec<_> = tl
-            .map_or_else(Vec::new, work)
-            .into_iter()
-            .map(step)
-            .collect();
-        let steps: Vec<_> = words.iter().map(|d| (d.icon, d.target.as_str())).collect();
-        let done = run_summary(&steps);
-        let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
-        let mut when = turn_label(turns, t.status != ThreadStatus::Idle, now_ms());
-        let side = crate::flow::is_side(t);
-        if side {
-            let more = if when.is_empty() { "" } else { " \u{b7} " };
-            when = format!("{}{more}{when}", crate::flow::side_label(t));
-        }
-        let failed = t.status == ThreadStatus::Idle && tl.is_some_and(|tl| tl.turn_error.is_some());
-        let lead = match t.status {
-            ThreadStatus::Working | ThreadStatus::Idle if below_n > 0 => {
-                crate::below::ring(&pal).into_any_element()
-            }
-            ThreadStatus::Working => spinner(&pal, 13.),
-            ThreadStatus::NeedsYou => div()
-                .flex_none()
-                .size(px(8.))
-                .rounded_full()
-                .bg(pal.warning)
-                .into_any_element(),
-            ThreadStatus::Idle => {
-                let ok = turns.last().is_some_and(|t| t.ok == Some(true));
-                let (name, color) = if failed {
-                    ("circle-x", pal.error_fg)
-                } else if !said && !ok {
-                    ("circle", pal.muted_fg)
-                } else {
-                    ("circle-check", pal.success_fg)
-                };
-                glyph(name, 14., color).into_any_element()
-            }
-        };
-        let (go, beside) = (t.id.clone(), t.id.clone());
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(36.))
-            .px_3()
-            .child(lead)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(t.title.clone()),
-            )
-            .child(div().flex_1())
-            .when(!when.is_empty(), |d| {
-                d.child(
+        let answer = Button::new(("kid-answer", key as usize))
+            .label("Answer")
+            .ghost()
+            .xsmall()
+            .text_color(pal.primary)
+            .on_click(cx.listener(move |app, _, _, cx| app.show_first(&under, cx)));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(32.))
+                .pl(px(36.))
+                .pr_3()
+                .child(crate::workers::dot(pal.warning_fg))
+                .child(
                     div()
-                        .flex_none()
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(when),
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(who),
                 )
-            })
-            .child(
-                Button::new(("kid-open", key as usize))
-                    .icon(icon("maximize-2"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip(if side {
-                        "Open side chat"
-                    } else {
-                        "Open sub-thread"
-                    })
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.open_thread(go.clone(), window, cx)
-                    })),
-            );
-        div()
-            .id(("kid", key as usize))
-            .flex()
-            .flex_col()
-            .rounded(px(10.))
-            .border_1()
-            // What it asks has its own amber box.
-            .border_color(if needs && ask.is_none() {
-                pal.warning
-            } else {
-                pal.border
-            })
-            .cursor_pointer()
-            .on_click(
-                cx.listener(move |app, _, window, cx| {
-                    app.open_kid_panel(beside.clone(), window, cx)
-                }),
-            )
-            .child(header)
-            .when(asked.is_some() || !done.is_empty() || said, |d| {
-                let muted = |text: String| div().truncate().text_color(pal.muted_fg).child(text);
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .px_3()
-                        .pb(px(10.))
-                        .text_size(px(crate::theme::text::SM))
-                        .children(asked.map(muted))
-                        .children((!done.is_empty()).then(|| muted(done)))
-                        .when(!state.is_empty(), |d| {
-                            // A reply gets three lines, shared with its closing question,
-                            // which has its own so it is never what gets cut. A step or a
-                            // reason gets one.
-                            let lines = match () {
-                                _ if t.status != ThreadStatus::Idle || failed => 1,
-                                _ if question.is_empty() => 3,
-                                _ if question.len() <= 60 => 2,
-                                _ => 1,
-                            };
-                            d.child(
-                                clamped(state, lines).when(failed, |d| d.text_color(pal.error_fg)),
-                            )
-                        })
-                        .when(!question.is_empty(), |d| {
-                            let lines = if question.len() <= 60 { 1 } else { 2 };
-                            d.child(clamped(question, lines))
-                        }),
-                )
-            })
-            .children(self.render_pull_line(t, key, cx))
-            .when_some(ask, |d, a| {
-                d.child(
-                    div()
-                        .id(("kid-ask", key as usize))
-                        .px_3()
-                        .py(px(10.))
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .cursor_default()
-                        // Answering is not a request to open the chat.
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(self.render_approval(a, Some(t), cx)),
-                )
-            })
-            .when_some(below, |d, who| {
-                let under = t.id.clone();
-                d.child(
-                    div()
-                        .id(("kid-below", key as usize))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(36.))
-                        .px_3()
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .cursor_default()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(pal.warning_fg),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(who),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(pal.muted_fg)
-                                .child(match below_n {
-                                    0 | 1 => "needs you".to_owned(),
-                                    n => format!("and {} more need you", n - 1),
-                                }),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new(("kid-answer", key as usize))
-                                .label("Answer")
-                                .ghost()
-                                .xsmall()
-                                .text_color(pal.primary)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    cx.stop_propagation();
-                                    app.show_first(&under, cx);
-                                })),
-                        ),
-                )
-            })
-            .into_any_element()
+                .child(div().flex_none().text_color(pal.muted_fg).child(more))
+                .child(div().flex_1())
+                .child(answer),
+        )
     }
 
     /// One row of the panel's chat.
@@ -800,12 +541,12 @@ impl BunshnApp {
 mod tests {
     use bunshn_protocol::{Event, Role, ThreadId, TurnId};
 
-    use bunshn_protocol::{Message, Timeline, TurnInfo};
+    use bunshn_protocol::TurnInfo;
 
-    use super::{TimelineState, placed_at, prompt, reply_parts, result_line, turn_label, work};
+    use super::{TimelineState, placed_at, reply_parts, result_line};
 
     #[core::prelude::v1::test]
-    fn the_card_shows_only_the_latest_turn() {
+    fn a_row_shows_only_the_latest_turn() {
         let id = ThreadId("t".into());
         let say = |role, text: &str| Event::MessageAppended {
             thread_id: id.clone(),
@@ -836,57 +577,27 @@ mod tests {
         let mut tl = TimelineState::default();
         let mut after = |evs: Vec<Event>, working: bool| {
             evs.into_iter().for_each(|e| tl.apply(e));
-            let line = result_line(&tl, working, |t| {
+            let step = |t: &super::ToolItem| {
                 let verb = if t.ok.is_none() { "Running" } else { "Ran" };
                 format!("{verb} {}", t.summary)
-            });
-            let steps: Vec<_> = work(&tl).iter().map(|t| t.call_id.clone()).collect();
-            (prompt(&tl).unwrap_or_default(), steps.join(" "), line.0)
+            };
+            result_line(&tl, working, step).0
         };
-        let all = |p: &str, s: &str, l: &str| (p.to_owned(), s.to_owned(), l.to_owned());
-        assert_eq!(
-            after(vec![say(Role::User, "Do\nit")], true),
-            all("Do it", "", "")
-        );
+        assert_eq!(after(vec![say(Role::User, "Do\nit")], true), "");
         // Two calls at once: the one still running counts, not the latest.
         let two = vec![start("a"), start("b"), finish("b")];
-        assert_eq!(after(two, true), all("Do it", "b", "Running a"));
-        assert_eq!(after(vec![finish("a")], true), all("Do it", "a b", "Ran b"));
+        assert_eq!(after(two, true), "Running a");
+        assert_eq!(after(vec![finish("a")], true), "Ran b");
         let reply = say(Role::Assistant, "## Done\n\n- all **good**\n```\nx\n```");
-        assert_eq!(after(vec![reply, end(true)], false).2, "Done all good");
+        assert_eq!(after(vec![reply, end(true)], false), "Done all good");
         // The next turn has none of the last one's work or reply.
         let next = vec![say(Role::User, "More")];
-        assert_eq!(after(next.clone(), true), all("More", "", ""));
-        assert_eq!(after(next, false), all("More", "", ""));
+        assert_eq!(after(next.clone(), true), "");
+        assert_eq!(after(next, false), "");
         // A turn that broke off mid-call says so, and its open call does not count later.
         let broken = vec![start("c"), end(false)];
-        assert_eq!(
-            after(broken, false),
-            all("More", "", "Turn failed: no credit")
-        );
-        assert_eq!(
-            after(vec![say(Role::User, "Again")], true),
-            all("Again", "", "")
-        );
-    }
-
-    #[core::prelude::v1::test]
-    fn a_turn_cut_by_the_page_has_no_prompt_or_work() {
-        let msg = Message {
-            id: 7,
-            thread_id: ThreadId("t".into()),
-            role: Role::Assistant,
-            text: "Half".into(),
-            created_at: 0,
-            message_id: None,
-        };
-        let page = Timeline {
-            messages: vec![msg],
-            ..Timeline::default()
-        };
-        let tl = TimelineState::from_page(page, true, 1);
-        assert_eq!((prompt(&tl), work(&tl).len()), (None, 0));
-        assert_eq!(result_line(&tl, false, |_| String::new()).0, "Half");
+        assert_eq!(after(broken, false), "Turn failed: no credit");
+        assert_eq!(after(vec![say(Role::User, "Again")], true), "");
     }
 
     #[core::prelude::v1::test]
@@ -910,7 +621,7 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn number_time_and_place_are_the_latest_turns() {
+    fn a_row_goes_where_the_latest_turn_began() {
         let turn = |started_at, finished_at| TurnInfo {
             turn_id: TurnId("u".into()),
             thread_id: ThreadId("t".into()),
@@ -926,11 +637,6 @@ mod tests {
         };
         let one = [turn(1_000, Some(41_000))];
         let two = [turn(1_000, Some(41_000)), turn(100_000, None)];
-        assert_eq!(turn_label(&one, false, 0), "40s");
-        assert_eq!(turn_label(&two, true, 172_000), "Turn 2 \u{b7} 1m 12s");
-        // Not known: an ended turn with no end, and nothing at all.
-        assert_eq!(turn_label(&two, false, 172_000), "Turn 2");
-        assert_eq!(turn_label(&[], true, 172_000), "");
         assert_eq!(placed_at(500, &[]), 500);
         assert_eq!(placed_at(500, &one), 500);
         assert_eq!(placed_at(500, &two), 100_000);

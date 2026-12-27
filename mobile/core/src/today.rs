@@ -3,10 +3,11 @@
 use std::cmp::Reverse;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use bunshn_client::workers;
 use bunshn_protocol::{Request, Response, Thread, ThreadActivity, ThreadStatus};
 
 use crate::ask::{all_of, cannot};
-use crate::live::counts;
+use crate::live::shows;
 use crate::model::State;
 use crate::{Core, Inner, Link, id_of, lock, now_ms};
 
@@ -230,7 +231,9 @@ impl Inner {
             let there = state.filter(|s| s.conn == Link::Online);
             if let Some(s) = there {
                 of.computer.hash(&mut change);
-                let busy = s.threads.iter().filter(|t| t.status != ThreadStatus::Idle);
+                let works = workers::works_below(&s.threads);
+                let busy = |t: &&Thread| t.status != ThreadStatus::Idle || shows(t, s, &works);
+                let busy = s.threads.iter().filter(busy);
                 busy.for_each(|t| (&t.id.0, t.status == ThreadStatus::NeedsYou).hash(&mut change));
             }
             // While it is asked again, what it said before stands.
@@ -247,7 +250,8 @@ impl Inner {
                 continue;
             };
             known = true;
-            for t in s.threads.iter().filter(|t| counts(t)) {
+            let works = workers::works_below(&s.threads);
+            for t in s.threads.iter().filter(|t| shows(t, s, &works)) {
                 match t.status == ThreadStatus::NeedsYou {
                     true => need_you += 1,
                     false => work += 1,

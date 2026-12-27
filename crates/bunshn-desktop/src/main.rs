@@ -92,6 +92,7 @@ mod trust;
 mod unsent;
 mod update;
 mod updater;
+mod workers;
 mod zoom;
 
 use std::{
@@ -102,6 +103,7 @@ use std::{
 use async_channel::Sender;
 use bunshn_client::choices::{MODES, mode_name, mode_named};
 use bunshn_client::words::tokens;
+use bunshn_client::workers::Kind;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
     Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Stash, Thread, ThreadId,
@@ -189,7 +191,8 @@ struct BunshnApp {
     tl: TimelineState,
     kids: subthread::Kids,
     flow: flow::Flow,
-    active: active::Strip,
+    /// What works below the open chat, as of the last render.
+    work: bunshn_client::workers::Work,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -559,21 +562,23 @@ impl BunshnApp {
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
                         v.status == ThreadStatus::Working
-                            // A sub-thread's card counts its time too.
-                            || app
-                                .kid_threads()
-                                .iter()
-                                .any(|t| t.status == ThreadStatus::Working)
+                            // The rows of what works below count their time too.
+                            || app.work.working().any(|w| w.kind() != Kind::Command)
                     })
                         || app.setup_here().is_some_and(|s| s.ended_at.is_none())
                         // The Overview's "now" and running bars move slowly: every 10 s. So do
-                        // the minutes of a command.
+                        // the time of a command, and how long a request waits.
                         || (tick.is_multiple_of(10)
                             && match app.view {
                                 View::Overview => {
                                     busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)
                                 }
-                                _ => app.runs_here().iter().any(|r| r.ended_at.is_none()),
+                                _ => {
+                                    app.runs_here().iter().any(|r| r.ended_at.is_none())
+                                        || app.cview().is_some_and(|v| {
+                                            v.status == ThreadStatus::NeedsYou
+                                        })
+                                }
                             })
                     {
                         cx.notify();
@@ -703,7 +708,7 @@ impl BunshnApp {
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
-            active: Default::default(),
+            work: Default::default(),
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),

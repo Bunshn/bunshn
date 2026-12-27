@@ -1,12 +1,11 @@
 //! What the chat screen draws.
 
 use bunshn_client::unsent::answers_in;
-use bunshn_client::words::{
-    Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
-};
+use bunshn_client::words::{Permit, Text, TextKind, error_text, permit, run_summary, shorten};
+use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
-    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId,
-    ThreadStatus, TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
+    ThreadId, ThreadOrigin, ThreadStatus, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -17,7 +16,8 @@ use crate::places::{Lead, Spot};
 use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
-use crate::{Hold, Inner, Link, Status, key, now_ms};
+use crate::work::{Worker, WorkerState};
+use crate::{Hold, Inner, Link, Status, key};
 
 /// How much of an agent's work the chat shows, with the desktop's names.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
@@ -116,8 +116,20 @@ pub enum Item {
         line: String,
         is: CommandIs,
     },
-    SubThread {
-        card: Card,
+    /// What was started one after another: sub-threads, helpers and commands.
+    Workers {
+        rows: Vec<Worker>,
+    },
+    /// A fork or a side chat: no work of this chat.
+    Beside {
+        is: Branch,
+        thread_id: String,
+        title: String,
+        status: Status,
+        ask: Option<Ask>,
+        /// As in `Worker`.
+        below: String,
+        asking: u32,
     },
     Asks {
         ask: Ask,
@@ -130,32 +142,22 @@ pub enum Item {
     },
 }
 
-/// A sub-thread's latest turn, where that turn began. `Core::open` opens its chat.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Card {
-    pub thread_id: String,
-    pub title: String,
-    pub status: Status,
-    /// Its last turn did not end well.
-    pub failed: bool,
-    /// It has finished its turn well or said something.
-    pub done: bool,
-    /// "Turn 2 · 1m 12s", or as much of it as is known.
-    pub when: String,
-    /// The prompt that started the turn, "" if not known.
-    pub asked: String,
-    /// What its finished steps did, in one line.
-    pub steps: String,
-    /// What it does, its reply or why it failed, "" if nothing yet.
-    pub line: String,
-    /// The question its finished reply ends with, to be shown whole after `line`.
-    pub question: String,
-    pub ask: Option<Ask>,
-    /// The thread further down that has waited longest for the user: `Core::show_ask` opens what
-    /// it asks. "" if there is none.
-    pub below: String,
-    /// How many of those ask.
-    pub asking: u32,
+/// What a thread is to the one above it.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum Branch {
+    SubThread,
+    Fork,
+    Side,
+}
+
+impl Branch {
+    pub fn of(t: &Thread) -> Self {
+        match t.origin {
+            Some(ThreadOrigin::Fork) => Self::Fork,
+            Some(ThreadOrigin::Side) => Self::Side,
+            _ => Self::SubThread,
+        }
+    }
 }
 
 /// What an agent asks before it goes on: a permission (`Core::answer`), or the answers to its
@@ -271,8 +273,6 @@ pub struct Chat {
     pub error: String,
     /// What was said, in any chat, waits for this.
     pub hold: Option<Hold>,
-    /// Subagents still running, each by what it was asked to do.
-    pub agents: Vec<String>,
     /// The agent's plan while some of it is left.
     pub tasks: Vec<Task>,
     /// Messages that wait for the end of the turn, oldest first.
@@ -322,6 +322,14 @@ fn push(items: &mut Vec<Shown>, mut next: Shown) {
         acts.append(more);
         return;
     }
+    if let Some(last) = items.last_mut()
+        && last.undone == next.undone
+        && let Item::Workers { rows } = &mut last.item
+        && let Item::Workers { rows: more } = &mut next.item
+    {
+        rows.append(more);
+        return;
+    }
     items.push(next);
 }
 
@@ -332,6 +340,18 @@ fn sum_up(items: &mut [Shown]) {
             let done = acts.iter().filter(|a| !a.running);
             let done: Vec<_> = done.map(|a| (&*a.icon, &*a.target)).collect();
             *summary = run_summary(&done);
+        }
+    }
+}
+
+/// The older ones of a block that ended well fold, unless one waits for a word of the user.
+fn fold(items: &mut [Shown]) {
+    for shown in items {
+        if let Item::Workers { rows } = &mut shown.item {
+            let over = |w: &Worker| matches!(w.state, WorkerState::Done | WorkerState::Stopped);
+            let may = rows.iter().map(|w| over(w) && w.question.is_empty());
+            let folds = folds(&may.collect::<Vec<_>>());
+            rows.iter_mut().zip(folds).for_each(|(w, f)| w.folds = f);
         }
     }
 }
@@ -370,7 +390,8 @@ impl Inner {
         let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
             if let Some(item) = item {
                 let key = match &item {
-                    Item::SubThread { card } => format!("thread {}", card.thread_id),
+                    Item::Workers { rows } if moves => rows[0].key.clone(),
+                    Item::Beside { thread_id, .. } => format!("thread {thread_id}"),
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
                     Item::Place { spot, .. } => format!("place {} {spot:?}", placed.get()),
@@ -390,6 +411,7 @@ impl Inner {
             keyed.set(number);
         };
         let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
+        let latest = log.latest();
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         let mut turn = log.users_before;
         let mut leads: Vec<&Lead> = Vec::new();
@@ -418,7 +440,15 @@ impl Inner {
                 }
                 turn += 1;
             }
+            let begun = match row {
+                Row::Step(s) => {
+                    let open = !idle && !part && i >= latest;
+                    self.state.step_worker(s, log, open, self.online())
+                }
+                _ => None,
+            };
             let item = match row {
+                _ if begun.is_some() => begun.map(|w| Item::Workers { rows: vec![w] }),
                 _ if work && detail == Detail::Minimal && !here => None,
                 Row::Step(s) if detail == Detail::Summarised => {
                     self.state.item(row, log).map(|_| Item::Run {
@@ -486,6 +516,7 @@ impl Inner {
             last(Item::Asks { ask });
         }
         sum_up(&mut items);
+        fold(&mut items);
         let project = self.state.project_of(to);
         let mut projects = self.state.projects.iter();
         let project = projects.find(|p| Some(&p.id) == project);
@@ -523,12 +554,6 @@ impl Inner {
             items,
             error: self.error.clone(),
             hold: self.hold.clone(),
-            // A turn cut short leaves its calls unfinished: no subagent outlives the turn.
-            agents: if status == Status::Idle {
-                Vec::new()
-            } else {
-                live.subagents()
-            },
             tasks: live.open_plan().iter().map(task).collect(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
             used: live.used(),
@@ -550,16 +575,6 @@ impl Inner {
             spot: spot.unwrap_or_default(),
             went: self.state.around.went,
         })
-    }
-
-    /// How long the open thread has worked on the last message, "" when it does not work.
-    pub fn working(&self) -> String {
-        let status = self.state.open_thread().map(|t| t.status.into());
-        match self.state.log().map_or(0, |log| log.since) {
-            _ if status != Some(Status::Working) => String::new(),
-            0 => "Working".to_owned(),
-            since => format!("Working for {}", fmt_secs((now_ms() - since).max(0) / 1000)),
-        }
     }
 }
 
@@ -603,7 +618,7 @@ pub(crate) fn shown(text: &str) -> String {
 
 impl State {
     /// What `log`'s agent asks. What is kept of it does not say all that a yes would allow.
-    fn ask_in(&self, a: &Approval, log: &Log) -> Ask {
+    pub fn ask_in(&self, a: &Approval, log: &Log) -> Ask {
         Ask {
             closed: log.is_old(&a.approval_id),
             ..self.ask(a)
@@ -678,46 +693,23 @@ impl State {
                 heading: t.heading(),
                 text: t.text.trim().to_owned(),
             },
-            Row::Kid(id) => Item::SubThread {
-                card: self.card(id)?,
-            },
-        })
-    }
-
-    pub fn turn_time(&self, id: &ThreadId) -> String {
-        let (Some(t), Some(log)) = (self.thread(id), self.logs.get(id)) else {
-            return String::new();
-        };
-        log.when(Status::from(t.status) != Status::Idle, now_ms())
-    }
-
-    fn card(&self, id: &ThreadId) -> Option<Card> {
-        let t = self.thread(id)?;
-        let log = self.logs.get(id);
-        let status: Status = t.status.into();
-        let ask = log.and_then(|log| log.asks.first());
-        let ask = ask.filter(|_| status == Status::NeedsYou);
-        let failed = status == Status::Idle && log.is_some_and(|log| log.failed.is_some());
-        let (line, question) = match log {
-            Some(log) if status != Status::NeedsYou => log.outcome(status == Status::Working),
-            _ => Default::default(),
-        };
-        let replied = !line.is_empty() || !question.is_empty();
-        let (below, asking) = self.below(id);
-        Some(Card {
-            thread_id: id.0.clone(),
-            title: t.title.clone(),
-            status,
-            failed,
-            done: asking == 0 && (replied || log.is_some_and(Log::went_well)),
-            when: self.turn_time(id),
-            asked: log.map_or(String::new(), Log::asked),
-            steps: log.map_or(String::new(), |log| run_summary(&log.done())),
-            line,
-            question,
-            ask: ask.and_then(|a| Some(self.ask_in(a, log?))),
-            below,
-            asking,
+            Row::Kid(id) => {
+                let t = self.thread(id)?;
+                if is_worker(t) {
+                    let rows = vec![self.kid_worker(id)?];
+                    return Some(Item::Workers { rows });
+                }
+                let (below, asking) = self.below(id);
+                Item::Beside {
+                    is: Branch::of(t),
+                    thread_id: id.0.clone(),
+                    title: t.title.clone(),
+                    status: t.status.into(),
+                    ask: self.kid_ask(t),
+                    below,
+                    asking,
+                }
+            }
         })
     }
 
@@ -757,11 +749,15 @@ impl Ask {
             picked: Vec::new(),
             typed: String::new(),
         };
+        let title = match asker(&a.input_json) {
+            Some(who) if !permit.title.is_empty() => format!("{who} \u{b7} {}", permit.title),
+            _ => permit.title.clone(),
+        };
         Ask {
             closed: false,
             id: a.approval_id.0.clone(),
             lines: lines(&permit, at.root()),
-            title: permit.title,
+            title,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
             instead: String::new(),

@@ -9,7 +9,7 @@ use bunshn_protocol::{
     Approval, ApprovalId, ErrorCode, HalfAnswer, MessageTo, Response, ThreadId, Unsent,
 };
 
-use crate::chat::{Ask, LineKind};
+use crate::chat::{Ask, Branch, LineKind};
 use crate::computers::Computer;
 use crate::model::State;
 use crate::{Core, Inner, Link, Pending, Reply, lock, now_ms, watch};
@@ -19,6 +19,8 @@ use crate::{Core, Inner, Link, Pending, Reply, lock, now_ms, watch};
 pub struct Strip {
     /// From the open thread down to the one that asks, which is last.
     pub path: Vec<String>,
+    /// What the last one is.
+    pub is: Branch,
     /// The first line of what it asks. A row has no room for all of it, so nothing can be allowed
     /// there.
     pub what: String,
@@ -100,7 +102,7 @@ impl Open {
 }
 
 /// The first line of what is asked.
-fn what(ask: Ask) -> String {
+pub fn what(ask: Ask) -> String {
     let said = |l: &&crate::chat::AskLine| l.kind != LineKind::Name && !l.text.trim().is_empty();
     // The command says more than its description, which comes before it.
     let code = |l: &&crate::chat::AskLine| l.kind == LineKind::Code && said(l);
@@ -165,6 +167,7 @@ impl State {
         };
         Some(Strip {
             path: self.way(thread, open),
+            is: self.thread(thread).map_or(Branch::SubThread, Branch::of),
             what,
             count: line.len() as u32,
         })

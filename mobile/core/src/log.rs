@@ -525,12 +525,17 @@ impl Log {
             .map_or(Vec::new(), |(_, text)| blocks(text))
     }
 
-    /// Subagents still running, each by what it was asked to do.
-    pub fn subagents(&self) -> Vec<String> {
-        let its =
-            |s: &&Step| s.ok.is_none() && ["task", "agent"].contains(&&*s.name.to_lowercase());
-        let steps = self.rows.iter().filter_map(step).filter(its);
-        steps.map(|s| s.summary.clone()).collect()
+    /// Where the latest turn begins, as far as it is loaded.
+    pub fn latest(&self) -> usize {
+        let asked = self.rows.iter().rposition(|r| matches!(r, Row::User(_)));
+        asked.unwrap_or(0)
+    }
+
+    /// The agent reasons now.
+    pub fn thinks(&self) -> bool {
+        let mut last = self.rows.iter().rev();
+        let last = last.find(|r| !matches!(r, Row::Kid(_)));
+        matches!(last, Some(Row::Thought(t)) if t.ended.is_none())
     }
 
     /// The plan while some of it is left; a finished plan is not shown.
@@ -572,57 +577,6 @@ impl Log {
         self.place(kid, LIVE);
     }
 
-    /// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken by
-    /// `now`. What is not known, and the number of an only turn, is left out.
-    pub fn when(&self, running: bool, now: i64) -> String {
-        let turns = self.turns.len();
-        let number = (turns > 1).then(|| format!("Turn {turns}"));
-        let took = self.turns.last().and_then(|t| {
-            // A turn that does not match the thread's state is about to be asked for again.
-            let end = match (running, t.finished_at) {
-                (true, None) => now,
-                (false, Some(end)) => end,
-                _ => return None,
-            };
-            let secs = (end - t.started_at) / 1000;
-            (t.started_at > 0 && secs > 0).then(|| fmt_secs(secs))
-        });
-        let parts: Vec<_> = number.into_iter().chain(took).collect();
-        parts.join(" \u{b7} ")
-    }
-
-    pub fn went_well(&self) -> bool {
-        self.turns.last().is_some_and(|t| t.ok == Some(true))
-    }
-
-    /// Where the latest turn's rows begin; `None` when its prompt is before the loaded page.
-    fn turn_at(&self) -> Option<usize> {
-        let asked = self.rows.iter().rposition(|r| matches!(r, Row::User(_)));
-        asked.or_else(|| self.earlier.is_none().then_some(0))
-    }
-
-    /// The prompt that started the latest turn, as one line.
-    pub fn asked(&self) -> String {
-        match self.turn_at().and_then(|at| self.rows.get(at)) {
-            Some(Row::User(text)) => {
-                let text = crate::chat::shown(text);
-                let words: Vec<_> = text.split_whitespace().take(60).collect();
-                words.join(" ")
-            }
-            _ => String::new(),
-        }
-    }
-
-    /// The finished steps of the latest turn, the icon and target of each.
-    pub fn done(&self) -> Vec<(&str, &str)> {
-        let turn = self.turn_at().map_or(&[][..], |at| &self.rows[at..]);
-        turn.iter()
-            .filter_map(step)
-            .filter(|s| s.ok.is_some() && !s.name.eq_ignore_ascii_case("todowrite"))
-            .map(|s| (s.icon, s.target.as_str()))
-            .collect()
-    }
-
     /// What the latest turn has come to, and the question its finished reply ends with, "" if
     /// none. While it works: the step it is on, else its latest step or reply. Otherwise why it
     /// failed, else its reply. Nothing of an earlier turn.
@@ -634,8 +588,7 @@ impl Log {
             };
         }
         // This turn only: a step that an earlier, stopped turn left open is not running.
-        let turn = self.rows.iter().rposition(|r| matches!(r, Row::User(_)));
-        let turn = self.rows[turn.unwrap_or(0)..].iter().rev();
+        let turn = self.rows[self.latest()..].iter().rev();
         let running = turn.clone().filter_map(step).find(|s| s.ok.is_none());
         let latest = turn.clone().find_map(|r| match r {
             Row::Step(s) => Some(s.words()),
@@ -902,7 +855,7 @@ pub mod tests {
         chat.log.rows.retain(|r| !matches!(r, Row::Kid(_)));
         chat.log.turns(&[false, true].map(|r| turn(Some(true), r)));
         assert_eq!(chat.log.undone(), [false, false, true]);
-        assert_eq!(chat.log.asked(), "two");
+        assert_eq!(chat.log.last_said(), Some("two"));
         chat.hear(vec![Event::MessageAppended {
             thread_id: tid("t"),
             role: Role::User,
@@ -910,7 +863,7 @@ pub mod tests {
             message_id: Some(STEERED.into()),
         }]);
         assert_eq!(chat.log.undone().last(), Some(&true));
-        assert_eq!(chat.log.asked(), "two");
+        assert_eq!(chat.log.last_said(), Some("two"));
     }
 
     pub fn say(role: Role, text: &str) -> Event {
@@ -1078,37 +1031,33 @@ pub mod tests {
         let mut chat = Chat::new();
         let mut after = |events: Vec<Event>, working| {
             let log = &chat.hear(events).log;
-            let steps: Vec<_> = log.done().iter().map(|(_, target)| *target).collect();
             let (line, question) = log.outcome(working);
-            [log.asked(), steps.join(" "), line, question]
+            [line, question]
         };
         let ask = say(Role::User, "Do\nit");
-        assert_eq!(after(vec![ask], true), ["Do it", "", "", ""]);
+        assert_eq!(after(vec![ask], true), ["", ""]);
         // Two steps at once: the one still running counts, not the latest.
         let two = vec![
             start("a", "Bash", ""),
             start("b", "Bash", ""),
             finish("b", true, ""),
         ];
-        assert_eq!(after(two, true), ["Do it", "b", "Running a", ""]);
+        assert_eq!(after(two, true), ["Running a", ""]);
         let done = after(vec![finish("a", true, "")], true);
-        assert_eq!(done, ["Do it", "a b", "Ran b", ""]);
+        assert_eq!(done, ["Ran b", ""]);
         let reply = "## Done\n\nAll **three** pass.\n\n```\nok\n```\n\nShall I push?";
         let finished = after(vec![say(Role::Assistant, reply), end(None)], false);
-        assert_eq!(finished[2..], ["Done All three pass.", "Shall I push?"]);
+        assert_eq!(finished, ["Done All three pass.", "Shall I push?"]);
         // The next turn has none of the last one's steps or reply, running or not.
         let next = after(vec![say(Role::User, "More")], true);
-        assert_eq!(next, ["More", "", "", ""]);
-        assert_eq!(after(vec![], false), ["More", "", "", ""]);
+        assert_eq!(next, ["", ""]);
+        assert_eq!(after(vec![], false), ["", ""]);
         // A turn that broke off in a step says so, and that step does not count later.
         let broken = vec![start("c", "Bash", ""), end(Some("no credit"))];
         let failed = after(broken, false);
-        assert_eq!(failed, ["More", "", "Turn failed: no credit", ""]);
+        assert_eq!(failed, ["Turn failed: no credit", ""]);
         let again = after(vec![say(Role::User, "Again")], true);
-        assert_eq!(again, ["Again", "", "", ""]);
-        let with = bunshn_protocol::with_attachments(&["/x/1/a.png".into()], "See");
-        let filed = after(vec![end(None), say(Role::User, &with)], true);
-        assert_eq!(filed[0], "\u{1f4ce} a.png See");
+        assert_eq!(again, ["", ""]);
     }
 
     #[test]
@@ -1130,7 +1079,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_turn_cut_by_the_page_has_no_prompt_or_steps() {
+    fn a_turn_cut_by_the_page_has_its_reply() {
         let mut chat = Chat::new();
         let page = Timeline {
             messages: vec![msg(7, Role::Assistant, "Half")],
@@ -1138,31 +1087,19 @@ pub mod tests {
             ..Default::default()
         };
         chat.with(|log, at| log.load(page, true, 1, at));
-        assert_eq!(
-            (chat.log.asked(), chat.log.done().len()),
-            (String::new(), 0)
-        );
         assert_eq!(chat.log.outcome(false).0, "Half");
     }
 
     #[test]
-    fn a_turn_has_its_number_and_time() {
-        let at = |started_at, finished_at| TurnInfo {
+    fn a_sub_thread_moves_with_its_second_turn() {
+        let at = |started_at| TurnInfo {
             started_at,
-            finished_at,
-            ..turn(finished_at.map(|_| true), false)
+            ..turn(None, false)
         };
         let mut log = Log::default();
-        assert_eq!(
-            (log.when(true, 9_000), log.moved_to()),
-            (String::new(), None)
-        );
-        log.turns(&[at(1_000, Some(41_000))]);
-        assert_eq!((log.when(false, 0), log.moved_to()), ("40s".into(), None));
-        log.turns(&[at(1_000, Some(41_000)), at(100_000, None)]);
-        assert_eq!(log.when(true, 172_000), "Turn 2 \u{b7} 1m 12s");
-        // Not known: an ended turn with no end.
-        assert_eq!(log.when(false, 172_000), "Turn 2");
+        log.turns(&[at(1_000)]);
+        assert_eq!(log.moved_to(), None);
+        log.turns(&[at(1_000), at(100_000)]);
         assert_eq!(log.moved_to(), Some(100_000));
     }
 
@@ -1232,17 +1169,8 @@ pub mod tests {
     }
 
     #[test]
-    fn subagents_and_the_plan_are_tracked_while_running() {
+    fn the_plan_is_tracked_while_running() {
         let mut chat = Chat::new();
-        chat.hear(vec![
-            start("a job", "Task", ""),
-            start("b job", "Bash", ""),
-            start("c job", "agent", ""),
-        ]);
-        assert_eq!(chat.log.subagents(), ["a job", "c job"]);
-        chat.hear(vec![finish("a job", true, "")]);
-        assert_eq!(chat.log.subagents(), ["c job"]);
-
         let mut plan = |entries: &[PlanStatus]| {
             let entry = |status: &PlanStatus| PlanEntry {
                 content: "x".into(),

@@ -1,0 +1,870 @@
+//! What works below the open chat (`bunshn_client::workers`): the rows in the chat, the working
+//! line above the message box, and the Work card of the Session tab.
+
+use bunshn_client::asks::asked_at;
+use bunshn_client::words::{field, one_line, own_tool, permit, step_run};
+use bunshn_client::workers::{
+    self, Call, Kind, Line, Mark, Now, Of, State, Turn, Work, Worker, apart, beside, is_helper,
+    is_wait,
+};
+use bunshn_protocol::{Thread, ThreadId, ThreadStatus};
+use gpui_kit::component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::cards::{glyph, mono};
+use crate::runs::run_label;
+use crate::settings::PanelTab;
+use crate::sidebar::{icon, spinner};
+use crate::subthread::result_line;
+use crate::theme::{self, Palette, palette, text};
+use crate::timeline::{Edge, Item, Row, TimelineState, ToolItem, hash, now_ms};
+
+/// The rows of the Work card that are over; the others are in the chat.
+const FINISHED: usize = 30;
+
+pub(crate) fn key(of: &Of) -> u64 {
+    match of {
+        Of::Thread(id) => hash(&id.0),
+        Of::Helper(call) => hash(&format!("helper {call}")),
+        Of::Command(run) => hash(&format!("command {run}")),
+    }
+}
+
+pub(crate) fn dot(color: Hsla) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(8.))
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
+/// How a worker stands, on the right of its row.
+fn state_mark(state: State, pal: &Palette) -> AnyElement {
+    let ended = |name, color| glyph(name, theme::glyph::MD, color).into_any_element();
+    let mark = match state {
+        State::Working => spinner(pal, theme::glyph::MD),
+        State::NeedsYou => dot(pal.warning_fg),
+        State::Below => crate::below::ring(pal).into_any_element(),
+        State::Done => ended("circle-check", pal.success_fg),
+        State::Failed => ended("circle-x", pal.error_fg),
+        State::Stopped => ended("circle-stop", pal.muted_fg),
+        State::Ended => ended("circle", pal.muted_fg),
+    };
+    div()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .w(px(theme::glyph::MD))
+        .child(mark)
+        .into_any_element()
+}
+
+fn small(text: String, pal: &Palette) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(text::SM))
+        .text_color(pal.muted_fg)
+        .child(text)
+}
+
+fn title(w: &Worker) -> Div {
+    match w.of {
+        Of::Command(_) => mono(w.title.clone(), text::SM),
+        _ => div().child(w.title.clone()),
+    }
+    .min_w_0()
+    .truncate()
+    .font_weight(FontWeight::MEDIUM)
+}
+
+/// "Sub-thread · Codex · Reading CHANGELOG.md".
+fn about(w: &Worker, line: &str, pal: &Palette) -> Div {
+    let failed = w.state == State::Failed;
+    div()
+        .flex()
+        .min_w_0()
+        .text_size(px(text::SM))
+        .text_color(pal.muted_fg)
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .child(w.about()),
+        )
+        .when(!line.is_empty(), |d| {
+            let line = format!("\u{a0}\u{b7} {line}");
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(failed, |d| d.text_color(pal.error_fg))
+                    .child(line),
+            )
+        })
+}
+
+fn kind_icon(w: &Worker, pal: &Palette) -> Icon {
+    let color = match w.state.over() {
+        true => pal.muted_fg,
+        false => pal.foreground,
+    };
+    glyph(w.kind().icon(), theme::glyph::MD, color)
+}
+
+impl BunshnApp {
+    /// All that works below the open chat.
+    pub(crate) fn work_below(&self) -> Work {
+        let Some(top) = self.selected_thread() else {
+            return Work::default();
+        };
+        let works = workers::works_below(&self.threads);
+        let kids = workers::under(top, &self.threads);
+        let kids = kids.into_iter().map(|(t, up)| (t, Some(up)));
+        let mut all = Vec::new();
+        for (t, up) in std::iter::once((top, None)).chain(kids) {
+            let tl = match t.id == top.id {
+                true => Some(&self.tl),
+                false => self.kids.tl.get(&t.id),
+            };
+            if let Some(up) = up {
+                let below = (
+                    self.below_kid(&t.id).1,
+                    works.get(&t.id).copied().unwrap_or(0),
+                );
+                let differs = apart(t, up, &self.projects, |p| {
+                    crate::providers::label(p).to_owned()
+                });
+                let turn = self.latest_turn(t, tl);
+                all.push(workers::sub_thread(
+                    t,
+                    t.title.clone(),
+                    differs,
+                    turn,
+                    below,
+                ));
+            }
+            all.extend(tl.into_iter().flat_map(|tl| helpers(t, tl)));
+        }
+        // Those of its sub-threads show in their own chats: the phone knows no others either.
+        let root = self.thread_dir(top);
+        let runs = self.runs.get(&top.id).into_iter().flatten();
+        all.extend(runs.map(|r| workers::command(&top.id, r, run_label(r, &root))));
+        Work::new(&top.id, all)
+    }
+
+    /// How the latest turn of a sub-thread stands, as far as that is known here.
+    fn latest_turn(&self, t: &Thread, tl: Option<&TimelineState>) -> Turn {
+        let working = t.status != ThreadStatus::Idle;
+        let last = self.kids.turns.get(&t.id).and_then(|all| all.last());
+        // Once its turns are here, what happens is heard.
+        let heard = last.is_some();
+        // A turn that does not match the thread's state is about to be fetched again.
+        let last = last.filter(|l| l.finished_at.is_none() == working && l.started_at > 0);
+        let mut turn = Turn {
+            began: match last {
+                Some(l) => Some(l.started_at),
+                // Of a chat that is not loaded.
+                None => (working && tl.is_none()).then_some(t.updated_at),
+            },
+            ended: last.and_then(|l| l.finished_at),
+            ..Turn::default()
+        };
+        if t.status == ThreadStatus::NeedsYou {
+            if let Some(l) = self.first_line(&t.id) {
+                turn.began = asked_at(&l.id).or(turn.began);
+                turn.line = match l.command {
+                    true => format!("Run command?  {}", l.what),
+                    false => l.what.clone(),
+                };
+            }
+        } else if let Some(tl) = tl {
+            if !working {
+                turn.error = tl.turn_error.clone();
+                turn.known = heard;
+            }
+            let (line, question) = self.says(t, tl);
+            turn.line = if line.is_empty() { question } else { line };
+        }
+        turn
+    }
+
+    /// What a sub-thread does now, or its reply and the question it ends on.
+    fn says(&self, t: &Thread, tl: &TimelineState) -> (String, String) {
+        let root = self.thread_dir(t);
+        result_line(tl, t.status == ThreadStatus::Working, |tool| {
+            let d = bunshn_client::words::describe(
+                &tool.name,
+                &tool.summary,
+                &tool.input_json,
+                &root,
+                &|id| self.thread_label(id),
+            );
+            let verb = tool.ok.map_or(d.verb_run, |ok| {
+                bunshn_client::words::ended_verb(d.verb, ok)
+            });
+            format!("{verb} {}", d.target)
+        })
+    }
+
+    /// The question that the reply of a finished sub-thread ends on.
+    fn asks_back(&self, id: &ThreadId) -> Option<String> {
+        let t = self.threads.iter().find(|t| t.id == *id)?;
+        let tl = self.kids.tl.get(id)?;
+        let over = t.status == ThreadStatus::Idle && tl.turn_error.is_none();
+        let question = over.then(|| self.says(t, tl).1)?;
+        (!question.is_empty()).then_some(question)
+    }
+
+    /// The row that stands for a step of the open chat, if it began a worker.
+    pub(crate) fn step_worker(&self, t: &ToolItem) -> Option<u64> {
+        if is_helper(&t.name) {
+            return Some(key(&Of::Helper(t.call_id.clone())));
+        }
+        if own_tool(&t.name) != Some("run_command") {
+            return None;
+        }
+        let runs = self.runs_here();
+        match step_run(&t.name, &t.input_json, t.output.as_deref(), runs)? {
+            (run, true) => Some(key(&Of::Command(run.id))),
+            _ => None,
+        }
+    }
+
+    fn worker(&self, row: u64) -> Option<&Worker> {
+        let mut own = self.work.rows.iter().filter(|(depth, _)| *depth == 0);
+        own.find(|(_, w)| key(&w.of) == row).map(|(_, w)| w)
+    }
+
+    /// The row may fold away behind newer ones.
+    pub(crate) fn worker_folds(&self, row: u64) -> bool {
+        self.worker(row).is_some_and(|w| {
+            let done = matches!(w.state, State::Done | State::Stopped);
+            done && w.thread().is_none_or(|id| self.asks_back(id).is_none())
+        })
+    }
+
+    /// The line of the open chat above the message box.
+    pub(crate) fn working_line(&self) -> Option<Line> {
+        let status = self.cview()?.status;
+        let none = ThreadId(String::new());
+        let top = self.selected.as_ref().filter(|_| self.draft.is_none());
+        let from = self.tl.turn_start(self.tl.items.len());
+        let running = |t: &&ToolItem| t.ok.is_none() && !is_helper(&t.name);
+        let steps = self.tl.items[from..].iter().rev().filter_map(|i| match i {
+            Item::Tool(t) => Some(t),
+            _ => None,
+        });
+        let steps: Vec<&ToolItem> = steps.filter(running).collect();
+        let waits_for = steps.iter().find(|t| is_wait(&t.name)).and_then(|t| {
+            let v = serde_json::from_str(&t.input_json).ok()?;
+            let id = ThreadId(field(&v, &["thread_id"])?.to_owned());
+            let known = self.work.rows.iter().any(|(_, w)| w.thread() == Some(&id));
+            known.then_some(id)
+        });
+        let step = steps.first().filter(|_| waits_for.is_none());
+        let ask = self.tl.first_approval().map(|a| {
+            let what = match a.questions.first() {
+                Some(q) => one_line(&q.question),
+                None => permit(&a.tool_name, &a.summary, &a.input_json, &str::to_owned).title,
+            };
+            (what, asked_at(&a.id))
+        });
+        let now = Now {
+            status: Some(status),
+            ask,
+            limit: self.stop_on_screen(),
+            goal: self.goal_on_screen(),
+            step: step.map(|t| self.step_words(t, &self.thread_root())),
+            waits_for,
+            thinks: self.tl.thinking.last().is_some_and(|t| t.ended.is_none()),
+            writes: self.tl.live.is_some(),
+            since: self.tl.working_since(),
+        };
+        workers::line(top.unwrap_or(&none), now, &self.work, &crate::limitstop::at)
+    }
+
+    /// The working line; a click goes to the request, or opens the Work card.
+    pub(crate) fn render_line(&self, l: &Line, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let still = |name| glyph(name, theme::glyph::MD, pal.muted_fg).into_any_element();
+        let mark = match l.mark {
+            Mark::Works => spinner(&pal, theme::glyph::MD),
+            Mark::NeedsYou => dot(pal.warning_fg),
+            Mark::Limit => still("clock"),
+            Mark::Waits => still("hourglass"),
+        };
+        let what = match l.code {
+            true => mono(l.what.clone(), text::SM),
+            false => div().text_color(pal.muted_fg).child(l.what.clone()),
+        };
+        let count = |(kind, n): &(Kind, usize)| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(glyph(kind.icon(), theme::glyph::MD, pal.muted_fg))
+                .child(small(kind.count(*n), &pal))
+        };
+        let time = l.time(now_ms());
+        let asks = l.mark == Mark::NeedsYou;
+        div()
+            .id("working")
+            .debug_selector(|| "working".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .h(px(crate::active::ROW_H))
+            .px_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.card))
+            .on_click(cx.listener(move |app, _, window, cx| match asks {
+                true => app.show_request(cx),
+                false => app.set_panel_tab(PanelTab::Context, window, cx),
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .w(px(theme::glyph::MD))
+                    .child(mark),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(l.lead.clone()),
+            )
+            .child(what.flex_1().min_w_0().truncate())
+            .children(l.below.iter().map(count))
+            .children((!time.is_empty()).then(|| small(time, &pal)))
+            .into_any_element()
+    }
+
+    /// Bring what the open chat asks into view.
+    fn show_request(&mut self, cx: &mut Context<Self>) {
+        let asks = |r: &crate::timeline::TlRow| match r.row {
+            Row::Item(a) => matches!(self.tl.items.get(a.ix),
+                Some(Item::Approval(a)) if a.resolved.is_none()),
+            _ => false,
+        };
+        if let Some(item_ix) = self.tl_rows.iter().position(asks) {
+            self.tl_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    /// A click on a row: a sub-thread's chat beside this one, a command's terminal, or what a
+    /// helper was asked and said.
+    fn open_worker(&mut self, of: &Of, window: &mut Window, cx: &mut Context<Self>) {
+        match of {
+            Of::Thread(id) => self.open_kid_panel(id.clone(), window, cx),
+            Of::Command(run) => self.show_terminal(*run, cx),
+            Of::Helper(call) => {
+                let its = |i: &&mut Item| matches!(i, Item::Tool(t) if t.call_id == *call);
+                if let Some(Item::Tool(t)) = self.tl.items.iter_mut().find(its) {
+                    t.expanded = !t.expanded;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// One row of a block in the chat, with what it asks or shows under it.
+    pub(crate) fn render_worker(&self, row: u64, edge: Edge, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(w) = self.worker(row) else {
+            return div().into_any_element();
+        };
+        let thread = w
+            .thread()
+            .and_then(|id| self.threads.iter().find(|t| t.id == *id));
+        let question = w.thread().and_then(|id| self.asks_back(id));
+        let ask = thread.and_then(|t| self.kid_ask(t));
+        let line = match &question {
+            // It is whole below.
+            Some(q) if *q == w.line => "",
+            _ if ask.is_some() => "needs you",
+            _ => &w.line,
+        };
+        let step = match &w.of {
+            Of::Helper(call) => self.tl.items.iter().find_map(|i| match i {
+                Item::Tool(t) if t.call_id == *call && t.expanded => Some(t),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let (of, go) = (w.of.clone(), w.thread().cloned());
+        let time = w.time(now_ms());
+        let group = SharedString::from(format!("worker-{row}"));
+        let head = div()
+            .id(("worker", row as usize))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.card))
+            .on_click(cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx)))
+            .child(kind_icon(w, &pal))
+            .child(title(w).max_w(relative(0.5)))
+            .child(about(w, line, &pal).flex_1())
+            .when_some(go, |d, id| {
+                let open = Button::new(("worker-open", row as usize))
+                    .icon(icon("maximize-2"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Open sub-thread")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.open_thread(id.clone(), window, cx)
+                    }));
+                let hidden = div().opacity(0.).group_hover(group, |s| s.opacity(1.));
+                d.child(hidden.child(open))
+            })
+            .children((!time.is_empty()).then(|| small(time, &pal)))
+            .child(state_mark(w.state, &pal));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border_color(pal.border)
+            .border_l_1()
+            .border_r_1()
+            .when(edge.first, |d| d.border_t_1().rounded_t(px(10.)))
+            .when(edge.last, |d| d.border_b_1().rounded_b(px(10.)))
+            .when(!edge.first, |d| {
+                let line = div().absolute().top_0().right_0().left(px(36.)).h(px(1.));
+                d.child(line.bg(pal.border))
+            })
+            .child(head)
+            .when_some(question, |d, q| {
+                d.child(
+                    div()
+                        .pl(px(36.))
+                        .pr_3()
+                        .pb(px(10.))
+                        .text_size(px(text::SM))
+                        .child(q),
+                )
+            })
+            .when_some(step, |d, t| {
+                d.child(div().pl(px(16.)).pr_3().child(self.step_body(t, &pal)))
+            })
+            .when_some(thread, |d, t| {
+                d.children(self.render_pull_line(t, row, cx))
+                    .children(self.kid_below(t, row, cx))
+            })
+            .when_some(ask.zip(thread), |d, (a, t)| {
+                d.child(
+                    div()
+                        .id(("kid-ask", row as usize))
+                        .pl(px(36.))
+                        .pr_3()
+                        .pb(px(10.))
+                        .child(self.render_approval(a, Some(t), cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The first line of a block whose older rows are folded; a click shows them.
+    pub(crate) fn render_older(
+        &self,
+        row: u64,
+        n: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let chevron = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        div()
+            .id(("older", row as usize))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px_3()
+            .rounded_t(px(10.))
+            .border_1()
+            .border_b_0()
+            .border_color(pal.border)
+            .text_size(px(text::SM))
+            .text_color(pal.muted_fg)
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.card))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if !app.tl.older_open.remove(&row) {
+                    app.tl.older_open.insert(row);
+                }
+                cx.notify();
+            }))
+            .child(glyph(chevron, theme::glyph::MD, pal.muted_fg))
+            .child(match open {
+                true => format!("{n} finished"),
+                false => format!("{n} more finished"),
+            })
+            .into_any_element()
+    }
+
+    /// A fork or a side chat: one plain line, as neither is work of this chat. What it asks is
+    /// answered under it.
+    pub(crate) fn render_beside(&self, row: u64, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let t = self.kid_threads().into_iter();
+        let mut t = t.filter(|t| hash(&t.id.0) == row);
+        let Some((t, (glyph_name, word))) = t.next().and_then(|t| Some((t, beside(t)?))) else {
+            return div().into_any_element();
+        };
+        let word = match crate::flow::is_side(t) {
+            true => crate::flow::side_label(t),
+            false => word,
+        };
+        let ask = self.kid_ask(t);
+        let id = t.id.clone();
+        let mark = match t.status {
+            ThreadStatus::Working => Some(spinner(&pal, theme::glyph::MD)),
+            ThreadStatus::NeedsYou => Some(dot(pal.warning_fg)),
+            ThreadStatus::Idle => None,
+        };
+        let line = div()
+            .id(("beside", row as usize))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(24.))
+            .min_w_0()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .text_size(px(text::SM))
+            .text_color(pal.muted_fg)
+            .on_click(
+                cx.listener(move |app, _, window, cx| app.open_kid_panel(id.clone(), window, cx)),
+            )
+            .child(glyph(glyph_name, theme::glyph::MD, pal.muted_fg))
+            .child(div().flex_none().child(format!("{word} \u{b7}")))
+            .child(div().min_w_0().truncate().child(t.title.clone()))
+            .children(mark);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().flex().child(line))
+            .children(self.kid_below(t, row, cx))
+            .children(ask.map(|a| self.render_approval(a, Some(t), cx)))
+            .into_any_element()
+    }
+
+    /// The Work list, for the Session tab: in one line, and its rows.
+    pub(crate) fn render_work(&self, cx: &mut Context<Self>) -> Option<(String, AnyElement)> {
+        if self.work.rows.is_empty() {
+            return None;
+        }
+        let pal = palette(cx);
+        let (going, over) = self.work.rows.split_at(self.work.going);
+        let left = over.len().saturating_sub(FINISHED);
+        let line = (!going.is_empty() && !over.is_empty()).then(|| {
+            let line = div().h(px(1.)).my(px(6.)).bg(pal.border);
+            line.into_any_element()
+        });
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.extend(going.iter().map(|(d, w)| self.work_row(*d, w, &pal, cx)));
+        rows.extend(line);
+        let shown = over.iter().take(FINISHED);
+        rows.extend(shown.map(|(d, w)| self.work_row(*d, w, &pal, cx)));
+        let left = (left > 0).then(|| small(format!("{left} more finished"), &pal));
+        let list = div().flex().flex_col().children(rows).children(left);
+        Some((self.work.headline(), list.into_any_element()))
+    }
+
+    fn work_row(
+        &self,
+        depth: usize,
+        w: &Worker,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let own = self.selected.as_ref() == Some(&w.under);
+        let (of, under) = (w.of.clone(), w.under.clone());
+        let run = match w.of {
+            Of::Command(id) if own && w.state == State::Working => self.run_here(id),
+            _ => None,
+        };
+        let stop = run.map(|r| self.stop_run_button(r, cx).tooltip("Stop"));
+        let time = w.time(now_ms());
+        let rails = (0..depth).map(|_| {
+            let rail = div().flex_none().w(px(20.)).pl(px(6.));
+            rail.child(div().w(px(1.)).h_full().bg(pal.border))
+        });
+        div()
+            .flex()
+            .children(rails)
+            .child(
+                div()
+                    .id(("work", key(&w.of) as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .mx(px(-6.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.accent))
+                    .on_click(cx.listener(move |app, _, window, cx| match &of {
+                        Of::Thread(id) => app.select(id.clone(), window, cx),
+                        // It is in the chat of its own thread.
+                        _ if !own => app.select(under.clone(), window, cx),
+                        Of::Helper(call) => app.show_helper(call, cx),
+                        of => app.open_worker(of, window, cx),
+                    }))
+                    .child(div().pt(px(2.)).child(kind_icon(w, pal)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .text_size(px(text::MD))
+                            .child(title(w))
+                            .child(about(w, &w.line, pal).text_size(px(text::XS))),
+                    )
+                    .children(stop)
+                    .children((!time.is_empty()).then(|| small(time, pal)))
+                    .child(div().pt(px(2.)).child(state_mark(w.state, pal))),
+            )
+            .into_any_element()
+    }
+
+    /// Open a helper's row in the chat.
+    fn show_helper(&mut self, call: &str, cx: &mut Context<Self>) {
+        let row = key(&Of::Helper(call.to_owned()));
+        let at = |r: &crate::timeline::TlRow| matches!(r.row, Row::Worker(k, _) if k == row);
+        if let Some(item_ix) = self.tl_rows.iter().position(at) {
+            self.tl_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        let its = |i: &&mut Item| matches!(i, Item::Tool(t) if t.call_id == call);
+        if let Some(Item::Tool(t)) = self.tl.items.iter_mut().find(its) {
+            t.expanded = true;
+        }
+        cx.notify();
+    }
+
+    /// The row of a command is on screen.
+    pub(crate) fn sees_run(&self, run: u64) -> bool {
+        let row = key(&Of::Command(run));
+        let at = |r: &crate::timeline::TlRow| matches!(r.row, Row::Worker(k, _) if k == row);
+        let at = self.tl_rows.iter().position(at);
+        at.is_some_and(|ix| self.tl_list.bounds_for_item(ix).is_some())
+    }
+}
+
+/// The helpers in what is loaded of a thread's chat.
+fn helpers<'a>(t: &'a Thread, tl: &'a TimelineState) -> impl Iterator<Item = Worker> + 'a {
+    let latest = tl.turn_start(tl.items.len());
+    let all = tl.items.iter().enumerate();
+    all.filter_map(move |(ix, i)| match i {
+        // One that waits for approval has not begun.
+        Item::Tool(c) if is_helper(&c.name) && !tl.asked(ix) => {
+            let call = Call {
+                id: &c.call_id,
+                summary: &c.summary,
+                input_json: &c.input_json,
+                output: c.output.as_deref().unwrap_or_default(),
+                ok: c.ok,
+                began: c.started_at,
+                ended: c.finished_at,
+            };
+            let open = t.status != ThreadStatus::Idle && ix >= latest;
+            Some(workers::helper(&t.id, call, open))
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_client::workers::State;
+    use bunshn_protocol::{
+        Event, Role, Run, Thread, ThreadId, ThreadOrigin, ThreadStatus, TurnId, TurnInfo,
+    };
+    use gpui_kit::TestAppContext;
+
+    use crate::BunshnApp;
+    use crate::drawn::{app, project, working};
+    use crate::timeline::{Row, TimelineState, TlRow};
+
+    #[gpui_kit::test]
+    fn all_that_works_below_shows_in_the_chat_and_on_the_line(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        let top = ThreadId("t1".into());
+        let step = |call: &str, name: &str, input: &str| Event::ToolCallStarted {
+            thread_id: ThreadId("t1".into()),
+            call_id: call.into(),
+            name: name.into(),
+            input_summary: String::new(),
+            input_json: input.into(),
+        };
+        let done = |call: &str, output: &str| Event::ToolCallFinished {
+            thread_id: ThreadId("t1".into()),
+            call_id: call.into(),
+            ok: true,
+            output_excerpt: output.into(),
+        };
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            let kid = |n: i64, up: &str, status, origin| Thread {
+                parent_id: Some(ThreadId(up.into())),
+                origin: Some(origin),
+                status,
+                ..working(n)
+            };
+            app.threads = vec![
+                working(1),
+                kid(2, "t1", ThreadStatus::Idle, ThreadOrigin::Agent),
+                kid(3, "t2", ThreadStatus::Working, ThreadOrigin::Agent),
+                kid(4, "t1", ThreadStatus::Working, ThreadOrigin::Fork),
+            ];
+            app.selected = Some(top.clone());
+            app.tl.apply(Event::MessageAppended {
+                thread_id: top.clone(),
+                role: Role::User,
+                text: "go".into(),
+                message_id: None,
+            });
+            let look = r#"{"description":"Find the largest files"}"#;
+            app.tl.apply(step("h", "Agent", look));
+            let dev = r#"{"command":"npm run dev"}"#;
+            app.tl.apply(step("r", "mcp__bunshn__run_command", dev));
+            app.tl.apply(done("r", "Command 7 runs"));
+            let run = Run {
+                id: 7,
+                command: "npm run dev".into(),
+                started_at: 1,
+                ended_at: None,
+                code: None,
+                last_line: "ready".into(),
+                action: None,
+                setup: false,
+            };
+            // One of a sub-thread shows in its own chat only.
+            app.runs.insert(ThreadId("t2".into()), vec![run.clone()]);
+            app.runs.insert(top.clone(), vec![run]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let line = |app: &BunshnApp| app.working_line().map(|l| l.words());
+        app.update(cx, |app, _| {
+            let titles: Vec<_> = (app.work.rows.iter())
+                .map(|(depth, w)| (*depth, w.title.clone(), w.state))
+                .collect();
+            let at = |title: &str| titles.iter().position(|(_, t, _)| t == title);
+            // Its own turn is over, but one under it works. The fork is no work of this chat.
+            let two = at("Thread 2").expect("the sub-thread");
+            assert_eq!(titles[two], (0, "Thread 2".into(), State::Working));
+            assert_eq!(titles[two + 1], (1, "Thread 3".into(), State::Working));
+            assert_eq!((titles.len(), at("Thread 4")), (4, None));
+            assert_eq!(app.work.headline(), "4 at work");
+            let rows = app.tl_rows.iter();
+            let rows: Vec<_> = rows.map(|r: &TlRow| r.row).collect();
+            let worker = |w: &Row| matches!(w, Row::Worker(..));
+            assert_eq!(rows.iter().filter(|r| worker(r)).count(), 3);
+            assert_eq!(
+                rows.iter().filter(|r| matches!(r, Row::Beside(_))).count(),
+                1
+            );
+            assert!(!rows.iter().any(|r| matches!(r, Row::Work(..))));
+            let waits = "Waiting for Find the largest files";
+            assert_eq!(line(app).as_deref(), Some(waits));
+        });
+        assert!(cx.debug_bounds("working").is_some());
+        // The agent does something itself, then its turn ends while its sub-threads go on.
+        app.update(cx, |app, cx| {
+            app.tl
+                .apply(step("b", "Bash", r#"{"command":"cargo test"}"#));
+            assert_eq!(line(app).as_deref(), Some("Running cargo test"));
+            app.tl.apply(done("b", ""));
+            app.tl.apply(done("h", "4 files"));
+            app.threads[0].status = ThreadStatus::Idle;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            assert_eq!(line(app).as_deref(), Some("2 sub-threads at work"));
+            // A server alone does not keep the line.
+            app.threads.truncate(1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, _| {
+            assert_eq!(line(app), None);
+            assert_eq!(app.work.headline(), "1 at work");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn how_a_sub_thread_ended_is_not_guessed(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update(cx, |app, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            let kid = |n: i64, up: &str| Thread {
+                parent_id: Some(ThreadId(up.into())),
+                origin: Some(ThreadOrigin::Agent),
+                status: ThreadStatus::Idle,
+                ..working(n)
+            };
+            app.threads = vec![working(1), kid(2, "t1"), kid(3, "t2")];
+            app.selected = Some(ThreadId("t1".into()));
+            let two = ThreadId("t2".into());
+            app.kids.tl.insert(two.clone(), TimelineState::default());
+            let states = |app: &BunshnApp| -> Vec<State> {
+                app.work_below().rows.iter().map(|(_, w)| w.state).collect()
+            };
+            // The page of one is here without its turns; the other is never loaded.
+            assert_eq!(states(app), [State::Ended, State::Ended]);
+            app.work = app.work_below();
+            let row = super::key(&bunshn_client::workers::Of::Thread(two.clone()));
+            assert!(!app.worker_folds(row));
+            let turn = TurnInfo {
+                turn_id: TurnId("u".into()),
+                thread_id: two.clone(),
+                started_at: 1,
+                finished_at: Some(2),
+                ok: Some(true),
+                has_checkpoint: false,
+                reverted: false,
+                files_changed: 0,
+                additions: 0,
+                deletions: 0,
+                usage: None,
+            };
+            app.kids.turns.insert(two, vec![turn]);
+            assert_eq!(states(app), [State::Done, State::Ended]);
+        });
+    }
+}

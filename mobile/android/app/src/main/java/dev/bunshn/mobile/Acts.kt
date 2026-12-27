@@ -116,7 +116,7 @@ fun Fullness(context: Context, style: TextStyle) = Row(
  * from it. */
 @Composable
 fun ThreadSheet(
-    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onFind: () -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onWork: () -> Unit, onFind: () -> Unit,
     onClose: () -> Unit,
 ) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
@@ -153,6 +153,11 @@ fun ThreadSheet(
             onChanges()
             close()
         }
+    }
+    val work = remember(version) { app.core.work() }
+    if (work.rows.isNotEmpty()) SheetLine(R.drawable.split, "Work", opens = true, note = work.headline) {
+        onWork()
+        close()
     }
     LaunchedEffect(online) { app.core.readCommands(chat.threadId) }
     val running = remember(version) { app.core.commands(chat.threadId).running }

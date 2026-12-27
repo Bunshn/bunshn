@@ -11,7 +11,7 @@ use crate::BunshnApp;
 use crate::panel::tip;
 use crate::session::{tool_note, tools_summary};
 use crate::shell::ellipsize_middle;
-use crate::sidebar::{icon, rel_time, spinner};
+use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
 
 impl BunshnApp {
@@ -173,45 +173,10 @@ impl BunshnApp {
             }));
             let summary = format!("{done} of {}", plan.len());
             let rows = rows.into_any_element();
-            c = c.child(self.card("progress", "Tasks", summary, true, rows, cx));
+            c = c.child(self.card("progress", "Plan", summary, true, rows, cx));
         }
-        let kids: Vec<&Thread> = self
-            .threads
-            .iter()
-            .filter(|k| k.parent_id.as_ref() == Some(&t.id) && !crate::flow::is_side(k))
-            .collect();
-        if !kids.is_empty() {
-            let rows =
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(kids.iter().enumerate().map(|(ix, k)| {
-                        let (lead, tail) = match k.status {
-                            ThreadStatus::Working => (
-                                spinner(&pal, crate::theme::glyph::MD),
-                                rel_time(k.updated_at),
-                            ),
-                            ThreadStatus::NeedsYou => (dot(pal.warning_fg), "needs you".to_owned()),
-                            ThreadStatus::Idle => (dot(pal.input), rel_time(k.updated_at)),
-                        };
-                        let id = k.id.clone();
-                        row(lead, k.title.clone(), Some(tail), false)
-                            .id(("sub-thread", ix))
-                            .mx(px(-6.))
-                            .px(px(6.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.accent))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.select(id.clone(), window, cx)
-                            }))
-                    }))
-                    .into_any_element();
-            let summary = kids.len().to_string();
-            c = c.child(self.card("subs", "Sub-threads", summary, true, rows, cx));
-        }
-        if let Some((summary, rows)) = self.render_runs(cx) {
-            c = c.child(self.card("running", "Running", summary, true, rows, cx));
+        if let Some((summary, rows)) = self.render_work(cx) {
+            c = c.child(self.card("subs", "Work", summary, true, rows, cx));
         }
         if let Some(block) = self.render_changes_block(cx) {
             let n = self.latest.as_ref().map_or(0, |l| l.files.len());
@@ -388,7 +353,8 @@ impl BunshnApp {
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
-                    .when(!open, |d| {
+                    // How far the plan and the work are is not in their rows.
+                    .when(!open || matches!(key, "progress" | "subs"), |d| {
                         d.child(
                             div()
                                 .min_w_0()

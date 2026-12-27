@@ -135,6 +135,21 @@ fn all_computers_are_counted_together_and_one_that_is_away_is_not() {
 }
 
 #[test]
+fn a_thread_whose_sub_threads_work_is_at_work() {
+    let (phone, _) = two();
+    let kid = Thread {
+        parent_id: Some(tid("a")),
+        origin: Some(ThreadOrigin::Agent),
+        ..is("k", ThreadStatus::Working)
+    };
+    phone.hear(listed(vec![is("a", ThreadStatus::Idle), kid]));
+    let t = ask(&phone, vec![]);
+    let g = phone.core.glance();
+    assert_eq!((t.work, t.need_you), (1, 0));
+    assert_eq!((g.at_work, g.needs_you), (1, 0));
+}
+
+#[test]
 fn a_computer_that_is_unpaired_or_refuses_the_phone_is_not_counted() {
     let (phone, [_, b]) = two();
     let other = beside(&phone, &b, listed(vec![is("x", ThreadStatus::Idle)]));

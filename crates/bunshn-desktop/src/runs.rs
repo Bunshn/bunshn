@@ -99,10 +99,12 @@ impl BunshnApp {
         let runs = self.runs.entry(thread_id).or_default();
         let old = runs.iter().find(|r| r.id == run.id);
         let news = old.is_none_or(|old| old.ended_at != run.ended_at);
+        let id = run.id;
         upsert(runs, run, |r| &r.id);
-        // Only the Session tab shows the last line.
+        // Only its row in the chat and the Session tab show the last line.
         let s = &self.settings;
-        if here && (news || s.details_open && s.panel_tab == PanelTab::Context) {
+        let tab = s.details_open && s.panel_tab == PanelTab::Context;
+        if here && (news || tab || self.sees_run(id)) {
             cx.notify();
         }
     }
@@ -170,49 +172,6 @@ impl BunshnApp {
                 cx.stop_propagation();
                 app.run_op(id, RunOp::Stop, cx)
             }))
-    }
-
-    /// What runs, for the Session tab: in one line, and as a list.
-    pub(crate) fn render_runs(&self, cx: &mut Context<Self>) -> Option<(String, AnyElement)> {
-        let pal = palette(cx);
-        let root = self.thread_root();
-        let (mut names, mut rows) = (Vec::new(), Vec::new());
-        for run in self.runs_here().iter().filter(|r| r.ended_at.is_none()) {
-            let (id, name) = (run.id, run_label(run, &root));
-            let small = |text: String| {
-                div()
-                    .text_size(px(theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child(text)
-            };
-            let last = Some(run.last_line.clone()).filter(|l| !l.is_empty());
-            let row = div()
-                .id(("run", id))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .mx(px(-6.))
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|s| s.bg(pal.accent))
-                .on_click(cx.listener(move |app, _, _, cx| app.show_terminal(id, cx)))
-                .child(run_mark(run, &pal))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(named(run, name.clone()))
-                        .children(last.map(|l| small(l).truncate())),
-                )
-                .children(run_time(run).map(small))
-                .child(self.stop_run_button(run, cx).tooltip("Stop"));
-            names.push(name);
-            rows.push(row);
-        }
-        let list = div().flex().flex_col().children(rows);
-        (!names.is_empty()).then(|| (names.join(", "), list.into_any_element()))
     }
 
     /// The tabs of the terminal drawer: the user's own shell, and the commands.
