@@ -407,7 +407,9 @@ impl Core {
         if !ask {
             return;
         }
-        let read = self.plan_limits(t.provider, true, stop.is_some()).await;
+        let read = self
+            .plan_limits(t.provider, true, stop.is_some(), false)
+            .await;
         let Some(w) = full(&read, t.model.as_deref(), now_ms()) else {
             return;
         };
@@ -452,7 +454,7 @@ impl Core {
     }
 
     async fn resume(&self, thread: &ThreadId, provider: Provider, model: Option<&str>) {
-        let read = self.plan_limits(provider, true, true).await;
+        let read = self.plan_limits(provider, true, true, false).await;
         // Unknown: only sending shows whether it works.
         if let Some(w) = full(&read, model, now_ms()) {
             match lock(&self.store).still_limited(thread, w) {

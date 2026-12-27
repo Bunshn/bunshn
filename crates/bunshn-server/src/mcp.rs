@@ -20,8 +20,8 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
     MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
-    Response, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus,
-    Trigger, Workspace, page_title,
+    Response, ScratchPage, ServerMsg, SetupState, ShownPlace, StepState, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -194,8 +194,10 @@ impl Drop for Link {
 async fn link(data_dir: &Path) -> Result<Link> {
     let pairing = bunshn_client::load_pairing(data_dir)
         .context("no pairing.json; is bunshn-server running?")?;
+    // Without a server QUIC gives up by itself, after 8 seconds. A busy computer is only slow, and
+    // an agent whose shim gave up at its start has no Bunshn tools for the whole session.
     let (tx, mut rx, _) = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         bunshn_client::connect(&pairing, None),
     )
     .await
@@ -361,6 +363,7 @@ pub(crate) async fn handle(
         "tools/list" => {
             let (access, line) = caller_may(core, &caller);
             let mut tools = tools(access);
+            with_actions(&mut tools, &told(core, &caller).await);
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
@@ -504,16 +507,26 @@ pub(crate) fn delegate_reminder(rule: &str) -> &'static str {
 const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
 deleted with the thread. Put what the user should see on the scratchpad rather than in files.";
 
+/// The same in a project that had no folder when the thread started.
+const NO_FOLDER: &str = " You work in a folder of this thread's own, which is deleted with the \
+thread. Put what the user should see on the scratchpad rather than in files.";
+
 fn instructions(core: &Core, caller: &ThreadId) -> String {
     let store = lock(&core.store);
     core.ruled(caller, delegate_rule(&store, caller).is_some());
     let ctx = store.ctx(caller).ok();
-    let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
+    let thread = ctx.as_ref().map(|c| &c.thread);
     let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
     let more = if let Some(rule) = delegate_rule(&store, caller) {
         rule
-    } else if matches!(workspace, Some(Workspace::Folder { .. })) {
-        NO_PROJECT
+    } else if let Some(t) = thread
+        && matches!(t.workspace, Workspace::Folder { .. })
+    {
+        if store.no_project(t).unwrap_or(true) {
+            NO_PROJECT
+        } else {
+            NO_FOLDER
+        }
     } else {
         ""
     };
@@ -579,6 +592,12 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         props[key] = json!({"type": "string", "description": what});
         json!({"type": "object", "properties": props, "required": [key]})
     };
+    let mut added = with_settings(
+        "path",
+        "Absolute path of the folder, on the server's machine.",
+    );
+    added["properties"]["name"] = json!({"type": "string", "description": "Instead of `path`: the name of a project without a folder. Each of its threads works in an empty one of its own."});
+    added["required"] = json!([]);
     let mut out = vec![
         json!({
             "name": "list_threads",
@@ -651,8 +670,8 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "add_project",
-            "description": "Add an existing folder to Bunshn as a project, with settings if given. Returns the project. Needs All access.",
-            "inputSchema": with_settings("path", "Absolute path of the folder, on the server's machine."),
+            "description": "Add an existing folder to Bunshn as a project, or with `name` instead of `path` make one without a folder, with settings if given. Returns the project. Needs All access.",
+            "inputSchema": added,
         }),
         json!({
             "name": "update_project",
@@ -1032,6 +1051,35 @@ fn server_tools() -> Vec<Value> {
             "annotations": own,
         }),
     ]
+}
+
+/// The most characters of the project's actions that an agent is told.
+const ACTIONS_TOLD: usize = 2000;
+
+/// The project's actions for an agent, without those the user has not trusted.
+async fn told(core: &Core, caller: &ThreadId) -> Vec<bunshn_protocol::ProjectAction> {
+    let (store, caller) = (core.store.clone(), caller.clone());
+    let told = tokio::task::spawn_blocking(move || crate::repo_actions::told(&store, &caller));
+    told.await.unwrap_or_default()
+}
+
+/// Tell the agent which commands the user has saved, so that "run the tests" finds the right one.
+/// It runs one as any other command: with `run_command`, which asks the user.
+fn with_actions(tools: &mut [Value], actions: &[bunshn_protocol::ProjectAction]) {
+    let Some(tool) = tools.iter_mut().find(|t| t["name"] == "run_command") else {
+        return;
+    };
+    let mut told = String::new();
+    for a in actions {
+        let line = format!("\n- {}: {}", a.name, a.run);
+        if told.chars().count() + line.chars().count() > ACTIONS_TOLD {
+            break;
+        }
+        told += &line;
+    }
+    if let (false, Some(text)) = (told.is_empty(), tool["description"].as_str()) {
+        tool["description"] = format!("{text}\nCommands saved for this project:{told}").into();
+    }
 }
 
 /// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
@@ -1455,7 +1503,7 @@ impl Scope {
     }
 
     /// The caller may prompt, interrupt or wait on `id` (never itself).
-    fn reach(&self, id: &str) -> Result<&Thread, String> {
+    pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
         if t.id == self.me.id {
             return Err("that is your own thread".into());
@@ -1670,7 +1718,14 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let settings = ProjectSettings::from(args)?;
             let id = if name == "add_project" {
-                add_project(core, arg_str(args, "path")?).await?
+                match (args["path"].as_str(), args["name"].as_str()) {
+                    (Some(path), None) => add_project(core, path).await?,
+                    (None, Some(name)) => {
+                        let name = name.to_owned();
+                        added(Box::pin(core.handle(Request::NewProject { name })).await)?
+                    }
+                    _ => return Err("give either path or name".into()),
+                }
             } else {
                 find_project(core, arg_str(args, "project")?)?
             };
@@ -1700,12 +1755,12 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let threads = scope.threads.iter().filter(|t| t.project_id == id).count();
             // Also in bypass: the conversations do not come back.
-            let shown = json!({"project": p.name, "folder": p.path, "threads": threads});
+            let shown = json!({"project": p.name, "folder": p.folder(), "threads": threads});
             core.shared.confirm(caller, name, &shown).await?;
             Box::pin(core.handle(Request::RemoveProject { project_id: id }))
                 .await
                 .map_err(|e| e.message)?;
-            Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.path}))
+            Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.folder()}))
         }
         "archive_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
@@ -1925,8 +1980,8 @@ async fn add_project(core: &Core, path: &str) -> Result<ProjectId, String> {
     let path = tokio::task::spawn_blocking(move || {
         let path = crate::folders::canonical(&path).map_err(|e| format!("{e:#}"))?;
         let same = |p: &&Project| {
-            p.main_thread().is_some()
-                && crate::folders::canonical(Path::new(&p.path)).is_ok_and(|c| c == path)
+            p.folder()
+                .is_some_and(|f| crate::folders::canonical(Path::new(f)).is_ok_and(|c| c == path))
         };
         match projects.iter().find(same) {
             Some(p) => Err(format!("already a project: {} ({})", p.name, p.id.0)),
@@ -1935,7 +1990,11 @@ async fn add_project(core: &Core, path: &str) -> Result<ProjectId, String> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    match Box::pin(core.handle(Request::AddProject { path })).await {
+    added(Box::pin(core.handle(Request::AddProject { path })).await)
+}
+
+fn added(answer: Result<Response, ProtoError>) -> Result<ProjectId, String> {
+    match answer {
         Ok(Response::Project(p)) => Ok(p.id),
         Ok(_) => Err("unexpected answer".into()),
         Err(e) => Err(e.message),
@@ -1950,11 +2009,12 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
     json!({
         "id": p.id.0,
         "name": p.name,
-        "path": p.path,
+        "path": p.folder(),
         "folders": p.folders,
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,
         "steering": p.steering,
+        "actions": p.actions,
         "harness": t.map(|t| harness_str(t.provider)),
         "model": t.and_then(|t| t.model.as_ref()),
         "effort": t.and_then(|t| t.effort).map(|e| format!("{e:?}").to_lowercase()),
@@ -1989,6 +2049,22 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             // One that waits for a usage limit goes on by itself.
             ThreadStatus::Idle => {
                 let st = lock(&core.store);
+                let ended = |s: &SetupState| s.waits && s.ended_at.is_some();
+                if let Some(s) = st.setup(thread).filter(ended) {
+                    let locked = s.steps.iter().any(|s| s.state == StepState::Locked);
+                    return Err(match locked {
+                        true => {
+                            "the setup of its new worktree has commands of the repository that \
+                             the user has not trusted, so your message waits there until the \
+                             user has looked at them"
+                        }
+                        false => {
+                            "the setup of its new worktree failed, so your message waits \
+                             there; the user decides whether it runs again or starts anyway"
+                        }
+                    }
+                    .into());
+                }
                 !st.has_queued(thread) && !st.resume_planned(thread)
             }
             ThreadStatus::NeedsYou => true,

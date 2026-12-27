@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod actions;
 mod attachments;
 mod automation;
 mod branches;
@@ -35,10 +36,12 @@ mod polish;
 pub mod port;
 mod provider;
 mod pull;
+mod repo_actions;
 mod resume;
 mod review;
 mod runs;
 mod search;
+mod setup;
 mod shared;
 mod speak;
 mod stash;
@@ -52,6 +55,7 @@ mod transcribe;
 pub mod update;
 pub mod vault;
 mod workspace;
+mod write;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -360,7 +364,8 @@ impl Core {
                 IfRestarting::GoOn { goal } => goal,
                 _ => false,
             };
-            if store.restarting {
+            // The same for one that waits for its worktree (`setup.rs`).
+            if store.restarting || store.setup_waits(&thread_id) {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
@@ -370,7 +375,10 @@ impl Core {
                         store.queue_prompt(&thread_id, &text, false)
                     }
                     IfRestarting::GoOn { .. } | IfRestarting::Goal { .. } => {
-                        Err(bad("Bunshn is restarting to update"))
+                        Err(bad(match store.restarting {
+                            true => "Bunshn is restarting to update",
+                            false => "the thread waits for its worktree",
+                        }))
                     }
                 };
             }
@@ -925,7 +933,7 @@ impl Core {
                         .map_err(internal_err)?,
                     Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
                             .await?
                             .agents,
                         None,
@@ -947,7 +955,7 @@ impl Core {
                         (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
                             .await?
                             .models,
                         None,
@@ -979,18 +987,25 @@ impl Core {
                 again,
                 start,
             } => Ok(Response::PlanLimits(
-                self.plan_limits(provider, again, start).await,
+                self.plan_limits(provider, again, start, true).await,
             )),
             Request::ListCommands {
                 project_id,
                 provider,
             } => {
-                let dir = lock(&self.store)
-                    .projects()?
-                    .into_iter()
-                    .find(|p| p.id == project_id)
-                    .map(|p| p.path)
-                    .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+                let dir = {
+                    let store = lock(&self.store);
+                    let p = store.projects()?.into_iter().find(|p| p.id == project_id);
+                    let p = p.ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+                    match p.path.is_empty() {
+                        true => store
+                            .data_dir()
+                            .join("threads")
+                            .to_string_lossy()
+                            .into_owned(),
+                        false => p.path,
+                    }
+                };
                 let listed = self.listing(provider, dir).await.unwrap_or_else(|e| {
                     eprintln!("commands: {}", e.message);
                     Default::default()
@@ -1152,6 +1167,47 @@ impl Core {
             Request::GetRuns { thread_id } => {
                 Ok(Response::Runs(self.terminals.runs.list(&thread_id)))
             }
+            Request::SuggestActions { project_id } => {
+                self.blocking_ok(move |store| actions::suggest(store, &project_id))
+                    .await
+            }
+            Request::RunAction { thread_id, name } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |_| {
+                    let run = runs.begin_action(&thread_id, &name)?;
+                    Ok(Response::Runs(vec![run]))
+                })
+                .await
+            }
+            Request::PrepareRunFix { thread_id, id } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |store| actions::prepare_fix(store, &runs, &thread_id, id))
+                    .await
+            }
+            Request::SkipSetup { thread_id } => {
+                self.skip_setup(&thread_id).await.map(|()| Response::Ok)
+            }
+            Request::RetrySetup { thread_id } => {
+                self.blocking_ok(move |store| {
+                    setup::retry(store, &thread_id).map(|()| Response::Ok)
+                })
+                .await
+            }
+            Request::GetSharedActions { thread_id } => {
+                self.blocking_ok(move |store| repo_actions::look(store, &thread_id))
+                    .await
+            }
+            // Only from `serve_connection`, which knows who asks.
+            Request::TrustActions { thread_id, version } => {
+                self.blocking_ok(move |store| {
+                    repo_actions::trust(store, &thread_id, &version).map(|()| Response::Ok)
+                })
+                .await
+            }
+            Request::ForgetActionsTrust { project_id } => {
+                self.blocking_ok(move |store| lock(store).forget_trust(&project_id))
+                    .await
+            }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
@@ -1262,6 +1318,7 @@ impl Core {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
             | Request::ReadImage { .. }
             | Request::GetGitSettings
             | Request::SetGitSettings { .. }
@@ -1276,10 +1333,18 @@ impl Core {
                     | Request::RemoveWorktree { thread_id, .. } => Some(thread_id.clone()),
                     _ => None,
                 };
+                let made = matches!(req, Request::CreateWorktree { .. });
                 let res = self.git_request(req).await;
                 if let (Some(id), Ok(_)) = (moved, &res) {
                     self.terminals.close(&id);
                     self.shared.close(&id);
+                    // Only now: its commands are not among those just ended.
+                    if made {
+                        self.blocking_ok(move |store| {
+                            setup::begin(store, &id).map(|()| Response::Ok)
+                        })
+                        .await?;
+                    }
                 }
                 res
             }
@@ -1785,6 +1850,7 @@ impl Server {
         }
         search::tend(Arc::downgrade(&core.store));
         tokio::spawn(automation::run(core.clone()));
+        tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
         let ep = endpoint.clone();
@@ -1950,6 +2016,15 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
+/// Requests that decide which commands of a repository may run. A paired device, be it a phone or
+/// another computer, looks the same to the server; neither may.
+fn trusts(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::TrustActions { .. } | Request::ForgetActionsTrust { .. }
+    )
+}
+
 /// Whether the client at `peer`, which reached the server at `here`, runs on this machine.
 fn is_local(peer: SocketAddr, here: Option<IpAddr>) -> bool {
     let peer = peer.ip().to_canonical();
@@ -2088,6 +2163,13 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
+                let own = matches!(who, Who::Local);
+                if !own && trusts(&req) {
+                    let why = "only Bunshn on the server's own computer can trust commands";
+                    let result = Err(store::bad(why));
+                    write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+                    continue;
+                }
                 let lane = lane(&req);
                 if lane != Lane::Line {
                     let key = (lane, req.thread_id().cloned());
@@ -2097,7 +2179,11 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let _ = done.send((id, core.handle(req).await)).await;
+                        let mut result = core.handle(req).await;
+                        if let Ok(Response::SharedActions(s)) = &mut result {
+                            s.may_trust = own;
+                        }
+                        let _ = done.send((id, result)).await;
                     });
                     if lane != Lane::Free {
                         lanes.retain(|_, t| !t.is_finished());
@@ -2215,6 +2301,7 @@ impl Follows {
             | EphemeralEvent::ScratchChanged { .. }
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
+            | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::PlanLimitsChanged(_) => true,
         }
@@ -2253,6 +2340,8 @@ fn lane(req: &Request) -> Lane {
         | Request::Search { .. }
         | Request::FindInThread { .. }
         | Request::FindFiles { .. }
+        // Its own lock and the version it names keep the order.
+        | Request::WriteFile { .. }
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }
@@ -2285,6 +2374,14 @@ fn lane(req: &Request) -> Lane {
         | Request::GetPullRequest { .. }
         | Request::GetCheckLog { .. }
         | Request::PrepareCheckFix { .. }
+        | Request::SuggestActions { .. }
+        | Request::RunAction { .. }
+        | Request::PrepareRunFix { .. }
+        | Request::SkipSetup { .. }
+        | Request::RetrySetup { .. }
+        | Request::GetSharedActions { .. }
+        | Request::TrustActions { .. }
+        | Request::ForgetActionsTrust { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }

@@ -71,6 +71,8 @@ enum Act {
     RemoveProject(ProjectId),
     ProjectFolders(ProjectId),
     RenameProject(ProjectId),
+    /// An action of the project, by its name.
+    Action(String),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -488,6 +490,12 @@ impl BunshnApp {
                 if self.can_have_goal() {
                     cmd("Set a goal…", "target", Right::None, Act::Goal);
                 }
+                if view.as_ref().is_some_and(|v| !v.draft) {
+                    for a in self.actions_here().iter().chain(self.repo_actions()) {
+                        let label = format!("Run {}", a.name);
+                        cmd(&label, "play", Right::None, Act::Action(a.name.clone()));
+                    }
+                }
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd(
@@ -747,7 +755,7 @@ impl BunshnApp {
                             query,
                             &p.name,
                             "folder-git-2",
-                            p.main_thread().map(|_| short_path(&p.path)),
+                            p.folder().map(short_path),
                             Right::None,
                             Act::Project(p.id.clone()),
                         ),
@@ -1061,6 +1069,7 @@ impl BunshnApp {
             Act::ProjectFolders(id) => self.open_project_folders(id, window, cx),
             Act::RenameProject(id) => self.open_rename(Renamed::Project(id), window, cx),
             Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),
+            Act::Action(name) => self.run_action(&name, window, cx),
             Act::Pick(_) => {}
         }
     }

@@ -5,37 +5,50 @@
 //! in seq order with no gaps.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Result;
+use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
-    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
-    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
-    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
-    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitReading,
+    LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
+    MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
+    PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt,
+    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
+    Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::acp_adapter::truncate;
 use crate::attachments;
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
+use crate::shared::clean_text;
 
 pub type SeqEvent = (u64, Event);
+
+/// What is kept of a tool's output, and of the line that says what a tool does. Only
+/// `Store::shorten` cuts to these: see `ProviderAdapter`.
+pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
+pub(crate) const SUMMARY_MAX: usize = 160;
 
 /// (turn_id, before commit, after commit, reverted)
 pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 /// A client further behind than this gets a snapshot instead of a replay.
 const MAX_REPLAY: u64 = 5_000;
+/// Harnesses give the time of the same reset with some seconds of difference.
+pub const SAME_RESET: i64 = 5 * 60_000;
+/// The most readings of one limit that a client gets: one every five minutes for eight days fit.
+const MAX_HISTORY: i64 = 2_400;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
 const KEEP_EVENTS: u64 = 20_000;
 
@@ -63,6 +76,10 @@ pub struct Store {
     held: std::collections::HashSet<ThreadId>,
     /// An update is about to restart this server: prompts are queued, not sent.
     pub(crate) restarting: bool,
+    /// A worktree is to be made ready (`setup.rs`).
+    pub(crate) setup_news: Arc<tokio::sync::Notify>,
+    /// The threads into whose new worktree files are being copied (`setup.rs`).
+    pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
@@ -80,6 +97,9 @@ pub struct ThreadCtx {
     pub thread: Thread,
     /// The directory the agent runs in: the thread's worktree, else the project directory.
     pub cwd: String,
+    /// The project's own folder. For a thread in a folder of its own that is `cwd`, also when the
+    /// project has got one since: it is then among `folders`. So the repository of `cwd` is always
+    /// the one here.
     pub project_path: String,
     /// Where the files attached to the thread's prompts are; its agent may read them.
     pub attachments: String,
@@ -106,6 +126,17 @@ impl ThreadCtx {
     pub fn extra_folders(&self) -> Vec<String> {
         let there = |f: &&String| Path::new(f).is_dir();
         self.folders.iter().filter(there).cloned().collect()
+    }
+
+    /// Where to ask Claude what it offers. All threads with a folder of their own have one place
+    /// for that, as each new one would start a Claude to ask.
+    pub fn listing_dir(&self) -> String {
+        let own = matches!(self.thread.workspace, Workspace::Folder { .. });
+        let all = Path::new(&self.cwd).parent().filter(|_| own);
+        all.map_or_else(
+            || self.project_path.clone(),
+            |p| p.to_string_lossy().into_owned(),
+        )
     }
 
     /// The checkpoint target for this thread's work tree.
@@ -354,6 +385,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
+    // `Project.actions` as a JSON list.
+    ("projects", "actions", "TEXT NOT NULL DEFAULT '[]'"),
+    // `Project.setup` as JSON.
+    ("projects", "setup", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
@@ -573,6 +608,8 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         single_thread: r.get::<_, i64>(4)? != 0,
         folders: folder_list(&r.get::<_, String>(5)?),
         steering: r.get(6)?,
+        actions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        setup: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
     })
 }
 
@@ -634,7 +671,9 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools, handoff, unread_at, pr_checks";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
+/// A project without a folder has its id for a path in the table, where each must be another.
+const PROJECT_COLS: &str = "id, CASE WHEN path = id THEN '' ELSE path END, name, \
+     default_thread_id, single_thread, folders, steering, actions, setup";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -686,6 +725,8 @@ impl Store {
         )?;
         crate::search::set_up(&db)?;
         crate::resume::set_up(&db)?;
+        crate::setup::set_up(&db)?;
+        db.execute_batch(crate::repo_actions::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -718,6 +759,8 @@ impl Store {
             mcp: None,
             held: Default::default(),
             restarting: false,
+            setup_news: Default::default(),
+            copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
@@ -826,6 +869,7 @@ impl Store {
             limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
+            setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
             goals: self.goals().map_err(|e| anyhow::anyhow!(e.message))?,
             goal_cap: self.goal_cap(),
         })
@@ -1217,8 +1261,6 @@ impl Store {
         windows: &mut [LimitWindow],
         now: i64,
     ) -> anyhow::Result<()> {
-        /// Harnesses give the time of the same reset with some seconds of difference.
-        const SAME: i64 = 5 * 60_000;
         let key = crate::defaults::key(provider);
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
@@ -1237,7 +1279,7 @@ impl Store {
             let read: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM limit_readings
                  WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
-                params![key, w.short, resets, SAME],
+                params![key, w.short, resets, SAME_RESET],
                 |r| r.get(0),
             )?;
             let length = i64::from(minutes) * 60_000;
@@ -1250,6 +1292,36 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// How the limit called `name` filled up until the reset at `resets_at`.
+    fn limit_history(
+        &self,
+        provider: Provider,
+        name: &str,
+        resets_at: Option<i64>,
+    ) -> anyhow::Result<Vec<LimitReading>> {
+        let key = crate::defaults::key(provider);
+        let mut newest = self
+            .db
+            .prepare(
+                "SELECT at, used FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2
+                   AND (resets_at IS ?3 OR ABS(resets_at - ?3) < ?4)
+                 ORDER BY at DESC LIMIT ?5",
+            )?
+            .query_map(
+                params![key, name, resets_at, SAME_RESET, MAX_HISTORY],
+                |r| {
+                    Ok(LimitReading {
+                        at: r.get(0)?,
+                        used: r.get(1)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        newest.reverse();
+        Ok(newest)
     }
 
     /// Broadcast a live-only event (never logged).
@@ -1279,6 +1351,7 @@ impl Store {
         match req {
             Request::ListProjects => Ok(Response::Projects(self.projects()?)),
             Request::AddProject { path } => self.add_project(path),
+            Request::NewProject { name } => self.new_project(&name),
             Request::CreateThread {
                 project_id,
                 title,
@@ -1371,6 +1444,11 @@ impl Store {
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
+            Request::SetProjectActions {
+                project_id,
+                actions,
+            } => self.set_actions(&project_id, actions),
+            Request::SetProjectSetup { project_id, setup } => self.set_setup(&project_id, setup),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
@@ -1388,6 +1466,14 @@ impl Store {
                 .and_then(|()| self.turns(&thread_id))
                 .map(Response::Turns),
             Request::Overview { since } => self.overview(since).map(Response::Overview),
+            Request::LimitHistory {
+                provider,
+                name,
+                resets_at,
+            } => self
+                .limit_history(provider, &name, resets_at)
+                .map(Response::LimitHistory)
+                .map_err(internal),
             Request::CancelQueuedPrompt { thread_id, id } => {
                 self.cancel_queued(&thread_id, id).map(|()| Response::Ok)
             }
@@ -1430,6 +1516,7 @@ impl Store {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
             | Request::ListAgents { .. }
             | Request::ListModels { .. }
             | Request::OpenTerminal { .. }
@@ -1491,6 +1578,14 @@ impl Store {
             | Request::MergePullRequest { .. }
             | Request::SetAutoMerge { .. }
             | Request::MarkPullRequestReady { .. }
+            | Request::SuggestActions { .. }
+            | Request::RunAction { .. }
+            | Request::PrepareRunFix { .. }
+            | Request::SkipSetup { .. }
+            | Request::RetrySetup { .. }
+            | Request::GetSharedActions { .. }
+            | Request::TrustActions { .. }
+            | Request::ForgetActionsTrust { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -1544,11 +1639,24 @@ impl Store {
         let name = p
             .file_name()
             .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        self.insert_project(name, Some(path))
+    }
+
+    /// A project without a folder.
+    fn new_project(&mut self, name: &str) -> Result<Response, ProtoError> {
+        self.insert_project(project_name(name)?, None)
+    }
+
+    fn insert_project(
+        &mut self,
+        name: String,
+        path: Option<String>,
+    ) -> Result<Response, ProtoError> {
         let id = ProjectId(new_id());
         self.mutate(|tx, events| {
             let res = tx.execute(
                 "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id.0, path, name, now_ms()],
+                params![id.0, path.as_ref().unwrap_or(&id.0), name, now_ms()],
             );
             match res {
                 Err(rusqlite::Error::SqliteFailure(e, _))
@@ -1558,7 +1666,7 @@ impl Store {
                 }
                 other => other.map_err(internal)?,
             };
-            let default_thread = insert_thread_row(
+            let mut default_thread = insert_thread_row(
                 tx,
                 id.clone(),
                 name.clone(),
@@ -1571,14 +1679,17 @@ impl Store {
                 params![id.0, default_thread.id.0],
             )
             .map_err(internal)?;
+            own_folder(tx, &mut default_thread)?;
             let project = Project {
                 id,
-                path,
+                path: path.unwrap_or_default(),
                 name,
                 default_thread_id: default_thread.id.clone(),
                 single_thread: false,
                 folders: Vec::new(),
                 steering: String::new(),
+                actions: Vec::new(),
+                setup: Default::default(),
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -2285,20 +2396,24 @@ impl Store {
     }
 
     pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
-        self.db
+        let ctx = self
+            .db
             .query_row(
-                "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
-                        t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
-                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.handoff, t.unread_at, t.pr_checks, p.path,
-                        t.session_id, t.rewind_note, p.folders,
-                        t.session_dir
-                 FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                &format!(
+                    "SELECT {}, t.session_id, t.rewind_note, t.session_dir,
+                            CASE WHEN p.path = p.id THEN '' ELSE p.path END AS project_path,
+                            p.folders AS project_folders, p.default_thread_id AS main_thread
+                     FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                    THREAD_COLS
+                        .split(", ")
+                        .map(|c| format!("t.{c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(28)?;
+                    let project_path: String = r.get("project_path")?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2316,30 +2431,47 @@ impl Store {
                         Workspace::Worktree { path, .. } | Workspace::Folder { path } => path,
                         Workspace::Main => &project_path,
                     };
+                    let mut folders = folder_list(&r.get::<_, String>("project_folders")?);
+                    let main: Option<String> = r.get("main_thread")?;
+                    // "No project" has no main thread. Its path is that of all their folders.
+                    let in_project = main.is_none_or(|id| !id.is_empty());
+                    let own = matches!(thread.workspace, Workspace::Folder { .. });
+                    if own && in_project && !project_path.is_empty() {
+                        // The project got its folder after the thread started.
+                        folders.insert(0, project_path.clone());
+                    }
+                    let project_path = if own { cwd } else { &project_path }.clone();
                     Ok(ThreadCtx {
                         parent_attachments,
-                        session_dir: r.get::<_, Option<_>>(32)?.unwrap_or_else(|| cwd.clone()),
+                        session_dir: r
+                            .get::<_, Option<_>>("session_dir")?
+                            .unwrap_or_else(|| cwd.clone()),
                         cwd: cwd.clone(),
                         attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(31)?),
-                        session_id: r.get(29)?,
+                        folders,
+                        session_id: r.get("session_id")?,
                         asked: String::new(),
-                        rewind_note: r.get(30)?,
+                        rewind_note: r.get("rewind_note")?,
                         goal: None,
                     })
                 },
             )
             .optional()
             .map_err(internal)?
-            .ok_or_else(|| not_found("thread"))
+            .ok_or_else(|| not_found("thread"))?;
+        // An empty path would be the server's own folder to git and to a harness.
+        if ctx.cwd.is_empty() {
+            return Err(bad("this thread has no folder to work in"));
+        }
+        Ok(ctx)
     }
 
     /// The folder that a message box writes for: its thread's, its parent's or its project's.
-    /// "No project" has none until there is a thread.
+    /// "No project", or a project without a folder, has none until there is a thread.
     pub fn workspace_of(&self, to: &MessageTo) -> Result<Option<PathBuf>, ProtoError> {
         if let Some(id) = to.thread() {
             return self.ctx(id).map(|c| Some(PathBuf::from(c.cwd)));
@@ -2349,7 +2481,7 @@ impl Store {
         };
         let p = self.projects()?.into_iter().find(|p| p.id == *id);
         let p = p.ok_or_else(|| not_found("project"))?;
-        Ok(p.main_thread().map(|_| PathBuf::from(&p.path)))
+        Ok(p.folder().map(PathBuf::from))
     }
 
     /// Record the user's prompt and start a turn: the thread becomes Working.
@@ -2399,8 +2531,10 @@ impl Store {
             ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
         }
         let turn_id = TurnId(new_id());
+        let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
             crate::resume::began(tx, events, thread_id, resumed)?;
+            crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -2492,14 +2626,43 @@ impl Store {
         }
     }
 
+    /// Only the start is kept of a tool's output, and of the line that says what it does. Keys are
+    /// taken out before that: one that the cut goes through would not be found later.
+    fn shorten(&self, events: &mut [Event]) {
+        for ev in events {
+            let (text, max) = match ev {
+                Event::ToolCallFinished { output_excerpt, .. } => {
+                    (output_excerpt, OUTPUT_EXCERPT_MAX)
+                }
+                Event::ToolCallStarted { input_summary, .. }
+                | Event::ApprovalRequested { input_summary, .. } => (input_summary, SUMMARY_MAX),
+                _ => continue,
+            };
+            if !text.is_empty() {
+                *text = self.short(std::mem::take(text), max);
+            }
+        }
+    }
+
+    fn short(&self, mut text: String, max: usize) -> String {
+        clean_text(&mut text, &self.shared_secrets());
+        truncate(&text, max)
+    }
+
+    /// `line` as short as the summary of a tool call, and like that without keys.
+    pub(crate) fn short_line(&self, line: &str) -> String {
+        self.short(line.to_owned(), SUMMARY_MAX)
+    }
+
     /// Persist and broadcast provider events for a thread, optionally changing its status,
     /// all in one transaction.
     pub fn emit(
         &mut self,
         thread_id: &ThreadId,
         status: Option<ThreadStatus>,
-        new_events: Vec<Event>,
+        mut new_events: Vec<Event>,
     ) -> Result<(), ProtoError> {
+        self.shorten(&mut new_events);
         self.mutate(|tx, events| {
             for ev in new_events {
                 record(tx, events, ev)?;
@@ -2568,6 +2731,7 @@ impl Store {
         status: Option<ThreadStatus>,
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
+        self.shorten(&mut tail);
         self.mutate(|tx, events| {
             let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
             if !tail.iter().any(limited) {
@@ -2921,10 +3085,11 @@ impl Store {
         let threads = self.checkout_threads(thread_id)?;
         self.mutate(|tx, events| {
             for t in &threads {
+                // Only a worktree has a `workspace_branch`: not a folder of the thread's own.
                 tx.execute(
                     "UPDATE threads SET branch = ?2,
-                        switched = switched OR (workspace_path IS NOT NULL AND workspace_branch <> ?2),
-                        workspace_branch = CASE WHEN workspace_path IS NULL THEN NULL ELSE ?2 END
+                        switched = switched OR COALESCE(workspace_branch <> ?2, 0),
+                        workspace_branch = CASE WHEN workspace_branch IS NULL THEN NULL ELSE ?2 END
                      WHERE id = ?1",
                     params![t.id.0, branch],
                 )
@@ -2975,6 +3140,33 @@ impl Store {
             add_note(&self.db, &t.id, note).map_err(internal)?;
         }
         Ok(())
+    }
+
+    /// The user saved `path`. The agents of the checkout are told once, however often that was.
+    pub fn tell_edited(&mut self, thread_id: &ThreadId, path: &str) -> Result<(), ProtoError> {
+        let hidden = |c: &char| c.is_control() || bunshn_client::words::hides(*c);
+        let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
+        let note = format!("Note: the user edited the file `{path}` since your last turn.");
+        for t in self.checkout_threads(thread_id)? {
+            let get = "SELECT rewind_note FROM threads WHERE id = ?1";
+            let told: Option<String> = self
+                .db
+                .query_row(get, [&t.id.0], |r| r.get(0))
+                .map_err(internal)?;
+            if !told.is_some_and(|told| told.lines().any(|l| l == note)) {
+                add_note(&self.db, &t.id, &note).map_err(internal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refused while the thread's checkout is being removed or changed.
+    pub fn checkout_free(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let mut its = self.checkout_threads(thread_id)?.into_iter();
+        match its.any(|t| self.held.contains(&t.id)) {
+            true => Err(bad("the checkout is being changed")),
+            false => Ok(()),
+        }
     }
 
     /// What `branch`, checked out where this thread works, was started from or goes to.
@@ -3295,6 +3487,9 @@ impl Store {
                 ));
             }
         }
+        if worktree.is_none() {
+            self.take_back_waiting(thread_id)?;
+        }
         let keep = worktree.is_none() && ctx.session_id.is_some();
         let pending = match worktree {
             None if !keep => self.moved(&ctx)?,
@@ -3332,6 +3527,7 @@ impl Store {
                 .map_err(internal)?;
             }
             if worktree.is_none() {
+                crate::setup::clear(tx, events, thread_id)?;
                 let mut text = "Worktree removed; continuing in the main checkout".to_owned();
                 if whole && followed {
                     text += &format!(". {} keeps its whole session", ctx.thread.provider.agent());
@@ -3874,6 +4070,7 @@ impl Store {
                     "auto_turns",
                     "queue_hold",
                     "limit_stops",
+                    "setups",
                     "goals",
                     "goal_armed",
                     "unsent",
@@ -3914,6 +4111,8 @@ impl Store {
                 tx.execute("DELETE FROM automations WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
@@ -4026,16 +4225,13 @@ impl Store {
         project_id: &ProjectId,
         name: &str,
     ) -> Result<Response, ProtoError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(bad("name is empty"));
-        }
+        let name = project_name(name)?;
         let mut project = self
             .projects()?
             .into_iter()
             .find(|p| p.id == *project_id && p.main_thread().is_some())
             .ok_or_else(|| not_found("project"))?;
-        let old = std::mem::replace(&mut project.name, name.to_owned());
+        let old = std::mem::replace(&mut project.name, name.clone());
         let main = project.default_thread_id.clone();
         self.mutate(|tx, events| {
             tx.execute(
@@ -4084,6 +4280,104 @@ impl Store {
         })
     }
 
+    fn set_actions(
+        &mut self,
+        project_id: &ProjectId,
+        actions: Vec<ProjectAction>,
+    ) -> Result<Response, ProtoError> {
+        let actions = crate::actions::checked(actions).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&actions).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET actions = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { actions, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_setup(
+        &mut self,
+        project_id: &ProjectId,
+        setup: ProjectSetup,
+    ) -> Result<Response, ProtoError> {
+        let setup = crate::setup::checked(setup).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&setup).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET setup = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { setup, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    /// The actions of the thread's project.
+    pub fn actions(&self, thread_id: &ThreadId) -> Vec<ProjectAction> {
+        let json: Option<String> = self
+            .db
+            .query_row(
+                "SELECT p.actions FROM projects p JOIN threads t ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| r.get(0),
+            )
+            .ok();
+        json.and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+    }
+
+    /// The action `name` that can run in the thread's folder now: the user's own, else the
+    /// repository's from this one `reading` of its file, if the user trusts exactly that.
+    pub fn action(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        reading: Option<&(ProjectId, PathBuf, crate::repo_actions::Reading)>,
+    ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.archived {
+            return Err(bad("this thread is archived"));
+        }
+        let same = |id: &ThreadId| id == thread_id || self.ctx(id).is_ok_and(|c| c.cwd == ctx.cwd);
+        if self.held.iter().any(same) {
+            return Err(bad("the checkout is being changed"));
+        }
+        let its = |a: &ProjectAction| crate::actions::same_name(&a.name, name);
+        if let Some(own) = self.actions(thread_id).into_iter().find(its) {
+            return Ok((ctx, own));
+        }
+        let found = reading.and_then(|r| Some((r, r.2.actions().iter().find(|a| its(a))?)));
+        let ((project, folder, reading), action) =
+            found.ok_or_else(|| bad(format!("this project has no action {name}")))?;
+        if *project != ctx.thread.project_id || *folder != Path::new(&ctx.cwd) {
+            return Err(bad("the thread has just moved to another folder"));
+        }
+        if !self.trusts(project, &reading.hash) {
+            return Err(bad(format!(
+                "{} is not trusted as it is now",
+                bunshn_protocol::SHARED_ACTIONS_FILE
+            )));
+        }
+        Ok((ctx, action.clone()))
+    }
+
     /// The steering of the thread's project; empty when it has none.
     pub fn steering(&self, thread_id: &ThreadId) -> String {
         self.db
@@ -4107,8 +4401,9 @@ impl Store {
             .is_ok()
     }
 
-    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
-    /// that is gone must not stand in the way of the others.
+    /// Set the folders a project has beside its own, or, when it has none yet, all of them. Those
+    /// it has already are kept unchecked: one that is gone must not stand in the way of the
+    /// others.
     fn set_folders(
         &mut self,
         project_id: &ProjectId,
@@ -4121,7 +4416,7 @@ impl Store {
             .ok_or_else(|| not_found("project"))?;
         let real =
             |p: &str| crate::folders::canonical(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
-        let mut taken = vec![real(&project.path)];
+        let mut taken: Vec<PathBuf> = project.folder().map(real).into_iter().collect();
         let mut kept = Vec::new();
         for f in folders {
             let path = real(&f);
@@ -4141,14 +4436,31 @@ impl Store {
             kept.push(path.to_string_lossy().into_owned());
             taken.push(path);
         }
+        let mut path = project.path.clone();
+        if path.is_empty() && !kept.is_empty() {
+            path = kept.remove(0);
+        }
         let json = serde_json::to_string(&kept).map_err(internal)?;
         self.mutate(|tx, events| {
-            tx.execute(
-                "UPDATE projects SET folders = ?2 WHERE id = ?1",
-                params![project_id.0, json],
-            )
-            .map_err(internal)?;
+            let row = if path.is_empty() {
+                &project_id.0
+            } else {
+                &path
+            };
+            let set = tx.execute(
+                "UPDATE projects SET folders = ?2, path = ?3 WHERE id = ?1",
+                params![project_id.0, json, row],
+            );
+            match set {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(bad(format!("already a project: {path}")));
+                }
+                other => other.map_err(internal)?,
+            };
             let updated = Project {
+                path,
                 folders: kept,
                 ..project
             };
@@ -4669,8 +4981,8 @@ impl Store {
         thread: &ThreadId,
         users: bool,
     ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
-        // After a usage limit the thread goes on first.
-        if self.resume_planned(thread) {
+        // After a usage limit the thread goes on first, and a new worktree is made ready.
+        if self.resume_planned(thread) || self.setup_waits(thread) {
             return Ok(None);
         }
         let held = self.queue_held(thread);
@@ -4692,6 +5004,42 @@ impl Store {
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
             Ok(Some((p, answer)))
+        })
+    }
+
+    /// What waits for the thread's new worktree goes back into its message box, before anything
+    /// typed there: without that worktree it would be sent into the main checkout.
+    pub fn take_back_waiting(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        if !self.setup_waits(thread) {
+            return Ok(());
+        }
+        let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let to = MessageTo::Thread(thread.clone());
+        let typed = self.unsent().map_err(internal)?;
+        let typed = typed.into_iter().find(|u| u.to == to);
+        let typed = typed.unwrap_or_else(|| Unsent::nothing(to));
+        let (mut text, mut files) = (String::new(), Vec::new());
+        for p in &queue {
+            let (words, its) = unattached(&p.text);
+            text = both(&text, &words);
+            files.extend(its);
+        }
+        files.extend(typed.files.iter().cloned());
+        let mut seen = HashSet::new();
+        files.retain(|f: &UnsentFile| seen.insert(f.at.clone()));
+        // Refused if it is too much for the box: then the worktree stays too.
+        self.set_unsent(Unsent {
+            text: both(&text, &typed.text),
+            files,
+            ..typed
+        })?;
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM prompt_queue WHERE thread_id = ?1", [&thread.0])
+                .map_err(internal)?;
+            queue_changed(tx, events, thread)
         })
     }
 
@@ -4865,11 +5213,12 @@ fn insert_thread(
     Ok(thread)
 }
 
-/// Make the folder a new thread works in when it has no project.
+/// Make the folder a new thread works in when it has no project, or its project has no folder.
 fn own_folder(tx: &Transaction<'_>, thread: &mut Thread) -> Result<(), ProtoError> {
     let folders: Option<String> = tx
         .query_row(
-            "SELECT path FROM projects WHERE id = ?1 AND default_thread_id = ''",
+            "SELECT (SELECT path FROM projects WHERE default_thread_id = '') FROM projects
+             WHERE id = ?1 AND (default_thread_id = '' OR path = id)",
             [&thread.project_id.0],
             |r| r.get(0),
         )
@@ -4969,6 +5318,18 @@ fn stash_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stash> {
         files: r.get(6)?,
         conflicts: serde_json::from_str(&conflicts).unwrap_or_default(),
     })
+}
+
+/// A name the user or an agent gives a project: one line, and not a long one.
+fn project_name(name: &str) -> Result<String, ProtoError> {
+    const MAX: usize = 120;
+    let name = name.replace(char::is_control, " ");
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(MAX).collect();
+    match name.trim_end() {
+        "" => Err(bad("name is empty")),
+        name => Ok(name.to_owned()),
+    }
 }
 
 fn stashes_of(db: &Connection, project: Option<&ProjectId>) -> rusqlite::Result<Vec<Stash>> {
@@ -5336,6 +5697,28 @@ mod tests {
         let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
         let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
         assert_eq!(pr.checks, Some(checks));
+    }
+
+    #[test]
+    fn a_checkout_that_is_being_changed_takes_no_edits() {
+        let dir = crate::temp::temp_dir("held");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let beside = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(beside) = beside else {
+            panic!("thread")
+        };
+        s.checkout_free(&t).unwrap();
+        s.hold_checkout(&beside.id).unwrap();
+        assert!(s.checkout_free(&t).is_err());
+        s.release(&beside.id);
+        s.checkout_free(&t).unwrap();
     }
 
     #[test]
@@ -6112,6 +6495,101 @@ mod tests {
         assert!(none.main_thread().is_none());
         let t = s.new_top_thread(&none.id, "Daily".into()).unwrap();
         assert!(matches!(t.workspace, Workspace::Folder { .. }));
+    }
+
+    #[test]
+    fn a_project_needs_no_folder() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let mut make = |name: &str| {
+            let name = name.to_owned();
+            match s.handle(Request::NewProject { name }) {
+                Ok(Response::Project(p)) => Some(p),
+                _ => None,
+            }
+        };
+        assert_eq!((make("  "), make("\u{1b}\n")), (None, None));
+        // Two of them, of one name.
+        let (p, q) = (make(" Trip ").unwrap(), make("Trip").unwrap());
+        assert_eq!((p.name.as_str(), p.folder()), ("Trip", None));
+        assert!(p.path.is_empty() && s.projects().unwrap()[..2] == [p.clone(), q.clone()]);
+        let own = |s: &Store, id: &ThreadId| {
+            let ctx = s.ctx(id).unwrap();
+            let Workspace::Folder { path } = &ctx.thread.workspace else {
+                panic!("{:?}", ctx.thread)
+            };
+            assert!(Path::new(path).is_dir() && path == &ctx.cwd);
+            assert!(!ctx.thread.projectless());
+            path.clone()
+        };
+        let main = p.default_thread_id.clone();
+        let t = s.new_top_thread(&p.id, "Hotels".into()).unwrap().id;
+        assert_ne!(own(&s, &main), own(&s, &t));
+        assert_eq!(s.ctx(&t).unwrap().folders, [""; 0]);
+        let to = MessageTo::New(p.id.clone());
+        assert_eq!(s.workspace_of(&to).unwrap(), None);
+
+        // The first folder it gets is the one where new threads start.
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let text = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let p = crate::folders::canonical(p).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (a, b) = (text(&a), text(&b));
+        let set = |id: &ProjectId, folders: &[&String]| Request::SetProjectFolders {
+            project_id: id.clone(),
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        };
+        s.handle(set(&p.id, &[])).unwrap();
+        assert_eq!(s.projects().unwrap()[0].folder(), None);
+        s.handle(set(&p.id, &[&a, &b])).unwrap();
+        let now = s.projects().unwrap().remove(0);
+        assert_eq!(
+            (now.folder(), &now.folders),
+            (Some(a.as_str()), &vec![b.clone()])
+        );
+        let new = s.new_top_thread(&p.id, "Code".into()).unwrap();
+        assert_eq!(new.workspace, Workspace::Main);
+        assert_eq!(s.ctx(&new.id).unwrap().cwd, a);
+        // Those that are there keep their own, and may work in the project's too.
+        let its = own(&s, &t);
+        let ctx = s.ctx(&t).unwrap();
+        assert_eq!((ctx.folders, ctx.project_path), (vec![a.clone(), b], its));
+        // "No project" has a path too, which holds the folders of all threads.
+        let none = s.projects().unwrap().pop().unwrap();
+        assert!(none.main_thread().is_none() && !none.path.is_empty());
+        let loose = s.new_top_thread(&none.id, "Loose".into()).unwrap().id;
+        let its = own(&s, &loose);
+        let ctx = s.ctx(&loose).unwrap();
+        assert_eq!((ctx.folders, ctx.project_path), (vec![], its));
+        // Each value is that of its own column.
+        let columns =
+            "UPDATE threads SET session_id = 'sid', rewind_note = 'note', session_dir = 'sdir'
+                   WHERE id = ?1";
+        s.db.execute(columns, [&t.0]).unwrap();
+        let ctx = s.ctx(&t).unwrap();
+        assert_eq!(
+            (ctx.session_id.as_deref(), ctx.rewind_note.as_deref()),
+            (Some("sid"), Some("note"))
+        );
+        assert_eq!(ctx.session_dir, "sdir");
+        // One without any folder is refused, not run where the server happens to be.
+        let lost = "UPDATE threads SET workspace_path = NULL WHERE id = ?1";
+        s.db.execute(lost, [&q.default_thread_id.0]).unwrap();
+        assert!(s.ctx(&q.default_thread_id).is_err());
+        // A name is one short line.
+        let long = format!("Trip\n to\u{7} {}", "x".repeat(500));
+        let rename = Request::RenameProject {
+            project_id: p.id.clone(),
+            name: long,
+        };
+        s.handle(rename).unwrap();
+        let name = s.projects().unwrap().remove(0).name;
+        assert!(name.starts_with("Trip to xxx") && name.chars().count() == 120);
+        // No other project can have the same.
+        assert!(s.handle(set(&q.id, &[&a])).is_err());
+        assert_eq!(s.projects().unwrap()[1].folder(), None);
     }
 
     #[test]

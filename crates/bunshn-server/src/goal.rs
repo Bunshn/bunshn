@@ -826,6 +826,15 @@ impl Core {
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
         }
+        // With what else waits for the thread's worktree (`setup.rs`).
+        {
+            let mut st = lock(&self.store);
+            if st.setup_waits(thread) {
+                st.user_wrote(thread)?;
+                st.queue_prompt(thread, &format!("/goal {text}"), true)?;
+                return Ok(Response::Ok);
+            }
+        }
         // The cap is given to Claude as it starts, so the one that runs has to end.
         let would_end = self.claude.background(thread);
         if !anyway && !would_end.is_empty() {

@@ -28,7 +28,7 @@ jobs:
           # The protocol check reads the last tags.
           fetch-depth: 0
           persist-credentials: false
-      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs packaging/release/merged-back.test.mjs packaging/release/stray-tags.test.mjs
+      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs packaging/release/merged-back.test.mjs packaging/release/stray-tags.test.mjs packaging/release/sign.test.mjs
       - run: node packaging/release/protocol.mjs
       - id: paths
         if: github.event_name == 'pull_request'
@@ -83,6 +83,13 @@ jobs:
         run: sh scripts/linux-deps.sh
       - run: cargo test --workspace --locked --no-fail-fast
 
+  install:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    uses: ./.github/workflows/install.yml
+    with:
+      os: '["windows-latest", "ubuntu-22.04"]'
+
   mobile:
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
@@ -111,7 +118,7 @@ jobs:
   # A job may be skipped only where `changes` said it is not needed.
   check:
     if: always()
-    needs: [changes, lint, test, deps, mobile]
+    needs: [changes, lint, test, install, deps, mobile]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -121,6 +128,6 @@ jobs:
       - run: |
           jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
             .changes.outputs as $o | .changes.result == "success" and .deps.result == "success"
-            and (.lint | ran($o.desktop)) and (.test | ran($o.desktop)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
+            and (.lint | ran($o.desktop)) and (.test | ran($o.desktop)) and (.install | ran($o.desktop)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}

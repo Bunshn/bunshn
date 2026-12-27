@@ -32,7 +32,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `merge_thread` | `git merge`, without git hooks, of a sub-thread's worktree branch into the branch checked out in its parent's checkout (`MergeIntoParent`). The thread must be one the caller can prompt, so never its own; a caller that is the parent may merge during its own turn. Answers `merged` (commit, files changed), `nothing_to_merge` or `conflicts` (the files; nothing is merged, and the child is to merge the parent's branch into its own first) |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `list_projects` | The projects with their folder and settings. Needs All access, as do the next three |
-| `add_project` | Adds an existing folder (absolute path) as a project, with the settings of `update_project` if given |
+| `add_project` | Adds an existing folder (`path`, absolute) as a project, or with `name` instead makes one without a folder, with the settings of `update_project` if given |
 | `update_project` | Changes a project's settings: `one_main_thread`, `steering` (the user's standing instructions for its threads), and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle) |
 | `remove_project` | Removes a project with its threads and automations; the folder stays. The server always asks the user, also in Bypass; Plan refuses. Not for the caller's own project |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
@@ -62,7 +62,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 ### Look-ups
 
-`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`.
+`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`; they are taken out of a tool's output and of its one-line summary before the 4 KB and 160 characters of them are stored (`Store::shorten`).
 
 - **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
 - **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.
@@ -93,6 +93,7 @@ A shell can reach the web and change files, whatever the list says about `web` a
 
 `run_command` (`runs.rs`) is for what goes on for longer or needs the user: a development server, a watcher, a long build, a sign-in.
 
+- **The user's own actions** (`Project.actions`) run here too, by their press and without a question. The description of `run_command` lists them, so that "run the tests" finds the right command, and `read_command` and `stop_command` work on their runs. Those marked for it run in each new worktree, also one from `spawn_thread`, before the thread gets its first prompt (`setup.rs`); if that fails the prompt waits for the user, and `wait_thread` says so. No tool starts, adds or changes one: `run_command` with the same command asks like any other. The actions of a repository's `.bunshn/actions.json` are listed only while the user trusts that file as it is; an agent that writes it locks them. No tool shows, trusts or forgets it.
 - **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. Auto does not ask about plain commands that only read (`limits.rs` `only_reads`). "Always allow" covers this exact command in this thread until the server stops. A question goes away when the agent's turn ends.
 - **Shell:** the one of the user's terminal, without their profile, in the thread's workspace. For `cmd.exe` it is Windows PowerShell, because cmd's rules for quotes could change what the user allowed.
 - **It outlives the turn,** but not the thread (archived, deleted, its worktree removed) or the server. Stop sends Ctrl+C, and three seconds later kills what is left, with everything it started (`job.rs` `Tree::kill`).
