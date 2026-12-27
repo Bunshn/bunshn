@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +71,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -100,6 +100,7 @@ import uniffi.bunshn_mobile_core.LineKind
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.Said
+import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -118,9 +119,21 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
     var error by remember(chat.key) { mutableStateOf("") }
     var sent by remember { mutableIntStateOf(0) }
-    // The turn whose changes are open ("" for all of them) with their title, and the open step.
-    var diff by rememberSaveable(chat.key) { mutableStateOf<Pair<String, String>?>(null) }
+    // The turn whose changes are open ("" for all of them) with their title and the file to begin at,
+    // and the open step.
+    var diff by rememberSaveable(chat.key) { mutableStateOf<Triple<String, String, String?>?>(null) }
     var step by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
+    // The command and the page that are open, or `ANY`.
+    var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
+    var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
+    val go = { spot: Spot ->
+        when (spot) {
+            is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
+            is Spot.Change -> diff = Triple(spot.turnId, spot.title, spot.path)
+            is Spot.Page -> pad = spot.id
+            is Spot.Command -> commands = spot.run.toLong()
+        }
+    }
     val prefs = app.prefs
     val speakOn = prefs.readAloud
     // The mic is live: speech would be heard as dictation.
@@ -154,7 +167,9 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
-    if (sheet) ThreadSheet(app, chat, online, { diff = "" to "Changes" }) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }) { sheet = false }
+    // While it connects, what is opened waits for that.
+    val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -163,7 +178,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 },
                 title = { if (chat.title.isNotEmpty()) Title(chat) { sheet = true } },
                 actions = {
-                    if (chat.changes > 0u) IconButton({ diff = "" to "Changes" }) {
+                    if (chat.changes > 0u) IconButton({ diff = ALL }) {
                         Icon(
                             painterResource(R.drawable.file_diff), "All changes",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -183,6 +198,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             val strip = remember(version) { core.strip() }
             Column {
                 strip?.let { AskStrip(app, it) }
+                PointStrip(app, version, online, go)
                 Composer(
                     app, chat, draft, link,
                     app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
@@ -200,17 +216,32 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     ) { inner ->
         if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
         // Back from a sub-thread, its parent's chat is where it was.
+        else if (chat.missing) Box(Modifier.padding(inner).fillMaxSize().padding(28.dp), Alignment.Center) {
+            Text(
+                "This chat is not saved on this phone. It opens when ${app.computerName()} is back.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+            )
+        }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look({ step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go) { diff = Triple(it.turnId, it.title, null) }, Modifier.padding(inner))
         }
     }
-    diff?.let { (turn, title) -> Changes(app, turn, title, online, chat.changes) { diff = null } }
-    step?.let { StepSheet(app, it, version) { step = null } }
+    diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
+    LaunchedEffect(diff) { if (diff != null) error = "" }
+    commands?.let { Commands(app, chat, it, online, version) { commands = null } }
+    pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
+    step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }
 
-/** Opens what the agent did: a step by its id, or the files of a turn. */
-private class Look(val step: (String) -> Unit, val changed: (Item.Changed) -> Unit)
+/** All that the thread changed, from the first file on. */
+private val ALL = Triple("", "Changes", null)
+
+/** Opens what the agent did: a step by its id, a place, or the files of a turn, unless the computer is
+ * `away`. */
+private class Look(
+    val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val changed: (Item.Changed) -> Unit,
+)
 
 @Composable
 private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
@@ -314,7 +345,7 @@ private fun parsed(text: String): State {
 
 /** A reply as markdown: text in the reply font, code in the code font. */
 @Composable
-private fun Reply(text: String, prefs: Prefs) {
+fun Reply(text: String, prefs: Prefs) {
     val type = MaterialTheme.typography.let { if (prefs.replyFont == "noto") it.inFamily(NotoSerif) else it }
     val app = MaterialTheme.typography
     val dark = prefs.isDark()
@@ -406,36 +437,14 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
             Offer("HTML page", "Open") { openPage(context, item.src) }
         }
 
-        is Item.Diagram -> {
-            // Each ask copies the whole PNG: none once it is drawn, until the theme changes.
-            val dark = app.prefs.isDark()
-            val drawn = remember(item.src, app.prefs.palette, dark) { arrayOf<Picture>(Picture.Pending) }
-            // Out here: the frame's content is drawn again only when what it uses changes.
-            val picture = remember(version, drawn) {
-                if (drawn[0] == Picture.Pending) drawn[0] = app.core.picture(item.src)
-                drawn[0]
-            }
-            Frame(Modifier.fillMaxWidth()) {
-                when (picture) {
-                    is Picture.Ready -> {
-                        val bitmap = remember(picture) {
-                            BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
-                        }
-                        Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
-                    }
-
-                    is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
-                    Picture.Pending -> FrameNote("Drawing the diagram…")
-                }
-            }
-        }
+        is Item.Diagram -> Drawing(app, item.src, version)
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
         is Item.Memo -> MemoCard(app, item.memo, online)
 
         is Item.Step -> StepLine(item.verb, item.target, item.failed) { look.step(item.id) }
         is Item.Thought -> Thought(item.heading, item.text)
-        is Item.Changed -> ChangedRow(item) { look.changed(item) }
+        is Item.Changed -> ChangedRow(item, look.away) { look.changed(item) }
 
         // Folded, it still names what failed and what runs.
         is Item.Run -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -455,6 +464,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
             }
         }
 
+        is Item.Place -> PlaceCard(app, item, look.away, look.go)
         is Item.SubThread -> SubThread(app, item.card, online)
         is Item.Asks -> AskBox(app, item.ask, online)
         is Item.Failed -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -466,6 +476,32 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
                 Text(item.why, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 if (item.again) Again(app, online)
             }
+        }
+    }
+}
+
+/** A Mermaid or SVG drawing; a tap zooms it. */
+@Composable
+fun Drawing(app: App, src: String, version: Int) {
+    // Each ask copies the whole PNG: none once it is drawn, until the theme changes.
+    val dark = app.prefs.isDark()
+    val drawn = remember(src, app.prefs.palette, dark) { arrayOf<Picture>(Picture.Pending) }
+    // Out here: the frame's content is drawn again only when what it uses changes.
+    val picture = remember(version, drawn) {
+        if (drawn[0] == Picture.Pending) drawn[0] = app.core.picture(src)
+        drawn[0]
+    }
+    Frame(Modifier.fillMaxWidth(), if (picture is Picture.Ready) ({ Peek.image = DRAWN + src }) else null) {
+        when (picture) {
+            is Picture.Ready -> {
+                val bitmap = remember(picture) {
+                    BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
+                }
+                Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+            }
+
+            is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
+            Picture.Pending -> FrameNote("Drawing the diagram…")
         }
     }
 }
@@ -627,14 +663,12 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
 @Composable
 fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
     if (ask.lines.isNotEmpty()) Allows(ask.lines)
-    if (ask.questions.isNotEmpty()) Questions(app, ask, online, over)
+    if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
+    else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over)
     else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
     else Instead(app, ask, online, over) {
         Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-        FilledTonalButton(
-            { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), contentPadding = PADDING,
-        ) { Text("Always allow") }
+        Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
         Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }

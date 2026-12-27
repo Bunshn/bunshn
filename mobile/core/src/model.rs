@@ -9,12 +9,16 @@ use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
     ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
-    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
 };
 
 use crate::Link;
 use crate::attach::{Staged, Wait};
+use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
+use crate::pads::Pads;
+use crate::places::Pointed;
+use crate::runs::Commands;
 use crate::setup::Offers;
 use crate::strip::{Open, Reach};
 use crate::watch::{Asks, Unasked};
@@ -68,6 +72,11 @@ pub struct State {
     pub refilled: u32,
     /// Goes up with every change of a note that an agent wrote.
     pub notes: u32,
+    pub git: Git,
+    pub commands: Commands,
+    pub pads: Pads,
+    /// The place that an agent showed last, until the user has opened it or put it away.
+    pub pointed: Option<Pointed>,
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,
@@ -90,6 +99,11 @@ pub struct State {
 impl State {
     pub fn thread(&self, id: &ThreadId) -> Option<&Thread> {
         self.threads.iter().find(|t| &t.id == id)
+    }
+
+    pub fn idle(&self, id: &ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|t| t.status == ThreadStatus::Idle)
     }
 
     pub fn open_thread(&self) -> Option<&Thread> {
@@ -263,6 +277,7 @@ impl State {
                 self.threads.retain(|t| t.id != thread_id);
                 self.asks.remove(&thread_id);
                 self.unasked.remove(&thread_id);
+                self.forget_pads();
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::QueueChanged { thread_id, prompts } => {
@@ -360,7 +375,7 @@ pub fn blocks(text: &str) -> Vec<String> {
 
 /// A markdown table as a list, one item per row: "**first cell**: header: cell; …". A phone is
 /// too narrow for most tables. Other blocks pass through.
-fn table(block: &str) -> String {
+pub fn table(block: &str) -> String {
     let cells = |line: &str| -> Vec<String> {
         line.trim()
             .trim_matches('|')
@@ -730,6 +745,8 @@ pub mod tests {
             single_thread: false,
             folders: Vec::new(),
             steering: String::new(),
+            actions: Vec::new(),
+            setup: Default::default(),
         }
     }
 

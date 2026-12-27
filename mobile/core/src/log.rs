@@ -2,16 +2,19 @@
 //! thread and each of its sub-threads have one. By the rules of the desktop's chat
 //! (`bunshn-desktop` `timeline.rs` and `subthread.rs`): keep the two the same.
 
+use std::collections::HashSet;
+
 use bunshn_client::words::{
     UNFINISHED, describe, error_text, fmt_secs, is_report, looked_up, one_line, own_tool,
 };
 use bunshn_protocol::{
-    Approval, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard, PlanEntry, PlanStatus, Project,
-    Role, STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
+    Approval, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard, PlanEntry, PlanStatus,
+    Project, Role, STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
 };
 
 use crate::model::{DiagramKind, blocks, diagram};
 use crate::now_ms;
+use crate::places::Lead;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -76,6 +79,8 @@ pub struct Step {
     pub ok: Option<bool>,
     /// A sub-thread's card or the plan shows what it does.
     pub on_card: bool,
+    /// Where it leads, once it has ended well.
+    pub lead: Option<Box<Lead>>,
 }
 
 impl Step {
@@ -106,6 +111,7 @@ impl Step {
                 Some("wait_thread") => at.names_kid(input),
                 _ => name.eq_ignore_ascii_case("todowrite"),
             },
+            lead: None,
         }
     }
 
@@ -119,6 +125,8 @@ impl Step {
                 self.target += " (other thread)";
             }
         }
+        let lead = Lead::new(&self.name, &self.input, output, at.root());
+        self.lead = lead.filter(|_| ok).map(Box::new);
         self.ok = Some(ok);
         self.output = output.to_owned();
         self.finished_at = Some(finished_at);
@@ -214,6 +222,14 @@ pub struct Log {
     reply: String,
     /// When the user last wrote, Unix milliseconds; 0 if that is not known.
     pub since: i64,
+    /// All that was heard of the thread is in here. Not before its page has come.
+    pub current: bool,
+    /// From what this phone keeps (`kept`): text only.
+    pub kept: bool,
+    /// Those of `asks` that come from there: they do not say all that a yes would allow.
+    old_asks: HashSet<ApprovalId>,
+    /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.
+    pub saved: i64,
 }
 
 impl Log {
@@ -247,8 +263,20 @@ impl Log {
             users_before: users_before as usize,
             failed: self.failed.take(),
             turns: std::mem::take(&mut self.turns),
+            current: true,
             ..Default::default()
         };
+    }
+
+    /// What was loaded is what this phone keeps.
+    pub fn keep(&mut self) {
+        self.kept = true;
+        self.old_asks = self.asks.iter().map(|a| a.approval_id.clone()).collect();
+    }
+
+    /// Whether a request can only be read. One that comes while a kept chat is open is whole.
+    pub fn is_old(&self, ask: &ApprovalId) -> bool {
+        self.old_asks.contains(ask)
     }
 
     /// The page before the first message.

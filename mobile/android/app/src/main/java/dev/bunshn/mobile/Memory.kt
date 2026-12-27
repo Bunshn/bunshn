@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -24,9 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -35,7 +31,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -139,17 +134,17 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
         ) {
             item("tabs") {
                 Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
-                    if (project != null) NoteTab(!you, { if (!you && projects.size > 1) pick = true else you = false }) {
+                    if (project != null) PickChip(!you, { if (!you && projects.size > 1) pick = true else you = false }) {
                         Text(project.name, Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (projects.size > 1) Icon(
                             painterResource(R.drawable.chevron_down), "Another project",
                             Modifier.padding(start = 6.dp).size(14.dp),
                         )
                     }
-                    NoteTab(you || project == null, { you = true }) { Text("About you") }
+                    PickChip(you || project == null, { you = true }) { Text("About you") }
                 }
                 if (error.isNotEmpty()) ErrorNote(error)
-                if (!online) Note(R.drawable.cloud_off, "Your computer is away")
+                if (!online) Note(R.drawable.cloud_off, "${app.computerName()} is away")
             }
             val all = list ?: return@LazyColumn
             if (of != null && project != null) item("switch") {
@@ -185,23 +180,6 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
         }
     }
 }
-
-/** What the page is about: a project, or the user. */
-@Composable
-private fun NoteTab(on: Boolean, onPick: () -> Unit, content: @Composable RowScope.() -> Unit) {
-    val colours = MaterialTheme.colorScheme
-    Surface(
-        Modifier.clip(CircleShape).selectable(on, role = Role.RadioButton, onClick = onPick), CircleShape,
-        if (on) colours.surfaceContainerHigh else colours.background, border = BorderStroke(1.dp, colours.outlineVariant),
-    ) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, content = content)
-    }
-}
-
-/** A button beside a [Primary] one. */
-@Composable
-private fun Quiet(text: String, enabled: Boolean, onClick: () -> Unit) =
-    OutlinedButton(onClick, Modifier.height(BUTTON), enabled) { Text(text) }
 
 private fun count(n: Int) = "$n ${if (n == 1) "note" else "notes"}"
 
@@ -347,17 +325,17 @@ private fun NotePage(
                     changed || its == null -> Primary("Save", can && changed, save)
                     card != null -> {
                         Primary(its.yes, can) { act(true) { app.core.keepNote(card, true) } }
-                        Quiet(its.no, can) { act(true) { app.core.keepNote(card, false) } }
+                        Secondary(its.no, can) { act(true) { app.core.keepNote(card, false) } }
                     }
 
                     else -> {
                         if (its.missing.isNotEmpty()) Primary("Keep without the file", can) {
                             act(true) { app.core.saveNote(from.copy(files = from.files - its.missing.toSet())) }
                         }
-                        Quiet(if (its.pinned) "Unpin" else "Pin", can) {
+                        Secondary(if (its.pinned) "Unpin" else "Pin", can) {
                             act(false) { app.core.pinNote(its.id, !its.pinned) }
                         }
-                        Quiet("Delete", can) { act(true) { app.core.deleteNote(its.id) } }
+                        Secondary("Delete", can) { act(true) { app.core.deleteNote(its.id) } }
                     }
                 }
             }
@@ -415,7 +393,7 @@ fun MemoCard(app: App, memo: MemoInfo, online: Boolean) {
                 Modifier.padding(top = 5.dp).heightIn(min = BUTTON), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp),
             ) {
                 if (memo.yes.isNotEmpty()) Primary(memo.yes, can) { answer(true) }
-                if (memo.edit != null) Quiet("Edit", can) { edit = true }
+                if (memo.edit != null) Secondary("Edit", can) { edit = true }
                 TextButton({ answer(false) }, enabled = can) { Text(memo.no) }
             }
             ErrorNote(error)

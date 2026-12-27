@@ -3,6 +3,9 @@
 //!
 //! The server asks the user itself before it runs one, and no harness does. A harness's own
 //! question may leave out the command, and its "always allow" may cover every other command too.
+//!
+//! The user's own actions (`actions.rs`) run here as well, without a question: they wrote the
+//! command and pressed its button. The agent sees them and can stop them, but not start them.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -20,8 +23,8 @@ use alacritty_terminal::{
 };
 use anyhow::Result;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Response, Run,
-    RunOp, ThreadId, ThreadStatus,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProjectAction, ProtoError,
+    Response, Run, RunOp, ThreadId, ThreadStatus,
 };
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
@@ -32,8 +35,10 @@ use tokio::{
 
 use crate::{
     acp_adapter::{approval_json, truncate},
+    actions,
     job::{self, Tree},
-    store::{Store, bad, lock, now_ms},
+    repo_actions,
+    store::{Store, ThreadCtx, bad, internal, lock, now_ms},
     terminal::{self, Pty, Scroll},
 };
 
@@ -134,6 +139,8 @@ struct Live {
 pub struct Entry {
     thread: ThreadId,
     cwd: String,
+    /// More variables for it.
+    env: Vec<(&'static str, String)>,
     approval: ApprovalId,
     phase: watch::Sender<Phase>,
     live: Mutex<Live>,
@@ -142,8 +149,58 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn new(
+        ctx: ThreadCtx,
+        id: u64,
+        command: &str,
+        action: Option<String>,
+        setup: bool,
+        phase: Phase,
+    ) -> Arc<Self> {
+        let env = match action {
+            Some(_) => vec![
+                ("BUNSHN_PROJECT_DIR", ctx.project_path),
+                ("BUNSHN_WORKSPACE_DIR", ctx.cwd.clone()),
+            ],
+            None => Vec::new(),
+        };
+        Arc::new(Self {
+            thread: ctx.thread.id,
+            cwd: ctx.cwd,
+            env,
+            approval: ApprovalId(uuid::Uuid::now_v7().to_string()),
+            phase: watch::channel(phase).0,
+            live: Mutex::new(Live {
+                run: Run {
+                    id,
+                    command: command.to_owned(),
+                    started_at: now_ms(),
+                    ended_at: None,
+                    code: None,
+                    last_line: String::new(),
+                    action,
+                    setup,
+                },
+                pty: None,
+                tree: None,
+                out: Scroll::default(),
+                size: (COLS, ROWS),
+                screen: Screen::Text(String::new()),
+                watched: false,
+                removed: false,
+                stopped: false,
+                note: None,
+            }),
+            news: Notify::new(),
+        })
+    }
+
     pub fn phase(&self) -> Phase {
         *self.phase.borrow()
+    }
+
+    pub fn run(&self) -> Run {
+        lock(&self.live).run.clone()
     }
 
     fn going(&self) -> bool {
@@ -203,7 +260,11 @@ impl Entry {
                 format!("ended after {secs} s{code}{by}")
             }
         };
-        format!("Command {} {state}: {}", l.run.id, l.run.command)
+        let what = match &l.run.action {
+            Some(name) => format!(" (the user's action {name})"),
+            None => String::new(),
+        };
+        format!("Command {}{what} {state}: {}", l.run.id, l.run.command)
     }
 
     /// The last `lines` lines on its terminal.
@@ -369,37 +430,9 @@ impl Runs {
                 "{RUNNING_MAX} commands of this thread run already; stop one with stop_command"
             ));
         }
-        let entry = Arc::new(Entry {
-            thread: thread.clone(),
-            cwd: ctx.cwd,
-            approval: ApprovalId(uuid::Uuid::now_v7().to_string()),
-            phase: watch::channel(if allowed { Phase::Runs } else { Phase::Asks }).0,
-            live: Mutex::new(Live {
-                run: Run {
-                    id,
-                    command: command.to_owned(),
-                    started_at: now_ms(),
-                    ended_at: None,
-                    code: None,
-                    last_line: String::new(),
-                },
-                pty: None,
-                tree: None,
-                out: Scroll::default(),
-                size: (COLS, ROWS),
-                screen: Screen::Text(String::new()),
-                watched: false,
-                removed: false,
-                stopped: false,
-                note: None,
-            }),
-            news: Notify::new(),
-        });
-        mine.push(entry.clone());
-        while mine.iter().filter(|e| !e.going()).count() > ENDED_MAX {
-            let oldest = mine.iter().position(|e| !e.going()).expect("counted");
-            self.drop_from_lists(&mine.remove(oldest));
-        }
+        let phase = if allowed { Phase::Runs } else { Phase::Asks };
+        let entry = Entry::new(ctx, id, command, None, false, phase);
+        self.list_new(mine, &entry);
         drop(all);
         if allowed {
             self.start(&entry);
@@ -413,6 +446,99 @@ impl Runs {
             entry.refuse(e.message);
         }
         Ok(entry)
+    }
+
+    /// Run the action `name`: what the store has under it now, else the repository's, if it is
+    /// trusted. One that goes on already is not started again.
+    pub fn begin_action(&self, thread: &ThreadId, name: &str) -> Result<Run, ProtoError> {
+        self.begin_saved(thread, name, |_, _| Ok(()), false)
+            .map(|e| e.run())
+    }
+
+    /// Run the action `name` for the setup that began `at`, only as `command` and while the user
+    /// still wants it in every new worktree.
+    pub fn begin_setup(
+        &self,
+        thread: &ThreadId,
+        at: i64,
+        name: &str,
+        command: &str,
+    ) -> Result<Arc<Entry>, ProtoError> {
+        let still = |st: &Store, a: &ProjectAction| {
+            if !st.setup(thread).is_some_and(|s| s.started_at == at) {
+                return Err(bad("the worktree is gone"));
+            }
+            match a.new_worktree && a.run == command {
+                true => Ok(()),
+                false => Err(bad("the action was changed")),
+            }
+        };
+        self.begin_saved(thread, name, still, true)
+    }
+
+    fn begin_saved(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        check: impl Fn(&Store, &ProjectAction) -> Result<(), ProtoError>,
+        setup: bool,
+    ) -> Result<Arc<Entry>, ProtoError> {
+        // Once: what is compared with what the user trusted is what runs.
+        let reading = repo_actions::of(&self.store, thread)?;
+        let mut all = lock(&self.all);
+        // A held checkout is about to be removed or changed, and would be held open. Whoever holds
+        // it ends the thread's commands afterwards, which waits for `all`.
+        let (ctx, action, head) = {
+            let st = lock(&self.store);
+            let (ctx, action) = st.action(thread, name, reading.as_ref())?;
+            check(&st, &action)?;
+            (ctx, action, st.head().map_err(internal)?)
+        };
+        let mine = all.threads.entry(thread.clone()).or_default();
+        let going = || mine.iter().filter(|e| e.going());
+        let same = |e: &&Arc<Entry>| {
+            let l = lock(&e.live);
+            let its = l.run.action.as_deref();
+            its.is_some_and(|n| actions::same_name(n, name))
+        };
+        if let Some(e) = going().find(same) {
+            // The user sees what runs under the name; a setup asked for this very command.
+            if setup && e.run().command != action.run {
+                return Err(bad(format!(
+                    "{name} runs already, with an older command; stop it first"
+                )));
+            }
+            return Ok(e.clone());
+        }
+        if going().count() >= RUNNING_MAX {
+            return Err(bad(format!(
+                "{RUNNING_MAX} commands of this thread run already; stop one first"
+            )));
+        }
+        // Its last run gives way to this one.
+        if let Some(old) = mine.iter().position(|e| same(&e)) {
+            self.drop_from_lists(&mine.remove(old));
+        }
+        let entry = Entry::new(ctx, 0, &action.run, Some(action.name), setup, Phase::Runs);
+        self.list_new(mine, &entry);
+        all.last_id = head.max(all.last_id + 1);
+        lock(&entry.live).run.id = all.last_id;
+        drop(all);
+        if let Err(e) = self.try_start(&entry) {
+            let why = format!("it could not start: {e:#}");
+            entry.refuse(why.clone());
+            return Err(bad(why));
+        }
+        Ok(entry)
+    }
+
+    /// Put a new command on its thread's list, and the oldest that have ended off it.
+    fn list_new(&self, mine: &mut Vec<Arc<Entry>>, entry: &Arc<Entry>) {
+        mine.push(entry.clone());
+        while mine.iter().filter(|e| !e.going()).count() > ENDED_MAX {
+            let oldest = mine.iter().position(|e| !e.going()).expect("counted");
+            self.drop_from_lists(&mine.remove(oldest));
+        }
     }
 
     /// The user's answer to a question about one of these commands. `None` if it is not about one.
@@ -466,6 +592,9 @@ impl Runs {
         let mut l = lock(&entry.live);
         let mut cmd = in_shell(&l.run.command);
         cmd.cwd(&entry.cwd);
+        for (name, value) in &entry.env {
+            cmd.env(name, value);
+        }
         let (e, store) = (entry.clone(), self.store.clone());
         let started = terminal::start(cmd, COLS, ROWS, move |data| e.printed(&store, data))?;
         let (pty, mut child, written) = started;

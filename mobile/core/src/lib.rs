@@ -10,12 +10,17 @@ mod code;
 mod computers;
 mod diagram;
 mod folders;
+mod git;
+mod kept;
 mod list;
 mod log;
 mod memory;
 mod model;
 mod net;
+mod pads;
+mod places;
 mod review;
+mod runs;
 mod scan;
 mod setup;
 mod strip;
@@ -41,10 +46,10 @@ use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode,
-    Event, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
-    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId,
-    ThreadStatus, TurnId, Unsent, UpdateAsk,
+    Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
+    HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread, ThreadId,
+    ThreadStatus, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -52,13 +57,15 @@ use list::{ListRow, Menu};
 use log::Row;
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
-use review::{FileChange, StepView};
+use review::StepView;
 use setup::{Completing, Learn, Offers, Part, Pick};
 use watch::{Alert, Room, Tell, Told, Watch, watch_others};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
 const PAGE: u32 = 100;
+/// Why there is no answer to what was asked: it may have been done.
+const LOST: &str = "Connection lost";
 /// Why words are not written down when the phone has moved on.
 const ELSEWHERE: &str = "That was said for another computer";
 
@@ -254,12 +261,18 @@ pub struct Audio {
 
 #[derive(uniffi::Error, Debug)]
 pub enum CoreError {
-    Failed { why: String },
+    Failed {
+        why: String,
+    },
+    /// The remote has commits that are not on the computer.
+    Behind {
+        why: String,
+    },
 }
 
 impl std::fmt::Display for CoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let CoreError::Failed { why } = self;
+        let (CoreError::Failed { why } | CoreError::Behind { why }) = self;
         f.write_str(why)
     }
 }
@@ -278,10 +291,15 @@ type Reply = Result<Response, ProtoError>;
 
 /// What to do with a response when it arrives.
 enum Pending {
-    Timeline(ThreadId),
+    /// With the last event that was heard when it was asked for.
+    Timeline(ThreadId, u64),
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
+    /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
+    /// is not worth a word.
+    Keep(ThreadId, u64),
+    KeepTurns(ThreadId, u64, kept::Page),
     Sent(Unsent),
     /// An answer to an agent, until the server has it.
     Answer,
@@ -301,6 +319,14 @@ enum Pending {
     Unqueued(Unsent),
     /// What there is to choose from. If it fails, there is less.
     Offer(Learn),
+    /// The commands of a thread, and what one of them (0: the desktop's terminal) has written.
+    Runs(ThreadId),
+    Output(ThreadId, u64),
+    /// The pages of a scratchpad: which of those here it answers for, and which one could not be
+    /// saved, and why.
+    Pages(ThreadId, Vec<i64>, Option<(i64, String)>),
+    /// A page that is saved.
+    Page(ThreadId, i64),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -334,10 +360,13 @@ struct Inner {
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
-    /// The chats whose text this connection was told to send; `None` before it was.
-    followed: Option<Vec<ThreadId>>,
+    /// The chats whose text this connection was told to send, and the terminals whose output; `None`
+    /// before it was.
+    followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
     /// The open chat is on the screen.
     looking: bool,
+    /// Counts the places that agents have shown.
+    pointed: u32,
     /// `save` will run within a second.
     saving: bool,
     /// What no computer has yet, on the phone's own disk; `None` in tests.
@@ -355,6 +384,7 @@ struct Inner {
     look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<smol::channel::Sender<()>>,
+    kept: kept::Kept,
 }
 
 impl Inner {
@@ -367,6 +397,7 @@ impl Inner {
         self.renewed = false;
         self.address.clear();
         self.state = State::default();
+        self.kept.close();
         self.pending.clear();
         self.followed = None;
         self.error.clear();
@@ -411,10 +442,12 @@ impl Inner {
         }
     }
 
-    /// Get the chats of the open thread and its sub-threads: those that are not here yet, or all
-    /// of them `again`.
+    /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
+    /// a time without connection, `again` those that missed something. What this phone keeps of
+    /// them is there at once.
     fn load(&mut self, again: bool) {
         self.learn_model();
+        self.see_places();
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
             self.follow();
             return;
@@ -422,35 +455,42 @@ impl Inner {
         let kids = self.state.place(&open).kids().into_iter();
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
         ids.insert(0, open);
-        ids.retain(|id| again || !self.state.logs.contains_key(id));
+        ids.retain(|id| match self.state.logs.get(id) {
+            // Streaming text is not sent again.
+            Some(log) => again && !(log.current && self.state.idle(id)),
+            None => true,
+        });
         // From now on they hear what happens.
         for id in &ids {
             self.state.logs.entry(id.clone()).or_default();
         }
         self.follow();
+        ids.retain(|id| {
+            let new = self.state.logs.get(id).is_some_and(|l| l.rows.is_empty());
+            !(new && self.read_kept(id))
+        });
+        if !self.online() || self.kept.catching {
+            return;
+        }
         // A card shows its whole latest turn, so a sub-thread's page is as long.
         for thread_id in ids {
-            let page = Request::GetTimelinePage {
-                thread_id: thread_id.clone(),
-                before: None,
-                limit: PAGE,
-            };
-            self.request(page, Pending::Timeline(thread_id.clone()));
-            self.ask_turns(thread_id);
+            self.ask_chat(thread_id);
         }
     }
 
-    /// Have the computer send the text of the chats that are loaded, and nothing of the others. The
-    /// phone shows no terminal yet, so it wants none.
+    /// Have the computer send the text of the chats that are loaded and the output of the terminal
+    /// that is looked at, and nothing of the others.
     fn follow(&mut self) {
         if self.state.conn != Link::Online {
             return;
         }
         let mut threads: Vec<_> = self.state.logs.keys().cloned().collect();
         threads.sort_by(|a, b| a.0.cmp(&b.0));
-        if self.followed.as_ref() != Some(&threads) {
-            self.followed = Some(threads.clone());
-            let terminals = Vec::new();
+        let terminals = self.state.commands.follows();
+        let wanted = (threads, terminals);
+        if self.followed.as_ref() != Some(&wanted) {
+            self.followed = Some(wanted.clone());
+            let (threads, terminals) = wanted;
             self.request(Request::Follow { threads, terminals }, Pending::Other);
         }
     }
@@ -505,6 +545,7 @@ impl Inner {
     fn save(&mut self) {
         self.saving = false;
         self.keep_here();
+        self.save_pads();
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
@@ -559,6 +600,19 @@ impl Inner {
             *version += 1;
             store.write(*version, &here, &[]);
             *last = here;
+        }
+    }
+
+    /// Delete what was typed here for a computer.
+    fn drop_here(&mut self, computer: &str) {
+        let (here, version) = &mut self.here;
+        let had = here.texts.len();
+        here.texts.retain(|t| t.env != computer);
+        if let Some(store) = &self.store
+            && here.texts.len() != had
+        {
+            *version += 1;
+            store.write(*version, here, &[]);
         }
     }
 
@@ -822,8 +876,10 @@ fn connect(
 ) {
     me.disconnect();
     me.computer = id_of(&pairing);
-    me.take_here();
     me.address = computers::host(&pairing.addr).to_owned();
+    kept::open(inner, listener, dir, me);
+    // After it: what was typed here is newer than what the computer had then.
+    me.take_here();
     me.state.off = me.computers.quiet(&me.computer);
     me.state.open_store(attach::store(dir, &me.computer));
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
@@ -834,7 +890,14 @@ fn connect(
     };
     let token = saved_token(&inner, &me.computer);
     let down = me.down.clone();
-    me.net = Some(Net::start(pairing, token, down, net::MOST, sink));
+    me.net = Some(Net::start(
+        pairing,
+        token,
+        down,
+        net::MOST,
+        me.kept.heard,
+        sink,
+    ));
     watch_others(&inner, &listener, &dir, me);
 }
 
@@ -1029,7 +1092,7 @@ impl Core {
             me.request(req, Pending::Reply(tx));
         }
         // The sender is dropped when the connection goes.
-        rx.recv().await.unwrap_or_else(|_| lost("Connection lost"))
+        rx.recv().await.unwrap_or_else(|_| lost(LOST))
     }
 }
 
@@ -1076,9 +1139,17 @@ fn on_net(
         }
         let before = me.state.waiting();
         // A whole list may end what was asked before this app was started.
-        let listed = matches!(msg, NetMsg::Online(Some(_), _));
+        let mut listed = matches!(msg, NetMsg::Online(Some(_), _));
+        let head = me.net.as_ref().map_or(0, |net| {
+            // As of `msg`: this is the thread that hears them.
+            me.kept.heard = net.at.heard.load(Ordering::Relaxed);
+            net.at.head.load(Ordering::Relaxed)
+        });
+        // Requests are answered after what was missed.
+        let answered = matches!(msg, NetMsg::Response(..));
         match msg {
             NetMsg::Online(snapshot, unsent) => {
+                me.kept_online(snapshot.is_some());
                 me.state.conn = Link::Online;
                 me.followed = None;
                 me.until_online.clear();
@@ -1086,15 +1157,21 @@ fn on_net(
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
                     news = me.state.take(s);
+                    me.kept_listed();
                 }
                 me.state.unsent_listed(unsent);
+                // Before what is typed on them is saved: whether the last save arrived shows then.
+                me.pads_back();
                 me.save();
                 // It may have been changed.
                 me.state.offers = Offers::default();
-                // Streaming text is not replayed, so read the chats again.
                 me.load(true);
+                me.commands_back();
             }
             NetMsg::Offline(link) => {
+                me.state.commands.pause();
+                me.pads_away();
+                me.kept_offline(&link);
                 me.state.conn = link;
                 // Too old to talk to is when an update matters most.
                 if me.state.conn == Link::OldComputer {
@@ -1153,7 +1230,13 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
+                me.kept_event(&e);
+                me.state.git_heard(&e);
                 news.extend(me.state.hear(e));
+                // What went on before the app was started is not news.
+                if !me.state.listed {
+                    news.clear();
+                }
                 // Of a sub-thread that has just been started.
                 me.load(false);
             }
@@ -1162,7 +1245,9 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(e) => {
-                if !me.state.apply_ephemeral(e) {
+                let news = me.command_event(&e).or_else(|| me.pad_event(&e));
+                let news = news.or_else(|| me.place_shown(&e));
+                if !news.unwrap_or_else(|| me.state.apply_ephemeral(e)) {
                     return;
                 }
             }
@@ -1187,15 +1272,24 @@ fn on_net(
                         me.save();
                     }
                     (
-                        Pending::Timeline(thread),
+                        Pending::Timeline(thread, heard),
                         Ok(Response::TimelinePage {
                             timeline,
                             more,
                             users_before,
                         }),
-                    ) => me.state.on_log(&thread, |log, at| {
-                        log.load(timeline, more, users_before, at);
-                    }),
+                    ) => {
+                        if me.state.logs.contains_key(&thread) {
+                            let page = kept::Page::new(&timeline, more, users_before);
+                            me.keep(thread.clone(), heard, page);
+                        }
+                        me.state.on_log(&thread, |log, at| {
+                            log.load(timeline, more, users_before, at);
+                        });
+                    }
+                    (what @ (Pending::Keep(..) | Pending::KeepTurns(..)), reply) => {
+                        me.kept_reply(what, reply);
+                    }
                     (
                         Pending::Earlier(thread, before),
                         Ok(Response::TimelinePage {
@@ -1224,6 +1318,15 @@ fn on_net(
                     }
                     (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
                     (Pending::Offer(_), Err(_)) => {}
+                    (Pending::Runs(thread), reply) => me.state.commands.listed(&thread, reply),
+                    (Pending::Output(thread, run), reply) => {
+                        me.state.commands.opened(&thread, run, reply);
+                        me.follow();
+                    }
+                    (Pending::Pages(top, asked, why), reply) => {
+                        me.have_pages(top, asked, why, reply);
+                    }
+                    (Pending::Page(top, id), reply) => me.page_saved(top, id, reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.on_log(&thread, |log, _| log.turns(&turns));
                     }
@@ -1257,6 +1360,11 @@ fn on_net(
                 me.state.place_cards();
             }
         }
+        if me.kept.catching && me.online() && (me.kept.heard >= head || answered) {
+            listed |= me.caught_up();
+            me.load(true);
+        }
+        me.fetch_next();
         if me.state.conn == Link::Online {
             for id in me.state.take_unasked() {
                 me.request(watch::open_asks(id.clone()), Pending::Asks(id));
@@ -1266,6 +1374,7 @@ fn on_net(
         me.settle();
         upload(inner, me);
         me.read();
+        me.see_places();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1401,24 +1510,35 @@ fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<d
         _ => None,
     });
     for (kind, src) in new.collect::<Vec<_>>() {
-        me.state.diagrams.insert(src.clone(), Diagram::Pending);
-        let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
-        std::thread::spawn(move || {
-            let image = match diagram::render(kind, &src, &look) {
-                Ok(png) => Diagram::Ready(png),
-                Err(e) => Diagram::Failed(e),
-            };
-            // Only if its chat is still open, and the theme is the same.
-            let mut me = lock(&inner);
-            if me.look == look
-                && let Some(slot) = me.state.diagrams.get_mut(&src)
-            {
-                *slot = image;
-            }
-            drop(me);
-            listener.changed();
-        });
+        draw_diagram(me, inner, listener, kind, src);
     }
+}
+
+/// Draw one that is not in `State::diagrams`, on a thread of its own.
+fn draw_diagram(
+    me: &mut Inner,
+    inner: &Arc<Mutex<Inner>>,
+    listener: &Arc<dyn Listener>,
+    kind: DiagramKind,
+    src: String,
+) {
+    me.state.diagrams.insert(src.clone(), Diagram::Pending);
+    let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
+    std::thread::spawn(move || {
+        let image = match diagram::render(kind, &src, &look) {
+            Ok(png) => Diagram::Ready(png),
+            Err(e) => Diagram::Failed(e),
+        };
+        // Only if its chat is still open, and the theme is the same.
+        let mut me = lock(&inner);
+        if me.look == look
+            && let Some(slot) = me.state.diagrams.get_mut(&src)
+        {
+            *slot = image;
+        }
+        drop(me);
+        listener.changed();
+    });
 }
 
 #[uniffi::export]
@@ -1528,6 +1648,7 @@ impl Core {
         {
             let mut me = lock(&self.inner);
             me.save();
+            me.write_list();
             me.pair_error.clear();
             if !code {
                 me.computers.current = Some(id_of(&p));
@@ -1554,7 +1675,8 @@ impl Core {
 
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
-        let me = lock(&self.inner);
+        let mut me = lock(&self.inner);
+        me.kept_sweep();
         if let Some(net) = &me.net {
             net.wake();
         }
@@ -1613,6 +1735,7 @@ impl Core {
                 return;
             };
             me.save();
+            me.write_list();
             me.pair_error.clear();
             me.computers.current = Some(id);
             connect(&self.inner, &self.listener, &self.dir, &mut me, p);
@@ -1639,7 +1762,7 @@ impl Core {
                 return;
             }
             me.computers.remove(&id);
-            let _ = std::fs::remove_dir_all(attach::store(&self.dir, &id));
+            kept::delete(&mut me, &self.dir, &id);
             me.watches.remove(&id);
             me.told.remove(&id);
             me.pair_error.clear();
@@ -1934,7 +2057,9 @@ impl Core {
 
     /// Give the server what is typed now, not in a second: the app may be about to stop.
     pub fn save(&self) {
-        lock(&self.inner).save();
+        let mut me = lock(&self.inner);
+        me.save();
+        me.write_list();
     }
 
     /// What agents ask that the screen has a card for.
@@ -1996,11 +2121,16 @@ impl Core {
 
     /// A step of the open thread, with what went in and came back.
     pub fn step(&self, id: String) -> Option<StepView> {
-        let me = lock(&self.inner);
+        let mut me = lock(&self.inner);
+        me.whole_chat();
         let steps = me.state.log()?.rows.iter().rev().filter_map(log::step);
         let step = steps.into_iter().find(|s| s.call_id == id)?;
         let at = me.state.place(&me.state.open_thread()?.id);
-        Some(StepView::new(step, &at))
+        let kept = me.state.log().is_some_and(|log| log.kept);
+        Some(StepView {
+            away: kept && step.ok.is_some(),
+            ..StepView::new(step, &at)
+        })
     }
 
     /// "Working for 2m 5s", "" when the open thread does not work.
@@ -2337,32 +2467,6 @@ impl Core {
         }
     }
 
-    /// The files that a turn of the open thread changed, or all of its turns.
-    pub async fn changes(&self, turn_id: Option<String>) -> Result<Vec<FileChange>, CoreError> {
-        let (thread_id, folders) = {
-            let me = lock(&self.inner);
-            let t = me
-                .state
-                .open_thread()
-                .ok_or_else(|| failed("No thread is open"))?;
-            let mut projects = me.state.projects.iter();
-            let project = projects.find(|p| p.id == t.project_id);
-            let folders = project.map_or(Vec::new(), |p| p.folders.clone());
-            (t.id.clone(), folders)
-        };
-        let scope = match turn_id {
-            Some(id) => DiffScope::Turn(TurnId(id)),
-            None => DiffScope::Thread,
-        };
-        match self.ask(Request::GetDiff { thread_id, scope }).await? {
-            Response::Diff(files) => {
-                let file = |f| FileChange::new(f, &folders);
-                Ok(files.into_iter().map(file).collect())
-            }
-            _ => Err(failed("Unexpected answer")),
-        }
-    }
-
     /// Text to speech on the server.
     pub async fn speak(&self, text: String) -> Result<Audio, CoreError> {
         let voice = VOICE.to_owned();
@@ -2431,9 +2535,15 @@ mod tests {
     use crate::strip::{Reach, Sheet};
     use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
-        ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
+        DiffScope, ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
+        TurnId,
     };
     use std::time::Instant;
+
+    mod git;
+    mod kept;
+    mod pads;
+    mod runs;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
@@ -2499,28 +2609,7 @@ mod tests {
         /// Connected to a server with the project "p", its threads "a" and "b", and these unsent
         /// texts.
         fn new(unsent: Vec<Unsent>) -> Self {
-            let told = Arc::new(Told::default());
-            let core = Core {
-                inner: Default::default(),
-                listener: told.clone(),
-                dir: folder(),
-            };
-            let (net, requests, _) = Net::queue();
-            {
-                let mut me = lock(&core.inner);
-                me.net = Some(net);
-                me.computers.put(pairing("aa", "t"));
-                me.computer = "aa".repeat(32);
-                me.computers.current = Some(me.computer.clone());
-                me.room = PHONE;
-                let store = attach::store(&core.dir, &me.computer);
-                me.state.open_store(store);
-            }
-            let phone = Phone {
-                core,
-                requests,
-                told,
-            };
+            let phone = Phone::start(folder());
             let snapshot = Snapshot {
                 projects: vec![project("p", "Shop")],
                 threads: vec![thread("a", "p", 2), thread("b", "p", 1)],
@@ -2528,6 +2617,36 @@ mod tests {
             };
             phone.hear(NetMsg::Online(Some(snapshot), unsent));
             phone
+        }
+
+        /// The app as it starts, with what is in `dir`: not connected yet.
+        fn start(dir: PathBuf) -> Self {
+            let told = Arc::new(Told::default());
+            let core = Core {
+                inner: Default::default(),
+                listener: told.clone(),
+                dir,
+            };
+            let (net, requests, _) = Net::queue();
+            {
+                let mut me = lock(&core.inner);
+                me.computers.put(pairing("aa", "t"));
+                me.computer = "aa".repeat(32);
+                me.computers.current = Some(me.computer.clone());
+                me.room = PHONE;
+                crate::kept::open(&core.inner, &core.listener, &core.dir, &mut me);
+                let store = attach::store(&core.dir, &me.computer);
+                me.state.open_store(store);
+                let heard = me.kept.heard;
+                net.at.heard.store(heard, Ordering::Relaxed);
+                net.at.head.store(heard, Ordering::Relaxed);
+                me.net = Some(net);
+            }
+            Phone {
+                core,
+                requests,
+                told,
+            }
         }
 
         fn hear(&self, msg: NetMsg) {
@@ -3764,8 +3883,8 @@ mod tests {
         assert_eq!(phone.core.step("d".into()), None);
 
         // The files of the turn.
-        let ask = |turn: Option<&str>| {
-            let answer = phone.core.changes(turn.map(Into::into));
+        let ask = |scope: crate::git::Scope| {
+            let answer = phone.core.changes(scope);
             let serve = async {
                 let (id, req) = phone.requests.recv().await.unwrap();
                 phone.hear(NetMsg::Response(id, Ok(Response::Diff(vec![]))));
@@ -3779,8 +3898,9 @@ mod tests {
             thread_id: tid("a"),
             scope,
         };
-        assert_eq!(ask(Some("x")), diff(DiffScope::Turn(TurnId("x".into()))));
-        assert_eq!(ask(None), diff(DiffScope::Thread));
+        let turn = crate::git::Scope::Turn { id: "x".into() };
+        assert_eq!(ask(turn), diff(DiffScope::Turn(TurnId("x".into()))));
+        assert_eq!(ask(crate::git::Scope::Thread), diff(DiffScope::Thread));
     }
 
     #[test]
@@ -4118,7 +4238,8 @@ mod tests {
         phone.core.save();
         assert_eq!(list(&phone)[0].now, text(to("a"), "half a day"));
 
-        // The next start, with the same folder.
+        // The next start, with the same folder: nothing writes there any more.
+        kept::settled(&phone.core);
         lock(&phone.core.inner).store = None;
         let next = Phone::new(vec![]);
         let _ = std::fs::remove_dir_all(&next.core.dir);

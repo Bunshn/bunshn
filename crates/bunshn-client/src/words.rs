@@ -1576,6 +1576,8 @@ mod tests {
             ended_at,
             code: None,
             last_line: String::new(),
+            action: None,
+            setup: false,
         };
         let runs = [
             run(4, "npm test", Some(1)),
