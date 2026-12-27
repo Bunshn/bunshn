@@ -82,7 +82,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Known limits
 
-- Android only so far. The core builds as a `staticlib` for iOS; there is no SwiftUI app yet.
+- Android only so far. For iOS the core has to be built as a `staticlib` (`cargo rustc --crate-type staticlib`); there is no SwiftUI app yet.
 - An APK you build yourself is signed with your debug key, so it cannot update a released one.
 - The connection service always runs while paired; there is no setting to turn it off.
 - The read-aloud voice is fixed.
