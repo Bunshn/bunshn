@@ -6,7 +6,13 @@
 //! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`, any of them a second late with `[slow]`; anything else
 //! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
 //! `[left]` starts a command that goes on after the turn and
-//! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
+//! `[left_ends]` ends it. `[agent asks]` has an agent below ask for a command and one below that
+//! for a file change, `[agent left]` ends the turn with the agent's request open, `[agent withdraws]` takes the
+//! request back, `[agent hangs]` is `[hang]` with an agent, and `[stranger]` has a thread ask that
+//! nobody named. `[agent done]` has an
+//! agent that stays loaded, `[agent unloads]` one that Codex unloads, `[agent reused]` uses the first
+//! one again, and `[agent late]` starts one once there is a file `go-on`. With a file `keep-agents`
+//! agents cannot be ended. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
@@ -27,6 +33,16 @@ fn log(cwd: &str, line: &str) {
     common::append(PathBuf::from(cwd).join("fake-codex.log"), line);
 }
 
+/// An agent below a thread, as Codex 0.180 has it.
+struct Agent {
+    cwd: String,
+    loaded: bool,
+    /// It cannot be archived again, also when it was used since.
+    archived: bool,
+    /// The agent above it, if any: ended with that one.
+    above: Option<String>,
+}
+
 struct Fake {
     stdin: std::sync::mpsc::Receiver<Value>,
     /// Codex thread id -> cwd.
@@ -36,6 +52,8 @@ struct Fake {
     hung: HashMap<String, String>,
     /// Codex thread -> its goal.
     goals: HashMap<String, Value>,
+    /// Codex thread id -> agent.
+    agents: std::collections::BTreeMap<String, Agent>,
     /// Our request id -> cwd, so the client's answer is logged with its thread.
     asked: HashMap<String, String>,
 }
@@ -190,6 +208,171 @@ impl Fake {
         }
     }
 
+    /// Requests of agents below, as Codex 0.180 sends them: under the agent's own thread, which
+    /// only `subAgentActivity` above it has named.
+    fn agent_asks(&mut self, thread: &str, turn: &str, cwd: &str, text: &str) {
+        let change = |thread: &str, path: &str| {
+            json!({"threadId": thread, "turnId": turn, "item":
+                {"type": "fileChange", "id": "below_edit", "status": "inProgress",
+                "changes": [{"path": path, "kind": {"type": "add"}, "diff": "ok"}]}})
+        };
+        let started = |above: &str, below: &str| {
+            send(
+                &json!({"method": "item/started", "params": {"threadId": above, "turnId": turn,
+                "item": {"type": "subAgentActivity", "id": format!("start_{below}"),
+                    "kind": "started", "agentThreadId": below}}}),
+            );
+        };
+        let (child, grandchild) = (format!("child_{turn}"), format!("grandchild_{turn}"));
+        let done = || {
+            send(
+                &json!({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": turn, "status": "completed", "error": null}}}),
+            );
+        };
+        if text.contains("[agent reused]") {
+            let (id, a) = self.agents.iter_mut().next().expect("an agent");
+            a.loaded = true;
+            started(thread, id);
+            return done();
+        }
+        while text.contains("[agent late]") && !PathBuf::from(cwd).join("go-on").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let agent = |loaded| Agent {
+            cwd: cwd.to_owned(),
+            loaded,
+            archived: false,
+            above: None,
+        };
+        let unloads = text.contains("[agent unloads]");
+        self.agents.insert(child.clone(), agent(!unloads));
+        log(cwd, &format!("agent {child}"));
+        started(thread, &child);
+        if unloads || text.contains("[agent done]") || text.contains("[agent late]") {
+            return done();
+        }
+        if text.contains("[agent hangs]") {
+            self.hung.insert(thread.to_owned(), turn.to_owned());
+            return;
+        }
+        let ask = format!("child_ask_{turn}");
+        self.asked.insert(ask.clone(), cwd.to_owned());
+        send(&approval(&ask, &child, "turn_child"));
+        if text.contains("[agent withdraws]") {
+            send(&json!({"method": "serverRequest/resolved",
+                "params": {"threadId": child, "requestId": ask}}));
+        }
+        if text.contains("[agent asks]") {
+            self.answered(&ask);
+            started(&child, &grandchild);
+            let mut below = agent(true);
+            below.above = Some(child.clone());
+            self.agents.insert(grandchild.clone(), below);
+            // It writes to the thread above it.
+            started(&child, thread);
+            // Others have an item with the same id.
+            for method in ["item/started", "item/completed"] {
+                send(&json!({"method": method, "params": change(thread, "own.txt")}));
+            }
+            send(&json!({"method": "item/started", "params": change(&grandchild, "below.txt")}));
+            send(&json!({"method": "item/started", "params": change(&child, "child.txt")}));
+            let at = json!({"threadId": grandchild, "turnId": "turn_grandchild"});
+            let ask = format!("grandchild_ask_{turn}");
+            self.asked.insert(ask.clone(), cwd.to_owned());
+            let mut p = at;
+            p["itemId"] = json!("below_edit");
+            send(&json!({"method": "item/fileChange/requestApproval", "id": ask, "params": p}));
+            self.answered(&ask);
+            // The end of an agent's turn is not that of the thread.
+            send(
+                &json!({"method": "turn/completed", "params": {"threadId": child,
+                "turn": {"id": "turn_child", "status": "failed", "error": null}}}),
+            );
+        }
+        done();
+    }
+
+    /// Wait for the client's answer to our request `ask`.
+    fn answered(&mut self, ask: &str) {
+        while self.asked.contains_key(ask) {
+            let Ok(m) = self.stdin.recv() else {
+                return;
+            };
+            if !self.log_answer(&m) {
+                self.agent_request(&m);
+            }
+        }
+    }
+
+    /// `thread/archive`, `thread/delete` and `thread/loaded/list`, as Codex 0.180 answers them.
+    fn agent_request(&mut self, m: &Value) -> bool {
+        let id = m["params"]["threadId"].as_str().unwrap_or_default();
+        let method = m["method"].as_str().unwrap_or_default();
+        match method {
+            "thread/archive" | "thread/delete" => {
+                let archive = method == "thread/archive";
+                let found = self.agents.get(id).filter(|a| {
+                    !(archive && a.archived || PathBuf::from(&a.cwd).join("keep-agents").exists())
+                });
+                if found.is_none() {
+                    send(&json!({"id": m["id"], "error": {"code": -32600,
+                        "message": format!("no rollout found for thread id {id}")}}));
+                    return true;
+                }
+                let (word, news) = if archive {
+                    ("archive", "thread/archived")
+                } else {
+                    ("delete", "thread/deleted")
+                };
+                self.reply(&m["id"], json!({}));
+                let mut ended = Vec::new();
+                for (k, a) in &mut self.agents {
+                    if k == id || a.above.as_deref() == Some(id) && !a.archived {
+                        log(&a.cwd, &format!("{word} {k}"));
+                        (a.loaded, a.archived) = (false, true);
+                        ended.push(k.clone());
+                    }
+                }
+                for k in ended {
+                    send(&json!({"method": news, "params": {"threadId": k}}));
+                    if !archive {
+                        self.agents.remove(&k);
+                    }
+                }
+            }
+            "thread/loaded/list" => {
+                let agents = self.agents.iter().filter(|(_, a)| a.loaded);
+                let all: Vec<_> = agents
+                    .map(|(id, _)| id)
+                    .chain(self.threads.keys())
+                    .collect();
+                self.reply(&m["id"], json!({"data": all, "nextCursor": null}));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn log_answer(&mut self, m: &Value) -> bool {
+        let key = m["id"].as_str().unwrap_or_default();
+        let Some(cwd) = self.asked.remove(key) else {
+            return false;
+        };
+        if !m["error"].is_null() {
+            log(&cwd, &format!("answer {key}: {}", m["error"]["code"]));
+            return true;
+        }
+        let result = &m["result"];
+        let said = if result["answers"].is_null() {
+            &result["decision"]
+        } else {
+            &result["answers"]
+        };
+        log(&cwd, &format!("answer {key}: {said}"));
+        true
+    }
+
     /// The client's next message, if one comes in time.
     fn next_within(&mut self, wait: std::time::Duration) -> Option<Value> {
         self.stdin.recv_timeout(wait).ok()
@@ -229,11 +412,12 @@ fn main() {
         hung: HashMap::new(),
         goals: HashMap::new(),
         asked: HashMap::new(),
+        agents: std::collections::BTreeMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
     while let Ok(m) = fake.stdin.recv() {
-        if fake.goal_request(&m) {
+        if fake.goal_request(&m) || fake.agent_request(&m) {
             continue;
         }
         let method = m["method"].as_str().unwrap_or_default().to_owned();
@@ -328,6 +512,15 @@ fn main() {
                     fake.goal_news(&thread);
                     fake.rounds(&thread, &turn, &cwd, "");
                     continue;
+                }
+                if text.contains("[agent ") {
+                    fake.agent_asks(&thread, &turn, &cwd, &text);
+                    continue;
+                }
+                if text.contains("[stranger]") {
+                    fake.asked.insert("stranger_ask".to_owned(), cwd.clone());
+                    send(&approval("stranger_ask", "nobody", &turn));
+                    fake.answered("stranger_ask");
                 }
                 if text.contains("[rounds]") {
                     fake.rounds(&thread, &turn, &cwd, &text);
@@ -457,16 +650,7 @@ fn main() {
             "initialized" => {}
             // The client's answer to one of our own requests.
             "" if !id.is_null() => {
-                let key = id.as_str().unwrap_or_default();
-                if let Some(cwd) = fake.asked.remove(key) {
-                    let result = &m["result"];
-                    let said = if result["answers"].is_null() {
-                        &result["decision"]
-                    } else {
-                        &result["answers"]
-                    };
-                    log(&cwd, &format!("answer {key}: {said}"));
-                }
+                fake.log_answer(&m);
             }
             _ if !id.is_null() => {
                 send(&json!({"id": id, "error": {"code": -32601, "message": "Method not found"}}));

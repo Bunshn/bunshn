@@ -1459,6 +1459,8 @@ impl Core {
                     }
                     let ctx = lock(&self.store).ctx(&id);
                     if let Ok(ctx) = ctx {
+                        // Codex's sub-agents keep their mode, also when the thread left Codex.
+                        self.codex.end_soon(&id);
                         match ctx.thread.provider {
                             Provider::ClaudeCode => self.claude.set_mode(&ctx),
                             Provider::Grok => self.grok.set_mode(&ctx),
