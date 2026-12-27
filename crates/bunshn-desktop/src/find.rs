@@ -795,6 +795,10 @@ mod tests {
             let chat = app.read(cx).chat_focus.clone();
             window.focus(&chat, cx);
         });
+        // All of it is drawn.
+        app.update(cx, |app, _| {
+            app.settings.chat_detail = crate::settings::ChatDetail::ShowAll
+        });
         cx.simulate_keystrokes(crate::keymap::Cmd::Find.defaults()[0]);
         draw(cx);
         assert!(app.read_with(cx, |app, _| app.find.open));

@@ -1,0 +1,729 @@
+//! The turns of the chat: `bunshn_client::turn` says what shows of each, this makes list rows of
+//! that and draws the head, the line under a text, and its steps.
+//!
+//! The rule runs twice. [`lay`] asks it for the shape of every turn, on every change and without
+//! any words. The words of a line are made only while it is on screen ([`BunshnApp::line_words`]):
+//! they need each step's input read.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use bunshn_client::turn::{
+    Detail, Did, Event, Head, Is, Kind, Line, Lines, Part, Row as Step, State, Turn, lay_out,
+};
+use bunshn_client::words::{Described, LookedUp, UNFINISHED, describe, exit_code};
+use bunshn_protocol::{ApprovalDecision, Role, TurnInfo};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::cards::{glyph, mono};
+use crate::theme::{self, Palette, palette};
+use crate::timeline::{ApprovalItem, At, Item, Row, TimelineState, TlRow, hash};
+
+/// What the rows of the chat list point at.
+#[derive(Default)]
+pub(crate) struct Laid {
+    /// [`Row::Turn`].
+    pub heads: Vec<Head>,
+    /// [`Row::Line`]: its steps and thoughts.
+    pub lines: Vec<Vec<Row>>,
+    /// Texts from along the way of a turn that is over, by [`Item::key`].
+    pub past: HashSet<u64>,
+}
+
+/// What a step or thought is known by.
+pub(crate) fn step_key(row: Row) -> u64 {
+    match row {
+        Row::Thinking(i) => hash(&format!("thought {i}")),
+        Row::Step(a) => a.key,
+        _ => 0,
+    }
+}
+
+const NO_WORDS: Did = Did {
+    icon: "",
+    verb: "",
+    target: "",
+    scope: None,
+    added: 0,
+    removed: 0,
+};
+
+/// The time between two moments, if both are known.
+fn between(from: i64, to: Option<i64>) -> Option<i64> {
+    to.map(|to| (to - from).max(0))
+}
+
+/// A row as the rule knows it. `did`: what a step or a permission is about.
+fn event<'a>(row: Row, tl: &'a TimelineState, did: Did<'a>) -> Event<'a> {
+    let asked = |a: &'a ApprovalItem| match a.questions.is_empty() {
+        true => Event::Approval {
+            call: a.call_id.as_deref(),
+            did,
+            allowed: a.resolved.map(|d| d != ApprovalDecision::Deny),
+        },
+        false => Event::Question {
+            answered: a.resolved.is_some(),
+        },
+    };
+    match row {
+        Row::Live => Event::Text,
+        Row::Plan => Event::Plan,
+        Row::Worker(..) => Event::Worker { call: None },
+        Row::Thinking(i) => Event::Thought {
+            ms: (tl.thinking.get(i)).and_then(|t| between(t.started, t.ended)),
+        },
+        Row::Step(a) | Row::Item(a) => match &tl.items[a.ix] {
+            Item::Tool(t) => Event::Step {
+                call: &t.call_id,
+                did,
+                ok: t.ok,
+                exit: (t.ok == Some(false) && !did.icon.is_empty())
+                    .then(|| t.output.as_deref().and_then(exit_code))
+                    .flatten(),
+                ms: between(t.started_at, t.finished_at),
+            },
+            Item::Approval(a) => asked(a),
+            Item::Msg {
+                role: Role::Assistant,
+                ..
+            } => Event::Text,
+            _ => Event::Aside,
+        },
+        _ => Event::Aside,
+    }
+}
+
+/// `rows` as `detail` shows them, turn by turn, and what they then point at. A turn whose items
+/// `leads` somewhere ends with a row of those places.
+pub(crate) fn lay(
+    rows: Vec<TlRow>,
+    tl: &TimelineState,
+    detail: Detail,
+    working: bool,
+    turns: &[TurnInfo],
+    leads: impl Fn(Range<usize>) -> bool,
+) -> (Vec<TlRow>, Laid) {
+    let mut out = Vec::with_capacity(rows.len() + 8);
+    let mut laid = Laid::default();
+    let mut chunks = rows
+        .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
+        .peekable();
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        let muted = chunk[0].muted;
+        // One that began on an earlier page has no message here.
+        let (key, n, from) = match chunk[0].row {
+            Row::User(a, n) => (a.key, Some(n), a.ix + 1),
+            _ => (0, tl.users_before.checked_sub(1), 0),
+        };
+        let above = usize::from(matches!(chunk[0].row, Row::User(..) | Row::LoadEarlier));
+        out.extend_from_slice(&chunk[..above]);
+        let (ends, body): (Vec<_>, Vec<_>) =
+            (chunk[above..].iter().copied()).partition(|r| r.row == Row::Error);
+        let body = with_links(body, tl, from, muted, &leads);
+
+        let info = n.and_then(|n| turns.get(n));
+        let error = tl.turn_error.as_deref().filter(|_| last);
+        let error = error.or(info.and_then(|t| (t.ok == Some(false)).then_some(UNFINISHED)));
+        let events: Vec<Event> = body.iter().map(|r| event(r.row, tl, NO_WORDS)).collect();
+        let turn = Turn {
+            events: &events,
+            state: match last && working {
+                true => State::Working,
+                false => State::Over { error },
+            },
+            latest: last,
+            ms: info
+                .filter(|t| t.started_at > 0)
+                .and_then(|t| between(t.started_at, t.finished_at))
+                .filter(|ms| *ms >= 1000),
+        };
+        let mut layout = lay_out(&turn, detail, tl.turn_open.get(&key).copied());
+        // What a search went to shows, also where its turn is folded.
+        let sought = |i: usize| matches!(body[i].row, Row::Item(a) if tl.shown == Some(a.key));
+        let hides = |i: &bunshn_client::turn::Item| {
+            !i.stays && matches!(i.is, Is::Text { event, .. } if sought(event))
+        };
+        if !layout.open() && layout.items.iter().any(hides) {
+            layout = lay_out(&turn, detail, Some(true));
+        }
+
+        let open = layout.open();
+        if let Some(head) = layout.head {
+            let ix = laid.heads.len();
+            laid.heads.push(head);
+            let row = Row::Turn(At { ix, key }, open);
+            out.push(TlRow { row, muted });
+        }
+        // A turn that only "failed" has no more to say.
+        if layout.why.is_some_and(|why| why != "failed") {
+            let row = Row::Why;
+            out.push(TlRow { row, muted });
+        }
+        for item in layout.items.into_iter().filter(|i| open || i.stays) {
+            match item.is {
+                Is::Text { event, past } => {
+                    if let (true, Row::Item(a)) = (past, body[event].row) {
+                        laid.past.insert(a.key);
+                    }
+                    out.push(body[event]);
+                }
+                Is::Card { event, .. } => out.push(body[event]),
+                Is::Line(line) => {
+                    let muted = body[line.rows[0].event].muted;
+                    let steps: Vec<Row> = (line.rows.iter())
+                        .map(|r| match body[r.event].row {
+                            Row::Item(a) => Row::Step(a),
+                            row => row,
+                        })
+                        .collect();
+                    let key = step_key(steps[0]);
+                    // A step that ends later may come to stand first: any of them knows.
+                    let told = |r: &Row| tl.line_open.get(&step_key(*r)).copied();
+                    let open = steps.iter().find_map(told).unwrap_or(line.open);
+                    let ix = laid.lines.len();
+                    let row = Row::Line(At { ix, key }, steps.len(), open);
+                    out.push(TlRow { row, muted });
+                    if open {
+                        out.extend(steps.iter().map(|&row| TlRow { row, muted }));
+                    }
+                    laid.lines.push(steps);
+                }
+            }
+        }
+        out.extend(ends);
+    }
+    (out, laid)
+}
+
+/// The rows of one turn, whose items begin at `from`, with a row for the places it leads to: on
+/// the line of the changed files, which end the turn.
+fn with_links(
+    mut body: Vec<TlRow>,
+    tl: &TimelineState,
+    from: usize,
+    muted: bool,
+    leads: impl Fn(Range<usize>) -> bool,
+) -> Vec<TlRow> {
+    let after = tl.items.get(from..).unwrap_or_default();
+    let end = from + after.iter().position(Item::is_user).unwrap_or(after.len());
+    if from >= end || !leads(from..end) {
+        return body;
+    }
+    let at = |ix: usize| At {
+        ix,
+        key: tl.items[ix].key(),
+    };
+    let links = |changed| Row::Links(at(from), at(end - 1), changed);
+    // A handoff belongs to the message below.
+    let next = |a: At| matches!(tl.items[a.ix], Item::HandedOver { .. });
+    let tail = body.iter().position(|r| match r.row {
+        Row::Changed(_) => true,
+        Row::Item(a) => next(a),
+        _ => false,
+    });
+    match tail.map(|i| (i, body[i].row)) {
+        Some((i, Row::Changed(t))) => body[i].row = links(Some(t)),
+        found => {
+            let row = links(None);
+            let at = found.map_or(body.len(), |(i, _)| i);
+            body.insert(at, TlRow { row, muted });
+        }
+    }
+    body
+}
+
+/// How many lines were added and removed. What is zero is left out.
+fn counts(lines: Lines, pal: &Palette) -> impl IntoIterator<Item = Div> + use<> {
+    [
+        (lines.plus(), pal.success_fg),
+        (lines.minus(), pal.error_fg),
+    ]
+    .into_iter()
+    .filter(|(text, _)| !text.is_empty())
+    .map(|(text, color)| mono(text, theme::text::SM).flex_none().text_color(color))
+}
+
+fn chevron(open: bool, pal: &Palette) -> gpui_kit::component::Icon {
+    let name = match open {
+        true => "chevron-down",
+        false => "chevron-right",
+    };
+    glyph(name, theme::glyph::MD, pal.muted_fg)
+}
+
+/// The name of a step, cut short where there is no room: code as code.
+fn name(text: String, kind: Kind) -> Div {
+    let code = matches!(kind, Kind::Looked | Kind::Changed | Kind::Ran);
+    let name = match code {
+        true => mono(text, theme::text::SM),
+        false => div().child(text),
+    };
+    name.min_w_0().truncate()
+}
+
+impl BunshnApp {
+    /// The line over a turn. A click opens or folds the turn.
+    pub(crate) fn render_turn_head(&self, a: At, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(head) = self.tl_laid.heads.get(a.ix) else {
+            return div().into_any_element();
+        };
+        let open = head.open;
+        let line = div()
+            .id(("turn", a.key as usize))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(24.))
+            .text_size(px(theme::text::MD))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if head.bad { pal.error_fg } else { pal.muted_fg })
+            .when(head.bad, |d| {
+                d.child(glyph("circle-x", theme::glyph::MD, pal.error_fg))
+            })
+            .child(head.text.clone())
+            .when(head.folds, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.opacity(0.8))
+                    .child(chevron(open, &pal))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.tl.turn_open.insert(a.key, !open);
+                        app.tl.shown = None;
+                        cx.notify();
+                    }))
+            });
+        // A block around the line, so a click lands only on what it says.
+        div().flex().child(line).into_any_element()
+    }
+
+    /// What was done for the text above, in one line. A click opens or folds its steps.
+    pub(crate) fn render_step_line(&self, a: At, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let steps = self.tl_laid.lines.get(a.ix).map(Vec::as_slice);
+        let Some(line) = steps.and_then(|s| self.line_words(s)) else {
+            return div().into_any_element();
+        };
+        let color = if open { pal.foreground } else { pal.muted_fg };
+        let part = |p: Part| {
+            let (mark, color) = match p.bad {
+                true => (pal.error_fg, pal.error_fg),
+                false => (pal.muted_fg, color),
+            };
+            let more = (!p.more.is_empty()).then(|| format!(", {}", p.more));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                // What failed is the last to be cut short.
+                .flex_shrink(if p.bad { 0.001 } else { 1. })
+                .text_color(color)
+                .child(glyph(&p.icon, theme::glyph::MD, mark).flex_none())
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .child(name(p.name, p.kind))
+                        .children(more.map(|more| div().flex_none().child(more))),
+                )
+                .children(counts(p.lines, &pal))
+        };
+        let line = div()
+            .id(("line", a.key as usize))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .min_w_0()
+            .h(px(24.))
+            .text_size(px(theme::text::SM))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let steps = app.tl_laid.lines.get(a.ix).into_iter().flatten();
+                let keys: Vec<u64> = steps.map(|r| step_key(*r)).collect();
+                app.tl.line_open.extend(keys.iter().map(|k| (*k, !open)));
+                cx.notify();
+            }))
+            .children(line.parts.into_iter().map(part))
+            .child(chevron(open, &pal).flex_none().ml(px(-6.)));
+        div().flex().child(line).into_any_element()
+    }
+
+    /// One step or thought of an opened line.
+    pub(crate) fn render_step(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(step) = self
+            .line_words(&[row])
+            .and_then(|l| l.rows.into_iter().next())
+        else {
+            return div().into_any_element();
+        };
+        let (look, body) = match row {
+            Row::Thinking(i) => {
+                let thought = self.tl.thinking.get(i).filter(|t| t.open);
+                let text = thought.map(|t| {
+                    div()
+                        .pl(px(20.))
+                        .pb(px(4.))
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .whitespace_normal()
+                        .child(t.text.clone())
+                });
+                (None, text)
+            }
+            Row::Step(a) => match &self.tl.items[a.ix] {
+                Item::Tool(t) => {
+                    let mut look = self.step_look(t);
+                    let quoted = look.as_mut().filter(|_| t.expanded);
+                    let body = match quoted.and_then(|l| l.other.take()) {
+                        Some(quoted) => Some(self.render_quoted(a.ix, quoted, &pal, cx)),
+                        None => t.expanded.then(|| self.step_body(t, &pal).border_0()),
+                    };
+                    (look, body)
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        // A permission that no step came of has no more to it than its row.
+        let opens = match row {
+            Row::Step(a) => matches!(self.tl.items[a.ix], Item::Tool(_)),
+            _ => true,
+        };
+        let line = step_row(&step, look.as_ref(), &pal)
+            .id(("step", step_key(row) as usize))
+            .when(opens, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(pal.accent.opacity(0.4)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.toggle_step(row);
+                        cx.notify();
+                    }))
+            });
+        // The thin line on the left goes on from one row to the next.
+        div()
+            .ml(px(6.))
+            .pl(px(9.))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .child(line)
+            .children(body)
+            .into_any_element()
+    }
+
+    fn toggle_step(&mut self, row: Row) {
+        match row {
+            Row::Thinking(i) => {
+                if let Some(t) = self.tl.thinking.get_mut(i) {
+                    t.open = !t.open;
+                }
+            }
+            Row::Step(a) => {
+                if let Some(Item::Tool(t)) = self.tl.items.get_mut(a.ix) {
+                    t.expanded = !t.expanded;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The line of these steps and thoughts, all of which are over, with its words.
+    pub(crate) fn line_words(&self, steps: &[Row]) -> Option<Line> {
+        let root = self.thread_root();
+        let mut rows = Vec::with_capacity(steps.len());
+        for &row in steps {
+            rows.push(row);
+            if let Row::Step(a) = row
+                && self.tl.told(a.ix + 1)
+            {
+                let ix = a.ix + 1;
+                let key = self.tl.items[ix].key();
+                rows.push(Row::Step(At { ix, key }));
+            }
+        }
+        let said: Vec<Option<Described>> = (rows.iter())
+            .map(|row| match row {
+                Row::Step(a) => match &self.tl.items[a.ix] {
+                    Item::Tool(t) => Some(self.step_words(t, &root)),
+                    Item::Approval(a) => Some(describe(
+                        &a.tool_name,
+                        &a.summary,
+                        &a.input_json,
+                        &root,
+                        &|id| self.thread_label(id),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let events: Vec<Event> = (rows.iter().zip(&said))
+            .map(|(row, said)| event(*row, &self.tl, said.as_ref().map_or(NO_WORDS, Did::from)))
+            .collect();
+        let turn = Turn {
+            events: &events,
+            state: State::Over { error: None },
+            latest: false,
+            ms: None,
+        };
+        let items = lay_out(&turn, Detail::ShowAll, None).items;
+        items.into_iter().find_map(|i| match i.is {
+            Is::Line(line) => Some(line),
+            _ => None,
+        })
+    }
+}
+
+/// Icon and name on the left; on the right what is known of how it went.
+fn step_row(step: &Step, look: Option<&LookedUp>, pal: &Palette) -> Div {
+    let bad = step.how.bad();
+    let color = match (bad, step.kind) {
+        (true, _) => pal.error_fg,
+        (_, Kind::Thought) => pal.muted_fg,
+        _ => pal.foreground,
+    };
+    let quiet = if bad { pal.error_fg } else { pal.muted_fg };
+    let small = |text: &str| {
+        let text = (!text.is_empty()).then(|| text.to_owned());
+        text.map(|text| div().flex_none().child(text))
+    };
+    // What was looked up in threads is told in words, not as code.
+    let kind = look.map_or(step.kind, |_| Kind::Other);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .pl(px(4.))
+        .rounded(px(6.))
+        .text_size(px(theme::text::SM))
+        .text_color(quiet)
+        .child(glyph(&step.icon, theme::glyph::MD, quiet).flex_none())
+        .child(name(step.name.clone(), kind).text_color(color))
+        .when(!step.scope.is_empty(), |d| {
+            d.child(
+                mono(step.scope.clone(), theme::text::SM)
+                    .min_w_0()
+                    .truncate(),
+            )
+        })
+        .children(look.and_then(|l| small(&l.found)))
+        .when(look.is_some_and(|l| l.other.is_some()), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(7.))
+                    .rounded_full()
+                    .bg(pal.warning_fg.opacity(0.16))
+                    .text_color(pal.warning_fg)
+                    .text_size(px(theme::text::XS))
+                    .child("other thread"),
+            )
+        })
+        .child(div().flex_1())
+        .when(step.allowed, |d| {
+            d.child(
+                div()
+                    .id("allowed")
+                    .flex_none()
+                    .tooltip(crate::panel::tip("You allowed it".to_owned()))
+                    .child(glyph("shield-check", theme::glyph::MD, pal.muted_fg)),
+            )
+        })
+        .children(counts(step.lines, pal))
+        .children(small(&step.exit))
+        .children(small(&step.time))
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_client::turn::{How, Part, Row as Step};
+    use bunshn_protocol::{
+        ApprovalDecision, ApprovalId, Event, Role, ThreadId, ThreadStatus, TurnId,
+    };
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use crate::BunshnApp;
+    use crate::drawn;
+    use crate::timeline::Row;
+
+    fn here() -> ThreadId {
+        ThreadId("t1".into())
+    }
+
+    fn says(role: Role, text: &str) -> Event {
+        Event::MessageAppended {
+            thread_id: here(),
+            role,
+            text: text.into(),
+            message_id: None,
+        }
+    }
+
+    /// A step that begins, and its end with `ok` and what came back.
+    fn step(call: &str, name: &str, input: &str, end: Option<(bool, &str)>) -> Vec<Event> {
+        let mut out = vec![Event::ToolCallStarted {
+            thread_id: here(),
+            call_id: call.into(),
+            name: name.into(),
+            input_summary: String::new(),
+            input_json: input.into(),
+        }];
+        out.extend(end.map(|(ok, output)| Event::ToolCallFinished {
+            thread_id: here(),
+            call_id: call.into(),
+            ok,
+            output_excerpt: output.into(),
+        }));
+        out
+    }
+
+    fn asks(call: &str, command: &str, decision: ApprovalDecision) -> [Event; 2] {
+        let approval_id = ApprovalId(format!("ask-{call}"));
+        [
+            Event::ApprovalRequested {
+                thread_id: here(),
+                approval_id: approval_id.clone(),
+                tool_name: "Bash".into(),
+                input_summary: command.into(),
+                input_json: format!(r#"{{"command":"{command}"}}"#),
+                call_id: Some(call.into()),
+            },
+            Event::ApprovalResolved {
+                thread_id: here(),
+                approval_id,
+                decision,
+            },
+        ]
+    }
+
+    /// A chat with these events, whose turn goes on.
+    fn chat(
+        events: Vec<Event>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<BunshnApp>, &mut VisualTestContext) {
+        let (app, cx) = drawn::app(cx);
+        app.update(cx, |app, cx| {
+            app.projects = vec![drawn::project("p", "t1")];
+            app.threads = vec![drawn::working(1)];
+            app.selected = Some(here());
+            app.tl.apply(says(Role::User, "go"));
+            for e in events {
+                app.tl.apply(e);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    fn line(app: &BunshnApp) -> (Vec<Part>, Vec<Step>) {
+        let line = app.line_words(&app.tl_laid.lines[0]).expect("a line");
+        (line.parts, line.rows)
+    }
+
+    #[gpui_kit::test]
+    fn a_line_names_its_steps_and_what_failed(cx: &mut TestAppContext) {
+        let edit = r#"{"file_path":"/p/src/a.rs","old_string":"x","new_string":"y\nz"}"#;
+        let mut events = vec![says(Role::Assistant, "Now")];
+        events.extend(step("e", "Edit", edit, Some((true, ""))));
+        let test = r#"{"command":"cargo test"}"#;
+        let output = Some((false, "Process exited with code 101"));
+        events.extend(step("t", "Bash", test, output));
+        events.extend(step("no", "Bash", r#"{"command":"rm x"}"#, None));
+        events.extend(asks("no", "rm x", ApprovalDecision::Deny));
+        events.extend(step("yes", "Bash", r#"{"command":"make"}"#, None));
+        events.extend(asks("yes", "make", ApprovalDecision::AllowOnce));
+        events.extend(step("r", "Read", r#"{"file_path":"/p/b.rs"}"#, None));
+        let (app, cx) = chat(events, cx);
+        app.update(cx, |app, cx| {
+            let (parts, rows) = line(app);
+            let names: Vec<_> = parts.iter().map(|p| (p.name.as_str(), p.bad)).collect();
+            assert_eq!(names, [("a.rs", false), ("cargo test", true)]);
+            assert_eq!(parts[1].more, "1 more");
+            assert_eq!(parts[0].lines.plus(), "+2");
+            // Those that still run are not in it.
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|r| (r.name.as_str(), r.how, r.exit.as_str()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("src/a.rs", How::Done, ""),
+                    ("cargo test", How::Failed, "exit 101"),
+                    ("rm x", How::Denied, ""),
+                ]
+            );
+            let done = step("yes", "Bash", "", Some((true, ""))).remove(1);
+            app.tl.apply(done);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            let (_, rows) = line(app);
+            assert!(rows[3].allowed && rows[3].name == "make");
+        });
+    }
+
+    /// Whatever is chosen, the opened turn has every step, text and thought.
+    #[gpui_kit::test]
+    fn every_step_and_thought_is_in_the_opened_turn(cx: &mut TestAppContext) {
+        use crate::settings::ChatDetail;
+        let read = |call: &str| {
+            step(
+                call,
+                "Read",
+                r#"{"file_path":"/p/b.rs"}"#,
+                Some((true, "x")),
+            )
+        };
+        let mut events = vec![says(Role::Assistant, "one")];
+        events.extend(read("a"));
+        events.push(says(Role::Assistant, "two"));
+        events.extend(read("b"));
+        events.push(says(Role::Assistant, "done"));
+        let (app, cx) = chat(events, cx);
+        app.update(cx, |app, _| {
+            app.tl.reasoning("hm");
+            app.tl.thinking[0].at = 3;
+            app.tl.apply(Event::TurnCompleted {
+                thread_id: here(),
+                turn_id: TurnId("u".into()),
+                ok: true,
+                error: None,
+                usage: None,
+            });
+            app.threads[0].status = ThreadStatus::Idle;
+        });
+        for detail in ChatDetail::ALL {
+            app.update(cx, |app, cx| {
+                app.settings.chat_detail = detail;
+                app.tl.turn_open.insert(app.tl.items[0].key(), true);
+                let steps = [2, 4].map(|ix| app.tl.items[ix].key());
+                app.tl.line_open.extend(steps.map(|k| (k, true)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                let rows = app.tl_rows.iter().map(|r| r.row);
+                let mut its: Vec<usize> = rows
+                    .clone()
+                    .filter_map(|r| match r {
+                        Row::User(a, _) | Row::Item(a) | Row::Step(a) => Some(a.ix),
+                        _ => None,
+                    })
+                    .collect();
+                its.sort_unstable();
+                assert_eq!(its, [0, 1, 2, 3, 4, 5], "{detail:?}");
+                assert_eq!(rows.filter(|r| *r == Row::Thinking(0)).count(), 1);
+            });
+        }
+    }
+}

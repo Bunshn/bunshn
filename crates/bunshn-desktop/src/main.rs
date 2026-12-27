@@ -89,6 +89,7 @@ mod tools;
 #[cfg(windows)]
 mod tray;
 mod trust;
+mod turns;
 mod unsent;
 mod update;
 mod updater;
@@ -253,6 +254,7 @@ struct BunshnApp {
     tl_list: ListState,
     side_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
+    tl_laid: turns::Laid,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
@@ -756,6 +758,7 @@ impl BunshnApp {
                 list
             },
             tl_rows: Vec::new(),
+            tl_laid: Default::default(),
             asked: Default::default(),
         };
         // Tests have folders of their own.

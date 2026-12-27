@@ -706,11 +706,12 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, _, cx| app.read_reply(key, cx)))
     }
 
-    /// Whether the speaker button of a reply stays without the mouse over it.
-    pub(crate) fn speaker_stays(&self, key: u64) -> bool {
+    /// Whether the speaker button of a reply stays without the mouse over it. `lined`: a line of
+    /// what was done follows, so it is not the answer.
+    pub(crate) fn speaker_stays(&self, key: u64, lined: bool) -> bool {
         self.aloud.ask == Some(key)
             || self.aloud.reading.as_ref().is_some_and(|r| r.key == key)
-            || self.last_reply() == Some(key)
+            || !lined && self.last_reply() == Some(key)
     }
 
     /// The question before the download, under the reply that was to be read.

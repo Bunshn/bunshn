@@ -1386,6 +1386,21 @@ pub fn error_text(err: &str) -> String {
     }
 }
 
+/// The exit code that a command's output ends on in words: `Process exited with code 101`, `Exit code 1`.
+pub fn exit_code(output: &str) -> Option<i32> {
+    let l = output.to_ascii_lowercase();
+    for key in ["exit code ", "exited with code ", "exit status "] {
+        if let Some(p) = l.find(key) {
+            let tail = &l[p + key.len()..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 /// `Changed 3 files, ran 2 commands`: what a run of steps did, from the icon and target of each.
 pub fn run_summary(steps: &[(&str, &str)]) -> String {
     const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
@@ -2015,6 +2030,13 @@ mod tests {
             "Shall I push?"
         );
         assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn exit_codes_are_read_from_the_output() {
+        assert_eq!(exit_code("Process exited with code 101"), Some(101));
+        assert_eq!(exit_code("Exit code 1\nboom"), Some(1));
+        assert_eq!(exit_code("ok"), None);
     }
 
     #[test]
