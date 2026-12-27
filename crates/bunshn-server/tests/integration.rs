@@ -1033,6 +1033,32 @@ async fn tool_call_turn() {
     server.shutdown().await;
 }
 
+/// A tool of a server named `bunshn__x` reads like one that Bunshn shares, but nobody else asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_asks_about_a_tool_that_only_looks_like_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let asked = |rig: &Rig| rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+    rig.prompt("[asks mcp__bunshn__list_threads]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(asked(&rig), 0);
+    rig.prompt("[asks mcp__bunshn__x__y]").await;
+    let req = rig
+        .wait_event(|e| {
+            matches!(
+                e,
+                Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+            )
+        })
+        .await;
+    assert_eq!(asked(&rig), 1, "{req:?}");
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_idle_after_turn().await;
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_todo_write_updates_plan() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

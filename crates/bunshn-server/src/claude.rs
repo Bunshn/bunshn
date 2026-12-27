@@ -942,7 +942,8 @@ impl ClaudeAdapter {
             .get(&s.thread_id)
             .is_some_and(|t| t.always.contains(&always_key(&tool_name, &input)));
         // A question always waits for the user, even if its tool was once allowed for good.
-        let free = bunshn_client::words::own_tool(&tool_name).is_some_and(crate::mcp::is_free_tool);
+        let shared = lock(&self.0.store).shared_servers();
+        let free = crate::mcp::own_call(&tool_name, &shared).is_some_and(crate::mcp::is_free_tool);
         if (always || free) && tool_name != ASK_USER {
             s.send(allow_response(&request_id, &input));
             return;

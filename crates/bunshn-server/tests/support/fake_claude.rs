@@ -254,7 +254,26 @@ impl Fake {
     }
 
     fn approval(&mut self, name: &str) {
-        let lines = fixture(name);
+        self.approve(fixture(name));
+    }
+
+    /// `[asks TOOL]`: an approval of that tool.
+    fn asks(&mut self, prompt: &str) {
+        let (_, tool) = prompt.split_once("[asks ").unwrap();
+        let tool = tool.split(']').next().unwrap();
+        let mut lines = fixture("approval_allow");
+        for l in lines
+            .iter_mut()
+            .filter(|l| l.contains("\"control_request\""))
+        {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            v["request"]["tool_name"] = json!(tool);
+            *l = v.to_string();
+        }
+        self.approve(lines);
+    }
+
+    fn approve(&mut self, lines: Vec<String>) {
         let at = lines
             .iter()
             .position(|l| l.contains("\"control_request\""))
@@ -511,6 +530,7 @@ fn main() {
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
             t if t.contains("[todo]") => fake.emit(&fixture("todo_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if t.contains("[asks ") => fake.asks(t),
             t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
