@@ -375,7 +375,11 @@ impl State {
             }
             Part::Mode => {
                 let one = |(_, m): &(&str, _)| {
-                    pick(to_string(m), mode_name(s.provider, *m), *m == s.permission_mode)
+                    pick(
+                        to_string(m),
+                        mode_name(s.provider, *m),
+                        *m == s.permission_mode,
+                    )
                 };
                 MODES.iter().map(one).collect()
             }
