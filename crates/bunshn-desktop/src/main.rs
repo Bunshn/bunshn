@@ -1963,14 +1963,15 @@ impl BunshnApp {
         }
     }
 
-    /// For a dialog that nobody here asked for: it never takes the keyboard.
+    /// For a dialog that nobody here asked for: it never takes the keyboard. Only who writes keeps
+    /// it, as the next key would press a button that has it.
     pub(crate) fn open_quietly(
         &self,
         window: &mut Window,
         cx: &mut App,
         open: impl FnOnce(&mut Window, &mut App),
     ) {
-        let at = window.focused(cx);
+        let at = window.focused(cx).filter(|_| self.writes(window, cx));
         open(window, cx);
         window.focus(at.as_ref().unwrap_or(&self.focus), cx);
     }

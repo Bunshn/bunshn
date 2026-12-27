@@ -41,6 +41,19 @@ pub(crate) struct AskCard {
     pub foot: Div,
 }
 
+/// A button that answers a request. Tab reaches it behind an open dialog, and a key pressed then is
+/// meant for that.
+fn answers(
+    cx: &mut Context<BunshnApp>,
+    f: impl Fn(&mut BunshnApp, &mut Context<BunshnApp>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |app, ev: &ClickEvent, window, cx| {
+        if !(matches!(ev, ClickEvent::Keyboard(_)) && window.has_active_dialog(cx)) {
+            f(app, cx);
+        }
+    })
+}
+
 pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
 }
@@ -915,7 +928,7 @@ impl BunshnApp {
                         d.child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg))
                     }),
             )
-            .on_click(cx.listener(move |app, _, _, cx| app.allow(id.clone(), cx)));
+            .on_click(answers(cx, move |app, cx| app.allow(id.clone(), cx)));
         // Claude's rule is kept in server memory, Codex's per session. OpenCode and Grok say
         // what theirs covers, and the card shows it.
         let until = match own_tool(&a.tool_name) {
@@ -932,7 +945,7 @@ impl BunshnApp {
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
                 b.tooltip(until)
             })
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(answers(cx, move |app, cx| {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));
         let deny = Button::new("deny")
@@ -946,7 +959,7 @@ impl BunshnApp {
                     .child("Deny")
                     .when(keys, |d| d.child(chip("Esc", pal.accent, pal.muted_fg))),
             )
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(answers(cx, move |app, cx| {
                 app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
             }));
         AskCard {
@@ -1196,9 +1209,9 @@ impl BunshnApp {
                         .primary()
                         .label("Submit")
                         .disabled(!live)
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.submit_question(id.clone(), cx)),
-                        ),
+                        .on_click(answers(cx, move |app, cx| {
+                            app.submit_question(id.clone(), cx)
+                        })),
                 )
                 .child(div().flex_1())
                 .child(
@@ -1206,7 +1219,7 @@ impl BunshnApp {
                         .ghost()
                         .label("Decline")
                         .disabled(!live)
-                        .on_click(cx.listener(move |app, _, _, cx| {
+                        .on_click(answers(cx, move |app, cx| {
                             app.answer(id2.clone(), ApprovalDecision::Deny, None, cx)
                         })),
                 ),

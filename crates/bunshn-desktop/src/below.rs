@@ -865,7 +865,7 @@ mod tests {
     impl Rig {
         /// t1 is the main thread, t2 is below it, t3 below t2; t4 is below t1. t3 and t4 ask.
         fn new(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
-            let (app, cx) = drawn::app(cx);
+            let (app, cx) = drawn::main_window(cx);
             cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(900.)));
             let (cmds, sent) = async_channel::unbounded();
             let rig = Rig {
@@ -1195,6 +1195,43 @@ mod tests {
             rig.serve(cx).pop()
         });
         rig.held.extend([sent.expect("a press answers it now")]);
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn enter_beside_a_dialog_sends_no_words(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.show_first(&id(1), cx));
+        rig.serve(cx);
+        rig.rests(1, cx);
+        rig.draw(cx);
+        for beside in [true, false] {
+            rig.app.update_in(cx, |app, window, cx| {
+                let say = app.below.open.as_ref().unwrap().say.clone().unwrap();
+                say.update(cx, |i, cx| {
+                    i.set_value("use yarn", window, cx);
+                    i.focus(window, cx);
+                });
+            });
+            rig.draw(cx);
+            rig.app.update_in(cx, |app, window, cx| {
+                if beside {
+                    app.open_beside(window, cx, |window, cx| {
+                        window.open_alert_dialog(cx, |alert, _, _| alert.title("Start?").confirm())
+                    });
+                }
+            });
+            rig.draw(cx);
+            assert_eq!(cx.update(|window, cx| window.has_active_dialog(cx)), beside);
+            cx.simulate_keystrokes("enter");
+            let answers = rig.serve(cx);
+            assert_eq!(answers.is_empty(), beside);
+            rig.held.extend(answers);
+            cx.update(|window, cx| window.close_all_dialogs(cx));
+            cx.run_until_parked();
+        }
         rig.end(cx);
     }
 

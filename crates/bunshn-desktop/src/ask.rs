@@ -174,6 +174,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bunshn_protocol::{ApprovalId, Request};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 
     use super::{note, seen};
     use crate::timeline::ApprovalItem;
@@ -368,17 +369,106 @@ mod tests {
         assert!(!seen(back, 2, at(6200)) && seen(back, 2, at(6800)));
     }
 
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// The main window with a request for this tool in view, and what goes to the server.
+    fn waiting<'a>(
+        (tool, json): (&str, &str),
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<crate::BunshnApp>,
+        async_channel::Receiver<crate::net::Cmd>,
+        &'a mut VisualTestContext,
+    ) {
+        use crate::{drawn, timeline::Item};
+        let (app, cx) = drawn::main_window(cx);
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.threads[0].status = bunshn_protocol::ThreadStatus::NeedsYou;
+            app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
+            app.tl.items.push(Item::Approval(ApprovalItem::new(
+                ApprovalId("a".into()),
+                None,
+                tool.into(),
+                String::new(),
+                json.into(),
+            )));
+            app.ensure_question_inputs(window, cx);
+            app.sync_timeline(false);
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        (app, asked, cx)
+    }
+
+    /// From the message box, Tab still reaches the buttons of the card behind a dialog.
+    #[gpui_kit::test]
+    fn the_cards_buttons_take_no_key_beside_a_dialog(cx: &mut TestAppContext) {
+        use bunshn_protocol::ApprovalDecision::{AllowAlways, AllowOnce, Deny};
+        use gpui_kit::{KeyUpEvent, Keystroke, component::WindowExt as _};
+        for beside in [false, true] {
+            let mut answers = Vec::new();
+            for back in 1..=4 {
+                let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+                app.update_in(cx, |app, window, cx| {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                });
+                draw(cx);
+                app.update_in(cx, |app, window, cx| {
+                    if beside {
+                        app.open_beside(window, cx, |window, cx| {
+                            window.open_alert_dialog(cx, |alert, _, _| {
+                                alert.title("Start?").confirm()
+                            })
+                        });
+                    }
+                });
+                draw(cx);
+                for _ in 0..back {
+                    cx.update(|window, cx| window.focus_prev(cx));
+                    draw(cx);
+                }
+                assert_eq!(cx.update(|window, cx| window.has_active_dialog(cx)), beside);
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                });
+                cx.run_until_parked();
+                while let Ok(cmd) = asked.try_recv() {
+                    if let Request::AnswerApproval { decision, .. } = &cmd.req {
+                        answers.push(*decision);
+                    }
+                    std::mem::forget(cmd.reply);
+                }
+            }
+            match beside {
+                true => assert_eq!(answers, []),
+                false => {
+                    for d in [AllowOnce, AllowAlways, Deny] {
+                        assert!(answers.contains(&d), "{d:?} of {answers:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The keyboard stays in the text box while a dialog opens beside it: the next key may be meant
     /// for that one.
     #[gpui_kit::test]
     fn a_key_beside_a_dialog_answers_nothing(cx: &mut gpui_kit::TestAppContext) {
-        use crate::{drawn, timeline::Item};
+        use crate::timeline::Item;
+        use gpui_kit::Focusable as _;
         use gpui_kit::component::WindowExt as _;
-        use gpui_kit::{Focusable as _, VisualTestContext, px, size};
-        let draw = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-        };
         let mut answered = Vec::new();
         // The key, what is typed before it, in the card's own field or not, beside a dialog or not.
         let cases = [
@@ -391,30 +481,13 @@ mod tests {
             ("enter", "s3cret", true, false),
         ];
         for case @ (key, typed, own, beside) in cases {
-            let (app, cx) = drawn::main_window(cx);
-            cx.simulate_resize(size(px(1400.), px(900.)));
-            let (cmds, asked) = async_channel::unbounded();
-            app.update_in(cx, |app, window, cx| {
-                let env = app.envs[0].cfg.id.clone();
-                app.envs[0].cmds = cmds;
-                app.envs[0].status = crate::net::Status::Connected;
-                app.put_project(env, drawn::project("p", "t1"));
-                app.threads = vec![drawn::working(1)];
-                app.threads[0].status = bunshn_protocol::ThreadStatus::NeedsYou;
-                app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
-                app.tl.items.push(Item::Approval(ApprovalItem::new(
-                    ApprovalId("a".into()),
-                    None,
-                    "bunshn__add_mcp_server".into(),
-                    String::new(),
-                    r#"{"name":"x","source":"npx x","keys":["API_KEY"]}"#.into(),
-                )));
-                app.ensure_question_inputs(window, cx);
-                app.sync_timeline(false);
-                cx.notify();
-            });
-            draw(cx);
-            draw(cx);
+            let (app, asked, cx) = waiting(
+                (
+                    "bunshn__add_mcp_server",
+                    r#"{"name":"x","source":"npx x","keys":["API_KEY"]}"#,
+                ),
+                cx,
+            );
             app.update_in(cx, |app, window, cx| {
                 let field = match app.tl.items.last() {
                     Some(Item::Approval(a)) => a.keys[0].1.clone(),

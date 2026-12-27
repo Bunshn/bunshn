@@ -471,7 +471,8 @@ mod tests {
         assert_eq!(log.unwrap(), "could not update: no answer: error 403\n");
     }
 
-    /// Another device asked: whatever has the keyboard here keeps it, also if it is no text box.
+    /// Another device asked: whatever has the keyboard here keeps it, but a button does not: Enter
+    /// would press it behind the question.
     #[gpui_kit::test]
     fn a_remote_question_takes_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::WindowExt as _;
@@ -490,5 +491,11 @@ mod tests {
             });
             cx.run_until_parked();
         }
+        let button = cx.update(|_, cx| cx.focus_handle());
+        app.update_in(cx, |app, window, cx| {
+            window.focus(&button, cx);
+            app.ask_restart(false, window, cx);
+            assert!(app.focus.is_focused(window));
+        });
     }
 }
