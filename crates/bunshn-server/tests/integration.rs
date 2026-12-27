@@ -14566,6 +14566,84 @@ async fn the_pace_of_a_limit() {
     server.shutdown().await;
 }
 
+/// A limit's past readings come back for its curve, without those of the time before its reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn how_a_limit_filled_up() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.timeouts.limits_again = Duration::ZERO;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    std::fs::create_dir_all(data.join("polish")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    for (percent, resets_in) in [(90, 1), (10, 200), (25, 200), (40, 200)] {
+        let resets = chrono::DateTime::from_timestamp_millis(now + resets_in * 60_000).unwrap();
+        let u = serde_json::json!({"subscription_type": "max", "rate_limits_available": true,
+            "rate_limits": {"five_hour": {"utilization": percent,
+                "resets_at": resets.to_rfc3339()}}});
+        std::fs::write(data.join("polish/usage.json"), u.to_string()).unwrap();
+        plan_limits(&mut rig, Provider::ClaudeCode, true).await;
+    }
+    let mut ask = async |provider, name: &str, resets_at| {
+        let name = name.to_owned();
+        let ask = Request::LimitHistory {
+            provider,
+            name,
+            resets_at,
+        };
+        let Response::LimitHistory(v) = rig.call(ask).await else {
+            panic!("expected a history")
+        };
+        assert!(v.is_sorted_by_key(|r| r.at) && v.iter().all(|r| r.at >= now));
+        v.iter().map(|r| r.used).collect::<Vec<_>>()
+    };
+    // The harness gives the same reset with some seconds of difference.
+    let resets = Some(now + 200 * 60_000 + 20_000);
+    let claude = Provider::ClaudeCode;
+    assert_eq!(ask(claude, "5h", resets).await, [100, 250, 400]);
+    assert!(ask(claude, "7d", resets).await.is_empty());
+    assert!(ask(claude, "5h", None).await.is_empty());
+    assert!(ask(Provider::Codex, "5h", resets).await.is_empty());
+    server.shutdown().await;
+}
+
+/// Two machines name the same account alike, and nothing of the account itself is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_is_known_by_its_hash() {
+    let mut said = Vec::new();
+    for _ in 0..2 {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+        config.timeouts.limits_again = Duration::ZERO;
+        let server = Server::start(config).await.unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        rig.turn("[text]").await;
+        // Claude does not say whose it is while it works, so a new one is asked once.
+        let l = plan_limits(&mut rig, Provider::ClaudeCode, false).await;
+        assert_eq!(l.account, None);
+        let account = async |rig: &mut Rig, p| plan_limits(rig, p, true).await.account;
+        let claude = account(&mut rig, Provider::ClaudeCode).await.unwrap();
+        let asked = || {
+            let log = std::fs::read_to_string(data.join("polish/fake-usage.log"));
+            log.unwrap().lines().count()
+        };
+        assert_eq!(asked(), 1);
+        assert_eq!(
+            account(&mut rig, Provider::ClaudeCode).await.as_ref(),
+            Some(&claude)
+        );
+        assert_eq!(asked(), 1, "the running one was enough");
+        let codex = account(&mut rig, Provider::Codex).await.unwrap();
+        for hash in [&claude, &codex] {
+            assert!(hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert_ne!(claude, codex);
+        said.push((claude, codex));
+        server.shutdown().await;
+    }
+    assert_eq!(said[0], said[1]);
+}
+
 /// What Bunshn sends after a usage limit.
 const GO_ON: &str = "[Bunshn] Continue where you left off.";
 

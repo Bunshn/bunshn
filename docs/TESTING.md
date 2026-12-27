@@ -177,6 +177,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Settings › Notifications on new data: everything but **A turn is finished** and **Sound** is on. With an old `desktop.json`, All, Needs you only and Off carry over.
 - [ ] Close or minimise the window, start a turn that needs an approval: a notification says **Needs you**, the thread and what it wants to run, and the taskbar button flashes (Windows, X11). A click opens the window on that thread, in the chat view (also from Overview).
 - [ ] A finished or failed turn on a top-level thread notifies as its switch says; sub-threads do not. Several events within 5 s give one notification with a count.
+- [ ] **All accounts** in the Usage card opens the Overview's **Limits**: each harness with its bars; selecting one shows its curve and threads.
 - [ ] A limit that stops a thread gives **Limit reached** only, not a failed turn as well; **Goes on again** when the server resumes it.
 - [ ] With the window focused, the open thread stays silent and others notify; with **Never**, nothing appears.
 

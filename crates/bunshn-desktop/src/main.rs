@@ -35,6 +35,7 @@ mod image_gallery;
 mod keymap;
 mod keys;
 mod layout;
+mod limitlens;
 mod limits;
 mod limitstop;
 mod linked_image;
