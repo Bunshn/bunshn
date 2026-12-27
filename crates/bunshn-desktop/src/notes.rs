@@ -1,7 +1,7 @@
 //! The card in a chat that says what an agent did with a note (`bunshn_protocol::NoteCard`), and
 //! the dialog in which the user changes it.
 
-use bunshn_client::notes::{checked, line};
+use bunshn_client::notes::{answers, checked, line};
 use bunshn_protocol::{CardState, NoteAct, NoteCard, NoteScope, NoteWaits, Request, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -43,6 +43,7 @@ impl BunshnApp {
             ),
             None => (None, self.current_env()),
         };
+        let agent = thread.map(|t| t.provider);
         let (live, env) = (env.connected(), env.cfg.id.clone());
         let project = project.unwrap_or_else(|| "this project".into());
         let waits = c.state == CardState::Waiting;
@@ -70,16 +71,13 @@ impl BunshnApp {
                     app.edit_note(env.clone(), Draft::of(&card), window, cx);
                 }))
         });
+        let (yes, no) = answers(c.act);
         let acts = match (open, waits, c.act) {
             (false, ..) => Vec::new(),
-            (_, true, NoteAct::Deleted) => vec![
-                answer("keep", "Delete", true, cx).primary(),
-                answer("no", "Leave it", false, cx),
-            ],
-            (_, true, _) => [answer("keep", "Keep", true, cx).primary()]
+            (_, true, _) => [answer("keep", yes, true, cx).primary()]
                 .into_iter()
                 .chain(edit)
-                .chain([answer("no", "Discard", false, cx)])
+                .chain([answer("no", no, false, cx)])
                 .collect(),
             _ => edit
                 .into_iter()
@@ -133,7 +131,7 @@ impl BunshnApp {
                         div()
                             .text_size(px(text::SM))
                             .text_color(pal.muted_fg)
-                            .child(line(c, &project)),
+                            .child(line(c, &project, agent)),
                     )
                     .children(below.map(|r| r.mt(px(8.)))),
             )
@@ -174,6 +172,8 @@ pub(crate) struct Draft {
     pub text: String,
     files: Vec<String>,
     base: u64,
+    /// It is made of a page that text from the web can be on.
+    pub web: bool,
 }
 
 impl Draft {
@@ -185,6 +185,7 @@ impl Draft {
             text: String::new(),
             files: Vec::new(),
             base: 0,
+            web: false,
         }
     }
 
@@ -196,6 +197,7 @@ impl Draft {
             text: c.text.clone(),
             files: c.files.clone(),
             base: c.version,
+            web: false,
         }
     }
 }
@@ -288,6 +290,18 @@ impl Render for NoteEditor {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .when(self.draft.web, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "note-web".into())
+                        .text_size(px(text::SM))
+                        .text_color(pal.warning_fg)
+                        .child(
+                            "Text from the web can be on this page. Agents use the note as soon \
+                             as you save it.",
+                        ),
+                )
+            })
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.text))
             .children(files(&self.draft.files, pal.muted_fg))

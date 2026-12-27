@@ -570,10 +570,15 @@ impl State {
             Row::Memo(id) => {
                 let open = self.open.as_ref().and_then(|to| self.project_of(to));
                 let project = self.projects.iter().find(|p| Some(&p.id) == open);
+                let agent = match &self.open {
+                    Some(MessageTo::Thread(id)) => self.thread(id).map(|t| t.provider),
+                    _ => None,
+                };
                 Item::Memo {
                     memo: self.memo(
                         log.memos.iter().find(|c| c.id == *id)?,
                         project.map_or("", |p| &p.name),
+                        agent,
                     ),
                 }
             }

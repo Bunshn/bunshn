@@ -290,6 +290,7 @@ mod tests {
                 version: 1,
                 by: None,
                 mark: 0,
+                web: false,
             };
             let mut last = server.clone();
             let mut devices = [(); 2].map(|()| Device {

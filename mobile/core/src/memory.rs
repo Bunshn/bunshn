@@ -4,7 +4,7 @@
 use bunshn_client::notes::{self, Sorted};
 use bunshn_protocol::{
     CardState, NoteAct, NoteCard, NoteScope, NoteState, ORCHESTRATOR_PROJECT, ProjectId,
-    ProtoError, Request, Response,
+    ProtoError, Provider, Request, Response,
 };
 
 use crate::model::State;
@@ -70,18 +70,21 @@ pub struct NoteList {
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct NoteInfo {
     pub id: i64,
-    /// The title in use.
+    /// The title in use. A list shows that of `draft`: it is what waits.
     pub title: String,
     /// "Codex, used 3 times", or why it is to be checked.
     pub line: String,
     /// What is in the fields: what an agent wants it to be, if it wants a change.
     pub draft: Draft,
-    /// The text in use, while an agent wants another one.
+    /// The text in use, while an agent wants another one, and its files.
     pub now: Option<String>,
+    pub now_files: Vec<String>,
     /// Those of its files that are gone.
     pub missing: Vec<String>,
-    /// The card to answer with `Core::keep_note`.
+    /// The card to answer with `Core::keep_note`, and what the buttons for it say.
     pub card: Option<i64>,
+    pub yes: String,
+    pub no: String,
     pub pinned: bool,
     pub deleted: bool,
     /// "Codex".
@@ -118,13 +121,12 @@ fn scope_of(project: Option<String>) -> NoteScope {
 
 impl State {
     /// The card about a note. `project`: the name of the chat's.
-    pub fn memo(&self, c: &NoteCard, project: &str) -> Memo {
+    pub fn memo(&self, c: &NoteCard, project: &str, agent: Option<Provider>) -> Memo {
         let waits = c.state == CardState::Waiting;
         let over = !waits && c.state != CardState::Applied;
         let (yes, no) = match (waits, c.act) {
             _ if over => ("", ""),
-            (true, NoteAct::Deleted) => ("Delete", "Leave it"),
-            (true, _) => ("Keep", "Discard"),
+            (true, act) => notes::answers(act),
             (false, _) => ("", "Undo"),
         };
         let draft = Draft {
@@ -148,6 +150,7 @@ impl State {
                 } else {
                     project
                 },
+                agent,
             ),
             waits,
             over,
@@ -169,6 +172,7 @@ impl State {
             let all = [Some(by.to_owned()), pinned, used];
             all.into_iter().flatten().collect::<Vec<_>>().join(", ")
         };
+        let (yes, no) = n.waits.as_ref().map_or(("", ""), |c| notes::answers(c.act));
         let change = n.waits.as_ref().filter(|c| c.act == NoteAct::Changed);
         let thread = n.by.as_ref().and_then(|id| self.thread(id));
         let older = n.older.iter().map(|o| OlderNote {
@@ -186,16 +190,19 @@ impl State {
             title: n.title.clone(),
             line,
             now: change.map(|_| n.text.clone()),
+            now_files: change.map_or_else(Vec::new, |_| n.files.clone()),
             draft: Draft {
                 id: Some(n.id),
                 project: project_of(&n.scope),
                 title,
                 text,
-                files: change.map_or(&n.files, |c| &c.files).clone(),
+                files: notes::files(n).to_vec(),
                 base: n.version,
             },
             missing: n.missing.clone(),
             card: n.waits.as_ref().map(|c| c.id),
+            yes: yes.to_owned(),
+            no: no.to_owned(),
             pinned: n.pinned,
             deleted,
             by: by.to_owned(),
@@ -301,7 +308,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Event, MessageTo, Note, NoteVersion, NoteWaits, Provider, Role};
+    use bunshn_protocol::{Event, MessageTo, Note, NoteVersion, NoteWaits, Role};
 
     use super::*;
     use crate::chat::Item;
@@ -416,8 +423,16 @@ mod tests {
         let info = s.note_info(&n);
         assert_eq!((&*info.title, &*info.draft.title), ("Title", "New title"));
         assert_eq!((info.card, info.now.as_deref()), (Some(5), Some("Text")));
+        assert_eq!(
+            (&info.draft.files[..], &info.now_files[..]),
+            (&["api.rs".to_owned()][..], &["a.rs".to_owned()][..])
+        );
+        assert_eq!((&*info.yes, &*info.no), ("Keep", "Discard"));
         assert_eq!(info.thread_id.as_deref(), Some("t"));
         assert_eq!(info.older[0].by, "An agent");
+        n.waits = Some(card(5, NoteAct::Deleted, CardState::Waiting));
+        let info = s.note_info(&n);
+        assert_eq!((&*info.yes, &*info.no), ("Delete", "Leave it"));
         n.waits = None;
         let info = s.note_info(&n);
         assert_eq!(info.line, "Codex, pinned, used 3 times");

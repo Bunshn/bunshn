@@ -592,6 +592,15 @@ impl ClaudeAdapter {
             .is_some_and(|s| !s.state().background.is_empty())
     }
 
+    /// Whether something that Claude started still runs in the background, also what it left.
+    fn works_on(&self, thread_id: &ThreadId, s: &Session) -> bool {
+        if !s.state().background.is_empty() {
+            return true;
+        }
+        let first = lock(&self.0.store).first_tool(thread_id, s.tree.since);
+        first.is_some_and(|at| s.tree.left_running(at, true))
+    }
+
     /// Whether Claude is at work or has something in the background that it replies to later.
     pub fn busy(&self, thread_id: &ThreadId) -> bool {
         lock(&self.0.threads)
@@ -1342,7 +1351,8 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.effort == ctx.thread.effort
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders()
-                    && s.memory == memory
+                    // A new process would end what runs in the background: the switch can wait.
+                    && (s.memory == memory || self.works_on(&thread_id, &s))
                     && s.cwd == ctx.cwd =>
             {
                 begin(&s, &ctx, turn_id, text);

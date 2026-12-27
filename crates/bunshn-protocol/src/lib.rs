@@ -802,6 +802,8 @@ pub struct ScratchPage {
     /// `SetScratch::mark` of the last save by the user that was taken, also when agents changed
     /// the page since. A client whose answer got lost sees from it that its save arrived.
     pub mark: u64,
+    /// Text from the web can be on it.
+    pub web: bool,
 }
 
 /// Longest text of a `ScratchPage`, in bytes, and how many a scratchpad has at most: all of them

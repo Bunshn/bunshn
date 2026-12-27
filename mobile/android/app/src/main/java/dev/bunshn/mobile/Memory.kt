@@ -158,6 +158,7 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("Use memory in ${project.name}")
+                            Small("Claude\u2019s own memory is off in Bunshn while this is on.")
                             if (!all.on) Small("Memory is off on your computer")
                         }
                         Switch(all.projectOn, null)
@@ -212,7 +213,7 @@ private fun LazyListScope.notes(
     itemsIndexed(list, { _, note -> note.id }) { at, note ->
         Bordered(at == 0, at == list.lastIndex) {
             Column(Modifier.fillMaxWidth().clickable { onOpen(note.id) }.padding(horizontal = ROW, vertical = 9.dp)) {
-                Text(note.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(note.draft.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Small(note.line)
             }
         }
@@ -284,6 +285,7 @@ private fun NotePage(
                 Text("As it is now", fontWeight = FontWeight.Medium)
                 Small(its.title)
                 Small(it)
+                if (its.nowFiles.isNotEmpty()) Small("Files: ${its.nowFiles.joinToString()}")
             }
             if (its != null) {
                 Fact("Written by") { Text("${its.by}, ${day(its.changedAt)}") }
@@ -322,8 +324,8 @@ private fun NotePage(
                     its?.deleted == true -> Primary("Restore", can) { act(true) { app.core.restoreNote(its.id, null) } }
                     changed || its == null -> Primary("Save", can && changed, save)
                     card != null -> {
-                        Primary("Keep", can) { act(true) { app.core.keepNote(card, true) } }
-                        Secondary("Discard", can) { act(true) { app.core.keepNote(card, false) } }
+                        Primary(its.yes, can) { act(true) { app.core.keepNote(card, true) } }
+                        Secondary(its.no, can) { act(true) { app.core.keepNote(card, false) } }
                     }
 
                     else -> {

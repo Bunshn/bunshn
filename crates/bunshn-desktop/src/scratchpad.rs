@@ -168,9 +168,10 @@ impl BunshnApp {
             && self.settings.panel_tab == PanelTab::Scratch
     }
 
-    /// The text of the page on show.
-    pub(crate) fn shown_scratch(&self) -> Option<SharedString> {
-        Some(self.pad()?.sheet()?.now.clone())
+    /// The text of the page on show, and whether some of it can be from the web.
+    pub(crate) fn shown_scratch(&self) -> Option<(SharedString, bool)> {
+        let sheet = self.pad()?.sheet()?;
+        Some((sheet.now.clone(), sheet.page.kept().web))
     }
 
     /// The title of a page of the open thread's scratchpad, while it is there.
@@ -921,6 +922,7 @@ mod tests {
                 version: 1,
                 by: None,
                 mark: 0,
+                web: false,
             };
             app.update_in(cx, |app, window, cx| {
                 app.envs[0].cmds = cmds;
@@ -970,6 +972,7 @@ mod tests {
                             version: 1,
                             by: None,
                             mark: 0,
+                            web: false,
                         };
                         self.pages.push(page.clone());
                         vec![page]
@@ -999,6 +1002,7 @@ mod tests {
                 version,
                 by,
                 mark: 0,
+                web: false,
             };
             self.pages.retain(|p| p.id != id);
             self.pages.push(page.clone());

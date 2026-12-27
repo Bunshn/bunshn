@@ -7,8 +7,8 @@
 use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Response, Role, STEERED, Thread,
-    ThreadId, ThreadOrigin, split_attachments,
+    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Provider, Response, Role, STEERED,
+    Thread, ThreadId, ThreadOrigin, split_attachments,
 };
 use serde_json::Value;
 
@@ -76,7 +76,9 @@ fn count(n: usize, what: &str) -> String {
 
 /// Whether text from the web can be in `t`: its agent, or one below it that reports to it, read
 /// the web or a thread that had, or used a tool that is not its harness's own, or one that had sent
-/// it a prompt ([`Store::pass_web`]). A fork has what it was forked from.
+/// it a prompt ([`Store::pass_web`]). A fork has what it was forked from. Grok may search the web on
+/// its servers without a tool call that says so, so all its threads count, until a search of its own
+/// has been recorded; [`Store::begin_turn`] marks them for when another harness goes on.
 pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     let mut look = vec![t];
     let mut seen = HashSet::new();
@@ -84,7 +86,7 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
         if !seen.insert(&t.id) {
             continue;
         }
-        if store.called_web(&t.id) {
+        if t.provider == Provider::Grok || store.called_web(&t.id) {
             return true;
         }
         let forked = matches!(
@@ -103,25 +105,28 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     false
 }
 
-/// The tools and kinds of tools of the four harnesses that stay on this computer, in lower case
-/// and without `_` and `-`.
+/// The tools and kinds of tools of the four harnesses that stay on this computer, letter for letter:
+/// the tool `read` of a server `todo` is `todo_read` in OpenCode, whose own is `todoread`.
 #[rustfmt::skip]
 const LOCAL: &[&str] = &[
-    // Files.
-    "read", "readfile", "write", "edit", "multiedit", "searchreplace", "patch", "applypatch",
-    "notebookedit", "notebookread", "delete", "move", "view", "glob", "grep", "ls", "list",
-    "listdir", "lsp",
-    // Commands. `execute` is also OpenCode's code: see `reaches_out`.
-    "bash", "powershell", "shell", "runterminalcommand", "command", "execute", "bashoutput",
-    "killshell", "killbash", "monitor",
-    // Agents of its own, which are looked at by themselves, and what it keeps for itself.
-    "agent", "task", "subagent", "taskcreate", "taskget", "tasklist", "taskupdate", "taskoutput",
-    "taskstop", "sendmessage", "todowrite", "todoread", "think", "skill", "slashcommand",
-    "toolsearch", "croncreate", "crondelete", "cronlist", "schedulewakeup", "enterworktree",
-    "exitworktree",
-    // The user.
-    "askuserquestion", "question", "enterplanmode", "exitplanmode", "exitplan", "planenter",
-    "planexit", "switchmode",
+    // Claude Code.
+    "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS",
+    "LSP", "Bash", "PowerShell", "BashOutput", "KillShell", "KillBash", "Monitor", "Agent", "Task",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "SendMessage",
+    "TodoWrite", "TodoRead", "Skill", "SlashCommand", "ToolSearch", "CronCreate", "CronDelete",
+    "CronList", "ScheduleWakeup", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
+    "EnterPlanMode", "ExitPlanMode",
+    // Codex, as `codex.rs` names them.
+    "shell", "patch", "view",
+    // OpenCode. `execute` is also its code: see `reaches_out`.
+    "read", "write", "edit", "multiedit", "apply_patch", "glob", "grep", "list", "ls", "lsp",
+    "bash", "execute", "task", "subagent", "todowrite", "todoread", "skill", "question",
+    "plan_enter", "plan_exit",
+    // Grok.
+    "read_file", "search_replace", "list_dir", "run_terminal_command", "todo_write", "exit_plan",
+    "exit_plan_mode",
+    // Kinds of ACP.
+    "delete", "move", "think", "switch_mode",
 ];
 
 /// Whether a tool, as its harness calls it, can bring in text from outside: the web, or an MCP
@@ -131,16 +136,17 @@ pub(crate) fn is_web(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
         return own.contains("__");
     }
-    let plain = name.to_ascii_lowercase().replace(['_', '-'], "");
-    !LOCAL.contains(&plain.as_str())
+    !LOCAL.contains(&name)
 }
 
-/// Whether `execute` with this input is OpenCode's code that calls more than Bunshn's tools. Grok
-/// has a tool of that name for commands.
+/// Whether `execute` with this input is OpenCode's code that calls more than Bunshn's tools, or the
+/// web itself. Grok has a tool of that name for commands.
 fn reaches_out(input_json: &str) -> bool {
     match serde_json::from_str::<Value>(input_json) {
         Ok(v) => v["code"].as_str().is_some_and(|code| {
-            code.matches("tools").count() != code.matches("tools.bunshn.").count()
+            let lower = code.to_ascii_lowercase();
+            ["fetch", "http"].iter().any(|w| lower.contains(w))
+                || code.matches("tools").count() != code.matches("tools.bunshn.").count()
         }),
         // Cut at its end.
         Err(_) => input_json.contains("\"code\":"),
@@ -890,6 +896,10 @@ mod tests {
             ("TodoWrite", false),
             ("search_replace", false),
             ("exit_plan", false),
+            // A server `todo` of OpenCode with a tool `read`, whose own tool is `todoread`.
+            ("todo_read", true),
+            ("todoread", false),
+            ("web-read", true),
             ("mcp__bunshn__read_thread", false),
             ("Read", false),
         ] {
@@ -899,6 +909,8 @@ mod tests {
             (r#"{"command":"ls tools"}"#, false),
             (r#"{"code":"await tools.bunshn.read_thread({})"}"#, false),
             (r#"{"code":"await tools.docs.find({})"}"#, true),
+            (r#"{"code":"await fetch(at)"}"#, true),
+            (r#"{"code":"new XMLHttpRequest()"}"#, true),
             (
                 r#"{"code":"await tools.bunshn.show({}); tools['docs'].find()"}"#,
                 true,

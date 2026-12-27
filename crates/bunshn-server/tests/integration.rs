@@ -10271,6 +10271,7 @@ async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
         version,
         by,
         mark,
+        web: false,
     };
     let first = page("# Plan\n\n- [ ] one\n", 1, Some(top.clone()), 0);
     assert_eq!(changed().await, (top.clone(), first.clone()));
@@ -16061,6 +16062,38 @@ async fn claudes_own_memory_is_off_beside_bunshns() {
     }
 }
 
+/// The switch for memory needs a new process, which would end what works in the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_switch_for_memory_waits_for_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent]").await;
+    rig.wait_reply("DONE").await;
+    rig.settle().await;
+    let off = Request::SetMemory {
+        project_id: None,
+        on: false,
+    };
+    rig.call(off).await;
+    let queue = Request::QueuePrompt {
+        thread_id: rig.thread.clone(),
+        text: "[text]".into(),
+    };
+    rig.call(queue).await;
+    rig.wait_reply("pong").await;
+    rig.settle().await;
+    let starts = |rig: &Rig| rig.fake_log().matches("args:").count();
+    assert_eq!(starts(&rig), 1);
+    rig.go_on();
+    rig.wait_turns(3).await;
+    rig.settle().await;
+    // Nothing is left to end.
+    rig.turn("[text]").await;
+    assert_eq!(starts(&rig), 2);
+    server.shutdown().await;
+}
+
 /// Text from the web stays marked on a scratchpad page, whoever writes on it since, and marks who
 /// reads it. A thread that has some cannot write a project's steering.
 #[tokio::test(flavor = "multi_thread")]
@@ -16114,6 +16147,18 @@ async fn web_text_does_not_pass_unmarked() {
         mark: 7,
     })
     .await;
+    // The apps say so where a note is made of the page.
+    let pages = rig.call(Request::GetScratch {
+        thread_id: top.clone(),
+    });
+    let Response::Scratch(pages) = pages.await else {
+        panic!("pages")
+    };
+    let marks: Vec<_> = pages.iter().map(|p| (p.text.as_str(), p.web)).collect();
+    assert_eq!(
+        marks,
+        [("# Clean", false), ("# From the web, and mine", true)]
+    );
     // Another thread of the same tree, which was started clean.
     let other = spawn(&mut rig, &top, "[text]").await;
     let mut its = Mcp::start(&data, &mcp_token(&data, &other));

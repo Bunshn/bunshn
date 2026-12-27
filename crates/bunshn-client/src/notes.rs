@@ -5,13 +5,16 @@ use std::cmp::Reverse;
 
 use bunshn_protocol::{
     CardState, MAX_NOTE_TEXT, MAX_NOTE_TITLE, Note, NoteAct, NoteCard, NoteScope, NoteState,
-    NoteWaits, Request,
+    NoteWaits, Provider, Request,
 };
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
-/// What the card says under the title. `project`: the name of the note's.
-pub fn line(c: &NoteCard, project: &str) -> String {
+/// Under the switch for memory.
+pub const OWN_MEMORY: &str = "Claude\u{2019}s own memory is off in Bunshn while this is on.";
+
+/// What the card says under the title. `project`: the name of the note's; `agent`: whose card.
+pub fn line(c: &NoteCard, project: &str, agent: Option<Provider>) -> String {
     let you = c.scope == NoteScope::You;
     match (c.state, c.act) {
         (CardState::Applied, NoteAct::Added) if you => {
@@ -34,6 +37,9 @@ pub fn line(c: &NoteCard, project: &str) -> String {
                 Some(NoteWaits::AboutYou) => "it is about you, for every project",
                 Some(NoteWaits::Yours) => "you wrote or pinned this note",
                 Some(NoteWaits::Limited) => "this thread may use only some tools",
+                Some(NoteWaits::Web) if agent == Some(Provider::Grok) => {
+                    "Grok can search the web without saying so"
+                }
                 // Not known is no less of a reason.
                 Some(NoteWaits::Web) | None => "this thread has read pages from the web",
             };
@@ -53,6 +59,22 @@ pub fn words(n: &Note) -> (String, String) {
     }
 }
 
+/// The files that go with [`words`].
+pub fn files(n: &Note) -> &[String] {
+    match &n.waits {
+        Some(c) if c.act == NoteAct::Changed => &c.files,
+        _ => &n.files,
+    }
+}
+
+/// What the buttons say that answer an agent which wants to do `act`: yes, and no.
+pub fn answers(act: NoteAct) -> (&'static str, &'static str) {
+    match act {
+        NoteAct::Deleted => ("Delete", "Leave it"),
+        NoteAct::Added | NoteAct::Changed => ("Keep", "Discard"),
+    }
+}
+
 /// The lists of the page.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sorted<'a> {
@@ -67,7 +89,7 @@ pub fn sort<'a>(notes: &'a [Note], find: &str) -> Sorted<'a> {
     let mut out = Sorted::default();
     for n in notes {
         let (title, text) = words(n);
-        let all = format!("{title}\n{text}\n{}", n.files.join("\n")).to_lowercase();
+        let all = format!("{title}\n{text}\n{}", files(n).join("\n")).to_lowercase();
         if !find.split_whitespace().all(|w| all.contains(w)) {
             continue;
         }
@@ -127,6 +149,9 @@ pub fn to_check(n: &Note, who: &str) -> String {
     let what = match (c.act, c.why) {
         (NoteAct::Changed, _) => "An agent wants to change it",
         (NoteAct::Deleted, _) => "An agent wants to delete it",
+        (NoteAct::Added, Some(NoteWaits::Web)) if n.harness == Some(Provider::Grok) => {
+            return "Grok can search the web without saying so".into();
+        }
         (NoteAct::Added, Some(NoteWaits::Web)) => {
             return format!("{who} has read pages from the web");
         }
@@ -136,7 +161,7 @@ pub fn to_check(n: &Note, who: &str) -> String {
         (NoteAct::Added, _) => return format!("{who} wants to add it"),
     };
     match c.why {
-        Some(NoteWaits::Web) => format!("{what}, and has read pages from the web"),
+        Some(NoteWaits::Web) => format!("{what}, and text from the web can be in it"),
         Some(NoteWaits::Limited) => format!("{what}, and may use only some tools"),
         Some(NoteWaits::Yours | NoteWaits::AboutYou) | None => what.into(),
     }
@@ -178,7 +203,7 @@ pub fn without_gone(n: &Note) -> Request {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{ProjectId, Provider, ThreadId};
+    use bunshn_protocol::{ProjectId, ThreadId};
 
     use super::*;
 
@@ -270,12 +295,42 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_is_shown_with_its_own_files() {
+        let mut n = waits(note(1, "Old"), NoteAct::Changed, NoteWaits::Web);
+        n.files = vec!["old.rs".into()];
+        let card = n.waits.as_mut().unwrap();
+        (card.title, card.files) = ("New".into(), vec!["new.rs".into()]);
+        assert_eq!(words(&n).0, "New");
+        assert_eq!(files(&n), ["new.rs"]);
+        assert_eq!(sort(std::slice::from_ref(&n), "new.rs").check.len(), 1);
+        n.waits = None;
+        assert_eq!(
+            (&*words(&n).0, files(&n)),
+            ("Old", &["old.rs".to_owned()][..])
+        );
+        assert_eq!(answers(NoteAct::Deleted).0, "Delete");
+    }
+
+    #[test]
     fn the_words_say_why_it_waits() {
         let all = some();
         assert_eq!(to_check(&all[5], "Codex"), "a.rs is gone");
         assert_eq!(to_check(&all[4], "Codex"), "An agent wants to change it");
         let web = waits(note(7, "x"), NoteAct::Added, NoteWaits::Web);
         assert_eq!(to_check(&web, "Codex"), "Codex has read pages from the web");
+        let grok = |n: Note| Note {
+            harness: Some(Provider::Grok),
+            ..n
+        };
+        let web = grok(web);
+        let says = "Grok can search the web without saying so";
+        assert_eq!(to_check(&web, "Grok"), says);
+        let card = web.waits.as_ref().unwrap();
+        assert!(line(card, "shop", web.harness).contains(says));
+        assert!(!line(card, "shop", Some(Provider::Codex)).contains("Grok"));
+        // Who wants the change is not known here, only who wrote the note.
+        let web = grok(waits(note(7, "x"), NoteAct::Changed, NoteWaits::Web));
+        assert!(to_check(&web, "Grok").ends_with("text from the web can be in it"));
         let Request::SaveNote { files, base, .. } = without_gone(&all[5]) else {
             panic!("a save")
         };

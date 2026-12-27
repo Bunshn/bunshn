@@ -366,10 +366,11 @@ could read it.
 - **Each note is a card in the chat**, with **Edit** and **Undo**.
 - **Some wait for you:** a note from a thread that has read pages from the web, or that may use only
   some tools, a note about you, and a change to a note that you wrote, edited or pinned. No agent
-  uses it until you press **Keep**.
+  uses it until you press **Keep**. Notes from Grok always wait, because Grok can search the web
+  without saying so.
 - **Settings > Memory** has the notes of each project and those about you. **To check** is what waits
   for you, and notes whose file is gone. **Agents start with these** shows what that costs each
-  session. The rest agents find by searching: notes that nobody has used for 90 days, or that there
+  session. Open a note to read and keep it. The rest agents find by searching: notes that nobody has used for 90 days, or that there
   is no room for.
 - **Click a note** to edit it, see who wrote it and in which thread, pin it, bring back an earlier
   text, or delete it. A deleted note can be restored for 30 days.

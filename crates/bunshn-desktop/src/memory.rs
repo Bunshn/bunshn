@@ -2,7 +2,8 @@
 //! The open note is at the right; `notes.rs` has the card in a chat and the dialog for a new one.
 
 use bunshn_client::notes::{
-    self, Sorted, checked, sort, to_check, tokens, used, with_note, without_gone, words,
+    self, OWN_MEMORY, Sorted, answers, checked, sort, to_check, tokens, used, with_note,
+    without_gone, words,
 };
 use bunshn_protocol::{
     Event, MAX_STEERING, Note, NoteAct, NoteScope, NoteState, NoteWaits, Notes,
@@ -51,6 +52,8 @@ pub struct MemoryPage {
     more: Vec<(&'static str, usize)>,
     /// The notes that the open thread started with.
     pub of_thread: Vec<Note>,
+    /// The notice of `tell_of_memory` is on show.
+    telling: bool,
 }
 
 impl MemoryPage {
@@ -82,6 +85,7 @@ impl MemoryPage {
             shown: Default::default(),
             more: Vec::new(),
             of_thread: Vec::new(),
+            telling: false,
         }
     }
 
@@ -314,7 +318,7 @@ impl BunshnApp {
         });
     }
 
-    /// Once, when the agents of a server first have memory.
+    /// When the agents of a server first have memory, until the user has closed or opened it.
     pub(crate) fn tell_of_memory(
         &mut self,
         env: &EnvId,
@@ -327,31 +331,47 @@ impl BunshnApp {
         let req = Request::ListNotes(NoteScope::You);
         self.request_to(env, req, window, cx, |app, reply, window, cx| {
             let on = matches!(reply, Some(Ok(Response::Notes(Notes { on: true, .. }))));
-            if !on || std::mem::replace(&mut app.settings.memory_told, true) {
-                return;
+            if on && let Some(note) = app.memory_notice(cx) {
+                window.push_notification(note, cx);
             }
-            app.save_settings();
-            let app = cx.entity().downgrade();
-            let note = Notification::info("Claude\u{2019}s own memory is off in Bunshn.")
-                .title("Agents now share notes")
-                .autohide(false)
-                .action(move |_, _, cx| {
-                    let app = app.clone();
-                    Button::new("memory-told")
-                        .label("Open Memory")
-                        .small()
-                        .on_click(cx.listener(move |note, _, window, cx| {
-                            note.dismiss(window, cx);
-                            app.update(cx, |a, cx| a.open_memory(None, window, cx)).ok();
-                        }))
-                });
-            window.push_notification(note, cx);
         });
+    }
+
+    /// `None`: the user has seen it, or it is on show.
+    fn memory_notice(&mut self, cx: &mut Context<Self>) -> Option<Notification> {
+        if self.settings.memory_told || std::mem::replace(&mut self.prefs.memory.telling, true) {
+            return None;
+        }
+        let app = cx.entity().downgrade();
+        let seen = app.clone();
+        let note = Notification::info("Claude\u{2019}s own memory is off in Bunshn.")
+            .title("Agents now share notes")
+            .autohide(false)
+            // Also by the button below.
+            .on_close(move |_, cx| {
+                seen.update(cx, |a, _| a.memory_seen()).ok();
+            })
+            .action(move |_, _, cx| {
+                let app = app.clone();
+                Button::new("memory-told")
+                    .label("Open Memory")
+                    .small()
+                    .on_click(cx.listener(move |note, _, window, cx| {
+                        note.dismiss(window, cx);
+                        app.update(cx, |a, cx| a.open_memory(None, window, cx)).ok();
+                    }))
+            });
+        Some(note)
+    }
+
+    fn memory_seen(&mut self) {
+        self.settings.memory_told = true;
+        self.save_settings();
     }
 
     /// The shown page of the scratchpad as a new note, for the user to shorten and save.
     pub(crate) fn note_of_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(page), Some(t)) = (self.shown_scratch(), self.selected_thread()) else {
+        let (Some((page, web)), Some(t)) = (self.shown_scratch(), self.selected_thread()) else {
             return;
         };
         let scope = match self.project(&t.project_id) {
@@ -361,7 +381,7 @@ impl BunshnApp {
         let env = self.env_of_project(&t.project_id).cfg.id.clone();
         let (title, text) = of_page(&page);
         let mut draft = Draft::new(scope);
-        (draft.title, draft.text) = (title, text);
+        (draft.title, draft.text, draft.web) = (title, text, web);
         self.edit_note(env, draft, window, cx);
     }
 
@@ -471,7 +491,12 @@ impl BunshnApp {
             self.memory_ask(window, cx);
         }
         let page = &self.prefs.memory;
-        let tools = self.memory_tools(pal, cx);
+        let own = div()
+            .mt(px(4.))
+            .text_size(px(theme::text::SM))
+            .text_color(pal.muted_fg)
+            .child(OWN_MEMORY);
+        let tools = div().child(own).child(self.memory_tools(pal, cx));
         let Some(list) = &page.list else {
             let away = (!live(self)).then(|| {
                 div()
@@ -714,47 +739,33 @@ impl BunshnApp {
         let open = self.prefs.memory.open.is_some_and(|(o, _)| o == id);
         let live = self.env(&self.prefs.memory.env);
         let live = live.is_some_and(|e| e.connected());
-        let act =
-            |name: &str, glyph: &str, tip: &'static str, req: Request, cx: &mut Context<Self>| {
-                Button::new(SharedString::from(format!("note-{name}-{id}")))
-                    .icon(icon(glyph))
-                    .ghost()
-                    .xsmall()
-                    .tooltip(tip)
-                    .disabled(!live)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        if app.prefs.memory.open.is_some_and(|(o, _)| o == id)
-                            && !app.leave_note(window, cx)
-                        {
-                            return;
-                        }
-                        app.memory_do(req.clone(), window, cx);
-                    }))
+        // A row does not show the text, so what brings it to agents is on the open note only.
+        let drop = if let Some(c) = &n.waits {
+            let no = Request::KeepNote {
+                card: c.id,
+                keep: false,
             };
-        let acts = if deleted {
-            let back = Request::RestoreNote { id, version: None };
-            vec![act("back", "undo-2", "Restore", back, cx)]
-        } else if let Some(c) = &n.waits {
-            let answer = |keep| Request::KeepNote { card: c.id, keep };
-            vec![
-                act("keep", "check", "Keep", answer(true), cx),
-                act("drop", "x", "Discard", answer(false), cx),
-            ]
-        } else if check {
-            vec![
-                act(
-                    "keep",
-                    "check",
-                    "Keep without the file",
-                    without_gone(n),
-                    cx,
-                ),
-                act("drop", "x", "Delete", Request::DeleteNote { id }, cx),
-            ]
+            Some((answers(c.act).1, no))
         } else {
-            Vec::new()
+            check.then_some(("Delete", Request::DeleteNote { id }))
         };
+        let drop = drop.map(|(tip, req)| {
+            Button::new(SharedString::from(format!("note-drop-{id}")))
+                .icon(icon("x"))
+                .ghost()
+                .xsmall()
+                .tooltip(tip)
+                .disabled(!live)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    if app.prefs.memory.open.is_some_and(|(o, _)| o == id)
+                        && !app.leave_note(window, cx)
+                    {
+                        return;
+                    }
+                    app.memory_do(req.clone(), window, cx);
+                }))
+        });
         div()
             .id(SharedString::from(format!("note-row-{id}")))
             .flex()
@@ -782,7 +793,7 @@ impl BunshnApp {
                         div()
                             .truncate()
                             .text_size(px(theme::text::MD))
-                            .child(n.title.clone()),
+                            .child(words(n).0),
                     )
                     .child(
                         div()
@@ -792,7 +803,7 @@ impl BunshnApp {
                             .child(says.join(" · ")),
                     ),
             )
-            .children(acts)
+            .children(drop)
             .into_any_element()
     }
 
@@ -850,8 +861,9 @@ impl BunshnApp {
                 }));
             fact("In", link.into_any_element())
         });
-        let files = (!n.files.is_empty()).then(|| {
-            let files = n.files.iter().map(|f| match n.missing.contains(f) {
+        let its = notes::files(n);
+        let files = (!its.is_empty()).then(|| {
+            let files = its.iter().map(|f| match n.missing.contains(f) {
                 true => div()
                     .text_color(pal.warning_fg)
                     .child(format!("{f} (gone)")),
@@ -907,9 +919,10 @@ impl BunshnApp {
             vec![act("note-back", "undo-2", "Restore", back, cx)]
         } else if let Some(c) = &n.waits {
             let answer = |keep| Request::KeepNote { card: c.id, keep };
+            let (yes, no) = answers(c.act);
             vec![
-                act("note-keep", "check", "Keep", answer(true), cx).primary(),
-                act("note-drop", "x", "Discard", answer(false), cx),
+                act("note-keep", "check", yes, answer(true), cx).primary(),
+                act("note-drop", "x", no, answer(false), cx),
             ]
         } else {
             let pinned = !n.pinned;
@@ -942,7 +955,11 @@ impl BunshnApp {
                 Request::DeleteNote { id },
                 cx,
             );
-            [Some(pin), steer, Some(delete)]
+            let keep = (!n.missing.is_empty()).then(|| {
+                let label = "Keep without the file";
+                act("note-keep", "check", label, without_gone(n), cx).primary()
+            });
+            [keep, Some(pin), steer, Some(delete)]
                 .into_iter()
                 .flatten()
                 .collect()
@@ -968,6 +985,9 @@ impl BunshnApp {
                 )
                 .child(small(n.title.clone()))
                 .child(small(n.text.clone()))
+                .when(!n.files.is_empty() && n.files != its, |d| {
+                    d.child(small(format!("Files: {}", n.files.join(", "))))
+                })
         });
         let save = changed.then(|| {
             div()
@@ -1061,13 +1081,14 @@ impl BunshnApp {
             Ok(words) => words,
             Err(e) => return window.push_notification(Notification::error(e), cx),
         };
-        let files = n.waits.as_ref().map_or(&n.files, |c| &c.files);
+        // Those on show.
+        let files = notes::files(n);
         let req = Request::SaveNote {
             id: Some(id),
             scope: n.scope.clone(),
             title,
             text,
-            files: files.clone(),
+            files: files.to_vec(),
             base,
         };
         let sent = page.typed(cx);
@@ -1209,7 +1230,7 @@ mod tests {
             why: Some(why),
             title: n.title.clone(),
             text: "As the agent wants it".into(),
-            files: Vec::new(),
+            files: vec!["new.rs".into()],
             version: n.version,
         };
         Note {
@@ -1250,6 +1271,25 @@ mod tests {
         let page = of_page("# Heading\n\nText\n");
         assert_eq!(page, ("Heading".to_owned(), "Text".to_owned()));
         assert_eq!(of_page("One line").1, "One line");
+    }
+
+    #[gpui_kit::test]
+    fn the_notice_comes_back_until_it_is_closed(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, _, cx| {
+            let shown = app.memory_notice(cx).unwrap();
+            // A second server has memory as well: one notice is enough.
+            assert!(app.memory_notice(cx).is_none() && !app.settings.memory_told);
+            // The next start of the app.
+            drop(shown);
+            app.prefs.memory.telling = false;
+        });
+        app.update(cx, |app, cx| {
+            assert!(app.memory_notice(cx).is_some());
+            app.memory_seen();
+            app.prefs.memory.telling = false;
+            assert!(app.memory_notice(cx).is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -1320,6 +1360,13 @@ mod tests {
             app.open_note(Some(5), window, cx);
             // What the agent wants is in the fields.
             assert_eq!(app.prefs.memory.typed(cx).1, "As the agent wants it");
+            // A change of it goes with the files on show, which are the agent's.
+            let text = app.prefs.memory.text.clone();
+            text.update(cx, |s, cx| s.set_value("Better", window, cx));
+            app.save_open_note(window, cx);
         });
+        let asked = answer(some(), cx);
+        let is = |r: &Request| matches!(r, Request::SaveNote { files, .. } if files == &["new.rs"]);
+        assert!(asked.iter().any(is), "{asked:?}");
     }
 }

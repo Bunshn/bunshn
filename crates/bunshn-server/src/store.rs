@@ -1040,7 +1040,7 @@ impl Store {
         let top = self.top(thread)?;
         self.db
             .prepare(
-                "SELECT id, text, version, by_thread, mark FROM scratch
+                "SELECT id, text, version, by_thread, mark, web FROM scratch
                  WHERE thread_id = ?1 ORDER BY id",
             )
             .and_then(|mut s| {
@@ -1051,6 +1051,7 @@ impl Store {
                         version: r.get::<_, i64>(2)? as u64,
                         by: r.get::<_, Option<String>>(3)?.map(ThreadId),
                         mark: r.get::<_, i64>(4)? as u64,
+                        web: r.get(5)?,
                     })
                 })?
                 .collect()
@@ -1096,6 +1097,7 @@ impl Store {
                 version: base,
                 by: None,
                 mark: 0,
+                web: false,
             },
         };
         if page.version != base {
@@ -1105,7 +1107,7 @@ impl Store {
         page.version += 1;
         page.by = mark.is_none().then(|| thread.clone());
         page.mark = mark.unwrap_or(page.mark);
-        let web = id.is_some_and(|id| self.scratch_web(id))
+        page.web = page.web
             || page.by.is_some() && {
                 let threads = self.threads()?;
                 let me = threads.iter().find(|t| t.id == *thread);
@@ -1125,7 +1127,7 @@ impl Store {
                     page.version as i64,
                     page.by.as_ref().map(|t| &t.0),
                     page.mark as i64,
-                    web
+                    page.web
                 ],
             )
             .map_err(internal)?;
@@ -2434,6 +2436,11 @@ impl Store {
                 [&thread_id.0],
             )
             .map_err(internal)?;
+            // It may search the web and not say so (`lookup::used_web`).
+            if ctx.thread.provider == Provider::Grok {
+                tx.execute("UPDATE threads SET web = 1 WHERE id = ?1", [&thread_id.0])
+                    .map_err(internal)?;
+            }
             // New work reopens a settled thread, and restores an archived one: its agent would be
             // stopped when the next thread is archived (`set_status` broadcasts the change).
             tx.execute(
@@ -2820,6 +2827,14 @@ impl Store {
             |r| r.get(0),
         );
         first.ok()
+    }
+
+    /// When the thread called its first tool since `start`.
+    pub fn first_tool(&self, id: &ThreadId, start: i64) -> Option<i64> {
+        let sql =
+            "SELECT MIN(started_at) FROM tool_calls WHERE thread_id = ?1 AND started_at >= ?2";
+        let first = self.db.query_row(sql, params![id.0, start], |r| r.get(0));
+        first.ok().flatten()
     }
 
     /// Keep turns out of a thread's checkout until [`Self::release`]. Refused while this thread

@@ -1180,11 +1180,11 @@ impl Store {
         } else if n.is_some_and(|n| n.yours || n.pinned) {
             Some(NoteWaits::Yours)
         } else {
-            // What it was not given it could have an agent without limits do. A side chat always
-            // has limits, and writes as the thread that it is about.
+            // What it was not given it could have an agent without limits do. The limits of a side
+            // chat are not the user's, but those of the thread that it is about hold for it too.
             let side = |t: &Thread| t.origin == Some(bunshn_protocol::ThreadOrigin::Side);
             let mut line = crate::limits::upward(scopes, t);
-            let limited = !side(t) && line.any(|t| t.tools.is_some() && !side(t));
+            let limited = line.any(|t| t.tools.is_some() && !side(t));
             limited.then_some(NoteWaits::Limited)
         }
     }
@@ -1982,6 +1982,35 @@ mod tests {
         assert!(web(&top));
     }
 
+    /// Grok may search the web on its servers and not say so.
+    #[test]
+    fn a_thread_that_grok_worked_in_counts_as_the_web() {
+        let r = Rig::new();
+        let is = |t: &ThreadId, provider| {
+            let mut st = lock(&r.store);
+            st.handle(Request::SetThreadProvider {
+                thread_id: t.clone(),
+                provider,
+                model: None,
+            })
+            .unwrap();
+        };
+        let (grok, unused) = (r.thread(&r.project), r.thread(&r.project));
+        is(&grok, Provider::Grok);
+        r.save(&grok, "Before its first turn").unwrap();
+        assert_eq!(r.card(&grok).why, Some(NoteWaits::Web));
+        r.told(&grok, true);
+        is(&unused, Provider::Grok);
+        for t in [&grok, &unused] {
+            is(t, Provider::Codex);
+        }
+        // The next harness has what Grok wrote.
+        r.save(&grok, "After a switch to Codex").unwrap();
+        assert_eq!(r.card(&grok).why, Some(NoteWaits::Web));
+        r.save(&unused, "Grok never worked here").unwrap();
+        assert_eq!(r.card(&unused).state, CardState::Applied);
+    }
+
     #[test]
     fn the_users_notes_and_those_about_them_wait() {
         let r = Rig::new();
@@ -2313,8 +2342,14 @@ mod tests {
             r.save(t, &uuid::Uuid::new_v4().to_string()).unwrap();
             assert_eq!(r.card(t).why, Some(NoteWaits::Limited));
         }
+        // A side chat has the limits of the thread that it is about, and its own do not count.
         r.save(&side, "From the side chat").unwrap();
-        assert_eq!(r.card(&side).state, CardState::Applied);
+        assert_eq!(r.card(&side).why, Some(NoteWaits::Limited));
+        let free = r.thread(&r.project);
+        let its = child(&free, ThreadOrigin::Side);
+        limited("[]", &its);
+        r.save(&its, "From another side chat").unwrap();
+        assert_eq!(r.card(&its).state, CardState::Applied);
 
         r.ask(Request::SetAgentAccess {
             thread_id: r.t.clone(),
