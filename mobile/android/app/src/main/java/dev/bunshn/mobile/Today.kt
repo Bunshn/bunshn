@@ -81,7 +81,6 @@ fun TodayScreen(app: App, version: Int, onClose: () -> Unit) {
     }
     BackHandler { onClose() }
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.surfaceDim, contentColor = MaterialTheme.colorScheme.onSurface,
         topBar = {
             TopAppBar(
                 navigationIcon = { IconButton(onClose) { Icon(painterResource(R.drawable.arrow_left), "Back") } },
