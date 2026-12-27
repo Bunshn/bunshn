@@ -950,6 +950,9 @@ impl Inner {
         self.kept.clear(false);
         self.search.forget(&self.computer);
         self.day.forget(&self.computer);
+        if let Some(live) = self.live.get_mut(&self.computer) {
+            live.ends();
+        }
         let was = std::mem::take(&mut self.state);
         let now = &mut self.state;
         (now.store, now.off) = (was.store, was.off);

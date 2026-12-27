@@ -202,6 +202,11 @@ impl Live {
         self.mine.iter_mut().for_each(|m| m.rests -= ms);
     }
 
+    /// The computer does not know this phone any more: nothing is heard of them.
+    pub fn ends(&mut self) {
+        self.mine.clear();
+    }
+
     pub fn hears(&mut self) {
         self.heard = now_ms();
     }
@@ -767,14 +772,9 @@ impl Inner {
     pub(crate) fn new_glance(&mut self, phone: &dyn Fn(i64) -> i32) -> bool {
         let mut all = std::mem::take(&mut self.live);
         for (id, live) in &mut all {
-            let Some(state) = self.state_of(id) else {
-                continue;
-            };
-            if state.conn == Link::Unknown {
-                // Nothing is heard of them any more.
-                live.mine.clear();
+            if let Some(state) = self.state_of(id) {
+                live.settle(state, now_ms());
             }
-            live.settle(state, now_ms());
         }
         self.live = all;
         let now = self.glance(phone);

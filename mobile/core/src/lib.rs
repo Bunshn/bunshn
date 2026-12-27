@@ -3378,17 +3378,38 @@ mod tests {
 
     #[test]
     fn live_progress_ends_when_the_computer_turns_the_phone_away() {
-        let phone = Phone::new(vec![]);
-        phone.begins("a", "one");
-        phone.hear(gone());
-        assert!(phone.lead().is_some(), "only away");
-        phone.hear(NetMsg::Offline(Link::Unknown));
-        let now = phone.core.glance();
-        assert_eq!((now.lead, now.working, now.below), (None, 0, 0));
-        assert!(now.refused);
-        // It does not come back with the connection.
-        phone.hear(list(&[("a", ThreadStatus::Working)]));
-        assert_eq!(phone.lead(), None);
+        use ThreadStatus::Working;
+        // The computer in use, and one that is not on screen.
+        for beside in [false, true] {
+            let (phone, [a, b]) = two();
+            let computer = if beside { &b } else { &a };
+            let hear = |msg| match beside {
+                true => search::hear_beside(&phone, &b, msg),
+                false => phone.hear(msg),
+            };
+            let _asks = search::beside(&phone, &b, list(&[("x", Working)]));
+            hear(list(&[("x", Working)]));
+            let mut me = lock(&phone.core.inner);
+            let live = me.live.get_mut(computer).unwrap();
+            live.wrote(&to("x"), "one");
+            drop(me);
+            hear(said("x", "one", None));
+            hear(turns("x", Working));
+            hear(gone());
+            assert!(phone.lead().is_some(), "only away");
+            // Once may be a token that was swapped at this moment.
+            hear(NetMsg::Offline(Link::Unknown));
+            let now = phone.core.glance();
+            assert_eq!((now.lead, now.working, now.below), (None, 0, 0));
+            assert!(now.refused);
+            hear(NetMsg::Online(None, vec![]));
+            assert!(phone.lead().is_some(), "it was that");
+            // After a second time it does not come back with the connection.
+            hear(NetMsg::Offline(Link::Unknown));
+            hear(NetMsg::Offline(Link::Unknown));
+            hear(list(&[("x", Working)]));
+            assert_eq!(phone.lead(), None);
+        }
     }
 
     #[test]

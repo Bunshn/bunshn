@@ -927,6 +927,9 @@ pub fn on_watch(
         // Once may be a token that was swapped at this moment.
         if w.refused == 2 {
             kept::delete_chats(&mut me, dir, computer);
+            if let Some(live) = me.live.get_mut(computer) {
+                live.ends();
+            }
         }
         me.kept_sweep();
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
