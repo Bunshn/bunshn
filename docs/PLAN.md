@@ -141,7 +141,7 @@ Threads form a tree. A child thread records `parent_id` and an `origin`:
 - **Fork**: created from a message in the parent. Built as a transcript seed: the child's first prompt carries the parent's conversation up to that message (`thread-nesting-options.md` "First cut").
 - **Spawn**: a fresh thread started from inside the parent, sharing no history. Built; it can get its own worktree.
 - **Agent**: a thread an agent starts through Bunshn's MCP tools (`spawn_thread`; `docs/agent-tools.md`). Built.
-- Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. They stay tool-call cards.
+- Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. The UI calls them helpers and shows them as rows beside sub-threads and commands (`STATUS.md` "What works below a chat").
 
 UI:
 - Children are indented under their parent in every sidebar grouping (collapsible, depth guides).

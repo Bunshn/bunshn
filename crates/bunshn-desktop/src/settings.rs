@@ -281,11 +281,6 @@ impl ChatDetail {
             Self::Minimal => "Only the final reply, and what needs you",
         }
     }
-
-    /// Whether the chat lists steps at all.
-    pub(crate) fn lists_steps(self) -> bool {
-        self != Self::Minimal
-    }
 }
 
 /// Which Inbox sections list a thread tree.

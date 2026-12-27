@@ -251,11 +251,14 @@ pub enum Row {
     /// "Changed N files" for the turn at this index.
     Changed(usize),
     Live,
-    /// The line of the turn that runs, with the run of steps that is going on.
-    Working(Option<(At, At)>),
     Error,
-    /// A sub-thread's card, by the hash of its thread id.
-    Kid(u64),
+    /// What works below this chat (`crate::workers::key`).
+    Worker(u64, Edge),
+    /// The older finished rows of the block that begins with this one: how many, and whether they
+    /// show.
+    Older(u64, usize, bool),
+    /// A fork or a side chat, by the hash of its thread id.
+    Beside(u64),
     /// The card of an action that failed, by its run.
     Failed(u64),
     /// The first message, which waits for the worktree, and the card of what is done to it.
@@ -265,6 +268,13 @@ pub enum Row {
     Merge,
     /// The branch was rebased, which can be undone or must be pushed.
     Rebased,
+}
+
+/// Where a row is in the frame it shares with those next to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edge {
+    pub first: bool,
+    pub last: bool,
 }
 
 /// How a run of steps is listed.
@@ -317,7 +327,7 @@ fn moved_top(
     top: usize,
     hold: bool,
 ) -> Option<(usize, bool)> {
-    let card = |r: &TlRow| matches!(r.row, Row::Kid(_));
+    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Beside(_));
     if !range.contains(&top) || !(hold || old[range.clone()].iter().any(card)) {
         return None;
     }
@@ -327,12 +337,106 @@ fn moved_top(
     })
 }
 
-/// A sub-thread with a card in the chat.
+/// A thread under this one, with a row in the chat.
 pub struct Kid<'a> {
     pub id: &'a str,
-    /// Where in time its card goes.
+    /// Where in time its row goes.
     pub at: i64,
     pub title: &'a str,
+    /// A fork or a side chat.
+    pub beside: bool,
+}
+
+/// `rows` with a row for each step that began a worker (`worker` says which), in its place.
+pub fn with_workers(
+    rows: Vec<TlRow>,
+    tl: &TimelineState,
+    worker: impl Fn(&ToolItem) -> Option<u64>,
+) -> Vec<TlRow> {
+    // What waits for approval is on its card.
+    let of = |ix: usize| match &tl.items[ix] {
+        Item::Tool(t) if !tl.asked(ix) => worker(t),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let (a, b, run) = match r.row {
+            Row::Work(a, b, run) => (a, b, run),
+            // That it was allowed shows on its row.
+            Row::Item(a) if tl.allowed(a.ix) && of(a.ix - 1).is_some() => continue,
+            _ => {
+                out.push(r);
+                continue;
+            }
+        };
+        let mut from = a;
+        for ix in a.ix..=b.ix {
+            let at = |ix: usize| At {
+                ix,
+                key: tl.items[ix].key(),
+            };
+            let Some(key) = of(ix) else { continue };
+            if from.ix < ix {
+                let row = Row::Work(from, at(ix - 1), run);
+                out.push(TlRow { row, ..r });
+            }
+            let row = Row::Worker(key, Edge::default());
+            out.push(TlRow { row, ..r });
+            if ix == b.ix {
+                from.ix = ix + 1;
+            } else {
+                from = at(ix + 1);
+            }
+        }
+        if from.ix <= b.ix {
+            let row = Row::Work(from, b, run);
+            out.push(TlRow { row, ..r });
+        }
+    }
+    out
+}
+
+/// Workers one after another share a frame. In it the older ones that `may` fold do, unless the
+/// user opened them.
+fn blocks(
+    rows: Vec<TlRow>,
+    may: impl Fn(u64) -> bool,
+    open: &std::collections::HashSet<u64>,
+) -> Vec<TlRow> {
+    let key = |r: &TlRow| match r.row {
+        Row::Worker(key, _) => Some(key),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for block in rows.chunk_by(|a, b| key(a).is_some() && key(b).is_some()) {
+        let Some(first) = key(&block[0]) else {
+            out.extend_from_slice(block);
+            continue;
+        };
+        let start = out.len();
+        let may: Vec<bool> = block.iter().filter_map(key).map(&may).collect();
+        let folds = bunshn_client::workers::folds(&may);
+        let n = folds.iter().filter(|f| **f).count();
+        let open = open.contains(&first);
+        if n > 0 {
+            out.push(TlRow {
+                row: Row::Older(first, n, open),
+                muted: false,
+            });
+        }
+        let shown = block.iter().zip(folds).filter(|(_, folds)| open || !folds);
+        out.extend(shown.map(|(r, _)| *r));
+        let end = out.len() - 1;
+        for (ix, r) in out.iter_mut().enumerate().skip(start) {
+            if let Row::Worker(_, edge) = &mut r.row {
+                *edge = Edge {
+                    first: ix == start,
+                    last: ix == end,
+                };
+            }
+        }
+    }
+    out
 }
 
 /// `rows` with one card per sub-thread (by [`Kid::at`]), each put where its latest turn began:
@@ -352,7 +456,10 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     };
     let reports = |text: &str| kids.iter().any(|k| is_report(text, k.title));
     let card = |k: &Kid| TlRow {
-        row: Row::Kid(hash(k.id)),
+        row: match k.beside {
+            true => Row::Beside(hash(k.id)),
+            false => Row::Worker(hash(k.id), Edge::default()),
+        },
         muted: false,
     };
     let mut out = Vec::with_capacity(rows.len() + kids.len());
@@ -374,7 +481,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
             continue;
         }
         // A streaming reply is newer than every card, as it will be once it is a message.
-        let tail = matches!(r.row, Row::Live | Row::Working(_) | Row::Error);
+        let tail = matches!(r.row, Row::Live | Row::Error);
         while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].at)) {
             out.push(card(&kids[next]));
             next += 1;
@@ -421,8 +528,8 @@ fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow>
 }
 
 /// `rows` as `detail` shows them, turn by turn. Once a turn with agent work has ended, its work
-/// folds under a header below its user message. While it runs, the run of steps going on is part
-/// of its "Working" line. [`ChatDetail::ShowAll`] is complete: turns start open and every step is
+/// folds under a header below its user message. While it runs, the working line above the message
+/// box has the step going on. [`ChatDetail::ShowAll`] is complete: turns start open and every step is
 /// listed. What waits for the
 /// user, questions, the reply right before either, the final reply and all that is not the
 /// agent's work stay. [`ChatDetail::Minimal`] has no
@@ -553,51 +660,23 @@ fn pared(
         {
             *run = Run::Only;
         }
-        let runs = |a: At, b: At| {
-            tl.steps(a.ix..b.ix + 1, turn, kids)
-                .any(|(_, t)| t.ok.is_none())
-        };
-        // A step that runs in the list says that the turn does.
-        let in_sight = |r: &TlRow| {
-            matches!(r.row, Row::Work(a, b, _)
-                if (complete || tl.run_open(a.ix)) && runs(a, b))
-        };
-        if running
-            && detail.lists_steps()
-            && out[start..].iter().any(in_sight)
-            && let Some(line) = out[start..]
-                .iter()
-                .position(|r| matches!(r.row, Row::Working(_)))
-        {
-            out.remove(start + line);
-        }
-        // A folded run that nothing came after names its running step on the "Working" line.
-        // Until a step of it has finished, that line is all of it.
-        let working_at = out[start..]
-            .iter()
-            .position(|r| matches!(r.row, Row::Working(_)))
-            .map(|i| start + i);
+        // A folded run that nothing came after and that has finished no step yet: the working line
+        // is all of it.
         let tail = out[start..].iter().rposition(|r| {
-            !matches!(
-                r.row,
-                Row::Changed(_) | Row::Working(_) | Row::Error | Row::Kid(_)
-            )
+            let ends = matches!(r.row, Row::Changed(_) | Row::Error);
+            !ends && !matches!(r.row, Row::Worker(..) | Row::Beside(_))
         });
         if running
             && !asks
             && !complete
-            && let Some(line) = working_at
             && let Some(at) = tail.map(|i| start + i)
             && let Row::Work(a, b, _) = out[at].row
-            && runs(a, b)
-        {
-            out[line].row = Row::Working(Some((a, b)));
-            if tl
+            && !tl.run_open(a.ix)
+            && tl
                 .steps(a.ix..b.ix + 1, turn, kids)
                 .all(|(_, t)| t.ok.is_none())
-            {
-                out.remove(at);
-            }
+        {
+            out.remove(at);
         }
         // On the line of the changed files, which end the turn.
         let from = user.map_or(0, |(a, _)| a.ix + 1);
@@ -614,7 +693,7 @@ fn pared(
             let tail = out[start..]
                 .iter()
                 .position(|r| match r.row {
-                    Row::Changed(_) | Row::Working(_) | Row::Error => true,
+                    Row::Changed(_) | Row::Error => true,
                     Row::Item(a) => next(a),
                     _ => false,
                 })
@@ -667,6 +746,8 @@ pub struct TimelineState {
     pub group_open: std::collections::HashMap<String, bool>,
     /// Ended turns the user opened or closed, by the [`Item::key`] of their user message.
     pub turn_open: std::collections::HashMap<u64, bool>,
+    /// Blocks of workers whose older rows the user opened, by the first one.
+    pub older_open: std::collections::HashSet<u64>,
     /// The message that a search went to, by its [`Item::key`]: listed whatever is folded.
     pub shown: Option<u64>,
     /// The scroll place of each opened run of steps, by first call id.
@@ -1075,7 +1156,7 @@ impl TimelineState {
     }
 
     /// The chat list's rows, in one pass over the items (`turns` pair with user messages by order).
-    pub fn rows(&self, turns: &[TurnInfo], working: bool) -> Vec<TlRow> {
+    pub fn rows(&self, turns: &[TurnInfo]) -> Vec<TlRow> {
         let items = &self.items;
         let at = |ix: usize| At {
             ix,
@@ -1161,9 +1242,6 @@ impl TimelineState {
             rows.push(Row::Changed(t));
         }
         muted.resize(rows.len(), reverted(cur));
-        if working {
-            rows.push(Row::Working(None));
-        }
         if self.turn_error.is_some() {
             rows.push(Row::Error);
         }
@@ -1375,8 +1453,9 @@ impl BunshnApp {
     /// Bring the list in line with the timeline's rows in one splice, so measured heights and
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
+        self.work = self.work_below();
         let kids = self.kid_cards();
-        let mut rows = self.tl.rows(&self.turns, working);
+        let mut rows = self.tl.rows(&self.turns);
         // Its card stands where the error does. After a start of the app, or while the harness
         // waits by itself, there is none.
         if self.stop_on_screen().is_some() && !rows.iter().any(|r| r.row == Row::Error) {
@@ -1385,6 +1464,7 @@ impl BunshnApp {
                 muted: false,
             });
         }
+        let rows = with_workers(rows, &self.tl, |t| self.step_worker(t));
         let rows = with_cards(rows, &self.tl, &kids);
         let detail = self.settings.chat_detail;
         let root = self.thread_root();
@@ -1402,6 +1482,7 @@ impl BunshnApp {
                     && !self.places(&range, &root).is_empty()
             },
         );
+        let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
         let mut rows = self.setup_rows(rows);
         rows.extend(self.failed_actions().into_iter().map(|id| TlRow {
             row: Row::Failed(id),
@@ -1657,12 +1738,10 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            Row::Working(run) => {
-                let run = run.map(|(a, b)| a.ix..b.ix + 1);
-                self.render_working(run, &self.thread_root(), cx)
-            }
             Row::Error => self.render_turn_error(cx),
-            Row::Kid(key) => self.render_kid(key, cx),
+            Row::Worker(key, edge) => self.render_worker(key, edge, cx),
+            Row::Older(key, n, open) => self.render_older(key, n, open, cx),
+            Row::Beside(key) => self.render_beside(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
             Row::Waiting => self.render_waiting(cx),
             Row::Setup => self.render_setup(cx),
@@ -1675,8 +1754,10 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
         };
+        // It goes on the frame above it.
+        let joins = matches!(row, Row::Worker(_, Edge { first: false, .. }));
         self.chat_row()
-            .when(ix > 0, |d| d.pt(px(14.)))
+            .when(ix > 0 && !joins, |d| d.pt(px(14.)))
             .when(muted, |d| d.opacity(0.5))
             .child(el)
             .into_any_element()
@@ -1949,7 +2030,12 @@ mod tests {
     }
 
     fn kid<'a>(id: &'a str, at: i64, title: &'a str) -> Kid<'a> {
-        Kid { id, at, title }
+        Kid {
+            id,
+            at,
+            title,
+            beside: false,
+        }
     }
 
     fn call(id: &str, after: i64) -> ToolCall {
@@ -2044,7 +2130,7 @@ mod tests {
         assert_eq!(seen(&st), whole);
         // What the turn above changed stays with that turn.
         let turns = [turn(2, false), turn(0, false)];
-        let rows: Vec<Row> = st.rows(&turns, false).iter().map(|r| r.row).collect();
+        let rows: Vec<Row> = st.rows(&turns).iter().map(|r| r.row).collect();
         assert_eq!(rows[2], Row::Changed(0));
         assert!(matches!(rows[3], Row::Item(a) if a.ix == 2));
         assert!(matches!(rows[4], Row::User(a, 1) if a.ix == 3));
@@ -2103,7 +2189,7 @@ mod tests {
             ..Default::default()
         });
         let order = |st: &TimelineState, working| -> Vec<bool> {
-            let rows = st.rows(&[], working);
+            let rows = st.rows(&[]);
             let rows = pared(rows, st, ChatDetail::ShowAll, working, &[], &[], |_| false);
             let its = rows.iter().filter_map(|r| match r.row {
                 Row::Item(a) => Some(matches!(st.items[a.ix], Item::Note { .. })),
@@ -2289,16 +2375,15 @@ mod tests {
                     Row::Links(a, b, Some(t)) => format!("links{}-{}+changed{t}", a.ix, b.ix),
                     Row::Changed(t) => format!("changed{t}"),
                     Row::Live => "live".to_owned(),
-                    Row::Working(None) => "working".to_owned(),
-                    Row::Working(Some((a, b))) => format!("working{}-{}", a.ix, b.ix),
                     Row::Error => "error".to_owned(),
                     Row::Failed(_) => "failed".into(),
                     Row::Waiting => "waiting".into(),
                     Row::Setup => "setup".into(),
-                    Row::Kid(k) => {
+                    Row::Worker(k, _) | Row::Beside(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }
+                    Row::Older(_, n, _) => format!("older{n}"),
                     Row::Merge => "merge".to_owned(),
                     Row::Rebased => "rebased".to_owned(),
                 };
@@ -2338,7 +2423,7 @@ mod tests {
         // Turn 0 changed files and was rewound; turn 1 changed files.
         let turns = [turn(2, true), turn(1, false)];
         assert_eq!(
-            shape(&st.rows(&turns, true)),
+            shape(&st.rows(&turns)),
             [
                 "load",
                 "~user0#0",
@@ -2352,7 +2437,6 @@ mod tests {
                 "work6-6",
                 "live",
                 "changed1",
-                "working",
                 "error"
             ]
         );
@@ -2378,26 +2462,20 @@ mod tests {
             notes: Vec::new(),
         });
         assert!(st.cleared());
-        assert_eq!(shape(&st.rows(&[], false)), ["~user0#0", "~item1", "item2"]);
+        assert_eq!(shape(&st.rows(&[])), ["~user0#0", "~item1", "item2"]);
         st.items.push(Item::message(Role::User, "more".into(), 4));
         assert!(!st.cleared());
         assert_eq!(
-            shape(&st.rows(&[], false)),
+            shape(&st.rows(&[])),
             ["~user0#0", "~item1", "item2", "user3#1"]
         );
     }
 
     /// The rows `detail` shows of `st`, with no changed files and no sub-threads.
     fn view(st: &TimelineState, detail: ChatDetail, working: bool) -> Vec<String> {
-        shape(&pared(
-            st.rows(&[], working),
-            st,
-            detail,
-            working,
-            &[],
-            &[],
-            |_| false,
-        ))
+        shape(&pared(st.rows(&[]), st, detail, working, &[], &[], |_| {
+            false
+        }))
     }
 
     /// Two turns. Items: u0 m1 a2(failed) m3 b4(ok) m5 | u6 m7 c8(ok) d9(running).
@@ -2437,12 +2515,8 @@ mod tests {
         ];
         let cases: [(ChatDetail, &[&str], &[&str]); 3] = [
             (ShowAll, &all, &["user6#1", "item7", "only8-9"]),
-            (
-                Summarised,
-                &ended,
-                &["user6#1", "item7", "work8-9", "working8-9"],
-            ),
-            (Minimal, &["user0#0", "item5"], &["user6#1", "working"]),
+            (Summarised, &ended, &["user6#1", "item7", "work8-9"]),
+            (Minimal, &["user0#0", "item5"], &["user6#1"]),
         ];
         for (detail, first, second) in cases {
             assert_eq!(view(&st, detail, true), [first, second].concat());
@@ -2450,44 +2524,78 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn full_detail_says_working_only_while_no_step_runs() {
-        let mut st = two_turns();
-        let last = |st: &TimelineState| view(st, ChatDetail::ShowAll, true).pop().unwrap();
-        assert_eq!(last(&st), "only8-9");
-        if let Item::Tool(t) = &mut st.items[9] {
-            t.ok = Some(true);
-        }
-        assert_eq!(last(&st), "working");
-    }
-
-    #[core::prelude::v1::test]
-    fn the_live_line_gives_way_to_newer_text_and_to_failures() {
+    fn a_run_with_no_finished_step_is_only_on_the_working_line() {
         let mut st = two_turns();
         let last = |st: &TimelineState| view(st, ChatDetail::Summarised, true).split_off(5);
-        // Once clicked open, the run shows the running step itself.
-        st.group_open.insert("c".into(), true);
         assert_eq!(last(&st), ["work8-9"]);
-        st.group_open.clear();
-        assert_eq!(last(&st), ["work8-9", "working8-9"]);
         st.delta("m", "and");
-        assert_eq!(last(&st), ["work8-9", "live", "working"]);
+        assert_eq!(last(&st), ["work8-9", "live"]);
         // Minimal shows that reply only once its turn has ended.
-        assert_eq!(
-            view(&st, ChatDetail::Minimal, true)[2..],
-            ["user6#1", "working"]
-        );
+        assert_eq!(view(&st, ChatDetail::Minimal, true)[2..], ["user6#1"]);
         st.live = None;
-        if let Item::Tool(t) = &mut st.items[9] {
-            t.ok = Some(false);
-        }
-        assert_eq!(last(&st), ["work8-9", "working"]);
-        // With nothing finished yet, the line is all there is of the run.
         for ix in [8, 9] {
             if let Item::Tool(t) = &mut st.items[ix] {
                 t.ok = None;
             }
         }
-        assert_eq!(last(&st), ["working8-9"]);
+        assert!(last(&st).is_empty());
+        // Unless the user opened it.
+        st.group_open.insert("c".into(), true);
+        assert_eq!(last(&st), ["work8-9"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn workers_take_the_place_of_their_steps_and_share_a_frame() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2)],
+            tool_calls: ["x", "a", "b", "y"].map(|id| call(id, 1)).to_vec(),
+            ..Timeline::default()
+        });
+        let begins = |t: &ToolItem| ["a", "b"].contains(&&*t.call_id).then(|| hash(&t.call_id));
+        let rows = |st: &TimelineState| with_workers(st.rows(&[]), st, begins);
+        assert_eq!(
+            shape(&rows(&st)),
+            ["user0#0", "work1-1", "kid-a", "kid-b", "work4-4", "item5"]
+        );
+        // What waits for the user is on its card, and what was allowed on its row.
+        let ask = ApprovalItem::new(
+            ApprovalId("q".into()),
+            Some("b".into()),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        st.add_approval(ask);
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "work3-3", "item4"]);
+        if let Item::Approval(a) = &mut st.items[4] {
+            a.resolved = Some(ApprovalDecision::AllowOnce);
+        }
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "kid-b", "work5-5"]);
+
+        // The older finished ones of a block fold.
+        let row = |row| TlRow { row, muted: false };
+        let mut all: Vec<_> = (0..6)
+            .map(|key| row(Row::Worker(key, Edge::default())))
+            .collect();
+        all.insert(0, row(Row::Plan));
+        let edges = |rows: &[TlRow]| -> Vec<String> {
+            let one = |r: &TlRow| match r.row {
+                Row::Worker(key, e) => format!("{key}{}", if e.last { "." } else { "" }),
+                Row::Older(first, n, open) => format!("older {first} {n} {open}"),
+                _ => "-".into(),
+            };
+            rows.iter().map(one).collect()
+        };
+        let mut open = std::collections::HashSet::new();
+        // The second one failed.
+        let folded = blocks(all.clone(), |key| key != 1, &open);
+        assert_eq!(
+            edges(&folded),
+            ["-", "older 0 2 false", "1", "3", "4", "5."]
+        );
+        open.insert(0);
+        let shown = blocks(all, |key| key != 1, &open);
+        assert_eq!(edges(&shown)[1..4], ["older 0 2 true", "0", "1"]);
     }
 
     #[core::prelude::v1::test]
@@ -2512,15 +2620,7 @@ mod tests {
             },
         ];
         let second = |st: &TimelineState| {
-            let rows = pared(
-                st.rows(&turns, false),
-                st,
-                ShowAll,
-                false,
-                &[],
-                &turns,
-                |_| false,
-            );
+            let rows = pared(st.rows(&turns), st, ShowAll, false, &[], &turns, |_| false);
             shape(&rows)[8..].to_vec()
         };
         assert_eq!(second(&st), ["user6#1", "Open6#1", "item7", "only8-9"]);
@@ -2533,7 +2633,7 @@ mod tests {
         let st = two_turns();
         for detail in ChatDetail::ALL {
             let turns = [turn(1, false), turn(1, false)];
-            let rows = st.rows(&turns, false);
+            let rows = st.rows(&turns);
             // The first turn led somewhere.
             let rows = pared(rows, &st, detail, false, &[], &turns, |r| r.start == 1);
             let rows = shape(&rows);
@@ -2589,7 +2689,7 @@ mod tests {
         assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
         st.items
             .insert(1, Item::message(Role::Assistant, "first".into(), 0));
-        let rows = st.rows(&[turn(0, true)], false);
+        let rows = st.rows(&[turn(0, true)]);
         let rows = pared(rows, &st, ChatDetail::ShowAll, false, &[], &[], |_| false);
         assert_eq!(shape(&rows), ["~user0#0", "~Open0#0", "~item1", "~item2"]);
     }
@@ -2635,14 +2735,14 @@ mod tests {
         });
         // One started between the first prompt and the reply, one after every message.
         let kids = [kid("a", 15, "A"), kid("b", 99, "B")];
-        let rows = with_cards(st.rows(&[], true), &st, &kids);
+        let rows = with_cards(st.rows(&[]), &st, &kids);
         // The three calls are one run. The last card stays above the reply being streamed, where
         // it will be once that is a message.
         assert_eq!(
             shape(&rows),
             [
                 "user0#0", "kid-a", "item1", "work2-6", "item7", "item8", "user9#1", "kid-b",
-                "live", "working"
+                "live"
             ]
         );
     }
@@ -2663,7 +2763,7 @@ mod tests {
             ],
             ..Timeline::default()
         });
-        let rows = |when| with_cards(st.rows(&[], false), &st, &[kid("a", when, "A")]);
+        let rows = |when| with_cards(st.rows(&[]), &st, &[kid("a", when, "A")]);
         let (old, new) = (rows(15), rows(35));
         assert_eq!(
             shape(&old),
@@ -2721,7 +2821,7 @@ mod tests {
         };
         assert_eq!(steps(&st, 1..4, st.turn_start(1)), ["read"]);
         assert_eq!(steps(&st, 7..9, st.turn_start(7)), ["again", "plan2"]);
-        let rows = |st: &TimelineState| shape(&with_cards(st.rows(&[], false), st, &kids));
+        let rows = |st: &TimelineState| shape(&with_cards(st.rows(&[]), st, &kids));
         assert_eq!(
             rows(&st),
             [
@@ -2781,13 +2881,13 @@ mod tests {
             notes: Vec::new(),
         };
         let mut st = TimelineState::from_page(page(vec![user(5), msg(6)]), true, 1);
-        let old = st.rows(&[], false);
+        let old = st.rows(&[]);
         st.prepend(page(vec![user(1), msg(2)]), true, 0);
-        let new = st.rows(&[], false);
+        let new = st.rows(&[]);
         assert_eq!(splice(&old, &new), Some((1..1, 2)));
         // A streamed reply only adds at the end.
         st.delta("m", "x");
-        assert_eq!(splice(&new, &st.rows(&[], false)), Some((5..5, 1)));
+        assert_eq!(splice(&new, &st.rows(&[])), Some((5..5, 1)));
     }
 
     /// Row building is one pass: 2000 messages (plus tool calls) take well under a frame.
@@ -2825,11 +2925,11 @@ mod tests {
         }
         let turns: Vec<TurnInfo> = (0..n / 2).map(|_| turn(1, false)).collect();
         let t = std::time::Instant::now();
-        let rows = st.rows(&turns, false);
+        let rows = st.rows(&turns);
         let took = t.elapsed();
         // One row per message and tool run, plus reasoning and "Changed" rows: no more.
         assert_eq!(rows.len(), 3000 + 50 + 1000);
-        assert_eq!(splice(&rows, &st.rows(&turns, false)), None);
+        assert_eq!(splice(&rows, &st.rows(&turns)), None);
         eprintln!("rows for {} items: {took:?}", st.items.len());
     }
 }
