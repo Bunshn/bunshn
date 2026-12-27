@@ -19,6 +19,28 @@ Changes (search for "Bunshn patch"):
 Upgrading GPUI: copy the new version from `~/.cargo/registry/src/*/gpui-pre-windows-<ver>`
 (drop `Cargo.lock`, `.cargo_vcs_info.json`, `Cargo.toml.orig`) and re-apply these changes.
 
+## gpui-pre-linux 0.3.15
+
+GPUI's Linux backend, patched for the same window zoom. An open window takes a changed zoom at the
+start of its next frame: it keeps its size on the screen, and its size in GPUI's pixels changes.
+
+Changes (search for "Bunshn patch"):
+
+- `src/gpui_linux.rs`: `zoom()` / `set_zoom()`.
+- `src/linux/x11/window.rs`: `scale_factor` is the desktop's scale times `zoom()`; `apply_zoom()`,
+  called by `refresh()`; `set_size_hints()`, taken out of `X11WindowState::new`.
+- `src/linux/x11/client.rs`: `zoomed_scale()` in place of `scale_factor` for places, displays and
+  the input method.
+- `src/linux/wayland/window.rs`: `scale` is the compositor's scale times the window's `zoom`.
+  Everything sent to the compositor goes through `to_surface()`, everything it sends through
+  `from_surface()` or a division by `zoom`; `apply_zoom()`, called by `frame()`;
+  `set_window_geometry()`, one place for what two had. Popups and layer surfaces (Bunshn opens
+  none) stay unzoomed.
+- `src/linux/wayland/client.rs`: pointer, scroll and drag places come through `from_surface()`;
+  displays are measured in zoomed pixels.
+
+Upgrading GPUI: as above.
+
 ## dirs 5.0.1
 
 A stand-in, not a copy: the two functions `zed-font-kit` (GPUI fonts on Linux and macOS) calls, on

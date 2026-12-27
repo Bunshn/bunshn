@@ -111,9 +111,10 @@ GitHub builds each file from this repository. To check yours, run
 
 ## Platforms
 
-Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
-these features are missing: dictation (microphone capture), HTML
-snapshots and the Preview tab (WebView2), the tray icon and hide to tray, and window zoom.
+Windows comes first. Linux is built and tested too. There, dictation needs PipeWire's,
+PulseAudio's or ALSA's own programs, HTML snapshots need Chrome, Chromium, Edge or Brave, and the
+tray icon needs X11. The code also targets macOS, where dictation, HTML snapshots and the Preview
+tab, the tray icon and window zoom are missing.
 
 ## Build
 
