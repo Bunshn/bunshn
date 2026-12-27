@@ -5854,6 +5854,24 @@ async fn stdio_starts_a_server_when_none_runs() {
         .unwrap();
 }
 
+/// A server that holds the data dir but cannot be reached yet (it is starting, or the computer is
+/// busy) is waited for: a second one could not run beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_waits_for_a_server_that_is_slow_to_answer() {
+    let data = temp_dir("stdio-slow");
+    let server = start(&data).await;
+    let (pairing, away) = (data.join("pairing.json"), data.join("away"));
+    std::fs::rename(&pairing, &away).unwrap();
+    let d = data.clone();
+    let session = tokio::task::spawn_blocking(move || stdio_round_trip(d));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::rename(&away, &pairing).unwrap();
+    session.await.unwrap();
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects.len(), 2);
+    server.shutdown().await;
+}
+
 /// The other end of an SSH connection learns that the server here is gone, although it says
 /// nothing itself.
 #[tokio::test(flavor = "multi_thread")]
@@ -9646,6 +9664,80 @@ async fn the_orchestrator_is_told_to_delegate() {
     server.shutdown().await;
 }
 
+/// A project can be just a name. Each of its threads works in a folder of its own until the
+/// project gets one, and an agent with All access can make one too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_without_a_folder() {
+    use bunshn_protocol::AgentAccess;
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    assert_eq!(p.folder(), None);
+    let steer = Request::SetProjectSteering {
+        project_id: p.id.clone(),
+        text: "Trains only.".into(),
+    };
+    rig.call(steer).await;
+    let (main, old) = (p.default_thread_id.clone(), rig.thread.clone());
+    rig.project = p.clone();
+    let other = rig.new_thread("Hotels").await;
+    let mut folder = async |t: &ThreadId| {
+        let Workspace::Folder { path } = rig.snapshot_thread(t).await.workspace else {
+            panic!("no folder")
+        };
+        PathBuf::from(path)
+    };
+    let (in_main, in_other) = (folder(&main).await, folder(&other).await);
+    assert_ne!(in_main, in_other);
+    let turn = turn_in(&mut rig, &main, &in_main, "[fs write plan.txt=1] [text]").await;
+    assert!(in_main.join("plan.txt").exists() && turn.files_changed > 0);
+    let list = Request::ListCommands {
+        project_id: p.id.clone(),
+        provider: Provider::ClaudeCode,
+    };
+    rig.call(list).await;
+
+    // They are the threads of one project: they may look each other up, and only that.
+    turn_in(&mut rig, &other, &in_other, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &other));
+    let hello = mcp.rpc("initialize", json!({})).await;
+    let told = hello["result"]["instructions"].as_str().unwrap();
+    assert!(told.contains("a folder of this thread's own") && !told.contains("no project"));
+    let read = |t: &ThreadId| json!({"thread_id": t.0});
+    assert!(mcp.tool("read_thread", read(&main)).await.is_ok());
+    assert!(mcp.tool("read_thread", read(&old)).await.is_err());
+    let send = json!({"thread_id": main.0, "prompt": "[text]"});
+    assert!(mcp.tool("send_message", send).await.is_err());
+
+    rig.call(Request::SetAgentAccess {
+        thread_id: other.clone(),
+        access: Some(AgentAccess::All),
+    })
+    .await;
+    let made = mcp.tool("add_project", json!({"name": "Garden"})).await;
+    let made = made.unwrap();
+    assert!(made["path"].is_null() && made["name"] == "Garden", "{made}");
+    for bad in [
+        json!({}),
+        json!({"name": " "}),
+        json!({"name": "a", "path": "b"}),
+    ] {
+        assert!(mcp.tool("add_project", bad).await.is_err());
+    }
+
+    // All its folders go with it, and nothing else does.
+    rig.call(Request::RemoveProject { project_id: p.id }).await;
+    assert!(!in_main.exists() && !in_other.exists() && dir.exists());
+    let left = std::fs::read_dir(data.join("threads")).unwrap();
+    let left = left.filter(|f| f.as_ref().unwrap().path().is_dir());
+    assert_eq!(left.count(), 1, "that of Garden");
+}
+
 /// Every server lists "No project", last. A thread there works in a folder of its own, which its
 /// sub-threads share and which goes with it.
 #[tokio::test(flavor = "multi_thread")]
@@ -10970,6 +11062,21 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
     // Only for opening the thread, not for the turn in one that is open.
     let asked = log.lines().filter(|l| *l == "config/read").count();
     assert_eq!(asked, 1, "{log}");
+    server.shutdown().await;
+}
+
+/// A port that Bunshn picked could be another program's by the time OpenCode opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_picks_its_own_port_on_this_machine_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.turn("hello").await;
+    let log = std::fs::read_to_string(dir.join("fake-opencode.log")).unwrap();
+    let mut serves = log.lines().filter(|l| l.starts_with("args: serve"));
+    let args = "args: serve --hostname 127.0.0.1 --port 0";
+    assert!(log.contains(args), "{log}");
+    assert!(serves.all(|l| l == args), "{log}");
     server.shutdown().await;
 }
 
@@ -15414,6 +15521,83 @@ async fn a_stash_cut_off_half_way_is_undone_or_finished_at_the_next_start() {
         assert_eq!(rig.stashes().await, [], "state {state}");
         assert_eq!(exactly(&dir), open, "state {state}");
     }
+    server.shutdown().await;
+}
+
+/// Threads in folders of their own, each a repository, and the project gets another one later:
+/// what was stashed in one of them never goes into another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stash_stays_in_the_folder_of_its_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    rig.project = p.clone();
+    let (one, two) = (rig.new_thread("one").await, rig.new_thread("two").await);
+    let mut own = Vec::new();
+    for t in [&one, &two] {
+        let Workspace::Folder { path } = rig.snapshot_thread(t).await.workspace else {
+            panic!("no folder")
+        };
+        own.push(PathBuf::from(path));
+    }
+    for d in own.iter().chain([&dir]) {
+        dirty_repo(d);
+        branch_with(d, "fix", "a.txt", "fixed\n");
+    }
+    rig.call(Request::SetProjectFolders {
+        project_id: p.id.clone(),
+        folders: vec![dir.to_string_lossy().into_owned()],
+    })
+    .await;
+    let main = rig.new_thread("in the project").await;
+    assert_eq!(rig.snapshot_thread(&main).await.workspace, Workspace::Main);
+    let clean = [exactly(&own[1]), exactly(&dir)];
+
+    // To another branch and back again, in the other two.
+    std::fs::write(own[0].join("a.txt"), "open\n").unwrap();
+    let open = exactly(&own[0]);
+    rig.switch(&one, "fix", true).await.unwrap();
+    let stash = rig.stashes().await.remove(0);
+    let still = rig.snapshot_thread(&one).await;
+    assert!(matches!(still.workspace, Workspace::Folder { .. }));
+    assert_eq!(still.branch.as_deref(), Some("fix"));
+    for t in [&two, &main] {
+        rig.switch(t, "fix", false).await.unwrap();
+        rig.switch(t, "main", false).await.unwrap();
+        let refused = rig.bring_back(t, &stash.id).await.unwrap_err();
+        assert!(refused.contains("another checkout"), "{refused}");
+    }
+    assert_eq!(rig.stashes().await, [stash]);
+    assert_eq!([exactly(&own[1]), exactly(&dir)], clean);
+
+    // The server stopped while it brought the files back.
+    drop(rig);
+    server.shutdown().await;
+    git_in(&own[0], &["switch", "-q", "main"]);
+    in_db(&data, "UPDATE stashes SET state = 2");
+    server = start_offline(&data).await;
+    rig = Rig::new_existing(server.pairing(), &dir, one.clone()).await;
+    assert_eq!(rig.stashes().await, []);
+    assert_eq!(exactly(&own[0]), open);
+    assert_eq!([exactly(&own[1]), exactly(&dir)], clean);
+
+    // As a branch it goes into the repository it is from, also when another thread asks.
+    rig.switch(&one, "fix", true).await.unwrap();
+    let id = rig.stashes().await.remove(0).id;
+    let keep = Request::StashToBranch {
+        thread_id: main,
+        id,
+    };
+    rig.call(keep).await;
+    let has = |d: &Path| git_in(d, &["branch", "--list", "bunshn/stash-main"]).contains("stash");
+    assert_eq!(
+        (has(&own[0]), has(&own[1]), has(&dir)),
+        (true, false, false)
+    );
     server.shutdown().await;
 }
 

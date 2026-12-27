@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{SUMMARY_MAX, approval_json, truncate},
+    acp_adapter::{approval_json, truncate},
     job::{self, Tree},
     store::{Store, bad, lock, now_ms},
     terminal::{self, Pty, Scroll},
@@ -103,9 +103,12 @@ impl Screen {
     fn last_line(&self) -> String {
         let text = self.text();
         let line = text.lines().rev().find(|l| !l.trim().is_empty());
-        truncate(line.unwrap_or_default().trim(), SUMMARY_MAX)
+        truncate(line.unwrap_or_default().trim(), LAST_LINE_MAX)
     }
 }
+
+/// Of the last line of a command, for the list of commands.
+const LAST_LINE_MAX: usize = 160;
 
 struct Live {
     run: Run,
@@ -303,7 +306,7 @@ pub fn ask_user(
         thread_id: thread.clone(),
         approval_id: approval.clone(),
         tool_name: format!("{}__{tool}", crate::mcp::NAME),
-        input_summary: truncate(&summary, SUMMARY_MAX),
+        input_summary: summary,
         input_json: approval_json(input),
         call_id: st.open_call(thread, tool),
     };
