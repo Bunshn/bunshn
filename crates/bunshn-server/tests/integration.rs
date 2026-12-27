@@ -9468,6 +9468,120 @@ fn automation(
     }))
 }
 
+/// An agent makes no automation that prompts where more is done without the user than in its own
+/// thread. The user may, and one that is there keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_make_no_automation_that_may_do_more_than_they() {
+    use bunshn_protocol::{
+        AgentAccess::{All, Project},
+        AutomationTarget,
+    };
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let me = rig.new_thread("Agent").await;
+    rig.thread = me.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let access = |t: &ThreadId, access| Request::SetAgentAccess {
+        thread_id: t.clone(),
+        access: Some(access),
+    };
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: main.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(access(&me, Project)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let make = |target: &str| json!({"name": "Mine", "prompt": "look [text]", "daily_at": "03:00", "target": target});
+
+    // The project's main thread, and so a new one, does as much as this agent.
+    for target in ["new_thread", &main.0] {
+        let made = mcp.tool("create_automation", make(target)).await;
+        assert!(made.is_ok(), "{target}: {made:?}");
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    let before = list["automations"].as_array().unwrap().clone();
+    assert_eq!(before.len(), 2);
+
+    // Now it does more.
+    rig.call(mode(PermissionMode::BypassPermissions)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("a wider permission mode"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+    }
+    for target in ["self", "new_child"] {
+        let made = mcp.tool("create_automation", make(target)).await.unwrap();
+        let id = json!({"id": made["id"]});
+        mcp.tool("delete_automation", id).await.unwrap();
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    assert_eq!(list["automations"], json!(before));
+
+    // The one made before runs on, and the user's own is not held to anything.
+    let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
+    let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
+    else {
+        unreachable!()
+    };
+    users.target = AutomationTarget::NewThread;
+    let Response::Automation(users) = rig.call(Request::SaveAutomation(users)).await else {
+        panic!("automation")
+    };
+    let old = before
+        .iter()
+        .find(|a| a["target"] != format!("thread {}", main.0));
+    let old = old.unwrap()["id"].as_str().unwrap().to_owned();
+    for id in [old, users.id] {
+        rig.call(Request::RunAutomation { id }).await;
+        let new = rig
+            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+            .await;
+        let Event::ThreadCreated(new) = new else {
+            unreachable!()
+        };
+        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
+    }
+
+    // Antigravity edits without asking in Default too.
+    rig.call(mode(PermissionMode::Default)).await;
+    let harness = |provider| Request::SetThreadProvider {
+        thread_id: main.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(harness(Provider::Antigravity)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("Antigravity edits files"), "{err}");
+    }
+    rig.call(harness(Provider::ClaudeCode)).await;
+
+    // The same for what the thread may reach.
+    rig.call(access(&main, All)).await;
+    let said = mcp.tool("create_automation", make(&main.0)).await;
+    let err = said.expect_err("wider access");
+    assert!(err.contains("a wider access"), "{err}");
+
+    // And for its tools: a new thread has them all.
+    let few = json!({"prompt": "work [text]", "access": "project", "tools": ["create_automation"]});
+    let child = mcp.tool("spawn_thread", few).await.unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &child));
+    let said = mcp.tool("create_automation", make("new_thread")).await;
+    let err = said.expect_err("more tools");
+    assert!(err.contains("more tools"), "{err}");
+    server.shutdown().await;
+}
+
 /// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
 /// ends; a `NeedsApproval` automation fires when a thread asks for approval.
 #[tokio::test(flavor = "multi_thread")]
