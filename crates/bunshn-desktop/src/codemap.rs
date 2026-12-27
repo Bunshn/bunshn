@@ -98,7 +98,7 @@ fn split_path(path: &str) -> (&str, &str) {
 impl BunshnApp {
     /// Load the selected thread's code map when the Code tab is showing and it is not loaded.
     pub(crate) fn code_sync(&mut self, cx: &mut Context<Self>) {
-        if self.settings.panel_tab != PanelTab::Code || !self.settings.details_open {
+        if !self.settings.places.on_show(PanelTab::Code) {
             return;
         }
         if self.code.thread != self.selected {

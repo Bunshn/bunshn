@@ -45,6 +45,33 @@ flowchart LR
   if it can, so it can run beside the normal Bunshn on 7878.
 - On Windows a second launch shows the window that is already running.
 
+### macOS
+
+There are only test builds for macOS so far, for Apple Silicon. The line in the
+[README](../README.md#macos) installs the newest one. From the browser, macOS stops it once, as Bunshn
+is not signed with an Apple certificate:
+
+1. Download `bunshn-<version>-macos-aarch64.zip` of the newest test build from the
+   [releases](https://github.com/Bunshn/bunshn/releases) and open it. In Finder, drag **Bunshn** to
+   Applications **before you open it**: from Downloads it cannot update itself.
+2. Open it. macOS says that it cannot verify the app. Choose **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+4. Choose **Open Anyway**. The button is there for about an hour after step 2.
+5. Confirm with your password.
+
+- **Questions from macOS.** To macOS every version is a new app, so after an update it may ask again for
+  what you had allowed: other computers on your network, projects in Documents, Desktop or Downloads,
+  and the keychain. Agents run inside Bunshn, so it asks in Bunshn's name for them too. If something is
+  switched on in System Settings and still does not work, switch it off and on.
+- **Updates asked for from another device.** Such a question waits on the Mac's screen, and Bunshn may not
+  reach other computers or stored keys until someone answers it.
+- **The same protocol.** A test build for macOS comes some minutes after the others, and not at all if its
+  build failed. When a build changes the protocol, the Mac connects to your phone and other computers
+  again once it has that build too.
+- **To remove it,** run the line with `--uninstall` in place of `--dev`, or delete `Bunshn.app` and
+  `~/Library/Application Support/bunshn-app`. Your threads and settings stay in
+  `~/Library/Application Support/bunshn`.
+
 ## The window
 
 ```
@@ -599,7 +626,8 @@ Bunshn looks for a new version of its own line: a release finds releases, a test
 finds test builds. It downloads it in the background and checks its signature. The next start
 installs it, or **Restart to update** (Settings > General, or the arrow at the bottom of the
 sidebar), which asks first if agents are working. If the new version does not work on your computer,
-the old one comes back with your data as it was. The Linux `.deb` only tells you.
+the old one comes back with your data as it was. The Linux `.deb` only tells you. On macOS Bunshn has to
+be in Applications; if macOS does not let it replace itself, Settings has a line for Terminal to copy.
 
 Turn it off with **Update automatically**: then only **Look now** checks.
 A check asks GitHub for the list of releases, and says nothing about you or your projects.
@@ -661,8 +689,8 @@ In context:
 
 ## Platform support
 
-Windows is the primary platform. Linux is built and tested too, and the code is written to
-build on macOS, but these features are Windows-only today:
+Windows is the primary platform. Linux is built and tested too, and macOS has [test builds](#macos),
+but these features are Windows-only today:
 
 | Feature | Off Windows |
 |---|---|

@@ -428,7 +428,7 @@ fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
         app.selected = Some(id.clone());
         app.files.thread = Some(id.clone());
         app.code.thread = Some(id.clone());
-        app.settings.details_open = false;
+        app.settings.places.show_dock(false);
         let reverted = Event::FilesReverted {
             thread_id: id,
             paths: Vec::new(),
@@ -575,7 +575,7 @@ fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
     let mut press = |details: Option<bool>| {
         app.update_in(cx, |app, window, cx| {
             if let Some(open) = details {
-                app.settings.details_open = open;
+                app.settings.places.show_dock(open);
                 app.settings.panel_max = false;
                 cx.notify();
             } else {
@@ -583,7 +583,9 @@ fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
             }
         });
         cx.run_until_parked();
-        app.read_with(cx, |app, _| (app.sidebar_shown, app.settings.details_open))
+        app.read_with(cx, |app, _| {
+            (app.sidebar_shown, app.settings.places.dock_open())
+        })
     };
     assert_eq!(press(Some(false)), (true, false));
     assert_eq!(press(None), (false, false));
@@ -591,6 +593,26 @@ fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
     // No room for both: the panel hides the sidebar, and the button brings it back instead.
     assert_eq!(press(Some(true)), (false, true));
     assert_eq!(press(None), (true, false));
+}
+
+#[gpui_kit::test]
+fn the_diff_shortcut_hides_only_a_dock_with_the_diff(cx: &mut TestAppContext) {
+    use crate::place::{Places, Strip};
+    let (app, cx) = app(cx);
+    app.update_in(cx, |app, window, cx| {
+        app.settings.places = Places::docked(&[PanelTab::Files, PanelTab::Diff]);
+        app.toggle_diff(window, cx);
+        assert!(app.diff_open());
+        app.toggle_diff(window, cx);
+        assert!(!app.settings.places.dock_open());
+        // In a window, the dock is not its own.
+        app.settings.places = Places::docked(&[PanelTab::Files, PanelTab::Diff]);
+        app.settings.places.take_out(PanelTab::Diff);
+        app.toggle_diff(window, cx);
+        assert!(app.settings.places.dock_open() && app.diff_open());
+        let place = app.settings.places.place(PanelTab::Diff);
+        assert_eq!(place, Some(Strip::Own(PanelTab::Diff)));
+    });
 }
 
 #[gpui_kit::test]
@@ -620,9 +642,7 @@ fn a_long_diff_line_wraps_until_turned_off(cx: &mut TestAppContext) {
     app.update(cx, |app, _| {
         app.threads = vec![working(1)];
         app.selected = Some(app.threads[0].id.clone());
-        app.settings.details_open = true;
-        app.settings.panel_tabs = vec![PanelTab::Diff];
-        app.settings.panel_tab = PanelTab::Diff;
+        app.settings.places = crate::place::Places::docked(&[PanelTab::Diff]);
         app.diff.files = vec![file];
     });
     // The heights of the two lines, below the rows of the file and the hunk.
@@ -678,7 +698,7 @@ fn the_window_can_be_dragged_with_and_without_a_thread(cx: &mut TestAppContext) 
     let mut drag = Default::default();
     for threads in [vec![], vec![long], vec![on_branch]] {
         app.update(cx, |app, cx| {
-            app.settings.details_open = false;
+            app.settings.places.show_dock(false);
             app.selected = threads.first().map(|t| t.id.clone());
             app.threads = threads;
             cx.notify();

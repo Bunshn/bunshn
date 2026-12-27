@@ -10,6 +10,8 @@ use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::ProjectId;
 use serde::{Deserialize, Serialize};
 
+use crate::place::Places;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -414,7 +416,9 @@ pub struct Settings {
     pub group: Group,
     /// Show the pinned global Orchestrator thread (opt-in; needs server support).
     pub global_thread: bool,
-    pub details_open: bool,
+    /// The tool panel: what is open, and where.
+    #[serde(flatten)]
+    pub places: Places,
     pub sidebar_open: bool,
     /// Base UI font size in px.
     pub ui_font_size: f32,
@@ -453,9 +457,6 @@ pub struct Settings {
     pub code_font: String,
     /// Syntax theme name from `theme::SYNTAX_THEMES`; empty matches the palette.
     pub syntax_theme: String,
-    pub panel_tab: PanelTab,
-    /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
-    pub panel_tabs: Vec<PanelTab>,
     /// Tool panel width in px (the user drags it).
     pub panel_width: f32,
     /// Tool panel fills the window up to the sidebar.
@@ -532,7 +533,7 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             group: Group::default(),
             global_thread: false,
-            details_open: false,
+            places: Places::default(),
             sidebar_open: true,
             ui_font_size: 14.,
             reduce_motion: false,
@@ -556,8 +557,6 @@ impl Default for Settings {
             palette: PaletteChoice::default(),
             code_font: String::new(),
             syntax_theme: String::new(),
-            panel_tab: PanelTab::default(),
-            panel_tabs: vec![PanelTab::Context],
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
@@ -662,19 +661,7 @@ impl Settings {
         if let Some(old) = s.notifications.take() {
             s.notify = crate::notify::Notify::from_old(old);
         }
-        // These show something of this session; the selected tab is always in the strip.
-        let gone = |t: PanelTab| {
-            use PanelTab::{Handoff, Log, Preview, Thread};
-            matches!(t, Preview | Thread | Handoff | Log)
-        };
-        s.panel_tabs.retain(|&t| !gone(t));
-        s.panel_tabs.dedup();
-        if gone(s.panel_tab) {
-            s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
-        }
-        if !s.panel_tabs.contains(&s.panel_tab) {
-            s.panel_tabs.push(s.panel_tab);
-        }
+        s.places.restore();
         s
     }
 

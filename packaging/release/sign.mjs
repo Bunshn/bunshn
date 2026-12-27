@@ -4,10 +4,12 @@
 //   UPDATE_KEY=... node sign.mjs VERSION  writes bunshn-VERSION-update.txt for the files in this folder,
 //                                         and beside it .sig, the same key's signature of that file
 //                                         for `ssh-keygen` (scripts/install.sh and install.ps1)
+//   UPDATE_KEY=... node sign.mjs VERSION macos  the same for the files for macOS alone, as
+//                                         bunshn-VERSION-macos-update.txt: they come later, or not at all
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const [what, file] = process.argv.slice(2);
+const [what, file] = process.argv.slice(2); // or a version, and `macos`
 const publicHex = (key) =>
   Buffer.from(createPublicKey(key).export({ format: "jwk" }).x, "base64url").toString("hex");
 
@@ -43,8 +45,10 @@ if (what === "new-key") {
   const key = createPrivateKey(process.env.UPDATE_KEY);
   if (!known.includes(publicHex(key))) throw new Error("UPDATE_KEY does not belong to a key in update-keys.txt");
 
-  const files = readdirSync(".").filter((f) => f.startsWith(`bunshn-${what}-`) && !/-update\.txt(\.sig)?$/.test(f));
-  if (!files.length) throw new Error(`no files of ${what} here`);
+  if (file !== undefined && file !== "macos") throw new Error(`no list for ${file}`);
+  const start = file ? `bunshn-${what}-macos` : `bunshn-${what}`;
+  const files = readdirSync(".").filter((f) => f.startsWith(`${start}-`) && !/-update\.txt(\.sig)?$/.test(f));
+  if (!files.length) throw new Error(`no files ${start}-* here`);
   const lines = files.sort().map((f) => {
     const data = readFileSync(f);
     return `${createHash("sha256").update(data).digest("hex")} ${data.length} ${f}\n`;
@@ -55,7 +59,7 @@ if (what === "new-key") {
   if (!protocol) throw new Error("no PROTOCOL_VERSION");
   const body = `bunshn ${what}\nprotocol ${protocol}\n${lines.join("")}`;
   const list = `${sign(null, Buffer.from(body), key).toString("hex")}\n${body}`;
-  writeFileSync(`bunshn-${what}-update.txt`, list);
-  writeFileSync(`bunshn-${what}-update.txt.sig`, sshSignature(list, key));
+  writeFileSync(`${start}-update.txt`, list);
+  writeFileSync(`${start}-update.txt.sig`, sshSignature(list, key));
   console.log(body);
 }

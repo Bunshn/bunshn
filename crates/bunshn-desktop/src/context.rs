@@ -17,7 +17,12 @@ use crate::theme::palette;
 impl BunshnApp {
     /// The Session tab: Tasks, Sub-threads, Running and Changes open; Usage and Details closed. A card
     /// with nothing to show is left out.
-    pub(crate) fn render_context(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_context(
+        &self,
+        t: &Thread,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let lead = |glyph: &str, text: String| {
             div()
@@ -183,7 +188,7 @@ impl BunshnApp {
             let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
             c = c.child(self.card("changes", "Changes", summary, true, block, cx));
         }
-        c = c.children(self.render_pull(t, cx));
+        c = c.children(self.render_pull(t, width, cx));
         if let Some((summary, rows)) = self.render_stashes(t, cx) {
             c = c.child(self.card("stashed", "Stashed", summary, true, rows, cx));
         }

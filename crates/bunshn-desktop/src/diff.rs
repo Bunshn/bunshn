@@ -28,6 +28,7 @@ use crate::files::in_folder;
 use crate::image_gallery::MessageCache;
 use crate::picker::leaf;
 
+use crate::place::Strip;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -470,8 +471,9 @@ impl BunshnApp {
     // ---- the tab --------------------------------------------------------------------------
 
     pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.diff_open() {
-            self.settings.details_open = false;
+        let docked = self.settings.places.place(PanelTab::Diff) == Some(Strip::Dock);
+        if docked && self.diff_open() {
+            self.settings.places.show_dock(false);
             self.save_settings();
             cx.notify();
         } else {
@@ -638,7 +640,7 @@ impl BunshnApp {
             self.latest = None;
             return;
         };
-        if !self.settings.details_open {
+        if !self.settings.places.any_on_show() {
             return;
         }
         if self

@@ -102,8 +102,7 @@ impl BunshnApp {
         let id = run.id;
         upsert(runs, run, |r| &r.id);
         // Only its row in the chat and the Session tab show the last line.
-        let s = &self.settings;
-        let tab = s.details_open && s.panel_tab == PanelTab::Context;
+        let tab = self.settings.places.on_show(PanelTab::Context);
         if here && (news || tab || self.sees_run(id)) {
             cx.notify();
         }
@@ -267,7 +266,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded();
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.settings.details_open = false;
+            app.settings.places.show_dock(false);
             app.threads = vec![drawn::working(1), drawn::working(2)];
             app.select(here(), window, cx);
         });
