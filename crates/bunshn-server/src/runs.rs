@@ -59,6 +59,8 @@ const TELL_GAP: Duration = Duration::from_secs(1);
 pub enum Phase {
     /// The user is asked whether it may run.
     Asks,
+    /// The user has answered, or nobody waits for it any more, and what follows is on its way.
+    Answered,
     Runs,
     Ended,
     /// It never ran.
@@ -204,7 +206,7 @@ impl Entry {
     }
 
     fn going(&self) -> bool {
-        matches!(self.phase(), Phase::Asks | Phase::Runs)
+        matches!(self.phase(), Phase::Asks | Phase::Answered | Phase::Runs)
     }
 
     /// Whether clients have it on their list.
@@ -217,7 +219,7 @@ impl Entry {
         self.phase.send_if_modified(|p| {
             let asks = *p == Phase::Asks;
             if asks {
-                *p = Phase::Runs;
+                *p = Phase::Answered;
             }
             asks
         })
@@ -239,7 +241,8 @@ impl Entry {
     /// Wait at most `answer` for the user to allow it, then at most `end` for it to end.
     pub async fn wait(&self, answer: Duration, end: Duration) {
         let mut phase = self.phase.subscribe();
-        let _ = timeout(answer, phase.wait_for(|p| *p != Phase::Asks)).await;
+        let asks = |p: &Phase| matches!(p, Phase::Asks | Phase::Answered);
+        let _ = timeout(answer, phase.wait_for(|p| !asks(p))).await;
         let over = |p: &Phase| matches!(p, Phase::Ended | Phase::Refused);
         let _ = timeout(end, phase.wait_for(over)).await;
     }
@@ -250,7 +253,7 @@ impl Entry {
         let note = l.note.as_deref();
         let secs = (l.run.ended_at.unwrap_or_else(now_ms) - l.run.started_at) / 1000;
         let state = match (self.phase(), l.run.code) {
-            (Phase::Asks, _) => "waits until the user allows it".to_owned(),
+            (Phase::Asks | Phase::Answered, _) => "waits until the user allows it".to_owned(),
             (Phase::Refused, _) => format!("did not run: {}", note.unwrap_or("the user said no")),
             (Phase::Runs, _) => format!("runs, since {secs} s"),
             (Phase::Ended, code) => {
@@ -567,6 +570,7 @@ impl Runs {
                 format!("the user said no: {m}")
             }));
         } else {
+            entry.phase.send_replace(Phase::Runs);
             self.start(&entry);
         }
         Some(told)
@@ -770,5 +774,47 @@ impl Live {
             s.0.resize(TermSize::new(size.cols.into(), size.rows.into()));
             self.size = (size.cols, size.rows);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::Request;
+
+    /// The agent waits with no time for the command itself, and wakes between the user's no and
+    /// what follows from it, which the locked store holds up here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_command_never_seems_to_run() {
+        let dir = crate::temp::temp_dir("runs");
+        let mut store = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let store = Arc::new(Mutex::new(store));
+        let runs = Runs::new(store.clone());
+        let entry = runs.begin(&p.default_thread_id, "echo x").unwrap();
+        assert!(entry.phase() == Phase::Asks);
+
+        let held = lock(&store);
+        let (r, id) = (runs.clone(), entry.approval.clone());
+        let no = std::thread::spawn(move || r.answer(&id, ApprovalDecision::Deny, None));
+        while entry.phase() == Phase::Asks {
+            std::thread::yield_now();
+        }
+        assert!(!entry.listed());
+        assert!(!entry.state().contains("runs"), "{}", entry.state());
+        let e = entry.clone();
+        let agent = tokio::spawn(async move {
+            e.wait(Duration::from_secs(60), Duration::ZERO).await;
+            e.state()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!agent.is_finished());
+        drop(held);
+        let said = agent.await.unwrap();
+        assert!(said.contains("did not run: the user said no"), "{said}");
+        no.join().unwrap().unwrap().unwrap();
     }
 }
