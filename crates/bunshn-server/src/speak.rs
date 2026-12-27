@@ -28,6 +28,9 @@ type Loaded = Arc<Mutex<Option<(Arc<Speaker>, Instant)>>>;
 
 pub struct Voices {
     dir: PathBuf,
+    /// Where `dir` is not Bunshn's own folder: the list of the files that it fetched into it, one
+    /// path a line. No others are deleted.
+    fetched: Option<PathBuf>,
     /// The files a voice needs; not the real ones in tests.
     files: fn(&str) -> Vec<Fetch>,
     loaded: Loaded,
@@ -69,7 +72,8 @@ impl Voices {
         let own = std::env::var_os("BUNSHN_SPEAK_DIR").map(PathBuf::from);
         let shared = own.is_some();
         let dir = own.unwrap_or_else(|| data.join("models").join("kokoro"));
-        let new = Self::with(dir, bunshn_speak::files);
+        let list = shared.then(|| data.join("fetched-voices.txt"));
+        let new = Self::with(dir, list, bunshn_speak::files);
         // What a server that was killed had fetched. Another one may use a shared folder now.
         if !shared {
             for path in new.all() {
@@ -79,9 +83,10 @@ impl Voices {
         new
     }
 
-    fn with(dir: PathBuf, files: fn(&str) -> Vec<Fetch>) -> Self {
+    fn with(dir: PathBuf, fetched: Option<PathBuf>, files: fn(&str) -> Vec<Fetch>) -> Self {
         Self {
             dir,
+            fetched,
             files,
             loaded: Default::default(),
             busy: Default::default(),
@@ -97,6 +102,28 @@ impl Voices {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Those of them that are Bunshn's to delete.
+    fn ours(&self) -> Vec<PathBuf> {
+        let mut all = self.all();
+        if let Some(list) = &self.fetched {
+            let list = std::fs::read_to_string(list).unwrap_or_default();
+            all.retain(|p| list.lines().any(|l| Path::new(l) == p));
+        }
+        all
+    }
+
+    /// Bunshn fetched these.
+    fn note(&self, files: &[(PathBuf, Fetch)]) -> std::io::Result<()> {
+        let Some(list) = &self.fetched else {
+            return Ok(());
+        };
+        let mut all = std::fs::read_to_string(list).unwrap_or_default();
+        for (path, _) in files {
+            all += &format!("{}\n", path.display());
+        }
+        std::fs::write(list, all)
     }
 
     fn missing(&self, voice: &str) -> Vec<(PathBuf, Fetch)> {
@@ -226,6 +253,11 @@ impl Voices {
                 tell(state);
             };
             let why = me.fetch(&files, &cancel, tell_of);
+            if why.is_ok()
+                && let Err(e) = me.note(&files)
+            {
+                eprintln!("speak: {e}");
+            }
             if why.is_err() {
                 for (path, _) in &files {
                     let _ = std::fs::remove_file(download::part_path(path));
@@ -327,21 +359,27 @@ impl Voices {
         self.state_of(&job, bunshn_client::aloud::VOICE)
     }
 
-    /// Delete every voice and the model, once what is being spoken is done.
+    /// Delete every voice and the model, once what is being spoken is done. In a folder that is
+    /// not Bunshn's own, only what it fetched.
     pub fn remove(&self) -> VoiceState {
         self.cancel();
         let _busy = lock(&self.busy);
         *lock(&self.loaded) = None;
-        for path in self.all() {
+        for path in self.ours() {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 eprintln!("speak: {e}");
             }
         }
-        // Only if nothing else is in them.
-        let _ = std::fs::remove_dir(self.dir.join("voices"));
-        let _ = std::fs::remove_dir(&self.dir);
+        match &self.fetched {
+            Some(list) => drop(std::fs::remove_file(list)),
+            None => {
+                // Only if nothing else is in them.
+                let _ = std::fs::remove_dir(self.dir.join("voices"));
+                let _ = std::fs::remove_dir(&self.dir);
+            }
+        }
         self.state(bunshn_client::aloud::VOICE)
     }
 }
@@ -403,7 +441,7 @@ mod tests {
     fn voices(name: &str, files: fn(&str) -> Vec<Fetch>) -> Arc<Voices> {
         let dir = std::env::temp_dir().join(format!("bunshn-voice-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Arc::new(Voices::with(dir, files))
+        Arc::new(Voices::with(dir, None, files))
     }
 
     /// Start the download; the last state it tells.
@@ -460,6 +498,27 @@ mod tests {
         assert!(v.dir.join("model").exists());
         assert_eq!(v.remove(), missing);
         assert!(!v.dir.exists());
+    }
+
+    /// `BUNSHN_SPEAK_DIR`: what somebody else put there stays.
+    #[test]
+    fn remove_deletes_only_what_was_fetched() {
+        let own = voices("shared", |_| fetches("ok", ABC));
+        let dir = own.dir.clone();
+        std::fs::create_dir_all(dir.join("voices")).unwrap();
+        std::fs::write(dir.join("model"), "abc").unwrap();
+        let list = dir.join("list.txt");
+        let shared = || Arc::new(Voices::with(dir.clone(), Some(list.clone()), own.files));
+        shared().remove();
+        assert!(dir.join("model").exists(), "nothing was fetched");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared().download("bf_emma", move |s| tx.send(s).unwrap());
+        assert_eq!(rx.iter().last(), Some(VoiceState::Ready));
+        // Also after a restart.
+        shared().remove();
+        assert!(dir.join("model").exists() && !dir.join("voices/v.pt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
