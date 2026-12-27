@@ -318,7 +318,7 @@ fn key(thread: &ThreadId, ask: Option<&ApprovalId>) -> String {
 
 impl State {
     /// What a thread asks first: that is what its alert is about.
-    fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
+    pub fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
         self.asks.get(id)?.list.first()
     }
 
@@ -512,8 +512,10 @@ impl State {
             }
         }
         let threads = &self.threads;
-        self.unasked
-            .retain(|id, _| threads.iter().any(|t| t.id == *id));
+        let here = |id: &ThreadId| threads.iter().any(|t| t.id == *id);
+        self.unasked.retain(|id, _| here(id));
+        self.goals.retain(|id, _| here(id));
+        self.limits.retain(|id, _| here(id));
         // One without a main thread is "No project".
         self.projects
             .retain(|p| p.id.0.len() <= ID && p.default_thread_id.0.len() <= ID);

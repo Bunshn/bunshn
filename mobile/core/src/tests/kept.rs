@@ -207,6 +207,33 @@ fn threads_and_opened_chats_are_there_without_the_computer() {
     assert!(phone.requests.try_recv().is_err());
 }
 
+/// The computer does not say again what did not change since.
+#[test]
+fn goals_and_limits_are_known_after_a_start() {
+    let phone = read(&["a"]);
+    phone.event(
+        11,
+        Event::LimitStopChanged {
+            thread_id: tid("a"),
+            stop: Some(bunshn_protocol::LimitStop {
+                thread_id: tid("a"),
+                name: "5-hour".into(),
+                resets_at: None,
+                resume_at: None,
+                held: false,
+                tries: 0,
+            }),
+        },
+    );
+    let phone = start(phone.stop());
+    phone.core.open("a".into());
+    assert_eq!(phone.core.working_line(), None, "it may be over by now");
+    phone.at(11, 11);
+    phone.hear(NetMsg::Online(None, vec![]));
+    let line = phone.core.working_line().unwrap();
+    assert_eq!(line.lead, "5-hour limit");
+}
+
 #[test]
 fn only_what_is_new_is_loaded() {
     let phone = start(read(&["a", "b"]).stop());

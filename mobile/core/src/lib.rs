@@ -35,6 +35,7 @@ mod unsent;
 mod update;
 mod usage;
 mod watch;
+mod work;
 
 use std::{
     collections::HashMap,
@@ -2202,35 +2203,21 @@ impl Core {
         lock(&self.inner).chat(detail)
     }
 
-    /// A step of the open thread, with what went in and came back.
+    /// A step of the open thread, or of one below it, with what went in and came back.
     pub fn step(&self, id: String) -> Option<StepView> {
         let mut me = lock(&self.inner);
         me.whole_chat();
-        let steps = me
-            .state
-            .shown_log()?
-            .rows
-            .iter()
-            .rev()
-            .filter_map(log::step);
-        let step = steps.into_iter().find(|s| s.call_id == id)?;
-        let at = me.state.place(&me.state.open_thread()?.id);
-        let kept = me.state.shown_log().is_some_and(|log| log.kept);
+        let open = (&me.state.open_thread()?.id, me.state.shown_log()?);
+        let find = |(of, log): (_, &log::Log)| {
+            let mut steps = log.rows.iter().rev().filter_map(log::step);
+            Some((of, log.kept, steps.find(|s| s.call_id == id)?.clone()))
+        };
+        let (of, kept, step) = find(open).or_else(|| me.state.logs.iter().find_map(find))?;
+        let at = me.state.place(of);
         Some(StepView {
             away: kept && step.ok.is_some(),
-            ..StepView::new(step, &at)
+            ..StepView::new(&step, &at)
         })
-    }
-
-    /// "Working for 2m 5s", "" when the open thread does not work.
-    pub fn working(&self) -> String {
-        lock(&self.inner).working()
-    }
-
-    /// `Card::when` as it is now: a running turn's time goes on.
-    pub fn turn_time(&self, thread_id: String) -> String {
-        let me = lock(&self.inner);
-        me.state.turn_time(&ThreadId(thread_id))
     }
 
     /// The app's theme, as for `brand_palette`: diagrams are drawn in it.
@@ -2681,11 +2668,12 @@ pub fn brand_palette(palette: String, dark: bool) -> HashMap<String, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{Ask, Card, Detail, Item};
+    use crate::chat::{Ask, Detail, Item};
     use crate::computers::tests::{folder, pairing};
     use crate::live::Seen;
     use crate::model::tests::{msg, project, thread, tid};
     use crate::strip::{Reach, Sheet};
+    use crate::work::{Worker, WorkerState};
     use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
         DiffScope, ErrorCode, Message, ORCHESTRATOR_PROJECT, PermissionMode, PlanEntry, PlanStatus,
@@ -4866,12 +4854,16 @@ mod tests {
     }
 
     impl Phone {
-        fn card(&self) -> Card {
-            let card = |i| match i {
-                Item::SubThread { card } => Some(card),
-                _ => None,
+        fn workers(&self) -> Vec<Worker> {
+            let rows = |i| match i {
+                Item::Workers { rows } => rows,
+                _ => Vec::new(),
             };
-            self.items().into_iter().find_map(card).unwrap()
+            self.items().into_iter().flat_map(rows).collect()
+        }
+
+        fn card(&self) -> Worker {
+            self.workers().remove(0)
         }
 
         fn ask(&self) -> Ask {
@@ -4942,7 +4934,7 @@ mod tests {
         let rows = || -> Vec<String> {
             let item = |s: crate::chat::Shown| match s.item {
                 Item::User { text, .. } => format!("{text}@{}", s.key),
-                Item::SubThread { .. } => "card".into(),
+                Item::Workers { .. } => "card".into(),
                 _ => "?".into(),
             };
             phone.chat().items.into_iter().map(item).collect()
@@ -5109,7 +5101,7 @@ mod tests {
             "Bash",
             r#"{"command":"cd /Shop && cargo bench"}"#,
         )]);
-        assert_eq!(phone.card().status, Status::NeedsYou);
+        assert_eq!(phone.card().state, WorkerState::NeedsYou);
         let reach = ["a", "kid", "b"].map(|id| phone.core.reach(id.into()));
         assert_eq!(reach, [Reach::Here, Reach::Strip, Reach::Notify]);
         let ask = phone.ask();
@@ -5413,6 +5405,7 @@ mod tests {
     fn back_from_a_sub_thread_is_its_parents_chat() {
         let phone = waiting(vec![wants("Bash", "{}")]);
         let core = &phone.core;
+        phone.asked();
         core.open("kid".into());
         assert!(matches!(&phone.items()[..], [Item::Asks { .. }]));
         // Meanwhile the parent's chat goes on, and both are there without asking again.
@@ -5426,7 +5419,8 @@ mod tests {
         core.leave();
         assert_eq!(phone.chat().thread_id, "a");
         assert_eq!(phone.items().last(), Some(&user("go on")));
-        assert!(phone.asked().0.is_empty());
+        let runs = |id: &str| Request::GetRuns { thread_id: tid(id) };
+        assert_eq!(phone.asked().0, [runs("kid"), runs("a")]);
         core.leave();
         assert_eq!(core.chat(Detail::ShowAll), None);
         // From the list, Back is the list.
@@ -6679,17 +6673,12 @@ mod tests {
         assert_eq!(strip.what, "Run command?  adb install");
         assert_eq!(strip.count, 3);
         // The card between the two is not done.
-        let cards: Vec<_> = phone.items().into_iter().collect();
-        let card = |id: &str| {
-            let its = cards.iter().find_map(|i| match i {
-                Item::SubThread { card } if card.thread_id == id => Some(card.clone()),
-                _ => None,
-            });
-            its.unwrap()
-        };
+        let cards = phone.workers();
+        let card = |id: &str| cards.iter().find(|w| w.id == id).unwrap().clone();
         let build = card("build");
         assert_eq!((&*build.below, build.asking), ("emu", 1));
-        assert!(!build.done && build.ask.is_none());
+        assert_eq!(build.state, WorkerState::Below);
+        assert!(build.ask.is_none());
         // The oldest of its own.
         assert_eq!(card("desk").ask.unwrap().id, "2");
 
@@ -6986,6 +6975,217 @@ mod tests {
         assert_eq!(phone.sheet().over, "No longer needed");
     }
 
+    /// The chat of "a" is open and works, with a helper, a command and the sub-thread "kid".
+    fn busy() -> Phone {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let (_, last) = phone.asked();
+        let runs = vec![bunshn_protocol::Run {
+            id: 7,
+            command: "npm run dev".into(),
+            started_at: now_ms() - 61_000,
+            ended_at: None,
+            code: None,
+            last_line: "ready\n".into(),
+            action: None,
+            setup: false,
+        }];
+        // Whatever else was asked for, it takes no list of commands.
+        for id in 1..=last {
+            phone.hear(NetMsg::Response(id, Ok(Response::Runs(runs.clone()))));
+        }
+        let kid = Thread {
+            parent_id: Some(tid("a")),
+            provider: Provider::Codex,
+            origin: Some(ThreadOrigin::Agent),
+            status: ThreadStatus::Working,
+            ..thread("kid", "p", now_ms() - 5_000)
+        };
+        let step = |call: &str, name: &str, input: &str| {
+            let mut e = log::tests::start(call, name, input);
+            if let Event::ToolCallStarted { thread_id, .. } = &mut e {
+                *thread_id = tid("a");
+            }
+            e
+        };
+        for e in [
+            step("h", "Task", r#"{"description":"Find the largest files"}"#),
+            step(
+                "r",
+                "mcp__bunshn__run_command",
+                r#"{"command":"npm run dev"}"#,
+            ),
+            Event::ToolCallFinished {
+                thread_id: tid("a"),
+                call_id: "r".into(),
+                ok: true,
+                output_excerpt: "Command 7 runs, and goes on.".into(),
+            },
+            Event::ThreadCreated(kid),
+        ] {
+            phone.hear(NetMsg::Event(e));
+        }
+        phone.status(ThreadStatus::Working);
+        phone
+    }
+
+    impl Phone {
+        /// The working line: its words, and what works below.
+        fn line(&self) -> Option<(String, String)> {
+            let l = self.core.working_line()?;
+            let below: Vec<_> = l.below.into_iter().map(|b| b.text).collect();
+            let words = format!("{:?}: {} | {}", l.mark, l.lead, l.what);
+            Some((words, below.join(", ")))
+        }
+
+        fn is_at(&self, words: &str, below: &str) {
+            assert_eq!(self.line(), Some((words.to_owned(), below.to_owned())));
+        }
+    }
+
+    #[test]
+    fn what_works_below_shares_a_frame_and_a_list() {
+        let phone = busy();
+        let rows = |all: Vec<Worker>| -> Vec<String> {
+            let row = |w: Worker| format!("{} | {} | {} | {:?}", w.title, w.about, w.line, w.state);
+            all.into_iter().map(row).collect()
+        };
+        let [helper, command, kid] = [
+            "Find the largest files | Helper |  | Working",
+            "npm run dev | Command | ready | Working",
+            "kid | Sub-thread · Codex |  | Working",
+        ];
+        // One frame has them all.
+        let blocks = phone.items().into_iter().filter_map(|i| match i {
+            Item::Workers { rows } => Some(rows),
+            _ => None,
+        });
+        let blocks: Vec<_> = blocks.map(rows).collect();
+        assert_eq!(blocks, [[helper, command, kid]]);
+        let list = || {
+            let list = phone.core.work();
+            let all = list.rows.iter().map(|r| r.worker.clone()).collect();
+            (list.headline, list.going, rows(all))
+        };
+        let (headline, going, all) = list();
+        assert_eq!((&*headline, going), ("3 at work", 3));
+        assert_eq!(all, [kid, command, helper]);
+        assert!(phone.core.step("h".into()).is_some());
+        // What it lost touch with, it does not call running.
+        phone.hear(gone());
+        assert!(
+            list()
+                .2
+                .contains(&"npm run dev | Command | Was running | Stopped".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_line_says_what_the_open_chat_does() {
+        let phone = busy();
+        let all = "1 sub-thread, 1 helper, 1 command";
+        phone.is_at("Waits: Waiting for | Find the largest files", all);
+        let hear = |e| phone.hear(NetMsg::Event(e));
+        let step = |call: &str, name: &str, input: &str| Event::ToolCallStarted {
+            thread_id: tid("a"),
+            call_id: call.into(),
+            name: name.into(),
+            input_summary: call.into(),
+            input_json: input.into(),
+        };
+        hear(step("t", "Bash", r#"{"command":"cargo test"}"#));
+        phone.is_at("Works: Running | cargo test", all);
+
+        // A goal leads it with its round; only that round is kept.
+        let round = |number, ended_at| bunshn_protocol::GoalRound {
+            number,
+            started_at: 1,
+            ended_at,
+            tokens: 0,
+            reason: "2 tests fail".into(),
+        };
+        let goal = bunshn_protocol::Goal {
+            thread_id: tid("a"),
+            text: "all tests pass".into(),
+            status: bunshn_protocol::GoalStatus::Working,
+            cap: bunshn_protocol::GoalCap::default(),
+            rounds: vec![round(1, Some(2)), round(2, None)],
+            cents: 0,
+            tokens: 0,
+        };
+        let of = goal.cap.rounds;
+        hear(Event::GoalChanged {
+            thread_id: tid("a"),
+            goal: Some(goal),
+        });
+        phone.is_at(&format!("Works: Round 2 of {of} | Running cargo test"), all);
+        hear(Event::GoalRound {
+            thread_id: tid("a"),
+            round: round(3, None),
+            cents: 1,
+            tokens: 1,
+        });
+        phone.is_at(&format!("Works: Round 3 of {of} | Running cargo test"), all);
+        assert_eq!(
+            lock(&phone.core.inner).state.goals[&tid("a")].rounds.len(),
+            1
+        );
+
+        // A limit is before that, by this phone's clock, and what the user is asked before all.
+        let at = now_ms() + 60_000;
+        let stop = |stop| Event::LimitStopChanged {
+            thread_id: tid("a"),
+            stop,
+        };
+        hear(stop(Some(bunshn_protocol::LimitStop {
+            thread_id: tid("a"),
+            name: "5-hour".into(),
+            resets_at: Some(at),
+            resume_at: Some(at),
+            held: true,
+            tries: 0,
+        })));
+        let line = phone.line().unwrap().0;
+        assert!(line.starts_with("Limit: 5-hour limit | goes on "), "{line}");
+        hear(wants_of("a", "one", "make"));
+        phone.status(ThreadStatus::NeedsYou);
+        phone.is_at("NeedsYou: Needs you | Run command?", all);
+
+        // Its own turn is over, but its sub-thread works on: that keeps the line, a command does not.
+        hear(stop(None));
+        phone.hear(ended("a"));
+        phone.status(ThreadStatus::Idle);
+        phone.is_at("Waits: 1 sub-thread at work | ", "1 command");
+        let mut kid = thread("kid", "p", 5);
+        kid.parent_id = Some(tid("a"));
+        hear(Event::ThreadUpdated(kid));
+        assert_eq!(phone.line(), None);
+    }
+
+    #[test]
+    fn older_finished_ones_fold_but_none_that_waits_for_a_word() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        for n in 0..6 {
+            let call = format!("h{n}");
+            phone.hear(NetMsg::Event(Event::ToolCallStarted {
+                thread_id: tid("a"),
+                call_id: call.clone(),
+                name: "Agent".into(),
+                input_summary: call.clone(),
+                input_json: String::new(),
+            }));
+            phone.hear(NetMsg::Event(Event::ToolCallFinished {
+                thread_id: tid("a"),
+                call_id: call,
+                ok: n != 0,
+                output_excerpt: "found".into(),
+            }));
+        }
+        let folds: Vec<_> = phone.workers().into_iter().map(|w| w.folds).collect();
+        assert_eq!(folds, [false, true, true, false, false, false]);
+    }
+
     /// The switch of the project is off: as before, only the thread itself and its parent's card.
     #[test]
     fn a_project_can_keep_its_requests_down() {
@@ -6995,10 +7195,8 @@ mod tests {
         core.show_above("p".into(), false);
         assert!(!core.shows_above("p".into()));
         assert!(core.strip().is_none());
-        let cards = phone.items().into_iter().filter_map(|i| match i {
-            Item::SubThread { card } => Some((card.asking, card.ask.is_some())),
-            _ => None,
-        });
+        let cards = phone.workers().into_iter();
+        let cards = cards.map(|w| (w.asking, w.ask.is_some()));
         assert!(cards.eq([(0, false), (0, true)]));
         // Marks and notifications stay; only the thread itself holds one back.
         let marks = core.threads(true, false, false).into_iter();
