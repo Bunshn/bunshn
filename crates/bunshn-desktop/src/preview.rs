@@ -14,6 +14,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::html::{Base, PreviewRect, document};
+use crate::image_view::ImageView;
 use crate::linked_image::Source;
 use crate::panel::toolbar;
 use crate::settings::PanelTab;
@@ -22,7 +23,7 @@ use crate::theme::{self, palette};
 
 pub(crate) enum Preview {
     Html,
-    Image(Source),
+    Image(Entity<ImageView>),
 }
 
 impl BunshnApp {
@@ -93,7 +94,11 @@ impl BunshnApp {
         if matches!(self.preview, Some(Preview::Html)) {
             self.html.close_preview();
         }
-        self.preview = Some(Preview::Image(source.clone()));
+        // A new view, so the picture starts fitted.
+        let cache = self.linked_images.clone();
+        let shown = source.clone();
+        let view = cx.new(|cx| ImageView::new(cache, shown, cx));
+        self.preview = Some(Preview::Image(view));
         self.linked_images
             .update(cx, |cache, _| cache.pin(Some(source.clone())));
         crate::linked_image::load(&self.linked_images, source, true, cx);
@@ -114,8 +119,8 @@ impl BunshnApp {
     }
 
     pub(crate) fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(Preview::Image(source)) = &self.preview {
-            return self.render_image_preview(source, cx);
+        if let Some(Preview::Image(view)) = &self.preview {
+            return self.render_image_preview(view, cx);
         }
         let pal = palette(cx);
         let sink = self.html.bounds_sink();
