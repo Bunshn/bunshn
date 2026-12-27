@@ -1479,6 +1479,9 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.terminals_back(&env_id, cx);
+                    // Not with the snapshot: what is asked before this is dropped, and a short
+                    // break brings none.
+                    self.edits_live(&env_id, window, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot {
@@ -1516,7 +1519,6 @@ impl BunshnApp {
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
-                self.edits_live(&env_id, window, cx);
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
