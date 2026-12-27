@@ -78,16 +78,23 @@ pub struct Refused {
 }
 
 /// When to look again, if it was GitHub's limit on requests and it says when that ends. `now`,
-/// `every` (the time between two looks) and the answer are in milliseconds.
+/// `every` (the time between two looks) and the answer are in milliseconds. `before`: how many
+/// looks in a row met the limit before this one.
 #[uniffi::export]
-pub fn update_again(refused: Refused, now: u64, every: u64, random: u16) -> Option<u64> {
+pub fn update_again(
+    refused: Refused,
+    now: u64,
+    every: u64,
+    before: u32,
+    random: u16,
+) -> Option<u64> {
     let refusal = Refusal {
         status: refused.status,
         retry_after: refused.retry_after.as_deref(),
         remaining: refused.remaining.as_deref(),
         reset: refused.reset.as_deref(),
     };
-    let again = refusal.again(now / 1000, Duration::from_millis(every), random)?;
+    let again = refusal.again(now / 1000, Duration::from_millis(every), before, random)?;
     again.checked_mul(1000)
 }
 
@@ -275,9 +282,12 @@ mod tests {
             remaining: Some(remaining.into()),
             reset: Some("1800001800".into()),
         };
-        let again = |remaining| update_again(refused(remaining), now, 4 * HOUR, 0);
+        let again = |remaining| update_again(refused(remaining), now, 4 * HOUR, 0, 0);
         assert_eq!(again("0"), Some(now + HOUR / 2));
         assert_eq!(again("5"), None);
+        // Later each time that it is met again.
+        let often = update_again(refused("0"), now, 4 * HOUR, 6, 0);
+        assert_eq!(often, Some(now + 64 * 60_000));
     }
 
     #[test]

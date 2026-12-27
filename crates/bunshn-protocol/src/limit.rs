@@ -21,8 +21,10 @@ pub struct Refusal<'a> {
 
 impl Refusal<'_> {
     /// When to ask again, if the headers prove that it was the limit and name a time before the
-    /// next look, which is `every` from `now`. Both times are Unix seconds. `random` is any number.
-    pub fn again(&self, now: u64, every: Duration, random: u16) -> Option<u64> {
+    /// next look, which is `every` from `now`. Both times are Unix seconds. `before` is how many
+    /// looks in a row were refused like this before: each doubles the least wait. `random` is any
+    /// number.
+    pub fn again(&self, now: u64, every: Duration, before: u32, random: u16) -> Option<u64> {
         if !matches!(self.status, 403 | 429) {
             return None;
         }
@@ -37,7 +39,9 @@ impl Refusal<'_> {
         if wait == 0 || wait > every {
             return None;
         }
-        let wait = wait.max(LEAST.as_secs()) + u64::from(random) % SPREAD.as_secs();
+        let doubled = 1u64.checked_shl(before).unwrap_or(u64::MAX);
+        let least = LEAST.as_secs().saturating_mul(doubled).min(every);
+        let wait = wait.max(least) + u64::from(random) % SPREAD.as_secs();
         now.checked_add(wait.min(every))
     }
 }
@@ -51,7 +55,7 @@ mod tests {
 
     /// Seconds to wait.
     fn wait(r: Refusal<'_>, random: u16) -> Option<u64> {
-        r.again(NOW, EVERY, random).map(|at| at - NOW)
+        r.again(NOW, EVERY, 0, random).map(|at| at - NOW)
     }
 
     fn used_up(status: u16, reset: &str) -> Refusal<'_> {
@@ -101,6 +105,18 @@ mod tests {
     }
 
     #[test]
+    fn each_refusal_in_a_row_doubles_the_least_wait() {
+        let nth = |r: Refusal<'_>, before| r.again(NOW, EVERY, before, 0).map(|at| at - NOW);
+        let waits: Vec<_> = (0..5).filter_map(|n| nth(after("1"), n)).collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960]);
+        for many in [9, 63, 64, u32::MAX] {
+            assert_eq!(nth(after("1"), many), Some(EVERY.as_secs()));
+        }
+        // Only the least: a longer wait that GitHub names is still right.
+        assert_eq!(nth(after("1800"), 3), Some(1800));
+    }
+
+    #[test]
     fn a_time_that_cannot_be_right_is_no_time() {
         let every = EVERY.as_secs();
         let (past, far) = ((NOW - 1).to_string(), (NOW + every + 1).to_string());
@@ -130,7 +146,7 @@ mod tests {
             assert_eq!(wait(after(bad), 7), None, "retry-after {bad}");
         }
         // Neither does a clock at the end of time overflow.
-        assert_eq!(after("60").again(u64::MAX, EVERY, 7), None);
+        assert_eq!(after("60").again(u64::MAX, EVERY, 0, 7), None);
     }
 
     #[test]

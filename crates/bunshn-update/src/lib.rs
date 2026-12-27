@@ -270,6 +270,11 @@ impl Source {
 
     /// The newest version of this line, if this install is behind it.
     pub async fn find(&self, current: Version) -> Result<Option<Version>> {
+        self.find_after(current, 0).await
+    }
+
+    /// `find`, after `limited` looks in a row that met GitHub's limit.
+    async fn find_after(&self, current: Version, limited: u32) -> Result<Option<Version>> {
         let api = self.feed.clone().unwrap_or_else(|| API.to_owned());
         // GitHub's "latest" is never a pre-release, and `newest` would not take one either.
         let url = if current.is_dev() {
@@ -277,7 +282,7 @@ impl Source {
         } else {
             format!("{api}/releases/latest")
         };
-        let answer = limited::get(curl(&url, self.feed.is_some())?).await?;
+        let answer = limited::get(curl(&url, self.feed.is_some())?, limited).await?;
         newest(current, &answer, OWN_LIST)
     }
 
@@ -349,9 +354,10 @@ async fn get(url: &str, http: bool) -> Result<Vec<u8>> {
     end.map(|()| body)
 }
 
-/// The newest version of this line, if this install is behind it.
-pub async fn find(current: Version) -> Result<Option<Version>> {
-    Source::real().find(current).await
+/// The newest version of this line, if this install is behind it. `limited`: how many looks in a
+/// row met GitHub's limit before this one.
+pub async fn find(current: Version, limited: u32) -> Result<Option<Version>> {
+    Source::real().find_after(current, limited).await
 }
 
 /// Where a person downloads a version.

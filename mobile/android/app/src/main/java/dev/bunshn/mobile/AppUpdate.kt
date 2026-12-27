@@ -167,7 +167,7 @@ class AppUpdate(private val app: App) {
         work = scope.launch {
             try {
                 val found = withContext(Dispatchers.IO) { newest() }
-                store.edit().putLong("checked", System.currentTimeMillis()).apply()
+                store.edit().putLong("checked", System.currentTimeMillis()).remove("limited").apply()
                 keep(found)
                 rest()
                 work = null
@@ -176,13 +176,13 @@ class AppUpdate(private val app: App) {
                 throw e
             } catch (e: Limited) {
                 // So that the first opening after it looks.
-                store.edit().putLong("checked", e.until - EVERY).apply()
+                store.edit().putLong("checked", e.until - EVERY).putInt("limited", limited() + 1).apply()
                 val at = DateFormat.getTimeFormat(app).format(Date(e.until))
                 // It passes by itself: only who waits for the answer is told.
                 if (!asked && !wanted) rest()
                 else fail("GitHub is limiting requests from this network. Bunshn looks again when you open it after $at")
             } catch (e: Exception) {
-                store.edit().putLong("checked", System.currentTimeMillis()).apply()
+                store.edit().putLong("checked", System.currentTimeMillis()).remove("limited").apply()
                 fail(if (e is IOException) "GitHub cannot be reached" else why(e))
                 // What is downloaded is still there to install.
                 if (offer?.let { apkFile(it).exists() } == true) rest()
@@ -262,13 +262,17 @@ class AppUpdate(private val app: App) {
         throw IOException("Too many redirects")
     }
 
+    /** How many looks in a row met GitHub's limit. */
+    private fun limited() = store.getInt("limited", 0)
+
     private fun limit(refused: HttpURLConnection): Long? {
         val its = Refused(
             refused.responseCode.toUShort(), refused.getHeaderField("Retry-After"),
             refused.getHeaderField("X-RateLimit-Remaining"), refused.getHeaderField("X-RateLimit-Reset"),
         )
         val now = System.currentTimeMillis().toULong()
-        return updateAgain(its, now, EVERY.toULong(), Random.nextUInt().toUShort())?.toLong()
+        val random = Random.nextUInt().toUShort()
+        return updateAgain(its, now, EVERY.toULong(), limited().toUInt(), random)?.toLong()
     }
 
     private fun newest(): Offer? {

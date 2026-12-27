@@ -119,10 +119,19 @@ pub struct Updates {
     task: Option<Task<()>>,
     /// The wait for the end of GitHub's limit.
     again: Option<Task<()>>,
+    /// How many looks in a row met it.
+    limited: u32,
     /// Since when another device waits for this app to restart.
     pub(crate) asked: Option<Instant>,
     /// macOS: a version that did not work here. The install line may bring it.
     bad: Option<Version>,
+}
+
+impl Updates {
+    fn count(&mut self, found: &anyhow::Result<Option<Version>>) {
+        let limited = matches!(found, Err(e) if e.is::<Limited>());
+        self.limited = if limited { self.limited + 1 } else { 0 };
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -192,6 +201,7 @@ impl BunshnApp {
         let before = std::mem::replace(&mut self.updates.state, State::Looking);
         cx.notify();
         let data = self.data_dir.clone();
+        let limited = self.updates.limited;
         self.updates.task = Some(cx.spawn(async move |this, cx| {
             let set = |state: State, cx: &mut AsyncApp| {
                 this.update(cx, |app, cx| {
@@ -200,7 +210,9 @@ impl BunshnApp {
                 })
                 .ok();
             };
-            let state = match update::find(current).await {
+            let found = update::find(current, limited).await;
+            this.update(cx, |app, _| app.updates.count(&found)).ok();
+            let state = match found {
                 Ok(None) => (here.ready()).map_or(State::Newest, |v| State::ready(&here, v)),
                 Ok(Some(v)) if here.ready() == Some(v) => State::ready(&here, v),
                 Ok(Some(v)) if !asked && here.bad().is_some_and(|(bad, _)| bad == v) => before,
@@ -523,6 +535,26 @@ mod tests {
         );
         let off = State::Idle.limited(at(3660), true, false);
         assert_eq!(off.words(), format!("{lead} Look again after {clock}"));
+    }
+
+    #[core::prelude::v1::test]
+    fn any_other_result_ends_the_count_of_refusals() {
+        let limit = || {
+            let again = std::time::UNIX_EPOCH;
+            Err(anyhow::Error::new(super::Limited { again }))
+        };
+        for other in [
+            Ok(None),
+            Ok(Version::parse("0.6.0")),
+            Err(anyhow::anyhow!("403")),
+        ] {
+            let mut updates = super::Updates::default();
+            updates.count(&limit());
+            updates.count(&limit());
+            assert_eq!(updates.limited, 2);
+            updates.count(&other);
+            assert_eq!(updates.limited, 0);
+        }
     }
 
     #[core::prelude::v1::test]

@@ -27,26 +27,29 @@ impl fmt::Display for Limited {
 
 impl std::error::Error for Limited {}
 
-/// What a `curl` command of the API gets. The error is a `Limited` if that is why.
-pub(crate) async fn get(mut cmd: async_process::Command) -> Result<Vec<u8>> {
+/// What a `curl` command of the API gets. The error is a `Limited` if that is why; `before` is how
+/// many in a row were so before.
+pub(crate) async fn get(mut cmd: async_process::Command, before: u32) -> Result<Vec<u8>> {
     // Before the text, also of an answer that is an error to curl.
     cmd.args(["--dump-header", "-"]);
+    // Not what a proxy says to `CONNECT`: nothing proves who that is. Since curl 7.54 (2017).
+    cmd.arg("--suppress-connect-headers");
     let (out, end) = run(cmd).await?;
     let (head, body) = split(&out);
     match end {
         Ok(()) => Ok(body.to_vec()),
         Err(e) => {
             let head = String::from_utf8_lossy(head);
-            Err(again(&refusal(&head)).map_or(e, |again| anyhow!(Limited { again })))
+            Err(again(&refusal(&head), before).map_or(e, |again| anyhow!(Limited { again })))
         }
     }
 }
 
-fn again(refusal: &Refusal<'_>) -> Option<SystemTime> {
+fn again(refusal: &Refusal<'_>, before: u32) -> Option<SystemTime> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let mut random = [0; 2];
     SystemRandom::new().fill(&mut random).ok()?;
-    let at = refusal.again(now.as_secs(), EVERY, u16::from_ne_bytes(random))?;
+    let at = refusal.again(now.as_secs(), EVERY, before, u16::from_ne_bytes(random))?;
     UNIX_EPOCH.checked_add(Duration::from_secs(at))
 }
 
@@ -96,10 +99,10 @@ mod tests {
     use super::*;
     use crate::{Source, Version};
 
-    /// What a look finds when GitHub answers `answer`, asked with the system's real curl.
-    fn look(answer: String) -> Result<Option<Version>> {
+    /// A web server that answers `answer`, once.
+    fn serve(answer: String) -> (String, std::thread::JoinHandle<()>) {
         let web = TcpListener::bind("127.0.0.1:0").unwrap();
-        let feed = format!("http://{}", web.local_addr().unwrap());
+        let address = format!("http://{}", web.local_addr().unwrap());
         let served = std::thread::spawn(move || {
             let (mut to, _) = web.accept().unwrap();
             let mut asked = Vec::new();
@@ -111,6 +114,12 @@ mod tests {
             }
             to.write_all(answer.as_bytes()).unwrap();
         });
+        (address, served)
+    }
+
+    /// What a look finds when GitHub answers `answer`, asked with the system's real curl.
+    fn look(answer: String) -> Result<Option<Version>> {
+        let (feed, served) = serve(answer);
         let source = Source {
             keys: String::new(),
             feed: Some(feed),
@@ -145,6 +154,18 @@ mod tests {
             assert!(e.downcast_ref::<Limited>().is_none());
             assert!(e.to_string().contains("403"), "{e}");
         }
+    }
+
+    /// What a proxy says before there is a connection to GitHub, anyone on the way can say.
+    #[test]
+    fn a_proxy_does_not_speak_for_github() {
+        let (proxy, served) = serve(answer("403 Forbidden", "Retry-After: 1\r\n", ""));
+        let mut cmd = crate::curl("https://github.invalid/", false).unwrap();
+        cmd.args(["--noproxy", "", "--proxy", &proxy]);
+        let e = futures_lite::future::block_on(get(cmd, 0)).unwrap_err();
+        served.join().unwrap();
+        assert!(e.downcast_ref::<Limited>().is_none(), "{e}");
+        assert!(e.to_string().contains("403"), "{e}");
     }
 
     #[test]
