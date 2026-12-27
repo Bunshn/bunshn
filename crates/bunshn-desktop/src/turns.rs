@@ -15,7 +15,7 @@ use bunshn_client::turn::{
     lay_out,
 };
 use bunshn_client::words::{Described, LookedUp, UNFINISHED, describe, exit_code};
-use bunshn_protocol::{ApprovalDecision, Role, TurnInfo};
+use bunshn_protocol::{ApprovalDecision, Role, TurnId, TurnInfo};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -29,13 +29,25 @@ use crate::timeline::{ApprovalItem, At, Item, Row, TimelineState, TlRow, hash};
 pub(crate) struct Laid {
     /// [`Row::Turn`].
     pub heads: Vec<Head>,
+    /// [`Row::Why`].
+    pub whys: Vec<String>,
     /// [`Row::Line`]: its steps and thoughts.
     pub lines: Vec<Vec<Row>>,
     /// Texts from along the way of a turn that is over, by [`Item::key`].
     pub past: HashSet<u64>,
     /// The permissions given for steps that still run, by their place in the items.
     pub allowed: Vec<usize>,
+    /// [`BunshnApp::names`].
+    pub names: u64,
 }
+
+/// The errors of turns.
+pub(crate) type Errors = HashMap<TurnId, String>;
+
+/// Lines by all that their words depend on.
+pub(crate) type Words = HashMap<u64, Rc<Line>>;
+/// More than a screen has, so that scrolling back finds them too.
+const WORDS: usize = 1000;
 
 /// What a step or thought is known by.
 pub(crate) fn step_key(row: Row) -> u64 {
@@ -136,6 +148,7 @@ pub(crate) fn lay(
     detail: Detail,
     working: bool,
     turns: &[TurnInfo],
+    errors: &Errors,
     leads: impl Fn(Range<usize>) -> bool,
 ) -> (Vec<TlRow>, Laid) {
     let mut out = Vec::with_capacity(rows.len() + 8);
@@ -161,7 +174,11 @@ pub(crate) fn lay(
 
         let info = n.and_then(|n| turns.get(n));
         let error = tl.turn_error.as_deref().filter(|_| last);
-        let error = error.or(info.and_then(|t| (t.ok == Some(false)).then_some(UNFINISHED)));
+        let error = error.or_else(|| {
+            let info = info?;
+            let known = errors.get(&info.turn_id).map(String::as_str);
+            known.or((info.ok == Some(false)).then_some(UNFINISHED))
+        });
         let events: Vec<Event> = body.iter().map(|r| event(r.row, tl, NO_WORDS)).collect();
         let turn = Turn {
             events: &events,
@@ -200,8 +217,10 @@ pub(crate) fn lay(
             out.push(TlRow { row, muted });
         }
         // A turn that only "failed" has no more to say.
-        if layout.why.as_ref().is_some_and(|why| why != "failed") {
-            let row = Row::Why;
+        if let Some(why) = layout.why.as_ref().filter(|why| *why != "failed") {
+            let ix = laid.whys.len();
+            laid.whys.push(why.clone());
+            let row = Row::Why(At { ix, key });
             out.push(TlRow { row, muted });
         }
         let step = |event: usize| match body[event].row {
@@ -390,7 +409,7 @@ impl BunshnApp {
                 app.tl.line_open.insert(a.key, !open);
                 cx.notify();
             }))
-            .children(line.parts.into_iter().map(part))
+            .children(line.parts.iter().cloned().map(part))
             .child(chevron(open, &pal).flex_none().ml(px(-6.)));
         div().flex().child(line).into_any_element()
     }
@@ -400,7 +419,7 @@ impl BunshnApp {
         let pal = palette(cx);
         let Some(step) = self
             .line_words(&[row])
-            .and_then(|l| l.rows.into_iter().next())
+            .and_then(|l| l.rows.first().cloned())
         else {
             return div().into_any_element();
         };
@@ -500,8 +519,7 @@ impl BunshnApp {
     }
 
     /// The line of these steps and thoughts, all of which are over, with its words.
-    pub(crate) fn line_words(&self, steps: &[Row]) -> Option<Line> {
-        let root = self.thread_root();
+    pub(crate) fn line_words(&self, steps: &[Row]) -> Option<Rc<Line>> {
         let mut rows = Vec::with_capacity(steps.len());
         for &row in steps {
             rows.push(row);
@@ -513,6 +531,61 @@ impl BunshnApp {
                 rows.push(Row::Step(At { ix, key }));
             }
         }
+        let key = self.words_key(&rows);
+        if let Some(line) = self.tl.words.borrow().get(&key) {
+            return Some(line.clone());
+        }
+        let line = Rc::new(self.make_words(&rows)?);
+        let mut words = self.tl.words.borrow_mut();
+        if words.len() >= WORDS {
+            words.clear();
+        }
+        words.insert(key, line.clone());
+        Some(line)
+    }
+
+    /// The state of the steps. Their input does not change; what else is named is in
+    /// [`Laid::names`].
+    fn words_key(&self, rows: &[Row]) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.tl_laid.names.hash(&mut h);
+        for &row in rows {
+            step_key(row).hash(&mut h);
+            match row {
+                Row::Step(a) => match &self.tl.items[a.ix] {
+                    Item::Tool(t) => (t.ok, t.started_at, t.finished_at).hash(&mut h),
+                    Item::Approval(a) => {
+                        a.resolved.map(|d| d != ApprovalDecision::Deny).hash(&mut h)
+                    }
+                    _ => {}
+                },
+                Row::Thinking(i) => {
+                    let thought = self.tl.thinking.get(i);
+                    thought.map(|t| (t.started, t.ended)).hash(&mut h);
+                }
+                _ => {}
+            }
+        }
+        h.finish()
+    }
+
+    /// In short, what the words of a step can name besides its own input: the folder, threads,
+    /// commands and pages.
+    pub(crate) fn names(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.thread_root().hash(&mut h);
+        for t in &self.threads {
+            (&t.id, &t.title, t.provider.agent()).hash(&mut h);
+        }
+        for r in self.runs_here() {
+            (r.id, &r.command, &r.action, r.ended_at).hash(&mut h);
+        }
+        self.scratch_titles().hash(&mut h);
+        h.finish()
+    }
+
+    fn make_words(&self, rows: &[Row]) -> Option<Line> {
+        let root = self.thread_root();
         let said: Vec<Option<Described>> = (rows.iter())
             .map(|row| match row {
                 Row::Step(a) => match &self.tl.items[a.ix] {
@@ -610,13 +683,14 @@ mod tests {
 
     use bunshn_client::turn::{How, Part, Row as Step};
     use bunshn_protocol::{
-        ApprovalDecision, ApprovalId, Event, Role, ThreadId, ThreadStatus, TurnId,
+        ApprovalDecision, ApprovalId, Event, Role, ThreadId, ThreadStatus, TurnId, TurnInfo,
     };
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use crate::BunshnApp;
     use crate::drawn;
-    use crate::timeline::Row;
+    use crate::net::NetEvent;
+    use crate::timeline::{Item, Row};
 
     fn here() -> ThreadId {
         ThreadId("t1".into())
@@ -690,7 +764,7 @@ mod tests {
 
     fn line(app: &BunshnApp) -> (Vec<Part>, Vec<Step>) {
         let line = app.line_words(&app.tl_laid.lines[0]).expect("a line");
-        (line.parts, line.rows)
+        (line.parts.clone(), line.rows.clone())
     }
 
     #[gpui_kit::test]
@@ -751,6 +825,84 @@ mod tests {
         cx.run_until_parked();
         // Now its own row says so.
         assert!(cx.debug_bounds("allowed-now").is_none());
+    }
+
+    /// The server says only that such a turn did not end well.
+    #[gpui_kit::test]
+    fn a_stopped_turn_says_so_as_long_as_the_app_knows(cx: &mut TestAppContext) {
+        let words = vec![says(Role::Assistant, "one")];
+        let (app, cx) = chat(words, cx);
+        let turn = |id: &str, ok| TurnInfo {
+            turn_id: TurnId(id.into()),
+            thread_id: here(),
+            started_at: 1000,
+            finished_at: Some(126_000),
+            ok,
+            has_checkpoint: false,
+            reverted: false,
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        };
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let ends = Event::TurnCompleted {
+                thread_id: here(),
+                turn_id: TurnId("u1".into()),
+                ok: false,
+                error: Some("interrupted".into()),
+                usage: None,
+            };
+            for e in [ends, says(Role::User, "more")] {
+                app.apply(env.clone(), NetEvent::Event(e), window, cx);
+            }
+            app.tl.turn_error = None;
+            app.turns = vec![turn("u1", Some(false)), turn("u2", None)];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let head = |app: &BunshnApp| app.tl_laid.heads[0].text.clone();
+        assert_eq!(
+            app.read_with(cx, |app, _| head(app)),
+            "Stopped after 2m 05s"
+        );
+        // One that this app did not see end.
+        app.update(cx, |app, cx| {
+            app.turns[0].turn_id = TurnId("old".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let old = app.read_with(cx, |app, _| head(app));
+        assert_eq!(old, "Unfinished after 2m 05s");
+    }
+
+    #[gpui_kit::test]
+    fn the_input_of_a_step_is_read_once(cx: &mut TestAppContext) {
+        let read = r#"{"file_path":"/p/b.rs"}"#;
+        let mut events = step("a", "Read", read, Some((true, "")));
+        let to = r#"{"thread_id":"t1"}"#;
+        events.extend(step("b", "mcp__bunshn__wait_thread", to, Some((true, ""))));
+        let (app, cx) = chat(events, cx);
+        let name = |app: &BunshnApp, ix: usize| line(app).1[ix].name.clone();
+        let titled = app.read_with(cx, |app, _| name(app, 1));
+        app.update(cx, |app, cx| {
+            let Item::Tool(t) = &mut app.tl.items[1] else {
+                panic!("a step")
+            };
+            t.input_json = "{}".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(app.read_with(cx, |app, _| name(app, 0)), "b.rs");
+        // A new title of the thread it names shows.
+        app.update(cx, |app, cx| {
+            app.threads[0].title = "Renamed".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let now = app.read_with(cx, |app, _| name(app, 1));
+        assert!(now != titled && now.contains("Renamed"), "{now}");
     }
 
     #[gpui_kit::test]

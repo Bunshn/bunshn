@@ -226,8 +226,10 @@ impl BunshnApp {
             if let Some(Ok(Response::Turns(turns))) = reply
                 && let Some(tl) = app.kids.tl.get_mut(&id)
             {
-                if tl.turn_error.is_none() && turns.last().is_some_and(|t| t.ok == Some(false)) {
-                    tl.turn_error = Some(UNFINISHED.into());
+                let bad = turns.last().filter(|t| t.ok == Some(false));
+                if let Some(t) = bad.filter(|_| tl.turn_error.is_none()) {
+                    let known = app.turn_errors.get(&t.turn_id).cloned();
+                    tl.turn_error = Some(known.unwrap_or_else(|| UNFINISHED.into()));
                 }
                 app.kids.turns.insert(id, turns);
                 app.sync_kid_list();

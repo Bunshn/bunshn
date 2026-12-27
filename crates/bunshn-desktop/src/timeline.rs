@@ -249,8 +249,8 @@ pub enum Row {
     /// The line over a turn, which opens and folds it: its place in `Laid::heads` with the key of
     /// the user message, and whether it is open.
     Turn(At, bool),
-    /// Why the latest turn failed.
-    Why,
+    /// Why the turn above failed (`turns.rs` `Laid::whys`).
+    Why(At),
     /// What a turn made or showed, to open: its first and last item, and the turn whose changed
     /// files go on the same line.
     Links(At, At, Option<usize>),
@@ -539,6 +539,8 @@ pub struct TimelineState {
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
     /// How the turns were last laid out, so that a draw does it only for those that changed.
     pub(crate) layouts: std::cell::RefCell<crate::turns::Layouts>,
+    /// Lines with their words, so that a draw does not read the input of their steps again.
+    pub(crate) words: std::cell::RefCell<crate::turns::Words>,
     /// A card whose message is about to come.
     new_note: Option<NoteCard>,
 }
@@ -745,6 +747,13 @@ impl TimelineState {
         its.min_by(|a, b| a.id.0.cmp(&b.id.0))
     }
 
+    /// What the latest turn is known by: the [`Item::key`] of its prompt. 0 if that is on an
+    /// earlier page.
+    pub(crate) fn turn_key(&self) -> u64 {
+        let prompt = self.items.iter().rev().find(|i| i.is_user());
+        prompt.map_or(0, Item::key)
+    }
+
     pub fn reasoning(&mut self, text: &str) {
         match self.thinking.last_mut() {
             Some(t) if t.ended.is_none() => t.text.push_str(text),
@@ -922,8 +931,7 @@ impl TimelineState {
                     t.open = false;
                 }
                 // It folds, also when it was opened while it worked.
-                let prompt = self.items.iter().rev().find(|i| i.is_user());
-                self.turn_open.remove(&prompt.map_or(0, Item::key));
+                self.turn_open.remove(&self.turn_key());
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
             Event::PlanUpdated { entries, .. } => {
@@ -1239,14 +1247,25 @@ impl BunshnApp {
         let detail = self.settings.chat_detail.into();
         let root = self.thread_root();
         let rows = notes_last(rows, &self.tl, working);
-        let (mut rows, laid) = lay(rows, &self.tl, detail, working, &self.turns, |range| {
-            // Only Bunshn's own tools lead anywhere: most turns are not looked into.
-            let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
-            self.tl.items[range.clone()].iter().any(own) && !self.places(&range, &root).is_empty()
-        });
+        let errors = &self.turn_errors;
+        let (mut rows, mut laid) = lay(
+            rows,
+            &self.tl,
+            detail,
+            working,
+            &self.turns,
+            errors,
+            |range| {
+                // Only Bunshn's own tools lead anywhere: most turns are not looked into.
+                let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
+                self.tl.items[range.clone()].iter().any(own)
+                    && !self.places(&range, &root).is_empty()
+            },
+        );
         // The card about it says why.
         if self.stop_on_screen().is_some() {
-            rows.retain(|r| r.row != Row::Why);
+            let last = self.tl.turn_key();
+            rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
         }
         let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
         let mut rows = self.setup_rows(rows);
@@ -1284,6 +1303,7 @@ impl BunshnApp {
             }
         }
         self.tl_rows = rows;
+        laid.names = self.names();
         self.tl_laid = laid;
     }
 
@@ -1352,10 +1372,10 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::Turn(a, _) => self.render_turn_head(a, cx),
-            Row::Why => div()
+            Row::Why(a) => div()
                 .text_size(px(theme::text::MD))
                 .text_color(pal.error_fg)
-                .children(self.tl.turn_error.clone())
+                .children(self.tl_laid.whys.get(a.ix).cloned())
                 .into_any_element(),
             Row::Links(a, b, changed) => {
                 let changed = changed.and_then(|t| self.turns.get(t));
@@ -1541,7 +1561,7 @@ impl BunshnApp {
             (None, _) | (_, Row::Worker(_, Edge { first: false, .. })) => 0.,
             (_, Row::Step(_) | Row::Thinking(_)) => 0.,
             // It belongs to that text or head.
-            (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why) => 4.,
+            (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why(_)) => 4.,
             _ => 14.,
         };
         self.chat_row()
@@ -1906,7 +1926,7 @@ mod tests {
         let order = |st: &TimelineState, working| -> Vec<bool> {
             let rows = st.rows(&[]);
             let rows = notes_last(rows, st, working);
-            let rows = lay(rows, st, Detail::ShowAll, working, &[], |_| false).0;
+            let rows = lay(rows, st, Detail::ShowAll, working, &[], &NONE, |_| false).0;
             let its = rows.iter().filter_map(|r| match r.row {
                 Row::Item(a) => Some(matches!(st.items[a.ix], Item::Note { .. })),
                 _ => None,
@@ -2083,7 +2103,7 @@ mod tests {
                     Row::User(a, n) => format!("user{}#{n}", a.ix),
                     Row::Item(a) => format!("item{}", a.ix),
                     Row::Turn(_, open) => format!("turn{}", arrow(open)),
-                    Row::Why => "why".to_owned(),
+                    Row::Why(_) => "why".to_owned(),
                     Row::Links(a, b, None) => format!("links{}-{}", a.ix, b.ix),
                     Row::Links(a, b, Some(t)) => format!("links{}-{}+changed{t}", a.ix, b.ix),
                     Row::Changed(t) => format!("changed{t}"),
@@ -2185,9 +2205,15 @@ mod tests {
         );
     }
 
+    static NONE: std::sync::LazyLock<crate::turns::Errors> =
+        std::sync::LazyLock::new(Default::default);
+
     /// The rows `detail` shows of `st`, with no changed files and no sub-threads.
     fn view(st: &TimelineState, detail: ChatDetail, working: bool) -> Vec<String> {
-        let rows = lay(st.rows(&[]), st, detail.into(), working, &[], |_| false).0;
+        let rows = lay(st.rows(&[]), st, detail.into(), working, &[], &NONE, |_| {
+            false
+        })
+        .0;
         shape(&rows)
     }
 
@@ -2262,7 +2288,16 @@ mod tests {
         end(&mut st, 9, Some(true));
         assert_eq!(last(&st), ["line1>"]);
         let line = |st: &TimelineState| {
-            let rows = lay(st.rows(&[]), st, Detail::Summarised, true, &[], |_| false).0;
+            let rows = lay(
+                st.rows(&[]),
+                st,
+                Detail::Summarised,
+                true,
+                &[],
+                &NONE,
+                |_| false,
+            )
+            .0;
             let key = |r: &TlRow| match r.row {
                 Row::Line(a, ..) => Some(a.key),
                 _ => None,
@@ -2329,7 +2364,9 @@ mod tests {
         let heads = |st: &TimelineState, ok, working| -> Vec<(String, bool)> {
             let turns = turns(ok);
             let detail = Detail::Summarised;
-            let (_, laid) = lay(st.rows(&turns), st, detail, working, &turns, |_| false);
+            let (_, laid) = lay(st.rows(&turns), st, detail, working, &turns, &NONE, |_| {
+                false
+            });
             laid.heads.into_iter().map(|h| (h.text, h.bad)).collect()
         };
         let well = ("Worked for 6m 12s".to_owned(), false);
@@ -2354,7 +2391,7 @@ mod tests {
     fn what_was_said_along_the_way_is_grey() {
         let st = two_turns();
         let rows = st.rows(&[]);
-        let (_, laid) = lay(rows, &st, Detail::ShowAll, true, &[], |_| false);
+        let (_, laid) = lay(rows, &st, Detail::ShowAll, true, &[], &NONE, |_| false);
         let past = |ix: usize| laid.past.contains(&st.items[ix].key());
         assert_eq!([1, 3, 5, 7].map(past), [true, true, false, false]);
     }
@@ -2437,7 +2474,10 @@ mod tests {
         ];
         let second = |st: &TimelineState| {
             let rows = st.rows(&turns);
-            let rows = lay(rows, st, Detail::Summarised, false, &turns, |_| false).0;
+            let rows = lay(rows, st, Detail::Summarised, false, &turns, &NONE, |_| {
+                false
+            })
+            .0;
             shape(&rows)[7..].to_vec()
         };
         assert_eq!(second(&st), ["user6#1", "turnv", "item7", "line2>"]);
@@ -2452,7 +2492,10 @@ mod tests {
             let turns = [turn(1, false), turn(1, false)];
             let rows = st.rows(&turns);
             // The first turn led somewhere.
-            let rows = lay(rows, &st, detail.into(), false, &turns, |r| r.start == 1).0;
+            let rows = lay(rows, &st, detail.into(), false, &turns, &NONE, |r| {
+                r.start == 1
+            })
+            .0;
             let rows = shape(&rows);
             let at = rows.iter().position(|r| r == "links1-5+changed0").unwrap();
             assert_eq!(rows[at - 1], "item5");
@@ -2514,7 +2557,7 @@ mod tests {
             2,
         );
         let rows = st.rows(&[turn(0, true)]);
-        let rows = lay(rows, &st, Detail::Summarised, false, &[], |_| false).0;
+        let rows = lay(rows, &st, Detail::Summarised, false, &[], &NONE, |_| false).0;
         assert_eq!(shape(&rows), ["~user0#0", "~turn>", "~item1"]);
     }
 
@@ -2756,7 +2799,9 @@ mod tests {
         assert_eq!(splice(&rows, &st.rows(&turns)), None);
         eprintln!("rows for {} items: {took:?}", st.items.len());
         let t = std::time::Instant::now();
-        let (rows, _) = lay(rows, &st, Detail::Summarised, false, &turns, |_| false);
+        let (rows, _) = lay(rows, &st, Detail::Summarised, false, &turns, &NONE, |_| {
+            false
+        });
         eprintln!("laid out: {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let again = lay(
@@ -2765,11 +2810,28 @@ mod tests {
             Detail::Summarised,
             false,
             &turns,
+            &NONE,
             |_| false,
         )
         .0;
         eprintln!("laid out again, with rows for it: {:?}", t.elapsed());
         assert_eq!(splice(&rows, &again), None);
+        // What each draw costs while the last turn streams.
+        for (keep, name) in [(false, "without"), (true, "with")] {
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                st.delta("m", "word ");
+                if !keep {
+                    st.layouts.take();
+                }
+                let rows = st.rows(&turns);
+                lay(rows, &st, Detail::Summarised, true, &turns, &NONE, |_| {
+                    false
+                });
+            }
+            let each = t.elapsed() / 100;
+            eprintln!("TIME a draw of 1000 turns, {name} kept layouts: {each:?}");
+        }
         // Of each turn: the prompt, the head and the answer, then its changed files.
         assert_eq!(rows.len(), 4000);
     }
