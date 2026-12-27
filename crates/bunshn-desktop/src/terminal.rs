@@ -678,8 +678,8 @@ impl BunshnApp {
         let wait = TERM_FRAME.saturating_sub(self.term_drawn.elapsed());
         if wait.is_zero() {
             self.term_drawn = std::time::Instant::now();
-            cx.notify();
-            return self.is_only_chat(cx);
+            // `hear` knows whether anything else came with it.
+            return cx.notify();
         }
         self.term_redraw_pending = true;
         cx.spawn(async move |this, cx| {

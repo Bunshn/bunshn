@@ -86,7 +86,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
 
 /// Windows of the panel kind (Settings) stay when another app is in front: AppKit hides them then,
 /// and GPUI has no option for it.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn panels_stay() {
     use std::ffi::{CStr, c_char, c_void};
     type Id = *mut c_void;

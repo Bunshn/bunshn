@@ -2167,7 +2167,8 @@ mod tests {
             _ => None,
         });
         assert_eq!(prefix.as_deref(), Some("mine/"));
-        app.read_with(cx, |app, _| {
+        // `cx` ends with the app.
+        app.read_with(&there, |app, _| {
             assert_eq!(app.settings.own_editor, "ed {file}");
         });
     }

@@ -152,7 +152,8 @@ fn open(app: &Entity<BunshnApp>, cx: &mut App) -> anyhow::Result<AnyWindowHandle
     windows::open(SETTINGS, Some(FIRST), options, cx, |window, cx| {
         #[cfg(windows)]
         above_main(window, cx);
-        #[cfg(target_os = "macos")]
+        // Tests are not on the main thread, where AppKit has to be.
+        #[cfg(all(target_os = "macos", not(test)))]
         crate::mac::panels_stay();
         app.update(cx, |app, cx| app.new_fields(window, cx));
         let leaves = app.downgrade();
@@ -314,6 +315,21 @@ mod tests {
         // What it does show is drawn, also when it comes with text.
         let on = NetEvent::Event(Event::AutoResumeChanged { on: true });
         assert!(hear(vec![text(), on, text()], cx) > 0);
+        app.update(cx, |app, _| {
+            let view = crate::terminal::TermView::new(80, 24);
+            app.terms.insert((id.clone(), 0), view);
+            app.term_open = true;
+            let long_ago = Duration::from_secs(1);
+            app.term_drawn = std::time::Instant::now().checked_sub(long_ago).unwrap();
+        });
+        let output = NetEvent::Ephemeral(EphemeralEvent::TerminalOutput {
+            thread_id: id.clone(),
+            offset: 0,
+            data: b"ls".to_vec(),
+        });
+        let off = NetEvent::Event(Event::AutoResumeChanged { on: false });
+        assert!(hear(vec![off, output], cx) > 0, "with a terminal's output");
+        app.update(cx, |app, _| app.term_open = false);
         let was = DRAWN.get();
         let mut there = VisualTestContext::from_window(window, cx);
         app.update_in(&mut there, |app, window, cx| {
