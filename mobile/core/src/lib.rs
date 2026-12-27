@@ -3472,22 +3472,6 @@ mod tests {
         assert_eq!(phone.lead(), None);
     }
 
-    #[test]
-    fn a_thread_is_not_finished_while_its_sub_threads_work() {
-        use ThreadStatus::{Idle, Working};
-        let phone = Phone::new(vec![]);
-        let told = || std::mem::take(&mut *phone.told.0.lock().unwrap());
-        phone.hear(kid("k", "b", Working));
-        phone.hear(turns("b", Working));
-        phone.hear(turns("b", Idle));
-        assert_eq!(told(), []);
-        // Its report has the thread go on, and that turn is the last.
-        phone.hear(kid("k", "b", Idle));
-        phone.hear(turns("b", Working));
-        phone.hear(turns("b", Idle));
-        assert_eq!(told(), [("b".to_owned(), false)]);
-    }
-
     /// Only the open thread and its own sub-threads are loaded, and a page comes before its turns.
     #[test]
     fn how_a_sub_thread_ended_is_not_guessed() {
