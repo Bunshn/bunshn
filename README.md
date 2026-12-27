@@ -104,6 +104,32 @@ Or unpack the `.tar.gz` and start `bunshn-desktop` in the folder. Your threads a
 in `~/.local/share/bunshn` whichever you use. The script and the `.deb` work from the first release
 that has the installers.
 
+### macOS
+
+For Apple Silicon (M1 or later) with macOS 12 or later. There are only **test builds** so far. They pass
+the automatic tests on GitHub's Macs, but have not been tried by hand yet; see [Platforms](#platforms)
+for what is missing. Install git and an agent as above, then Bunshn, in Terminal and without a password:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/dev/scripts/install.sh | sh -s -- --dev
+```
+
+It checks the signature as on Windows and puts Bunshn in the Applications folder of your home. Quit
+Bunshn and run it again to update by hand; `--version` and `--uninstall` work as on Linux.
+
+Or from the browser. Bunshn is not signed with an Apple certificate, so macOS stops it once:
+
+1. Download `bunshn-<version>-macos-aarch64.zip` of the newest test build from the
+   [releases](https://github.com/Bunshn/bunshn/releases) and open it. In Finder, drag **Bunshn** to
+   Applications **before you open it**: from Downloads it cannot update itself.
+2. Open it. macOS says that it cannot verify the app. Choose **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+4. Choose **Open Anyway**. The button is there for about an hour after step 2.
+5. Confirm with your password.
+
+After an update macOS may ask again for what you had allowed ([why](docs/USER_GUIDE.md#macos)). Your
+threads and settings are in `~/Library/Application Support/bunshn`.
+
 ### Check a download
 
 GitHub builds each file from this repository. To check yours, run
@@ -113,7 +139,7 @@ GitHub builds each file from this repository. To check yours, run
 
 Windows comes first. Linux is built and tested too. There, dictation needs PipeWire's,
 PulseAudio's or ALSA's own programs, HTML snapshots need Chrome, Chromium, Edge or Brave, and the
-tray icon needs X11. The code also targets macOS, where dictation, HTML snapshots and the Preview
+tray icon needs X11. On macOS there are test builds only, and dictation, HTML snapshots and the Preview
 tab, the tray icon and window zoom are missing.
 
 ## Build
