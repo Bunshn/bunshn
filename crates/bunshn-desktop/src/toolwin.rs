@@ -423,7 +423,7 @@ impl BunshnApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Not the one of gpui-kit's glob import.
     use core::prelude::v1::test;
 
@@ -444,15 +444,40 @@ mod tests {
     }
 
     /// The app with two threads, the first open, and a server that has every file.
-    struct Bunshn<'a> {
+    pub(crate) struct Bunshn<'a> {
         app: Entity<BunshnApp>,
         cx: &'a mut VisualTestContext,
         asked: async_channel::Receiver<crate::net::Cmd>,
-        main: AnyWindowHandle,
+        pub(crate) main: AnyWindowHandle,
+    }
+
+    /// What a server with every file says.
+    fn usual(req: &Request) -> Option<Response> {
+        Some(match req {
+            Request::ListDir { path, .. } if path.is_empty() => Response::Dir(vec![DirEntry {
+                name: "a.rs".into(),
+                is_dir: false,
+                size: 4,
+            }]),
+            Request::ReadFile { path, thread_id } => Response::File(FileText {
+                path: path.clone(),
+                size: 4,
+                text: Some(format!("one\ntwo\n{thread_id:?}\n")),
+                truncated: false,
+                version: Some("1".into()),
+            }),
+            Request::WriteFile { .. } => {
+                let version = "2".into();
+                Response::Written(bunshn_protocol::Written::Saved { version })
+            }
+            Request::GetScratch { .. } => Response::Scratch(vec![page(1, "# Plan\n")]),
+            Request::SetScratch { text, .. } => Response::Scratch(vec![page(2, text)]),
+            _ => return None,
+        })
     }
 
     impl<'a> Bunshn<'a> {
-        fn new(cx: &'a mut TestAppContext) -> Self {
+        pub(crate) fn new(cx: &'a mut TestAppContext) -> Self {
             Self::with(Places::default(), cx)
         }
 
@@ -489,40 +514,20 @@ mod tests {
             let mut saved = Vec::new();
             self.cx.run_until_parked();
             while let Ok(cmd) = self.asked.try_recv() {
-                let answer = match cmd.req {
-                    Request::ListDir { path, .. } if path.is_empty() => {
-                        Response::Dir(vec![DirEntry {
-                            name: "a.rs".into(),
-                            is_dir: false,
-                            size: 4,
-                        }])
-                    }
-                    Request::ReadFile { path, thread_id } => Response::File(FileText {
-                        path,
-                        size: 4,
-                        text: Some(format!("one\ntwo\n{thread_id:?}\n")),
-                        truncated: false,
-                        version: Some("1".into()),
-                    }),
-                    Request::WriteFile { text, .. } => {
-                        saved.push(text);
-                        let version = "2".into();
-                        Response::Written(bunshn_protocol::Written::Saved { version })
-                    }
-                    Request::GetScratch { .. } => Response::Scratch(vec![page(1, "# Plan\n")]),
-                    Request::SetScratch { text, .. } => {
-                        saved.push(text.clone());
-                        Response::Scratch(vec![page(2, &text)])
-                    }
-                    _ => continue,
+                let Some(answer) = usual(&cmd.req) else {
+                    continue;
                 };
+                if let Request::WriteFile { text, .. } | Request::SetScratch { text, .. } = cmd.req
+                {
+                    saved.push(text);
+                }
                 let _ = cmd.reply.try_send(Ok(answer));
                 self.cx.run_until_parked();
             }
             saved
         }
 
-        fn act<R>(
+        pub(crate) fn act<R>(
             &mut self,
             f: impl FnOnce(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) -> R,
         ) -> R {
@@ -564,6 +569,56 @@ mod tests {
                 w.update(cx, |_, w, _| w.is_window_active()).unwrap()
             };
             all.into_iter().find(|w| active(w, self.cx))
+        }
+
+        /// The window in front, and what has the keyboard in each.
+        fn keyboard(&mut self) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
+            let all = self.cx.windows();
+            let focused = all.iter().map(|w| {
+                let focused = w.update(self.cx, |_, window, cx| window.focused(cx));
+                focused.unwrap()
+            });
+            let focused = focused.collect();
+            (self.front(), focused)
+        }
+
+        /// The user presses something in the window of Diff, and writes in a file before `answer`
+        /// comes: that brings nothing to the front and moves no focus. Gives the window that the
+        /// press itself brought to the front.
+        pub(crate) fn late(
+            &mut self,
+            press: impl FnOnce(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>),
+            answer: impl Fn(&Request) -> Option<Response>,
+        ) -> Option<AnyWindowHandle> {
+            self.opens(Opens::Windows);
+            self.type_in_file("mine ");
+            self.act(|app, window, cx| app.pick_tab(Diff, window, cx));
+            self.serve();
+            self.act_in(Strip::Own(Diff), press);
+            let front = self.front();
+            let files = self.find(Strip::Own(Files)).unwrap();
+            let _ = files.update(self.cx, |_, window, _| window.activate_window());
+            self.write("more ");
+            self.act(|app, window, cx| window.focus(&app.focus, cx));
+            let before = self.keyboard();
+            assert_eq!(before.0, Some(files));
+            let (mut answered, mut left) = (0, Vec::new());
+            while let Ok(cmd) = self.asked.try_recv() {
+                match answer(&cmd.req) {
+                    Some(answer) => {
+                        cmd.reply.try_send(Ok(answer)).unwrap();
+                        answered += 1;
+                    }
+                    None => match usual(&cmd.req) {
+                        Some(answer) => _ = cmd.reply.try_send(Ok(answer)),
+                        None => left.push(cmd),
+                    },
+                }
+                self.cx.run_until_parked();
+            }
+            assert!(answered > 0, "nothing was asked");
+            assert_eq!(self.keyboard(), before);
+            front
         }
 
         fn dots(&mut self) -> Vec<PanelTab> {
@@ -900,7 +955,7 @@ mod tests {
         b.act(|app, window, cx| app.pick_tab(Diff, window, cx));
         assert_ne!(b.front(), Some(b.main));
         b.act_in(Strip::Own(Diff), |app, window, cx| {
-            app.select(id(2), window, cx)
+            app.open_thread(id(2), window, cx)
         });
         assert_eq!(b.front(), Some(b.main));
         b.act(|app, _, _| assert_eq!(app.selected, Some(id(2))));
@@ -939,28 +994,6 @@ mod tests {
         assert!(b.text().starts_with("mine "));
     }
 
-    #[cfg(windows)]
-    #[gpui_kit::test]
-    fn the_main_windows_close_hides_it_or_quits(cx: &mut TestAppContext) {
-        use std::cell::Cell;
-        let mut b = Bunshn::with(Places::docked(&[Files, Diff]), cx);
-        b.opens(Opens::Windows);
-        let tools = b.there();
-        assert_eq!(tools.len(), 2);
-        for to_tray in [true, false] {
-            let (hidden, quit) = (Cell::new(false), Cell::new(false));
-            let app = b.app.downgrade();
-            let may = b.cx.update(|window, cx| {
-                let (hide, end) = (|| hidden.set(true), |_: &mut App| quit.set(true));
-                crate::close_main(&app, to_tray, hide, end, window, cx)
-            });
-            b.serve();
-            assert!(!may, "the window itself is never closed");
-            assert_eq!((hidden.get(), quit.get()), (to_tray, !to_tray));
-            assert_eq!(b.there(), tools);
-        }
-    }
-
     #[gpui_kit::test]
     fn idle_windows_are_not_drawn(cx: &mut TestAppContext) {
         let mut b = Bunshn::with(Places::docked(&[Files, Diff, Session]), cx);
@@ -981,5 +1014,115 @@ mod tests {
         assert_eq!(drawn(), before, "nothing changed");
         b.act(|_, _, cx| cx.notify());
         assert_eq!(drawn(), before + 3, "each once");
+    }
+
+    #[gpui_kit::test]
+    fn a_file_takes_the_keyboard_unless_the_user_went_on(cx: &mut TestAppContext) {
+        let mut b = Bunshn::new(cx);
+        for (path, goes_on) in [("a.rs", false), ("b.rs", true)] {
+            b.act(|app, window, cx| {
+                app.open_file_at(path.into(), 1, 0, window, cx);
+                if goes_on {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                }
+            });
+            b.serve();
+            b.act(|app, window, cx| {
+                let editor = app.file_editor(&id(1), path).unwrap().read(cx);
+                assert_eq!(editor.cursor_position().line, 1);
+                assert_eq!(editor.focus_handle(cx).is_focused(window), !goes_on);
+                let box_ = app.input.read(cx).focus_handle(cx);
+                assert_eq!(box_.is_focused(window), goes_on);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_server_gets_at_quit_what_was_typed_in_the_windows(cx: &mut TestAppContext) {
+        let mut b = Bunshn::with(Places::docked(&[Diff, Scratch]), cx);
+        b.opens(Opens::Windows);
+        b.act(|app, window, cx| app.pick_tab(Scratch, window, cx));
+        b.serve();
+        b.act_in(Strip::Own(Scratch), |app, window, cx| {
+            let editor = app.pad_editor().unwrap();
+            editor.update(cx, |e, cx| e.insert("mine ", window, cx));
+        });
+        b.act_in(Strip::Own(Diff), |app, window, cx| {
+            let c = bunshn_client::review::Comment::new("a.rs", 1..=1, false, vec!["one".into()]);
+            app.start_comment(Diff, c, window, cx);
+        });
+        b.act_in(Strip::Own(Diff), |app, window, cx| {
+            app.review.type_in_draft("why?", window, cx)
+        });
+        while b.asked.try_recv().is_ok() {}
+        b.cx.quit();
+        let (mut pages, mut boxes) = (Vec::new(), Vec::new());
+        while let Ok(cmd) = b.asked.try_recv() {
+            match cmd.req {
+                Request::SetScratch { text, .. } => pages.push(text),
+                Request::SetUnsent(u) => boxes.push(u.text),
+                _ => {}
+            }
+        }
+        assert_eq!(pages, ["mine # Plan\n"]);
+        assert!(boxes.iter().any(|t| t.contains("why?")), "{boxes:?}");
+    }
+
+    #[gpui_kit::test]
+    fn streamed_text_does_not_draw_the_windows(cx: &mut TestAppContext) {
+        use crate::net::NetEvent;
+        use bunshn_protocol::{EphemeralEvent as Now, Event};
+        let mut b = Bunshn::with(Places::docked(&[Session, Activity, Files]), cx);
+        b.opens(Opens::Windows);
+        b.act(|app, _, _| {
+            app.loading = false;
+            let view = crate::terminal::TermView::new(80, 24);
+            app.terms.insert((id(1), 0), view);
+            app.term_open = true;
+        });
+        for _ in 0..4 {
+            b.serve();
+            b.second();
+        }
+        let hear = |b: &mut Bunshn, ev: NetEvent| {
+            let was = DRAWN.get();
+            b.act(|app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                app.hear(vec![(env, ev)], window, cx)
+            });
+            DRAWN.get() - was
+        };
+        let (mut drawn, mut offset) = (0, 0);
+        for _ in 0..20 {
+            for ev in [
+                Now::TextDelta {
+                    thread_id: id(1),
+                    message_id: "m".into(),
+                    text: "word ".into(),
+                },
+                Now::ReasoningDelta {
+                    thread_id: id(1),
+                    message_id: "r".into(),
+                    text: "hm ".into(),
+                },
+                Now::TerminalOutput {
+                    thread_id: id(1),
+                    offset,
+                    data: b"ls".to_vec(),
+                },
+            ] {
+                drawn += hear(&mut b, NetEvent::Ephemeral(ev));
+            }
+            offset += 2;
+        }
+        assert_eq!(drawn, 0, "60 pieces");
+        let ev = Event::ToolCallStarted {
+            thread_id: id(1),
+            call_id: "c".into(),
+            name: "Read".into(),
+            input_summary: "a.rs".into(),
+            input_json: "{}".into(),
+        };
+        assert!(hear(&mut b, NetEvent::Event(ev)) >= 3, "what an agent does");
     }
 }

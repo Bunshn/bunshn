@@ -18,7 +18,8 @@ Native UI on GPUI via `gpui-kit`. A thin view: state lives on the server.
 - Window chrome (`chrome.rs`): every view starts with a header row, and its text and empty parts are drag areas: there is no title bar to move the window by. Never wrap buttons in one (on Windows a click there is a title-bar click). The rightmost header leaves `reserved_right()` free for the caption buttons.
 - Network: no tokio. quinn `runtime-smol` on GPUI's background executor. Requests go through `Env::dispatch`; replies are matched in `net.rs`.
 - A new tool panel tab: a `PanelTab` variant (`settings.rs`) plus a render arm in `render_tab_body` (`panel.rs`). Whether a tool is on show, and where, only `place.rs` says.
-- `BunshnApp` is drawn by several windows, and GPUI's `update_in`, `defer_in` and `subscribe_in` run in the one that drew last. For it use `update_at`, `defer_at` and `subscribe_at` (`windows.rs`). What is about the chat runs through `in_main`, what is about a tool through `in_tool` (`toolwin.rs`).
+- `BunshnApp` is drawn by several windows, and GPUI's `update_in`, `defer_in` and `subscribe_in` run in the one that drew last. For it use `update_at`, `defer_at` and `subscribe_at` (`windows.rs`). What is about the chat runs through `show_in_main` (or `to_main`, which raises nothing), what is about a tool through `in_tool` (`toolwin.rs`).
+- Raise a window or move the focus as the user presses, never when an answer or an event comes: they may be typing by then (`toolwin.rs`, `late` in its tests). Streamed text tells `draw_chat`, not `cx.notify`, which draws every window.
 - Webview is a last resort: only `html.rs` (HTML snapshots; `browser.rs` on Linux) and `preview.rs` (interactive preview). Load lazily and cost nothing when closed.
 
 ## Run and test

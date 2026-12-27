@@ -195,6 +195,8 @@ impl BunshnApp {
                 return;
             }
         };
+        // Now, and not when the words come: the user may be typing elsewhere by then.
+        self.input.update(cx, |i, cx| i.focus(window, cx));
         self.dictation.phase = Phase::Recording {
             rec,
             since: Instant::now(),
@@ -319,7 +321,6 @@ impl BunshnApp {
             let c = i.cursor().min(v.len());
             let before = if v.is_char_boundary(c) { &v[..c] } else { "" };
             i.insert(joined(before, text), window, cx);
-            i.focus(window, cx);
         });
     }
 
@@ -464,6 +465,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::{Duration, clock, joined};
+    use gpui_kit::Focusable as _;
 
     #[test]
     fn spacing_and_clock() {
@@ -471,5 +473,17 @@ mod tests {
         assert_eq!(joined("fix ", "this"), "this");
         assert_eq!(joined("fix", "this"), " this");
         assert_eq!(clock(Duration::from_secs(65)), "1:05");
+    }
+
+    #[gpui_kit::test]
+    fn the_words_take_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, window, cx| {
+            window.focus(&app.focus, cx);
+            app.insert_dictation("Hi", window, cx);
+            assert_eq!(app.input.read(cx).value(), "Hi");
+            assert!(app.focus.is_focused(window));
+            assert!(!app.input.read(cx).focus_handle(cx).is_focused(window));
+        });
     }
 }

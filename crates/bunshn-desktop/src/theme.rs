@@ -13,7 +13,6 @@ use std::{
     },
 };
 
-use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{
     ActiveTheme as _, Theme, ThemeMode, highlighter::HighlightTheme, theme::ThemeConfig,
 };
@@ -568,9 +567,6 @@ pub fn apply(choice: ThemeChoice, cx: &mut App) {
         ThemeChoice::Latte => ThemeMode::Light,
         ThemeChoice::System => cx.window_appearance().into(),
     };
-    // A box keeps its focus in a window that is not in front, and each blink draws that window.
-    Theme::global_mut(cx).cursor_blink =
-        CursorBlink::default().with_idle_timeout(std::time::Duration::from_secs(5));
     Theme::change(mode, None, cx);
     if let Ok(mut h) = HIGHLIGHT.lock() {
         *h = Some(cx.theme().highlight_theme.clone());

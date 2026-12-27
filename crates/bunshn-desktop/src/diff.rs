@@ -994,6 +994,14 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
+        if edit.is_some() {
+            if !self.in_main_window(window) {
+                return self.show_in_main(window, cx, move |app, window, cx| {
+                    app.rewind(turn_id, edit, window, cx)
+                });
+            }
+            self.input.update(cx, |i, cx| i.focus(window, cx));
+        }
         let id = thread_id.clone();
         self.request_in(
             Request::RewindToTurn { thread_id, turn_id },
@@ -1004,10 +1012,7 @@ impl BunshnApp {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
                         if let Some(text) = edit {
-                            app.show_in_main(window, cx, |app, window, cx| {
-                                app.restore(crate::unsent::message(id, text), window, cx);
-                                app.input.update(cx, |i, cx| i.focus(window, cx));
-                            });
+                            app.restore(crate::unsent::message(id, text), window, cx);
                         }
                     }
                     None => {}
@@ -2005,7 +2010,10 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<(Option<usize>, Option<usize>)> {
 
 #[cfg(test)]
 mod tests {
-    #[core::prelude::v1::test]
+    // Not the one of gpui-kit's glob import.
+    use core::prelude::v1::test;
+
+    #[test]
     fn split_rows_pair_deletions_with_additions() {
         use bunshn_protocol::DiffLine;
         let l = |kind, o: Option<u32>, n: Option<u32>, t: &str| DiffLine {
@@ -2059,7 +2067,7 @@ mod tests {
         }
     }
 
-    #[core::prelude::v1::test]
+    #[test]
     fn renames_show_both_paths_and_basenames_drop_dirs() {
         let r = file("src/b.rs", Some("src/a.rs"), FileStatus::Renamed);
         assert_eq!(shown_path(&r, &[]), "src/a.rs → src/b.rs");
@@ -2072,12 +2080,24 @@ mod tests {
         assert_eq!(basename("a/b/c.rs"), "c.rs");
     }
 
-    #[core::prelude::v1::test]
+    #[test]
     fn a_long_line_is_cut_between_characters() {
         assert_eq!(drawn("\té", false), "    é");
         assert_eq!(drawn("", true), " ");
         let long = "é".repeat(1 << 20);
         assert_eq!(drawn(&long, false), "é".repeat(2000) + "…");
         assert_eq!(drawn(&long, true), "é".repeat(20_000) + "…");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_answer_takes_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        use bunshn_protocol::{Request, Response, TurnId};
+        let mut b = crate::toolwin::tests::Bunshn::new(cx);
+        let front = b.late(
+            |app, window, cx| app.rewind(TurnId("n1".into()), Some("Again".into()), window, cx),
+            |req| matches!(req, Request::RewindToTurn { .. }).then_some(Response::Ok),
+        );
+        assert_eq!(front, Some(b.main), "the press shows the message box");
+        b.act(|app, _, cx| assert_eq!(app.input.read(cx).value(), "Again"));
     }
 }

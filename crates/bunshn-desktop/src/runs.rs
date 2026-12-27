@@ -129,7 +129,8 @@ impl BunshnApp {
                 Some(n) => _ = self.term_front.insert(thread_id, n),
                 None => {
                     self.term_front.remove(&thread_id);
-                    if here && std::mem::take(&mut self.term_open) {
+                    let open = here && std::mem::take(&mut self.term_open);
+                    if open && self.term_focus.is_focused(window) {
                         window.focus(&self.focus, cx);
                     }
                 }
@@ -419,6 +420,20 @@ mod tests {
         answer(&asked, vec![run(7, None), run(9, None)], cx);
         app.read_with(cx, |app, _| {
             assert_eq!(app.runs_here(), [run(7, Some(0)), run(9, None)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_command_that_goes_leaves_the_message_box_alone(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        let (app, asked, cx) = window(vec![run(7, None)], cx);
+        app.update_in(cx, |app, window, cx| app.pick_terminal(7, window, cx));
+        answer(&asked, Vec::new(), cx);
+        app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            app.run_removed(here(), 7, window, cx);
+            assert!(!app.term_open);
+            assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
         });
     }
 }

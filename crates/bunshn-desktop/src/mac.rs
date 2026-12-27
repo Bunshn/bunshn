@@ -65,7 +65,6 @@ pub fn menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
             MenuItem::separator(),
-            // The Dock icon brings it back only when no tool has a window.
             MenuItem::action(crate::chrome::app_name(), ShowMain),
         ]),
     ]);
@@ -90,18 +89,29 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// The parts of the Objective-C runtime that are used here.
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code, reason = "tests are not on the main thread"))]
+mod objc {
+    use std::ffi::{c_char, c_void};
+    pub type Id = *mut c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        pub fn objc_getClass(name: *const c_char) -> Id;
+        pub fn object_getClass(of: Id) -> Id;
+        pub fn class_getInstanceMethod(class: Id, name: Id) -> Id;
+        pub fn method_setImplementation(method: Id, to: Id) -> Id;
+        pub fn sel_registerName(name: *const c_char) -> Id;
+        pub fn objc_msgSend();
+    }
+}
+
 /// Take the window off the screen, and leave the app's others there: GPUI can only hide them all.
 /// `windows::raise` brings it back.
 #[cfg(target_os = "macos")]
 fn order_out(window: &Window) {
+    use objc::{Id, objc_msgSend, sel_registerName};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::ffi::{c_char, c_void};
-    type Id = *mut c_void;
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn sel_registerName(name: *const c_char) -> Id;
-        fn objc_msgSend();
-    }
     let handle = HasWindowHandle::window_handle(window).map(|h| h.as_raw());
     let Ok(RawWindowHandle::AppKit(view)) = handle else {
         return;
@@ -127,14 +137,8 @@ fn order_out(window: &Window) {
 /// and GPUI has no option for it.
 #[cfg(all(target_os = "macos", not(test)))]
 pub fn panels_stay() {
-    use std::ffi::{CStr, c_char, c_void};
-    type Id = *mut c_void;
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
-        fn sel_registerName(name: *const c_char) -> Id;
-        fn objc_msgSend();
-    }
+    use objc::{Id, objc_getClass, objc_msgSend, sel_registerName};
+    use std::ffi::CStr;
     let send = objc_msgSend as unsafe extern "C" fn();
     let sel = |name: &CStr| unsafe { sel_registerName(name.as_ptr()) };
     // SAFETY: on the main thread, where GPUI runs. Each call has the signature of its AppKit method,
@@ -157,11 +161,52 @@ pub fn panels_stay() {
     }
 }
 
+/// A click on the Dock icon brings the main window back. GPUI tells of one only while no window is
+/// there, and not in an update, so what it starts would wait for the next event: Bunshn takes its
+/// place in the app's delegate.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn on_dock_click(cx: &mut App) {
+    use objc::{Id, class_getInstanceMethod, method_setImplementation};
+    use objc::{objc_getClass, objc_msgSend, object_getClass, sel_registerName};
+    static CLICKS: std::sync::OnceLock<async_channel::Sender<()>> = std::sync::OnceLock::new();
+    /// `- (BOOL)applicationShouldHandleReopen:(id)app hasVisibleWindows:(BOOL)has`
+    extern "C" fn clicked(_: Id, _: Id, _: Id, _: i8) -> i8 {
+        if let Some(clicks) = CLICKS.get() {
+            let _ = clicks.try_send(());
+        }
+        1
+    }
+    let (tell, clicks) = async_channel::bounded(1);
+    if CLICKS.set(tell).is_err() {
+        return;
+    }
+    // SAFETY: on the main thread, where GPUI runs and has set its delegate. `delegate` is sent with
+    // the type it has, and `clicked` has that of the method it replaces.
+    unsafe {
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let get: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(send);
+        let app = objc_getClass(c"NSApplication".as_ptr());
+        let app = get(app, sel_registerName(c"sharedApplication".as_ptr()));
+        let class = object_getClass(get(app, sel_registerName(c"delegate".as_ptr())));
+        let name = c"applicationShouldHandleReopen:hasVisibleWindows:";
+        let method = class_getInstanceMethod(class, sel_registerName(name.as_ptr()));
+        if !method.is_null() {
+            method_setImplementation(method, clicked as *const () as Id);
+        }
+    }
+    cx.spawn(async move |cx| {
+        while clicks.recv().await.is_ok() {
+            cx.update(reopen);
+        }
+    })
+    .detach();
+}
+
 /// Elsewhere this module is only there for its tests.
 #[cfg(not(target_os = "macos"))]
 fn order_out(_: &Window) {}
 
-/// A click on the Dock icon while no window is there.
+/// The main window comes back, also from where `order_out` put it.
 pub fn reopen(cx: &mut App) {
     if let Some(main) = windows::find(windows::MAIN, cx) {
         windows::raise(main, cx);

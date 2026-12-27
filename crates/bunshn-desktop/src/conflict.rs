@@ -264,9 +264,25 @@ impl BunshnApp {
         let Some(id) = self.selected.clone().filter(|_| !self.conflicts.busy) else {
             return;
         };
+        if way == Way::Ask {
+            if !self.in_main_window(window) {
+                return self.show_in_main(window, cx, move |app, window, cx| {
+                    app.go_solve(way, stash, away, window, cx)
+                });
+            }
+            self.input.update(cx, |i, cx| i.focus(window, cx));
+        }
         self.conflicts.blocked = None;
         if self.merge_of(&id).is_some_and(|m| m.started) {
-            return self.solve_on(id, way, window, cx);
+            match way {
+                Way::Ask => self.ask_to_solve(id, window, cx),
+                Way::Solve => {
+                    if let Some(path) = self.first_left(&id) {
+                        self.open_file_at(path, 0, 0, window, cx);
+                    }
+                }
+            }
+            return;
         }
         let thread_id = id.clone();
         let req = match stash.clone() {
@@ -288,8 +304,18 @@ impl BunshnApp {
                 Some(Ok(Response::Sync(_))) => {
                     app.checkout_moved(&id, window, cx);
                     // It can have gone in without conflicts by now.
-                    if app.merge_of(&id).is_some_and(|m| m.started) {
-                        app.solve_on(id, way, window, cx);
+                    if !app.merge_of(&id).is_some_and(|m| m.started) {
+                        return;
+                    }
+                    match way {
+                        Way::Ask => app.ask_to_solve(id, window, cx),
+                        Way::Solve => {
+                            let path = app.first_left(&id);
+                            if let Some(path) = path.filter(|_| app.selected.as_ref() == Some(&id))
+                            {
+                                app.bring_file(path, window, cx);
+                            }
+                        }
                     }
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
@@ -298,18 +324,14 @@ impl BunshnApp {
         });
     }
 
-    /// The merge is under way: the message for the agent, or the first file.
-    fn solve_on(&mut self, id: ThreadId, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        if way == Way::Solve {
-            let m = self.merge_of(&id);
-            let left = m.and_then(|m| m.files.iter().find(|f| f.left > 0));
-            if let Some(path) = left.map(|f| f.path.clone())
-                && self.selected.as_ref() == Some(&id)
-            {
-                self.open_file_at(path, 0, 0, window, cx);
-            }
-            return;
-        }
+    /// The first file with a place left to solve.
+    fn first_left(&self, id: &ThreadId) -> Option<String> {
+        let files = &self.merge_of(id)?.files;
+        files.iter().find(|f| f.left > 0).map(|f| f.path.clone())
+    }
+
+    /// The merge is under way: put the message for the agent into the box.
+    fn ask_to_solve(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.conflicts.busy = true;
         let req = Request::PrepareMergeFix {
             thread_id: id.clone(),
@@ -318,13 +340,7 @@ impl BunshnApp {
             app.conflicts.busy = false;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    app.show_in_main(window, cx, move |app, window, cx| {
-                        let to = MessageTo::Thread(id.clone());
-                        app.add_typed(&to, &text, &files, window, cx);
-                        if app.selected.as_ref() == Some(&id) {
-                            app.input.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                    });
+                    app.add_typed(&MessageTo::Thread(id), &text, &files, window, cx);
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),
@@ -1458,5 +1474,38 @@ mod tests {
         });
         assert_eq!(frames, 0, "something asks for frame after frame");
         drop(seen);
+    }
+
+    #[gpui_kit::test]
+    fn a_late_answer_takes_no_keyboard(cx: &mut TestAppContext) {
+        let mut b = crate::toolwin::tests::Bunshn::new(cx);
+        for way in [Way::Solve, Way::Ask] {
+            let press = way.clone();
+            let front = b.late(
+                |app, window, cx| {
+                    app.conflicts.open.clear();
+                    app.go_solve(press, None, false, window, cx);
+                    let mut m = merge(true, 2);
+                    m.files[0].path = "b.rs".into();
+                    app.merges_changed(&ProjectId("p".into()), vec![m], window, cx);
+                },
+                |req| {
+                    Some(match req {
+                        Request::StartMerge { .. } => Response::Sync(SyncOutcome::Done),
+                        Request::PrepareMergeFix { .. } => Response::CheckFix {
+                            text: "Solve these".into(),
+                            files: Vec::new(),
+                        },
+                        _ => return None,
+                    })
+                },
+            );
+            let main = b.main;
+            assert_eq!(front == Some(main), way == Way::Ask, "{way:?}");
+            b.act(|app, _, cx| match way {
+                Way::Solve => assert_eq!(app.shown_file().unwrap().1, "b.rs"),
+                Way::Ask => assert_eq!(app.input.read(cx).value(), "Solve these"),
+            });
+        }
     }
 }

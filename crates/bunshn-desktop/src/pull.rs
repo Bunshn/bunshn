@@ -688,6 +688,13 @@ impl BunshnApp {
         let Some(log) = c.log.clone() else {
             return page(window, cx);
         };
+        // Its tab is always docked.
+        if !self.in_main_window(window) {
+            let c = c.clone();
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.open_check(&c, window, cx)
+            });
+        }
         let url = c.url.clone();
         let req = Request::GetCheckLog {
             thread_id: id.clone(),
@@ -698,18 +705,15 @@ impl BunshnApp {
                 return;
             }
             match reply {
-                // Its tab is always docked.
                 Some(Ok(Response::CheckLog(Some(end)))) => {
-                    app.show_in_main(window, cx, move |app, window, cx| {
-                        let text = cx.new(|cx| {
-                            let last = end.len();
-                            let mut t = TextareaState::new(window, cx).default_value(end);
-                            t.set_selected_range(last..last, cx);
-                            t
-                        });
-                        app.pull.log = Some(Log { name, url, text });
-                        app.set_panel_tab(PanelTab::Log, window, cx);
-                    })
+                    let text = cx.new(|cx| {
+                        let last = end.len();
+                        let mut t = TextareaState::new(window, cx).default_value(end);
+                        t.set_selected_range(last..last, cx);
+                        t
+                    });
+                    app.pull.log = Some(Log { name, url, text });
+                    app.show_tab(PanelTab::Log, window, cx);
                 }
                 Some(Ok(_)) => page(window, cx),
                 other => app.on_reply(other, cx),
@@ -722,9 +726,17 @@ impl BunshnApp {
         if self.fixing.is_some() {
             return;
         }
+        if !self.in_main_window(window) {
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.fix_checks(id, window, cx)
+            });
+        }
         self.fixing = Some(id.clone());
+        if self.selected.as_ref() != Some(&id) {
+            self.open_thread(id.clone(), window, cx);
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
-        let from = self.selected.clone();
         let req = Request::PrepareCheckFix {
             thread_id: id.clone(),
         };
@@ -732,16 +744,7 @@ impl BunshnApp {
             app.fixing = None;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    app.show_in_main(window, cx, move |app, window, cx| {
-                        // Gone elsewhere meanwhile: the message waits in its box.
-                        if app.selected == from && from.as_ref() != Some(&id) {
-                            app.open_thread(id.clone(), window, cx);
-                        }
-                        app.add_typed(&MessageTo::Thread(id.clone()), &text, &files, window, cx);
-                        if app.selected.as_ref() == Some(&id) {
-                            app.input.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                    });
+                    app.add_typed(&MessageTo::Thread(id), &text, &files, window, cx);
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),
@@ -1482,10 +1485,14 @@ mod tests {
             while sent.try_recv().is_ok() {}
             app.fix_checks(kid.clone(), window, cx);
             app.fix_checks(kid.clone(), window, cx);
+            assert_eq!(app.selected.as_ref(), Some(&kid), "its thread is open");
         });
-        let ask = sent.try_recv().expect("asked");
-        assert!(matches!(ask.req, Request::PrepareCheckFix { .. }));
-        assert!(sent.try_recv().is_err(), "asked once");
+        let asked = std::iter::from_fn(|| sent.try_recv().ok());
+        let mut asked: Vec<_> = asked
+            .filter(|c| matches!(c.req, Request::PrepareCheckFix { .. }))
+            .collect();
+        assert_eq!(asked.len(), 1, "asked once");
+        let ask = asked.remove(0);
         let file = UnsentFile {
             at: FileAt::Upload("u".into()),
             name: "test.log".into(),
@@ -1498,7 +1505,6 @@ mod tests {
         ask.reply.try_send(Ok(fix)).unwrap();
         cx.run_until_parked();
         app.update(cx, |app, cx| {
-            assert_eq!(app.selected.as_ref(), Some(&kid), "its thread is open");
             let box_text = app.input.read(cx).value().to_string();
             assert_eq!(box_text, "Typed before\nThe check fails.");
             assert_eq!(app.typed(&to, cx).files, [file]);
@@ -1527,5 +1533,32 @@ mod tests {
             pr.checks = Some(CheckCounts::default());
             assert_eq!(badge(&pr, &pal).1, pal.success_fg);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_late_answer_takes_no_keyboard(cx: &mut TestAppContext) {
+        let mut b = crate::toolwin::tests::Bunshn::new(cx);
+        let front = b.late(
+            |app, window, cx| app.fix_checks(working(1).id, window, cx),
+            |req| {
+                matches!(req, Request::PrepareCheckFix { .. }).then(|| Response::CheckFix {
+                    text: "The check fails.".into(),
+                    files: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(front, Some(b.main), "the press shows the message box");
+        b.act(|app, _, cx| {
+            assert_eq!(app.input.read(cx).value(), "The check fails.");
+        });
+        let front = b.late(
+            |app, window, cx| app.open_check(&check("test", CheckState::Failed), window, cx),
+            |req| {
+                let end = Response::CheckLog(Some("the end".into()));
+                matches!(req, Request::GetCheckLog { .. }).then_some(end)
+            },
+        );
+        assert_eq!(front, Some(b.main));
+        b.act(|app, _, _| assert!(app.pull.log.is_some()));
     }
 }

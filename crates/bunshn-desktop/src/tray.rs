@@ -2,7 +2,7 @@
 //! running; the icon reopens the window, and its menu's Quit ends the app (and the server
 //! the desktop started). A second launch shows the running instance instead.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use async_channel::Sender;
 use windows_sys::Win32::{
@@ -82,17 +82,6 @@ pub fn start(main: HWND, events: Sender<TrayEvent>) {
             unsafe { run() }
         })
         .ok();
-}
-
-/// What the window's close button does: hide to the tray (true) or quit.
-static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
-
-pub fn set_close_to_tray(on: bool) {
-    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
-}
-
-pub fn close_to_tray() -> bool {
-    CLOSE_TO_TRAY.load(Ordering::SeqCst)
 }
 
 /// A caption button press, posted to its window so it runs like the system's own (close goes

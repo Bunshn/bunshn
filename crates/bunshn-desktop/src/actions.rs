@@ -322,7 +322,13 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone().filter(|_| self.fixing.is_none()) else {
             return;
         };
+        if !self.in_main_window(window) {
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.ask_about_run(id, window, cx)
+            });
+        }
         self.fixing = Some(thread_id.clone());
+        self.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
         let req = Request::PrepareRunFix {
             thread_id: thread_id.clone(),
@@ -332,13 +338,7 @@ impl BunshnApp {
             app.fixing = None;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    app.show_in_main(window, cx, move |app, window, cx| {
-                        let here = app.selected.as_ref() == Some(&thread_id);
-                        app.add_typed(&MessageTo::Thread(thread_id), &text, &files, window, cx);
-                        if here {
-                            app.input.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                    });
+                    app.add_typed(&MessageTo::Thread(thread_id), &text, &files, window, cx);
                 }
                 Some(Err(e)) => window.push_notification(Notification::error(e), cx),
                 other => app.on_reply(other, cx),
@@ -826,5 +826,21 @@ mod tests {
         assert!(ends(9, 101));
         assert!(!ends(9, 0), "success adds nothing");
         assert!(!ends(4, 101), "the user has written since");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_answer_takes_no_keyboard(cx: &mut TestAppContext) {
+        let mut b = crate::toolwin::tests::Bunshn::new(cx);
+        let front = b.late(
+            |app, window, cx| app.ask_about_run(1, window, cx),
+            |req| {
+                matches!(req, Request::PrepareRunFix { .. }).then(|| Response::CheckFix {
+                    text: "It failed.".into(),
+                    files: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(front, Some(b.main), "the press shows the message box");
+        b.act(|app, _, cx| assert_eq!(app.input.read(cx).value(), "It failed."));
     }
 }

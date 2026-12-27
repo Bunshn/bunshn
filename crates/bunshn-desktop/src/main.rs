@@ -366,6 +366,8 @@ struct BunshnApp {
     term_drag: Option<(f32, f32)>,
     /// What the windows are told now is about the chat alone (`settings_window.rs`).
     only_chat: bool,
+    /// See `draw_chat`.
+    chat_text: Entity<()>,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -669,6 +671,7 @@ impl BunshnApp {
             term_drag: None,
             term_drawn: std::time::Instant::now(),
             only_chat: false,
+            chat_text: cx.new(|_| ()),
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -1447,6 +1450,12 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// The chat has more text, or a terminal more output. That is for the main window alone: it draws
+    /// again, while `cx.notify` would draw every window for each word.
+    pub(crate) fn draw_chat(&self, cx: &mut Context<Self>) {
+        self.chat_text.update(cx, |_, cx| cx.notify());
+    }
+
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
         if let EphemeralEvent::ReasoningDelta {
             thread_id, text, ..
@@ -1461,7 +1470,7 @@ impl BunshnApp {
                     .last()
                     .is_some_and(|t| t.open || t.text == *text)
                 {
-                    cx.notify();
+                    self.draw_chat(cx);
                 }
             }
             return;
@@ -1476,14 +1485,14 @@ impl BunshnApp {
         };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
-            cx.notify();
+            self.draw_chat(cx);
         } else if self.kids.panel.as_ref() == Some(&thread_id)
             && let Some(kid) = self.kids.tl.get_mut(&thread_id)
         {
             kid.delta(&message_id, &text);
             self.sync_kid_list();
             if self.kid_beside(&thread_id) {
-                cx.notify();
+                self.draw_chat(cx);
             }
         }
     }
@@ -1952,6 +1961,8 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn with it, this window draws again when it changes.
+        self.chat_text.read(cx);
         self.mark_read(window, cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
@@ -2293,8 +2304,6 @@ impl BunshnApp {
         // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
         self.tl_list.remeasure();
         self.kids.list.remeasure();
-        #[cfg(windows)]
-        tray::set_close_to_tray(self.settings.close_to_tray);
         self.write_settings();
     }
 
@@ -2497,24 +2506,29 @@ fn valid_instance(name: &str) -> bool {
     (1..=20).contains(&name.len()) && name.chars().all(ok)
 }
 
-/// The main window's close: the windows of tools stay when it only hides, and end with Bunshn when
-/// it quits. Never closes the window itself.
+/// The main window's close button: the windows of tools stay when it only hides, and end with Bunshn
+/// when it quits. Never closes the window itself.
 #[cfg(windows)]
-fn close_main(
-    app: &WeakEntity<BunshnApp>,
-    to_tray: bool,
-    hide: impl FnOnce(),
-    quit: impl FnOnce(&mut App),
-    window: &mut Window,
+fn main_closes(
+    app: WeakEntity<BunshnApp>,
+    hide: impl Fn() + 'static,
+    window: &Window,
     cx: &mut App,
-) -> bool {
-    if to_tray {
-        hide();
-        let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
-    } else {
-        quit(cx);
-    }
-    false
+) {
+    windows::on_close(window, cx, move |window, cx| {
+        let hidden = app.update(cx, |app, cx| {
+            let hides = app.settings.close_to_tray;
+            if hides {
+                hide();
+                app.window_hidden(window, cx);
+            }
+            hides
+        });
+        if !hidden.unwrap_or(false) {
+            settings_window::quit(cx, |_| true);
+        }
+        false
+    });
 }
 
 /// Close hides the window to the tray (or quits, per Settings > General > Close button); the
@@ -2526,12 +2540,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
-    let app = view.clone();
-    windows::on_close(window, cx, move |window, cx| {
-        let hide = || tray::hide(hwnd);
-        let quit = |cx: &mut App| settings_window::quit(cx, |_| true);
-        close_main(&app, tray::close_to_tray(), hide, quit, window, cx)
-    });
+    main_closes(view.clone(), move || tray::hide(hwnd), window, cx);
     window
         .spawn(cx, async move |cx| {
             while let Ok(ev) = rx.recv().await {
@@ -2602,12 +2611,8 @@ fn main() {
     #[cfg(target_os = "linux")]
     std::thread::spawn(browser::clear_old);
     let settings = Settings::load(&dir);
-    #[cfg(windows)]
-    tray::set_close_to_tray(settings.close_to_tray);
     net::set_listen_public(settings.listen_public);
     let program = application().with_assets(theme::Assets);
-    #[cfg(target_os = "macos")]
-    program.on_reopen(mac::reopen);
     program.run(move |cx| {
         init(cx);
         theme::install(&settings, cx);
@@ -2630,6 +2635,8 @@ fn main() {
             let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]
             mac::keys(cx);
+            #[cfg(all(target_os = "macos", not(test)))]
+            mac::on_dock_click(cx);
             keymap::bind(&view.read(cx).settings.keys.clone(), cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);

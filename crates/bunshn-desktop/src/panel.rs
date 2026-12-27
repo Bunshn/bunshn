@@ -434,19 +434,24 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The user wants `tab`: bring it to the front, opening it if it is closed, and load what it
-    /// needs.
+    /// The user wants `tab`: show it, with its window in front. Only as they press, never when an
+    /// answer comes: they may be typing by then, and `show_tab` leaves the keyboard alone.
     pub(crate) fn set_panel_tab(
         &mut self,
         tab: PanelTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.offers.dots.retain(|(t, _)| *t != tab);
-        self.settings.places.open(tab);
+        self.show_tab(tab, window, cx);
         if !self.at_home(tab, window, cx) {
             self.raise_tool(tab, cx);
         }
+    }
+
+    /// Make `tab` the front one of its strip, opening it if it is closed, and load what it needs.
+    pub(crate) fn show_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.offers.dots.retain(|(t, _)| *t != tab);
+        self.settings.places.open(tab);
         match tab {
             PanelTab::Diff => {
                 self.in_tool(tab, window, cx, |app, window, cx| {

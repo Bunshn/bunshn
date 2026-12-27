@@ -749,11 +749,13 @@ impl BunshnApp {
             .cmds
             .clone();
         let wrap = self.settings.wrap_code;
-        // The user may be typing a comment on this file.
-        let focus = !self.review.writing();
+        // `open_file_at` put it there: the user has not gone on elsewhere.
+        let waits = self.panel_focus.is_focused(window) && window.is_window_active();
         let Some(v) = self.viewing(id, path) else {
             return;
         };
+        let had = v.editor.as_ref();
+        let had = had.is_some_and(|e| e.focus_handle(cx).is_focused(window));
         let lang = language(path);
         // An editor puts its cursor in the middle when it is first laid out; later it only
         // brings it into view.
@@ -789,7 +791,7 @@ impl BunshnApp {
         });
         // Kept for the next answer, if the place was asked for twice.
         if let Some(at) = v.goto {
-            put_cursor(&e, at, focus, window, cx);
+            put_cursor(&e, at, waits || had, window, cx);
         }
         if fresh {
             self.edit_shown(key, &e, window, cx);
@@ -995,7 +997,19 @@ impl BunshnApp {
     ) {
         self.set_panel_tab(PanelTab::Files, window, cx);
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            // The user may be typing a comment on a file.
+            if !app.review.writing() {
+                window.focus(&app.panel_focus, cx);
+            }
             app.show_file_at(path, line, column, window, cx)
+        });
+    }
+
+    /// The same for an answer, which takes no keyboard.
+    pub(crate) fn bring_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(PanelTab::Files, window, cx);
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            app.show_file_at(path, 0, 0, window, cx)
         });
     }
 

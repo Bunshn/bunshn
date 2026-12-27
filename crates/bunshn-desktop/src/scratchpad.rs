@@ -650,6 +650,7 @@ impl BunshnApp {
         let Some(env) = self.pads.all.get(&top).map(|p| p.env.clone()) else {
             return;
         };
+        window.focus(&self.panel_focus, cx);
         let req = Request::SetScratch {
             thread_id: top.clone(),
             id: None,
@@ -678,7 +679,9 @@ impl BunshnApp {
                 .pad()
                 .and_then(Pad::sheet)
                 .and_then(|s| s.editor.clone());
-            if let Some(editor) = editor.filter(|_| app.pad_on_show()) {
+            // The user has not gone on elsewhere.
+            let waits = app.pad_on_show() && app.panel_focus.is_focused(window);
+            if let Some(editor) = editor.filter(|_| waits) {
                 editor.update(cx, |e, cx| e.focus(window, cx));
             }
             cx.notify();
@@ -1326,5 +1329,28 @@ mod tests {
         assert_eq!(pads.panel(), (None, vec![scratch]));
         pads.act(|app, window, cx| app.run(crate::keymap::Cmd::ToggleDetails, window, cx));
         assert_eq!(pads.panel(), (Some(scratch), vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_page_takes_the_keyboard_unless_the_user_went_on(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        let mut p = Pads::new(cx, "# Plan\n");
+        for goes_on in [false, true] {
+            p.app.update_in(p.cx, |app, window, cx| {
+                app.settings.scratch_view = ScratchView::Source;
+                app.set_panel_tab(PanelTab::Scratch, window, cx);
+                app.add_scratch(900., window, cx);
+                if goes_on {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                }
+            });
+            p.serve();
+            p.app.update_in(p.cx, |app, window, cx| {
+                let editor = app.pad_editor().unwrap().read(cx).focus_handle(cx);
+                assert_eq!(editor.is_focused(window), !goes_on);
+                let box_ = app.input.read(cx).focus_handle(cx);
+                assert_eq!(box_.is_focused(window), goes_on);
+            });
+        }
     }
 }
