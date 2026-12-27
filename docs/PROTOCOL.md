@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 31` (24 was left out).
+Current version: `PROTOCOL_VERSION = 32` (24 was left out).
 
 ## Transports
 
