@@ -40,6 +40,12 @@ logged() { grep -qsF "$1" "$out/data/desktop.log"; }
 file() { compgen -G "$updates/*/$1" > /dev/null; }
 ready() { cat "$updates"/*/ready 2> /dev/null | grep -qx "bunshn $new"; }
 said() { "$app/Contents/MacOS/$1" --version | awk '{ print $NF }'; }
+why() { grep '^could not update: ' "$out/data/desktop.log" | tail -n 1; }
+# GitHub answers this address no more without a token, for up to an hour. To ask this counts for nothing.
+limited() {
+    curl -qsS --max-time 20 -D - -o /dev/null https://api.github.com/rate_limit | tr -d '\r' |
+        awk 'tolower($1) == "x-ratelimit-remaining:" { left = $2 } END { exit (left != "0") }'
+}
 start() { open -n "$app" --args --data-dir "$out/data"; }
 # Its server ends by itself.
 stop() {
@@ -64,7 +70,8 @@ gh attestation verify "$out/$zip" -R "$GITHUB_REPOSITORY" \
 # What is started below gets no token.
 unset GH_TOKEN GITHUB_TOKEN
 
-trap 'pkill -9 -x bunshn-updater; pkill -9 -x bunshn-desktop; pkill -9 -x bunshn-server; true' EXIT
+# `set +e`: one that does not run is no failed test.
+trap 'set +e; pkill -9 -x bunshn-updater; pkill -9 -x bunshn-desktop; pkill -9 -x bunshn-server' EXIT
 mkdir -p "$HOME/Applications"
 ditto -x -k "$out/$zip" "$HOME/Applications"
 [ "$(said bunshn-desktop)" = "$old" ] || fail "the installed desktop is not $old"
@@ -74,12 +81,19 @@ start
 # It looks once, 15 seconds after its start, and then not for hours. GitHub's limit per address, or a
 # list from a minute ago, is no failed update: so it is started again, once.
 if ! within 60 ready && ! file part && ! file package; then
-    why=$(grep '^could not update: ' "$out/data/desktop.log" | tail -n 1) || true
-    echo "::warning title=Restart needed::$old had downloaded nothing after 60 s, so it is started again, once. Its reason: ${why:-none in desktop.log}"
+    reason=$(why) || true
+    echo "::warning title=Restart needed::$old had downloaded nothing after 60 s, so it is started again, once. Its reason: ${reason:-none in desktop.log}"
     stop
     start
 fi
-within 240 ready || fail "$old has not downloaded $new"
+if ! within 240 ready; then
+    # The Macs of GitHub share addresses. Any other 403 is a fault.
+    if [[ $(why) == *' 403' ]] && limited; then
+        echo "::warning::Update not tested: GitHub's limit for the address of this Mac is used up"
+        exit 0
+    fi
+    fail "$old has not downloaded $new"
+fi
 stop
 
 echo 'Downloaded and signed; starting again, which installs it'

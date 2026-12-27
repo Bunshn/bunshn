@@ -325,6 +325,8 @@ It asks GitHub without a token, as installs do, so GitHub's limit per address ca
 runner. If nothing is downloaded after a minute, the test starts the old version again, once, and warns
 "Restart needed" with the reason from its `desktop.log` (`could not update: ...`; versions before that
 line give none). Read it even if the run is green: it may be a fault in the updater. A run that only passes when run again is marked with a warning.
+The Mac runners share addresses, so there the limit can be used up for both starts: if GitHub says it is,
+the Mac test ends green with the warning "Update not tested". Any other refusal fails it.
 
 ## Taking back a test build
 

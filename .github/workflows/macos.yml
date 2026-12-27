@@ -94,7 +94,7 @@ jobs:
       # The install lines, as install.yml runs them elsewhere. Last, as they put programs in place.
       - if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs
+        run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs packaging/macos/release-test.test.mjs
 
   # Two versions, and the first one updates itself to the second. With a key made here, which ends
   # with this Mac: the release's key is in an environment that this workflow does not name.
