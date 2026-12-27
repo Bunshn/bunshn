@@ -269,6 +269,10 @@ pub struct X11WindowState {
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     scale_factor: f32,
+    /// Bunshn patch: the desktop's scale; `scale_factor` is this times the zoom.
+    base_scale: f32,
+    /// Bunshn patch: for the size hints, which are set again when the zoom changes.
+    min_size: Option<Size<Pixels>>,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
@@ -460,6 +464,38 @@ pub(crate) fn handle_connection_error(err: ConnectionError) -> anyhow::Error {
     }
 }
 
+/// Bunshn patch: the smallest size follows the zoom, but not past the size the window has: the
+/// window manager would enlarge it, on a small screen past the edge.
+fn zoomed_min_size(min_size: Option<Size<Pixels>>, now: Size<Pixels>) -> Option<Size<i32>> {
+    min_size.map(|min| {
+        min.min(&now)
+            .map(|value| (f32::from(value) * crate::zoom()).round() as i32)
+    })
+}
+
+/// Bunshn patch: taken out of `X11WindowState::new`.
+fn set_size_hints(
+    xcb: &Rc<XCBConnection>,
+    x_window: xproto::Window,
+    min_size: Option<Size<i32>>,
+    max_texture_size: u32,
+) -> anyhow::Result<()> {
+    // Set max window size hints based on the GPU's maximum texture dimension.
+    // This prevents the window from being resized larger than what the GPU can render.
+    let mut size_hints = WmSizeHints::new();
+    size_hints.min_size = min_size.map(|size| (size.width, size.height));
+    size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+    check_reply(
+        || {
+            format!(
+                "X11 change of WM_SIZE_HINTS failed. max_size: {:?}",
+                max_texture_size
+            )
+        },
+        size_hints.set_normal_hints(xcb, x_window),
+    )
+}
+
 impl X11WindowState {
     pub fn new(
         handle: AnyWindowHandle,
@@ -527,6 +563,9 @@ impl X11WindowState {
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );
 
+        // Bunshn patch: window zoom.
+        let base_scale = scale_factor;
+        let scale_factor = base_scale * crate::zoom();
         let mut bounds = params.bounds.to_device_pixels(scale_factor);
         if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
             log::warn!(
@@ -789,21 +828,8 @@ impl X11WindowState {
             // Set max window size hints based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
-            let mut size_hints = WmSizeHints::new();
-            if let Some(size) = params.window_min_size {
-                size_hints.min_size =
-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
-            }
-            size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
-            check_reply(
-                || {
-                    format!(
-                        "X11 change of WM_SIZE_HINTS failed. max_size: {:?}",
-                        max_texture_size
-                    )
-                },
-                size_hints.set_normal_hints(xcb, x_window),
-            )?;
+            let min_size = zoomed_min_size(params.window_min_size, params.bounds.size);
+            set_size_hints(xcb, x_window, min_size, max_texture_size)?;
 
             if let Some(image) = params.icon {
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html#id-1.6.13
@@ -841,6 +867,8 @@ impl X11WindowState {
                 visual_id: visual.id,
                 bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
+                base_scale,
+                min_size: params.window_min_size,
                 renderer: Some(renderer),
                 atoms: *atoms,
                 input_handler: None,
@@ -1203,7 +1231,33 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Bunshn patch: takes a changed zoom. The window keeps its size on the screen, so its size in
+    /// GPUI's pixels changes.
+    fn apply_zoom(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            let scale = state.base_scale * crate::zoom();
+            if scale == state.scale_factor {
+                return;
+            }
+            let ratio = state.scale_factor / scale;
+            state.scale_factor = scale;
+            state.bounds = state.bounds.map(|value| value * ratio);
+            if let Some(display) = X11Display::new(&self.xcb, scale, state.x_screen_index).log_err()
+            {
+                state.display = Rc::new(display);
+            }
+            if let Some(renderer) = &state.renderer {
+                let max = renderer.max_texture_size();
+                let min_size = zoomed_min_size(state.min_size, state.bounds.size);
+                set_size_hints(&self.xcb, self.x_window, min_size, max).log_err();
+            }
+        }
+        self.notify_resize();
+    }
+
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        self.apply_zoom();
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,

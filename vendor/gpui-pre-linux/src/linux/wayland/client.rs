@@ -1273,7 +1273,7 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.bounds.to_pixels(output.scale as f32 * crate::zoom()),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -2398,7 +2398,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                let position = point(px(surface_x as f32), px(surface_y as f32));
+                // Bunshn patch: window zoom.
+                let position = match get_window(&mut state, &surface.id()) {
+                    Some(window) => window.from_surface(surface_x, surface_y),
+                    None => point(px(surface_x as f32), px(surface_y as f32)),
+                };
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
@@ -2455,10 +2459,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                if state.mouse_focused_window.is_none() {
+                let Some(window) = &state.mouse_focused_window else {
                     return;
-                }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                };
+                let position = window.from_surface(surface_x, surface_y);
+                state.mouse_location = Some(position);
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
@@ -2624,16 +2629,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => 1.0,
                 };
                 state.scroll_event_received = true;
+                // Bunshn patch: window zoom.
+                let value = match &state.mouse_focused_window {
+                    Some(window) => f32::from(window.from_surface(value, 0.0).x),
+                    None => value as f32,
+                };
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
                 let modifier = 3.0;
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
+                        scroll_delta.y += px(value * modifier * axis_modifier);
                     }
                     wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
+                        scroll_delta.x += px(value * modifier * axis_modifier);
                     }
                     _ => unreachable!(),
                 }
@@ -2905,6 +2915,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
+                    let position = drag_window.from_surface(x, y);
                     let uri_read_generation = state.drag.begin_uri_read();
 
                     const ACTIONS: DndAction = DndAction::Copy;
@@ -2949,8 +2960,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                     }
                                 })
                                 .collect();
-                            let position = Point::new(x.into(), y.into());
-
                             // Prevent dropping text from other programs.
                             if paths.is_empty() {
                                 data_offer.destroy();
@@ -2981,7 +2990,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
-                let position = Point::new(x.into(), y.into());
+                let position = drag_window.from_surface(x, y);
                 state.drag.position = position;
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Pending { position });

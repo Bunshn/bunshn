@@ -1,5 +1,5 @@
 //! Window zoom (Ctrl/Cmd + `+`, `-`, `0`): scales the whole window, layout and text alike, through
-//! the patched GPUI Windows backend (`vendor/README.md`). Other platforms keep 100% for now.
+//! the patched GPUI backends for Windows and Linux (`vendor/README.md`). macOS keeps 100% for now.
 
 use gpui_kit::*;
 
@@ -18,12 +18,14 @@ pub fn step(cur: f32, dir: i32) -> f32 {
     .unwrap_or(cur)
 }
 
-/// Apply `zoom` to every window (and to windows opened later).
+/// Apply `zoom` to every window (and to windows opened later). On Linux an open window takes it
+/// with its next frame.
 pub fn apply(zoom: f32) {
+    let _zoom = zoom.clamp(LEVELS[0], LEVELS[LEVELS.len() - 1]);
     #[cfg(windows)]
-    gpui_windows::set_zoom(zoom.clamp(LEVELS[0], LEVELS[LEVELS.len() - 1]));
-    #[cfg(not(windows))]
-    let _ = zoom;
+    gpui_windows::set_zoom(_zoom);
+    #[cfg(target_os = "linux")]
+    gpui_linux::set_zoom(_zoom);
 }
 
 impl BunshnApp {
@@ -38,7 +40,7 @@ impl BunshnApp {
         self.settings.zoom = zoom;
         apply(zoom);
         self.save_settings();
-        cx.notify();
+        cx.refresh_windows();
     }
 }
 

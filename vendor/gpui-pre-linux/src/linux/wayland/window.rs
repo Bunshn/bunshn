@@ -120,6 +120,13 @@ pub struct WaylandWindowState {
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
     scale: f32,
+    /// Bunshn patch: the compositor's scale; `scale` is this times `zoom`. The compositor counts in
+    /// surface units: GPUI's pixels times `zoom`.
+    surface_scale: f32,
+    /// Bunshn patch: 1.0 for popups and layer surfaces, which stay unzoomed.
+    zoom: f32,
+    /// Bunshn patch: set again when the zoom changes.
+    min_size: Option<Size<Pixels>>,
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -284,7 +291,11 @@ impl WaylandSurfaceState {
         };
 
         if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            // Bunshn patch: window zoom.
+            let size = size
+                .min(&params.bounds.size)
+                .map(|value| to_surface(value, crate::zoom()));
+            toplevel.set_min_size(size.width, size.height);
         }
 
         // Attempt to set up window decorations based on the requested configuration
@@ -567,6 +578,11 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
+        // Bunshn patch: window zoom.
+        let zoom = match surface_state {
+            WaylandSurfaceState::Xdg(_) => crate::zoom(),
+            _ => 1.0,
+        };
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -578,10 +594,10 @@ impl WaylandWindowState {
                     .cast::<c_void>(),
             };
             let config = WgpuSurfaceConfig {
-                size: Size {
-                    width: DevicePixels(f32::from(options.bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(options.bounds.size.height) as i32),
-                },
+                size: options
+                    .bounds
+                    .size
+                    .map(|value| DevicePixels(to_surface(value, zoom))),
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
@@ -620,7 +636,10 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds: options.bounds,
-            scale: 1.0,
+            scale: zoom,
+            surface_scale: 1.0,
+            zoom,
+            min_size: options.window_min_size,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -645,6 +664,28 @@ impl WaylandWindowState {
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
         })
+    }
+
+    /// Bunshn patch: one place for what a configure, a resize and a zoom do. `size` is the window's
+    /// with its shadow, in GPUI's pixels.
+    fn set_window_geometry(&self, size: Size<Pixels>) {
+        let window_geometry = inset_by_tiling(
+            Bounds {
+                origin: Point::default(),
+                size,
+            },
+            self.inset(),
+            self.tiling,
+        )
+        .map(|v| to_surface(v, self.zoom))
+        .map_size(|v| if v <= 0 { 1 } else { v });
+
+        self.surface_state.set_geometry(
+            window_geometry.origin.x,
+            window_geometry.origin.y,
+            window_geometry.size.width,
+            window_geometry.size.height,
+        );
     }
 
     pub fn is_transparent(&self) -> bool {
@@ -943,7 +984,50 @@ impl WaylandWindowStatePtr {
         state.children.values().any(|&blocking| blocking)
     }
 
+    /// Bunshn patch: takes a changed zoom. The window keeps its size on the screen, so its size in
+    /// GPUI's pixels changes.
+    fn apply_zoom(&self) {
+        let (size, surface_scale) = {
+            let mut state = self.state.borrow_mut();
+            let zoom = crate::zoom();
+            let WaylandSurfaceState::Xdg(xdg) = &state.surface_state else {
+                return;
+            };
+            if state.zoom == zoom {
+                return;
+            }
+            let ratio = state.zoom / zoom;
+            let bounds = state.bounds.map(|value| value * ratio);
+            if let Some(size) = state.min_size {
+                // Not past the size the window has: it would have to grow.
+                let size = size.min(&bounds.size).map(|value| to_surface(value, zoom));
+                xdg.toplevel.set_min_size(size.width, size.height);
+            }
+            state.zoom = zoom;
+            state.bounds = bounds;
+            state.window_bounds = state.window_bounds.map(|value| value * ratio);
+            // GPUI asks where the pointer is while it takes the new size.
+            if state.hovered
+                && let Some(client) = state.client.try_get_client()
+                && let Ok(mut client) = client.try_borrow_mut()
+                && let Some(position) = &mut client.mouse_location
+            {
+                *position = position.map(|value| value * ratio);
+            }
+            state.set_window_geometry(state.bounds.size);
+            (state.bounds.size, state.surface_scale)
+        };
+        self.set_size_and_scale(Some(size), Some(surface_scale));
+    }
+
+    /// Bunshn patch: a place the compositor names, in GPUI's pixels.
+    pub fn from_surface(&self, x: f64, y: f64) -> Point<Pixels> {
+        let zoom = self.state.borrow().zoom;
+        gpui::point(px(x as f32 / zoom), px(y as f32 / zoom))
+    }
+
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+        self.apply_zoom();
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
@@ -1170,20 +1254,7 @@ impl WaylandWindowStatePtr {
             let state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| f32::from(v) as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
-
-            state.surface_state.set_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
+            state.set_window_geometry(state.bounds.size);
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
@@ -1246,7 +1317,9 @@ impl WaylandWindowStatePtr {
                 let size = if width == 0 || height == 0 {
                     None
                 } else {
-                    Some(size(px(width as f32), px(height as f32)))
+                    // Bunshn patch: window zoom.
+                    let zoom = self.state.borrow().zoom;
+                    Some(size(px(width as f32 / zoom), px(height as f32 / zoom)))
                 };
 
                 let states = extract_states::<xdg_toplevel::State>(&states);
@@ -1525,14 +1598,17 @@ impl WaylandWindowStatePtr {
             bounds = input_handler.ime_candidate_bounds();
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
-        bounds
+        // Bunshn patch: the compositor's units.
+        let zoom = self.state.borrow().zoom;
+        bounds.map(|bounds| bounds.map(|value| value * zoom))
     }
 
+    /// `scale` is the compositor's (Bunshn patch: `state.scale` is that times the zoom).
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
             if size.is_none_or(|size| size == state.bounds.size)
-                && scale.is_none_or(|scale| scale == state.scale)
+                && scale.is_none_or(|scale| scale * state.zoom == state.scale)
             {
                 return;
             }
@@ -1540,11 +1616,16 @@ impl WaylandWindowStatePtr {
                 state.bounds.size = size;
             }
             if let Some(scale) = scale {
-                state.scale = scale;
+                state.surface_scale = scale;
+                state.scale = scale * state.zoom;
             }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
+            // From whole surface units, as the compositor counts: a zoomed size is a fraction.
+            let (zoom, surface_scale) = (state.zoom, state.surface_scale);
+            let device_size = state.bounds.size.map(|value| {
+                DevicePixels((to_surface(value, zoom) as f32 * surface_scale).round() as i32)
+            });
             if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(device_bounds.size);
+                renderer.update_drawable_size(device_size);
             }
             (state.bounds.size, state.scale)
         };
@@ -1557,7 +1638,8 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            let size = size.map(|value| to_surface(value, state.zoom));
+            viewport.set_destination(size.width, size.height);
         }
         update_window(state);
     }
@@ -1806,23 +1888,7 @@ impl PlatformWindow for WaylandWindow {
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
-        let window_geometry = inset_by_tiling(
-            Bounds {
-                origin: Point::default(),
-                size,
-            },
-            state.inset(),
-            state.tiling,
-        )
-        .map(|v| f32::from(v) as i32)
-        .map_size(|v| if v <= 0 { 1 } else { v });
-
-        state.surface_state.set_geometry(
-            window_geometry.origin.x,
-            window_geometry.origin.y,
-            window_geometry.size.width,
-            window_geometry.size.height,
-        );
+        state.set_window_geometry(size);
 
         state
             .globals
@@ -2115,8 +2181,8 @@ impl PlatformWindow for WaylandWindow {
             toplevel.show_window_menu(
                 &state.globals.seat,
                 serial.as_raw(),
-                f32::from(position.x) as i32,
-                f32::from(position.y) as i32,
+                to_surface(position.x, state.zoom),
+                to_surface(position.y, state.zoom),
             );
         }
     }
@@ -2183,7 +2249,7 @@ impl PlatformWindow for WaylandWindow {
                     .compositor
                     .create_region(&state.globals.qh, ());
                 for rect in rects {
-                    let rect = rect.map(|pixels| f32::from(pixels) as i32);
+                    let rect = rect.map(|pixels| to_surface(pixels, state.zoom));
                     wl_region.add(
                         rect.origin.x,
                         rect.origin.y,
@@ -2260,6 +2326,8 @@ impl PlatformWindow for WaylandWindow {
         if !state.active {
             return;
         }
+        // Bunshn patch: the compositor's units.
+        let bounds = bounds.map(|value| value * state.zoom);
         state.client.update_ime_position(bounds);
     }
 
@@ -2398,6 +2466,24 @@ fn add_rounded_rect(
 }
 
 #[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    /// Bunshn patch: whatever size the compositor asks for, it gets that size back.
+    #[test]
+    fn a_size_survives_the_way_through_zoomed_pixels() {
+        for zoom in [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
+            for units in [1, 479, 720, 1081, 3840, 16384] {
+                assert_eq!(to_surface(px(units as f32 / zoom), zoom), units);
+            }
+        }
+        // From one zoom to the next, as `apply_zoom` does.
+        let width = px(1281.0 / 1.1) * (1.1 / 1.25);
+        assert_eq!(to_surface(width, 1.25), 1281);
+    }
+}
+
+#[cfg(test)]
 mod rounded_rect_tests {
     use super::add_rounded_rect;
     use gpui::{Bounds, Corners, Pixels, point, px, size};
@@ -2462,6 +2548,11 @@ mod rounded_rect_tests {
     }
 }
 
+/// Bunshn patch: GPUI's pixels in the compositor's surface units.
+fn to_surface(value: Pixels, zoom: f32) -> i32 {
+    (f32::from(value) * zoom).round() as i32
+}
+
 fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
@@ -2474,8 +2565,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
         state.inset(),
         state.tiling,
     )
-    .map(|value| value.to_i32())
+    .map(|value| to_surface(value, state.zoom))
     .map_size(|value| value.max(0));
+    // Bunshn patch: the compositor's units.
+    let corner_radii = state.client_corner_radii.map(|value| *value * state.zoom);
 
     let region = state
         .globals
@@ -2518,7 +2611,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
                 state.background_effects = Some(background_effects);
             }
 
-            add_rounded_rect(area, state.client_corner_radii, |x, y, width, height| {
+            add_rounded_rect(area, corner_radii, |x, y, width, height| {
                 region.add(x, y, width, height);
             });
 

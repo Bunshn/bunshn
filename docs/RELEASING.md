@@ -322,6 +322,7 @@ Every archive ships a `licences/` folder. The workflow gathers it with
 | `harness-icons-NOTICE.txt` | harness marks (Lobe Icons, MIT, with its licence text) | `crates/bunshn-desktop/assets/harness/NOTICE.txt` |
 | `tool-icons-NOTICE.txt` | marks of the well-known tools (Simple Icons, CC0) | `crates/bunshn-desktop/assets/tools/NOTICE.txt` |
 | `gpui-pre-windows-LICENSE-APACHE.txt` | patched GPUI Windows backend (Apache-2.0) | `vendor/gpui-pre-windows/` |
+| `gpui-pre-linux-LICENSE-APACHE.txt` | patched GPUI Linux backend (Apache-2.0) | `vendor/gpui-pre-linux/` |
 | `icons-Lucide-LICENSE.txt` | the Lucide icons gpui-kit embeds (ISC) | `gpui-kit-assets` crate |
 | `dictation-model-NOTICE.txt` | credit for the Parakeet model (CC BY 4.0), downloaded on first use | written by the script |
 | `rust-std-COPYRIGHT.html` | the Rust standard library | the Rust toolchain |
