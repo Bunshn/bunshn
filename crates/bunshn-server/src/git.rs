@@ -574,7 +574,9 @@ pub fn remove_worktree(
 /// Whether all files in `folder`, which need not be a worktree any more, are as in the commit `rev`
 /// or ignored by git. Some may be missing.
 pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
-    let git_dir = common_dir(project).context("no repository")?;
+    // As git writes it: git does not take the `\\?\` form that `common_dir` gives on Windows.
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let git_dir = PathBuf::from(ok(project, &args)?);
     let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
     let quiet = Quiet::of(project)?;
     let run = |args: &[&str]| -> Result<Output> {
