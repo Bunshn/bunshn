@@ -354,6 +354,7 @@ impl Log {
         let reply = turn.find(|m| m.role == Role::Assistant);
         let kids: Vec<_> = at.kids().into_iter().map(|k| (k.created_at, k)).collect();
         let (times, rows) = rows(&t, &kids, at).into_iter().unzip();
+        let folds = crate::turns::reloaded(self);
         *self = Log {
             rows,
             times,
@@ -366,11 +367,7 @@ impl Log {
             users_before: users_before as usize,
             failed: self.failed.take(),
             errors: std::mem::take(&mut self.errors),
-            folds: std::mem::take(&mut self.folds)
-                .into_iter()
-                // The rows have other numbers now.
-                .filter(|(key, _)| key.starts_with(TURN))
-                .collect(),
+            folds,
             turns: std::mem::take(&mut self.turns),
             current: true,
             ..Default::default()
@@ -822,12 +819,9 @@ fn split_question(reply: &str) -> (String, String) {
     (lines.join(" "), question)
 }
 
-/// Begins the key of a turn in [`Log::folds`].
-const TURN: &str = "turn ";
-
 /// The key of the `n`-th turn, on the screen and in [`Log::folds`].
 pub fn turn_key(n: usize) -> String {
-    format!("{TURN}{n}")
+    format!("turn {n}")
 }
 
 /// The rows of one turn.

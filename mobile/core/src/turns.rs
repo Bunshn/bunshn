@@ -1,11 +1,13 @@
 //! The turns of the open chat, laid out by the rule that all Bunshn apps share
 //! (`bunshn_client::turn`): here is what goes into it, and what the screen gets of it.
 
+use std::collections::{HashMap, HashSet};
+
 use bunshn_client::turn::{self as rule, Did, Event, Is, Kind, Layout, State as Goes, Turn};
 use bunshn_protocol::{Approval, ThreadStatus};
 
 use crate::chat::{Detail, Item, LinePart, Shown, changed};
-use crate::log::{Answered, Log, Row, Stretch, turn_key};
+use crate::log::{Answered, Log, Row, Stretch, step as step_of, turn_key};
 use crate::places::Lead;
 use crate::{Core, Inner, lock};
 
@@ -102,6 +104,42 @@ impl<'a> Chat<'a> {
     }
 }
 
+/// The key of a line that begins with the step `call` of the `n`-th turn. It outlives a reload, which
+/// gives the rows other numbers; a harness may use a call's name again in another turn.
+fn line_key(n: usize, call: &str) -> String {
+    format!("line {n} {call}")
+}
+
+/// The key of a line that begins with something else: only this phone has that.
+fn loose_key(row: &str) -> String {
+    format!("line {row}")
+}
+
+/// What is open and folded in `log`, for when it is loaded again. What the server does not store is
+/// gone then: a line that began with it begins with its first step.
+pub fn reloaded(log: &mut Log) -> HashMap<String, bool> {
+    let mut folds = std::mem::take(&mut log.folds);
+    if folds.is_empty() {
+        return folds;
+    }
+    let numbers = numbers(log);
+    for turn in log.stretches() {
+        for i in turn.rows.clone() {
+            if !matches!(log.rows[i], Row::Thought(_) | Row::Answered(_)) {
+                continue;
+            }
+            let Some(open) = folds.remove(&loose_key(&numbers[i].to_string())) else {
+                continue;
+            };
+            let mut steps = log.rows[i..turn.rows.end].iter().filter_map(step_of);
+            if let Some(s) = steps.next() {
+                folds.entry(line_key(turn.n, &s.call_id)).or_insert(open);
+            }
+        }
+    }
+    folds
+}
+
 /// One for each row, and for the next. Cards have none: they move, and the others keep theirs.
 pub fn numbers(log: &Log) -> Vec<i64> {
     let mut n = -log.prepended;
@@ -179,6 +217,8 @@ impl Inner {
             add(head, item);
         }
         let mut under = false;
+        // No two items may have one key, also if a harness uses a call's name twice.
+        let mut calls = HashSet::new();
         for i in l.items {
             let shows = all || i.stays;
             match i.is {
@@ -197,7 +237,11 @@ impl Inner {
                     }
                 }
                 Is::Line(line) => {
-                    let key = format!("line {}", chat.key(&pieces[line.id].is));
+                    let its = &pieces[line.id];
+                    let key = match its.event {
+                        Event::Step { call, .. } if calls.insert(call) => line_key(turn.n, call),
+                        _ => loose_key(&chat.key(&its.is)),
+                    };
                     let open = opened(&key).unwrap_or(line.open);
                     if shows {
                         let item = Item::Line {
@@ -216,6 +260,48 @@ impl Inner {
             }
         }
         out
+    }
+
+    /// What the user allowed of what runs in the open chat, "" if nothing.
+    pub fn allowed_now(&self) -> String {
+        let Some(log) = self.state.log() else {
+            return String::new();
+        };
+        let said = |r: &Row| matches!(r, Row::Answered(a) if a.yes);
+        let idle = idle(self.state.open_thread().map(|t| t.status));
+        if idle || !log.rows[log.latest()..].iter().any(said) {
+            return String::new();
+        }
+        let chat = Chat {
+            log,
+            detail: Detail::Minimal,
+            part: 0,
+            cut: false,
+            idle,
+            sought: None,
+            numbers: numbers(log),
+        };
+        let turns = log.stretches();
+        let Some(turn) = turns.last() else {
+            return String::new();
+        };
+        let pieces = self.pieces(&chat, turn, true);
+        let events: Vec<Event> = pieces.iter().map(|p| p.event).collect();
+        let its = Turn {
+            events: &events,
+            state: Goes::Working,
+            latest: true,
+            ms: None,
+        };
+        let l = rule::lay_out(&its, chat.detail.into(), None);
+        let names = l.allowed.iter().filter_map(|i| match pieces[*i].is {
+            What::Row(at) => match &log.rows[at] {
+                Row::Answered(a) => Some(&*a.words.target),
+                _ => None,
+            },
+            _ => None,
+        });
+        names.collect::<Vec<_>>().join(", ")
     }
 
     /// What is in a turn, in order. What a card shows is there once.

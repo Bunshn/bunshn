@@ -459,12 +459,64 @@ fn an_opened_line_stays_open_while_it_grows() {
         "  terminal two",
     ];
     assert_eq!(last(Detail::Summarised), open);
-    // Its number is another one when the chat is loaded again.
-    let mut me = lock(&phone.core.inner);
-    me.state.on_log(&tid("a"), |log, at| {
-        log.load(of_the_design(), false, 0, at);
-        assert!(log.folds.is_empty());
+}
+
+#[test]
+fn an_opened_line_stays_open_when_the_chat_is_loaded_again() {
+    let (first, second) = ("- file-text fetch.rs", "- terminal one");
+    let phone = Phone::working();
+    lock(&phone.core.inner).state.on_log(&tid("a"), |log, _| {
+        log.users_before = 1;
+        log.turns(&[info(Some(true)), info(None)]);
     });
+    phone.speaks("One more.");
+    phone.hear(NetMsg::Ephemeral(EphemeralEvent::ReasoningDelta {
+        thread_id: tid("a"),
+        message_id: "m".into(),
+        text: "Which?".into(),
+    }));
+    phone.starts("one");
+    phone.ends("one", true);
+    phone.tap(Detail::Summarised, first);
+    // The server does not have the thought that this one begins with.
+    phone.tap(Detail::Summarised, second);
+    let opened = |phone: &Phone| {
+        let drawn = phone.draws(Detail::Summarised);
+        let lines = drawn
+            .iter()
+            .filter(|l| l.starts_with('-') && l.ends_with('v'));
+        lines.cloned().collect::<Vec<_>>()
+    };
+    let before = opened(&phone);
+    assert_eq!(
+        before,
+        ["- file-text fetch.rs 2 more v", "- terminal one v"]
+    );
+    // The page has a turn before it now: all rows have other numbers.
+    let mut t = of_the_design();
+    t.messages.pop();
+    t.messages.push(Message {
+        thread_id: tid("a"),
+        created_at: 600_000,
+        ..msg(6, Role::Assistant, "One more.")
+    });
+    let last = t.tool_calls.last_mut().unwrap();
+    (last.ok, last.finished_at) = (None, None);
+    let one = ToolCall {
+        call_id: "one".into(),
+        input_json: r#"{"command":"one"}"#.into(),
+        ok: Some(true),
+        after_message_id: 6,
+        started_at: 600_001,
+        finished_at: Some(600_002),
+        ..last.clone()
+    };
+    t.tool_calls.push(one);
+    lock(&phone.core.inner).state.on_log(&tid("a"), |log, at| {
+        t.messages.insert(0, msg(0, Role::User, "Before"));
+        log.load(t, false, 0, at);
+    });
+    assert_eq!(opened(&phone), before);
 }
 
 #[test]
@@ -483,10 +535,11 @@ fn a_permission_is_a_card_and_then_a_shield() {
         let here = lock(&phone.core.inner).take_ask(&ApprovalId("ap".into()));
         assert!(here.is_some());
         let shield = || phone.core.working_line().unwrap().allowed;
-        assert!(!shield());
+        assert_eq!(shield(), "");
         phone.resolved(decision);
         // While it runs, the working line has the shield.
-        assert_eq!(shield(), decision != ApprovalDecision::Deny);
+        let allowed = decision != ApprovalDecision::Deny;
+        assert_eq!(shield(), if allowed { "make" } else { "" });
         if decision != ApprovalDecision::Deny {
             phone.ends("make", true);
         }
@@ -501,6 +554,36 @@ fn a_permission_is_a_card_and_then_a_shield() {
     assert_eq!(ask(ApprovalDecision::AllowAlways), yes);
     let no = ["says: I'll build.", "- ! ban make v", "  ! ban make"];
     assert_eq!(ask(ApprovalDecision::Deny), no);
+}
+
+#[test]
+fn the_working_line_has_a_shield_for_all_that_was_allowed() {
+    // Whether the harness says which step it asks for or not.
+    for call in [Some("make"), None] {
+        let phone = Phone::working();
+        let shield = || phone.core.working_line().unwrap().allowed;
+        phone.starts("make");
+        phone.requests(call, vec![]);
+        phone.resolved(ApprovalDecision::AllowOnce);
+        assert_eq!(shield(), "make", "{call:?}");
+        // Another step is the newest that runs.
+        phone.starts("ls");
+        assert_eq!(shield(), "make", "{call:?}");
+        phone.ends("make", true);
+        assert_eq!(shield(), "", "{call:?}");
+    }
+    // No command and no file.
+    let phone = Phone::working();
+    phone.hears(Event::ToolCallStarted {
+        thread_id: tid("a"),
+        call_id: "web".into(),
+        name: "mcp__shop__stock".into(),
+        input_summary: "stock".into(),
+        input_json: "{}".into(),
+    });
+    phone.requests(Some("web"), vec![]);
+    phone.resolved(ApprovalDecision::AllowOnce);
+    assert_ne!(phone.core.working_line().unwrap().allowed, "");
 }
 
 #[test]
