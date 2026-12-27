@@ -2400,8 +2400,8 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    if !std::env::args().any(|a| a == "--data-dir") {
-        linux::be_found();
+    if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
+        return;
     }
     let settings = Settings::load(&dir);
     #[cfg(windows)]

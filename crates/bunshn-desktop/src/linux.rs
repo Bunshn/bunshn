@@ -22,6 +22,7 @@ use x11rb::{
     protocol::xproto::{ConnectionExt as _, EventMask, UnmapNotifyEvent},
     rust_connection::RustConnection,
 };
+use zbus::fdo::RequestNameFlags;
 
 use crate::BunshnApp;
 
@@ -85,21 +86,34 @@ async fn show(name: &str) -> zbus::Result<()> {
     Ok(())
 }
 
-/// From here on a second start finds this one.
-pub fn be_found() {
-    // The name is ours as long as the connection is there; if another has it, once that one ends.
+/// From here on a second start finds this one. False when another Bunshn came first, which was
+/// asked to show itself: the caller should exit.
+pub fn be_found() -> bool {
+    // The name is ours as long as the connection is there.
     static BUS: OnceLock<zbus::Connection> = OnceLock::new();
-    if let Ok(bus) = smol::block_on(found_as(&bus_name(crate::chrome::instance()))) {
-        let _ = BUS.set(bus);
+    match smol::block_on(found_as(&bus_name(crate::chrome::instance()))) {
+        Ok(Some(bus)) => BUS.set(bus).is_ok(),
+        Ok(None) => false,
+        // No session bus.
+        Err(_) => true,
     }
 }
 
-async fn found_as(name: &str) -> zbus::Result<zbus::Connection> {
-    zbus::connection::Builder::session()?
+/// None when another has the name.
+async fn found_as(name: &str) -> zbus::Result<Option<zbus::Connection>> {
+    let bus = zbus::connection::Builder::session()?
         .serve_at(PATH, Running)?
-        .name(name.to_owned())?
         .build()
-        .await
+        .await?;
+    // Not the builder's `name`: with its flags the last one to ask takes the name from the first.
+    let alone = RequestNameFlags::DoNotQueue.into();
+    match bus.request_name_with_flags(name, alone).await {
+        Err(zbus::Error::NameTaken) => {
+            let _ = show(name).await;
+            Ok(None)
+        }
+        done => done.map(|_| Some(bus)),
+    }
 }
 
 // The tray.
@@ -367,9 +381,18 @@ mod tests {
         smol::block_on(async {
             let name = bus_name(Some("under-test"));
             assert!(show(&name).await.is_err(), "nobody is there");
-            let first = found_as(&name).await.unwrap();
+            let first = found_as(&name).await.unwrap().unwrap();
             show(&name).await.unwrap();
             assert_eq!(EVENTS.1.recv().await.unwrap(), Event::Show);
+            // Both started at the same moment: neither found the other before.
+            for _ in 0..2 {
+                assert!(found_as(&name).await.unwrap().is_none());
+                assert_eq!(
+                    EVENTS.1.try_recv().unwrap(),
+                    Event::Show,
+                    "the first is shown"
+                );
+            }
             drop(first);
         });
     }
