@@ -257,7 +257,9 @@ impl Inner {
             all.iter().map(one).collect()
         };
         let costs = of(&|d| d.cost);
-        let waits = of(&|d| d.waited(day.since, now) as f64);
+        // One that was answered at once was no wait.
+        let waited = |d: &Did| Some(d.waited(day.since, now)).filter(|ms| *ms >= 1000);
+        let waits = of(&|d| waited(d).unwrap_or(0) as f64);
         // The sum of nothing is -0.
         let sum = |all: &[Entry]| all.iter().map(|e| e.much).sum::<f64>() + 0.;
         Today {

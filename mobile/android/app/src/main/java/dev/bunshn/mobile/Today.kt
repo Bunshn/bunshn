@@ -164,7 +164,8 @@ private fun Cost(line: DayLine, onOpen: () -> Unit) = Column(
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(line.amount, style = MaterialTheme.typography.bodyMedium)
+        val type = MaterialTheme.typography
+        Text(line.amount, style = type.bodyMedium.copy(lineHeight = type.bodyLarge.lineHeight))
     }
     // Of the largest: the numbers say it exactly.
     Box(

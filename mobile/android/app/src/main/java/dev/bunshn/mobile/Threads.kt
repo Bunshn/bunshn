@@ -138,12 +138,15 @@ fun ThreadsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
-                        IconButton(onSearch) { Icon(painterResource(R.drawable.search), "Search", tint = muted) }
+                        // In a menu, or there is no room left for the name of the computer.
                         Box {
                             IconButton({ menu = true }) { Icon(painterResource(R.drawable.ellipsis_vertical), "More", tint = muted) }
-                            if (menu) HoldMenu(true, { menu = false }) { item -> item(R.drawable.chart, "Today", onToday) }
+                            if (menu) HoldMenu(true, { menu = false }) { item ->
+                                item(R.drawable.chart, "Today", onToday)
+                                item(R.drawable.settings, "Settings", onSettings)
+                            }
                         }
+                        IconButton(onSearch) { Icon(painterResource(R.drawable.search), "Search", tint = muted) }
                         if (computers.size > 1) {
                             TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
                                 val name = computers.firstOrNull { it.current }?.name ?: ""

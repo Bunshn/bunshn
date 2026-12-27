@@ -163,7 +163,11 @@ fn the_largest_are_named_and_the_others_are_one_line() {
 #[test]
 fn waits_count_from_midnight_and_two_questions_at_once_are_one() {
     let phone = Phone::new(vec![]);
-    let list = vec![is("a", ThreadStatus::Idle), is("b", ThreadStatus::NeedsYou)];
+    let list = vec![
+        is("a", ThreadStatus::Idle),
+        is("b", ThreadStatus::NeedsYou),
+        is("c", ThreadStatus::Idle),
+    ];
     phone.hear(listed(list));
     let now = now_ms();
     let since = midnight(now, &|at| phone.core.listener.offset(at));
@@ -181,6 +185,11 @@ fn waits_count_from_midnight_and_two_questions_at_once_are_one() {
             ],
         ),
         did("b", &[], &[(now - early, None), (now - early / 2, None)]),
+        did(
+            "c",
+            &[],
+            &[(since + 40 * MIN, Some(since + 40 * MIN + 900))],
+        ),
     ];
     ask(&phone, day);
     // Late in the day, whenever this runs.
@@ -188,6 +197,8 @@ fn waits_count_from_midnight_and_two_questions_at_once_are_one() {
     let of = |id: &str| t.waits.iter().find(|l| l.thread_id == id).unwrap().clone();
     assert_eq!((&*of("a").amount, &*of("a").about), ("18 min", "Site"));
     assert!(!of("a").needs_you);
+    // Answered at once.
+    assert_eq!(t.waits.len(), 2);
     assert!(of("b").needs_you && of("b").about == "Needs you");
     if now >= since + 60 * MIN {
         assert_eq!((&*of("b").amount, &*t.waited), ("20 min", "38 min"));
