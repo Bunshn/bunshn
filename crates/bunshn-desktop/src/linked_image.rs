@@ -503,6 +503,23 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// An empty picture of this size, as if loaded.
+    #[cfg(test)]
+    pub(crate) fn put(&mut self, source: Source, w: u32, h: u32) {
+        let pixels = image::RgbaImage::new(w, h);
+        let image = Arc::new(LinkedImage {
+            name: "a.png".into(),
+            bytes: Vec::new(),
+            rendered: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        });
+        let state = State::Ready {
+            image,
+            loaded_at: Instant::now(),
+            refresh: None,
+        };
+        self.entries.push_back((source, state));
+    }
+
     pub(crate) fn pin(&mut self, source: Option<Source>) {
         self.pinned = source;
     }

@@ -49,6 +49,10 @@ impl ImageView {
         &self.source
     }
 
+    pub(crate) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     fn image(&self, cx: &App) -> Option<Arc<RenderImage>> {
         match self.cache.read(cx).state(&self.source) {
             Some(State::Ready { image, .. }) => Some(image.rendered.clone()),
@@ -146,13 +150,21 @@ impl Render for ImageView {
         let pannable = self.zoom.pannable(now);
         let percent = self.zoom.scale(now) * 100.;
         let (zoom, last, view) = (self.zoom, self.bounds.clone(), cx.entity());
+        let resized = view.clone();
         let dragging = self.drag.is_some();
         let picture = canvas(
-            move |bounds, _, _| last.set(bounds),
+            move |bounds, window, cx| {
+                // The readout and the cursor were made for the size before.
+                if last.replace(bounds).size != bounds.size {
+                    window.defer(cx, move |_, cx| resized.update(cx, |_, cx| cx.notify()));
+                }
+            },
             move |bounds, _, window, _| {
                 let ((x, y), (w, h)) = zoom.place(frame(bounds, &image, window));
                 let place = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                let _ = window.paint_image(bounds, place, Corners::default(), image, 0, false);
+                // Not cropped to `bounds`: GPUI crops at whole pixels of the picture, which shows
+                // when they are large. The view clips it.
+                let _ = window.paint_image(place, place, Corners::default(), image, 0, false);
                 if !dragging {
                     return;
                 }
@@ -173,6 +185,7 @@ impl Render for ImageView {
         .size_full();
         div()
             .id("image-view")
+            .debug_selector(|| "image-view".into())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -203,6 +216,7 @@ impl Render for ImageView {
             .when(!self.zoom.fits(now), |d| {
                 d.child(
                     div()
+                        .debug_selector(|| "image-fit".into())
                         .absolute()
                         .right(px(8.))
                         .bottom(px(8.))
@@ -222,5 +236,85 @@ impl Render for ImageView {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size,
+    };
+
+    use super::{ImageView, STEP};
+    use crate::linked_image::{Cache, Source};
+    use crate::settings::PanelTab;
+    use crate::{BunshnApp, drawn, keymap, theme};
+
+    /// The app with a large picture open beside the chat, just clicked.
+    fn rig(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
+        let (app, cx) = drawn::app(cx);
+        app.update_in(cx, |app, window, cx| {
+            keymap::bind(&Default::default(), cx);
+            app.put_project("local".into(), drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.select(app.threads[0].id.clone(), window, cx);
+            let source = Source::Web("https://example.com/a.png".parse().unwrap());
+            app.linked_images
+                .update(cx, |cache, _| cache.put(source.clone(), 6000, 4000));
+            app.open_image_preview(source, window, cx);
+        });
+        cx.run_until_parked();
+        let at = cx.debug_bounds("image-view").expect("a picture").center();
+        cx.simulate_click(at, Modifiers::default());
+        (app, cx)
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_go_on_after_its_tab_is_left(cx: &mut TestAppContext) {
+        let (app, cx) = rig(cx);
+        let sidebar =
+            |cx: &mut VisualTestContext| app.read_with(cx, |a, _| a.settings.sidebar_open);
+        let before = sidebar(cx);
+        cx.simulate_keystrokes("secondary-b");
+        assert_ne!(sidebar(cx), before, "with the picture in front");
+        app.update_in(cx, |app, window, cx| {
+            app.pick_tab(PanelTab::Context, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-b");
+        assert_eq!(sidebar(cx), before, "with another tab in front");
+        app.update_in(cx, |app, window, cx| {
+            assert!(app.panel_focus.is_focused(window));
+            // Only the picture's own focus moves.
+            window.focus(&app.focus, cx);
+            app.pick_tab(PanelTab::Preview, window, cx);
+            app.pick_tab(PanelTab::Context, window, cx);
+            assert!(app.focus.is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_readout_follows_the_size_of_the_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(&Default::default(), cx);
+        });
+        // On its own: the app may happen to draw once more.
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let source = Source::Web("https://example.com/a.png".parse().unwrap());
+            let cache = cx.new(|_| Cache::default());
+            cache.update(cx, |cache, _| cache.put(source.clone(), 6000, 4000));
+            ImageView::new(cache, source, cx)
+        });
+        cx.simulate_resize(size(px(600.), px(400.)));
+        view.update_in(cx, |view, window, cx| {
+            view.change(None, window, cx, |zoom, f, at| zoom.by(f, STEP, at));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("image-fit").is_some());
+        // Here the picture fits at more than that.
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("image-fit").is_none());
     }
 }

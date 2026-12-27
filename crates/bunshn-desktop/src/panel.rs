@@ -17,6 +17,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
+use crate::preview::Preview;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -437,6 +438,12 @@ impl BunshnApp {
     ) {
         self.offers.by_agent = false;
         self.offers.dots.retain(|(t, _)| *t != tab);
+        // The picture lives on behind another tab, and shortcuts need a focus that is drawn.
+        if tab != PanelTab::Preview
+            && matches!(&self.preview, Some(Preview::Image(view)) if view.read(cx).is_focused(window))
+        {
+            window.focus(&self.panel_focus, cx);
+        }
         self.settings.panel_tab = tab;
         self.settings.details_open = true;
         if !self.settings.panel_tabs.contains(&tab) {
