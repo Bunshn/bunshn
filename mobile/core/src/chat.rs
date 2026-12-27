@@ -11,7 +11,7 @@ use bunshn_protocol::{
 
 use crate::attach::{self, Attached};
 use crate::log::{Log, Place, Row};
-use crate::memory::Memo;
+use crate::memory::MemoInfo;
 use crate::model::{self, State};
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
@@ -67,7 +67,7 @@ pub enum Item {
     },
     /// What an agent did with a note of the memory.
     Memo {
-        memo: Memo,
+        memo: MemoInfo,
     },
     /// A sub-thread's report, which came as a prompt: folded to `heading`, it opens to `text`
     /// (Markdown, "" when there is no reply).

@@ -12,7 +12,7 @@ use crate::{Core, CoreError, failed, lock, now_ms};
 
 /// What an agent did with a note, or wants to do.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Memo {
+pub struct MemoInfo {
     /// For `Core::keep_note`.
     pub card: i64,
     pub title: String,
@@ -121,7 +121,7 @@ fn scope_of(project: Option<String>) -> NoteScope {
 
 impl State {
     /// The card about a note. `project`: the name of the chat's.
-    pub fn memo(&self, c: &NoteCard, project: &str, agent: Option<Provider>) -> Memo {
+    pub fn memo(&self, c: &NoteCard, project: &str, agent: Option<Provider>) -> MemoInfo {
         let waits = c.state == CardState::Waiting;
         let over = !waits && c.state != CardState::Applied;
         let (yes, no) = match (waits, c.act) {
@@ -137,7 +137,7 @@ impl State {
             files: c.files.clone(),
             base: c.version,
         };
-        Memo {
+        MemoInfo {
             card: c.id,
             title: c.title.clone(),
             // The user says yes to all of it, so all of it is there to read.

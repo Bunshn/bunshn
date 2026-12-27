@@ -25,14 +25,15 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json,
-        resolve_program, truncate,
+        INPUT_JSON_MAX, approval_json, changes_input, input_json, resolve_program, truncate,
     },
     checkpoint::fail_turn,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
+/// Of a command that is still running, for the list of what a restart would end.
+const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -589,7 +590,8 @@ impl CodexAdapter {
         for (call_id, t) in r.tools.drain() {
             if !t.finished {
                 if status == "completed" {
-                    r.left.insert(call_id.clone(), t.summary.clone());
+                    r.left
+                        .insert(call_id.clone(), truncate(&t.summary, LEFT_MAX));
                 }
                 events.push(Event::ToolCallFinished {
                     thread_id: thread_id.clone(),
@@ -908,7 +910,7 @@ impl CodexAdapter {
                         thread_id: thread_id.clone(),
                         call_id: id.to_owned(),
                         ok,
-                        output_excerpt: truncate(&output, OUTPUT_EXCERPT_MAX),
+                        output_excerpt: output,
                     });
                 }
             }
@@ -1013,7 +1015,7 @@ impl CodexAdapter {
             thread_id: thread_id.clone(),
             approval_id,
             tool_name: tool_name.to_owned(),
-            input_summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_summary: summary.lines().next().unwrap_or_default().to_owned(),
             input_json: approval_json(&input),
             call_id: Some(call_id),
         });
@@ -1175,7 +1177,7 @@ fn question_events(
             thread_id: thread_id.clone(),
             approval_id: approval_id.clone(),
             tool_name: "request_user_input".to_owned(),
-            input_summary: truncate(first.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_summary: first.lines().next().unwrap_or_default().to_owned(),
             input_json: truncate(input_json, INPUT_JSON_MAX),
             call_id: call_id.map(str::to_owned),
         },
@@ -1392,7 +1394,7 @@ fn describe(item: &Value) -> Option<Described> {
     };
     Some(Described {
         name,
-        summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+        summary: summary.lines().next().unwrap_or_default().to_owned(),
         input,
     })
 }
@@ -1608,6 +1610,10 @@ mod tests {
             (d.name.as_str(), d.summary.as_str()),
             ("shell", "echo bunshn")
         );
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        let cmd = json!({"type":"commandExecution","id":"e2","command":long});
+        assert_eq!(describe(&cmd).unwrap().summary, long);
         let patch = json!({"type":"fileChange","id":"p","changes":[
             {"path":"a.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b\n"},
             {"path":"b.txt","kind":{"type":"add"},"diff":"c\n++d\n"},

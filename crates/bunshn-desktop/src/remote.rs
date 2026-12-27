@@ -237,7 +237,9 @@ impl BunshnApp {
                         _ => e.cfg.describe(),
                     },
                 ),
-                crate::net::Status::Connecting => (pal.warning_fg, "Connecting…".to_owned()),
+                crate::net::Status::Connecting => {
+                    (pal.warning_fg, e.cfg.kind.connecting().to_owned())
+                }
                 crate::net::Status::Disconnected(r) => (pal.error, r.clone()),
             };
             div()

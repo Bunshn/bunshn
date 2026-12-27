@@ -1073,20 +1073,13 @@ impl BunshnApp {
             s.set_items(SearchableVec::new(hosts), window, cx);
             s.set_selected_value(&host, window, cx)
         });
+        let ws_label = self.ws_label();
+        let ws_cur = SharedString::from(ws_label);
         let ws_items = if self.can_new_worktree() {
             opts([git::LOCAL, git::NEW_WORKTREE])
-        } else if v.worktree {
-            opts([git::WORKTREE])
         } else {
-            opts([git::LOCAL])
+            opts([ws_label])
         };
-        let ws_cur = SharedString::from(if self.new_worktree() {
-            git::NEW_WORKTREE
-        } else if v.worktree {
-            git::WORKTREE
-        } else {
-            git::LOCAL
-        });
         self.ws_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(ws_items), window, cx);
             s.set_selected_value(&ws_cur, window, cx);

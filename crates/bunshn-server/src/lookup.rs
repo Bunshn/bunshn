@@ -419,7 +419,7 @@ impl Store {
             if !output.is_empty() {
                 let _ = write!(text, "\n{output}");
             }
-            if output.len() > crate::acp_adapter::OUTPUT_EXCERPT_MAX {
+            if output.len() > crate::store::OUTPUT_EXCERPT_MAX {
                 text += "\n[Bunshn kept only the first 4 KB of this output. The rest is gone.]";
             }
             Ok(text)
@@ -665,7 +665,10 @@ fn attachment(
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Event, PermissionMode, Provider, Request};
+    use bunshn_protocol::{
+        AgentAccess, Automation, AutomationTarget, Event, PermissionMode, ProjectId, Provider,
+        Request, Trigger,
+    };
     use serde_json::json;
 
     use super::*;
@@ -676,7 +679,20 @@ mod tests {
         other: Thread,
     }
 
+    /// The key of a shared tool.
+    const KEY: &str = "k3y-0123456789-abcdefghij";
+
     impl Rig {
+        fn shares_key(&self) {
+            let def = json!({"url": "https://a.dev/mcp", "keys": {"API_KEY": KEY}, "on": true,
+                "per_thread": false});
+            let defs = [("docs".to_owned(), serde_json::from_value(def).unwrap())];
+            lock(&self.store).set_mcp_launch(crate::mcp::Launch {
+                bin: "none".into(),
+                defs: std::sync::Arc::new(Mutex::new(defs.into())),
+            });
+        }
+
         fn new(title: &str) -> Self {
             let dir = crate::temp::temp_dir("lookup");
             let mut store = Store::open(&dir.join("bunshn.db")).unwrap();
@@ -700,6 +716,28 @@ mod tests {
             let (me, other) = (thread("Mine"), thread(title));
             let store = Mutex::new(store);
             Self { store, me, other }
+        }
+
+        /// Two threads of "No project", and that project.
+        fn loose() -> (Self, ProjectId) {
+            let mut r = Self::new("Other");
+            let mut store = lock(&r.store);
+            let none = store.projects().unwrap().pop().unwrap();
+            assert!(none.main_thread().is_none());
+            let mut new = |title: &str| store.new_top_thread(&none.id, title.into()).unwrap();
+            let (a, b) = (new("A"), new("B"));
+            drop(store);
+            (r.me, r.other) = (a, b);
+            (r, none.id)
+        }
+
+        /// What the agent of `me` may reach.
+        fn allow(&self, access: AgentAccess) {
+            let set = Request::SetAgentAccess {
+                thread_id: self.me.id.clone(),
+                access: Some(access),
+            };
+            lock(&self.store).handle(set).unwrap();
         }
 
         fn say(&self, t: &Thread, role: Role, text: &str) -> i64 {
@@ -736,6 +774,26 @@ mod tests {
         fn ask(&self, name: &str, args: Value) -> Result<String, String> {
             let scope = Scope::of(&lock(&self.store), &self.me.id).unwrap();
             call(&self.store, &scope, name, &args)
+        }
+    }
+
+    fn automation(
+        project: &ProjectId,
+        by: Option<&Thread>,
+        target: AutomationTarget,
+    ) -> Automation {
+        Automation {
+            id: "a".into(),
+            project_id: project.clone(),
+            name: String::new(),
+            prompt: String::new(),
+            trigger: Trigger::Every { minutes: 5 },
+            target,
+            enabled: true,
+            created_by: by.map(|t| t.id.clone()),
+            last_run: None,
+            next_run: None,
+            last_error: None,
         }
     }
 
@@ -862,9 +920,8 @@ mod tests {
     fn an_answer_says_what_is_gone_and_what_came_from_the_web() {
         let r = Rig::new("Other");
         r.say(&r.other, Role::User, "look it up");
-        let kept = crate::acp_adapter::OUTPUT_EXCERPT_MAX;
-        let cut = crate::acp_adapter::truncate(&"y".repeat(kept + 9), kept);
-        r.ran(&r.other, "big", "Bash", &cut);
+        let kept = crate::store::OUTPUT_EXCERPT_MAX;
+        r.ran(&r.other, "big", "Bash", &"y".repeat(kept + 9));
         let args = json!({"thread_id": r.other.id.0, "tools": true});
         let web = |r: &Rig| r.ask("read_thread", args.clone()).unwrap();
         let got = web(&r);
@@ -924,19 +981,12 @@ mod tests {
     /// An excerpt that starts or ends within a key does not show the rest of it.
     #[test]
     fn a_search_hides_keys_before_it_cuts() {
-        let key = "k3y-0123456789-abcdefghij";
-        let r = Rig::new(&format!("Title {} {key}", "t".repeat(160)));
-        let def = json!({"url": "https://a.dev/mcp", "keys": {"API_KEY": key}, "on": true,
-            "per_thread": false});
-        let defs = [("docs".to_owned(), serde_json::from_value(def).unwrap())];
-        lock(&r.store).set_mcp_launch(crate::mcp::Launch {
-            bin: "none".into(),
-            defs: std::sync::Arc::new(Mutex::new(defs.into())),
-        });
+        let r = Rig::new(&format!("Title {} {KEY}", "t".repeat(160)));
+        r.shares_key();
         // One at the end of the excerpt, and one just before the word that is searched.
         for t in [&r.me, &r.other] {
-            r.say(t, Role::User, &format!("needle {} {key}", "x".repeat(160)));
-            r.say(t, Role::User, &format!("{key}{} needle", "-".repeat(20)));
+            r.say(t, Role::User, &format!("needle {} {KEY}", "x".repeat(160)));
+            r.say(t, Role::User, &format!("{KEY}{} needle", "-".repeat(20)));
         }
         r.say(&r.me, Role::User, "now");
         for query in ["needle", "title"] {
@@ -949,6 +999,74 @@ mod tests {
         // Nor does it say that a guess is right.
         let guess = r.ask("search_threads", json!({"query": "0123456789"}));
         assert!(guess.unwrap().contains("; 0 places in 0 threads"));
+    }
+
+    /// Nor does what is kept of a tool's output, wherever in the key it is cut.
+    #[test]
+    fn a_kept_output_hides_a_key_at_its_end() {
+        let r = Rig::new("Other");
+        r.shares_key();
+        let kept = crate::store::OUTPUT_EXCERPT_MAX;
+        for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
+            let output = format!("{}{KEY}{}", "x".repeat(kept - of_key), " more".repeat(9));
+            r.ran(&r.me, "cut", "Bash", &output);
+            let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+            let text = calls.last().unwrap();
+            assert!(!text.contains("k3") && !text.contains("k…"), "{of_key}");
+            assert!(text.contains("kept only the first 4 KB"));
+            // Also of one that comes with the end of a turn.
+            let mut store = lock(&r.store);
+            let ended = Event::ToolCallFinished {
+                thread_id: r.me.id.clone(),
+                call_id: "cut".into(),
+                ok: true,
+                output_excerpt: output,
+            };
+            let turn = bunshn_protocol::TurnId("none".into());
+            store
+                .finish_turn(
+                    &r.me.id,
+                    &turn,
+                    true,
+                    None,
+                    (0, 0, 0),
+                    None,
+                    None,
+                    vec![ended],
+                )
+                .unwrap();
+            assert_eq!(store.calls_after(&r.me.id, 0).unwrap().last(), Some(text));
+        }
+        // The same for the line that says what a tool does, or what it asks for.
+        let max = crate::store::SUMMARY_MAX;
+        for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
+            let start = "x".repeat(max - "run ".len() - of_key);
+            let call = format!("{start}{KEY}{}", " more".repeat(9));
+            r.ran(&r.me, &call, "Bash", "");
+            let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+            let text = calls.last().unwrap();
+            assert!(text.contains("… (done)") && !text.contains("k3"), "{text}");
+            assert!(!text.contains("k…"), "{text}");
+            let asks = Event::ApprovalRequested {
+                thread_id: r.me.id.clone(),
+                approval_id: bunshn_protocol::ApprovalId(call.clone()),
+                tool_name: "Bash".into(),
+                input_summary: format!("run {call}"),
+                input_json: "{}".into(),
+                call_id: None,
+            };
+            let mut store = lock(&r.store);
+            store.emit(&r.me.id, None, vec![asks]).unwrap();
+            let asked = "SELECT input_summary FROM approvals WHERE approval_id = ?1";
+            let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+            let asked = store.db().query_row(asked, [&call], read).unwrap();
+            assert!(text.contains(&asked), "{asked}");
+            assert_eq!(store.short_line(&format!("run {call}")), asked);
+        }
+        // One that is short enough stays whole.
+        r.ran(&r.me, "short", "Bash", &format!("a {KEY} b"));
+        let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+        assert!(calls.last().unwrap().ends_with("\na [secret] b"));
     }
 
     /// Only the start of a tool's output is kept. It says so for all that a search found.
@@ -975,26 +1093,13 @@ mod tests {
     /// The threads of "No project" are in one project that says nothing about them.
     #[test]
     fn threads_with_no_project_do_not_find_each_other() {
-        let mut r = Rig::new("Other");
-        let (none, a, b) = {
-            let mut store = lock(&r.store);
-            let none = store.projects().unwrap().pop().unwrap();
-            assert!(none.main_thread().is_none());
-            let mut new = |title: &str| store.new_top_thread(&none.id, title.into()).unwrap();
-            let (a, b) = (new("A"), new("B"));
-            (none, a, b)
-        };
+        let (r, none) = Rig::loose();
+        let (a, b) = (r.me.clone(), r.other.clone());
         r.say(&a, Role::User, "the needle");
         r.say(&b, Role::User, "the needle");
         r.say(&a, Role::User, "now");
-        r.me = a.clone();
-        use bunshn_protocol::AgentAccess;
         for access in [AgentAccess::Tree, AgentAccess::Project] {
-            let set = Request::SetAgentAccess {
-                thread_id: a.id.clone(),
-                access: Some(access),
-            };
-            lock(&r.store).handle(set).unwrap();
+            r.allow(access);
             let read = r.ask("read_thread", json!({"thread_id": b.id.0}));
             assert!(read.is_err(), "{read:?}");
             let found = r.ask("search_threads", json!({"query": "needle"}));
@@ -1003,19 +1108,86 @@ mod tests {
             assert!(found.starts_with(start), "{found}");
             let scope = Scope::of(&lock(&r.store), &a.id).unwrap();
             assert!(!scope.sees(&b) && scope.sees(&a));
-            assert!(!scope.manages(&bunshn_protocol::Automation {
-                id: "a".into(),
-                project_id: none.id.clone(),
-                name: String::new(),
-                prompt: String::new(),
-                trigger: bunshn_protocol::Trigger::Every { minutes: 5 },
-                target: bunshn_protocol::AutomationTarget::NewThread,
-                enabled: true,
-                created_by: None,
-                last_run: None,
-                next_run: None,
-                last_error: None,
-            }));
+            assert!(!scope.manages(&automation(&none, None, AutomationTarget::NewThread)));
+        }
+    }
+
+    /// At each level of access: a sub-thread is reached from its parent, and another thread of
+    /// "No project" only with All access.
+    #[test]
+    fn a_thread_with_no_project_reaches_its_own_sub_threads() {
+        let (mut r, none) = Rig::loose();
+        let (a, b) = (r.me.clone(), r.other.clone());
+        let child =
+            lock(&r.store).agent_child(&a.id, "Sub".into(), None, false, Default::default());
+        let child = child.unwrap();
+        let data = lock(&r.store).data_dir().to_path_buf();
+        let attach = |t: &Thread| {
+            let dir = attachments::thread_dir(&data, &t.id).join("a".repeat(32));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("spec.pdf");
+            std::fs::write(&path, "hello").unwrap();
+            let paths = [path.to_string_lossy().into_owned()];
+            r.say(
+                t,
+                Role::User,
+                &bunshn_protocol::with_attachments(&paths, "see"),
+            )
+        };
+        let of = [(&child, attach(&child)), (&b, attach(&b))];
+        use AgentAccess::{All, Off, Project, Tree};
+        for (access, to_child, to_b) in [
+            (Off, false, false),
+            (Tree, true, false),
+            (Project, true, false),
+            (All, true, true),
+        ] {
+            r.allow(access);
+            let scope = Scope::of(&lock(&r.store), &a.id).unwrap();
+            for ((t, message), may) in of.iter().zip([to_child, to_b]) {
+                let at = format!("{access:?}, {}", t.title);
+                assert_eq!(scope.reach(&t.id.0).is_ok(), may, "{at}");
+                let id = json!({"thread_id": t.id.0});
+                let file = json!({"thread_id": t.id.0, "message": message, "file": "spec.pdf"});
+                for (tool, args) in [
+                    ("read_thread", id.clone()),
+                    ("read_changes", id),
+                    ("get_attachment", file),
+                ] {
+                    let got = r.ask(tool, args);
+                    let refused = |e: &String| e.ends_with("that you may read");
+                    assert_eq!(
+                        !got.as_ref().is_err_and(refused),
+                        may,
+                        "{at}, {tool}: {got:?}"
+                    );
+                    // These threads never ran, so there are no changes to give.
+                    assert!(
+                        got.is_ok() == may || tool == "read_changes",
+                        "{at}, {tool}: {got:?}"
+                    );
+                }
+            }
+            let new = || AutomationTarget::NewThread;
+            for (by, target, may) in [
+                (&a, new(), access != Off),
+                (&child, new(), to_child),
+                (&b, new(), to_b),
+                // Made before the threads were closed to each other.
+                (&a, AutomationTarget::Thread(b.id.clone()), to_b),
+                (&b, AutomationTarget::Thread(a.id.clone()), to_b),
+            ] {
+                let a = automation(&none, Some(by), target);
+                let at = format!("{access:?}, by {}: {:?}", by.title, a.target);
+                assert_eq!(scope.manages(&a), may, "{at}");
+            }
+        }
+        // Not the other way round.
+        r.me = child;
+        for access in [Tree, Project] {
+            r.allow(access);
+            let scope = Scope::of(&lock(&r.store), &r.me.id).unwrap();
+            assert!(scope.reach(&a.id.0).is_err() && scope.readable(Some(&a.id.0)).is_err());
         }
     }
 

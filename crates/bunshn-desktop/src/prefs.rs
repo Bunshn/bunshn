@@ -776,7 +776,7 @@ impl BunshnApp {
                     // The green dot says connected; the version is on Advanced.
                     crate::net::Status::Connected => (pal.success, None),
                     crate::net::Status::Connecting => {
-                        (pal.warning_fg, Some("Connecting…".to_owned()))
+                        (pal.warning_fg, Some(e.cfg.kind.connecting().to_owned()))
                     }
                     crate::net::Status::Disconnected(r) => (pal.error, Some(r.clone())),
                 };
