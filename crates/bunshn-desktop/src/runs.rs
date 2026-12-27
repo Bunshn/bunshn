@@ -1,4 +1,4 @@
-//! The commands that a thread's agent runs on terminals: their buttons in the chat, their card in
+//! The commands that a thread's agent, or an action of the user, runs on terminals: their buttons in the chat, their card in
 //! the Session tab and their tabs in the terminal drawer (`terminal.rs`).
 
 use bunshn_client::words::shorten_cmd;
@@ -19,11 +19,23 @@ use crate::{BunshnApp, View, upsert};
 
 /// A command in one line, as its step in the chat names it.
 pub(crate) fn run_label(run: &Run, root: &str) -> String {
+    if let Some(name) = &run.action {
+        return name.clone();
+    }
     let command = shorten_cmd(&run.command, root);
     match command.trim().split_once('\n') {
         Some((first, _)) => format!("{} \u{2026}", first.trim_end()),
         None => command.trim().to_owned(),
     }
+}
+
+/// A command by its label: an action by its name, any other as code.
+fn named(run: &Run, label: String) -> Div {
+    match run.action {
+        Some(_) => div().text_size(px(theme::text::SM)).child(label),
+        None => mono(label, theme::text::SM),
+    }
+    .truncate()
 }
 
 /// How a command is: a green dot while it runs, then how it ended.
@@ -191,7 +203,7 @@ impl BunshnApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(mono(name.clone(), theme::text::SM).truncate())
+                        .child(named(run, name.clone()))
                         .children(last.map(|l| small(l).truncate())),
                 )
                 .children(run_time(run).map(small))
@@ -226,7 +238,7 @@ impl BunshnApp {
             let cut = name != run.command || name.chars().count() > 20;
             let label = label(run_mark(run, &pal))
                 .min_w_0()
-                .child(mono(name, theme::text::SM).truncate())
+                .child(named(run, name))
                 .children(shown.then(|| dot(&pal)));
             let close = move |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
                 app.run_op(id, RunOp::Remove, cx)
@@ -243,9 +255,20 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| app.pick_terminal(id, window, cx)))
         });
         let runs: Vec<_> = runs.collect();
+        let actions = self.action_buttons(cx);
         page_tabs("term-tabs", &self.term_tabs)
+            .items_center()
             .child(own)
             .children(runs)
+            .when(actions.len() > 1, |d| {
+                let line = div().flex_none().w(px(1.)).h(px(16.)).mx(px(6.));
+                d.child(line.bg(pal.border))
+            })
+            .children(
+                actions
+                    .into_iter()
+                    .map(|a| div().flex_none().mx(px(2.)).child(a)),
+            )
             .into_any_element()
     }
 }
@@ -267,6 +290,8 @@ mod tests {
             ended_at: code.map(|_| 1),
             code,
             last_line: "ready".into(),
+            action: None,
+            setup: false,
         }
     }
 

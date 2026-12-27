@@ -468,19 +468,23 @@ impl BunshnApp {
             .find(|t| &t.id == id)
             .filter(|t| t.status != ThreadStatus::Idle);
         let mut chips = Vec::with_capacity(list.len());
-        for (i, p) in list.iter().enumerate() {
+        // The chat shows it already.
+        let above = self.first_waiting().filter(|p| &p.thread_id == id);
+        let skip = above.is_some() as usize;
+        for (i, p) in list.iter().enumerate().skip(skip) {
             let editing = self.flow.editing.as_ref();
             chips.push(
                 match editing.filter(|(e, _)| e.id == p.id && &e.thread_id == id) {
                     Some((_, input)) => self.render_queue_edit(input, cx),
                     None => {
-                        let before = i.checked_sub(1).map(|i| list[i].id);
+                        let before = i.checked_sub(1).filter(|i| *i >= skip);
+                        let before = before.map(|i| list[i].id);
                         self.render_queue_chip(p, before, busy, cx)
                     }
                 },
             );
         }
-        Some(div().flex().flex_wrap().gap(px(4.)).children(chips))
+        (!chips.is_empty()).then(|| div().flex().flex_wrap().gap(px(4.)).children(chips))
     }
 
     fn render_queue_chip(

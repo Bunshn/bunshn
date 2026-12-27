@@ -20,6 +20,8 @@ fn run(id: u64, command: &str) -> Run {
         ended_at: None,
         code: None,
         last_line: String::new(),
+        action: None,
+        setup: false,
     }
 }
 
