@@ -1315,16 +1315,28 @@ impl Place<'_> {
             names(&mut more.iter()),
         )?;
         // A folder is a repository of its own: the index has which commit of it was chosen.
-        let is_dir = |p: &String| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir());
-        let args = [
-            "update-index",
-            "--add",
-            "--remove",
-            "--replace",
-            "-z",
-            "--stdin",
-        ];
-        run(&args, names(&mut m.brought.iter().filter(|p| !is_dir(p))))
+        // A file that is gone is only for `git add` if the index has it, and not if a sparse checkout
+        // keeps it off the disk ("S").
+        let index = git::run_git(root, &["ls-files", "-t", "-z"], LOCAL)?;
+        if !index.ok {
+            bail!("git ls-files: {}", index.stderr.trim());
+        }
+        let index = git::paths(&index.stdout);
+        let index: HashSet<&str> = (index.iter())
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(tag, _)| *tag != "S")
+            .map(|(_, path)| path)
+            .collect();
+        let takes = |p: &String| match std::fs::symlink_metadata(root.join(p)) {
+            Ok(m) => !m.is_dir(),
+            Err(_) => index.contains(p.as_str()),
+        };
+        // Not `update-index`: where the disk has no executable bit, that one forgets it for a file
+        // that was in conflict.
+        run(
+            &[&["add", "-A", "-f", "--sparse"], &from[..]].concat(),
+            names(&mut m.brought.iter().filter(|p| takes(p))),
+        )
     }
 
     fn commit_merge(&self, m: &Merging) -> Result<String> {
@@ -1884,6 +1896,64 @@ mod tests {
         assert_eq!(git::ok(&repo, &["show", "HEAD:gone.txt"]).unwrap(), "kept");
         let status = git::ok(&repo, &["status", "--porcelain"]).unwrap();
         assert_eq!(status, "M other.txt\n?? nested/\n?? untracked.txt");
+    }
+
+    /// Windows has no executable bit on disk: it is only in the index, and there under the sides of
+    /// the conflict.
+    #[test]
+    fn a_solved_file_stays_executable() {
+        let (repo, _data, store, ctx) = conflicting();
+        for branch in ["main", "mine"] {
+            for args in [
+                &["config", "core.filemode", "false"][..],
+                &["switch", "-q", branch],
+                &["update-index", "--chmod=+x", "sub/a.txt"],
+                &["commit", "-q", "-m", "x"],
+            ] {
+                git::ok(&repo, args).unwrap();
+            }
+        }
+        let place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        std::fs::write(repo.join("sub/a.txt"), "both\n").unwrap();
+        // Neither on disk nor in the index any more.
+        git::ok(&repo, &["rm", "-q", "gone.txt"]).unwrap();
+        assert_eq!(place.finish_merge().unwrap(), SyncOutcome::Done);
+        let tree = git::ok(&repo, &["ls-tree", "-r", "HEAD"]).unwrap();
+        let of = |name: &str| tree.lines().find(|l| l.ends_with(name));
+        assert!(of("sub/a.txt").unwrap().starts_with("100755"), "{tree}");
+        assert_eq!(of("gone.txt"), None);
+    }
+
+    /// Files that a sparse checkout keeps off the disk are not deleted, and one that is in conflict
+    /// there is committed.
+    #[test]
+    fn a_merge_in_a_sparse_checkout_keeps_the_files_that_are_not_there() {
+        let (repo, _data, store, ctx) = conflicting();
+        for args in [
+            &["switch", "-q", "main"][..],
+            &["mv", "new.txt", "far.txt"],
+            &["commit", "-q", "-m", "x"],
+            &["switch", "-q", "mine"],
+            &["sparse-checkout", "set", "--no-cone", "/b.txt"],
+        ] {
+            git::ok(&repo, args).unwrap();
+        }
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        assert!(!repo.join("far.txt").exists());
+        std::fs::write(repo.join("sub/a.txt"), "both\n").unwrap();
+        std::fs::write(repo.join("gone.txt"), "kept\n").unwrap();
+        assert_eq!(place.finish_merge().unwrap(), SyncOutcome::Done);
+        for (name, text) in [
+            ("far.txt", "new"),
+            ("sub/a.txt", "both"),
+            ("gone.txt", "kept"),
+        ] {
+            let name = format!("HEAD:{name}");
+            assert_eq!(git::ok(&repo, &["show", &name]).unwrap(), text);
+        }
     }
 
     /// A side of a whole file is only taken over the file the user saw.
