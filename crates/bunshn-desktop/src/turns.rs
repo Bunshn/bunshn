@@ -1,15 +1,18 @@
 //! The turns of the chat: `bunshn_client::turn` says what shows of each, this makes list rows of
 //! that and draws the head, the line under a text, and its steps.
 //!
-//! The rule runs twice. [`lay`] asks it for the shape of every turn, on every change and without
-//! any words. The words of a line are made only while it is on screen ([`BunshnApp::line_words`]):
+//! The rule runs twice. [`lay`] asks it for the shape of every turn, for those that changed and
+//! without any words. The words of a line are made only while it is on screen ([`BunshnApp::line_words`]):
 //! they need each step's input read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 
 use bunshn_client::turn::{
-    Detail, Did, Event, Head, Is, Kind, Line, Lines, Part, Row as Step, State, Turn, lay_out,
+    Detail, Did, Event, Head, Is, Kind, Layout, Line, Lines, Part, Row as Step, State, Turn,
+    lay_out,
 };
 use bunshn_client::words::{Described, LookedUp, UNFINISHED, describe, exit_code};
 use bunshn_protocol::{ApprovalDecision, Role, TurnInfo};
@@ -95,6 +98,34 @@ fn event<'a>(row: Row, tl: &'a TimelineState, did: Did<'a>) -> Event<'a> {
     }
 }
 
+/// Layouts by [`asked`].
+pub(crate) type Layouts = HashMap<u64, Rc<Layout>>;
+
+/// All that the layout of a turn without words depends on, in short.
+fn asked(turn: &Turn, detail: Detail, opened: Option<bool>) -> u64 {
+    let mut h = DefaultHasher::new();
+    let error = match turn.state {
+        State::Working => None,
+        State::Over { error } => Some(error),
+    };
+    (error, turn.latest, turn.ms, opened).hash(&mut h);
+    std::mem::discriminant(&detail).hash(&mut h);
+    for e in turn.events {
+        std::mem::discriminant(e).hash(&mut h);
+        match *e {
+            Event::Thought { ms } => ms.hash(&mut h),
+            Event::Step {
+                call, ok, exit, ms, ..
+            } => (call, ok, exit, ms).hash(&mut h),
+            Event::Approval { call, allowed, .. } => (call, allowed).hash(&mut h),
+            Event::Question { answered } => answered.hash(&mut h),
+            Event::Worker { call } => call.hash(&mut h),
+            Event::Text | Event::Plan | Event::Aside => {}
+        }
+    }
+    h.finish()
+}
+
 /// `rows` as `detail` shows them, turn by turn, and what they then point at. A turn whose items
 /// `leads` somewhere ends with a row of those places.
 pub(crate) fn lay(
@@ -107,6 +138,8 @@ pub(crate) fn lay(
 ) -> (Vec<TlRow>, Laid) {
     let mut out = Vec::with_capacity(rows.len() + 8);
     let mut laid = Laid::default();
+    let before = tl.layouts.take();
+    let mut layouts = Layouts::with_capacity(before.len());
     let mut chunks = rows
         .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
         .peekable();
@@ -140,49 +173,53 @@ pub(crate) fn lay(
                 .and_then(|t| between(t.started_at, t.finished_at))
                 .filter(|ms| *ms >= 1000),
         };
-        let mut layout = lay_out(&turn, detail, tl.turn_open.get(&key).copied());
+        let mut ask = |opened| {
+            let key = asked(&turn, detail, opened);
+            let new = || Rc::new(lay_out(&turn, detail, opened));
+            let layout = before.get(&key).cloned().unwrap_or_else(new);
+            layouts.insert(key, layout.clone());
+            layout
+        };
+        let mut layout = ask(tl.turn_open.get(&key).copied());
         // What a search went to shows, also where its turn is folded.
         let sought = |i: usize| matches!(body[i].row, Row::Item(a) if tl.shown == Some(a.key));
         let hides = |i: &bunshn_client::turn::Item| {
             !i.stays && matches!(i.is, Is::Text { event, .. } if sought(event))
         };
         if !layout.open() && layout.items.iter().any(hides) {
-            layout = lay_out(&turn, detail, Some(true));
+            layout = ask(Some(true));
         }
 
         let open = layout.open();
-        if let Some(head) = layout.head {
+        if let Some(head) = &layout.head {
             let ix = laid.heads.len();
-            laid.heads.push(head);
+            laid.heads.push(head.clone());
             let row = Row::Turn(At { ix, key }, open);
             out.push(TlRow { row, muted });
         }
         // A turn that only "failed" has no more to say.
-        if layout.why.is_some_and(|why| why != "failed") {
+        if layout.why.as_ref().is_some_and(|why| why != "failed") {
             let row = Row::Why;
             out.push(TlRow { row, muted });
         }
-        for item in layout.items.into_iter().filter(|i| open || i.stays) {
-            match item.is {
-                Is::Text { event, past } => {
+        let step = |event: usize| match body[event].row {
+            Row::Item(a) => Row::Step(a),
+            row => row,
+        };
+        for item in layout.shown() {
+            match &item.is {
+                &Is::Text { event, past } => {
                     if let (true, Row::Item(a)) = (past, body[event].row) {
                         laid.past.insert(a.key);
                     }
                     out.push(body[event]);
                 }
-                Is::Card { event, .. } => out.push(body[event]),
+                &Is::Card { event, .. } => out.push(body[event]),
                 Is::Line(line) => {
                     let muted = body[line.rows[0].event].muted;
-                    let steps: Vec<Row> = (line.rows.iter())
-                        .map(|r| match body[r.event].row {
-                            Row::Item(a) => Row::Step(a),
-                            row => row,
-                        })
-                        .collect();
-                    let key = step_key(steps[0]);
-                    // A step that ends later may come to stand first: any of them knows.
-                    let told = |r: &Row| tl.line_open.get(&step_key(*r)).copied();
-                    let open = steps.iter().find_map(told).unwrap_or(line.open);
+                    let steps: Vec<Row> = line.rows.iter().map(|r| step(r.event)).collect();
+                    let key = step_key(step(line.id));
+                    let open = tl.line_open.get(&key).copied().unwrap_or(line.open);
                     let ix = laid.lines.len();
                     let row = Row::Line(At { ix, key }, steps.len(), open);
                     out.push(TlRow { row, muted });
@@ -195,6 +232,7 @@ pub(crate) fn lay(
         }
         out.extend(ends);
     }
+    tl.layouts.replace(layouts);
     (out, laid)
 }
 
@@ -342,9 +380,7 @@ impl BunshnApp {
             .cursor_pointer()
             .hover(|s| s.opacity(0.8))
             .on_click(cx.listener(move |app, _, _, cx| {
-                let steps = app.tl_laid.lines.get(a.ix).into_iter().flatten();
-                let keys: Vec<u64> = steps.map(|r| step_key(*r)).collect();
-                app.tl.line_open.extend(keys.iter().map(|k| (*k, !open)));
+                app.tl.line_open.insert(a.key, !open);
                 cx.notify();
             }))
             .children(line.parts.into_iter().map(part))
@@ -543,6 +579,8 @@ fn step_row(step: &Step, look: Option<&LookedUp>, pal: &Palette) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use bunshn_client::turn::{How, Part, Row as Step};
     use bunshn_protocol::{
         ApprovalDecision, ApprovalId, Event, Role, ThreadId, ThreadStatus, TurnId,
@@ -672,6 +710,30 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn only_a_turn_that_changed_is_laid_out_again(cx: &mut TestAppContext) {
+        let read = |call| step(call, "Read", r#"{"file_path":"/p/b.rs"}"#, Some((true, "")));
+        let mut events = vec![says(Role::Assistant, "one")];
+        events.extend(read("a"));
+        events.push(says(Role::User, "more"));
+        events.extend(read("b"));
+        let (app, cx) = chat(events, cx);
+        let kept = |app: &BunshnApp| app.tl.layouts.borrow().clone();
+        let before = app.read_with(cx, |app, _| kept(app));
+        assert_eq!(before.len(), 2);
+        app.update(cx, |app, cx| {
+            read("c").into_iter().for_each(|e| app.tl.apply(e));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let after = app.read_with(cx, |app, _| kept(app));
+        let same = |k: &u64| before.get(k).is_some_and(|l| Rc::ptr_eq(l, &after[k]));
+        assert_eq!(
+            (after.len(), after.keys().filter(|k| same(k)).count()),
+            (2, 1)
+        );
+    }
+
     /// Whatever is chosen, the opened turn has every step, text and thought.
     #[gpui_kit::test]
     fn every_step_and_thought_is_in_the_opened_turn(cx: &mut TestAppContext) {
@@ -706,8 +768,12 @@ mod tests {
             app.update(cx, |app, cx| {
                 app.settings.chat_detail = detail;
                 app.tl.turn_open.insert(app.tl.items[0].key(), true);
-                let steps = [2, 4].map(|ix| app.tl.items[ix].key());
-                app.tl.line_open.extend(steps.map(|k| (k, true)));
+                app.sync_timeline(false);
+                let lines = app.tl_rows.iter().filter_map(|r| match r.row {
+                    Row::Line(a, ..) => Some((a.key, true)),
+                    _ => None,
+                });
+                app.tl.line_open.extend(lines);
                 cx.notify();
             });
             cx.run_until_parked();

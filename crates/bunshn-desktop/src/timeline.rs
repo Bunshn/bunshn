@@ -519,9 +519,10 @@ pub struct TimelineState {
     pub plan_at: Option<usize>,
     /// Reports the user opened (`diff.rs` `render_report`).
     pub group_open: std::collections::HashMap<String, bool>,
-    /// Lines the user opened or folded, by each of their steps (`turns.rs` `step_key`).
+    /// Lines the user opened or folded, by the `step_key` (`turns.rs`) of `Line::id`.
     pub line_open: std::collections::HashMap<u64, bool>,
-    /// Turns the user opened or folded, by the [`Item::key`] of their user message.
+    /// Turns the user opened or folded, by the [`Item::key`] of their user message. Forgotten when
+    /// the turn ends.
     pub turn_open: std::collections::HashMap<u64, bool>,
     /// Blocks of workers whose older rows the user opened, by the first one.
     pub older_open: std::collections::HashSet<u64>,
@@ -536,6 +537,8 @@ pub struct TimelineState {
     pub fetching: bool,
     /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
+    /// How the turns were last laid out, so that a draw does it only for those that changed.
+    pub(crate) layouts: std::cell::RefCell<crate::turns::Layouts>,
     /// A card whose message is about to come.
     new_note: Option<NoteCard>,
 }
@@ -918,6 +921,9 @@ impl TimelineState {
                 for t in &mut self.thinking {
                     t.open = false;
                 }
+                // It folds, also when it was opened while it worked.
+                let prompt = self.items.iter().rev().find(|i| i.is_user());
+                self.turn_open.remove(&prompt.map_or(0, Item::key));
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
             Event::PlanUpdated { entries, .. } => {
@@ -2255,10 +2261,39 @@ mod tests {
         // The second of two ends first, and the user opens the line.
         end(&mut st, 9, Some(true));
         assert_eq!(last(&st), ["line1>"]);
-        st.line_open.insert(st.items[9].key(), true);
+        let line = |st: &TimelineState| {
+            let rows = lay(st.rows(&[]), st, Detail::Summarised, true, &[], |_| false).0;
+            let key = |r: &TlRow| match r.row {
+                Row::Line(a, ..) => Some(a.key),
+                _ => None,
+            };
+            rows.iter().rev().find_map(key).expect("a line")
+        };
+        let key = line(&st);
+        st.line_open.insert(key, true);
         assert_eq!(last(&st), ["line1v", "step9"]);
         end(&mut st, 8, Some(true));
+        assert_eq!(line(&st), key);
         assert_eq!(last(&st), ["line2v", "step8", "step9"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_turn_opened_while_it_worked_folds_when_it_ends() {
+        let mut st = two_turns();
+        for ix in [0, 6] {
+            st.turn_open.insert(st.items[ix].key(), true);
+        }
+        st.apply(Event::TurnCompleted {
+            thread_id: ThreadId("t".into()),
+            turn_id: bunshn_protocol::TurnId("u".into()),
+            ok: true,
+            error: None,
+            usage: None,
+        });
+        let rows = view(&st, ChatDetail::Minimal, false);
+        // The one before stays as the user left it.
+        assert_eq!(rows[..2], ["user0#0", "turnv"]);
+        assert_eq!(rows[rows.len() - 3..], ["user6#1", "turn>", "item7"]);
     }
 
     #[core::prelude::v1::test]
@@ -2723,6 +2758,18 @@ mod tests {
         let t = std::time::Instant::now();
         let (rows, _) = lay(rows, &st, Detail::Summarised, false, &turns, |_| false);
         eprintln!("laid out: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let again = lay(
+            st.rows(&turns),
+            &st,
+            Detail::Summarised,
+            false,
+            &turns,
+            |_| false,
+        )
+        .0;
+        eprintln!("laid out again, with rows for it: {:?}", t.elapsed());
+        assert_eq!(splice(&rows, &again), None);
         // Of each turn: the prompt, the head and the answer, then its changed files.
         assert_eq!(rows.len(), 4000);
     }
