@@ -955,7 +955,7 @@ impl BunshnApp {
         if self.selected.is_none() || self.draft.is_some() || self.view != crate::View::Chat {
             return;
         }
-        let shown = self.settings.details_open && self.settings.panel_tab == PanelTab::Files;
+        let shown = self.settings.places.on_show(PanelTab::Files);
         let place = match shown {
             true => self.file_place(cx),
             false => Place::default(),
@@ -1366,9 +1366,7 @@ mod tests {
                 ],
                 terminal: Some(program(Takes::Folder(&[]))),
             }));
-            app.settings.panel_tabs = vec![PanelTab::Diff];
-            app.settings.panel_tab = PanelTab::Diff;
-            app.settings.details_open = true;
+            app.settings.places = crate::place::Places::docked(&[PanelTab::Diff]);
             app.diff.files = vec![FileDiff {
                 path: "src/settings.rs".into(),
                 old_path: None,
@@ -1419,9 +1417,9 @@ mod tests {
         }
         // Nor does the shortcut start one: it shows the files here.
         app.update_in(cx, |app, window, cx| {
-            app.settings.panel_tab = PanelTab::Diff;
+            app.settings.places.open(PanelTab::Diff);
             app.open_editor(window, cx);
-            assert!(app.settings.panel_tab == PanelTab::Files);
+            assert!(app.settings.places.on_show(PanelTab::Files));
         });
     }
 

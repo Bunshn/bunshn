@@ -687,7 +687,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             assert!(app.render_takeover(cx).is_some());
             app.view_next(window, cx);
-            assert_eq!(app.settings.panel_tab, PanelTab::Handoff);
+            assert!(app.settings.places.on_show(PanelTab::Handoff));
             assert_eq!(app.takeover.open.as_ref().unwrap().id, None);
             // The message went out: the tab goes on with what the agent got.
             app.handed_over(&id, 3, window, cx);

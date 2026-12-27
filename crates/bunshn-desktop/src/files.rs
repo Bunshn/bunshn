@@ -179,6 +179,11 @@ pub(crate) fn page_extensions(
         })
 }
 
+/// Width of the tree beside the viewer in a Files tab of `width` px.
+fn tree_width(width: f32) -> f32 {
+    (width * 0.32).clamp(150., 280.)
+}
+
 /// Room at the sides of a page, px.
 pub(crate) const PAGE_PAD: f32 = 16.;
 
@@ -406,7 +411,7 @@ impl BunshnApp {
     /// Load the root of the selected thread's tree when it is not loaded yet, and the file that
     /// was shown in it.
     pub(crate) fn files_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.panel_tab != PanelTab::Files || !self.settings.details_open {
+        if !self.settings.places.on_show(PanelTab::Files) {
             return;
         }
         if self.files.thread != self.selected {
@@ -1078,16 +1083,6 @@ impl BunshnApp {
             .on_click(cx.listener(|app, _, window, cx| app.toggle_wrap(window, cx)))
     }
 
-    /// Width of the tree beside the viewer, px.
-    fn tree_width(&self) -> f32 {
-        (self.panel_w * 0.32).clamp(150., 280.)
-    }
-
-    /// Width of the file viewer, px.
-    pub(crate) fn file_room(&self) -> f32 {
-        self.panel_w - self.tree_width()
-    }
-
     /// Uncommitted status of `path` (a file), or of something under it (a folder).
     fn dirty(&self, path: &str, dir: bool) -> Option<DirtyStatus> {
         let git = self.git.get(self.files.thread.as_ref()?)?;
@@ -1103,8 +1098,11 @@ impl BunshnApp {
             .map(|f| if dir { DirtyStatus::Modified } else { f.status })
     }
 
-    pub(crate) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The Files tab, `width` px wide.
+    pub(crate) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
+        let tree = tree_width(width);
+        self.file_room.set(width - tree);
         div()
             .flex()
             .flex_col()
@@ -1113,13 +1111,13 @@ impl BunshnApp {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_tree_and_file(cx)),
+                    .child(self.render_tree_and_file(tree, cx)),
             )
             .children(self.render_comment_dock(&pal, cx))
             .into_any_element()
     }
 
-    fn render_tree_and_file(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tree_and_file(&self, tree_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         if let Some(e) = &self.files.error {
             return div()
@@ -1147,7 +1145,7 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(self.tree_width()))
+            .w(px(tree_w))
             .h_full()
             .map(|d| {
                 if right {
@@ -1586,7 +1584,7 @@ impl BunshnApp {
     fn render_drawn(&self, v: &Viewing, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if let Some(Markup::Picture(kind)) = v.drawn() {
             let kind = kind.for_source(&v.text);
-            let (lang, width) = (language(&v.path), self.file_room() - 2. * PAGE_PAD);
+            let (lang, width) = (language(&v.path), self.file_room.get() - 2. * PAGE_PAD);
             return div()
                 .id("file-picture")
                 .flex_1()
@@ -1602,7 +1600,7 @@ impl BunshnApp {
                 .scrollable(true)
                 .px(px(PAGE_PAD))
                 .py(px(12.));
-            self.linked(page, Some(folder(&v.path)), pal, cx)
+            self.linked(page, Some((PanelTab::Files, folder(&v.path))), pal, cx)
         });
         // A page looks like a reply in the chat.
         self.chat_row()
@@ -1856,7 +1854,7 @@ mod tests {
             app.input.update(cx, |i, cx| i.focus(window, cx));
             // The panel was closed while it covered the chat.
             app.settings.panel_max = true;
-            app.settings.details_open = false;
+            app.settings.places.show_dock(false);
         });
         // Every file has this many lines.
         let serve = |lines: usize, cx: &mut gpui_kit::VisualTestContext| {
@@ -1892,7 +1890,10 @@ mod tests {
         let seen = |cx: &mut gpui_kit::VisualTestContext| {
             app.update_in(cx, |app, window, cx| {
                 let s = &app.settings;
-                let file = app.files.view().filter(|_| s.details_open && !s.panel_max);
+                let file = app
+                    .files
+                    .view()
+                    .filter(|_| s.places.dock_open() && !s.panel_max);
                 let file = file.map(|v| {
                     let e = v.editor.as_ref().unwrap().read(cx);
                     let line = e.cursor_position().line as usize;

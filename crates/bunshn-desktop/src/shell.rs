@@ -79,7 +79,7 @@ impl BunshnApp {
                 .child(text)
         };
         // The rightmost header leaves room for the caption buttons.
-        let rightmost = !self.settings.details_open;
+        let rightmost = !self.settings.places.dock_open();
         // The title, the chips and the space after them all drag the window: with the space alone,
         // a long title left nothing to drag by.
         let named = chrome::drag_region(div())

@@ -108,9 +108,7 @@ impl BunshnApp {
     /// Shows the webview only while its tab is what the user sees.
     pub(crate) fn sync_preview(&self, window: &mut Window, cx: &mut App) {
         let shown = matches!(self.preview, Some(Preview::Html))
-            && self.view == crate::View::Chat
-            && self.settings.details_open
-            && self.settings.panel_tab == PanelTab::Preview
+            && self.in_sight(PanelTab::Preview)
             && self.palette.is_none()
             && self.viewer.is_none()
             && !window.has_active_dialog(cx)

@@ -1337,9 +1337,9 @@ impl BunshnApp {
     fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let details = self.switch(
             "set-details",
-            self.settings.details_open,
+            self.settings.places.dock_open(),
             cx,
-            |a, v, _, _| a.settings.details_open = v,
+            |a, v, _, _| a.settings.places.show_dock(v),
         );
         let sidebar = self.switch(
             "set-sidebar",

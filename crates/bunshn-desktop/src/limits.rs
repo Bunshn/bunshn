@@ -857,7 +857,7 @@ mod tests {
             app.open_card("context", window, cx);
             app.open_card("usage", window, cx);
             assert_eq!(app.settings.cards_flipped, ["usage"], "both unfolded");
-            assert_eq!(app.settings.panel_tab, PanelTab::Context);
+            assert!(app.settings.places.on_show(PanelTab::Context));
         });
     }
 
