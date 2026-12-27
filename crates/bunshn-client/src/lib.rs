@@ -17,6 +17,7 @@ pub mod scratch;
 pub mod server_update;
 pub mod unsent;
 pub mod words;
+pub mod workers;
 
 use std::{
     net::{SocketAddr, ToSocketAddrs},

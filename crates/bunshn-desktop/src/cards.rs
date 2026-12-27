@@ -7,6 +7,7 @@ use bunshn_client::words::{
     fmt_secs, looked_up, own_tool, permit, run_summary, scratch_page, shorten, shown_place,
     step_run, visible,
 };
+use bunshn_client::workers::asker;
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, HalfAnswer, MessageTo, PlanEntry, PlanStatus, Request, Secret,
     ShownPlace, Thread, TurnInfo, Workspace,
@@ -156,8 +157,7 @@ impl BunshnApp {
     }
 
     /// The places that the steps at `range` of the chat lead to, with their names: the pages they
-    /// wrote on, the commands they began, and what they showed the user in the workspace at
-    /// `root`.
+    /// wrote on, and what they showed the user in the workspace at `root`.
     pub(crate) fn places(&self, range: &Range<usize>, root: &str) -> Vec<(ShownPlace, String)> {
         let pages = self.pages_written(range).into_iter();
         let mut places: Vec<_> = pages
@@ -171,11 +171,7 @@ impl BunshnApp {
         let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
         for item in &items[range.clone()] {
             let Item::Tool(t) = item else { continue };
-            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id))
-                .or_else(|| match self.step_run(t)? {
-                    (run, true) => Some(ShownPlace::Run(run.id)),
-                    _ => None,
-                });
+            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id));
             let Some(place) = place.filter(|_| t.ok != Some(false)) else {
                 continue;
             };
@@ -287,73 +283,6 @@ impl BunshnApp {
             .children(chips)
             .children(changed.map(|t| self.render_changed_row(t, cx)))
             .into_any_element()
-    }
-
-    /// The line of the turn that runs: for how long, and the current step of `run`, the run of
-    /// steps going on. A click shows that run's steps above it.
-    pub(crate) fn render_working(
-        &self,
-        run: Option<Range<usize>>,
-        root: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let secs = self
-            .tl
-            .working_since()
-            .map_or(0, |t| (now_ms() - t).max(0) / 1000);
-        let line = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_w_0()
-            .h(px(24.))
-            .text_size(px(theme::text::MD))
-            .child(spinner(&pal, 14.))
-            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(
-                match self.goal_round_now() {
-                    Some(round) => round,
-                    None => format!("Working for {}", fmt_secs(secs)),
-                },
-            ));
-        let kids = self.kid_cards();
-        let detail = self.settings.chat_detail;
-        let step = run.and_then(|range| {
-            let turn = self.tl.turn_start(range.start);
-            let steps = self.tl.steps(range.clone(), turn, &kids);
-            let steps: Vec<_> = steps.filter(|_| detail.lists_steps()).collect();
-            let running = steps.iter().rfind(|(_, t)| t.ok.is_none());
-            running.or(steps.last()).map(|(_, t)| (range.start, *t))
-        });
-        let Some((start, t)) = step else {
-            return div().flex().child(line).into_any_element();
-        };
-        let d = self.step_words(t, root);
-        let verb = t.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
-        let open = self.tl.run_open(start);
-        let key = match self.tl.items.get(start) {
-            Some(Item::Tool(first)) => first.call_id.clone(),
-            _ => String::new(),
-        };
-        let chevron = if open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        };
-        let line = line
-            .id("working")
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.8))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.tl.group_open.insert(key.clone(), !open);
-                cx.notify();
-            }))
-            .child(div().flex_none().text_color(pal.muted_fg).child("\u{b7}"))
-            .child(glyph(d.icon, theme::glyph::MD, pal.muted_fg))
-            .child(div().flex_none().text_color(pal.muted_fg).child(verb))
-            .child(mono(d.target, theme::text::SM).min_w_0().truncate())
-            .child(glyph(chevron, theme::glyph::MD, pal.muted_fg));
-        div().flex().child(line).into_any_element()
     }
 
     /// The step the open thread's agent is at, in words.
@@ -588,7 +517,7 @@ impl BunshnApp {
     }
 
     /// What a step did, in words.
-    fn step_words(&self, t: &ToolItem, root: &str) -> Described {
+    pub(crate) fn step_words(&self, t: &ToolItem, root: &str) -> Described {
         let mut d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
             self.thread_label(id)
         });
@@ -749,24 +678,27 @@ impl BunshnApp {
             let card = div().flex().flex_col().gap(px(4.));
             return card.child(row).child(quoted).into_any_element();
         }
-        let shown = t.shown.get_or_init(|| {
-            let thread = |id: &str| self.thread_label(id);
-            Box::new(Ask::step(t, &self.thread_root(), &thread))
-        });
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .child(row)
-            .child(
-                shown
-                    .render(&t.call_id, pal)
-                    .ml(px(20.))
-                    .mb(px(4.))
-                    .text_color(pal.muted_fg)
-                    .when(failed, |d| d.border_color(pal.error_fg)),
-            )
+            .child(self.step_body(t, pal))
             .into_any_element()
+    }
+
+    /// All that went into a step of the open chat and came back.
+    pub(crate) fn step_body(&self, t: &ToolItem, pal: &Palette) -> Div {
+        let shown = t.shown.get_or_init(|| {
+            let thread = |id: &str| self.thread_label(id);
+            Box::new(Ask::step(t, &self.thread_root(), &thread))
+        });
+        shown
+            .render(&t.call_id, pal)
+            .ml(px(20.))
+            .mb(px(4.))
+            .text_color(pal.muted_fg)
+            .when(t.ok == Some(false), |d| d.border_color(pal.error_fg))
     }
 
     /// A thread id as its quoted title, or the id's start when the thread is unknown.
@@ -1029,7 +961,10 @@ impl BunshnApp {
                         .min_w_0()
                         .text_size(px(crate::theme::text::LG))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(p.title.clone()),
+                        .child(match asker(&a.input_json) {
+                            Some(who) => format!("{who} \u{b7} {}", p.title),
+                            None => p.title.clone(),
+                        }),
                 ),
             body,
             foot: div()

@@ -131,6 +131,7 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
 }
 
 /// A tool call in words: "Ran cargo test".
+#[derive(Debug, Clone)]
 pub struct Described {
     pub icon: &'static str,
     pub verb: &'static str,

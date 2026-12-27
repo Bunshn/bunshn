@@ -204,7 +204,7 @@ impl Room {
 #[derive(Debug, Default)]
 pub struct Asks {
     /// The oldest first. One without any input was too large to keep.
-    list: Vec<Approval>,
+    pub list: Vec<Approval>,
     /// There are more than those.
     more: bool,
 }
@@ -318,7 +318,7 @@ fn key(thread: &ThreadId, ask: Option<&ApprovalId>) -> String {
 
 impl State {
     /// What a thread asks first: that is what its alert is about.
-    fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
+    pub fn first_ask(&self, id: &ThreadId) -> Option<&Approval> {
         self.asks.get(id)?.list.first()
     }
 
@@ -512,8 +512,10 @@ impl State {
             }
         }
         let threads = &self.threads;
-        self.unasked
-            .retain(|id, _| threads.iter().any(|t| t.id == *id));
+        let here = |id: &ThreadId| threads.iter().any(|t| t.id == *id);
+        self.unasked.retain(|id, _| here(id));
+        self.goals.retain(|id, _| here(id));
+        self.limits.retain(|id, _| here(id));
         // One without a main thread is "No project".
         self.projects
             .retain(|p| p.id.0.len() <= ID && p.default_thread_id.0.len() <= ID);
@@ -925,12 +927,15 @@ pub fn on_watch(
         // Once may be a token that was swapped at this moment.
         if w.refused == 2 {
             kept::delete_chats(&mut me, dir, computer);
+            if let Some(live) = me.live.get_mut(computer) {
+                live.ends();
+            }
         }
         me.kept_sweep();
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
         me.telling(computer, &tell);
         me.watches.insert(computer.to_owned(), w);
-        (tell, moved, me.new_glance())
+        (tell, moved, me.new_glance(&|at| listener.offset(at)))
     };
     // The list of computers shows it.
     if moved {

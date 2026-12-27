@@ -390,13 +390,11 @@ fn chats_have_a_card_for_each_place() {
         ("show", r#"{"command":7}"#, "ok"),
         ("read_command", r#"{"id":7}"#, "Command 7 runs"),
     ]);
-    let (asked, id) = phone.asked();
-    let thread_id = tid("a");
-    assert_eq!(asked, [Request::GetRuns { thread_id }]);
+    assert_eq!(phone.asked().0, []);
     let file = "src/retry.rs | Line 12";
     let plan = "Plan | Scratchpad \u{b7} 1 of 2 tasks done";
     // A page that is gone has none.
-    assert_eq!(phone.cards(), ["npm run dev | Command", file, plan]);
+    assert_eq!(phone.cards(), [file, plan]);
     let run = bunshn_protocol::Run {
         id: 7,
         command: "npm run dev".into(),
@@ -407,9 +405,19 @@ fn chats_have_a_card_for_each_place() {
         action: None,
         setup: false,
     };
-    phone.hear(NetMsg::Response(id, Ok(Response::Runs(vec![run]))));
-    let runs = "npm run dev | Running \u{b7} 12 min \u{b7} reload";
-    assert_eq!(phone.cards(), [runs, file, plan]);
+    let runs = |runs| {
+        let mut me = lock(&phone.core.inner);
+        let reply = Ok(Response::Runs(runs));
+        me.state.commands.listed(&tid("a"), reply);
+    };
+    // One that was started here has its row, and no card as well.
+    runs(vec![run.clone()]);
+    assert_eq!(phone.workers()[0].title, "npm run dev");
+    assert_eq!(phone.cards(), [file, plan]);
+    phone.did(&[("show", r#"{"command":8}"#, "ok")]);
+    runs(vec![bunshn_protocol::Run { id: 8, ..run }]);
+    let other = "npm run dev | Running \u{b7} 12 min \u{b7} reload";
+    assert_eq!(phone.cards(), [other]);
     phone.hear(gone());
     assert_eq!(phone.cards()[0], "npm run dev | Was running");
     let chat = phone.core.chat(Detail::Minimal).unwrap();

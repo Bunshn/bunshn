@@ -107,8 +107,7 @@ impl BunshnApp {
                 d.child(
                     icon(match o {
                         ThreadOrigin::Fork => "git-fork",
-                        ThreadOrigin::Spawn => "split",
-                        ThreadOrigin::Agent => "bot",
+                        ThreadOrigin::Spawn | ThreadOrigin::Agent => "split",
                         ThreadOrigin::Side => "message-circle",
                     })
                     .with_size(Size::Size(px(crate::theme::glyph::MD)))

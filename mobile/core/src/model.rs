@@ -9,9 +9,9 @@ use bunshn_client::aloud::{CODE, DIAGRAM, plain};
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo,
-    Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
-    VoiceState,
+    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, Goal, HalfAnswer, LimitStop,
+    MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread,
+    ThreadId, ThreadStatus, Unsent, VoiceState,
 };
 
 use crate::Link;
@@ -53,6 +53,10 @@ pub struct State {
     /// The messages that wait for the end of their thread's turn, oldest first.
     pub queued: Vec<QueuedPrompt>,
     pub automations: Vec<Automation>,
+    /// Those of all threads, as far as the working line needs them (`goal_is`).
+    pub goals: HashMap<ThreadId, Goal>,
+    /// The usage limits that stop threads.
+    pub limits: HashMap<ThreadId, LimitStop>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     /// Where what is dictated on the home screen goes, while its sheet is up.
@@ -192,6 +196,14 @@ impl State {
         self.threads = s.threads;
         self.queued = s.queued;
         self.automations = s.automations;
+        self.goals.clear();
+        for g in s.goals {
+            self.goal_is(&g.thread_id.clone(), Some(g));
+        }
+        self.limits.clear();
+        for l in s.limited {
+            self.limit_is(&l.thread_id.clone(), Some(l));
+        }
         if let Some(to) = &self.open
             && self.project_of(to).is_none()
         {
@@ -294,10 +306,22 @@ impl State {
             Event::ThreadDeleted { thread_id } => {
                 self.threads.retain(|t| t.id != thread_id);
                 self.asks.remove(&thread_id);
+                self.goals.remove(&thread_id);
+                self.limits.remove(&thread_id);
                 self.unasked.remove(&thread_id);
                 self.forget_pads();
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
+            Event::GoalChanged { thread_id, goal } => self.goal_is(&thread_id, goal),
+            Event::GoalRound {
+                thread_id, round, ..
+            } => {
+                if let Some(mut goal) = self.goals.remove(&thread_id) {
+                    goal.rounds = vec![round];
+                    self.goal_is(&thread_id, Some(goal));
+                }
+            }
+            Event::LimitStopChanged { thread_id, stop } => self.limit_is(&thread_id, stop),
             Event::QueueChanged { thread_id, prompts } => {
                 self.queued.retain(|p| p.thread_id != thread_id);
                 self.queued.extend(prompts);

@@ -38,7 +38,7 @@ finish() {
 trap finish EXIT
 fail() {
     echo "::error::$1"
-    tail -n 60 "$out"/data/*.log || true
+    tail -n 60 "$out"/data/*.log "$out/web.log" || true
     find "$updates" -maxdepth 4 | head -n 60 || true
     exit 1
 }
@@ -60,7 +60,12 @@ is() {
     sealed
 }
 logged() { grep -qsF "$1" "$out/data/desktop.log"; }
-connected() { [ "$(grep -cs '^client connected' "$out/data/server.log")" -gt "$1" ]; }
+# Until the server has made its log there is nothing to count.
+connected() {
+    local n
+    n=$(grep -cs '^client connected' "$out/data/server.log") || true
+    [ "${n:-0}" -gt "$1" ]
+}
 file() { compgen -G "$updates/*/$1" > /dev/null; }
 ended() { ! runs bunshn-desktop && ! runs bunshn-server && ! runs bunshn-updater; }
 settled() { ! runs bunshn-updater && runs bunshn-desktop && runs bunshn-server; }

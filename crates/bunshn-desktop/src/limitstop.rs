@@ -71,7 +71,7 @@ pub(crate) fn in_a_line(s: &LimitStop) -> String {
 }
 
 /// "at 16:40", "on Wed 21:00".
-fn at(ms: i64) -> String {
+pub(crate) fn at(ms: i64) -> String {
     let when = when(ms, chrono::Local::now());
     let today = when.chars().next().is_some_and(|c| c.is_ascii_digit()) && when.contains(':');
     format!("{} {when}", if today { "at" } else { "on" })

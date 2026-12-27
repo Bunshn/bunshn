@@ -30,7 +30,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -66,7 +65,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
@@ -97,7 +95,6 @@ import kotlinx.coroutines.runBlocking
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.AskLine
-import uniffi.bunshn_mobile_core.Card
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineKind
@@ -107,6 +104,8 @@ import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Voice
+import uniffi.bunshn_mobile_core.Worker
+import uniffi.bunshn_mobile_core.WorkerKind
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,12 +130,20 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     // The command and the page that are open, or `ANY`.
     var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
+    var work by rememberSaveable(chat.key) { mutableStateOf(false) }
     val go = { spot: Spot ->
         when (spot) {
             is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
             is Spot.Change -> diff = Triple(spot.turnId, spot.title, spot.path)
             is Spot.Page -> pad = spot.id
             is Spot.Command -> commands = spot.run.toLong()
+        }
+    }
+    val open = { worker: Worker ->
+        when (worker.kind) {
+            WorkerKind.SUB_THREAD -> if (!app.held()) core.open(worker.id)
+            WorkerKind.HELPER -> step = worker.id
+            WorkerKind.COMMAND -> commands = worker.id.toLong()
         }
     }
     val prefs = app.prefs
@@ -178,7 +185,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var sheet by remember(chat.key) { mutableStateOf(false) }
     var finding by rememberSaveable(chat.key) { mutableStateOf(false) }
     if (app.voiceAsk) VoiceDialog(app, version)
-    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { finding = true }) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { work = true }, { finding = true }) { sheet = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
@@ -212,7 +219,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 strip?.let { AskStrip(app, it) }
                 PointStrip(app, version, online, go)
                 Composer(
-                    app, chat, draft, link,
+                    app, chat, version, strip != null, draft, link,
                     app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
                     onDraft = {
                         draft = it
@@ -222,6 +229,12 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                         core.send()
                         sent += 1
                     },
+                    onRequest = {
+                        // It is at the end.
+                        if (chat.part > 0u) core.latest()
+                        sent += 1
+                    },
+                    onWork = { work = true },
                 )
             }
         },
@@ -235,13 +248,14 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look(away, { step = it }, go) { diff = Triple(it.turnId, it.title, null) }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open) { diff = Triple(it.turnId, it.title, null) }, Modifier.padding(inner))
         }
     }
     diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
     LaunchedEffect(diff) { if (diff != null) error = "" }
     commands?.let { Commands(app, chat, it, online, version) { commands = null } }
     pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
+    if (work) WorkSheet(app, version, open) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }
@@ -252,7 +266,7 @@ private val ALL = Triple("", "Changes", null)
 /** Opens what the agent did: a step by its id, a place, or the files of a turn, unless the computer is
  * `away`. */
 private class Look(
-    val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val changed: (Item.Changed) -> Unit,
+    val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val worker: (Worker) -> Unit, val changed: (Item.Changed) -> Unit,
 )
 
 @Composable
@@ -282,7 +296,7 @@ private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
 }
 
 /** Drawn from the bottom up, newest first: it opens at the latest message and stays on it while a
- * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent. */
+ * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent, and to go to the end. */
 @Composable
 private fun Messages(
     app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier,
@@ -341,7 +355,6 @@ private fun Part(
         // The list stays where its lowest item is: at the end, that is this one.
         item(if (chat.newer == null) "end" else LATER) {
             if (chat.newer != null && online) Box(Modifier.fillMaxWidth(), Alignment.Center) { Spinner(20.dp) }
-            else if (chat.status == Status.WORKING && !inPart) Working(app)
         }
         items(chat.items.asReversed(), { it.key }) {
             val undone = Modifier.alpha(.5f).semantics(true) { stateDescription = "Rewound" }
@@ -370,20 +383,6 @@ private fun Part(
 private const val LATER = "later"
 
 private fun Any?.isCard() = this is String && startsWith("thread ")
-
-@Composable
-private fun Working(app: App) {
-    val text by produceState(app.core.working()) {
-        while (true) {
-            delay(1000)
-            value = app.core.working()
-        }
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.clearAndSetSemantics {}) { Spinner() }
-        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-    }
-}
 
 /** `text` as markdown. It is parsed at once when it comes on screen: a chat that is shown again
  * needs its height to keep its place. While more of it streams in, the last result stays until
@@ -521,7 +520,8 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         }
 
         is Item.Place -> PlaceCard(app, item, look.away, look.go)
-        is Item.SubThread -> SubThread(app, item.card, online)
+        is Item.Workers -> WorkerBlock(app, item.rows, online, look.worker)
+        is Item.Beside -> BesideLine(app, item, online)
         is Item.Asks -> AskBox(app, item.ask, online)
         is Item.Failed -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(
@@ -578,120 +578,11 @@ private fun StepLine(verb: String, target: String, failed: Boolean, onOpen: () -
         )
     }
 
-/** A sub-thread's latest turn in its parent's chat: what was asked, what was done, then what it
- * does, its reply or why it failed, and what it asks. A tap opens its chat. */
-@Composable
-private fun SubThread(app: App, card: Card, online: Boolean) {
-    val colours = MaterialTheme.colorScheme
-    Surface(
-        { if (!app.held()) app.core.open(card.threadId) }, Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colours.outlineVariant),
-    ) {
-        Column {
-            Row(
-                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val mark = @Composable { icon: Int, what: String?, tint: Color ->
-                    Icon(painterResource(icon), what, Modifier.size(16.dp), tint = tint)
-                }
-                when {
-                    card.status == Status.NEEDS_YOU -> Dot()
-                    card.asking > 0u -> Ring(card.asking, false)
-                    card.status == Status.WORKING -> Spinner()
-                    card.failed -> mark(R.drawable.circle_x, "Failed", colours.error)
-                    !card.done -> mark(R.drawable.circle, null, colours.onSurfaceVariant)
-                    else -> mark(R.drawable.circle_check, "Done", colours.secondary)
-                }
-                Text(
-                    card.title, Modifier.weight(1f), fontWeight = FontWeight.Medium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                TurnTime(app, card)
-                mark(R.drawable.maximize_2, null, colours.onSurfaceVariant)
-            }
-            Outcome(card)
-            card.ask?.let { AskBox(app, it, online, Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) }
-            if (card.asking > 0u) {
-                HorizontalDivider(color = colours.outlineVariant)
-                Row(
-                    Modifier.fillMaxWidth().clickable(onClickLabel = "Answer", role = Role.Button) { app.core.showAsk(card.threadId) }
-                        .heightIn(min = 48.dp).padding(horizontal = 14.dp),
-                    Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
-                ) {
-                    Dot()
-                    Text(buildAnnotatedString {
-                        withStyle(SpanStyle(fontWeight = FontWeight.Medium)) { append(card.below) }
-                        withStyle(SpanStyle(colours.onSurfaceVariant)) { append(" needs you") }
-                    }, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Text("Answer", color = colours.primary, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-    }
-}
-
-/** "Turn 2 · 1m 12s", counting on while the turn runs. */
-@Composable
-private fun TurnTime(app: App, card: Card) {
-    val text by produceState(card.`when`, card) {
-        value = card.`when`
-        while (card.status != Status.IDLE) {
-            delay(1000)
-            value = app.core.turnTime(card.threadId)
-        }
-    }
-    if (text.isNotEmpty()) Text(
-        text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-        maxLines = 1,
-    )
-}
-
-/** Under a card's title. A finished reply has three lines, the question it ends with among them. */
-@Composable
-private fun Outcome(card: Card) {
-    if (card.asked.isEmpty() && card.steps.isEmpty() && card.line.isEmpty() && card.question.isEmpty()) return
-    val colours = MaterialTheme.colorScheme
-    val muted = colours.onSurfaceVariant
-    val small = MaterialTheme.typography.bodySmall
-    val body = MaterialTheme.typography.bodyMedium
-    Column(
-        Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (card.asked.isNotEmpty()) Text(
-            "Asked: ${card.asked}", color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        if (card.steps.isNotEmpty()) Text(card.steps, color = muted, style = small)
-        // How many of the three lines the question takes.
-        var asks by remember(card.question) { mutableIntStateOf(if (card.question.isEmpty()) 0 else 1) }
-        // A step or a reason gets one line.
-        val lines = if (card.status == Status.IDLE && !card.failed) 3 - asks else 1
-        if (card.line.isNotEmpty() && lines > 0) Text(
-            card.line, color = if (card.failed) colours.error else colours.onSurface, style = body,
-            maxLines = lines, overflow = TextOverflow.Ellipsis,
-        )
-        if (card.question.isNotEmpty()) {
-            // A question of more than three lines loses its start, never its end.
-            var from by remember(card.question) { mutableIntStateOf(0) }
-            Text(
-                if (from == 0) card.question else "…" + card.question.substring(from),
-                color = colours.onSurface, style = body, maxLines = 3,
-                onTextLayout = {
-                    val next = card.question.indexOf(' ', from + 1)
-                    if (it.hasVisualOverflow && next > 0) from = next + 1
-                    else asks = it.lineCount
-                },
-            )
-        }
-    }
-}
-
 private val ASK = 15.5.sp
 
 /** What an agent asks before it goes on. */
 @Composable
-private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Modifier) {
+fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Modifier) {
     val colours = MaterialTheme.colorScheme
     Surface(
         modifier.fillMaxWidth(), RoundedCornerShape(12.dp), colours.surfaceContainer,

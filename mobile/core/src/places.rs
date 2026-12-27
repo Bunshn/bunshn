@@ -51,7 +51,7 @@ pub enum Lead {
     /// A page that it wrote on.
     Page(i64),
     /// A command that it started.
-    Run { id: u64, command: String },
+    Run { id: u64 },
     /// What it showed. The turn is not known here: "".
     Shown(ShownPlace),
 }
@@ -61,16 +61,20 @@ impl Lead {
         let nowhere = TurnId(String::new());
         match own_tool(name)? {
             "show" => shown_place(name, input, root, Some(&nowhere)).map(Self::Shown),
-            "run_command" => {
-                let input: serde_json::Value = serde_json::from_str(input).ok()?;
-                Some(Self::Run {
-                    id: run_id(output)?,
-                    command: input["command"].as_str().unwrap_or_default().to_owned(),
-                })
-            }
+            "run_command" => Some(Self::Run {
+                id: run_id(output)?,
+            }),
             "scratchpad_write" | "scratchpad_edit" => {
                 scratch_page(name, input, Some(output)).map(|(id, _)| Self::Page(id))
             }
+            _ => None,
+        }
+    }
+
+    /// The command that it started.
+    pub fn started(&self) -> Option<u64> {
+        match self {
+            Self::Run { id } => Some(*id),
             _ => None,
         }
     }
@@ -84,7 +88,7 @@ impl Lead {
 
     fn run(&self) -> Option<u64> {
         match self {
-            Self::Run { id, .. } | Self::Shown(ShownPlace::Run(id)) => Some(*id),
+            Self::Run { id } | Self::Shown(ShownPlace::Run(id)) => Some(*id),
             _ => None,
         }
     }
@@ -99,7 +103,7 @@ fn run_id(output: &str) -> Option<u64> {
 /// As much of what a step returned as its card needs, for the phone's storage.
 pub fn kept_output(name: &str, input: &str, output: &str) -> Option<String> {
     match Lead::new(name, input, output, "")? {
-        Lead::Run { id, .. } => Some(format!("Command {id} ")),
+        Lead::Run { id } => Some(format!("Command {id} ")),
         Lead::Page(id) => Some(format!("{{\"page\":{id}}}")),
         Lead::Shown(_) => None,
     }
@@ -132,15 +136,9 @@ impl State {
             is,
         };
         let plain = CommandIs::Ended;
-        if let Some(run) = lead.run() {
+        if let Lead::Shown(ShownPlace::Run(run)) = lead {
+            let run = *run;
             let spot = Spot::Command { run };
-            let command = match lead {
-                Lead::Run { command, .. } => {
-                    let root = self.place(id).root().to_owned();
-                    crate::runs::title(command, &root)
-                }
-                _ => format!("Command {run}"),
-            };
             return Some(match self.commands.about(id, run, self.place(id).root()) {
                 Ok(c) if on => card(spot, c.title, c.line, c.is),
                 Ok(c) if c.is == CommandIs::Running => {
@@ -148,7 +146,7 @@ impl State {
                 }
                 Ok(c) => card(spot, c.title, c.line, c.is),
                 Err(true) => return None,
-                Err(false) => card(spot, command, "Command".to_owned(), plain),
+                Err(false) => card(spot, format!("Command {run}"), "Command".to_owned(), plain),
             });
         }
         if let Some(id_of) = lead.page() {
@@ -200,7 +198,10 @@ impl State {
         online: bool,
     ) -> Vec<Item> {
         let mut out: Vec<Item> = Vec::new();
-        for lead in leads {
+        let started: Vec<_> = leads.iter().filter_map(|l| l.started()).collect();
+        // One that was started here has a row of its own.
+        let own = |l: &&&Lead| l.run().is_none_or(|run| !started.contains(&run));
+        for lead in leads.iter().filter(own) {
             let spot = |i: &Item| match i {
                 Item::Place { spot, .. } => Some(spot.clone()),
                 _ => None,
@@ -298,14 +299,12 @@ impl Inner {
         let log = self.state.shown_log();
         let any = |its: fn(&Lead) -> bool| log.is_some_and(|log| leads(log).any(its));
         let pages = matches!(shown, Some(ShownPlace::Page(_))) || any(|l| l.page().is_some());
-        let runs = matches!(shown, Some(ShownPlace::Run(_))) || any(|l| l.run().is_some());
         if pages {
             let top = self.state.top(&id);
             self.ask_pad(&top);
         }
-        if runs {
-            self.ask_runs_once(&id);
-        }
+        // The working line counts them.
+        self.ask_runs_once(&id);
         let Some(p) = &self.state.pointed else {
             return;
         };

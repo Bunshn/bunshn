@@ -283,20 +283,6 @@ impl BunshnApp {
         )
     }
 
-    /// "Round 4 · 1m 12s", for the line of the turn that runs.
-    pub(crate) fn goal_round_now(&self) -> Option<String> {
-        let g = self.goal_on_screen();
-        let r = g
-            .filter(|g| g.status == GoalStatus::Working)?
-            .rounds
-            .last()?;
-        Some(format!(
-            "Round {} \u{b7} {}",
-            r.number,
-            time(round_ms(r, now()))
-        ))
-    }
-
     /// The palette: `/goal ` in the message box, before what is typed there.
     pub(crate) fn begin_goal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = View::Chat;

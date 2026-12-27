@@ -12,8 +12,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage,
-    Thread, ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
+    Automation, Event, Goal, LimitStop, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response,
+    ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -136,6 +136,10 @@ struct List {
     threads: Vec<Thread>,
     queued: Vec<QueuedPrompt>,
     automations: Vec<Automation>,
+    #[serde(default)]
+    goals: Vec<Goal>,
+    #[serde(default)]
+    limited: Vec<LimitStop>,
     /// The texts in the message boxes that the computer has too.
     unsent: Vec<Unsent>,
     chats: HashMap<ThreadId, Entry>,
@@ -533,6 +537,12 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     (state.projects, state.threads) = (list.projects, list.threads);
     state.queued = list.queued;
     state.automations = list.automations;
+    for g in list.goals {
+        state.goal_is(&g.thread_id.clone(), Some(g));
+    }
+    for l in list.limited {
+        state.limit_is(&l.thread_id.clone(), Some(l));
+    }
     for u in list.unsent {
         state.unsent_changed(u, true);
     }
@@ -621,6 +631,8 @@ impl Inner {
             threads,
             queued: self.state.queued.clone(),
             automations: self.state.automations.clone(),
+            goals: self.state.goals.values().cloned().collect(),
+            limited: self.state.limits.values().cloned().collect(),
             unsent: texts.filter(theirs).collect(),
             chats: kept.chats.clone(),
             pads: kept.pads.clone(),
@@ -906,6 +918,8 @@ impl Inner {
                 threads: self.state.threads.clone(),
                 queued: self.state.queued.clone(),
                 automations: self.state.automations.clone(),
+                goals: self.state.goals.values().cloned().collect(),
+                limited: self.state.limits.values().cloned().collect(),
                 ..Default::default()
             };
             self.state.take(same);
@@ -936,6 +950,9 @@ impl Inner {
         self.kept.clear(false);
         self.search.forget(&self.computer);
         self.day.forget(&self.computer);
+        if let Some(live) = self.live.get_mut(&self.computer) {
+            live.ends();
+        }
         let was = std::mem::take(&mut self.state);
         let now = &mut self.state;
         (now.store, now.off) = (was.store, was.off);

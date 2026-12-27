@@ -556,6 +556,13 @@ impl Commands {
         }
     }
 
+    /// The commands of `thread`, as far as they are known.
+    pub fn of(&self, thread: &ThreadId) -> &[Run] {
+        let its = self.runs.as_deref();
+        its.filter(|_| self.of.as_ref() == Some(thread))
+            .unwrap_or_default()
+    }
+
     /// A command of `thread`, for its card in the chat; else whether it is known not to be there.
     pub fn about(&self, thread: &ThreadId, run: u64, root: &str) -> Result<Command, bool> {
         let runs = self
