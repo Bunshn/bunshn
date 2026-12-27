@@ -78,6 +78,10 @@ ACP request `x.ai/billing` after `initialize`, no session needed. From Grok Buil
 
 Grok's errors do not say that a limit was reached. After a failed turn Bunshn reads the account the same way, and shows the stop card only if it is full.
 
+## Goals
+
+Grok has a `/goal` with a token budget, no number of rounds, and nothing documented on how it reports to an ACP client. **Not tried**, so Bunshn's own loop is used (`goalcheck.rs`, as for OpenCode). The check is the tool-less call of "One-shot calls" with `--output-format json`: `{text, usage: {input_tokens, cache_creation_input_tokens, output_tokens}, total_cost_usd}` (from Grok's user guide, never run; a missing cost counts as none). The cost of a round is known at its end only.
+
 ## Known open issues
 
 - A deny ends the turn; a typed reply starts the next one (ACP has no field for it).

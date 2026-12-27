@@ -19,6 +19,7 @@ mod folders;
 mod forge;
 mod git;
 mod goal;
+mod goalcheck;
 mod grok;
 mod handoff;
 mod harness;
