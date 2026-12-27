@@ -41,6 +41,16 @@ pub(crate) fn replaces(p: &Replaces, branch: &str) -> String {
     )
 }
 
+/// What the question says of the remote, with the whole name of its branch: it is the same as here.
+fn must_replace(ask: &RebaseAsk) -> String {
+    format!(
+        "Your next push must then replace the {} on {}/{}.",
+        commits(ask.on_remote),
+        ask.remote,
+        ask.branch
+    )
+}
+
 /// What else the question names: an icon, what it is, and what becomes of it.
 fn touched(pr: Option<&PrInfo>) -> Vec<(&'static str, String, String)> {
     let mut rows = Vec::new();
@@ -125,7 +135,7 @@ impl BunshnApp {
             .text_size(px(text::MD))
             .text_color(pal.muted_fg)
             .child(mark("git-merge", pal.muted_fg))
-            .child(div().min_w_0().truncate().child(says))
+            .child(div().min_w_0().child(says))
             .children(waits.map(|p| self.push_button(t, p, cx)))
             .children(r.undo.then(|| self.undo_button(t, cx)))
             .into_any_element()
@@ -211,13 +221,9 @@ impl BunshnApp {
         let app = cx.entity();
         window.open_dialog(cx, move |d, _, cx| {
             let pal = palette(cx);
-            let (gets, there) = match ask.commits {
-                1 => ("gets a new id for its commit.", ask.on_remote),
-                _ => ("", ask.on_remote),
-            };
-            let gets = match gets {
-                "" => format!("gets new ids for its {}.", commits(ask.commits)),
-                one => one.to_owned(),
+            let gets = match ask.commits {
+                1 => "gets a new id for its commit.".to_owned(),
+                n => format!("gets new ids for its {}.", commits(n)),
             };
             let button = |key: &'static str, label: &'static str, method: UpdateMethod| {
                 let (app, thread) = (app.clone(), thread.clone());
@@ -255,11 +261,7 @@ impl BunshnApp {
                                     )
                                     .child(gets),
                             )
-                            .child(format!(
-                                "Your next push must then replace the {} on {}.",
-                                commits(there),
-                                ask.remote
-                            )),
+                            .child(must_replace(&ask)),
                     )
                     .child(what_it_touches(&rows, &pal))
                     .child(
@@ -356,7 +358,7 @@ mod tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
-    use super::{Act, BunshnApp, replaces, touched};
+    use super::{Act, BunshnApp, must_replace, replaces, touched};
     use crate::drawn;
 
     fn rebased(push: Option<(&str, bool)>) -> Rebased {
@@ -402,6 +404,14 @@ mod tests {
             replaces(&push, "mine"),
             "3 commits replace 2 on origin/mine"
         );
+        let ask = RebaseAsk {
+            branch: "mine".into(),
+            remote: "origin".into(),
+            commits: 3,
+            on_remote: 2,
+        };
+        let says = "Your next push must then replace the 2 commits on origin/mine.";
+        assert_eq!(must_replace(&ask), says);
     }
 
     /// The answer to the question goes out as a request of its own, and the push names the commit

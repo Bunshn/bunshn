@@ -182,6 +182,39 @@ pub(crate) fn stashes_of<'a>(all: &'a [Stash], t: &Thread) -> Vec<&'a Stash> {
     all.iter().filter(here).collect()
 }
 
+/// A line of the menu: `what` can be done, where, and its button. Without a `place`, `what` can be
+/// long, as with the name of a branch in it, and takes as many lines as it needs.
+fn sync_row(
+    glyph: &str,
+    what: String,
+    place: String,
+    button: impl IntoElement,
+    pal: &Palette,
+) -> AnyElement {
+    let what = div().font_weight(FontWeight::MEDIUM).child(what);
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(30.))
+        .px(px(8.))
+        .child(mark(glyph, pal.muted_fg));
+    let row = match place.is_empty() {
+        true => row.child(what.flex_1().min_w_0()),
+        false => row.child(what.flex_none()).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::text::SM))
+                .text_color(pal.muted_fg)
+                .child(place),
+        ),
+    };
+    row.child(div().flex_none().child(button))
+        .into_any_element()
+}
+
 impl BunshnApp {
     /// The other threads that a switch in the checkout of `t` moves too.
     fn also_moved(&self, t: &Thread) -> Vec<&Thread> {
@@ -627,30 +660,7 @@ impl BunshnApp {
     ) -> Vec<AnyElement> {
         let remote = l.remote.clone().unwrap_or_default();
         let row = |glyph: &str, what: String, place: String, button: Button| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(30.))
-                .px(px(8.))
-                .child(mark(glyph, pal.muted_fg))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(what),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(place),
-                )
-                .child(button.outline().small())
-                .into_any_element()
+            sync_row(glyph, what, place, button.outline().small(), pal)
         };
         let act = |id: &'static str, label: &'static str, act: Act, cx: &mut Context<Self>| {
             let id_of = t.id.clone();
@@ -1397,13 +1407,15 @@ impl Render for FateView {
 #[cfg(test)]
 mod tests {
     // Not all of it: gpui-kit's glob import has its own `test` attribute.
-    use super::{Act, FateView, Pick, Place, found, new_name, stashes_of};
+    use super::{Act, FateView, Pick, Place, found, new_name, stashes_of, sync_row};
     use crate::drawn::{self, working};
     use bunshn_protocol::{
         BranchInfo, BranchList, DirtyFile, DirtyStatus, InTheWay, ProjectId, Request, Response,
         Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadStatus, Workspace,
     };
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, Styled as _, TestAppContext, div, px,
+    };
 
     fn branch(name: &str, remote: bool) -> BranchInfo {
         BranchInfo {
@@ -1437,6 +1449,32 @@ mod tests {
             files: 2,
             conflicts: Vec::new(),
         }
+    }
+
+    /// The line names the whole branch that a force-push replaces, however long it is.
+    #[gpui_kit::test]
+    fn a_long_line_keeps_its_button_in_the_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&Default::default(), cx);
+        });
+        let cx = cx.add_empty_window();
+        let at = gpui_kit::point(px(0.), px(0.));
+        cx.draw(at, gpui_kit::size(px(320.), px(400.)), |_, cx| {
+            let button = div().debug_selector(|| "go".into()).w(px(90.)).h(px(24.));
+            let what = "3 commits replace 3 on origin/bunshn/a-branch-with-quite-a-long-name";
+            let pal = crate::theme::palette(cx);
+            div().w_full().child(sync_row(
+                "arrow-up",
+                what.into(),
+                String::new(),
+                button,
+                &pal,
+            ))
+        });
+        let go = cx.debug_bounds("go").expect("the button");
+        assert!(go.right() <= px(320.), "{go:?}");
+        assert_eq!(go.size.width, px(90.));
     }
 
     #[core::prelude::v1::test]
