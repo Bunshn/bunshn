@@ -23,7 +23,7 @@ body:
     attributes:
       label: Harness
       multiple: true
-      options: [Claude Code, Codex, OpenCode, Grok Build, Not harness related]
+      options: [Claude Code, Codex, OpenCode, Grok Build, Antigravity, Not harness related]
     validations: { required: true }
   - type: input
     attributes: { label: Harness version, description: "Output of e.g. `claude --version`", placeholder: "Claude Code 3.1.0" }

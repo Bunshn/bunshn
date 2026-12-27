@@ -80,6 +80,7 @@ async fn run() -> Result<()> {
         opencode_acp: std::env::var("BUNSHN_OPENCODE_TRANSPORT").is_ok_and(|t| t == "acp"),
         codex_bin: None,
         grok_bin: None,
+        antigravity_bin: None,
         forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: None,

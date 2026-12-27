@@ -1,6 +1,6 @@
 //! Settings > Projects, and the order of the projects.
 
-use bunshn_protocol::{Project, ProjectId, Request};
+use bunshn_protocol::{Project, ProjectId, Request, UpdateMethod};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -255,6 +255,16 @@ impl BunshnApp {
             app.fire(Request::SetProjectSingleThread { project_id, on }, cx);
         });
         let id = p.id.clone();
+        let update = RadioGroup::horizontal("update-method")
+            .child(Radio::new("update-merge").label("Merge"))
+            .child(Radio::new("update-rebase").label("Rebase"))
+            .selected_index(Some((p.update_method == UpdateMethod::Rebase) as usize))
+            .on_click(cx.listener(move |app, ix: &usize, _, cx| {
+                let (project_id, method) =
+                    (id.clone(), [UpdateMethod::Merge, UpdateMethod::Rebase][*ix]);
+                app.fire(Request::SetUpdateMethod { project_id, method }, cx);
+            }));
+        let id = p.id.clone();
         let new_key = hint(Cmd::NewThread, cx).map(|k| format!("{k} in this project"));
         let opens = RadioGroup::horizontal("new-opens")
             .child(Radio::new("opens-default").label("Default thread"))
@@ -333,6 +343,14 @@ impl BunshnApp {
                     opens,
                 ))
             })
+            .child(row(
+                pal,
+                "Update from the base with",
+                Some(
+                    "Merge adds a merge commit. Rebase makes the branch's commits again on top, with new ids",
+                ),
+                update,
+            ))
             .child(row(
                 pal,
                 "Show requests in the threads above",

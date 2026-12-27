@@ -233,10 +233,12 @@ sub-threads in any project. It cannot be archived or deleted.
   waits for it; until then it is only in the app. Files are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
-- **Goals** (Claude Code, Codex): `/goal` and what must be true at the end, such as
+- **Goals**: `/goal` and what must be true at the end, such as
   `/goal all tests pass`. The agent works round after round until a check of its harness says it
-  is so. The strip above the message box shows the round, the time and the cost. It stops at 25
-  rounds or $10, for Codex and wherever Claude's work has no price at 10 million tokens, and asks whether to go on; the numbers for new
+  is so. OpenCode and Grok have no such check, so Bunshn asks the thread's model after each round
+  whether the agent's last message shows it; that one small call counts towards the cap. Grok says
+  what a round cost only at its end, so there one long round can go over the cap. The strip above the message box shows the round, the time and the cost. It stops at 25
+  rounds or $10, for Codex and wherever the work has no price at 10 million tokens, and asks whether to go on; the numbers for new
   goals are in Settings > General. On a subscription the cost is what the tokens would cost, not a
   bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
   strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
@@ -374,7 +376,27 @@ of the project. A thread shares its scratchpad with all its sub-threads.
   tab open, or closed the panel in this thread, you see a dot instead.
 
 The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
-file.
+file, or press **Save as note** for a short one.
+
+### Memory
+
+Agents save short notes about what they learn, and every later agent in the project starts with
+their titles, whichever harness it is. Claude's own memory is off meanwhile, because no other agent
+could read it.
+
+- **Each note is a card in the chat**, with **Edit** and **Undo**.
+- **Some wait for you:** a note from a thread that has read pages from the web, or that may use only
+  some tools, a note about you, and a change to a note that you wrote, edited or pinned. No agent
+  uses it until you press **Keep**. Notes from Grok always wait, because Grok can search the web
+  without saying so.
+- **Settings > Memory** has the notes of each project and those about you. **To check** is what waits
+  for you, and notes whose file is gone. **Agents start with these** shows what that costs each
+  session. Open a note to read and keep it. The rest agents find by searching: notes that nobody has used for 90 days, or that there
+  is no room for.
+- **Click a note** to edit it, see who wrote it and in which thread, pin it, bring back an earlier
+  text, or delete it. A deleted note can be restored for 30 days.
+- **Make it steering** moves a note into the project's steering, which goes with every prompt.
+- **Switch it off** at the top of the page, for everything or for one project. The notes stay.
 
 ### Shared tools
 
@@ -538,9 +560,10 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 
 ## Notifications and tray
 
-- **Close button** (Windows): hides Bunshn to the tray. The server and its agents keep running.
+- **Close button** (Windows, Linux): hides Bunshn to the tray. The server and its agents keep
+  running. On a Linux desktop without a tray (plain GNOME), and on Wayland, it minimises the window.
   Turn off Settings > Notifications > Keep running in the tray to make it quit instead.
-- **Tray menu** (Windows): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
   finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
   you only when they need you. Click a notification to open its thread; for a request, the top
@@ -645,6 +668,6 @@ build on macOS, but these features are Windows-only today:
 |---|---|
 | Dictation (microphone capture) | not available |
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
-| Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
+| Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
 | Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

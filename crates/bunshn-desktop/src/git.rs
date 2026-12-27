@@ -26,7 +26,6 @@ use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
 
 pub use bunshn_client::choices::{LOCAL, NEW_WORKTREE};
-pub const WORKTREE: &str = "Worktree";
 
 /// The composer's workspace choice for the thread about to start.
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
@@ -122,6 +121,8 @@ pub enum GitCmd {
     NewWorktree,
     RemoveWorktree,
     MergeIntoParent,
+    /// To a worktree, or back.
+    Move,
 }
 
 /// Send `req` from a dialog view; `done` runs on that view with the reply.
@@ -151,11 +152,11 @@ pub(crate) fn wait_for_reply<V: 'static>(
     })
 }
 
-fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::success(text), cx);
 }
 
-fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::error(text), cx);
 }
 
@@ -291,7 +292,7 @@ impl BunshnApp {
     pub(crate) fn ws_label(&self) -> &'static str {
         let own = match self.selected_thread().map(|t| &t.workspace) {
             _ if self.new_worktree() => return NEW_WORKTREE,
-            Some(Workspace::Worktree { .. }) => return WORKTREE,
+            Some(Workspace::Worktree { .. }) => return crate::moving::OWN,
             Some(w) => matches!(w, Workspace::Folder { .. }),
             // "No project" is not among those that `project` finds.
             None => self.cview().is_some_and(|v| {
@@ -365,7 +366,10 @@ impl BunshnApp {
             Request::MergeIntoParent { thread_id },
             window,
             cx,
-            move |_, reply, window, cx| match reply {
+            move |app, reply, window, cx| match reply {
+                // The card in its chat says it, and goes on from there.
+                Some(Ok(Response::Merge(MergeOutcome::Conflicts(_))))
+                    if app.selected.as_ref() == Some(&id) && app.merge_on_screen().is_some() => {}
                 Some(Ok(Response::Merge(outcome))) => {
                     let app = cx.entity().downgrade();
                     window.push_notification(merge_note(outcome, app, id), cx);
@@ -392,15 +396,14 @@ impl BunshnApp {
                 if self.can_new_worktree() {
                     self.set_new_worktree(true, window, cx);
                     self.input.update(cx, |i, cx| i.focus(window, cx));
+                } else if self.can_move() && thread.workspace == Workspace::Main {
+                    self.open_move(thread.id, window, cx);
                 } else {
-                    notify_err(
-                        window,
-                        cx,
-                        "A worktree can only be created before the first message.",
-                    );
+                    notify_err(window, cx, "This thread cannot move to a worktree now.");
                 }
             }
             GitCmd::MergeIntoParent => self.merge_into_parent(thread.id, window, cx),
+            GitCmd::Move => self.open_move(thread.id, window, cx),
             GitCmd::RemoveWorktree => {
                 if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);
@@ -475,6 +478,9 @@ impl BunshnApp {
                 if st.dirty_files.len() == 1 { "" } else { "s" }
             )))
             .separator();
+        let force = thread
+            .as_ref()
+            .and_then(|t| Some((t.id.clone(), a.replacing(t)?.expect.clone())));
         let can_push = st.remote_url.is_some()
             && st.branch.is_some()
             && (st.ahead > 0 || st.upstream.is_none());
@@ -485,12 +491,21 @@ impl BunshnApp {
                     .disabled(st.dirty_files.is_empty())
                     .on_click(go(GitCmd::Commit)),
             )
-            .item(
-                PopupMenuItem::new("Push")
+            .item(match force {
+                Some((id, expect)) => PopupMenuItem::new("Force-push")
+                    .icon(icon("upload"))
+                    .on_click({
+                        let app = app.clone();
+                        move |_, window, cx| {
+                            let (id, expect) = (id.clone(), expect.clone());
+                            app.update(cx, |a, cx| a.force_push(id, expect, window, cx))
+                        }
+                    }),
+                None => PopupMenuItem::new("Push")
                     .icon(icon("upload"))
                     .disabled(!can_push)
                     .on_click(go(GitCmd::Push)),
-            )
+            })
             .item(
                 PopupMenuItem::new("Create pull request…")
                     .icon(icon("git-pull-request-create"))
@@ -515,7 +530,12 @@ impl BunshnApp {
         menu
     }
 
-    fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_commit(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
             Self::show_commit(view, window, cx);
         }
@@ -530,7 +550,21 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
-            view.update(cx, |v, _| v.then = Some(act));
+            view.update(cx, |v, _| v.then = Some(Then::Act(act)));
+            Self::show_commit(view, window, cx);
+        }
+    }
+
+    /// The commit dialog for the checkout of `local`, and then the question about moving `moves`.
+    pub(crate) fn commit_then_move(
+        &mut self,
+        local: ThreadId,
+        moves: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(local, window, cx) {
+            view.update(cx, |v, _| v.then = Some(Then::Move(moves)));
             Self::show_commit(view, window, cx);
         }
     }
@@ -713,7 +747,13 @@ pub(crate) struct CommitView {
     busy: bool,
     error: Option<String>,
     /// What the changed files were in the way of.
-    then: Option<Act>,
+    then: Option<Then>,
+}
+
+enum Then {
+    Act(Act),
+    /// Ask about moving this thread again.
+    Move(ThreadId),
 }
 
 impl CommitView {
@@ -746,10 +786,11 @@ impl CommitView {
     /// The commit is in: close, and go on with what it was for.
     fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.close_dialog(cx);
-        if let Some(act) = self.then.take() {
+        if let Some(then) = self.then.take() {
             let id = self.thread_id.clone();
-            let go = |a: &mut BunshnApp, cx: &mut Context<BunshnApp>| {
-                a.sync_branch(id, act, false, window, cx)
+            let go = |a: &mut BunshnApp, cx: &mut Context<BunshnApp>| match then {
+                Then::Act(act) => a.sync_branch(id, act, false, window, cx),
+                Then::Move(moves) => a.open_move(moves, window, cx),
             };
             self.app.update(cx, go).ok();
         }

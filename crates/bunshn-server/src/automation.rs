@@ -285,6 +285,10 @@ impl Core {
         {
             lock(&self.store).carry_auto(&t.id, &target)?;
         }
+        // The prompt is that of the agent that made it, and can have a reply of `from`.
+        for by in a.created_by.iter().chain(from.map(|t| &t.id)) {
+            lock(&self.store).pass_web(by, &target)?;
+        }
         self.deliver(&target, prompt).await.map(|_| ())
     }
 
@@ -359,7 +363,8 @@ impl Core {
     }
 
     /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
-    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
+    /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next. In
+    /// Bunshn's own goal loop it goes along with the next round.
     /// `user`: they wrote it themselves.
     pub(crate) async fn steer(
         &self,
@@ -384,15 +389,16 @@ impl Core {
                 return lock(&self.store).steered(thread, &text);
             }
         }
-        let idle = {
+        let (idle, heard) = {
             let mut st = lock(&self.store);
             st.queue_first(thread, &text, user)?;
             // A turn that ended before the insert left the queue to us.
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+            let idle = st.ctx(thread)?.thread.status == ThreadStatus::Idle;
+            (idle, !idle && !command && st.goal_hears(thread)?)
         };
         if idle {
             self.send_queued(thread).await;
-        } else if working && !command && !ctx.thread.provider.steers() {
+        } else if working && !command && !heard && !ctx.thread.provider.steers() {
             self.stop_turn(thread).await?;
         }
         self.claude.make_way(thread);

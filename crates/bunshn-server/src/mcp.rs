@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -29,16 +30,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
-    limits::{BUILT_IN, ChildSetup, permits, upward},
+    limits::{BUILT_IN, ChildSetup, Limits, may_switch, permits, upward},
     store::{Store, lock},
 };
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
-/// Tools that no harness asks the user about: they only read, write on the scratchpad, show
-/// something or end the thread's own commands. Before `run_command` runs one, an MCP server is
-/// changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 29] = [
+/// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
+/// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
+/// is changed or a project is removed, the server asks.
+pub const FREE_TOOLS: [&str; 32] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -68,11 +69,14 @@ pub const FREE_TOOLS: [&str; 29] = [
     "set_mcp_server",
     "remove_mcp_server",
     "remove_project",
+    "memory_read",
+    "memory_write",
+    "memory_delete",
 ];
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
-const SIDE_TOOLS: [&str; 20] = [
+const SIDE_TOOLS: [&str; 23] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -93,11 +97,25 @@ const SIDE_TOOLS: [&str; 20] = [
     "scratchpad_read",
     "show",
     "list_mcp_servers",
+    // Its notes belong to the project, as any thread's.
+    "memory_read",
+    "memory_write",
+    "memory_delete",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
     // About a shared tool (`server__tool`) the server asks too.
     FREE_TOOLS.contains(&tool) || tool.contains("__")
+}
+
+/// The tool of Bunshn's that a harness's call `name` is. Where a harness joins server and tool with
+/// one `_`, `mcp_bunshn_x_a__b` can also be the tool `a__b` of another server named `bunshn_x`: it
+/// is Bunshn's only if the server it names is one of `shared`, those whose tools come with Bunshn's.
+pub fn own_call<'a>(name: &'a str, shared: &[String]) -> Option<&'a str> {
+    bunshn_client::words::own_tool(name).filter(|tool| {
+        tool.split_once("__")
+            .is_none_or(|(server, _)| shared.iter().any(|s| s == server))
+    })
 }
 
 const WAIT_DEFAULT: u64 = 50;
@@ -367,7 +385,13 @@ pub(crate) async fn handle(
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
-            tools.retain(|t| may_use(&line, t["name"].as_str().unwrap_or_default()));
+            let notes = line
+                .first()
+                .is_some_and(|t| crate::notes::has_memory(&lock(&core.store), t));
+            tools.retain(|t| {
+                let name = t["name"].as_str().unwrap_or_default();
+                may_use(&line, name) && (notes || !name.starts_with("memory_"))
+            });
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
@@ -378,6 +402,11 @@ pub(crate) async fn handle(
             let out = if !may_use(&line, &name) {
                 Err(format!("this thread was started without {name}"))
             } else if shared && access != AgentAccess::Off {
+                if name.contains("__")
+                    && let Err(e) = lock(&core.store).mark_web(&caller)
+                {
+                    return Err(e);
+                }
                 match core
                     .shared
                     .call(&caller, id.to_string(), &name, &args)
@@ -531,6 +560,12 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         ""
     };
     let mut text = format!("{INSTRUCTIONS}{more}");
+    let notes = ctx
+        .as_ref()
+        .filter(|c| crate::notes::has_memory(&store, &c.thread));
+    if notes.is_some() {
+        text += crate::notes::INSTRUCTIONS;
+    }
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";
         text += &folders.join(", ");
@@ -582,7 +617,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     let readable = json!({"type": "string", "description": "Thread id. Default: your own thread."});
     let project_settings = json!({
         "one_main_thread": {"type": "boolean", "description": "Keep a single pinned main thread, whose agent starts a sub-thread for each piece of work."},
-        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Harness of the project's main thread. Another one starts a new session there."},
+        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Harness of the project's main thread. Another one starts a new session there. Antigravity edits files without asking in default mode, so for a main thread in that mode it needs accept_edits or more of you."},
         "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
         "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
         "steering": {"type": "string", "description": "The user's standing instructions, given to every thread of the project before each prompt that is not a slash command. Replaces the old text; \"\" removes it. Set it only when the user asks."},
@@ -653,13 +688,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
-                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
+                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
-                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks, accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
+                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks (but Antigravity edits files without asking, so it needs accept_edits or more of you), accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
                 "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. At most yours. Default: tree."},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok cannot be limited. Default: yours."},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok and Antigravity cannot be limited. Default: yours."},
             }, "required": ["prompt"]},
         }),
         json!({
@@ -739,7 +774,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "when_needs_approval": {"type": "string", "description": "Thread id: fire when it waits for the user's approval."},
                 "include_children": {"type": "boolean", "description": "Also fire for threads below the source."},
                 "only": {"type": "string", "enum": ["success", "failure"], "description": "With when_thread_ends: only turns that succeeded or failed."},
-                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run) or a thread id."},
+                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run, with the harness and permission mode of the project's main thread) or a thread id. Neither of those two may have a wider permission mode, access or tools than you: then ask the user to create the automation."},
             }, "required": ["name", "prompt"]},
         }),
         json!({
@@ -758,6 +793,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(code_tools());
     out.extend(panel_tools());
     out.extend(server_tools());
+    out.extend(crate::notes::tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -1221,7 +1257,7 @@ async fn call_run(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
 }
 
 /// A number among the arguments. Some models write it as text.
-fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
+pub(crate) fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
     match &args[key] {
         Value::Null => Ok(None),
         v => (v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
@@ -1232,7 +1268,7 @@ fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
 
 /// A file as the workspace's root sees it. Agents name files in full too, with the root as they
 /// were started in it or as the system calls it. One that is `gone` need not be there.
-fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
+pub(crate) fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
     let why = |e: anyhow::Error| format!("{e:#}");
     let root = crate::files::resolve(cwd, "").map_err(why)?;
     let rel = crate::lsp::rel_of(&root, Path::new(&crate::lsp::rel_of(cwd, Path::new(file))));
@@ -1312,8 +1348,14 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
         Some(t) if t == caller => "you".to_owned(),
         Some(t) => format!("thread {}", t.0),
     };
+    // What the web said on a page, whoever gets text of it has too.
+    let got = |page: i64| match st.scratch_web(page) {
+        true => st.mark_web(caller).map_err(|e| e.message),
+        false => Ok(()),
+    };
     let (text, base) = match (name, page) {
         ("scratchpad_read", Some(p)) => {
+            got(p.id)?;
             let head = format!(
                 "Page {}, version {}, last changed by {}:",
                 p.id,
@@ -1323,6 +1365,7 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
             return Ok(Value::String(format!("{head}\n\n{}", p.text)));
         }
         ("scratchpad_read", None) => {
+            pages.iter().try_for_each(|p| got(p.id))?;
             let list = pages.iter().map(|p| {
                 json!({"page": p.id, "title": page_title(&p.text), "chars": p.text.chars().count(), "version": p.version, "last_changed_by": by(p)})
             });
@@ -1362,12 +1405,13 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
     let id = page.map(|p| p.id);
     let now = st.set_scratch(caller, id, &text, base, None);
     let now = now.map_err(|e| e.message)?;
+    got(now.id)?;
     Ok(json!({"page": now.id, "title": page_title(&now.text), "version": now.version}))
 }
 
 type ToolResult = Result<Value, String>;
 
-fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -1502,6 +1546,35 @@ impl Scope {
         }
     }
 
+    /// Refuse an automation of the caller whose prompts would go where more is done without the user
+    /// than in its own thread. Only the user makes such a one.
+    fn may_automate(&self, st: &Store, a: &Automation) -> Result<(), String> {
+        let own = Limits::of(&self.me, self.access);
+        let (who, more) = match &a.target {
+            AutomationTarget::Thread(id) if *id != self.me.id => {
+                let t = self.get(&id.0)?;
+                ("that thread has", Limits::of(t, st.access(t)).beyond(&own))
+            }
+            AutomationTarget::NewThread => {
+                let (provider, _, mode) = st.top_setup(&a.project_id).map_err(|e| e.message)?;
+                let new = Limits {
+                    provider,
+                    mode,
+                    access: AgentAccess::default_for(false),
+                    tools: None,
+                };
+                ("a new thread would have", new.beyond(&own))
+            }
+            // Itself, or children, which start with what it has then.
+            AutomationTarget::Thread(_) | AutomationTarget::NewChild(_) => return Ok(()),
+        };
+        more.map_or(Ok(()), |more| {
+            Err(format!(
+                "{who} {more} than you: ask the user to create this automation"
+            ))
+        })
+    }
+
     /// The caller may prompt, interrupt or wait on `id` (never itself).
     pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
@@ -1599,6 +1672,7 @@ fn harness_str(p: Provider) -> &'static str {
         Provider::OpenCode => "opencode",
         Provider::Codex => "codex",
         Provider::Grok => "grok",
+        Provider::Antigravity => "antigravity",
     }
 }
 
@@ -1617,6 +1691,14 @@ pub(crate) fn clip_message(m: &Message, max: usize) -> String {
     }
 }
 
+/// The agent of `me` gets `text` of another thread: if web text can be in that, it has it now.
+fn keep_web(store: &Store, me: &ThreadId, text: &str) -> Result<(), String> {
+    if text.contains("used the web: yes") {
+        store.mark_web(me).map_err(|e| e.message)?;
+    }
+    Ok(())
+}
+
 async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
     let scope = Scope::load(core, caller)?;
     if scope.access == AgentAccess::Off {
@@ -1630,6 +1712,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name.starts_with("scratchpad_") {
         return call_scratch(core, caller, name, args);
+    }
+    if name.starts_with("memory_") {
+        let (store, me) = (core.store.clone(), caller.clone());
+        let (name, args) = (name.to_owned(), args.clone());
+        let done = move || crate::notes::call(&store, &me, &name, &args);
+        let done = tokio::task::spawn_blocking(done).await;
+        return done.map_err(|e| e.to_string())?;
     }
     if name == "show" {
         return call_show(core, caller, args);
@@ -1651,7 +1740,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "read_thread" | "search_threads" | "read_changes" | "get_attachment" => {
             let (store, name, args) = (core.store.clone(), name.to_owned(), args.clone());
-            let look = move || crate::lookup::call(&store, &scope, &name, &args);
+            let look = move || {
+                let found = crate::lookup::call(&store, &scope, &name, &args)?;
+                keep_web(&lock(&store), &scope.me.id, &found)?;
+                Ok::<_, String>(found)
+            };
             let found = tokio::task::spawn_blocking(look).await;
             found.map_err(|e| e.to_string())?.map(Value::String)
         }
@@ -1687,9 +1780,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.message)?;
-            lock(&core.store)
-                .owe_reply(caller, &child.id)
-                .map_err(|e| e.message)?;
+            {
+                let st = lock(&core.store);
+                st.owe_reply(caller, &child.id).map_err(|e| e.message)?;
+                st.pass_web(caller, &child.id).map_err(|e| e.message)?;
+            }
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
@@ -1717,7 +1812,23 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 return Err("managing projects needs All access".into());
             }
             let settings = ProjectSettings::from(args)?;
+            // It goes with every prompt of the project, and no agent sees where it came from.
+            if settings.steering.is_some()
+                && crate::lookup::used_web(&lock(&core.store), &scope.threads, &scope.me)
+            {
+                return Err(
+                    "nothing was changed: this thread has text from the web, so it may \
+                            not write a project's steering. Tell the user what you suggest; they \
+                            can set it in the project's settings"
+                        .into(),
+                );
+            }
             let id = if name == "add_project" {
+                // Refused before anything is added. A new main thread is a Claude in Default.
+                if let Some(to) = settings.provider {
+                    let was = (Provider::ClaudeCode, PermissionMode::Default);
+                    may_switch(&scope.me, was, to)?;
+                }
                 match (args["path"].as_str(), args["name"].as_str()) {
                     (Some(path), None) => add_project(core, path).await?,
                     (None, Some(name)) => {
@@ -1729,7 +1840,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             } else {
                 find_project(core, arg_str(args, "project")?)?
             };
-            settings.apply(core, &id).await?;
+            settings.apply(core, &scope.me, &id).await?;
             let st = lock(&core.store);
             let threads = st.threads().map_err(|e| e.message)?;
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1790,9 +1901,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
-            lock(&core.store)
-                .owe_reply(caller, &t)
-                .map_err(|e| e.message)?;
+            {
+                let st = lock(&core.store);
+                st.owe_reply(caller, &t).map_err(|e| e.message)?;
+                st.pass_web(caller, &t).map_err(|e| e.message)?;
+            }
             let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
             let mut out =
                 json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
@@ -1847,16 +1960,21 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "create_automation" => {
             let a = automation_from(&scope, args)?;
+            scope.may_automate(&lock(&core.store), &a)?;
             let a = core.save_automation(a).await.map_err(|e| e.message)?;
             Ok(automation_json(&a, &scope.me.id))
         }
         "list_automations" => {
-            let all = lock(&core.store).automations().map_err(|e| e.message)?;
-            let list: Vec<Value> = all
-                .iter()
-                .filter(|a| scope.manages(a))
-                .map(|a| automation_json(a, &scope.me.id))
-                .collect();
+            let st = lock(&core.store);
+            let mut all = st.automations().map_err(|e| e.message)?;
+            all.retain(|a| scope.manages(a));
+            // What an agent has from the web can be in the prompt that it wrote.
+            let me = &scope.me.id;
+            let by: HashSet<_> = all.iter().filter_map(|a| a.created_by.as_ref()).collect();
+            for by in by.into_iter().filter(|by| *by != me) {
+                st.pass_web(by, me).map_err(|e| e.message)?;
+            }
+            let list: Vec<Value> = all.iter().map(|a| automation_json(a, me)).collect();
             Ok(json!({"automations": list}))
         }
         "delete_automation" => {
@@ -1881,6 +1999,7 @@ fn arg_harness(args: &Value) -> Result<Option<Provider>, String> {
         Some("opencode") => Provider::OpenCode,
         Some("codex") => Provider::Codex,
         Some("grok") => Provider::Grok,
+        Some("antigravity") => Provider::Antigravity,
         Some(o) => return Err(format!("unknown harness {o}")),
     }))
 }
@@ -1924,7 +2043,7 @@ impl ProjectSettings {
         })
     }
 
-    async fn apply(self, core: &Core, id: &ProjectId) -> Result<(), String> {
+    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
         let main = {
             let st = lock(&core.store);
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1937,6 +2056,7 @@ impl ProjectSettings {
         // First: only this one is refused while the main thread works, and then nothing changes.
         if self.provider.is_some() || self.model.is_some() {
             let provider = self.provider.unwrap_or(main.provider);
+            may_switch(me, (main.provider, main.permission_mode), provider)?;
             // A model belongs to its harness.
             let kept = main.model.filter(|_| provider == main.provider);
             steps.push(Request::SetThreadProvider {
@@ -2078,11 +2198,15 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
                 core.auto.collect(by, thread, turn);
             }
+            let reply = reply.map(|m| crate::lookup::reply(&core.store, thread, m));
+            if let Some(text) = &reply {
+                keep_web(&lock(&core.store), caller, text)?;
+            }
             return Ok(json!({
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
-                "last_reply": reply.map(|m| crate::lookup::reply(&core.store, thread, m)),
+                "last_reply": reply,
             }));
         }
         // Wake on anything about the thread, or re-check every few seconds.
@@ -2242,9 +2366,6 @@ fn automation_from(scope: &Scope, args: &Value) -> Result<Automation, String> {
             if matches!(scope.access, AgentAccess::Tree) {
                 return Err("new_thread needs Project or All access".into());
             }
-            if scope.me.tools.is_some() {
-                return Err("new_thread would not have the limits of this thread".into());
-            }
             AutomationTarget::NewThread
         }
         id => AutomationTarget::Thread(scope.reach(id)?.id.clone()),
@@ -2295,6 +2416,21 @@ mod side_tests {
         "remove_mcp_server",
         "remove_project",
     ];
+
+    #[test]
+    fn a_tool_of_another_server_is_not_bunshns() {
+        let shared = ["web".to_owned()];
+        let free = |name: &str| own_call(name, &shared).is_some_and(is_free_tool);
+        for prefix in ["mcp_bunshn_", "bunshn_", "bunshn__", "mcp__bunshn__"] {
+            assert!(free(&format!("{prefix}list_threads")), "{prefix}");
+            assert!(free(&format!("{prefix}web__add")), "{prefix}");
+            assert!(!free(&format!("{prefix}spawn_thread")), "{prefix}");
+            // The tool `a__b` of a server named `bunshn_x`.
+            assert!(!free(&format!("{prefix}x_a__b")), "{prefix}");
+            assert!(!free(&format!("{prefix}x_web__add")), "{prefix}");
+        }
+        assert!(!free("mcp_other_list_threads"));
+    }
 
     #[test]
     fn every_free_tool_is_decided_on_for_side_chats() {

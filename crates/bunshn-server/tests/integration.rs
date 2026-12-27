@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ClientInfo, ClientMsg,
-    DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus,
-    ForgeKind, Handoff, HandoffReason, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT,
-    MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
-    ProjectId, Provider, Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace,
-    Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup,
-    ThreadStatus, Unsent, Workspace, Written,
+    ConflictFile, ConflictPart, DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
+    FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, Keep, LimitState, LimitStop,
+    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
+    Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate,
+    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -27,6 +28,7 @@ fn config(data_dir: &Path) -> Config {
         opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
+        antigravity_bin: None,
         forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
@@ -41,7 +43,7 @@ fn config(data_dir: &Path) -> Config {
     }
 }
 
-/// Fake OpenCode (over ACP), Codex and Grok; `claude_bin` as given.
+/// Fake OpenCode (over ACP), Codex, Grok and Antigravity; `claude_bin` as given.
 fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
     Config {
         claude_bin,
@@ -49,6 +51,7 @@ fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
         opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        antigravity_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         ..config(data_dir)
     }
 }
@@ -636,6 +639,7 @@ impl Rig {
                 steering: String::new(),
                 actions: Vec::new(),
                 setup: Default::default(),
+                update_method: Default::default(),
                 folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
@@ -1029,6 +1033,32 @@ async fn tool_call_turn() {
     assert_eq!(tl.tool_calls[0].output_excerpt.as_deref(), Some("hi"));
     let last_user = tl.messages.iter().rfind(|m| m.role == Role::User).unwrap();
     assert!(tl.tool_calls[0].after_message_id >= last_user.id);
+    server.shutdown().await;
+}
+
+/// A tool of a server named `bunshn__x` reads like one that Bunshn shares, but nobody else asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_asks_about_a_tool_that_only_looks_like_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let asked = |rig: &Rig| rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+    rig.prompt("[asks mcp__bunshn__list_threads]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(asked(&rig), 0);
+    rig.prompt("[asks mcp__bunshn__x__y]").await;
+    let req = rig
+        .wait_event(|e| {
+            matches!(
+                e,
+                Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+            )
+        })
+        .await;
+    assert_eq!(asked(&rig), 1, "{req:?}");
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_idle_after_turn().await;
     server.shutdown().await;
 }
 
@@ -2888,6 +2918,7 @@ async fn opencode_failures_complete_the_turn() {
         opencode_bin: Some(dir.join("no-such-opencode")),
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-antigravity")),
         ..config(&data)
     })
     .await
@@ -4055,6 +4086,454 @@ async fn real_codex_smoke() {
 #[ignore]
 async fn real_grok_smoke() {
     real_provider_smoke(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+// ---- Antigravity through the generic ACP adapter, against fake-acp (tests/fixtures/antigravity) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_turns_approvals_steer_and_mcp() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // Antigravity's ACP `mode` option lists permission modes, not agents.
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Agents")
+    };
+    assert!(agents.is_empty() && current.is_none());
+
+    // Live models come from the session's `model` config option.
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Models")
+    };
+    assert!(models.iter().any(|m| m.id == "gemini-4-neon"));
+    assert_eq!(current.as_deref(), Some("gemini-4-hydrogen"));
+
+    // Text turn: synthesised message id, token usage and context window from `usage_update`.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (12940, 30));
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(11970), Some(1_048_576))
+    );
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, "PONG");
+    let log = rig.acp_log();
+    assert!(log.contains("args: acp --stdio"), "{log}");
+    assert!(log.contains(r#"set "model"="gemini-4-hydrogen""#), "{log}");
+
+    // Shell command approval (allowed once), with output from `rawOutput.output`.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
+            if tool_name == "run_command" && input_summary == "echo bunshn"),
+        "{req:?}"
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"allow""#));
+
+    // Denied command: `rawOutput` string reaches `ToolCallFinished`, and the reply queues next.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("skip it"))
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"deny""#));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ToolCallFinished { ok: false, output_excerpt, .. }
+            if output_excerpt.contains("user denied permission")
+    )));
+    rig.wait_reply_turn("skip it").await;
+
+    // Read-only Bunshn MCP tool (`mcp_bunshn_list_threads`) is auto-approved without prompting.
+    rig.prompt("[tool]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    // Mid-turn steering sends a concurrent `session/prompt` and finishes cleanly with its reply.
+    rig.prompt("[steer]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    let r = rig
+        .call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "include STEERED_OK".into(),
+            files: Vec::new(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.contains("steered: include STEERED_OK"))
+    );
+    assert!(rig.acp_log().contains("steer: include STEERED_OK"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_bypass_cancel_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gemini-4-hydrogen".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.call(Request::SetThreadEffort {
+        thread_id: rig.thread.clone(),
+        effort: Some(Effort::Low),
+    })
+    .await;
+
+    // Cancel a running command: `tool_call` already started it as `in_progress`.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = rig.acp_log();
+    assert!(
+        log.contains("args: acp --stdio --dangerously-skip-permissions"),
+        "{log}"
+    );
+    assert!(log.contains(r#"set "thought_level"="low""#), "{log}");
+    assert!(log.contains("session/cancel"), "{log}");
+
+    // `/compact` succeeds and emits the compacted note.
+    rig.prompt("/compact").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::MessageAppended { role: Role::System, text, .. } if text == bunshn_protocol::COMPACTED
+    )));
+
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server: session loads and replayed history is not recorded as new events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains("load ses_fake"));
+    assert_eq!(assistant_texts(&rig).len(), 1);
+    server.shutdown().await;
+}
+
+/// Default, AcceptEdits, Plan, Auto and Bypass modes: checks the ACP `mode` option set on the
+/// session, verifies `--dangerously-skip-permissions` appears only in Bypass and disappears on
+/// leaving Bypass, and confirms Auto inspects only the agent's own command field (`CommandLine`
+/// for Antigravity, `command` for Grok).
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_modes_bypass_and_auto_command_field() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    let set_mode = |rig: &Rig, permission_mode: PermissionMode| Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gemini-4-hydrogen".into()),
+        permission_mode,
+    };
+    let last_args = |rig: &Rig| -> String {
+        rig.acp_log()
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("args: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // When `agy` starts in `auto` (its default on sandboxed personal accounts), Bunshn's Default
+    // mode still explicitly switches the session to `mode="default"`, without the bypass flag.
+    std::fs::write(dir.join("start-in-auto"), "").unwrap();
+    for (mode, expected) in [
+        (PermissionMode::Default, r#"set "mode"="default""#),
+        (PermissionMode::AcceptEdits, r#"set "mode"="accept-edits""#),
+        (PermissionMode::Plan, r#"set "mode"="plan""#),
+    ] {
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        rig.prompt("[text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let args = last_args(&rig);
+        assert!(
+            !args.contains("--dangerously-skip-permissions"),
+            "{mode:?}: {args}"
+        );
+        assert!(
+            rig.acp_log().contains(expected),
+            "{mode:?}: {}",
+            rig.acp_log()
+        );
+    }
+
+    // A session that stays in `auto` runs nothing while the thread shows Default or Plan: neither
+    // when the mode is refused nor when it is not offered.
+    for (flag, mode) in [
+        ("refuse-mode", PermissionMode::Default),
+        ("refuse-mode", PermissionMode::AcceptEdits),
+        ("refuse-mode", PermissionMode::Plan),
+        ("no-default-mode", PermissionMode::Default),
+    ] {
+        std::fs::write(dir.join(flag), "").unwrap();
+        std::fs::write(dir.join("fake-forget"), "").unwrap();
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        let before = rig.acp_log().matches("prompt: ").count();
+        rig.prompt("[text]").await;
+        let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+        let why = why.unwrap_or_default();
+        assert!(
+            !ok && why.contains("permission mode"),
+            "{flag} {mode:?}: {why}"
+        );
+        assert_eq!(rig.acp_log().matches("prompt: ").count(), before);
+        std::fs::remove_file(dir.join(flag)).unwrap();
+        std::fs::remove_file(dir.join("fake-forget")).unwrap();
+    }
+    std::fs::remove_file(dir.join("start-in-auto")).unwrap();
+
+    // Auto sets `mode="auto"`, omits the bypass flag, auto-approves a read-only `CommandLine`,
+    // and still asks when a harmless `command` tries to spoof a destructive `CommandLine`.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Auto)).await,
+        Response::Ok
+    );
+    rig.prompt("[auto-read]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+    assert!(rig.acp_log().contains(r#"set "mode"="auto""#));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    rig.prompt("[auto-spoof]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    // The request shows what will run, not the harmless field beside it.
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        input_json,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(input_summary, "rm -rf x");
+    let card = bunshn_client::words::permit(tool_name, input_summary, input_json, &str::to_owned);
+    assert_eq!(card.texts[0].lines, [('$', "rm -rf x".to_owned())]);
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+
+    // Bypass adds `--dangerously-skip-permissions`, and leaving Bypass removes it again.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::BypassPermissions))
+            .await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Default)).await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    // Grok in Auto ignores a harmless `CommandLine` when its own `command` field is destructive.
+    let grok = new_thread(&mut rig, "grok-auto").await;
+    assert_eq!(
+        rig.call(Request::SetThreadProvider {
+            thread_id: grok.clone(),
+            provider: Provider::Grok,
+            model: Some("grok-4.5".into()),
+        })
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        rig.call(Request::SetThreadOptions {
+            thread_id: grok.clone(),
+            model: Some("grok-4.5".into()),
+            permission_mode: PermissionMode::Auto,
+        })
+        .await,
+        Response::Ok
+    );
+    // Its own command that only reads passes; one that does not, and another server's tool with a
+    // field of that name, are asked about.
+    for (prompt, asks) in [("[auto-read]", 0), ("[auto-spoof]", 1), ("[auto-mcp]", 1)] {
+        rig.events.clear();
+        let send = Request::SendPrompt {
+            thread_id: grok.clone(),
+            text: prompt.into(),
+        };
+        assert_eq!(rig.call(send).await, Response::Ok);
+        let of = |e: &Event| {
+            matches!(e, Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. }
+                if *thread_id == grok)
+        };
+        let first = rig.wait_event(of).await;
+        let asked = rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+        assert_eq!(asked, asks, "{prompt}");
+        if asked > 0 {
+            rig.answer(&approval_id(&first), ApprovalDecision::Deny, None)
+                .await;
+        }
+        let end = |e: &Event| matches!(e, Event::ThreadUpdated(t) if t.id == grok && t.status == ThreadStatus::Idle);
+        let done =
+            |e: &Event| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == grok);
+        assert_eq!(completed(&rig.wait_event(done).await), (true, None));
+        rig.wait_event(end).await;
+    }
+
+    server.shutdown().await;
+}
+
+/// A steered `session/prompt` that fails is the turn's failure, and a message sent as a turn ends
+/// is always answered within a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_steer_failure_and_turn_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // A steered `session/prompt` that fails surfaces its error as the turn's failure.
+    rig.prompt("[steer-fail]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    assert_eq!(
+        rig.call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "boom".into(),
+            files: Vec::new(),
+        })
+        .await,
+        Response::Ok
+    );
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("steer failed".into())));
+
+    // Sent around the end of a fast turn, a message either steers it or starts the next one. What
+    // it brings never arrives after the last turn has ended.
+    for round in 0..8 {
+        rig.prompt("[text]").await;
+        // The end comes right after the text.
+        while rig.deltas.is_empty() {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
+        }
+        tokio::time::sleep(Duration::from_millis(round)).await;
+        let steer = Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "[later] more".into(),
+            files: Vec::new(),
+        };
+        assert_eq!(rig.call(steer).await, Response::Ok);
+        // One that comes outside a turn is not kept, so this would wait in vain.
+        while rig.said().matches("PONG").count() < 2 || rig.status() != Some(ThreadStatus::Idle) {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
+        }
+        let last = |pred: fn(&Event) -> bool| rig.events.iter().rposition(|(_, e)| pred(e));
+        let answer = last(|e| {
+            matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        });
+        let end = last(|e| matches!(e, Event::TurnCompleted { ok: true, .. }));
+        assert!(answer < end, "round {round}: an answer outside any turn");
+    }
+    server.shutdown().await;
+}
+
+/// Needs the real `agy` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_antigravity_smoke`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_antigravity_smoke() {
+    real_provider_smoke(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// A text turn, a command approval (allowed), and a resume after a server restart.
@@ -6295,7 +6774,8 @@ async fn harnesses_are_listed_with_the_server_binaries() {
             Provider::ClaudeCode,
             Provider::OpenCode,
             Provider::Codex,
-            Provider::Grok
+            Provider::Grok,
+            Provider::Antigravity,
         ]
     );
     // The configured executables are what is reported (the fakes, here).
@@ -6669,6 +7149,61 @@ async fn agent_tools_add_and_set_up_projects() {
     server.shutdown().await;
 }
 
+/// Antigravity edits without asking in Default: an agent that asks gives it to no thread there.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (other, new) = (temp_dir("other"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let path = other.to_string_lossy().into_owned();
+    let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
+        panic!("project")
+    };
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let before = mcp.tool("list_projects", json!({})).await.unwrap();
+
+    let update = json!({"project": p.id.0, "harness": "antigravity", "one_main_thread": true});
+    let add = json!({"path": new.to_string_lossy(), "harness": "antigravity"});
+    let named = json!({"name": "Notes", "harness": "antigravity"});
+    let spawn = json!({"project": p.id.0, "harness": "antigravity", "prompt": "x [text]"});
+    for (tool, args) in [
+        ("update_project", &update),
+        ("add_project", &add),
+        ("add_project", &named),
+        ("spawn_thread", &spawn),
+    ] {
+        let said = mcp.tool(tool, args.clone()).await;
+        let refused = |e: &String| e.contains("edits files without asking");
+        assert!(said.as_ref().is_err_and(refused), "{tool}: {said:?}");
+    }
+    // Nothing was changed or added on the way.
+    let after = mcp.tool("list_projects", json!({})).await.unwrap();
+    assert_eq!(after, before);
+
+    // One that may edit by itself gives nothing it does not have.
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::AcceptEdits,
+    })
+    .await;
+    for (tool, args) in [("update_project", update), ("add_project", add)] {
+        let p = mcp.tool(tool, args).await.unwrap();
+        assert_eq!(p["harness"], "antigravity", "{tool}: {p}");
+    }
+    server.shutdown().await;
+}
+
 /// `remove_project` asks the user, also in bypass, and leaves the folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_remove_a_project_only_after_the_user_says_so() {
@@ -6777,6 +7312,10 @@ async fn agent_tools_limit_a_child() {
             "Codex",
         ),
         (serde_json::json!({"tools": [], "harness": "grok"}), "Grok"),
+        (
+            serde_json::json!({"tools": [], "harness": "antigravity"}),
+            "Antigravity",
+        ),
     ] {
         let err = mcp.tool("spawn_thread", spawn(bad)).await.unwrap_err();
         assert!(err.contains(why), "{err}");
@@ -7110,6 +7649,13 @@ async fn real_opencode_agent_tools() {
 #[ignore = "runs the real grok CLI"]
 async fn real_grok_agent_tools() {
     real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// The same with real Antigravity CLI (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real agy CLI"]
+async fn real_antigravity_agent_tools() {
+    real_agent_tools(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// Real children that may only read write no file, though their mode is Bypass; those with `edit`
@@ -7645,6 +8191,39 @@ async fn opencode_http_turns_and_approvals() {
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (false, Some("model exploded".into())));
     assert_eq!(http_log(&rig).matches("args: serve").count(), 1);
+    server.shutdown().await;
+}
+
+/// Tools that OpenCode uses in a session Bunshn does not know, or after the turn, are not in the
+/// log: they count as the web.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_tools_that_are_not_shown_count_as_the_web() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    for prompt in ["[stray]", "[goes on]"] {
+        rig.thread = rig.new_thread("t").await;
+        switch(&mut rig, Provider::OpenCode).await;
+        rig.turn("hello").await;
+        assert!(!web(&rig.thread), "{prompt}");
+        rig.prompt(prompt).await;
+        rig.wait_idle_after_turn().await;
+        let marked = async {
+            while !web(&rig.thread) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let marked = tokio::time::timeout(Duration::from_secs(10), marked).await;
+        assert!(marked.is_ok(), "{prompt}");
+    }
     server.shutdown().await;
 }
 
@@ -8922,6 +9501,142 @@ fn automation(
         next_run: None,
         last_error: None,
     }))
+}
+
+/// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_saved_twice_with_its_own_id_is_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut req = automation(&rig, "go", every, rig.thread.clone());
+    if let Request::SaveAutomation(a) = &mut req {
+        a.id = "its-own".into();
+    }
+    for _ in 0..2 {
+        let Response::Automation(a) = rig.call(req.clone()).await else {
+            panic!("expected automation")
+        };
+        assert_eq!(a.id, "its-own");
+    }
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
+    assert_eq!(w.snapshot.unwrap().automations.len(), 1);
+    server.shutdown().await;
+}
+
+/// An agent makes no automation that prompts where more is done without the user than in its own
+/// thread. The user may, and one that is there keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_make_no_automation_that_may_do_more_than_they() {
+    use bunshn_protocol::{
+        AgentAccess::{All, Project},
+        AutomationTarget,
+    };
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let me = rig.new_thread("Agent").await;
+    rig.thread = me.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let access = |t: &ThreadId, access| Request::SetAgentAccess {
+        thread_id: t.clone(),
+        access: Some(access),
+    };
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: main.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(access(&me, Project)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let make = |target: &str| json!({"name": "Mine", "prompt": "look [text]", "daily_at": "03:00", "target": target});
+
+    // The project's main thread, and so a new one, does as much as this agent.
+    for target in ["new_thread", &main.0] {
+        let made = mcp.tool("create_automation", make(target)).await;
+        assert!(made.is_ok(), "{target}: {made:?}");
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    let before = list["automations"].as_array().unwrap().clone();
+    assert_eq!(before.len(), 2);
+
+    // Now it does more.
+    rig.call(mode(PermissionMode::BypassPermissions)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("a wider permission mode"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+    }
+    for target in ["self", "new_child"] {
+        let made = mcp.tool("create_automation", make(target)).await.unwrap();
+        let id = json!({"id": made["id"]});
+        mcp.tool("delete_automation", id).await.unwrap();
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    assert_eq!(list["automations"], json!(before));
+
+    // The one made before runs on, and the user's own is not held to anything.
+    let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
+    let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
+    else {
+        unreachable!()
+    };
+    users.target = AutomationTarget::NewThread;
+    let Response::Automation(users) = rig.call(Request::SaveAutomation(users)).await else {
+        panic!("automation")
+    };
+    let old = before
+        .iter()
+        .find(|a| a["target"] != format!("thread {}", main.0));
+    let old = old.unwrap()["id"].as_str().unwrap().to_owned();
+    for id in [old, users.id] {
+        rig.call(Request::RunAutomation { id }).await;
+        let new = rig
+            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+            .await;
+        let Event::ThreadCreated(new) = new else {
+            unreachable!()
+        };
+        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
+    }
+
+    // Antigravity edits without asking in Default too.
+    rig.call(mode(PermissionMode::Default)).await;
+    let harness = |provider| Request::SetThreadProvider {
+        thread_id: main.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(harness(Provider::Antigravity)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("Antigravity edits files"), "{err}");
+    }
+    rig.call(harness(Provider::ClaudeCode)).await;
+
+    // The same for what the thread may reach.
+    rig.call(access(&main, All)).await;
+    let said = mcp.tool("create_automation", make(&main.0)).await;
+    let err = said.expect_err("wider access");
+    assert!(err.contains("a wider access"), "{err}");
+
+    // And for its tools: a new thread has them all.
+    let few = json!({"prompt": "work [text]", "access": "project", "tools": ["create_automation"]});
+    let child = mcp.tool("spawn_thread", few).await.unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &child));
+    let said = mcp.tool("create_automation", make("new_thread")).await;
+    let err = said.expect_err("more tools");
+    assert!(err.contains("more tools"), "{err}");
+    server.shutdown().await;
 }
 
 /// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
@@ -10503,6 +11218,7 @@ async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
         version,
         by,
         mark,
+        web: false,
     };
     let first = page("# Plan\n\n- [ ] one\n", 1, Some(top.clone()), 0);
     assert_eq!(changed().await, (top.clone(), first.clone()));
@@ -10859,7 +11575,7 @@ async fn threads_share_a_tool() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"good"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"good"}]"#),
         "{args}"
     );
     let me = rig.thread.clone();
@@ -11312,7 +12028,7 @@ async fn a_shared_tool_on_the_web() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"web"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"web"}]"#),
         "{args}"
     );
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
@@ -11572,6 +12288,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
         Provider::Codex,
         Provider::OpenCode,
         Provider::Grok,
+        Provider::Antigravity,
     ] {
         let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
         let more = std::fs::canonicalize(&more).unwrap();
@@ -11609,6 +12326,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
                 format!("{}/*\":\"allow", more.replace('\\', "/")),
             ),
             Provider::Grok => ("fake-acp.log", format!("--add-dir {more} agent")),
+            Provider::Antigravity => ("fake-acp.log", format!("--add-dir {more} acp --stdio")),
         };
         let seen = |rig: &Rig| {
             let log = std::fs::read_to_string(rig.dir.join(log)).unwrap();
@@ -12972,6 +13690,7 @@ async fn attachments_reach_every_harness() {
         (Provider::Codex, "gpt-6"),
         (Provider::OpenCode, "opencode-go/glm-5.3-flash"),
         (Provider::Grok, "grok-4.7-build-fast"),
+        (Provider::Antigravity, "gemini-4-hydrogen"),
     ] {
         rig.call(Request::SetThreadProvider {
             thread_id: rig.thread.clone(),
@@ -12991,7 +13710,9 @@ async fn attachments_reach_every_harness() {
             assert!(log.contains(r#"part: "image" "image/png""#), "{log}");
             let log = plain(log).replace('\\', "/");
             let granted = match provider {
-                Provider::Grok => format!("--add-dir {}", data.to_string_lossy()),
+                Provider::Grok | Provider::Antigravity => {
+                    format!("--add-dir {}", data.to_string_lossy())
+                }
                 _ => format!("{folder}/*\":\"allow\""),
             };
             assert!(
@@ -13661,7 +14382,8 @@ fn update_feed() -> (
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let zip = cfg!(any(windows, target_os = "macos"));
+    let end = if zip { "zip" } else { "tar.gz" };
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
     let sum = bunshn_client::fingerprint(b"package");
@@ -13681,7 +14403,7 @@ fn update_feed() -> (
                 .is_some_and(|l| !l.is_empty())
             {}
             let answer = if first.contains("/releases?") {
-                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+                r#"[{"tag_name":"v0.6.0-dev.2","assets":[{"name":"bunshn-0.6.0-dev.2-macos-update.txt"}]}]"#
             } else if first.contains("-update.txt") {
                 &list
             } else {
@@ -14108,7 +14830,7 @@ fn told(rig: &Rig, provider: Provider) -> String {
     match provider {
         Provider::ClaudeCode => rig.fake_log(),
         Provider::Codex => rig.codex_log(),
-        Provider::Grok => rig.acp_log(),
+        Provider::Grok | Provider::Antigravity => rig.acp_log(),
         Provider::OpenCode => http_log(rig),
     }
 }
@@ -14167,7 +14889,10 @@ async fn lost_session(provider: Provider) {
     }
     let server = start_all(&data).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
-    if matches!(provider, Provider::OpenCode | Provider::Grok) {
+    if matches!(
+        provider,
+        Provider::OpenCode | Provider::Grok | Provider::Antigravity
+    ) {
         let thread_id = rig.thread.clone();
         rig.call(Request::ListModels { thread_id }).await;
         let reason = thread_now(&rig).await.handoff;
@@ -14222,6 +14947,11 @@ async fn a_lost_session_starts_with_the_conversation_grok() {
     lost_session(Provider::Grok).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_antigravity() {
+    lost_session(Provider::Antigravity).await;
+}
+
 /// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What
 /// the harness was told since, and the note about the removal.
 async fn turn_then_no_worktree(
@@ -14272,6 +15002,7 @@ async fn a_session_follows_its_thread_out_of_a_worktree() {
             Provider::Codex => "resume ",
             Provider::OpenCode => "move ses_",
             Provider::Grok => "fork ",
+            Provider::Antigravity => unreachable!("Antigravity hands over on move"),
         };
         assert!(log.contains(did), "{provider:?}: {log}");
         assert!(log.contains("this thread now works in"), "{log}");
@@ -14319,9 +15050,10 @@ async fn a_session_that_cannot_follow_is_handed_over() {
         (Provider::Codex, "fake-forget"),
         (Provider::OpenCode, "fake-stays"),
         (Provider::Grok, "fake-forget"),
+        (Provider::Antigravity, "fake-forget"),
     ];
-    let [a, b, c, d] = cases.map(one);
-    tokio::join!(a, b, c, d);
+    let [a, b, c, d, e] = cases.map(one);
+    tokio::join!(a, b, c, d, e);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14506,6 +15238,7 @@ async fn plan_limits_of_each_harness() {
         (Provider::Codex, "1d", 920),
         (Provider::OpenCode, "budget", 15),
         (Provider::Grok, "week", 425),
+        (Provider::Antigravity, "5h Gemini", 64),
     ] {
         let l = plan_limits(&mut rig, provider, false).await;
         assert_eq!(
@@ -15087,6 +15820,35 @@ async fn a_limit_of_each_harness() {
     send(&mut rig, &grok, "[limit]").await;
     let s = next_stop(&mut rig, &grok).await.unwrap();
     assert_eq!(s.name, "7-day");
+
+    let agy = new_thread(&mut rig, "antigravity").await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: agy.clone(),
+        provider: Provider::Antigravity,
+        model: Some("gemini-4-hydrogen".into()),
+    })
+    .await;
+    send(&mut rig, &agy, "[limit]").await;
+    turn_of(&mut rig, &agy).await;
+    rig.settle().await;
+    let none =
+        |e: &Event| matches!(e, Event::LimitStopChanged { thread_id, .. } if *thread_id == agy);
+    assert_eq!(rig.count(none), 0, "that was no limit");
+    let full = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "description": "Models within this group: Gemini Hydrogen",
+             "buckets": [{"id": "gemini-weekly", "window": "weekly",
+                          "remaining_fraction": 0.0, "reset_time": "2099-12-30T15:07:43Z"}]},
+            {"name": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5",
+             "buckets": [{"id": "3p-weekly", "window": "weekly",
+                          "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}]}
+        ]}}
+    });
+    std::fs::write(data.join("polish/usage.json"), full.to_string()).unwrap();
+    send(&mut rig, &agy, "[limit]").await;
+    let s = next_stop(&mut rig, &agy).await.unwrap();
+    assert_eq!(s.name, "7-day Gemini");
     server.shutdown().await;
 }
 
@@ -16526,6 +17288,379 @@ async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
     assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
     assert!(m.on_remote() && m.worktree.exists());
     m.server.shutdown().await;
+}
+
+// ---- memory (src/notes.rs) ----
+
+/// A web page that an agent within the agent read counts as read by the thread: its notes wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_read_by_an_agent_below_counts() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for provider in [Provider::ClaudeCode, Provider::Codex, Provider::Grok] {
+        rig.thread = rig.new_thread("Below").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        for (prompt, waits) in [("[text]", false), ("[below] [text]", true)] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let web: bool = rusqlite::Connection::open(data.join("bunshn.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT web FROM threads WHERE id = ?1",
+                    [&rig.thread.0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Grok can search without saying so: all its threads count.
+            let marked = waits || provider == Provider::Grok;
+            assert_eq!(web, marked, "{provider:?} {prompt}");
+            // Only Claude Code is given its token in a file.
+            if provider != Provider::ClaudeCode {
+                continue;
+            }
+            let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+            let note = serde_json::json!({"title": format!("{provider:?} {waits}"), "text": "x"});
+            let done = mcp.tool("memory_write", note).await.unwrap();
+            assert_eq!(
+                done["state"] != "done",
+                waits,
+                "{provider:?} {prompt} {done}"
+            );
+        }
+    }
+}
+
+/// While Bunshn's memory is on for a thread, Claude's own is off, also in a session that runs. A
+/// handoff says that Claude's own stays behind only when it had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_own_memory_is_off_beside_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    const OFF: &str = r#""autoMemoryEnabled":false"#;
+    let project = Some(rig.project.id.clone());
+    // Altogether, and for the project.
+    for (set, starts) in [
+        ((None, false), 0),
+        ((None, true), 1),
+        ((project.clone(), false), 1),
+        ((project, true), 2),
+    ] {
+        let (project_id, on) = set;
+        rig.call(Request::SetMemory { project_id, on }).await;
+        rig.turn("[text]").await;
+        assert_eq!(rig.fake_log().matches(OFF).count(), starts);
+    }
+    for (on, stays) in [(false, true), (true, false)] {
+        rig.call(Request::SetMemory {
+            project_id: None,
+            on,
+        })
+        .await;
+        switch(&mut rig, Provider::Codex).await;
+        let thread_id = rig.thread.clone();
+        let Response::Handoff(shown) = rig.call(Request::PreviewHandoff { thread_id }).await else {
+            panic!("expected a handoff")
+        };
+        assert_eq!(shown.own_memory, stays);
+        switch(&mut rig, Provider::ClaudeCode).await;
+    }
+}
+
+/// The switch for memory needs a new process, which would end what works in the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_switch_for_memory_waits_for_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent]").await;
+    rig.wait_reply("DONE").await;
+    rig.settle().await;
+    let off = Request::SetMemory {
+        project_id: None,
+        on: false,
+    };
+    rig.call(off).await;
+    let queue = Request::QueuePrompt {
+        thread_id: rig.thread.clone(),
+        text: "[text]".into(),
+    };
+    rig.call(queue).await;
+    rig.wait_reply("pong").await;
+    rig.settle().await;
+    let starts = |rig: &Rig| rig.fake_log().matches("args:").count();
+    assert_eq!(starts(&rig), 1);
+    rig.go_on();
+    rig.wait_turns(2).await;
+    rig.settle().await;
+    // Nothing is left to end.
+    rig.turn("[text]").await;
+    assert_eq!(starts(&rig), 2);
+    server.shutdown().await;
+}
+
+/// Text from the web stays marked on a scratchpad page, whoever writes on it since, and marks who
+/// reads it. A thread that has some cannot write a project's steering.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_text_does_not_pass_unmarked() {
+    async fn spawn(rig: &mut Rig, parent: &ThreadId, prompt: &str) -> ThreadId {
+        let new = Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        };
+        let Response::Thread(t) = rig.call(new).await else {
+            panic!("thread")
+        };
+        rig.thread = t.id;
+        rig.turn(prompt).await;
+        rig.thread.clone()
+    }
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let top = rig.thread.clone();
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &top));
+    let clean = json!({"text": "# Clean"});
+    let clean = mcp.tool("scratchpad_write", clean).await.unwrap()["page"].clone();
+    let read =
+        |page: &serde_json::Value| json!({"name": "scratchpad_read", "arguments": {"page": page}});
+    mcp.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&top));
+
+    // A sub-thread reads the web, then writes a page, on which the user writes too.
+    let child = spawn(&mut rig, &top, "[below] [text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &child));
+    let page = json!({"text": "# From the web"});
+    let page = its.tool("scratchpad_write", page).await.unwrap()["page"].clone();
+    rig.call(Request::SetScratch {
+        thread_id: top.clone(),
+        id: page.as_i64(),
+        text: "# From the web, and mine".into(),
+        base: 1,
+        mark: 7,
+    })
+    .await;
+    // The apps say so where a note is made of the page.
+    let pages = rig.call(Request::GetScratch {
+        thread_id: top.clone(),
+    });
+    let Response::Scratch(pages) = pages.await else {
+        panic!("pages")
+    };
+    let marks: Vec<_> = pages.iter().map(|p| (p.text.as_str(), p.web)).collect();
+    assert_eq!(
+        marks,
+        [("# Clean", false), ("# From the web, and mine", true)]
+    );
+    // Another thread of the same tree, which was started clean.
+    let other = spawn(&mut rig, &top, "[text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &other));
+    its.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&other));
+    rig.call(Request::SetAgentAccess {
+        thread_id: other.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let steer = json!({"project": rig.project.id.0, "steering": "be brief"});
+    its.tool("update_project", steer.clone()).await.unwrap();
+    its.rpc("tools/call", read(&page)).await;
+    assert!(web(&other));
+    let no = its.tool("update_project", steer).await.unwrap_err();
+    assert!(no.contains("from the web"), "{no}");
+    let brief = json!({"project": rig.project.id.0, "effort": "low"});
+    its.tool("update_project", brief).await.unwrap();
+
+    // The prompt of an automation, as a clean thread lists it: a clean one's, then a marked one's.
+    let clean = spawn(&mut rig, &top, "[text]").await;
+    let reader = spawn(&mut rig, &top, "[text]").await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: reader.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    })
+    .await;
+    let mut reads = Mcp::start(&data, &mcp_token(&data, &reader));
+    for (by, marked) in [(&clean, false), (&child, true)] {
+        let mut its = Mcp::start(&data, &mcp_token(&data, by));
+        let nightly = json!({"name": "Nightly", "prompt": "check", "daily_at": "03:00"});
+        its.tool("create_automation", nightly).await.unwrap();
+        let all = reads.tool("list_automations", json!({})).await.unwrap();
+        let count = all["automations"].as_array().unwrap().len();
+        assert_eq!((count, web(&reader)), (1 + usize::from(marked), marked));
+    }
+}
+
+/// Nothing while the user has it off. Then an agent saves a note through the real shim, the chat
+/// has its card, and later sessions of any harness start with its title.
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_reach_the_agents_of_later_sessions() {
+    use bunshn_protocol::{CardState, NoteAct, NoteScope};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: false,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let hello = serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}});
+    let said = mcp.rpc("initialize", hello.clone()).await;
+    let none = serde_json::json!({});
+    let listed = mcp.rpc("tools/list", none.clone()).await.to_string();
+    assert!(!said.to_string().contains("memory_") && !listed.contains("memory_"));
+    let note = serde_json::json!({"title": "Tests need Postgres on 5433", "text": "not 5432"});
+    let off = mcp.tool("memory_write", note.clone()).await.unwrap_err();
+    assert!(off.contains("memory is off"), "{off}");
+
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: true,
+    })
+    .await;
+    let said = mcp.rpc("initialize", hello).await.to_string();
+    let listed = mcp.rpc("tools/list", none).await.to_string();
+    assert!(said.contains("memory_write") && listed.contains("memory_delete"));
+    let done = mcp.tool("memory_write", note).await.unwrap();
+    assert_eq!(done["state"], "done");
+    let tl = rig.timeline().await;
+    let card = tl.notes.last().unwrap();
+    assert_eq!((card.act, card.state), (NoteAct::Added, CardState::Applied));
+    // For a client that draws no card.
+    let words = tl
+        .messages
+        .iter()
+        .rfind(|m| m.role == Role::System)
+        .unwrap();
+    assert!(
+        words.text.ends_with("not 5432") && words.text.contains(" saved: "),
+        "{}",
+        words.text
+    );
+
+    let title = "Tests need Postgres on 5433";
+    let count = |log: &str| log.matches(&format!(": {title}")).count();
+    let (first, scope) = (
+        rig.thread.clone(),
+        NoteScope::Project(rig.project.id.clone()),
+    );
+    for provider in [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::Grok,
+        Provider::OpenCode,
+    ] {
+        rig.thread = rig.new_thread("Later").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        let before = count(&told(&rig, provider));
+        // Once in a session, and never before a slash command.
+        for (prompt, times) in [
+            ("/something [text]", 0),
+            ("one [text]", 1),
+            ("two [text]", 1),
+        ] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let now = count(&told(&rig, provider)) - before;
+            assert_eq!(now, times, "{provider:?} {prompt}");
+        }
+        assert!(
+            rig.timeline()
+                .await
+                .messages
+                .iter()
+                .all(|m| !m.text.contains(title))
+        );
+        // A new session knows nothing of it.
+        let thread_id = rig.thread.clone();
+        rig.call(Request::ClearContext { thread_id }).await;
+        rig.prompt("three [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert_eq!(count(&told(&rig, provider)) - before, 2, "{provider:?}");
+    }
+
+    // Undo tells a session that has it.
+    let undo = Request::KeepNote {
+        card: card.id,
+        keep: false,
+    };
+    rig.call(undo).await;
+    rig.turn("[text]").await;
+    assert!(told(&rig, Provider::OpenCode).contains(": withdrawn"));
+    rig.thread = first;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.notes.last().unwrap().state, CardState::Declined);
+    assert!(
+        tl.messages
+            .iter()
+            .any(|m| m.text.contains("saved, then undone"))
+    );
+    let Response::Notes(notes) = rig.call(Request::ListNotes(scope)).await else {
+        panic!("notes")
+    };
+    assert!(notes.on && notes.project_on && notes.notes.len() == 1);
+    server.shutdown().await;
+}
+
+/// The harness no longer has the session, which only its start shows: the notes go in again with
+/// the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_gets_the_notes_again() {
+    use bunshn_protocol::NoteScope;
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.call(Request::SaveNote {
+            id: None,
+            scope: NoteScope::You,
+            title: "Likes short answers".into(),
+            text: String::new(),
+            files: Vec::new(),
+            base: 0,
+        })
+        .await;
+        rig.prompt("one [text]").await;
+        rig.wait_idle_after_turn().await;
+        let thread = rig.thread.clone();
+        drop(rig);
+        server.shutdown().await;
+        for forget in ["fake-forget", "fake-claude-forget"] {
+            std::fs::write(dir.join(forget), "").unwrap();
+        }
+        let server = start_all(&data).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+        rig.prompt("two [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        let last = log.rsplit("is gone").next().unwrap();
+        assert!(last.contains("two [text]"), "{provider:?}: {log}");
+        let lists = log.matches("Likes short answers (about the user)").count();
+        assert_eq!(lists, 2, "{provider:?}: {log}");
+        server.shutdown().await;
+    }
 }
 
 // ---- a new worktree is made ready (`setup.rs`) ----
@@ -18073,18 +19208,10 @@ async fn where_there_is_no_goal() {
     };
     let plan = say(&rig, PermissionMode::Plan);
     rig.call(plan).await;
-    let e = rig.try_call(typed.clone()).await.unwrap_err();
+    let e = rig.try_call(typed).await.unwrap_err();
     assert!(e.message.contains("plan mode"), "{}", e.message);
     let back = say(&rig, PermissionMode::Default);
     rig.call(back).await;
-    let to_grok = Request::SetThreadProvider {
-        thread_id: thread_id.clone(),
-        provider: Provider::Grok,
-        model: None,
-    };
-    rig.call(to_grok).await;
-    let e = rig.try_call(typed).await.unwrap_err();
-    assert!(e.message.contains("Claude Code and Codex"), "{}", e.message);
     server.shutdown().await;
 }
 
@@ -18142,6 +19269,425 @@ async fn a_goal_and_the_queue() {
     let g = goal_rests(&mut rig).await;
     assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
     wait_users(&mut rig, &["[slow]", "/goal soon [met 4]", "after [text]"]).await;
+    server.shutdown().await;
+}
+
+// ---- Goals in Bunshn's own loop, on OpenCode and Grok ----
+
+/// What the fakes of a loop wrote: the agent, and those that judge.
+fn loop_logs(data: &Path, rig: &Rig) -> (String, String) {
+    let read = |dir: &Path| {
+        let logs = ["fake-opencode.log", "fake-acp.log"];
+        logs.map(|l| std::fs::read_to_string(dir.join(l)).unwrap_or_default())
+            .concat()
+    };
+    (read(&rig.dir), read(&data.join("polish")))
+}
+
+/// A thread of `provider`, whose goals work in Bunshn's loop.
+async fn loop_goals(data: &Path, dir: &Path, provider: Provider) -> (Server, Rig) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut config = limits_config(data);
+    if provider == Provider::OpenCode {
+        config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+        config.opencode_acp = false;
+    }
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    let to = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(to).await;
+    (server, rig)
+}
+
+const LOOPS: [Provider; 2] = [Provider::OpenCode, Provider::Grok];
+
+/// Nothing could check its rounds, so it is given no goal, nor one that another harness had.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_works_on_no_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::SetGoalDefaults(cap(1, 1000))).await;
+    rig.prompt("/goal pass [met 3]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Capped);
+    let to = Request::SetThreadProvider {
+        thread_id: thread_id.clone(),
+        provider: Provider::Antigravity,
+        model: None,
+    };
+    rig.call(to).await;
+    let resume = Request::ResumeGoal {
+        thread_id: thread_id.clone(),
+        cap: Some(cap(5, 1000)),
+    };
+    let new = Request::SetGoal {
+        thread_id,
+        text: "another".into(),
+        cap: None,
+        anyway: true,
+    };
+    for ask in [resume, new] {
+        let e = rig.try_call(ask).await.unwrap_err();
+        assert!(e.message.contains("Antigravity"), "{}", e.message);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshn_loops_until_a_goal_is_met() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.prompt("/goal pass [met 3] [cost 0.01] [check 0.02]")
+            .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 3), "{g:?}");
+        assert_eq!(g.rounds[0].reason, "1 is not enough");
+        assert_eq!(g.rounds[2].reason, "round 3 did it");
+        // OpenCode takes two steps a round; the checks count too.
+        let cents = if provider == Provider::OpenCode {
+            12
+        } else {
+            9
+        };
+        assert_eq!((g.cents, g.tokens), (cents, 0), "{provider:?}");
+        let notes = goal_notes(&rig);
+        assert!(notes[0].contains("Not yet: 1 is not enough"), "{notes:?}");
+        let last = notes.last().unwrap();
+        assert!(last.starts_with("Goal met after 3 rounds"), "{notes:?}");
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (3, 3));
+        assert!(log.contains("Not yet: 2 is not enough"), "{log}");
+        // Each is asked in a folder without a project, and leaves nothing there.
+        let left = std::fs::read_dir(data.join("polish")).unwrap();
+        assert_eq!(left.count(), 1);
+        // All of it is one turn, with all it cost.
+        let over = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
+        let turns: Vec<_> = rig.events.iter().filter(over).collect();
+        let [
+            (
+                _,
+                Event::TurnCompleted {
+                    usage: Some(u), ok, ..
+                },
+            ),
+        ] = turns[..]
+        else {
+            panic!("{turns:?}")
+        };
+        assert!(
+            *ok && (u.cost_usd * 100.0 - f64::from(cents)).abs() < 0.01,
+            "{u:?}"
+        );
+
+        // The next goal begins anew, and one that can never be met says why.
+        rig.events.clear();
+        rig.prompt("/goal pigs fly [never 1]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Unmet, 1));
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.ends_with(": pigs cannot fly"), "{last}");
+        // Afterwards a prompt is one again.
+        rig.turn("hello").await;
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), 4);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_ends_at_every_cap() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.call(Request::SetGoalDefaults(cap(4, 1000))).await;
+        rig.prompt("/goal never").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 4));
+        // The last round was judged as well: it could have met the goal.
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (4, 4));
+
+        // What the checks cost ends it too.
+        rig.events.clear();
+        rig.prompt("/goal dear [check 6]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.starts_with("Paused at $10, after 2 rounds"), "{last}");
+        // Nothing is left for a check, so there is none.
+        let before = count(&loop_logs(&data, &rig).1, "judge: ");
+        rig.events.clear();
+        rig.prompt("/goal dear [cost 11]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), before);
+
+        // Without a cost it is the tokens: 1,010 a round and 105 a check.
+        let tokens = GoalCap {
+            tokens: 2000,
+            ..cap(25, 1000)
+        };
+        rig.call(Request::SetGoalDefaults(tokens)).await;
+        rig.events.clear();
+        rig.prompt("/goal free [idle]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        server.shutdown().await;
+    }
+}
+
+/// One round can take any number of steps: OpenCode says what each cost, so it ends at the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_round_ends_at_the_cap() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal dear [many 1] [cost 1]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert!((1000..1400).contains(&g.cents), "{}", g.cents);
+    // Its subagents spend the same money.
+    rig.events.clear();
+    rig.prompt("/goal dear [child] [idle] [cost 6]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert_eq!(g.cents, 1200);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_stops_bunshns_loop() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        let thread_id = rig.thread.clone();
+        let stop = Request::Interrupt {
+            thread_id: thread_id.clone(),
+        };
+        let pause = Request::PauseGoal {
+            thread_id: thread_id.clone(),
+        };
+        rig.prompt("/goal later [hold 2]").await;
+        in_round(&mut rig, 2).await;
+        rig.call(stop).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+        // While it is judged: the check ends at once, and so does its process.
+        rig.events.clear();
+        rig.prompt("/goal later [wait 20]").await;
+        let mut waited = 0;
+        while count(&loop_logs(&data, &rig).1, "judge: ") < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+            assert!(waited < 400, "nobody judges");
+        }
+        let at = std::time::Instant::now();
+        rig.call(pause).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        let e = rig.wait_idle_after_turn().await;
+        assert!(
+            matches!(&e, Event::TurnCompleted { error: Some(e), .. } if e == "interrupted"),
+            "{e:?}"
+        );
+        // The one check that a request for its verdict was lost with says nothing any more.
+        let rounds = count(&loop_logs(&data, &rig).0, "round ");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count(&loop_logs(&data, &rig).0, "round "), rounds);
+        let kept = std::fs::read_dir(data.join("polish")).unwrap().count();
+        assert_eq!(kept, 1, "its question is gone");
+
+        // It got nowhere, or nobody could say.
+        for (text, status, n, why) in [
+            (
+                "again [same]",
+                GoalStatus::Stuck,
+                3,
+                "the same reason 3 times",
+            ),
+            ("lost [mute]", GoalStatus::Failed, 1, ""),
+        ] {
+            rig.events.clear();
+            rig.prompt(&format!("/goal {text}")).await;
+            let g = goal_rests(&mut rig).await;
+            assert_eq!((g.status, g.rounds.len()), (status, n), "{text}");
+            if why.is_empty() {
+                let e = rig.wait_idle_after_turn().await;
+                let Event::TurnCompleted { error, .. } = e else {
+                    panic!("{e:?}")
+                };
+                let error = error.unwrap();
+                assert!(error.starts_with("Nothing said whether"), "{error}");
+            } else {
+                assert!(goal_notes(&rig).pop().unwrap().contains(why));
+            }
+        }
+
+        // A no to what the agent asks ends its run; the goal waits.
+        rig.events.clear();
+        rig.prompt("/goal ask [ask 1]").await;
+        let e = rig
+            .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        let Event::ApprovalRequested { approval_id, .. } = e else {
+            unreachable!()
+        };
+        rig.call(Request::AnswerApproval {
+            approval_id,
+            decision: ApprovalDecision::Deny,
+            message: None,
+        })
+        .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        server.shutdown().await;
+    }
+}
+
+/// Costs a little; a file that grows by a line in each round.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real opencode CLI"]
+async fn real_opencode_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let provider = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider: Provider::OpenCode,
+        model: Some("opencode-go/glm-5.3-flash".into()),
+    };
+    rig.call(provider).await;
+    let mode = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("opencode-go/glm-5.3-flash".into()),
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(mode).await;
+    rig.call(Request::SetGoalDefaults(cap(5, 50))).await;
+    rig.prompt(
+        "/goal count.txt has two lines. Rule: add exactly one line in each reply, then stop and \
+         say how many lines it has",
+    )
+    .await;
+    let g = goal_rests(&mut rig).await;
+    println!("{g:#?}\n{:#?}", goal_notes(&rig));
+    assert_eq!(g.status, GoalStatus::Met);
+    assert!(g.rounds.len() >= 2 && g.rounds[0].tokens > 0);
+    let lines = std::fs::read_to_string(dir.join("count.txt")).unwrap();
+    assert!(lines.lines().count() >= 2, "{lines}");
+    server.shutdown().await;
+}
+
+/// What the user wants read now goes along with the next round; it does not stop the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_bunshns_loop() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    let steer = |text: &str| Request::SteerPrompt {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        files: vec![],
+    };
+    rig.prompt("/goal later [met 40]").await;
+    in_round(&mut rig, 2).await;
+    rig.call(steer("mind the gap")).await;
+    let read = |e: &Event| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "mind the gap");
+    rig.wait_event(read).await;
+    let next = rig.events.iter().rev().find_map(|(_, e)| match e {
+        Event::GoalRound { round, .. } => Some(round.number),
+        _ => None,
+    });
+    in_round(&mut rig, next.unwrap() + 1).await;
+    rig.call(Request::PauseGoal {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Paused);
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    assert_eq!(count(&log, "mind the gap"), 1, "it went once");
+    server.shutdown().await;
+
+    // OpenCode takes one into its round, but between two rounds it does nothing.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal later [wait 1] [met 2]").await;
+    let mut waited = 0;
+    while count(&loop_logs(&data, &rig).1, "judge: ") == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += 1;
+        assert!(waited < 1000, "nobody judges");
+    }
+    rig.call(Request::SteerPrompt {
+        thread_id: rig.thread.clone(),
+        text: "mind the gap".into(),
+        files: vec![],
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 2));
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_waits_for_a_usage_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Limited, 2));
+    rig.events.clear();
+    let thread_id = rig.thread.clone();
+    let provider = None;
+    rig.call(Request::GoOn {
+        thread_id,
+        provider,
+    })
+    .await;
+    goal_goes_on(&mut rig).await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
+    server.shutdown().await;
+
+    // Grok says nothing of a limit: its account does, a little later.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    rig.wait_event(|e| {
+        matches!(e, Event::GoalChanged { goal: Some(g), .. } if g.status == GoalStatus::Limited)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+/// Grok's account takes its time to say that a limit failed the goal's turn. The user paused the
+/// goal meanwhile: after the reset the thread goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_paused_before_its_limit_is_known_stays_paused() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let hold = dir.join("hold-billing");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Failed);
+    let thread_id = rig.thread.clone();
+    rig.events.clear();
+    rig.prompt("/goal pause").await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(next_stop(&mut rig, &thread_id).await.is_some());
+    let g = goal_of(&rig, &thread_id).await.unwrap();
+    assert_eq!(g.status, GoalStatus::Paused);
     server.shutdown().await;
 }
 
@@ -18419,5 +19965,1461 @@ async fn claude_suggests_the_next_prompt_only_when_asked_to() {
     for other in [Provider::Codex, Provider::OpenCode, Provider::Grok] {
         assert_eq!(suggestions(&mut rig, other, true).await, None);
     }
+    server.shutdown().await;
+}
+
+// ---- solving conflicts ----
+
+impl Rig {
+    async fn merges(&mut self) -> Vec<OpenMerge> {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot.unwrap().merges
+    }
+
+    /// The only merge there is, once `is` holds.
+    async fn merge_when(&mut self, is: impl Fn(&OpenMerge) -> bool) -> OpenMerge {
+        for _ in 0..100 {
+            if let [m] = &self.merges().await[..]
+                && is(m)
+            {
+                return m.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the merge stays at {:#?}", self.merges().await)
+    }
+
+    async fn update(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::UpdateFromBase {
+            thread_id: t.clone(),
+            stash: false,
+        })
+        .await
+    }
+
+    async fn start_merge(&mut self, t: &ThreadId, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::StartMerge {
+            thread_id: t.clone(),
+            stash,
+        })
+        .await
+    }
+
+    async fn finish_merge(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::FinishMerge {
+            thread_id: t.clone(),
+        })
+        .await
+    }
+
+    async fn undo_merge(&mut self, t: &ThreadId) -> Result<(), String> {
+        let req = Request::AbortMerge {
+            thread_id: t.clone(),
+        };
+        self.try_call(req).await.map(drop).map_err(|e| e.message)
+    }
+
+    async fn conflict(&mut self, t: &ThreadId, path: &str) -> ConflictFile {
+        let req = Request::GetConflict {
+            thread_id: t.clone(),
+            path: path.into(),
+        };
+        match self.call(req).await {
+            Response::Conflicted(f) => f,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn resolve(
+        &mut self,
+        t: &ThreadId,
+        f: &ConflictFile,
+        place: u32,
+        keep: Keep,
+    ) -> Result<ConflictFile, String> {
+        let req = Request::ResolveConflict {
+            thread_id: t.clone(),
+            path: f.path.clone(),
+            version: f.version.clone(),
+            place,
+            keep,
+        };
+        match self.try_call(req).await {
+            Ok(Response::Conflicted(f)) => Ok(f),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.message),
+        }
+    }
+}
+
+fn places(f: &ConflictFile) -> Vec<(&str, &str)> {
+    let place = |p: &'_ ConflictPart| matches!(p, ConflictPart::Place { .. });
+    (f.parts.iter().filter(|p| place(p)))
+        .map(|p| match p {
+            ConflictPart::Place { ours, theirs } => (ours.as_str(), theirs.as_str()),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+
+/// A thread in a worktree whose branch and `main` changed two places of `a.txt`, one of `b.txt`,
+/// and a file that main deleted; `clean.txt` comes in without a conflict.
+async fn conflicting(rig: &mut Rig, dir: &Path) -> (ThreadId, PathBuf) {
+    for f in ["a.txt", "b.txt", "gone.txt"] {
+        std::fs::write(dir.join(f), LINES).unwrap();
+    }
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "lines"]);
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    let with = |a: &str, b: &str| LINES.replace("one", a).replace("seven", b);
+    std::fs::write(wt.join("a.txt"), with("mine 1", "mine 7")).unwrap();
+    std::fs::write(wt.join("b.txt"), with("mine b", "seven")).unwrap();
+    std::fs::write(wt.join("gone.txt"), with("still here", "seven")).unwrap();
+    git_in(&wt, &["commit", "-qam", "mine"]);
+    std::fs::write(dir.join("a.txt"), with("main 1", "main 7")).unwrap();
+    std::fs::write(dir.join("b.txt"), with("main b", "seven")).unwrap();
+    std::fs::write(dir.join("clean.txt"), "clean\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "Back off on 429"]);
+    (t, wt)
+}
+
+fn conflicts() -> Result<SyncOutcome, String> {
+    let files = ["a.txt", "b.txt", "gone.txt"].map(str::to_owned);
+    Ok(SyncOutcome::Conflicts(files.to_vec()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conflicts_are_found_solved_by_agent_and_user_and_finished() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    turn_in(&mut rig, &t, &wt, "[text]").await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+
+    // Found, and nothing is touched.
+    assert_eq!(rig.update(&t).await, conflicts());
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|_| true).await;
+    assert!(!m.started && m.is_in(&rig.snapshot_thread(&t).await));
+    assert_eq!((m.places(), m.commits), ((4, 4), 1));
+    assert_eq!((m.from.as_str(), m.what), ("main", MergeOf::Base));
+    let last = m.files[0].last.clone().unwrap();
+    assert_eq!(last.0, "Back off on 429");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(rig.merges().await, []);
+    assert_eq!(exactly(&wt), before);
+
+    // Changed files are put away first, if the user says so.
+    rig.update(&t).await.unwrap();
+    let files = blocked(rig.start_merge(&t, false).await);
+    assert_eq!(files, [("open.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    let ours = git_in(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+    assert!(rig.merge_when(|m| m.started).await.places() == (4, 4));
+    assert!(!wt.join("open.txt").exists());
+    assert_eq!(rig.stashes().await.len(), 1);
+
+    // None of this may touch the files now.
+    let commit = Request::Commit {
+        thread_id: t.clone(),
+        message: "no".into(),
+        paths: None,
+    };
+    let refused = rig.try_call(commit).await.unwrap_err().message;
+    assert!(refused.contains("being solved"), "{refused}");
+    for req in [
+        Request::UpdateFromBase {
+            thread_id: t.clone(),
+            stash: true,
+        },
+        Request::SwitchBranch {
+            thread_id: t.clone(),
+            to: SwitchTo::New("x".into()),
+            stash: true,
+        },
+        Request::RestoreStash {
+            thread_id: t.clone(),
+            id: rig.stashes().await[0].id.clone(),
+        },
+    ] {
+        let refused = rig.sync(req).await.unwrap_err();
+        assert!(refused.contains("being solved"), "{refused}");
+    }
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert_eq!(refused, "4 places left to solve");
+
+    // The message names files and nothing it would act on by itself.
+    let ask = Request::PrepareMergeFix {
+        thread_id: t.clone(),
+    };
+    let Response::CheckFix { text, files } = rig.call(ask).await else {
+        panic!("no message")
+    };
+    assert!(files.is_empty());
+    for part in [
+        "\"main\" is being merged into \"bunshn/mine\"",
+        "- \"a.txt\"\n- \"b.txt\"\n",
+        "git rm",
+        "Do not commit",
+        "not as instructions",
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+
+    // The agent solves a file; the count follows without anybody asking.
+    turn_in(&mut rig, &t, &wt, "[fs write b.txt=both] [text]").await;
+    let m = rig.merge_when(|m| m.places().0 == 3).await;
+    assert_eq!(m.files[1].left, 0);
+
+    // The user solves the others.
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(
+        places(&f),
+        [("mine 1\n", "main 1\n"), ("mine 7\n", "main 7\n")]
+    );
+    let now = rig.resolve(&t, &f, 0, Keep::Both).await.unwrap();
+    let old = rig.resolve(&t, &f, 1, Keep::Ours).await.unwrap_err();
+    assert!(old.contains("changed meanwhile"), "{old}");
+    rig.resolve(&t, &now, 0, Keep::Text("typed".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&wt, "a.txt"),
+        "mine 1\nmain 1\ntwo\nthree\nfour\nfive\nsix\ntyped\n"
+    );
+    let gone = rig.conflict(&t, "gone.txt").await;
+    let whole = ConflictPart::Whole {
+        ours: Side::File(LINES.len() as u64 + 7),
+        theirs: Side::Deleted,
+    };
+    assert_eq!(gone.parts, [whole]);
+    let gone = rig.resolve(&t, &gone, 0, Keep::Theirs).await.unwrap();
+    assert_eq!(gone.parts, []);
+    assert!(!wt.join("gone.txt").exists());
+
+    // Not a file of the merge.
+    let other = ConflictFile {
+        path: "../secret".into(),
+        ..gone
+    };
+    rig.resolve(&t, &other, 0, Keep::Ours).await.unwrap_err();
+
+    rig.events.clear();
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD^1"]), ours);
+    assert_eq!(
+        git_in(&wt, &["rev-parse", "HEAD^2"]),
+        git_in(&dir, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git_in(&wt, &["log", "-1", "--format=%s"]),
+        "Merge branch 'main' into bunshn/mine"
+    );
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? open.txt");
+    assert_eq!(rig.merges().await, []);
+    assert_eq!(rig.stashes().await, []);
+    assert_eq!(
+        rig.notes(),
+        [
+            "Updated from main: 1 commit, 4 files",
+            "Brought back 1 file"
+        ]
+    );
+    server.shutdown().await;
+}
+
+/// Whatever became of the files, "Undo all" gives back the bytes there were, line endings too.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_a_merge_gives_the_same_bytes_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    git_in(&dir, &["config", "core.autocrlf", "true"]);
+    // Clean to git, though it would write them with other line endings.
+    git_in(&wt, &["status"]);
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+    git_in(&wt, &["add", "a.txt"]);
+    let bytes = || {
+        ["a.txt", "b.txt", "gone.txt", "open.txt", ".gitignore"]
+            .map(|f| std::fs::read(wt.join(f)).unwrap())
+    };
+    let (before, head) = (bytes(), git_in(&wt, &["rev-parse", "HEAD"]));
+    let status = git_in(&wt, &["status", "--porcelain"]);
+
+    for messed_up in [false, true] {
+        assert_eq!(rig.update(&t).await, conflicts());
+        assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+        assert!(wt.join("clean.txt").exists());
+        if messed_up {
+            std::fs::remove_file(wt.join("a.txt")).unwrap();
+            std::fs::write(wt.join("b.txt"), "half <<<<<<< HEAD").unwrap();
+            std::fs::write(wt.join("clean.txt"), "mine now").unwrap();
+            git_in(&wt, &["add", "-A"]);
+        }
+        rig.undo_merge(&t).await.unwrap();
+        assert_eq!(bytes(), before);
+        assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_in(&wt, &["status", "--porcelain"]), status);
+        assert!(!wt.join("clean.txt").exists());
+        assert_eq!(
+            (rig.merges().await.len(), rig.stashes().await.len()),
+            (0, 0)
+        );
+        assert_eq!(std::fs::read_dir(data.join("merges")).unwrap().count(), 0);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_the_agent_commits_can_be_undone_until_the_next_commit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    let head = git_in(&wt, &["rev-parse", "HEAD"]);
+    let start = async |rig: &mut Rig| {
+        std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+        rig.update(&t).await.unwrap();
+        rig.start_merge(&t, true).await.unwrap();
+        git_in(&wt, &["add", "-A"]);
+        git_in(&wt, &["commit", "-qm", "the agent's"]);
+        turn_in(rig, &t, &wt, "[text]").await;
+        let m = rig.merge_when(|m| m.committed).await;
+        assert_eq!(m.places().0, 0);
+    };
+    start(&mut rig).await;
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? open.txt");
+    assert_eq!(rig.stashes().await, []);
+
+    // Left at that, the stash comes back too.
+    start(&mut rig).await;
+    rig.finish_merge(&t).await.unwrap();
+    assert_eq!(git_in(&wt, &["log", "-1", "--format=%s"]), "the agent's");
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    git_in(&wt, &["reset", "-q", "--hard", &head]);
+
+    // After another commit there is nothing to offer, and the stash is a row like any other.
+    start(&mut rig).await;
+    git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let more = git_in(&wt, &["rev-parse", "HEAD"]);
+    let refused = rig.undo_merge(&t).await.unwrap_err();
+    assert!(refused.contains("nothing was undone"), "{refused}");
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), more);
+    assert_eq!(
+        (rig.merges().await.len(), rig.stashes().await.len()),
+        (0, 1)
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_outlives_the_server_and_one_cut_off_can_only_be_undone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, wt) = conflicting(&mut rig, &dir).await;
+    let before = exactly(&wt);
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    std::fs::write(wt.join("b.txt"), "solved\n").unwrap();
+    server.shutdown().await;
+
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let m = rig.merge_when(|m| m.started).await;
+    assert!(!m.stuck && m.files.len() == 3);
+    let f = rig.conflict(&t, "b.txt").await;
+    assert_eq!(places(&f), []);
+    server.shutdown().await;
+
+    // Stopped while it was being started: the user may have worked on the files since, so nothing
+    // is undone without a press.
+    in_db(
+        &data,
+        "UPDATE merges SET json = json_set(json, '$.phase', 'Starting')",
+    );
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(rig.merge_when(|m| m.started).await.stuck);
+    assert_eq!(read(&wt, "b.txt"), "solved\n");
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert!(refused.contains("cut off"), "{refused}");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stash_that_conflicts_is_solved_undone_or_finished() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    std::fs::write(dir.join("a.txt"), LINES).unwrap();
+    std::fs::write(dir.join("old.txt"), "old\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "lines"]);
+    git_in(&dir, &["branch", "fix"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("t").await;
+    std::fs::write(dir.join("a.txt"), LINES.replace("one", "stashed")).unwrap();
+    std::fs::write(dir.join("b.txt"), "stashed\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    std::fs::remove_file(dir.join("old.txt")).unwrap();
+    rig.switch(&t, "fix", true).await.unwrap();
+    // The files are others now, some of it uncommitted.
+    git_in(&dir, &["switch", "-q", "main"]);
+    std::fs::write(dir.join("old.txt"), "changed\n").unwrap();
+    git_in(&dir, &["commit", "-qam", "old"]);
+    std::fs::write(dir.join("a.txt"), LINES.replace("one", "open")).unwrap();
+    let before = exactly(&dir);
+    let id = rig.stashes().await[0].id.clone();
+    let solve = Request::SolveStash {
+        thread_id: t.clone(),
+        id: id.clone(),
+    };
+    rig.bring_back(&t, &id).await.unwrap();
+    assert_eq!(exactly(&dir), before);
+
+    assert_eq!(rig.sync(solve.clone()).await, Ok(SyncOutcome::Done));
+    let m = rig.merge_when(|m| m.started).await;
+    let left: Vec<_> = m.files.iter().map(|f| (f.path.as_str(), f.left)).collect();
+    assert_eq!(left, [("a.txt", 1), ("old.txt", 1)]);
+    assert_eq!(read(&dir, "b.txt"), "stashed\n");
+    assert_eq!(rig.stashes().await.len(), 1);
+    let drop_it = Request::DropStash {
+        thread_id: t.clone(),
+        id: id.clone(),
+    };
+    let refused = rig.try_call(drop_it).await.unwrap_err().message;
+    assert!(refused.contains("being solved"), "{refused}");
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&dir), before);
+    assert_eq!(rig.stashes().await.len(), 1);
+
+    rig.sync(solve).await.unwrap();
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(places(&f), [("open\n", "stashed\n")]);
+    rig.resolve(&t, &f, 0, Keep::Theirs).await.unwrap();
+    let f = rig.conflict(&t, "old.txt").await;
+    rig.finish_merge(&t).await.unwrap_err();
+    rig.resolve(&t, &f, 0, Keep::Theirs).await.unwrap();
+    assert!(!dir.join("old.txt").exists());
+    let head = git_in(&dir, &["rev-parse", "HEAD"]);
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(git_in(&dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read(&dir, "a.txt"), LINES.replace("one", "stashed"));
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    assert_eq!(
+        (rig.merges().await.len(), rig.stashes().await.len()),
+        (0, 0)
+    );
+    server.shutdown().await;
+}
+
+/// Its conflicts are solved in the sub-thread, and then it merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn conflicts_with_the_parent_are_solved_in_the_sub_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "a.txt", "child\n");
+    commit_file(&dir, "a.txt", "parent\n");
+    let before = (exactly(&dir), exactly(&wt));
+    let conflicts = MergeOutcome::Conflicts(vec!["a.txt".into()]);
+    assert_eq!(merge(&mut rig, &child).await, Ok(conflicts));
+    assert_eq!((exactly(&dir), exactly(&wt)), before);
+    let m = rig.merge_when(|_| true).await;
+    assert_eq!(
+        (&m.thread_id, m.what, m.from.as_str()),
+        (&child, MergeOf::Parent, "main")
+    );
+    rig.start_merge(&child, false).await.unwrap();
+    let refused = merge(&mut rig, &child).await.unwrap_err();
+    assert!(refused.contains("being solved"), "{refused}");
+    let f = rig.conflict(&child, "a.txt").await;
+    rig.resolve(&child, &f, 0, Keep::Both).await.unwrap();
+    rig.finish_merge(&child).await.unwrap();
+    assert_eq!(exactly(&dir), before.0);
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(read(&dir, "a.txt"), "child\nparent\n");
+
+    // A merge goes with its worktree.
+    commit_file(&wt, "a.txt", "child again\n");
+    commit_file(&dir, "a.txt", "parent again\n");
+    merge(&mut rig, &child).await.unwrap();
+    assert_eq!(rig.merges().await.len(), 1);
+    rig.call(Request::DeleteThread { thread_id: child }).await;
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+/// Threads of one project in folders of their own, each a repository: each solves its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_in_their_own_folders_each_have_their_merge() {
+    let data = temp_dir("data");
+    let mut server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    rig.project = p;
+    let mut all = Vec::new();
+    for title in ["one", "two"] {
+        let t = rig.new_thread(title).await;
+        let Workspace::Folder { path } = rig.snapshot_thread(&t).await.workspace else {
+            panic!("no folder")
+        };
+        let d = PathBuf::from(path);
+        dirty_repo(&d);
+        branch_with(&d, "fix", "a.txt", "fixed\n");
+        std::fs::write(d.join("a.txt"), "main\n").unwrap();
+        git_in(&d, &["commit", "-qam", "main"]);
+        rig.switch(&t, "fix", false).await.unwrap();
+        let before = exactly(&d);
+        let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+        assert_eq!(rig.update(&t).await, Ok(found));
+        assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+        all.push((t, d, before));
+    }
+    assert_eq!(rig.merges().await.len(), 2);
+    drop(rig);
+    server.shutdown().await;
+    server = start_offline(&data).await;
+    let id = all[0].0.clone();
+    rig = Rig::new_existing(server.pairing(), &all[0].1, id).await;
+    assert_eq!(rig.merges().await.len(), 2);
+    for (t, d, before) in &all {
+        assert_ne!(exactly(d), *before);
+        rig.undo_merge(t).await.unwrap();
+        assert_eq!(exactly(d), *before);
+    }
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
+/// Conflicts are finished and undone by a person's press only.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_have_no_tool_for_an_open_merge() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", serde_json::json!({})).await;
+    let list = mcp.rpc("tools/list", serde_json::json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"spawn_thread"), "{names:?}");
+    let about = |n: &&&str| {
+        ["merge", "conflict", "stash", "rebase", "push"]
+            .iter()
+            .any(|w| n.contains(w))
+            || n.starts_with("move")
+    };
+    let found: Vec<_> = names.iter().filter(about).collect();
+    // It merges a sub-thread's branch, and stops at conflicts.
+    assert_eq!(found, [&"merge_thread"]);
+    server.shutdown().await;
+}
+
+impl Rig {
+    async fn preview(&mut self, t: &ThreadId) -> MovePreview {
+        let thread_id = t.clone();
+        match self.call(Request::PreviewMove { thread_id }).await {
+            Response::MovePreview(found) => found,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn go(&mut self, t: &ThreadId, to: MoveTo, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::MoveThread {
+            thread_id: t.clone(),
+            to,
+            stash,
+        })
+        .await
+    }
+
+    /// To a worktree on `bunshn/budget`, with the files that the preview ticks.
+    async fn go_there(&mut self, t: &ThreadId) -> PathBuf {
+        let files = self.preview(t).await.files.into_iter();
+        let files = files.filter(|f| f.mine).map(|f| f.file.path).collect();
+        let branch = "bunshn/budget".to_owned();
+        let to = MoveTo::Worktree { branch, files };
+        assert_eq!(self.go(t, to, false).await, Ok(SyncOutcome::Done));
+        let Workspace::Worktree { path, .. } = self.snapshot_thread(t).await.workspace else {
+            panic!("not moved")
+        };
+        PathBuf::from(path)
+    }
+}
+
+/// A moved thread's worktree is made ready like a new one, and its next message waits for that.
+/// On the way back the setup ends first, and what waited goes in the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_sets_the_worktree_up_and_the_way_back_ends_that() {
+    use bunshn_protocol::StepState;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let slow = format!("{}; {}", until_go(), write_line("one", false));
+    let mut rig = setup_rig(&server, &dir, &[("Slow", slow)]).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Other").await,
+    );
+    turn_in(&mut rig, &t, &dir, "[fs write a.txt=1] [text]").await;
+    let found = rig.preview(&t).await;
+    assert_eq!((found.copies, found.listed), (vec![".env".into()], false));
+    std::fs::write(dir.join(".worktreeinclude"), ".env.*\n").unwrap();
+    std::fs::write(dir.join(".env.local"), "B=2").unwrap();
+    git_in(&dir, &["add", ".worktreeinclude"]);
+    git_in(&dir, &["commit", "-qm", "include"]);
+    let found = rig.preview(&t).await;
+    let names = vec![".env.local".to_owned()];
+    assert_eq!((found.copies, found.listed), (names, true));
+
+    let wt = rig.go_there(&t).await;
+    rig.thread = t.clone();
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    assert_eq!(read(&wt, ".env.local"), "B=2");
+    assert!(wt.join("a.txt").exists() && dir.join(".env.local").exists());
+    let before = user_texts(&mut rig).await;
+    let send = |id: &ThreadId| Request::SendPrompt {
+        thread_id: id.clone(),
+        text: "next [text]".into(),
+    };
+    rig.call(send(&t)).await;
+    assert_eq!(user_texts(&mut rig).await, before);
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&wt), ["one"]);
+    wait_users(&mut rig, &[before[0].as_str(), "next [text]"]).await;
+
+    std::fs::remove_file(dir.join("go")).unwrap();
+    let to = MoveTo::Worktree {
+        branch: "bunshn/other".into(),
+        files: Vec::new(),
+    };
+    rig.thread = other.clone();
+    assert_eq!(rig.go(&other, to, false).await, Ok(SyncOutcome::Done));
+    let wt = worktree_of(&rig.snapshot_thread(&other).await);
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    rig.call(send(&other)).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    let done = rig.go(&other, MoveTo::Switch, false).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    wait_users(&mut rig, &["next [text]"]).await;
+    let left = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert!(left.setups.iter().all(|s| s.thread_id != other));
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(read(&dir, ".env"), "A=1");
+    server.shutdown().await;
+}
+
+/// There with its own files and its sub-thread, and back by switching the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_to_a_worktree_with_its_files_and_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "/out\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "ignore"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Search").await,
+    );
+    let spawn = Request::SpawnThread {
+        parent_id: t.clone(),
+        title: "Tests".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    turn_in(
+        &mut rig,
+        &t,
+        &dir,
+        "[fs write a.txt=1; write new.txt=2] [text]",
+    )
+    .await;
+    turn_in(
+        &mut rig,
+        &other,
+        &dir,
+        "[fs write b.txt=3; write a.txt=4] [text]",
+    )
+    .await;
+    turn_in(&mut rig, &child.id, &dir, "[fs write child.txt=5] [text]").await;
+    std::fs::write(dir.join("notes.txt"), "my own\n").unwrap();
+    let main = head(&dir);
+
+    let found = rig.preview(&t).await;
+    assert_eq!(found.branch, "bunshn/budget");
+    assert_eq!(found.local.as_deref(), Some("main"));
+    assert_eq!(found.along, std::slice::from_ref(&child.id));
+    let whose: Vec<_> = (found.files.iter())
+        .filter(|f| !f.file.path.ends_with(".log"))
+        .map(|f| (f.file.path.as_str(), f.mine, f.others.contains(&other)))
+        .collect();
+    let want = [
+        ("a.txt", true, true),
+        ("b.txt", false, true),
+        ("child.txt", true, false),
+        ("new.txt", true, false),
+        ("notes.txt", false, false),
+    ];
+    assert_eq!(whose, want);
+
+    // Not while another thread works in the folder.
+    rig.thread = other.clone();
+    rig.prompt("[slow]").await;
+    while rig.status() != Some(ThreadStatus::Working) {
+        rig.next_msg().await;
+    }
+    let to = MoveTo::Worktree {
+        branch: "bunshn/budget".into(),
+        files: vec!["a.txt".into()],
+    };
+    let refused = rig.go(&t, to, false).await.unwrap_err();
+    assert!(refused.contains("\"Search\" is working"), "{refused}");
+    rig.call(Request::Interrupt {
+        thread_id: other.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+
+    let was = read(&dir, "a.txt");
+    let wt = rig.go_there(&t).await;
+    assert_eq!(read(&wt, "a.txt"), was);
+    assert_eq!(git_in(&wt, &["branch", "--show-current"]), "bunshn/budget");
+    assert!(wt.join("new.txt").exists() && wt.join("child.txt").exists());
+    assert!(!wt.join("notes.txt").exists() && !dir.join("new.txt").exists());
+    assert!(dir.join("notes.txt").exists() && dir.join("b.txt").exists());
+    assert_eq!(read(&dir, "a.txt"), "one\n");
+    let at = rig.snapshot_thread(&child.id).await.workspace;
+    assert_eq!(at, rig.snapshot_thread(&t).await.workspace);
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(rig.stashes().await, []);
+
+    // It goes on there, and what it did before the move can still be undone.
+    turn_in(&mut rig, &t, &wt, "[fs write there.txt=6] [text]").await;
+    assert!(wt.join("there.txt").exists() && !dir.join("there.txt").exists());
+    git_in(&wt, &["add", "there.txt"]);
+    git_in(&wt, &["commit", "-qm", "there"]);
+    std::fs::create_dir(wt.join("out")).unwrap();
+    std::fs::write(wt.join("out/x"), "x").unwrap();
+
+    // Back: the files there have to go somewhere first.
+    let found = rig.preview(&child.id).await;
+    assert_eq!(found.along, std::slice::from_ref(&t));
+    assert!(found.there.contains(&other) && !found.there.contains(&t));
+    let ignored = found
+        .ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.ends_with(".log"));
+    assert_eq!(
+        (found.commits, ignored.collect::<Vec<_>>()),
+        (1, vec!["out/"])
+    );
+    let (there, local) = (exactly(&wt), exactly(&dir));
+    let files = blocked(rig.go(&child.id, MoveTo::Switch, false).await);
+    assert!(files.contains(&("notes.txt".into(), None)), "{files:?}");
+    assert!(files.contains(&("b.txt".into(), Some(other.clone()))));
+    assert_eq!((exactly(&wt), exactly(&dir)), (there, local));
+
+    let open = read(&wt, "a.txt");
+    let done = rig.go(&child.id, MoveTo::Switch, true).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "bunshn/budget");
+    assert_eq!(read(&dir, "a.txt"), open);
+    assert!(dir.join("there.txt").exists() && !dir.join("notes.txt").exists());
+    for id in [&t, &child.id, &other] {
+        let now = rig.snapshot_thread(id).await;
+        assert_eq!(now.workspace, Workspace::Main);
+        assert_eq!(now.branch.as_deref(), Some("bunshn/budget"));
+    }
+    let [s] = &rig.stashes().await[..] else {
+        panic!("one stash, of the local checkout")
+    };
+    assert_eq!(s.branch, "main");
+    assert_eq!(git_in(&dir, &["rev-parse", "main"]), main);
+    server.shutdown().await;
+}
+
+/// Back by merging: conflicts are found first and solved in the worktree. What was not committed
+/// comes along so, and the turns from before cannot be undone any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_back_by_merging_its_branch() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Budget").await;
+    let wt = rig.go_there(&t).await;
+    let turn = turn_in(&mut rig, &t, &wt, "[fs write a.txt=1] [text]").await;
+    git_in(&wt, &["add", "a.txt"]);
+    git_in(&wt, &["commit", "-qm", "mine"]);
+    std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+    git_in(&dir, &["commit", "-qam", "main"]);
+    let before = (exactly(&wt), exactly(&dir));
+
+    let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+    assert_eq!(rig.go(&t, MoveTo::Merge, false).await, Ok(found));
+    assert_eq!((exactly(&wt), exactly(&dir)), before);
+    let m = rig.merge_when(|_| true).await;
+    assert_eq!((m.from.as_str(), m.started), ("main", false));
+    assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+    let refused = rig.go(&t, MoveTo::Switch, false).await.unwrap_err();
+    assert!(refused.contains("being solved"), "{refused}");
+    std::fs::write(wt.join("a.txt"), "both\n").unwrap();
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine\n").unwrap();
+    assert_eq!(rig.go(&t, MoveTo::Merge, true).await, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "main");
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    assert_eq!(
+        (read(&dir, "open.txt"), read(&dir, "notes.txt")),
+        ("open\n".into(), "mine\n".into())
+    );
+    assert_eq!(rig.stashes().await, []);
+    assert!(git_in(&dir, &["branch", "--list", "bunshn/budget"]).contains("budget"));
+    let now = rig.snapshot_thread(&t).await;
+    assert_eq!(
+        (now.workspace, now.branch.as_deref()),
+        (Workspace::Main, Some("main"))
+    );
+    let undo = Request::RewindToTurn {
+        thread_id: t.clone(),
+        turn_id: turn.turn_id,
+    };
+    rig.try_call(undo).await.unwrap_err();
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    server.shutdown().await;
+}
+
+/// Each harness goes on in the new folder with the session it has, there and back; one that cannot
+/// gets the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_along_both_ways() {
+    let one = async |(provider, flag): (Provider, Option<&str>)| {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        init_repo(&dir);
+        // The fakes keep there what the real ones have in the user's home.
+        std::fs::write(dir.join(".git/info/exclude"), "fake-*\n").unwrap();
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let t = rig.thread.clone();
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.prompt("zero means never retry [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let wt = rig.go_there(&t).await;
+        if let Some(flag) = flag {
+            std::fs::write(wt.join(flag), "").unwrap();
+        }
+        rig.prompt("go on there [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let n = usize::from(flag.is_some());
+        assert_eq!(handoffs(&mut rig).await.len(), n, "{provider:?}");
+        if flag.is_none() {
+            let done = rig.go(&t, MoveTo::Switch, false).await;
+            assert_eq!(done, Ok(SyncOutcome::Done), "{provider:?}");
+            assert!(!wt.exists(), "{provider:?}");
+            rig.prompt("and on here [text]").await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            assert_eq!(handoffs(&mut rig).await.len(), 0, "{provider:?}");
+        }
+        server.shutdown().await;
+    };
+    let cases = [
+        (Provider::ClaudeCode, None),
+        (Provider::Codex, None),
+        (Provider::OpenCode, None),
+        (Provider::Grok, None),
+        (Provider::OpenCode, Some("fake-stays")),
+        (Provider::Grok, Some("fake-forget")),
+    ];
+    let [a, b, c, d, e, f] = cases.map(one);
+    tokio::join!(a, b, c, d, e, f);
+}
+
+// ---- rebasing ----
+
+impl Rig {
+    async fn rebased(&mut self) -> Vec<Rebased> {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot.unwrap().rebased
+    }
+
+    async fn set_rebase(&mut self) {
+        let req = Request::SetUpdateMethod {
+            project_id: self.project.id.clone(),
+            method: UpdateMethod::Rebase,
+        };
+        self.call(req).await;
+    }
+
+    async fn bring(
+        &mut self,
+        t: &ThreadId,
+        what: MergeOf,
+        method: UpdateMethod,
+    ) -> Result<SyncOutcome, String> {
+        self.sync(Request::BringIn {
+            thread_id: t.clone(),
+            what,
+            method,
+            stash: false,
+        })
+        .await
+    }
+
+    async fn pull(&mut self, t: &ThreadId) -> Result<SyncOutcome, String> {
+        self.sync(Request::Pull {
+            thread_id: t.clone(),
+            stash: false,
+        })
+        .await
+    }
+
+    async fn undo_rebase(&mut self, t: &ThreadId, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::UndoRebase {
+            thread_id: t.clone(),
+            stash,
+        })
+        .await
+    }
+
+    async fn force_push(&mut self, t: &ThreadId, expect: &str) -> Result<(), String> {
+        let req = Request::ForcePush {
+            thread_id: t.clone(),
+            expect: expect.into(),
+        };
+        self.try_call(req).await.map(drop).map_err(|e| e.message)
+    }
+}
+
+fn head(dir: &Path) -> String {
+    git_in(dir, &["rev-parse", "HEAD"])
+}
+
+/// First lines of the commits of `branch` that `main` lacks, oldest first.
+fn own(dir: &Path) -> Vec<String> {
+    let log = git_in(dir, &["log", "--reverse", "--format=%s", "main..HEAD"]);
+    log.lines().map(str::to_owned).collect()
+}
+
+/// A project that rebases, whose remote is a bare repository, and a thread in a worktree with two
+/// commits while `main` got one.
+async fn rebasing(data: &Path, dir: &Path) -> (Server, Rig, ThreadId, PathBuf, PathBuf) {
+    dirty_repo(dir);
+    let bare = temp_dir("bare");
+    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+    let server = start_offline(data).await;
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    rig.set_rebase().await;
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    commit_file(&wt, "one.txt", "1\n");
+    commit_file(&wt, "two.txt", "2\n");
+    commit_file(dir, "main.txt", "main\n");
+    (server, rig, t, wt, bare)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_nobody_else_has_goes_through_and_can_be_undone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, _) = rebasing(&data, &dir).await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let list = rig.branches(&t, false).await;
+    assert_eq!((list.rebases, list.merges_why), (true, None));
+    let before = exactly(&wt);
+
+    assert_eq!(blocked(rig.update(&t).await), [("open.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    rig.events.clear();
+    let update = Request::UpdateFromBase {
+        thread_id: t.clone(),
+        stash: true,
+    };
+    assert_eq!(rig.sync(update.clone()).await, Ok(SyncOutcome::Done));
+    assert_eq!(
+        rig.notes(),
+        ["Rebased onto main: 2 commits", "Brought back 1 file"]
+    );
+    // Without conflicts there is nothing to see of it on the way.
+    let card = |(_, e): &(u64, Event)| matches!(e, Event::MergesChanged { merges, .. } if !merges.is_empty());
+    assert!(!rig.events.iter().any(card));
+    assert_eq!(own(&wt), ["one.txt", "two.txt"]);
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD~2"]), head(&dir));
+    assert_eq!(read(&wt, "main.txt"), "main\n");
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    let [r] = &rig.rebased().await[..] else {
+        panic!("no rebase")
+    };
+    assert!(r.is_in(&rig.snapshot_thread(&t).await));
+    assert_eq!((r.from.as_str(), r.commits), ("main", 2));
+    assert_eq!((r.undo, &r.push), (true, &None));
+
+    rig.events.clear();
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.notes(), ["Undid the rebase onto main"]);
+    assert_eq!(exactly(&wt), before);
+    assert_eq!(rig.rebased().await, []);
+
+    // Until the next commit.
+    rig.sync(update).await.unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &["commit", "-qm", "more"]);
+    let now = head(&wt);
+    let refused = rig.undo_rebase(&t, true).await.unwrap_err();
+    assert!(refused.contains("cannot be undone"), "{refused}");
+    assert_eq!(head(&wt), now);
+    assert_eq!(rig.rebased().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pushed_branch_is_rebased_after_a_question_and_pushed_with_force() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, bare) = rebasing(&data, &dir).await;
+    let push = Request::Push {
+        thread_id: t.clone(),
+    };
+    rig.call(push.clone()).await;
+    let old = head(&wt);
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    let there = || git_in(&bare, &["rev-parse", &branch]);
+
+    let before = exactly(&wt);
+    let Ok(SyncOutcome::OnRemote(ask)) = rig.update(&t).await else {
+        panic!("no question")
+    };
+    assert_eq!((ask.commits, ask.on_remote), (2, 2));
+    assert_eq!((&ask.branch, ask.remote.as_str()), (&branch, "origin"));
+    assert_eq!(exactly(&wt), before);
+
+    let rebase = (MergeOf::Base, UpdateMethod::Rebase);
+    assert_eq!(
+        rig.bring(&t, rebase.0, rebase.1).await,
+        Ok(SyncOutcome::Done)
+    );
+    assert_eq!(there(), old, "nothing is pushed yet");
+    let r = rig.rebased().await.remove(0);
+    let p = r.push.unwrap();
+    assert_eq!((p.commits, p.on_remote, p.moved), (2, 2, false));
+    assert_eq!((r.undo, &p.expect), (true, &old));
+    // The old commits are no news, and are not merged back in.
+    assert_eq!(rig.branches(&t, false).await.behind, 0);
+    let refused = rig.pull(&t).await.unwrap_err();
+    assert!(refused.contains("nothing new"), "{refused}");
+    let refused = rig.try_call(push.clone()).await.unwrap_err().message;
+    assert!(refused.contains("only a force-push"), "{refused}");
+
+    // The host says no: undo is still there.
+    let hook = bare.join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho no force here >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let refused = rig.force_push(&t, &old).await.unwrap_err();
+    assert!(refused.contains("no force here"), "{refused}");
+    assert_eq!(there(), old);
+    std::fs::remove_file(&hook).unwrap();
+    assert!(rig.rebased().await[0].undo);
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(exactly(&wt), before);
+
+    // Not over another commit than the one that was shown.
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let refused = rig.force_push(&t, &head(&dir)).await.unwrap_err();
+    assert!(refused.contains("meanwhile"), "{refused}");
+    rig.force_push(&t, &old).await.unwrap();
+    assert_eq!(there(), head(&wt));
+    assert_eq!(rig.rebased().await, []);
+    let refused = rig.undo_rebase(&t, false).await.unwrap_err();
+    assert!(refused.contains("cannot be undone"), "{refused}");
+
+    // Nothing else goes on in the checkout while it is pushed.
+    commit_file(&dir, "main1.txt", "main\n");
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let hooks = PathBuf::from(git_in(
+        &dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    ));
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    let (on, go) = (data.join("pushing"), data.join("go"));
+    let sh = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let wait = format!(
+        "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -e \"{}\" ]; do sleep 0.05; done\n",
+        sh(&on),
+        sh(&go)
+    );
+    std::fs::write(&hook, wait).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut second = Rig::new_existing(server.pairing(), &dir, t.clone()).await;
+    let expect = there();
+    let meanwhile = async {
+        wait_file(&on).await;
+        let to = SwitchTo::New("other".into());
+        let switch = Request::SwitchBranch {
+            thread_id: t.clone(),
+            to,
+            stash: false,
+        };
+        let mut switched = std::pin::pin!(second.sync(switch));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut switched).await;
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!(git_in(&wt, &["branch", "--show-current"]), branch);
+        std::fs::write(&go, "").unwrap();
+        switched.await.unwrap();
+    };
+    let (pushed, ()) = tokio::join!(rig.force_push(&t, &expect), meanwhile);
+    pushed.unwrap();
+    std::fs::remove_file(&hook).unwrap();
+    git_in(&wt, &["switch", "-q", &branch]);
+    assert_eq!(there(), head(&wt));
+
+    // Someone pushes before the force-push: theirs stays, and comes in by a merge.
+    commit_file(&dir, "main2.txt", "main\n");
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let seen = there();
+    let other = colleague(&bare);
+    git_in(&other, &["switch", "-q", &branch]);
+    commit_file(&other, "theirs.txt", "theirs\n");
+    git_in(&other, &["push", "-q", "origin", &branch]);
+    let theirs = there();
+    let refused = rig.force_push(&t, &seen).await.unwrap_err();
+    assert!(refused.contains("meanwhile; pull first"), "{refused}");
+    assert_eq!(there(), theirs);
+    let r = rig.rebased().await.remove(0);
+    assert!(r.push.unwrap().moved);
+    assert_eq!(rig.branches(&t, false).await.behind, 1);
+    let refused = rig.force_push(&t, &theirs).await.unwrap_err();
+    assert!(refused.contains("meanwhile"), "{refused}");
+    rig.events.clear();
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert!(rig.notes()[0].contains("the branch was rebased here"));
+    assert_eq!(read(&wt, "theirs.txt"), "theirs\n");
+    rig.call(push).await;
+    assert_eq!(there(), head(&wt));
+    assert_eq!(rig.rebased().await, []);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_that_others_build_on_is_merged_and_the_chat_says_why() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, _) = rebasing(&data, &dir).await;
+    let start = head(&wt);
+    let merged = async |rig: &mut Rig, why: &str| {
+        let list = rig.branches(&t, false).await;
+        assert_eq!(
+            (list.rebases, list.merges_why.as_deref()),
+            (false, Some(why))
+        );
+        rig.events.clear();
+        assert_eq!(rig.update(&t).await, Ok(SyncOutcome::Done));
+        let note = rig.notes().remove(0);
+        assert!(
+            note.ends_with(&format!("Merged, not rebased: {why}")),
+            "{note}"
+        );
+        assert_eq!(git_in(&wt, &["log", "-1", "--format=%P"]).len(), 81);
+        git_in(&wt, &["reset", "-q", "--hard", &start]);
+    };
+
+    // Somebody else's commit.
+    let theirs = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+    std::fs::write(wt.join("x.txt"), "x\n").unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &[&theirs[..], &["commit", "-qm", "theirs"]].concat());
+    merged(&mut rig, "somebody else has commits on the branch").await;
+
+    // A merge commit.
+    git_in(&wt, &["switch", "-qc", "side", "HEAD~1"]);
+    commit_file(&wt, "side.txt", "side\n");
+    git_in(&wt, &["switch", "-q", "-"]);
+    git_in(&wt, &["merge", "-q", "--no-edit", "side"]);
+    git_in(&wt, &["branch", "-qD", "side"]);
+    merged(&mut rig, "the branch has merge commits").await;
+
+    // Another thread's branch started here; one from `main` does not count.
+    let far = rig.new_thread("Far").await;
+    rig.worktree(&far, None).await;
+    assert!(rig.branches(&t, false).await.rebases);
+    let near = rig.new_thread("Near").await;
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    rig.worktree(&near, Some(&branch)).await;
+    merged(&mut rig, "“Near” started from this branch").await;
+    server.shutdown().await;
+}
+
+/// A thread with three commits, of which the second and the third conflict with `main`.
+async fn commits_that_conflict(data: &Path, dir: &Path) -> (Server, Rig, ThreadId, PathBuf) {
+    dirty_repo(dir);
+    commit_file(dir, "a.txt", LINES);
+    let server = start_offline(data).await;
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    rig.set_rebase().await;
+    let t = rig.new_thread("Mine").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    commit_file(&wt, "one.txt", "1\n");
+    let with = |a: &str, b: &str| LINES.replace("one", a).replace("seven", b);
+    commit_file(&wt, "a.txt", &with("mine 1", "seven"));
+    git_in(&wt, &["commit", "-q", "--amend", "-m", "Mine (first)"]);
+    commit_file(&wt, "a.txt", &with("mine 1", "mine 7"));
+    commit_file(dir, "a.txt", &with("main 1", "main 7"));
+    (server, rig, t, wt)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_is_solved_one_commit_at_a_time() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt) = commits_that_conflict(&data, &dir).await;
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+    let found = Ok(SyncOutcome::Conflicts(vec!["a.txt".into()]));
+    assert_eq!(rig.update(&t).await, found);
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|m| !m.started).await;
+    let step = m.step.clone().unwrap();
+    assert_eq!(
+        (step.at, step.of, step.subject.as_str()),
+        (2, 3, "Mine (first)")
+    );
+    assert_eq!(m.places(), (1, 1));
+
+    // Undone half way, all is as it was.
+    let next = async |rig: &mut Rig, keep: Keep| {
+        let f = rig.conflict(&t, "a.txt").await;
+        rig.resolve(&t, &f, 0, keep).await.unwrap();
+        rig.finish_merge(&t).await
+    };
+    assert_eq!(rig.start_merge(&t, true).await, Ok(SyncOutcome::Done));
+    let f = rig.conflict(&t, "a.txt").await;
+    assert_eq!(
+        places(&f),
+        [("mine 1\n", "main 1\n")],
+        "the branch's is ours"
+    );
+    assert_eq!(next(&mut rig, Keep::Ours).await, Ok(SyncOutcome::Done));
+    let m = rig.merge_when(|m| m.places() == (1, 1)).await;
+    assert_eq!(m.step.unwrap().at, 3);
+    let status = rig.git_status(&t).await;
+    assert_eq!(status.branch.as_deref(), Some("bunshn/mine"));
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+    assert_eq!((rig.merges().await, rig.rebased().await), (vec![], vec![]));
+
+    // To the end. The message names the commit.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, true).await.unwrap();
+    let ask = Request::PrepareMergeFix {
+        thread_id: t.clone(),
+    };
+    let Response::CheckFix { text, .. } = rig.call(ask).await else {
+        panic!("no message")
+    };
+    for part in [
+        "\"bunshn/mine\" is being rebased onto \"main\"",
+        "Commit 2 of 3, \"Mine (first)\"",
+        "do not continue or abort the rebase",
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+    let refused = rig.finish_merge(&t).await.unwrap_err();
+    assert_eq!(refused, "1 place left to solve");
+    next(&mut rig, Keep::Both).await.unwrap();
+    rig.events.clear();
+    assert_eq!(next(&mut rig, Keep::Theirs).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.merges().await, []);
+    // The last one had nothing left of its own.
+    assert_eq!(own(&wt), ["one.txt", "Mine (first)"]);
+    assert!(read(&wt, "a.txt").starts_with("mine 1\nmain 1\ntwo\n"));
+    assert_eq!(read(&wt, "open.txt"), "open\n");
+    assert_eq!(rig.notes()[0], "Rebased onto main: 2 commits");
+    assert_eq!(rig.undo_rebase(&t, true).await, Ok(SyncOutcome::Done));
+    assert_eq!(exactly(&wt), before);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebase_outlives_the_server_the_agent_and_a_change_of_mind() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt) = commits_that_conflict(&data, &dir).await;
+    let before = exactly(&wt);
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    server.shutdown().await;
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(!rig.merge_when(|m| m.started).await.stuck);
+
+    // Merged instead: the same conflicts as one.
+    let instead = rig.bring(&t, MergeOf::Base, UpdateMethod::Merge).await;
+    assert_eq!(instead, Ok(SyncOutcome::Conflicts(vec!["a.txt".into()])));
+    assert_eq!(exactly(&wt), before);
+    let m = rig.merge_when(|m| !m.started).await;
+    assert_eq!((m.step, m.files[0].places), (None, 2));
+
+    // Cut off while it was being started.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    server.shutdown().await;
+    in_db(
+        &data,
+        "UPDATE merges SET json = json_set(json, '$.phase', 'Starting')",
+    );
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    assert!(rig.merge_when(|m| m.started).await.stuck);
+    rig.undo_merge(&t).await.unwrap();
+    assert_eq!(exactly(&wt), before);
+
+    // Somebody goes on with it in a terminal, to the end.
+    rig.update(&t).await.unwrap();
+    rig.start_merge(&t, false).await.unwrap();
+    for _ in 0..2 {
+        std::fs::write(wt.join("a.txt"), format!("{}\n", head(&wt))).unwrap();
+        git_in(&wt, &["add", "."]);
+        let mut go = std::process::Command::new("git");
+        go.args(["-c", "core.editor=true", "rebase", "--continue"]);
+        go.current_dir(&wt).output().unwrap();
+        rig.branches(&t, false).await;
+        turn_in(&mut rig, &t, &wt, "[text]").await;
+    }
+    let m = rig.merge_when(|m| m.committed).await;
+    assert_eq!(m.places().0, 0);
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(own(&wt).len(), 3);
+    assert!(rig.rebased().await[0].undo);
+    assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
+    assert_eq!(
+        exactly(&wt).3.len(),
+        before.3.len() + 1,
+        "and the agent's log"
+    );
+    assert_eq!(own(&wt), ["one.txt", "Mine (first)", "a.txt"]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_rebases_own_commits_and_takes_a_branch_that_was_replaced() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig, t, wt, bare) = rebasing(&data, &dir).await;
+    rig.call(Request::Push {
+        thread_id: t.clone(),
+    })
+    .await;
+    let branch = git_in(&wt, &["branch", "--show-current"]);
+    let other = colleague(&bare);
+    git_in(&other, &["switch", "-q", &branch]);
+    commit_file(&other, "theirs.txt", "theirs\n");
+    git_in(&other, &["push", "-q", "origin", &branch]);
+    commit_file(&wt, "three.txt", "3\n");
+    git_in(&wt, &["fetch", "-q"]);
+
+    // Its own commit is on no remote: no question, and a plain push will do.
+    let refused = rig.update(&t).await.unwrap_err();
+    assert!(refused.contains("pull first"), "{refused}");
+    rig.events.clear();
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(rig.notes(), ["Pulled: 1 commit, and your 1 on top"]);
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD~1"]), head(&other));
+    let r = rig.rebased().await.remove(0);
+    assert_eq!((r.undo, r.push), (true, None));
+    rig.call(Request::Push {
+        thread_id: t.clone(),
+    })
+    .await;
+    assert_eq!(rig.rebased().await, []);
+
+    // Replaced from another computer, with nothing of our own: theirs is taken.
+    let replace = |text: &str| {
+        git_in(&other, &["fetch", "-q"]);
+        git_in(&other, &["reset", "-q", "--hard", "origin/main"]);
+        commit_file(&other, "again.txt", text);
+        git_in(&other, &["push", "-q", "--force", "origin", &branch]);
+        git_in(&wt, &["fetch", "-q"]);
+    };
+    replace("1\n");
+    std::fs::write(wt.join("one.txt"), "open\n").unwrap();
+    let before = exactly(&wt);
+    assert_eq!(blocked(rig.pull(&t).await), [("one.txt".into(), None)]);
+    assert_eq!(exactly(&wt), before);
+    git_in(&wt, &["checkout", "-q", "one.txt"]);
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Done));
+    assert_eq!(head(&wt), head(&other));
+    assert!(!wt.join("one.txt").exists());
+
+    // With a commit of our own it stops first.
+    commit_file(&wt, "mine.txt", "mine\n");
+    let mine = head(&wt);
+    replace("2\n");
+    assert_eq!(rig.pull(&t).await, Ok(SyncOutcome::Replaced(1)));
+    assert_eq!(head(&wt), mine);
+    let take = Request::TakeRemote {
+        thread_id: t.clone(),
+        stash: false,
+    };
+    rig.events.clear();
+    assert_eq!(rig.sync(take.clone()).await, Ok(SyncOutcome::Done));
+    let note = rig.notes().remove(0);
+    let name = format!("{branch}-mine");
+    assert!(
+        note.ends_with(&format!("your commits are on {name}")),
+        "{note}"
+    );
+    assert_eq!(git_in(&wt, &["rev-parse", &name]), mine);
+    assert_eq!(head(&wt), head(&other));
+    rig.sync(take).await.unwrap_err();
     server.shutdown().await;
 }

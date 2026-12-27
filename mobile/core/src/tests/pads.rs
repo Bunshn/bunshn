@@ -17,6 +17,7 @@ fn page(id: i64, version: u64, text: &str) -> ScratchPage {
         version,
         by: None,
         mark: 0,
+        web: false,
     }
 }
 

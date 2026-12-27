@@ -319,6 +319,31 @@ fn link(text: &str) -> Option<(&str, &str)> {
     (!label.contains(['[', ']']) && !address.contains(' ')).then_some((label, rest))
 }
 
+/// A single letter finds too much, unless it is a whole word, as in Chinese or Japanese.
+pub fn enough(query: &str) -> bool {
+    query.chars().count() > 1 || !query.is_ascii()
+}
+
+/// A snippet that has its first match within `lead` characters, for a narrow place.
+pub fn near(s: &Snippet, lead: usize) -> Snippet {
+    let first = s.marks.first().map_or(0, |m| m.0 as usize);
+    let Some(before) = s.text.get(..first) else {
+        return s.clone();
+    };
+    let from = before.char_indices().rev().take(lead).last();
+    let from = from.map_or(first, |(i, _)| i);
+    if from <= '…'.len_utf8() {
+        return s.clone();
+    }
+    // From the start of a word, if one starts there.
+    let from = before[from..].find(' ').map_or(from, |i| from + i + 1);
+    let by = |at: u32| at.saturating_sub(from as u32) + '…'.len_utf8() as u32;
+    Snippet {
+        text: format!("…{}", &s.text[from..]),
+        marks: s.marks.iter().map(|&(a, b)| (by(a), by(b))).collect(),
+    }
+}
+
 /// One line of `text` around the longest term.
 pub fn snippet(text: &str, terms: &[Term]) -> Snippet {
     let longest = terms.iter().max_by_key(|t| t.text.len());
@@ -542,5 +567,17 @@ mod tests {
         let sent = review::join("Fix", std::slice::from_ref(&c));
         assert_eq!(shown(Role::User, &sent), "Fix\n\nWhy?");
         assert_eq!(shown(Role::User, &review::join("", &[c])), "Why?");
+    }
+
+    #[test]
+    fn a_narrow_place_starts_close_to_the_match() {
+        let long = "one two three four five six seven needle and more";
+        let s = snippet(long, &terms("needle"));
+        let short = near(&s, 12);
+        assert_eq!(short.text, "…six seven needle and more");
+        let (a, b) = short.marks[0];
+        assert_eq!(&short.text[a as usize..b as usize], "needle");
+        assert_eq!(near(&s, 200), s);
+        assert!(enough("ab") && enough("検") && !enough("a"));
     }
 }

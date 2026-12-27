@@ -5,7 +5,7 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, GOAL_NOTE, HANDOFF,
-    HalfAnswer, HandedOver, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
+    HalfAnswer, HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -159,6 +159,11 @@ pub enum Item {
         /// That message is on an earlier page.
         early: bool,
     },
+    /// What the agent did with a note.
+    Note {
+        card: NoteCard,
+        at: i64,
+    },
 }
 
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -206,6 +211,7 @@ impl Item {
             Self::Tool(t) => hash(&t.call_id),
             Self::Approval(a) => hash(&a.id.0),
             Self::HandedOver { info, .. } => hash(&format!("handoff {}", info.id)),
+            Self::Note { card, .. } => hash(&format!("note {}", card.id)),
         }
     }
 }
@@ -255,6 +261,10 @@ pub enum Row {
     /// The first message, which waits for the worktree, and the card of what is done to it.
     Waiting,
     Setup,
+    /// The conflicts in the thread's checkout.
+    Merge,
+    /// The branch was rebased, which can be undone or must be pushed.
+    Rebased,
 }
 
 /// How a run of steps is listed.
@@ -333,7 +343,9 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     let msg = |r: &Row| match r {
         Row::User(a, _) | Row::Item(a) => match tl.items.get(a.ix) {
             Some(Item::Msg { role, text, at, .. }) => Some((*role, text.as_str(), *at)),
-            Some(Item::HandedOver { at, .. }) => Some((Role::System, "", *at)),
+            Some(Item::HandedOver { at, .. } | Item::Note { at, .. }) => {
+                Some((Role::System, "", *at))
+            }
             _ => None,
         },
         _ => None,
@@ -380,6 +392,34 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     out
 }
 
+/// The cards about notes go below the reply of a turn that has ended.
+fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow> {
+    let is_note =
+        |r: &TlRow| matches!(r.row, Row::Item(a) if matches!(tl.items[a.ix], Item::Note { .. }));
+    if !rows.iter().any(is_note) {
+        return rows;
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut chunks = rows
+        .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
+        .peekable();
+    while let Some(chunk) = chunks.next() {
+        let reply =
+            |r: &TlRow| matches!(r.row, Row::Item(a) if matches!(tl.items[a.ix], Item::Msg { .. }));
+        let last = chunk.iter().rposition(reply);
+        match last.filter(|_| !working || chunks.peek().is_some()) {
+            None => out.extend_from_slice(chunk),
+            Some(last) => {
+                let (before, after) = chunk.split_at(last + 1);
+                out.extend(before.iter().filter(|r| !is_note(r)));
+                out.extend(before.iter().filter(|r| is_note(r)));
+                out.extend_from_slice(after);
+            }
+        }
+    }
+    out
+}
+
 /// `rows` as `detail` shows them, turn by turn. Once a turn with agent work has ended, its work
 /// folds under a header below its user message. While it runs, the run of steps going on is part
 /// of its "Working" line. [`ChatDetail::ShowAll`] is complete: turns start open and every step is
@@ -404,6 +444,7 @@ fn pared(
         _ => None,
     };
     let minimal = detail == ChatDetail::Minimal;
+    let rows = notes_last(rows, tl, working);
     let mut out = Vec::with_capacity(rows.len() + 8);
     let mut chunks = rows
         .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
@@ -639,6 +680,8 @@ pub struct TimelineState {
     pub fetching: bool,
     /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
+    /// A card whose message is about to come.
+    new_note: Option<NoteCard>,
 }
 
 fn is_cleared(i: &Item) -> bool {
@@ -648,6 +691,11 @@ fn is_cleared(i: &Item) -> bool {
 /// The number of the handoff that a message says in words.
 fn handoff_id(message_id: &str) -> Option<i64> {
     message_id.strip_prefix(HANDOFF)?.parse().ok()
+}
+
+/// The number of the card about a note that a message says in words.
+fn note_id(message_id: &str) -> Option<i64> {
+    message_id.strip_prefix(NOTE)?.parse().ok()
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -701,12 +749,20 @@ impl TimelineState {
                 place(&mut st, &t, &mut placed, m.id);
                 continue;
             }
-            let mut item = Item::named(
-                m.role,
-                m.text.clone(),
-                m.created_at,
-                m.message_id.as_deref(),
-            );
+            let number = m.message_id.as_deref().and_then(note_id);
+            let card = t.notes.iter().find(|c| Some(c.id) == number);
+            let mut item = match card {
+                Some(card) => Item::Note {
+                    card: card.clone(),
+                    at: m.created_at,
+                },
+                None => Item::named(
+                    m.role,
+                    m.text.clone(),
+                    m.created_at,
+                    m.message_id.as_deref(),
+                ),
+            };
             if let Item::Msg { id, .. } = &mut item {
                 *id = Some(m.id);
             }
@@ -885,6 +941,24 @@ impl TimelineState {
         }
         match ev {
             Event::HandedOver { handoff, .. } => self.put_handed_over(handoff, now_ms(), false),
+            // Its message comes next, if the card is new. One on an earlier page has none.
+            Event::NoteChanged { card, .. } => {
+                let same =
+                    |i: &&mut Item| matches!(i, Item::Note { card: c, .. } if c.id == card.id);
+                match self.items.iter_mut().find(same) {
+                    Some(Item::Note { card: c, .. }) => *c = card,
+                    _ => self.new_note = Some(card),
+                }
+            }
+            Event::MessageAppended {
+                message_id: Some(id),
+                ..
+            } if note_id(&id).is_some() => {
+                let card = self.new_note.take();
+                if let Some(card) = card.filter(|c| Some(c.id) == note_id(&id)) {
+                    self.items.push(Item::Note { card, at: now_ms() });
+                }
+            }
             // The same in words.
             Event::MessageAppended { message_id, .. }
                 if message_id.as_deref().and_then(handoff_id).is_some() => {}
@@ -1333,6 +1407,18 @@ impl BunshnApp {
             row: Row::Failed(id),
             muted: false,
         }));
+        if self.merge_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Merge,
+                muted: false,
+            });
+        }
+        if self.rebased_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Rebased,
+                muted: false,
+            });
+        }
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
@@ -1490,6 +1576,10 @@ impl BunshnApp {
                     Some(id) => self.render_handed_over(id, info, cx),
                     None => div().into_any_element(),
                 },
+                Some(Item::Note { card, .. }) => match &self.selected {
+                    Some(id) => self.render_note(id, card, cx),
+                    None => div().into_any_element(),
+                },
                 Some(item) if is_cleared(item) => {
                     let line = || div().flex_1().h(px(1.)).bg(pal.border);
                     div()
@@ -1576,6 +1666,14 @@ impl BunshnApp {
             Row::Failed(run) => self.render_failed_action(run, cx),
             Row::Waiting => self.render_waiting(cx),
             Row::Setup => self.render_setup(cx),
+            Row::Merge => match self.merge_on_screen() {
+                Some(m) => self.render_merge(m, cx),
+                None => div().into_any_element(),
+            },
+            Row::Rebased => match self.rebased_on_screen() {
+                Some(r) => self.render_rebased(r, cx),
+                None => div().into_any_element(),
+            },
         };
         self.chat_row()
             .when(ix > 0, |d| d.pt(px(14.)))
@@ -1886,6 +1984,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         let seq: Vec<String> = st
             .items
@@ -1895,6 +1994,7 @@ mod tests {
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
                 Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Note { card, .. } => format!("note:{}", card.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m5", "a", "b", "ap:ap", "m9", "c"]);
@@ -1927,13 +2027,14 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs,
+            notes: Vec::new(),
         };
         let seen = |st: &TimelineState| -> Vec<String> {
             let name = |i: &Item| match i {
                 Item::Msg { text, .. } => text.clone(),
                 Item::Tool(t) => t.call_id.clone(),
                 Item::HandedOver { info, .. } => format!("over:{}", info.id),
-                Item::Approval(_) => String::new(),
+                Item::Approval(_) | Item::Note { .. } => String::new(),
             };
             st.items.iter().map(name).collect()
         };
@@ -1970,6 +2071,70 @@ mod tests {
             message_id: Some(format!("{HANDOFF}7")),
         });
         assert_eq!(seen(&st), ["m1", "m2", "over:7", "m3", "a"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_card_of_a_note_follows_the_reply() {
+        use bunshn_protocol::{CardState, NoteAct, NoteScope};
+        let card = |id, state| NoteCard {
+            id,
+            note: 1,
+            scope: NoteScope::You,
+            act: NoteAct::Added,
+            state,
+            why: None,
+            title: "t".into(),
+            text: String::new(),
+            files: Vec::new(),
+            version: 1,
+        };
+        let asks = Message {
+            role: Role::User,
+            ..msg(1)
+        };
+        let says = |id| Message {
+            role: Role::System,
+            message_id: Some(format!("{NOTE}7")),
+            ..msg(id)
+        };
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![asks, says(2), msg(3)],
+            notes: vec![card(7, CardState::Applied)],
+            ..Default::default()
+        });
+        let order = |st: &TimelineState, working| -> Vec<bool> {
+            let rows = st.rows(&[], working);
+            let rows = pared(rows, st, ChatDetail::ShowAll, working, &[], &[], |_| false);
+            let its = rows.iter().filter_map(|r| match r.row {
+                Row::Item(a) => Some(matches!(st.items[a.ix], Item::Note { .. })),
+                _ => None,
+            });
+            its.collect()
+        };
+        assert_eq!(order(&st, false), [false, true]);
+        assert_eq!(order(&st, true), [true, false]);
+
+        // What becomes of it shows on the same card; one that is not loaded stays away.
+        let thread_id = ThreadId("t".into());
+        for card in [card(7, CardState::Declined), card(3, CardState::Past)] {
+            let thread_id = thread_id.clone();
+            st.apply(Event::NoteChanged { thread_id, card });
+        }
+        assert_eq!(st.items.len(), 3);
+        assert!(
+            matches!(&st.items[1], Item::Note { card, .. } if card.state == CardState::Declined)
+        );
+        st.apply(Event::NoteChanged {
+            thread_id: thread_id.clone(),
+            card: card(8, CardState::Waiting),
+        });
+        st.apply(Event::MessageAppended {
+            thread_id,
+            role: Role::System,
+            text: "in words".into(),
+            message_id: Some(format!("{NOTE}8")),
+        });
+        assert!(matches!(&st.items[3], Item::Note { card, .. } if card.id == 8));
     }
 
     #[core::prelude::v1::test]
@@ -2053,6 +2218,7 @@ mod tests {
             // The plan followed message 2, which only the older page holds.
             plan_after_message_id: Some(2),
             handoffs: Vec::new(),
+            notes: Vec::new(),
         };
         let mut st =
             TimelineState::from_page(page(vec![msg(5), msg(9)], vec![call("c", 5)]), true, 3);
@@ -2069,6 +2235,7 @@ mod tests {
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
                 Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Note { card, .. } => format!("note:{}", card.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m1", "m2", "m5", "c", "m9"]);
@@ -2132,6 +2299,8 @@ mod tests {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }
+                    Row::Merge => "merge".to_owned(),
+                    Row::Rebased => "rebased".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })
@@ -2151,6 +2320,7 @@ mod tests {
                 }]),
                 plan_after_message_id: Some(2),
                 handoffs: Vec::new(),
+                notes: Vec::new(),
             },
             true,
             0,
@@ -2205,6 +2375,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         assert!(st.cleared());
         assert_eq!(shape(&st.rows(&[], false)), ["~user0#0", "~item1", "item2"]);
@@ -2238,6 +2409,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         for (ix, ok) in [(2, false), (4, true), (8, true)] {
             let Item::Tool(t) = &mut st.items[ix] else {
@@ -2389,6 +2561,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         st.items.push(Item::Approval(ApprovalItem::new(
             ApprovalId("q".into()),
@@ -2411,6 +2584,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
         st.items
@@ -2453,6 +2627,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         st.live = Some(Live {
             message_id: "8".into(),
@@ -2536,6 +2711,7 @@ mod tests {
             }]),
             plan_after_message_id: Some(1),
             handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         let kids = [kid("a", 15, "A")];
         // The first turn has both cards. In the next one they are far up, so its steps stay.
@@ -2602,6 +2778,7 @@ mod tests {
             plan: None,
             plan_after_message_id: None,
             handoffs: Vec::new(),
+            notes: Vec::new(),
         };
         let mut st = TimelineState::from_page(page(vec![user(5), msg(6)]), true, 1);
         let old = st.rows(&[], false);
@@ -2632,6 +2809,7 @@ mod tests {
                 plan: None,
                 plan_after_message_id: None,
                 handoffs: Vec::new(),
+                notes: Vec::new(),
             },
             false,
             0,

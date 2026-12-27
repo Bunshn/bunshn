@@ -469,7 +469,8 @@ pub struct Settings {
     pub aloud: AloudSettings,
     pub chat_width: ChatWidth,
     pub chat_detail: ChatDetail,
-    /// The window's close button hides it to the tray (Windows) rather than quitting.
+    /// The window's close button hides it to the tray (or minimises it, on a Linux without one)
+    /// rather than quitting.
     pub close_to_tray: bool,
     /// UI and chat font family; empty is the bundled Inter.
     pub ui_font: String,
@@ -510,6 +511,8 @@ pub struct Settings {
     pub own_editor: String,
     /// The name of the editor used last.
     pub last_editor: String,
+    /// The user was told that agents share notes.
+    pub memory_told: bool,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -587,6 +590,7 @@ impl Default for Settings {
             auto_update: true,
             own_editor: String::new(),
             last_editor: String::new(),
+            memory_told: false,
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,

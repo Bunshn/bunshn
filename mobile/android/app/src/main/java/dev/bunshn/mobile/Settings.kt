@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +87,11 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
     var keeps by remember { mutableStateOf(app.core.keepsChats()) }
     var cleared by remember { mutableStateOf(false) }
     var licences by remember { mutableStateOf(false) }
+    var memory by rememberSaveable { mutableStateOf(false) }
+    if (memory) return MemoryScreen(app, version, { memory = false }) {
+        app.core.open(it)
+        onBack()
+    }
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(
@@ -146,6 +152,9 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             Choice("Microphone", MICS, prefs.mic) { prefs.mic = it }
 
             Gap()
+            Setting("Memory", Modifier.clickable { memory = true }, "What agents noted for later ones") {
+                Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(15.dp))
+            }
             Toggle("Keep chats on this phone", keeps, "The text of the last 14 days, to read while your computer is away") {
                 app.core.keepChats(it)
                 keeps = app.core.keepsChats()

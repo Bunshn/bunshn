@@ -399,6 +399,7 @@ mod tests {
             version,
             by: Some(ThreadId("t".into())),
             mark: 0,
+            web: false,
         };
         let mut here = Page::new(page("a\nb\nc", 1));
         let theirs = "one\ntwo\nthree\nfour";
@@ -425,6 +426,7 @@ mod tests {
             version: 1,
             by: None,
             mark: 0,
+            web: false,
         };
         let mut before = Page::new(kept.clone());
         before.save(&ThreadId("t".into()), "a one");
@@ -493,6 +495,7 @@ mod tests {
                 version: 1,
                 by: None,
                 mark: 0,
+                web: false,
             };
             let mut last = server.clone();
             let mut devices = [(); 2].map(|()| Device {

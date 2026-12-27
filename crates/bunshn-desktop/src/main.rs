@@ -11,12 +11,15 @@ mod attach;
 mod automations;
 mod below;
 mod branchmenu;
+#[cfg(target_os = "linux")]
+mod browser;
 mod cards;
 mod children;
 mod chrome;
 mod codemap;
 mod complete;
 mod composer;
+mod conflict;
 mod context;
 mod delete;
 mod diagram;
@@ -41,11 +44,16 @@ mod limitlens;
 mod limits;
 mod limitstop;
 mod linked_image;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
+mod memory;
 mod menus;
 mod modelpick;
+mod moving;
 mod net;
+mod notes;
 mod notify;
 mod open_in;
 mod overview;
@@ -58,6 +66,7 @@ mod preview;
 mod projects;
 mod providers;
 mod pull;
+mod rebase;
 mod remote;
 mod review;
 mod runs;
@@ -91,7 +100,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use bunshn_client::choices::{MODES, mode_label};
+use bunshn_client::choices::{MODES, mode_name, mode_named};
 use bunshn_client::words::tokens;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
@@ -291,7 +300,12 @@ struct BunshnApp {
     branch_menu: branchmenu::BranchMenu,
     /// Every stash, of all environments, oldest first in each project.
     stashes: Vec<Stash>,
+    conflicts: conflict::Conflicts,
+    /// Every rebase with something left to do, of all environments.
+    rebased: Vec<bunshn_protocol::Rebased>,
     ws_sel: Entity<Choice>,
+    /// What `ws_sel` offers.
+    ws_items: Vec<&'static str>,
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
     sidebar_shown: bool,
@@ -426,9 +440,9 @@ impl BunshnApp {
         .detach();
         cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some((_, m)) = MODES.iter().find(|(l, _)| *l == v.as_ref())
+                && let Some(m) = this.cview().and_then(|c| mode_named(c.provider, v))
             {
-                this.set_options(None, Some(*m), cx);
+                this.set_options(None, Some(m), cx);
             }
         })
         .detach();
@@ -473,7 +487,15 @@ impl BunshnApp {
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
                 if let SelectEvent::Confirm(Some(v)) = ev {
-                    this.set_new_worktree(v.as_ref() == git::NEW_WORKTREE, window, cx);
+                    let to = v.as_ref();
+                    if this.can_move() && to != this.ws_label() {
+                        if let Some(id) = this.selected.clone() {
+                            this.open_move(id, window, cx);
+                        }
+                        // It shows where the thread is, not where it may go.
+                        return this.sync_selects(window, cx);
+                    }
+                    this.set_new_worktree(to == git::NEW_WORKTREE, window, cx);
                 }
             },
         )
@@ -606,7 +628,10 @@ impl BunshnApp {
             branches: Vec::new(),
             branch_menu: branchmenu::BranchMenu::new(window, cx),
             stashes: Vec::new(),
+            conflicts: conflict::Conflicts::new(),
+            rebased: Vec::new(),
             ws_sel,
+            ws_items: Vec::new(),
             base_sel,
             shells: HashMap::new(),
             shell_key: String::new(),
@@ -845,6 +870,7 @@ impl BunshnApp {
             | Request::SetProjectSetup { project_id, .. }
             | Request::SuggestActions { project_id }
             | Request::ForgetActionsTrust { project_id }
+            | Request::SetUpdateMethod { project_id, .. }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
@@ -1081,9 +1107,12 @@ impl BunshnApp {
         self.sync_agents(window, cx);
         // Warm the composer completions before the first `/`, `@` or `$`.
         self.fetch_commands(false, cx);
-        let mode = SharedString::from(mode_label(v.mode));
-        self.mode_sel
-            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
+        let mode = SharedString::from(mode_name(v.provider, v.mode));
+        let modes = opts(MODES.map(|(_, m)| mode_name(v.provider, m)));
+        self.mode_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(modes), window, cx);
+            s.set_selected_value(&mode, window, cx)
+        });
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
         let hosts: Vec<composer::Opt> = self
             .envs
@@ -1098,17 +1127,7 @@ impl BunshnApp {
             s.set_items(SearchableVec::new(hosts), window, cx);
             s.set_selected_value(&host, window, cx)
         });
-        let ws_label = self.ws_label();
-        let ws_cur = SharedString::from(ws_label);
-        let ws_items = if self.can_new_worktree() {
-            opts([git::LOCAL, git::NEW_WORKTREE])
-        } else {
-            opts([ws_label])
-        };
-        self.ws_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(ws_items), window, cx);
-            s.set_selected_value(&ws_cur, window, cx);
-        });
+        self.sync_places(window, cx);
         self.sync_diff_base(window, cx);
         let base = self.base_label();
         let items = git::branch_opts(&self.branches, base.as_deref());
@@ -1117,6 +1136,26 @@ impl BunshnApp {
             if let Some(b) = base {
                 s.set_selected_value(&SharedString::from(b), window, cx);
             }
+        });
+    }
+
+    /// What the picker of the workspace offers now.
+    fn ws_places(&self) -> Vec<&'static str> {
+        if self.can_new_worktree() {
+            vec![git::LOCAL, git::NEW_WORKTREE]
+        } else if self.can_move() {
+            vec![git::LOCAL, moving::OWN]
+        } else {
+            vec![self.ws_label()]
+        }
+    }
+
+    fn sync_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ws_items = self.ws_places();
+        let (items, now) = (opts(self.ws_items.iter().copied()), self.ws_label());
+        self.ws_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&SharedString::from(now), window, cx);
         });
     }
 
@@ -1464,6 +1503,8 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
+                    self.memory_changed(cx);
+                    self.tell_of_memory(&env_id, window, cx);
                     self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
@@ -1506,8 +1547,12 @@ impl BunshnApp {
                 setups,
                 goals,
                 goal_cap,
+                merges,
+                rebased,
             }) => {
                 self.put_stashes(&env_id, stashes);
+                self.put_merges(&env_id, merges);
+                self.put_rebased(&env_id, rebased);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.flow.suggested.retain(|id, _| !ids.contains(id));
@@ -1648,6 +1693,13 @@ impl BunshnApp {
                 project_id,
                 stashes,
             }) => self.stashes_changed(&project_id, stashes, cx),
+            NetEvent::Event(Event::MergesChanged { project_id, merges }) => {
+                self.merges_changed(&project_id, merges, window, cx);
+            }
+            NetEvent::Event(Event::RebasedChanged {
+                project_id,
+                rebased,
+            }) => self.rebased_changed(&project_id, rebased, cx),
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 let shown = self.selected.as_ref() == Some(&thread_id);
                 let branch = self.git.get(&thread_id).map(|g| &g.branch);
@@ -1706,9 +1758,11 @@ impl BunshnApp {
                     | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
                     | Event::HandedOver { thread_id, .. }
+                    | Event::NoteChanged { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                self.memory_event(&ev, cx);
                 if let Event::ToolCallFinished { .. } = &ev {
                     self.agent_acted(&thread_id, window, cx);
                 }
@@ -1778,6 +1832,9 @@ impl BunshnApp {
                         // A new turn brings the view down; otherwise the list follows the end
                         // unless the user scrolled up.
                         self.stick_bottom();
+                    }
+                    if matches!(ev, Event::TurnCompleted { .. }) {
+                        self.fetch_thread_notes(cx);
                     }
                     let ended = matches!(ev, Event::TurnCompleted { ok: true, .. });
                     self.tl.apply(ev);
@@ -1857,6 +1914,10 @@ impl Render for BunshnApp {
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
+        // The git status, the messages and the agent's state come after the thread was opened.
+        if self.ws_places() != self.ws_items {
+            self.sync_places(window, cx);
+        }
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();
@@ -2427,6 +2488,10 @@ fn main() {
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && linux::show_running_instance() {
+        return;
+    }
     // Release builds have no console, so panics go to `<data>/desktop.log`.
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
@@ -2446,6 +2511,10 @@ fn main() {
         ))
     };
     if update::at_start(&dir, &note) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
         return;
     }
     let settings = Settings::load(&dir);
@@ -2469,6 +2538,8 @@ fn main() {
             install_tray(weak.clone(), window, cx);
             #[cfg(not(windows))]
             notify::listen(weak.clone(), window, cx);
+            #[cfg(target_os = "linux")]
+            linux::install(weak.clone(), window, cx);
             #[cfg(target_os = "macos")]
             mac::install(weak.clone(), window, cx);
             window

@@ -10,5 +10,6 @@ pub fn glyph(p: Provider) -> &'static str {
         Provider::OpenCode => "harness-opencode",
         Provider::Codex => "harness-codex",
         Provider::Grok => "harness-grok",
+        Provider::Antigravity => "harness-antigravity",
     }
 }

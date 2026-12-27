@@ -703,6 +703,19 @@ impl BunshnApp {
                         Act::Git(GitCmd::PullRequest),
                     );
                 }
+                if self.can_move() {
+                    let away =
+                        thread.is_some_and(|t| t.workspace != bunshn_protocol::Workspace::Main);
+                    cmd(
+                        match away {
+                            true => "Move back to the local checkout…",
+                            false => "Move to its own worktree…",
+                        },
+                        "folder-git-2",
+                        Right::None,
+                        Act::Git(crate::git::GitCmd::Move),
+                    );
+                }
                 if self.can_new_worktree() {
                     cmd(
                         "New worktree…",

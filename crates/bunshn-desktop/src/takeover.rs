@@ -45,6 +45,7 @@ fn company(p: Provider) -> &'static str {
         Provider::Codex => "OpenAI",
         Provider::Grok => "xAI",
         Provider::OpenCode => "OpenCode",
+        Provider::Antigravity => "Google",
     }
 }
 
@@ -143,8 +144,7 @@ fn looks_up(h: &Handoff) -> bool {
 fn left_behind(h: &Handoff) -> String {
     let from = h.info.from;
     let mut what = vec![format!("{}\u{2019}s reasoning", from.agent())];
-    // The same harness still reads its own.
-    if from == Provider::ClaudeCode && h.info.to != from {
+    if h.own_memory {
         what.push("its own memory".into());
     }
     if h.tool_calls > 0 {
@@ -653,6 +653,7 @@ mod tests {
             tasks_tokens: 100,
             attachments: vec!["retry-spec.pdf".into()],
             tool_calls: 31,
+            own_memory: true,
         }
     }
 
@@ -724,6 +725,11 @@ mod tests {
         assert_eq!(
             left_behind(&h),
             "Claude\u{2019}s reasoning, its own memory, and the output of 31 tool calls."
+        );
+        h.own_memory = false;
+        assert_eq!(
+            left_behind(&h),
+            "Claude\u{2019}s reasoning and the output of 31 tool calls."
         );
         let text = std::mem::replace(
             &mut h.text,

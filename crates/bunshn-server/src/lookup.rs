@@ -7,8 +7,8 @@
 use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, Message, Response, Role, STEERED, Thread, ThreadId,
-    ThreadOrigin, split_attachments,
+    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Provider, Response, Role, STEERED,
+    Thread, ThreadId, ThreadOrigin, split_attachments,
 };
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ use crate::{
     mcp::{Scope, TEXT_MAX},
     search,
     shared::clean_text,
-    store::{Store, lock},
+    store::{Store, internal, lock},
 };
 
 /// Characters of an answer, and what of them is for the text.
@@ -75,8 +75,10 @@ fn count(n: usize, what: &str) -> String {
 }
 
 /// Whether text from the web can be in `t`: its agent, or one below it that reports to it, read
-/// the web or a thread that had, or used a tool that is not its harness's own. A fork has what it
-/// was forked from.
+/// the web or a thread that had, or used a tool that is not its harness's own, or one that had sent
+/// it a prompt ([`Store::pass_web`]). A fork has what it was forked from. Grok may search the web on
+/// its servers without a tool call that says so, so all its threads count, until a search of its own
+/// has been recorded; [`Store::begin_turn`] marks them for when another harness goes on.
 pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     let mut look = vec![t];
     let mut seen = HashSet::new();
@@ -84,7 +86,7 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
         if !seen.insert(&t.id) {
             continue;
         }
-        if store.called_web(&t.id) {
+        if t.provider == Provider::Grok || store.called_web(&t.id) {
             return true;
         }
         let forked = matches!(
@@ -103,22 +105,104 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     false
 }
 
-/// Whether a tool, as its harness calls it, brings in text from outside: the web, or an MCP server
-/// other than Bunshn.
-fn is_web(name: &str) -> bool {
+/// The tools and kinds of tools of the four harnesses that stay on this computer, letter for letter:
+/// the tool `read` of a server `todo` is `todo_read` in OpenCode, whose own is `todoread`.
+#[rustfmt::skip]
+const LOCAL: &[&str] = &[
+    // Claude Code. `Monitor` can also listen to an address: see `listens_out`.
+    "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS",
+    "LSP", "Bash", "PowerShell", "BashOutput", "KillShell", "KillBash", "Monitor", "Agent", "Task",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "SendMessage",
+    "TodoWrite", "TodoRead", "Skill", "SlashCommand", "ToolSearch", "CronCreate", "CronDelete",
+    "CronList", "ScheduleWakeup", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
+    "EnterPlanMode", "ExitPlanMode",
+    // Codex, as `codex.rs` names them.
+    "shell", "patch", "view",
+    // OpenCode. `execute` is also its code: see `reaches_out`.
+    "read", "write", "edit", "multiedit", "apply_patch", "glob", "grep", "list", "ls", "lsp",
+    "bash", "execute", "task", "subagent", "todowrite", "todoread", "skill", "question",
+    "plan_enter", "plan_exit",
+    // Grok.
+    "read_file", "search_replace", "list_dir", "run_terminal_command", "todo_write", "exit_plan",
+    "exit_plan_mode",
+    // Kinds of ACP.
+    "delete", "move", "think", "switch_mode",
+];
+
+/// Whether a tool, as its harness calls it, can bring in text from outside: the web, or an MCP
+/// server other than Bunshn. A harness names the tools of its own servers as it likes, so every
+/// tool that is not known counts.
+pub(crate) fn is_web(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
         return own.contains("__");
     }
-    let plain = name.to_ascii_lowercase().replace(['_', '-'], "");
-    matches!(plain.as_str(), "webfetch" | "websearch" | "fetch")
-        || name.starts_with("mcp__")
-        || name.contains('.')
+    !LOCAL.contains(&name)
+}
+
+/// Whether `execute` with this input is OpenCode's code that calls more than Bunshn's tools, or the
+/// web itself. Grok has a tool of that name for commands.
+fn reaches_out(input_json: &str) -> bool {
+    match serde_json::from_str::<Value>(input_json) {
+        Ok(v) => v["code"].as_str().is_some_and(|code| {
+            let lower = code.to_ascii_lowercase();
+            ["fetch", "http"].iter().any(|w| lower.contains(w))
+                || code.matches("tools").count() != code.matches("tools.bunshn.").count()
+        }),
+        // Cut at its end.
+        Err(_) => input_json.contains("\"code\":"),
+    }
+}
+
+/// Whether a `tool_use` of an agent within Claude can bring in text from outside.
+pub(crate) fn block_is_web(block: &Value) -> bool {
+    let name = block["name"].as_str();
+    name.is_none_or(is_web) || name == Some("Monitor") && !block["input"]["ws"].is_null()
+}
+
+/// Whether Claude's `Monitor` with this input listens to a WebSocket, not to a command.
+fn listens_out(input_json: &str) -> bool {
+    // Cut at its end, it does not say.
+    serde_json::from_str::<Value>(input_json).map_or(true, |v| !v["ws"].is_null())
 }
 
 impl Store {
+    /// Text from the web can be in the thread from now on, whatever becomes of where it came from.
+    pub(crate) fn mark_web(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        let sql = "UPDATE threads SET web = 1 WHERE id = ?1";
+        self.db()
+            .execute(sql, [&thread.0])
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// An agent within the agent of `thread` read the web, or did what Bunshn does not see.
+    pub(crate) fn web_below(&self, thread: &ThreadId) {
+        if let Err(e) = self.mark_web(thread) {
+            eprintln!("failed to store that a thread used the web: {}", e.message);
+        }
+    }
+
+    /// The agent of `from` sends `to` a prompt: what it has from the web can be in it.
+    pub(crate) fn pass_web(&self, from: &ThreadId, to: &ThreadId) -> Result<(), ProtoError> {
+        let threads = self.threads()?;
+        // One that is gone cannot tell any more.
+        let from = threads.iter().find(|t| t.id == *from);
+        if from.is_none_or(|t| used_web(self, &threads, t)) {
+            self.mark_web(to)?;
+        }
+        Ok(())
+    }
+
     fn called_web(&self, thread: &ThreadId) -> bool {
+        let marked = "SELECT web FROM threads WHERE id = ?1";
+        let marked = self.db().query_row(marked, [&thread.0], |r| r.get(0));
+        // Not known is not a no.
+        if marked.unwrap_or(true) {
+            return true;
+        }
         // The answer of a look-up says it at its start, which is what is kept.
-        let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%'
+        let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%',
+                       iif(name IN ('execute', 'Monitor'), input_json, NULL)
                    FROM tool_calls WHERE thread_id = ?1";
         let read = || -> rusqlite::Result<bool> {
             let mut stmt = self.db().prepare_cached(sql)?;
@@ -127,7 +211,12 @@ impl Store {
                 let name: String = r.get(0)?;
                 let told = r.get::<_, Option<bool>>(1)?.unwrap_or_default();
                 let own = bunshn_client::words::own_tool(&name).is_some();
-                if is_web(&name) || (told && own) {
+                let input: Option<String> = r.get(2)?;
+                let out = input.is_some_and(|i| match name.as_str() {
+                    "Monitor" => listens_out(&i),
+                    _ => reaches_out(&i),
+                });
+                if is_web(&name) || (told && own) || out {
                     return Ok(true);
                 }
             }
@@ -607,7 +696,8 @@ mod tests {
     }
 
     /// The key of a shared tool.
-    const KEY: &str = "k3y-0123456789-abcdefghij";
+    /// No part of it that a test looks for can be in a random mark or id, which are hexadecimal.
+    const KEY: &str = "k3y-ghijklmnop-qrstuvwxyz";
 
     impl Rig {
         fn shares_key(&self) {
@@ -871,10 +961,89 @@ mod tests {
             ("mcp__docs__find", true),
             ("docs.find", true),
             ("bunshn.docs__find", true),
+            // Servers set up in Grok and in OpenCode, and Grok's kind of a search on the web.
+            ("docs__find", true),
+            ("docs_find", true),
+            ("search", true),
+            ("ReadMcpResource", true),
+            ("bunshn_read_thread", false),
+            ("TodoWrite", false),
+            ("search_replace", false),
+            ("exit_plan", false),
+            // A server `todo` of OpenCode with a tool `read`, whose own tool is `todoread`.
+            ("todo_read", true),
+            ("todoread", false),
+            ("web-read", true),
             ("mcp__bunshn__read_thread", false),
             ("Read", false),
         ] {
             assert_eq!(is_web(name), outside, "{name}");
+        }
+        for (input, outside) in [
+            (r#"{"command":"ls tools"}"#, false),
+            (r#"{"code":"await tools.bunshn.read_thread({})"}"#, false),
+            (r#"{"code":"await tools.docs.find({})"}"#, true),
+            (r#"{"code":"await fetch(at)"}"#, true),
+            (r#"{"code":"new XMLHttpRequest()"}"#, true),
+            (
+                r#"{"code":"await tools.bunshn.show({}); tools['docs'].find()"}"#,
+                true,
+            ),
+            (r#"{"code":"await tools.bunshn.show({}); aaa"#, true),
+        ] {
+            assert_eq!(reaches_out(input), outside, "{input}");
+        }
+    }
+
+    /// Claude's `Monitor` waits for a command, or brings what a WebSocket says into the chat.
+    #[test]
+    fn a_monitor_of_an_address_counts_as_the_web() {
+        let r = Rig::new("t");
+        for (n, (input, web)) in [
+            (
+                r#"{"command":"tail -f build.log","description":"ws"}"#,
+                false,
+            ),
+            (r#"{"ws":{"url":"wss://example.com/feed"}}"#, true),
+            (r#"{"description":"aaa"#, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let new = Request::CreateThread {
+                project_id: r.me.project_id.clone(),
+                title: format!("Monitor {n}"),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            };
+            let Response::Thread(Thread { id: t, .. }) = lock(&r.store).handle(new).unwrap() else {
+                panic!("thread")
+            };
+            let call = Event::ToolCallStarted {
+                thread_id: t.clone(),
+                call_id: "c".into(),
+                name: "Monitor".into(),
+                input_summary: String::new(),
+                input_json: input.into(),
+            };
+            let mut st = lock(&r.store);
+            st.emit(&t, None, vec![call]).unwrap();
+            assert_eq!(st.called_web(&t), web, "{input}");
+        }
+        // Of an agent within Claude, whose calls are not kept.
+        for (name, input, web) in [
+            ("Monitor", json!({"command": "tail -f build.log"}), false),
+            (
+                "Monitor",
+                json!({"ws": {"url": "wss://example.com/feed"}}),
+                true,
+            ),
+            ("Read", json!({}), false),
+            ("WebFetch", json!({}), true),
+        ] {
+            let block = json!({"type": "tool_use", "name": name, "input": input});
+            assert_eq!(block_is_web(&block), web, "{block}");
         }
     }
 
@@ -891,13 +1060,13 @@ mod tests {
         r.say(&r.me, Role::User, "now");
         for query in ["needle", "title"] {
             let found = r.ask("search_threads", json!({"query": query})).unwrap();
-            for part in ["k3y", "0123", "abcd", "ghij"] {
+            for part in ["k3y", "ghij", "mnop", "wxyz"] {
                 assert!(!found.contains(part), "{found}");
             }
             assert!(found.contains("[secret"), "{found}");
         }
         // Nor does it say that a guess is right.
-        let guess = r.ask("search_threads", json!({"query": "0123456789"}));
+        let guess = r.ask("search_threads", json!({"query": "ghijklmnop"}));
         assert!(guess.unwrap().contains("; 0 places in 0 threads"));
     }
 

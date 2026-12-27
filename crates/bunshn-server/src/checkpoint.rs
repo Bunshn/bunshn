@@ -790,6 +790,29 @@ impl Checkpoints {
         self.repo(target)?.keep(thread_id, 0).map(drop)
     }
 
+    /// [`Self::keep`], and `paths` for certain, also those that git ignores: an error if one of
+    /// them could not be read. The work tree may be another than the thread's own.
+    pub fn keep_these(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        paths: &[String],
+    ) -> Result<()> {
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let repo = self.repo(target)?;
+        repo.write_tree()?;
+        if !paths.is_empty() {
+            let args = ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"];
+            let names: String = paths.iter().map(|p| format!("{p}\0")).collect();
+            let added = repo.git(&args, Some(names.as_bytes()))?;
+            if !added.ok {
+                bail!("git add: {}", added.stderr.trim());
+            }
+        }
+        repo.keep(thread_id, 0).map(drop)
+    }
+
     /// The files that changed between each two snapshots (before, after) of the project, in the
     /// same order. Not those of its other folders.
     pub fn changed_between(
@@ -1344,7 +1367,14 @@ pub fn emit(
         .iter()
         .position(|e| matches!(e, Event::TurnCompleted { .. }))
     else {
-        return lock(store).emit(thread_id, status, events);
+        let worked = |e: &Event| matches!(e, Event::ToolCallFinished { .. });
+        let worked = events.iter().any(worked);
+        lock(store).emit(thread_id, status, events)?;
+        if worked {
+            // It may have solved a conflict.
+            crate::merge::refresh_later(store, thread_id);
+        }
+        return Ok(());
     };
     let tail = events.split_off(at);
     if !events.is_empty() {

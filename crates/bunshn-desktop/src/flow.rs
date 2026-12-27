@@ -74,9 +74,10 @@ impl Busy {
     }
 }
 
-/// What Enter does (`other`: with Ctrl) while `t` works.
-fn busy_send(t: &Thread, steer_by_default: bool, other: bool) -> Busy {
-    match (steer_by_default != other, t.provider.steers()) {
+/// What Enter does (`other`: with Ctrl) while `t` works. A goal takes a message on every
+/// harness, at the latest with its next round.
+fn busy_send(t: &Thread, goal: bool, steer_by_default: bool, other: bool) -> Busy {
+    match (steer_by_default != other, goal || t.provider.steers()) {
         (false, _) => Busy::Queue,
         (true, true) => Busy::Steer,
         (true, false) => Busy::StopAndSend,
@@ -157,11 +158,12 @@ pub(crate) fn is_side(t: &Thread) -> bool {
     t.origin == Some(ThreadOrigin::Side)
 }
 
-/// What the card of a side chat says it is. Grok cannot be held to reading but by its Plan mode.
+/// What the card of a side chat says it is. Grok and Antigravity cannot be held to reading but by
+/// their Plan mode.
 pub(crate) fn side_label(t: &Thread) -> &'static str {
     match (t.provider, t.permission_mode) {
-        (Provider::Grok, PermissionMode::Plan) => "Side chat in Plan mode",
-        (Provider::Grok, _) => "Side chat that can change files",
+        (Provider::Grok | Provider::Antigravity, PermissionMode::Plan) => "Side chat in Plan mode",
+        (Provider::Grok | Provider::Antigravity, _) => "Side chat that can change files",
         _ => "Side chat",
     }
 }
@@ -177,7 +179,8 @@ impl BunshnApp {
         if typed.starts_with('/') {
             return Some(Busy::Queue);
         }
-        Some(busy_send(t, self.settings.steer_by_default, other))
+        let goal = self.goal_works(id);
+        Some(busy_send(t, goal, self.settings.steer_by_default, other))
     }
 
     /// The button beside Stop: what a message does while the turn runs.
@@ -546,7 +549,9 @@ impl BunshnApp {
         // A slash command only runs between turns.
         let now = match busy {
             Some(_) if p.text.starts_with('/') => None,
-            Some(t) if !t.provider.steers() => Some("Stop the turn and send now"),
+            Some(t) if !t.provider.steers() && !self.goal_works(&t.id) => {
+                Some("Stop the turn and send now")
+            }
             _ => Some("Send now"),
         };
         let (thread_id, id) = (p.thread_id.clone(), p.id);
@@ -745,13 +750,16 @@ mod tests {
         use bunshn_protocol::Provider;
         let mut t = working(1);
         t.provider = Provider::Codex;
-        assert_eq!(busy_send(&t, false, false), Busy::Queue);
-        assert_eq!(busy_send(&t, false, true), Busy::Steer);
-        assert_eq!(busy_send(&t, true, false), Busy::Steer);
-        assert_eq!(busy_send(&t, true, true), Busy::Queue);
+        assert_eq!(busy_send(&t, false, false, false), Busy::Queue);
+        assert_eq!(busy_send(&t, false, false, true), Busy::Steer);
+        assert_eq!(busy_send(&t, false, true, false), Busy::Steer);
+        assert_eq!(busy_send(&t, false, true, true), Busy::Queue);
         t.provider = Provider::Grok;
-        assert_eq!(busy_send(&t, true, false), Busy::StopAndSend);
-        assert_eq!(busy_send(&t, false, false), Busy::Queue);
+        assert_eq!(busy_send(&t, false, true, false), Busy::StopAndSend);
+        assert_eq!(busy_send(&t, false, false, false), Busy::Queue);
+        // Its goal takes the message without being stopped.
+        assert_eq!(busy_send(&t, true, true, false), Busy::Steer);
+        assert_eq!(busy_send(&t, true, false, false), Busy::Queue);
     }
 
     #[test]

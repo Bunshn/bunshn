@@ -1,6 +1,7 @@
 //! Goals: a thread works in rounds until its harness's own check says that the goal is met. All
-//! rounds are one turn. Claude (`claude.rs`) and Codex (`codex.rs`) loop by themselves; what is
-//! here counts, and says when they must stop.
+//! rounds are one turn. Claude (`claude.rs`) and Codex (`codex.rs`) loop by themselves, for
+//! OpenCode and Grok Bunshn does (`goalcheck.rs`); what is here counts, and says when they must
+//! stop.
 //!
 //! Spending while nobody looks, so:
 //! - Only a user's request starts a goal or raises its cap. `/goal` in a prompt that anybody else
@@ -18,13 +19,13 @@
 use bunshn_client::goals::{Word, minutes, money, round_ms, rounds, stops_at, time, worked_ms};
 use bunshn_protocol::{
     Event, GOAL_NOTE, Goal, GoalCap, GoalRound, GoalStatus, PermissionMode, ProtoError, Provider,
-    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, Usage,
+    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, TurnId, Usage,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Core, IfRestarting,
+    Core, IfRestarting, goalcheck,
     store::{SeqEvent, Store, ThreadCtx, append, bad, internal, lock, now_ms, record},
 };
 
@@ -77,6 +78,9 @@ struct Held {
     /// The harness's process ends with the turn, and these with it.
     #[serde(default)]
     takes: Option<Vec<String>>,
+    /// Queued prompts that the next round takes along (Bunshn's loop only).
+    #[serde(default)]
+    heard: Vec<i64>,
 }
 
 /// What a harness needs to know of a goal it is to work on, with what is left of the cap.
@@ -95,6 +99,7 @@ impl GoalRun {
     pub fn prompt(&self, p: Provider) -> String {
         match p {
             Provider::ClaudeCode => format!("/goal {}", self.text),
+            _ if goalcheck::loops(p) => goalcheck::first_prompt(&self.text, self.first),
             _ if self.first => self.text.clone(),
             _ => format!("Go on with this goal: {}", self.text),
         }
@@ -123,6 +128,7 @@ impl Held {
             since: 0,
             unpriced: 0,
             takes: None,
+            heard: Vec::new(),
         }
     }
 
@@ -189,7 +195,10 @@ impl Held {
         };
         Some(match g.status {
             GoalStatus::Met => format!("Goal met {after}{cost}."),
-            GoalStatus::Unmet => format!("The goal cannot be met, {after}{cost}."),
+            GoalStatus::Unmet => match g.rounds.last().map_or("", |r| r.reason.as_str()) {
+                "" => format!("The goal cannot be met, {after}{cost}."),
+                why => format!("The goal cannot be met, {after}{cost}: {why}"),
+            },
             GoalStatus::Ended => format!("The goal is over, {after}{cost}."),
             GoalStatus::Capped if self.spent() => {
                 format!("Paused at {}, {after}.", stops_at(g, p))
@@ -290,6 +299,12 @@ fn say(
     record(tx, events, note)
 }
 
+/// A reason is a model's words.
+fn cut(reason: &str) -> String {
+    let shown = bunshn_client::words::visible(reason);
+    shown.chars().take(REASON_MAX).collect()
+}
+
 /// The running round is over, and `reason` is why that was not enough.
 fn close_round(
     tx: &Transaction<'_>,
@@ -303,10 +318,7 @@ fn close_round(
         return Ok(());
     };
     r.ended_at = Some(now);
-    r.reason = bunshn_client::words::visible(reason)
-        .chars()
-        .take(REASON_MAX)
-        .collect();
+    r.reason = cut(reason);
     let mut line = format!("Round {} \u{b7} {}", r.number, time(round_ms(r, now)));
     if !r.reason.is_empty() {
         line += &format!(" \u{b7} Not yet: {}", r.reason);
@@ -532,8 +544,9 @@ fn check_cap(cap: &GoalCap) -> Result<(), ProtoError> {
 /// Whether the thread can work on a goal at all.
 fn can(ctx: &ThreadCtx) -> Result<(), ProtoError> {
     let t = &ctx.thread;
-    if !matches!(t.provider, Provider::ClaudeCode | Provider::Codex) {
-        return Err(bad("goals work with Claude Code and Codex"));
+    // Nothing checks its rounds: it has no goals, and Bunshn's loop (`goalcheck.rs`) does not know it.
+    if t.provider == Provider::Antigravity {
+        return Err(bad("goals do not work with Antigravity"));
     }
     if t.origin == Some(ThreadOrigin::Side) {
         return Err(bad("a side chat has no goal of its own"));
@@ -613,6 +626,41 @@ impl Store {
         self.mutate(|tx, _| stays(tx, thread)).unwrap_or(false)
     }
 
+    /// The user pauses a goal whose turn failed: a limit found to be why ([`Self::goal_was_limited`])
+    /// does not have it go on any more.
+    fn pause_failed(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Failed);
+            let Some(mut h) = h else { return Ok(()) };
+            (h.goal.status, h.again) = (GoalStatus::Paused, false);
+            put(tx, events, &h)
+        })
+    }
+
+    /// What failed `turn` was a usage limit after all. Only where that turn worked on the goal:
+    /// one that failed before does not wait for a limit of the user's own turn.
+    pub(crate) fn goal_was_limited(&mut self, thread: &ThreadId, turn: &TurnId) {
+        let done = self.mutate(|tx, events| {
+            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Failed);
+            let Some(mut h) = h else { return Ok(()) };
+            let began: i64 = tx
+                .query_row(
+                    "SELECT started_at FROM turns WHERE turn_id = ?1",
+                    [&turn.0],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if (h.goal.rounds.last()).is_none_or(|r| r.started_at < began) {
+                return Ok(());
+            }
+            (h.goal.status, h.again) = (GoalStatus::Limited, false);
+            put(tx, events, &h)
+        });
+        if let Err(e) = done {
+            eprintln!("goal: {}", e.message);
+        }
+    }
+
     /// The process that works on the goal ends with its turn, and `running` with it.
     pub(crate) fn goal_takes(&mut self, thread: &ThreadId, running: Vec<String>) {
         let done = self.mutate(|tx, _| {
@@ -660,6 +708,7 @@ impl Store {
             h.goal.status = GoalStatus::Working;
             (h.ending, h.again, h.idle) = (None, false, 0);
             h.takes = None;
+            h.heard.clear();
             h.since = h.goal.rounds.len();
             h.open_round(now_ms());
             put(tx, events, &h)
@@ -766,6 +815,59 @@ impl Store {
         if let Err(e) = done {
             eprintln!("goal: {}", e.message);
         }
+    }
+
+    /// [`Self::goal_ends`], as Bunshn's own check found for `reason`.
+    pub(crate) fn goal_judged(&mut self, thread: &ThreadId, how: GoalStatus, reason: &str) {
+        let done = self.mutate(|tx, _| {
+            let Some(mut h) = find(tx, thread)?.filter(Held::working) else {
+                return Ok(());
+            };
+            if let Some(r) = h.goal.rounds.last_mut() {
+                r.reason = cut(reason);
+            }
+            write(tx, &h)
+        });
+        if let Err(e) = done {
+            eprintln!("goal: {}", e.message);
+        }
+        self.goal_ends(thread, how);
+    }
+
+    /// The user wants the first queued prompt read now: the goal's next round takes it along.
+    /// False when no goal works on the thread in Bunshn's loop.
+    pub(crate) fn goal_hears(&mut self, thread: &ThreadId) -> Result<bool, ProtoError> {
+        let first = self.first_queued(thread);
+        let loops = goalcheck::loops(self.ctx(thread)?.thread.provider);
+        self.mutate(|tx, _| {
+            let h = find(tx, thread)?.filter(|h| loops && h.working());
+            let (Some(mut h), Some(id)) = (h, first) else {
+                return Ok(false);
+            };
+            h.heard.push(id);
+            write(tx, &h).map(|()| true)
+        })
+    }
+
+    /// What the round that begins takes along, out of the queue and into the chat.
+    pub(crate) fn goal_heard(&mut self, thread: &ThreadId) -> Vec<String> {
+        let heard = self.mutate(|tx, _| {
+            let Some(mut h) = find(tx, thread)?.filter(|h| !h.heard.is_empty()) else {
+                return Ok(Vec::new());
+            };
+            let heard = std::mem::take(&mut h.heard);
+            write(tx, &h).map(|()| heard)
+        });
+        let mut texts = Vec::new();
+        for id in heard.unwrap_or_default() {
+            // One that the user took back meanwhile is not there.
+            if let Ok(p) = self.take_queued(thread, id)
+                && let Err(e) = self.steered(thread, &p.text).map(|()| texts.push(p.text))
+            {
+                eprintln!("goal: {}", e.message);
+            }
+        }
+        texts
     }
 
     /// The goals above `thread` that work and are at their cap, by what `thread` spent.
@@ -886,7 +988,10 @@ impl Core {
                 lock(&self.store).goal_ends(thread, GoalStatus::Paused);
                 self.stop_turn(thread).await?;
             }
-            Some(s) if s.open() => self.cancel_resume(thread),
+            Some(s) if s.open() => {
+                lock(&self.store).pause_failed(thread)?;
+                self.cancel_resume(thread);
+            }
             _ => return Err(bad("this thread has no goal")),
         }
         Ok(Response::Ok)
@@ -993,7 +1098,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Request, TurnId};
+    use bunshn_protocol::Request;
 
     use super::*;
 
@@ -1165,6 +1270,25 @@ mod tests {
         assert_eq!(end_limited(&mut s, &id).status, GoalStatus::Limited);
         assert!(!s.unplan_resume(&id).unwrap());
         assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Paused);
+    }
+
+    /// Grok's limit is known only after the turn. It is the goal's if that turn was.
+    #[test]
+    fn a_failed_goal_does_not_wait_for_a_later_limit() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        let own = s.open_turn(&id).unwrap();
+        assert_eq!(
+            end(&mut s, &id, Some("limit"), 0.1).status,
+            GoalStatus::Failed
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (_, later) = s.begin_turn(&id, "hi").unwrap();
+        end(&mut s, &id, Some("limit"), 0.1);
+        s.goal_was_limited(&id, &later);
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Failed);
+        s.goal_was_limited(&id, &own);
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Limited);
     }
 
     /// The round that was to end for the change hit a limit: the change waits for the reset, and

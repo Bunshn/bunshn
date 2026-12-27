@@ -207,6 +207,16 @@ pub fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
 }
 
+/// The fields that can hold the command of the tool `name`, the one that is run first: for
+/// Antigravity's `run_command` that is `CommandLine`, whatever else the call says.
+pub fn command_keys(name: &str) -> [&'static str; 3] {
+    if name.eq_ignore_ascii_case("run_command") {
+        ["CommandLine", "command", "cmd"]
+    } else {
+        ["command", "cmd", "CommandLine"]
+    }
+}
+
 /// A call to one of Bunshn's agent tools, in words.
 pub struct BunshnCall {
     pub glyph: &'static str,
@@ -219,12 +229,19 @@ pub struct BunshnCall {
     pub fields: Vec<(String, String)>,
 }
 
-/// One of Bunshn's own tools without its harness's prefix: `mcp__bunshn__x` (Claude), `bunshn__x`
-/// (Grok and approvals), `bunshn_x` (OpenCode), `bunshn.x` (Codex).
+/// One of Bunshn's own tools without its harness's prefix: `mcp__bunshn__x` (Claude),
+/// `mcp_bunshn_x` (Antigravity), `bunshn__x` (Grok and approvals), `bunshn_x` (OpenCode),
+/// `bunshn.x` (Codex).
 pub fn own_tool(name: &str) -> Option<&str> {
-    ["mcp__bunshn__", "bunshn__", "bunshn_", "bunshn."]
-        .iter()
-        .find_map(|p| name.strip_prefix(p))
+    [
+        "mcp__bunshn__",
+        "mcp_bunshn_",
+        "bunshn__",
+        "bunshn_",
+        "bunshn.",
+    ]
+    .iter()
+    .find_map(|p| name.strip_prefix(p))
 }
 
 /// The Bunshn tool a harness tool call is: [`own_tool`], or OpenCode's code-mode `execute`
@@ -442,7 +459,17 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 ("Permissions", "permission_mode"),
                 ("Access", "access"),
             ] {
-                fields.push((label.into(), s(key)));
+                let mut value = s(key);
+                if key == "permission_mode" && field(v, &["harness"]) == Some("antigravity") {
+                    // It does not ask about them in Default either.
+                    match value.as_str() {
+                        "default" => value.push_str(", but edits files without asking"),
+                        "" => value
+                            .push_str("as its parent; edits files without asking, except in plan"),
+                        _ => {}
+                    }
+                }
+                fields.push((label.into(), value));
             }
             if flag("worktree") == Some(true) {
                 fields.push(("Worktree".into(), "its own".to_owned()));
@@ -575,6 +602,36 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 numbered("page", "page"),
             )
         }
+        "memory_read" => (
+            "notebook-pen",
+            "Read the notes?",
+            "Read notes",
+            "Reading notes",
+            match s("query") {
+                q if q.is_empty() => numbered("note", "note"),
+                q => q,
+            },
+        ),
+        "memory_write" => {
+            fields.push(("Text".into(), s("text")));
+            (
+                "notebook-pen",
+                "Save a note?",
+                "Wrote note",
+                "Writing note",
+                match s("title") {
+                    t if t.is_empty() => numbered("note", "note"),
+                    t => t,
+                },
+            )
+        }
+        "memory_delete" => (
+            "trash",
+            "Delete a note?",
+            "Deleted note",
+            "Deleting note",
+            numbered("note", "note"),
+        ),
         "run_command" => ("terminal", "Run command?", "Ran", "Running", s("command")),
         "read_command" if number_arg(v, "id").is_none() => (
             "list-tree",
@@ -993,15 +1050,21 @@ pub fn permit(
                 rest.retain(|_, _| !v.is_object());
             }
         }
-        "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch" => {
+        "edit" | "multiedit" | "write" | "write_file" | "edit_file" | "notebookedit" | "patch"
+        | "apply_patch" => {
             p.glyph = "file-pen";
             p.texts = changes(&mut rest, summary);
             // The lines alone would read as if they were added to what is there.
             let whole = v["edit_mode"].is_null() || v["edit_mode"] == "replace";
             let none = p.texts.iter().all(|t| t.lines.is_empty());
+            let content = v.get("content").or_else(|| v.get("Content"));
             p.title = match p.texts.len() {
-                0 | 1 if none && v["content"] == "" => "Make this file empty?".to_owned(),
-                0 | 1 if v["content"].is_string() => "Replace the whole file?".to_owned(),
+                0 | 1 if none && content.is_some_and(|c| c == "") => {
+                    "Make this file empty?".to_owned()
+                }
+                0 | 1 if content.is_some_and(Value::is_string) => {
+                    "Replace the whole file?".to_owned()
+                }
                 0 | 1 if none && whole && v["new_source"] == "" => {
                     "Make this cell empty?".to_owned()
                 }
@@ -1017,7 +1080,7 @@ pub fn permit(
             p.texts.push(plan);
         }
         "bash" | "shell" | "execute" | "run" | "powershell" | "run_command" => {
-            let command = take(&mut rest, &["command", "cmd"]);
+            let command = take(&mut rest, &command_keys(name));
             let what = if rest.contains_key("code") {
                 "code"
             } else {
@@ -1031,8 +1094,18 @@ pub fn permit(
             }
             p.texts.push(t);
             p.cwd = take(&mut rest, &["cwd", "workdir"]).map(|d| visible(&d));
-            // A time limit allows nothing more.
-            rest.retain(|k, v| *v != false && k != "timeout" && k != "timeout_ms");
+            // A time limit or UI summary allows nothing more.
+            rest.retain(|k, v| {
+                *v != false
+                    && !matches!(
+                        k.as_str(),
+                        "timeout"
+                            | "timeout_ms"
+                            | "WaitMsBeforeAsync"
+                            | "NotificationTimeoutSeconds"
+                            | "toolSummary"
+                    )
+            });
         }
         _ => {}
     }
@@ -1055,7 +1128,7 @@ pub fn permit(
 
 /// The files an edit changes, taken out of its input.
 fn changes(rest: &mut Map<String, Value>, summary: &str) -> Vec<Text> {
-    let paths = ["file_path", "filePath", "path", "notebook_path"];
+    let paths = ["file_path", "filePath", "path", "Path", "notebook_path"];
     let path = take(rest, &paths);
     let mut out = Vec::new();
     if let Some(Value::Array(files)) = rest.remove("files") {
@@ -1069,7 +1142,7 @@ fn changes(rest: &mut Map<String, Value>, summary: &str) -> Vec<Text> {
     if let Some(d) = take(rest, &["diff"]) {
         unified(&mut t, &d);
     }
-    if let Some(Value::Array(edits)) = rest.remove("edits") {
+    if let Some(Value::Array(edits)) = rest.remove("edits").or_else(|| rest.remove("Edits")) {
         for e in edits {
             let mut e = e.as_object().cloned().unwrap_or_default();
             texts(&mut t, &mut e);
@@ -1089,9 +1162,9 @@ fn changes(rest: &mut Map<String, Value>, summary: &str) -> Vec<Text> {
 /// The old and the new text of an edit, or all of a new file.
 fn texts(t: &mut Text, rest: &mut Map<String, Value>) {
     for (mark, keys) in [
-        ('-', &["old_string", "oldString"][..]),
-        ('+', &["new_string", "newString"]),
-        ('+', &["content", "new_source"]),
+        ('-', &["old_string", "oldString", "Target"][..]),
+        ('+', &["new_string", "newString", "Replacement"]),
+        ('+', &["content", "Content", "new_source"]),
     ] {
         t.push(mark, &take(rest, keys).unwrap_or_default());
     }
@@ -1159,10 +1232,13 @@ pub fn describe(
             removed: 0,
         };
     }
-    let path = field(&v, &["file_path", "filePath", "path", "notebook_path"]);
+    let path = field(
+        &v,
+        &["file_path", "filePath", "path", "Path", "notebook_path"],
+    );
     let (mut added, mut removed) = (0, 0);
     let (icon, verb, verb_run, target, scope) = match name.to_ascii_lowercase().as_str() {
-        "read" | "view" | "cat" => (
+        "read" | "read_file" | "view" | "cat" => (
             "file-text",
             "Read",
             "Reading",
@@ -1178,18 +1254,26 @@ pub fn describe(
                 .to_owned(),
             path.map(str::to_owned),
         ),
-        n @ ("edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch") => {
-            if let (Some(o), Some(n2)) = (field(&v, &["old_string"]), field(&v, &["new_string"])) {
+        n @ ("edit" | "multiedit" | "write" | "write_file" | "edit_file" | "notebookedit"
+        | "patch" | "apply_patch") => {
+            if let (Some(o), Some(n2)) = (
+                field(&v, &["old_string", "Target"]),
+                field(&v, &["new_string", "Replacement"]),
+            ) {
                 (removed, added) = (nlines(o), nlines(n2));
-            } else if let Some(edits) = v.get("edits").and_then(Value::as_array) {
+            } else if let Some(edits) = v
+                .get("edits")
+                .or_else(|| v.get("Edits"))
+                .and_then(Value::as_array)
+            {
                 for e in edits {
-                    removed += nlines(field(e, &["old_string"]).unwrap_or(""));
-                    added += nlines(field(e, &["new_string"]).unwrap_or(""));
+                    removed += nlines(field(e, &["old_string", "Target"]).unwrap_or(""));
+                    added += nlines(field(e, &["new_string", "Replacement"]).unwrap_or(""));
                 }
-            } else if let Some(c) = field(&v, &["content"]) {
+            } else if let Some(c) = field(&v, &["content", "Content"]) {
                 added = nlines(c);
             }
-            let write = n == "write";
+            let write = matches!(n, "write" | "write_file");
             (
                 "file-pen",
                 if write { "Wrote" } else { "Edited" },
@@ -1213,11 +1297,11 @@ pub fn describe(
             summary.to_owned(),
             None,
         ),
-        "bash" | "shell" | "execute" | "run" | "powershell" => (
+        "bash" | "shell" | "execute" | "run" | "powershell" | "run_command" => (
             "terminal",
             "Ran",
             "Running",
-            field(&v, &["command", "cmd"])
+            field(&v, &command_keys(name))
                 .unwrap_or(summary)
                 .lines()
                 .next()
@@ -1232,7 +1316,7 @@ pub fn describe(
             field(&v, &["url"]).unwrap_or(summary).to_owned(),
             None,
         ),
-        "websearch" => (
+        "websearch" | "search_web" => (
             "search",
             "Searched web",
             "Searching web",
@@ -1423,6 +1507,64 @@ mod tests {
         .unwrap();
         assert_eq!(c.ask, "Message a thread?");
         assert_eq!(c.fields[0].0, "Code");
+        // Antigravity: `mcp_<server>_<tool>`.
+        let c = bunshn_call("mcp_bunshn_list_threads", &serde_json::json!({}), &name).unwrap();
+        assert_eq!(c.verb, "Listed threads");
+        // Antigravity built-in tool shapes (PascalCase keys).
+        let d = describe(
+            "edit_file",
+            "File src/lib.rs",
+            r#"{"Path":"/proj/src/lib.rs","Target":"a","Replacement":"b\nc"}"#,
+            "/proj",
+            &name,
+        );
+        assert_eq!(
+            (d.verb, d.target.as_str(), d.removed, d.added),
+            ("Edited", "src/lib.rs", 1, 2)
+        );
+        let p = permit(
+            "run_command",
+            "echo hi",
+            r#"{"CommandLine":"echo hi","WaitMsBeforeAsync":5000,"toolSummary":"Echo"}"#,
+            &name,
+        );
+        assert_eq!((p.glyph, p.title.as_str()), ("terminal", "Run command?"));
+        assert_eq!(p.texts[0].lines, [('$', "echo hi".to_owned())]);
+        assert!(p.short.is_empty());
+        // What runs is `CommandLine`; the rest is shown beside it. Bunshn's own tool runs `command`.
+        let spoof = r#"{"command":"ls","CommandLine":"rm -rf x"}"#;
+        let p = permit("run_command", "", spoof, &name);
+        assert_eq!(p.texts[0].lines, [('$', "rm -rf x".to_owned())]);
+        assert_eq!(p.short, [("command".to_owned(), "ls".to_owned())]);
+        assert_eq!(
+            describe("run_command", "", spoof, "", &name).target,
+            "rm -rf x"
+        );
+        let p = permit("bunshn__run_command", "", spoof, &name);
+        assert_eq!(p.texts[0].lines, [('$', "ls".to_owned())]);
+        // A child that edits without asking says so.
+        let permissions = |args: Value| {
+            let p = permit("bunshn__spawn_thread", "", &args.to_string(), &name);
+            let its = p.short.into_iter().chain(p.texts.into_iter().map(|t| {
+                (
+                    t.name,
+                    t.lines.into_iter().map(|(_, l)| l).collect::<String>(),
+                )
+            }));
+            its.filter(|(k, _)| k == "Permissions")
+                .map(|(_, v)| v)
+                .collect::<String>()
+        };
+        let agy = |mode: Value| {
+            permissions(
+                serde_json::json!({"prompt": "x", "harness": "antigravity", "permission_mode": mode}),
+            )
+        };
+        assert!(agy(Value::Null).contains("edits files"));
+        assert!(agy("default".into()).contains("edits files"));
+        assert_eq!(agy("plan".into()), "plan");
+        let claude = serde_json::json!({"harness": "claude", "permission_mode": "default"});
+        assert_eq!(permissions(claude), "default");
         assert!(bunshn_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
     }
 

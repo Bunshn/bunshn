@@ -10,6 +10,7 @@
 //! (three in a row, each ending with `go-on-N`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
+//! `[below]` (an agent of its own reads a web page first)
 //! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
@@ -257,7 +258,26 @@ impl Fake {
     }
 
     fn approval(&mut self, name: &str) {
-        let lines = fixture(name);
+        self.approve(fixture(name));
+    }
+
+    /// `[asks TOOL]`: an approval of that tool.
+    fn asks(&mut self, prompt: &str) {
+        let (_, tool) = prompt.split_once("[asks ").unwrap();
+        let tool = tool.split(']').next().unwrap();
+        let mut lines = fixture("approval_allow");
+        for l in lines
+            .iter_mut()
+            .filter(|l| l.contains("\"control_request\""))
+        {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            v["request"]["tool_name"] = json!(tool);
+            *l = v.to_string();
+        }
+        self.approve(lines);
+    }
+
+    fn approve(&mut self, lines: Vec<String>) {
         let at = lines
             .iter()
             .position(|l| l.contains("\"control_request\""))
@@ -647,6 +667,16 @@ fn main() {
         let text = content.as_str().or_else(|| last?["text"].as_str());
         let text = text.unwrap_or_default();
         apply_fs_ops(text);
+        if text.contains("[below]") {
+            let call = json!({"type": "tool_use", "id": "toolu_below", "name": "WebFetch",
+                "input": {"url": "https://example.com"}});
+            println!(
+                "{}",
+                json!({"type": "assistant", "parent_tool_use_id": "toolu_agent",
+                    "session_id": fake.session_id,
+                    "message": {"id": "msg_below", "role": "assistant", "content": [call]}})
+            );
+        }
         match text {
             "/goal clear" => {
                 log("goal cleared");
@@ -682,6 +712,7 @@ fn main() {
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
             t if t.contains("[todo]") => fake.emit(&fixture("todo_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if t.contains("[asks ") => fake.asks(t),
             t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
