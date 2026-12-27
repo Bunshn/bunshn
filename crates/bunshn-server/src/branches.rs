@@ -43,6 +43,9 @@ pub(crate) struct Place<'a> {
     pub vault: Vault,
     /// How long `git switch` may take.
     pub limit: Duration,
+    /// What happens between the last look at the files and git's own.
+    #[cfg(test)]
+    pub meanwhile: Option<Box<dyn Fn()>>,
 }
 
 impl Core {
@@ -269,7 +272,17 @@ impl Place<'_> {
             root,
             vault,
             limit: WORKTREE_ADD,
+            #[cfg(test)]
+            meanwhile: None,
         })
+    }
+
+    /// The user's editor does not wait for us: a test says here what it does.
+    pub fn meanwhile(&self) {
+        #[cfg(test)]
+        if let Some(happens) = &self.meanwhile {
+            happens();
+        }
     }
 
     pub fn id(&self) -> &ThreadId {

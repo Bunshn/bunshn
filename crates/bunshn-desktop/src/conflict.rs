@@ -343,7 +343,7 @@ impl BunshnApp {
             let (app, id) = (app.clone(), id.clone());
             alert
                 .title("Undo the merge?")
-                .description("What was solved so far is lost. The files are as before the merge.")
+                .description("What was solved so far is lost. The files are as before the merge; new files stay.")
                 .confirm()
                 .ok_text("Undo all")
                 .ok_variant(ButtonVariant::Danger)
