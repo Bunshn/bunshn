@@ -1,8 +1,11 @@
-//! What the agents do that were last written to from this phone, for the lasting notification.
+//! What the agents do, for the widget; and of those last written to from this phone, for the
+//! lasting notification.
 //!
 //! The computer does not say who wrote a message. The phone knows its own ones: each comes back as
 //! the event that begins its turn. Any other one that begins a turn (written on another device, by an
 //! automation, or a sub-thread's report) takes the thread away from this phone.
+
+use std::collections::HashMap;
 
 use bunshn_protocol::{
     Event, MessageTo, PlanEntry, PlanStatus, Request, Role, STEERED, Thread, ThreadId,
@@ -15,6 +18,10 @@ use crate::{Core, Inner, Link, lock, now_ms};
 
 /// Messages that are followed until they begin a turn. One taken out of the queue never does.
 const OUT: usize = 50;
+/// Threads whose tasks are kept.
+const PLANS: usize = 200;
+/// Threads that the widget names.
+const ROWS: usize = 3;
 /// Messages of a chat to look through for the one that began its turn.
 const PAGE: u32 = 50;
 /// Characters of a title and of a task: a notification has room for less.
@@ -47,6 +54,27 @@ pub struct Glance {
     pub working: u32,
     /// How many threads wait for the user, on all computers.
     pub needs_you: u32,
+    /// How many threads work, whoever wrote to them. A sub-thread belongs to the work of another.
+    pub at_work: u32,
+    /// Some of these: first those that wait for the user, then those at work, the newest first.
+    pub rows: Vec<Seen>,
+    /// A computer that they are of is away, or all are: since then nothing is known.
+    pub heard: Option<i64>,
+    /// Some computer has said something since the app was started, and still knows this phone.
+    pub known: bool,
+    /// Some computer no longer knows this phone: nothing of it may stay on screen.
+    pub refused: bool,
+}
+
+/// A thread on the widget.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub computer: String,
+    pub thread_id: String,
+    pub title: String,
+    /// "Asks to run a command", "Task 3 of 5", with the computer if the phone knows more.
+    pub text: String,
+    pub needs_you: bool,
 }
 
 /// A message written on this phone, and the turn that it began.
@@ -61,8 +89,6 @@ pub struct Mine {
     works: bool,
     /// When its turn began, 0 until it has.
     since: i64,
-    /// See `task`.
-    task: Task,
 }
 
 type Task = (u32, u32, String);
@@ -76,6 +102,8 @@ pub struct Live {
     /// The computer is asked whether these are still the last written to; until it has said so,
     /// what it repeats of earlier says nothing about them.
     asked: Vec<(ThreadId, i64)>,
+    /// See `task`; of all threads, until their turns end.
+    plans: HashMap<ThreadId, Task>,
     /// When the computer last said something.
     heard: i64,
 }
@@ -128,6 +156,17 @@ impl Live {
 
     /// Note an event that `state` is about to take in.
     pub fn note(&mut self, e: &Event, state: &State) {
+        match e {
+            Event::PlanUpdated { thread_id, entries } => {
+                if self.plans.len() < PLANS || self.plans.contains_key(thread_id) {
+                    self.plans.insert(thread_id.clone(), task(entries));
+                }
+            }
+            Event::TurnCompleted { thread_id, .. } | Event::ThreadDeleted { thread_id } => {
+                self.plans.remove(thread_id);
+            }
+            _ => {}
+        }
         if crate::log::of(e).is_some_and(|id| self.asked.iter().any(|(a, _)| a == id)) {
             return;
         }
@@ -152,16 +191,11 @@ impl Live {
                 }
                 self.mine.retain(|m| m.thread != *thread_id);
                 if let Some((_, text, at)) = sent {
-                    self.begin(t, text, at, 0, Task::default());
+                    self.begin(t, text, at, 0);
                 }
             }
             Event::TurnCompleted { thread_id, .. } | Event::ThreadDeleted { thread_id } => {
                 self.mine.retain(|m| m.thread != *thread_id);
-            }
-            Event::PlanUpdated { thread_id, entries } => {
-                if let Some(m) = self.find(thread_id) {
-                    m.task = task(entries);
-                }
             }
             Event::ThreadUpdated(t) => {
                 if let Some(m) = self.find(&t.id) {
@@ -181,7 +215,7 @@ impl Live {
         }
     }
 
-    fn begin(&mut self, t: Option<&Thread>, text: String, at: i64, since: i64, task: Task) {
+    fn begin(&mut self, t: Option<&Thread>, text: String, at: i64, since: i64) {
         // A side chat only answers a question about its thread.
         let Some(t) = t.filter(|t| t.origin != Some(ThreadOrigin::Side)) else {
             return;
@@ -194,12 +228,17 @@ impl Live {
             title: start(&t.title, TEXT),
             works,
             since: if works && since == 0 { now_ms() } else { since },
-            task,
         });
     }
 
     /// A whole list took the place of what was missed.
     pub fn listed(&mut self, state: &State) {
+        let works = |id: &ThreadId| {
+            state
+                .thread(id)
+                .is_some_and(|t| t.status != ThreadStatus::Idle)
+        };
+        self.plans.retain(|id, _| works(id));
         self.mine.retain_mut(|m| {
             let t = state.thread(&m.thread);
             let t = t.filter(|t| t.status != ThreadStatus::Idle);
@@ -219,7 +258,6 @@ impl Live {
                 title: String::new(),
                 works: false,
                 since: 0,
-                task: Task::default(),
             }),
             _ => None,
         });
@@ -261,8 +299,10 @@ impl Live {
         self.mine.retain(|x| x.thread != m.thread);
         let t = state.thread(&m.thread);
         let t = t.filter(|t| t.status != ThreadStatus::Idle);
-        let task = chat.plan.as_deref().map(task).unwrap_or_default();
-        self.begin(t, m.text, m.at, since, task);
+        if let Some(plan) = chat.plan.as_deref().filter(|_| t.is_some()) {
+            self.plans.insert(m.thread.clone(), task(plan));
+        }
+        self.begin(t, m.text, m.at, since);
     }
 }
 
@@ -291,12 +331,17 @@ impl Inner {
     fn glance(&self) -> Glance {
         let known = self.computers.list.iter();
         let known: Vec<_> = known.map(|c| crate::computers::id(&c.pairing)).collect();
-        let its = known.iter().filter_map(|id| Some((id, self.live.get(id)?)));
-        let all = its.flat_map(|(id, live)| live.mine.iter().map(move |m| (id, live, m)));
+        let its: Vec<_> = known
+            .iter()
+            .filter_map(|id| Some((id, self.live.get(id)?)))
+            .collect();
+        let all = its
+            .iter()
+            .flat_map(|(id, live)| live.mine.iter().map(move |m| (*id, *live, m)));
         let working: Vec<_> = all.filter(|(.., m)| m.works).collect();
         let lead = working.iter().max_by_key(|(.., m)| m.at);
         let lead = lead.map(|(id, live, m)| {
-            let (at, of, task) = m.task.clone();
+            let (at, of, task) = live.plans.get(&m.thread).cloned().unwrap_or_default();
             let online = self.state_of(id).is_some_and(|s| s.conn == Link::Online);
             let name = self.computers.get(id).filter(|_| known.len() > 1);
             Progress {
@@ -311,13 +356,57 @@ impl Inner {
                 heard: (!online).then_some(live.heard),
             }
         });
-        let waits = known.iter().filter_map(|id| self.state_of(id));
-        let waits = waits.flat_map(|s| &s.threads);
-        let waits = waits.filter(|t| t.status == ThreadStatus::NeedsYou);
+        // One that turns this phone away has taken back what it said.
+        let heard = |live: &Live, s: &State| live.heard > 0 && s.conn != Link::Unknown;
+        let refused = |id: &str| self.state_of(id).is_some_and(|s| s.conn == Link::Unknown);
+        let its = its.into_iter().filter_map(|(id, live)| {
+            let state = self.state_of(id).filter(|s| heard(live, s))?;
+            Some((id, live, state))
+        });
+        let its: Vec<_> = its.collect();
+        let mut seen = Vec::new();
+        for (id, live, state) in its.iter().copied() {
+            let busy = state.threads.iter().filter(|t| match t.status {
+                _ if t.origin == Some(ThreadOrigin::Side) => false,
+                ThreadStatus::NeedsYou => true,
+                ThreadStatus::Working => t.parent_id.is_none(),
+                ThreadStatus::Idle => false,
+            });
+            seen.extend(busy.map(|t| (id, live, state, t)));
+        }
+        let waits = |t: &Thread| t.status == ThreadStatus::NeedsYou;
+        seen.sort_by_key(|(.., t)| (!waits(t), std::cmp::Reverse(t.updated_at)));
+        let away = seen.iter().filter(|(_, _, s, _)| s.conn != Link::Online);
+        let heard = away.map(|(_, live, ..)| live.heard).min();
+        // That nothing goes on is old too, once no computer is there.
+        let alone = its.iter().all(|(.., s)| s.conn != Link::Online);
+        let last = its.iter().map(|(_, live, _)| live.heard).max();
+        let heard = heard.or(last.filter(|_| alone));
+        let needs_you = seen.iter().filter(|(.., t)| waits(t)).count();
+        let row = |(id, live, state, t): &(&String, &Live, &State, &Thread)| {
+            let does = match live.plans.get(&t.id) {
+                _ if waits(t) => state.asks_for(&t.id),
+                Some((at, of, _)) if *of > 0 => format!("Task {at} of {of}"),
+                _ => "Working".to_owned(),
+            };
+            let name = self.computers.get(id).filter(|_| known.len() > 1);
+            Seen {
+                computer: (*id).clone(),
+                thread_id: t.id.0.clone(),
+                title: start(&t.title, TEXT),
+                text: name.map_or(does.clone(), |c| format!("{does} · {}", c.name)),
+                needs_you: waits(t),
+            }
+        };
         Glance {
             lead,
             working: working.len() as u32,
-            needs_you: waits.count() as u32,
+            needs_you: needs_you as u32,
+            at_work: (seen.len() - needs_you) as u32,
+            rows: seen.iter().take(ROWS).map(row).collect(),
+            heard,
+            known: !its.is_empty(),
+            refused: known.iter().any(|id| refused(id)),
         }
     }
 }

@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
             if (pairAddress(it) != null) app.offered = it
             else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
         }
+        if (intent.getBooleanExtra(App.MIC, false)) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 0)
         val (computer, thread, ask) = listOf(App.COMPUTER, App.THREAD, App.ASK).map(intent::getStringExtra)
         if (computer != null || thread != null) app.openThread(computer, thread, ask)
     }
@@ -103,7 +104,7 @@ class MainActivity : ComponentActivity() {
         app.visible = false
         if (!isChangingConfigurations) {
             // Android mutes the mic of an app that is not on screen: keep what was said so far.
-            app.dictation.finish(send = false)
+            if (!app.quick.up) app.dictation.finish(send = false)
             app.core.save()
             app.update.later()
         }

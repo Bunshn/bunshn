@@ -581,7 +581,8 @@ impl Core {
             (me.state.open.clone(), me.computer.clone())
         };
         let to = to.ok_or_else(|| failed("No thread is open"))?;
-        let said = self.transcribe(&to, &on, pcm, polish, &custom).await?;
+        let provider = lock(&self.inner).state.provider(&to);
+        let said = self.transcribe(provider, &on, pcm, polish, &custom).await?;
         Ok(said.trim().to_owned())
     }
 }
