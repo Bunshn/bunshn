@@ -23,11 +23,10 @@ push ─┬─ CI (changes + protocol, lint, test, deps) ───────�
                   └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
 ```
 
-On `dev` macOS goes beside this, and nothing above waits for it ("macOS"):
+On `dev` macOS follows in a run of its own, and no push waits for it ("macOS"):
 
 ```
-version ── build-macos ── attest-macos ── sign-macos ──┐
-                                             publish ──┴─ add-macos ─ update-test-macos
+publish ─ start-macos ┄┄ macos-release ─ build-macos ─ attest-macos ─ sign-macos ─ add-macos ─ update-test-macos
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -82,8 +81,10 @@ merge that brought `mobile/` in: never rebase or squash it.
 ## Steps
 
 1. The integrator pushes reviewed work to `dev`, or merges a pull request into it (`CLAUDE.md`, "Dev
-   flow"). Not during a release run: that run would then publish nothing, and the next one releases
-   everything. The run does the full checks; no full run is needed before the push.
+   flow"). Not before the `publish` of the last push's run has ended: that run would then publish
+   nothing, and the next one releases everything. Better wait for `update-test` too, the end of the run:
+   if it fails, a fix comes first. Never wait for a Mac: "macOS files of ..." and `macos.yml` are other
+   runs. The run does the full checks; no full run is needed before the push.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
    with draft notes for both products. Merging it is the one manual step of a release: use a **merge
@@ -151,6 +152,7 @@ workflow and `sign.mjs` of that commit are what get the key), new or updated dep
 `Cargo.lock`, `build.rs` files and the Gradle files under `mobile/android`.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
+(With `-f macos=...` it adds to one: "macOS".)
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
 before it builds. A dependency change in a shared crate needs both lock files.
 No build that is signed or published uses a cache, test builds included: whatever got into one
@@ -182,29 +184,51 @@ The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui ch
 
 ### macOS
 
-Only `dev` has files for macOS, and only for Apple Silicon. `build-macos` starts with the other builds.
-Once the release is out, `add-macos` adds the zip and then its signed list,
-`bunshn-X.Y.Z-dev.N-macos-update.txt` with its `.sig` (`packaging/release/add-macos.mjs`): so the Mac gets
-a build some minutes after the rest. The list is one of its own (`sign.mjs VERSION macos`), or Windows and
-Linux would have to wait for the Mac. Bunshn on macOS takes only a release that has it, so one without
-reads as "Up to date" there.
+Only `dev` has files for macOS, and only for Apple Silicon. They are made in a run of their own, called
+"macOS files of vX.Y.Z-dev.N", so a Mac that is slow, missing or failing neither delays nor reddens a
+release, nor the next one. When a desktop version is out, the job `start-macos` of its run starts it, as
+you can by hand:
 
-- **The build, its proof or its list fails:** the release has no files for macOS, and `add-macos` warns.
-  The next good build is the way on. If the failure was a passing one:
-  `gh run rerun RUN --job JOB`, with the ID of the failed job, runs that and what comes after it. If the
-  protocol changed, Macs cannot talk to phones and other computers until they have a build with it.
-- **`add-macos` fails:** the run is red, and the release may have the zip without its list. Re-run the job:
-  it adds what is missing, and never replaces a file. After a damaged upload it refuses, and names the
-  file: delete that by hand first, `gh release delete-asset TAG FILE`, then re-run.
-- **The release is not out,** as the branch moved on: `add-macos` does nothing.
+```sh
+gh workflow run release.yml --ref dev -f macos=X.Y.Z-dev.N
+```
+
+That run builds the commit of the release, also when `dev` has moved on. `add-macos` adds the zip and then
+its signed list, `bunshn-X.Y.Z-dev.N-macos-update.txt` with its `.sig` (`packaging/release/add-macos.mjs`).
+Bunshn on macOS takes only a release that has the list, so one without reads as "Up to date" there. Runs
+for two versions may go on at once.
+
+To see which test builds have no files for macOS:
+
+```sh
+gh api 'repos/Bunshn/bunshn/releases?per_page=20' --jq '.[] | select(.prerelease and (.tag_name | startswith("v")) and (any(.assets[]; .name | endswith("-macos-update.txt")) | not)) | .tag_name'
+```
+
+- **No run, or no Mac, or the build, its proof or its list fails:** the release has no files for macOS. Start
+  the run again with the line above, or `gh run rerun RUN --failed`; neither builds anything for another
+  system. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
+  computers until they have a build with it.
+- **`add-macos` fails:** the release may have the zip without its list. `gh run rerun RUN --failed` adds
+  what is missing, and never replaces a file. A new run would build another zip, so it refuses a release
+  that has any macOS file. After a damaged upload `add-macos` refuses too, and names the file: delete that by
+  hand first, `gh release delete-asset TAG FILE`, then re-run.
 - **`update-test-macos` fails:** see "The update test".
 
-A slow Mac can hold up the *next* test build, never the current one: a push waits until the whole run
-before it has ended, with these jobs. So `build-macos` is stopped after 30 minutes.
+**What may be built.** Whoever may write to the repository can start this run, and make a tag and a release
+of any name. So `macos-release` believes neither: the release must have its list for Windows and Linux,
+signed for that version (`packaging/release/macos-release.mjs`), and the Linux file in it an attestation that
+a push to `dev` built it of the tag's commit. Only that commit is built and signed.
 
 The update key is used in one more job for this, `sign-macos`, which like `sign` runs no build and no npm
-packages. The token of `add-macos` can write to every release, as GitHub knows no narrower one; the script
-adds three files, by name, to the release of its own version and commit.
+packages, in the same environment. The token of `add-macos` can write to every release, as GitHub knows no
+narrower one; the script adds three files, by name, to the release of its own version and commit. That of
+`start-macos` may start, stop and delete any workflow run (`actions: write`, again the narrowest); the job
+has no checkout. The attestation of the zip names the commit of `dev` whose workflow ran, which can be a
+later one than that of the release.
+
+It is not a workflow file of its own because GitHub starts one by hand, or after another (`workflow_run`),
+only if the default branch, `main`, has it, and because the update test and the line under "Who can publish"
+accept what `release.yml` built.
 
 `macos.yml` is apart from all this: it lints and tests on every push to `dev`, and tries the app and its
 update when the updater, the start, packaging or the build has changed since that last passed (the list is
@@ -317,7 +341,8 @@ lets its own updater find, check and install the new one, and waits
 until that has reached its server (`scripts/update-test.ps1`; it also runs on your computer). If it
 fails the run is red, and nothing is deleted: take the build back. On `dev`, `update-test-macos` does the
 same on a Mac (`packaging/macos/release-test.sh`), from the last build that has files for macOS; the first
-one with them has nothing to start from, and warns. To take back only the macOS files, delete the
+one with them has nothing to start from, and warns. So does one that a newer build with files for macOS
+has overtaken: that is what the old version then downloads, and its own run tests it. To take back only the macOS files, delete the
 `-macos-update.txt` of the release first, then the other two. The tests do not try the Linux update,
 "Restart to update", the undo of a version that does not work, or the phone app.
 
