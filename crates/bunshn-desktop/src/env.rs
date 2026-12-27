@@ -148,6 +148,8 @@ pub struct Env {
     pub auto_resume: bool,
     /// Where a new goal stops there.
     pub goal_cap: bunshn_protocol::GoalCap,
+    /// Claude Code suggests the next prompt there; `None` until asked.
+    pub suggests: Option<bool>,
 }
 
 impl Env {

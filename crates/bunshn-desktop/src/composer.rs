@@ -557,10 +557,15 @@ impl BunshnApp {
             .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
             .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
-                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
-                    .appearance(false)
-                    .bordered(false)
-                    .disabled(!live),
+                div()
+                    .relative()
+                    .child(
+                        self.paste_area(to.clone(), Textarea::new(&self.input), cx)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(!live),
+                    )
+                    .children(self.render_suggestion(&pal, cx)),
             )
             .child(footer);
         let card = self.drop_area(to, card, cx);

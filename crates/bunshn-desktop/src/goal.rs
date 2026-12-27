@@ -995,10 +995,12 @@ pub(crate) mod tests {
         assert!(typed("many", "$20").is_err() && typed("30", "lots").is_err());
     }
 
-    type Sent = async_channel::Receiver<crate::net::Cmd>;
+    pub(crate) type Sent = async_channel::Receiver<crate::net::Cmd>;
 
     /// The app with the idle thread t1 open, and what it asks of the server.
-    fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, Sent, &mut VisualTestContext) {
+    pub(crate) fn app(
+        cx: &mut TestAppContext,
+    ) -> (Entity<BunshnApp>, Sent, &mut VisualTestContext) {
         let (app, cx) = drawn::app(cx);
         let (net, sent) = async_channel::unbounded();
         app.update(cx, |app, cx| {

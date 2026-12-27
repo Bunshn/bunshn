@@ -164,6 +164,10 @@ While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project
 - The goal stays in the session when its turn is interrupted or the process ends, and goes on with the next prompt. So Bunshn sends `/goal clear` first (free, answered at once).
 - The model has a tool to set a goal itself: `--disallowedTools SetGoal`, always.
 
+## Suggested prompts
+
+With `--prompt-suggestions` Claude sends `{"type":"prompt_suggestion","suggestion":"..."}` about a second after a `result` (2.1.358, tried live). It is one more request to the thread's model, mostly from the cache, and is in the next `total_cost_usd`. None came after the first two replies of a session. There is no switch for a running process: Bunshn starts it anew for the next prompt, unless something runs in its background.
+
 ## Mapping to Bunshn events
 
 | Claude | Bunshn |

@@ -271,10 +271,18 @@ impl BunshnApp {
     pub(crate) fn complete_keys(&self, el: Div, cx: &mut Context<Self>) -> Div {
         el.capture_action(cx.listener(|a, _: &MoveUp, w, cx| a.complete_key(Key::Up, w, cx)))
             .capture_action(cx.listener(|a, _: &MoveDown, w, cx| a.complete_key(Key::Down, w, cx)))
-            .capture_action(cx.listener(|a, _: &Escape, w, cx| a.complete_key(Key::Close, w, cx)))
-            .capture_action(
-                cx.listener(|a, _: &IndentInline, w, cx| a.complete_key(Key::Accept, w, cx)),
-            )
+            .capture_action(cx.listener(
+                |a, _: &Escape, w, cx| match a.suggestion_key(false, w, cx) {
+                    true => cx.stop_propagation(),
+                    false => a.complete_key(Key::Close, w, cx),
+                },
+            ))
+            .capture_action(cx.listener(|a, _: &IndentInline, w, cx| {
+                match a.suggestion_key(true, w, cx) {
+                    true => cx.stop_propagation(),
+                    false => a.complete_key(Key::Accept, w, cx),
+                }
+            }))
             .capture_action(cx.listener(|a, e: &Enter, w, cx| {
                 if !e.shift && !e.secondary {
                     a.complete_key(Key::Accept, w, cx)

@@ -112,6 +112,10 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 - An active goal starts turns as soon as its thread is resumed. So Bunshn clears it before `thread/resume`, and before an interrupt.
 - The model can set a goal itself, without a budget. Bunshn clears that one, says so in the chat, and interrupts a turn that nobody asked for.
 
+## Suggested prompts
+
+`thread/prediction/request {threadId, sourceTurnId}` and the notice `thread/prediction/updated` are in the experimental schema, but 0.180.0 answers `-32601 "thread/prediction/request is not implemented yet"`, with `experimentalApi` too. Bunshn does not ask, and shows no switch.
+
 ## Not used
 
 `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.

@@ -84,6 +84,10 @@ pub struct Store {
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
+    /// The last reading of each harness's plan.
+    pub(crate) limits_read: Vec<bunshn_protocol::AccountLimits>,
+    /// Suggested prompts that came before the end of their turn was recorded.
+    pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -763,6 +767,8 @@ impl Store {
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
+            limits_read: Vec::new(),
+            suggested_early: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -1459,6 +1465,12 @@ impl Store {
                 Ok(Response::Ok)
             }
             Request::SetGoalDefaults(cap) => self.set_goal_cap(cap).map(|()| Response::Ok),
+            Request::SetPromptSuggestions { provider, on } => {
+                self.set_suggests(provider, on).map(|()| Response::Ok)
+            }
+            Request::GetPromptSuggestions { provider } => {
+                Ok(Response::PromptSuggestions(self.suggests(provider)))
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -2732,6 +2744,8 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
+        let early = self.suggested_early.remove(thread_id);
+        let early = early.filter(|_| ok && status == Some(ThreadStatus::Idle));
         self.mutate(|tx, events| {
             let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
             if !tail.iter().any(limited) {
@@ -2798,7 +2812,11 @@ impl Store {
                 Some(s) => set_status(tx, events, thread_id, s),
                 None => Ok(()),
             }
-        })
+        })?;
+        if let Some(text) = early {
+            self.suggest(thread_id, &text);
+        }
+        Ok(())
     }
 
     pub(crate) fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {

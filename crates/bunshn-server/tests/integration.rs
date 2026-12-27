@@ -18276,3 +18276,148 @@ async fn codex_gets_no_goal_from_its_model() {
     assert_eq!(count(&log, "round "), 1, "{log}");
     server.shutdown().await;
 }
+
+// ---- Suggested prompts ----
+
+/// Set the switch of `provider` and read it back; `None` when it is refused.
+async fn suggestions(rig: &mut Rig, provider: Provider, on: bool) -> Option<bool> {
+    let set = Request::SetPromptSuggestions { provider, on };
+    rig.try_call(set).await.ok()?;
+    let get = Request::GetPromptSuggestions { provider };
+    let Response::PromptSuggestions(is) = rig.call(get).await else {
+        panic!("expected the switch")
+    };
+    Some(is)
+}
+
+/// One turn, with what is suggested within a moment after it, and Claude's arguments.
+async fn suggested(rig: &mut Rig) -> (Option<String>, String) {
+    let thread_id = rig.thread.clone();
+    let text = "[text]".into();
+    let prompt = Request::SendPrompt { thread_id, text };
+    let id = 900_000 + rig.events.len() as u64;
+    let req = ClientMsg::Request { id, req: prompt };
+    rig.tx.send(&req).await.unwrap();
+    let (mut found, mut ended) = (None, false);
+    loop {
+        let wait = Duration::from_secs(if ended { 1 } else { 30 });
+        let msg = match tokio::time::timeout(wait, rig.rx.recv()).await {
+            Ok(msg) => msg.unwrap(),
+            Err(_) if ended => break,
+            Err(_) => panic!("the turn did not end"),
+        };
+        match &msg {
+            ServerMsg::Ephemeral(EphemeralEvent::PromptSuggested { thread_id, text }) => {
+                assert_eq!(*thread_id, rig.thread);
+                assert!(ended, "it comes after the reply");
+                found = Some(text.clone());
+            }
+            ServerMsg::Event { event, .. } => {
+                // Nobody sends it.
+                assert!(!ended || !matches!(event, Event::TurnStarted { .. }));
+                ended |= matches!(event, Event::TurnCompleted { .. });
+            }
+            _ => {}
+        }
+        rig.absorb(msg);
+    }
+    let log = rig.fake_log();
+    let args = log.lines().rfind(|l| l.starts_with("args:")).unwrap();
+    (found, args.to_owned())
+}
+
+/// Needs the real, authenticated `claude` CLI and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_claude_suggests`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_claude_suggests_the_next_prompt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let options = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("haiku".into()),
+        permission_mode: PermissionMode::Default,
+    };
+    rig.call(options).await;
+    let on = suggestions(&mut rig, Provider::ClaudeCode, true).await;
+    assert_eq!(on, Some(true));
+    // It suggests nothing early in a session.
+    let mut found = None;
+    for ask in [
+        "Suggest a name for a function that parses a date. One line.",
+        "Write that function in Python, short. Say what is not handled yet.",
+        "Good. Now handle one of them.",
+        "Good. Handle the next one.",
+    ] {
+        rig.prompt(ask).await;
+        rig.wait_idle_after_turn().await;
+        let wait = tokio::time::Instant::now() + Duration::from_secs(8);
+        while let Ok(msg) = tokio::time::timeout_at(wait, rig.rx.recv()).await {
+            if let ServerMsg::Ephemeral(EphemeralEvent::PromptSuggested { text, .. }) = msg.unwrap()
+            {
+                found = Some(text);
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let text = found.expect("a suggestion");
+    println!("suggested: {text}");
+    assert!(!text.is_empty() && text.chars().count() <= 200);
+    server.shutdown().await;
+}
+
+/// Off, Claude is started without the option and nothing is suggested. The switch works from the
+/// next prompt, and near a limit of the plan it pauses.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_suggests_the_next_prompt_only_when_asked_to() {
+    const OPTION: &str = "--prompt-suggestions";
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(limits_config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let claude = Provider::ClaudeCode;
+    let get = Request::GetPromptSuggestions { provider: claude };
+    assert!(matches!(
+        rig.call(get).await,
+        Response::PromptSuggestions(false)
+    ));
+    let (text, args) = suggested(&mut rig).await;
+    assert!(text.is_none() && !args.contains(OPTION), "{text:?} {args}");
+
+    assert_eq!(suggestions(&mut rig, claude, true).await, Some(true));
+    let (text, args) = suggested(&mut rig).await;
+    assert_eq!(text.as_deref(), Some("Add a test for a budget of zero"));
+    assert!(args.contains(OPTION) && args.contains("--resume"), "{args}");
+    let starts = count(&rig.fake_log(), "args:");
+    assert!(suggested(&mut rig).await.0.is_some());
+    assert_eq!(count(&rig.fake_log(), "args:"), starts, "it runs on");
+
+    // At 80% of a limit it costs nothing more.
+    let recorded = include_str!("fixtures/claude/usage.json");
+    let mut usage: serde_json::Value = serde_json::from_str(recorded).unwrap();
+    let week = &mut usage["rate_limits"]["limits"][0];
+    week["percent_precise"] = 80.into();
+    week["resets_at"] = serde_json::Value::Null;
+    std::fs::write(dir.join("usage.json"), usage.to_string()).unwrap();
+    let l = plan_limits(&mut rig, claude, false).await;
+    assert!(
+        limit_names(&l).iter().any(|(_, used)| *used == 800),
+        "{l:?}"
+    );
+    let (text, args) = suggested(&mut rig).await;
+    assert!(text.is_none() && !args.contains(OPTION), "{text:?} {args}");
+    std::fs::remove_file(dir.join("usage.json")).unwrap();
+    plan_limits(&mut rig, claude, false).await;
+    assert!(suggested(&mut rig).await.0.is_some());
+
+    assert_eq!(suggestions(&mut rig, claude, false).await, Some(false));
+    let (text, args) = suggested(&mut rig).await;
+    assert!(text.is_none() && !args.contains(OPTION), "{text:?} {args}");
+    for other in [Provider::Codex, Provider::OpenCode, Provider::Grok] {
+        assert_eq!(suggestions(&mut rig, other, true).await, None);
+    }
+    server.shutdown().await;
+}
