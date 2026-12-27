@@ -87,7 +87,8 @@ fn a_row_says_when_it_runs_by_the_clock_of_the_computer() {
         auto(
             "f",
             Trigger::Every { minutes: 60 },
-            Some(now_ms() + 20 * MIN),
+            // The clock of the computer is a little ahead.
+            Some(now_ms() + 20 * MIN + 5000),
         ),
     ]);
     let whens = whens(&phone);

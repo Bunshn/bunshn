@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -183,7 +184,8 @@ fun ThreadSheet(
 fun SheetLine(
     icon: Int, text: String, enabled: Boolean = true, opens: Boolean = false, note: String = "", onClick: () -> Unit,
 ) = Row(
-    Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp),
+    Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp)
+        .alpha(if (enabled) 1f else .38f),
     Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
 ) {
     Icon(painterResource(icon), null, Modifier.size(20.dp))
