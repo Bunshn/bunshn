@@ -513,13 +513,14 @@ impl State {
         let threads = &self.threads;
         self.unasked
             .retain(|id, _| threads.iter().any(|t| t.id == *id));
-        self.projects.retain(|p| p.id.0.len() <= ID);
+        // One without a main thread is "No project".
+        self.projects
+            .retain(|p| p.id.0.len() <= ID && p.default_thread_id.0.len() <= ID);
         self.projects.truncate(LIST);
         for p in &mut self.projects {
             p.path = start(&p.path, TEXT);
             p.name = start(&p.name, TITLE);
             (p.steering, p.folders) = Default::default();
-            p.default_thread_id.0.clear();
         }
         self.projects.shrink_to_fit();
         self.threads.shrink_to_fit();
@@ -636,7 +637,7 @@ impl Tell {
     }
 }
 
-enum Asked {
+pub enum Asked {
     /// See `State::asked`.
     Asks(ThreadId),
     /// See `Live::checked`.
@@ -655,7 +656,7 @@ pub struct Watch {
     pub state: State,
     pending: HashMap<u64, Asked>,
     /// What waits for a connection: dropped when there is one, which wakes it.
-    until_online: Vec<Sender<()>>,
+    pub until_online: Vec<Sender<()>>,
 }
 
 impl Watch {
@@ -675,7 +676,7 @@ impl Watch {
         self.net.wake();
     }
 
-    fn request(&mut self, req: Request, what: Asked) {
+    pub fn request(&mut self, req: Request, what: Asked) {
         let id = self.net.send(req);
         self.pending.insert(id, what);
     }

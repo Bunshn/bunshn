@@ -223,6 +223,13 @@ class App : Application(), Listener {
         if (ask != null) core.openAsk(thread, ask) else core.open(thread)
     }
 
+    /** Open what a search found, on its computer. */
+    fun openHit(computer: String, thread: String, message: Long?) {
+        if (busy()) return
+        core.switchTo(computer)
+        core.openHit(thread, message)
+    }
+
     /** While the mic is on, the open thread must stay: the words go there. */
     fun held(): Boolean {
         if (dictation.listening) Toast.makeText(this, "Finish dictating to change thread", Toast.LENGTH_SHORT).show()

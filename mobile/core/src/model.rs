@@ -13,6 +13,7 @@ use bunshn_protocol::{
 };
 
 use crate::Link;
+use crate::around::Around;
 use crate::attach::{Staged, Wait};
 use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
@@ -76,6 +77,7 @@ pub struct State {
     pub git: Git,
     pub commands: Commands,
     pub pads: Pads,
+    pub around: Around,
     /// The place that an agent showed last, until the user has opened it or put it away.
     pub pointed: Option<Pointed>,
     /// Goes up when the card of a question gets answers that were not filled in on it.
@@ -144,8 +146,9 @@ impl State {
     }
 
     /// To the thread list.
-    fn close(&mut self) {
+    pub fn close(&mut self) {
         self.open = None;
+        self.around.close();
         self.reading = None;
         self.trail.clear();
         self.logs.clear();

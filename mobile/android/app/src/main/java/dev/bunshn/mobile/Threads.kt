@@ -67,7 +67,7 @@ import uniffi.bunshn_mobile_core.Status
 
 /** Every thread in one list, as in the desktop's sidebar. */
 @Composable
-fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
+fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onSettings: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val grouped = app.prefs.group == "projects"
     // Ages go up without news from the computer.
@@ -135,6 +135,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                 ) {
                     Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
+                        IconButton(onSearch) { Icon(painterResource(R.drawable.search), "Search", tint = muted) }
                         if (computers.size > 1) {
                             TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
                                 val name = computers.firstOrNull { it.current }?.name ?: ""

@@ -252,6 +252,14 @@ pub struct Chat {
     pub refilled: u32,
     /// The first message here, when the server has earlier ones: `Core::earlier` gets them.
     pub first: Option<i64>,
+    /// Not 0: these are messages from before the end, and `Core::latest` goes there. Each part has
+    /// its number.
+    pub part: u32,
+    /// The last message here, when the server has later ones: `Core::later` gets them.
+    pub newer: Option<i64>,
+    /// The key of the item that was gone to, "" if none, and how often one was.
+    pub spot: String,
+    pub went: u32,
     /// Oldest first, the reply still streaming included.
     pub items: Vec<Shown>,
     /// The last request that failed, "" if none.
@@ -333,7 +341,11 @@ impl Inner {
             return None;
         }
         let nothing = Log::default();
-        let log = self.state.log().unwrap_or(&nothing);
+        let live = self.state.log().unwrap_or(&nothing);
+        let log = self.state.shown_log().unwrap_or(&nothing);
+        let at = self.state.whereabouts();
+        let part = at.part > 0;
+        let mut spot = None;
         let starting = self.starting(to);
         let status = match (t, starting) {
             (Some(t), _) => t.status.into(),
@@ -342,8 +354,14 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
+        // Those of a part are others than those of the end.
+        let numbered = |n: i64| match at.part {
+            0 => n.to_string(),
+            part => format!("{part} {n}"),
+        };
         // The turn whose cards are added.
         let placed = std::cell::Cell::new(0);
+        let keyed = std::cell::Cell::new(number);
         let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
             if let Some(item) = item {
                 let key = match &item {
@@ -351,7 +369,7 @@ impl Inner {
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
                     Item::Place { spot, .. } => format!("place {} {spot:?}", placed.get()),
-                    _ => number.to_string(),
+                    _ => numbered(number),
                 };
                 let shown = Shown {
                     key,
@@ -364,6 +382,7 @@ impl Inner {
             // Cards have no number: they move, and the other rows keep theirs. The files of a turn
             // come in behind its rows later on.
             number += i64::from(!moves);
+            keyed.set(number);
         };
         let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
@@ -379,7 +398,8 @@ impl Inner {
             leads.clear();
             (cards, its.is_some_and(|t| t.reverted))
         };
-        for (row, (work, undone)) in log.rows.iter().zip(marks) {
+        for (i, (row, (work, undone))) in log.rows.iter().zip(marks).enumerate() {
+            let here = at.row == Some(i);
             if let Row::Step(Step { lead: Some(l), .. }) = row {
                 leads.push(l);
             }
@@ -394,7 +414,7 @@ impl Inner {
                 turn += 1;
             }
             let item = match row {
-                _ if work && detail == Detail::Minimal => None,
+                _ if work && detail == Detail::Minimal && !here => None,
                 Row::Step(s) if detail == Detail::Summarised => {
                     self.state.item(row, log).map(|_| Item::Run {
                         summary: String::new(),
@@ -417,8 +437,11 @@ impl Inner {
                 // What a sub-thread reports was not said by the user.
                 said = matches!(item, Some(Item::User { .. }) if idle).then(|| Said {
                     nth: nth as u32,
-                    edit: its.is_some_and(|t| t.has_checkpoint && !t.reverted),
+                    edit: !part && its.is_some_and(|t| t.has_checkpoint && !t.reverted),
                 });
+            }
+            if here && item.is_some() {
+                spot = Some(numbered(keyed.get()));
             }
             add(item, undone, matches!(row, Row::Kid(_)), said);
         }
@@ -431,15 +454,18 @@ impl Inner {
             };
             add(Some(item), false, false, None);
         }
-        let (cards, undone) = places(&mut leads, turn);
-        for card in cards {
-            add(Some(card), undone, true, None);
-        }
-        if let Some((item, undone)) = changed(log, turn) {
-            add(Some(item), undone, true, None);
+        // The turn may go on behind a part.
+        if at.newer.is_none() {
+            let (cards, undone) = places(&mut leads, turn);
+            for card in cards {
+                add(Some(card), undone, true, None);
+            }
+            if let Some((item, undone)) = changed(log, turn) {
+                add(Some(item), undone, true, None);
+            }
         }
         let mut last = |item| add(Some(item), false, false, None);
-        if let Some(u) = starting {
+        if let Some(u) = starting.filter(|_| !part) {
             last(Item::User {
                 text: u.text.clone(),
                 files: u.files.iter().cloned().map(attach::there).collect(),
@@ -496,12 +522,12 @@ impl Inner {
             agents: if status == Status::Idle {
                 Vec::new()
             } else {
-                log.subagents()
+                live.subagents()
             },
-            tasks: log.open_plan().iter().map(task).collect(),
+            tasks: live.open_plan().iter().map(task).collect(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
-            used: log.used(),
-            changes: log
+            used: live.used(),
+            changes: live
                 .turns
                 .iter()
                 .filter(|t| changes(t) && !t.reverted)
@@ -513,7 +539,11 @@ impl Inner {
                 None => "",
             }
             .to_owned(),
-            missing: t.is_some_and(|t| self.is_missing(&t.id, log)),
+            missing: t.is_some_and(|t| !part && self.is_missing(&t.id, log)),
+            part: at.part,
+            newer: at.newer,
+            spot: spot.unwrap_or_default(),
+            went: self.state.around.went,
         })
     }
 

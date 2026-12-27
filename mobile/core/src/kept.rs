@@ -163,6 +163,17 @@ impl List {
     }
 }
 
+/// The projects and threads that are kept of a computer, to find their titles.
+pub fn titles(dir: &Path, computer: &str) -> Option<(Vec<Project>, Vec<Thread>)> {
+    if dir.join(OFF).exists() {
+        return None;
+    }
+    let list = fs::read(home(dir, computer).join(LIST)).ok()?;
+    let list = serde_json::from_slice::<List>(&list).ok()?;
+    let fresh = list.format == FORMAT && now_ms() - list.at <= AGE;
+    fresh.then_some((list.projects, list.threads))
+}
+
 /// Without its file a chat is not kept, which costs no more than loading it again.
 fn put(file: &Path, bytes: &[u8]) {
     if let Some(dir) = file.parent() {

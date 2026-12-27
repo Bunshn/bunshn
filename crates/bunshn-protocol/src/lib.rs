@@ -2076,6 +2076,15 @@ pub enum Request {
         base: Option<String>,
         text: String,
     },
+    /// The message `at` of a thread, with up to `before` messages before it and `after` behind it,
+    /// and their tool calls. With fewer than `after` behind it, the page ends with the newest.
+    /// Responds `TimelinePage`; `NotFound` if the thread does not have that message (appended).
+    GetTimelineAround {
+        thread_id: ThreadId,
+        at: i64,
+        before: u32,
+        after: u32,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2374,6 +2383,7 @@ impl Request {
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
             | Request::GetTimelinePage { thread_id, .. }
+            | Request::GetTimelineAround { thread_id, .. }
             | Request::FindInThread { thread_id, .. }
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }

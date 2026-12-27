@@ -115,7 +115,8 @@ fun Fullness(context: Context, style: TextStyle) = Row(
  * from it. */
 @Composable
 fun ThreadSheet(
-    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onClose: () -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onFind: () -> Unit,
+    onClose: () -> Unit,
 ) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
@@ -160,6 +161,10 @@ fun ThreadSheet(
     }
     SheetLine(R.drawable.sticky_note, "Scratchpad", opens = true) {
         onPad()
+        close()
+    }
+    SheetLine(R.drawable.search, "Find in this chat", online, opens = true) {
+        if (!app.held()) onFind()
         close()
     }
     HorizontalDivider(color = colours.outlineVariant)
