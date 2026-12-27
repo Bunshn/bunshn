@@ -114,17 +114,19 @@ fn fresh(r: &AccountLimits, again: Option<Duration>, now: i64) -> bool {
 }
 
 /// Whether `windows` can be of the account that `last` was read from: a limit that was not reset
-/// since still has its reset at the same time.
+/// since still has its reset at the same time. Once all were, nothing says whose they are.
 fn same_account(last: &AccountLimits, windows: &[LimitWindow], now: i64) -> bool {
     let LimitState::Known(before) = &last.state else {
         return false;
     };
     let open = |w: &&LimitWindow| w.resets_at.is_some_and(|at| at > now);
-    before.iter().filter(open).all(|b| {
-        let same = |w: &&LimitWindow| w.short == b.short;
-        let resets = windows.iter().find(same).and_then(|w| w.resets_at);
-        resets.is_some_and(|at| (at - b.resets_at.unwrap_or(0)).abs() < SAME_RESET)
-    })
+    let mut open = before.iter().filter(open).peekable();
+    open.peek().is_some()
+        && open.all(|b| {
+            let same = |w: &&LimitWindow| w.short == b.short;
+            let resets = windows.iter().find(same).and_then(|w| w.resets_at);
+            resets.is_some_and(|at| (at - b.resets_at.unwrap_or(0)).abs() < SAME_RESET)
+        })
 }
 
 impl Core {
@@ -194,7 +196,9 @@ impl Core {
             account,
         };
         *slot = Some(read.clone());
-        lock(&self.store).ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
+        let mut store = lock(&self.store);
+        store.limits_were_read(&read);
+        store.ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
         read
     }
 
@@ -784,6 +788,9 @@ mod tests {
         assert!(same(&[at("5h", None), at("7d", Some(9_020_000))]));
         assert!(!same(&[at("5h", Some(50)), at("7d", Some(20_000_000))]));
         assert!(!same(&[at("5h", Some(50))]));
+        // All were, so it can be anybody's.
+        let later = [at("5h", None), at("7d", Some(19_000_000))];
+        assert!(!same_account(&last, &later, 10_000_000));
     }
 
     #[test]

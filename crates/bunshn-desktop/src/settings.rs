@@ -391,6 +391,27 @@ impl Default for DictationSettings {
     }
 }
 
+/// Reading replies aloud (`aloud.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AloudSettings {
+    /// The id of a Kokoro voice.
+    pub voice: String,
+    pub speed: f32,
+    /// Each new reply of the open thread.
+    pub every: bool,
+}
+
+impl Default for AloudSettings {
+    fn default() -> Self {
+        Self {
+            voice: bunshn_client::aloud::VOICE.to_owned(),
+            speed: 1.,
+            every: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -445,6 +466,7 @@ pub struct Settings {
     /// Tool panel fills the window up to the sidebar.
     pub panel_max: bool,
     pub dictation: DictationSettings,
+    pub aloud: AloudSettings,
     pub chat_width: ChatWidth,
     pub chat_detail: ChatDetail,
     /// The window's close button hides it to the tray (Windows) rather than quitting.
@@ -539,6 +561,7 @@ impl Default for Settings {
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
+            aloud: AloudSettings::default(),
             chat_width: ChatWidth::default(),
             chat_detail: ChatDetail::default(),
             close_to_tray: true,
