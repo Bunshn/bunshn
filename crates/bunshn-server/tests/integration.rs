@@ -12355,10 +12355,20 @@ async fn a_late_approval_answer_does_not_leave_the_thread_working() {
 /// A request of Codex's that comes with no turn open is answered, or it would wait for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_requests_after_the_turn_are_answered() {
+    requests_after("[after]").await;
+}
+
+/// Also when the turn was over before Codex's answer said which one it is: it was not given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_requests_after_a_quick_turn_are_answered() {
+    requests_after("[early] [after]").await;
+}
+
+async fn requests_after(prompt: &str) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
     let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
-    rig.turn("[after]").await;
+    rig.turn(prompt).await;
     let log = || std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
     let want = [r#"answer after_ask: "decline""#, "answer after_question: {"];
     let answered = async {

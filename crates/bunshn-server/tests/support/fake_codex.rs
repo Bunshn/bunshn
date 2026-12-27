@@ -147,10 +147,12 @@ fn main() {
                         send(&m);
                     }
                 }
-                fake.reply(
-                    &id,
-                    json!({"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}),
-                );
+                let named = json!({"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}});
+                // The turn is over before its client has read which one it is.
+                let early = text.contains("[early]");
+                if !early {
+                    fake.reply(&id, named.clone());
+                }
                 for (tag, method, status) in [
                     ("[left]", "item/started", "inProgress"),
                     ("[left_ends]", "item/completed", "completed"),
@@ -194,6 +196,10 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 fake.play(name, &thread, &turn, &cwd);
+                if early {
+                    fake.reply(&id, named);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
                 // Requests that come when their turn is over.
                 if text.contains("[after]") {
                     for (id, ask) in [

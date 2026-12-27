@@ -142,6 +142,8 @@ struct Run {
     compacting: bool,
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
     abandoned: HashSet<String>,
+    /// Turns given up before Codex named them.
+    unnamed: HashSet<TurnId>,
     /// Commands that went on when their turn ended, such as a development server.
     left: HashMap<String, String>,
 }
@@ -495,9 +497,12 @@ impl CodexAdapter {
                 let id = res["turn"]["id"].as_str().map(str::to_owned);
                 // An interrupt that came in before Codex named the turn is sent now.
                 let late = self.run(&thread_id, |r| {
-                    if r.turn.as_ref() != Some(&turn_id) {
-                        // Given up before Codex named it: drop what it still sends.
+                    if r.unnamed.remove(&turn_id) {
+                        // Drop what it still sends.
                         r.abandoned.extend(id.clone());
+                    }
+                    // Given up, or over already: a quick turn may end before this runs.
+                    if r.turn.as_ref() != Some(&turn_id) {
                         return false;
                     }
                     r.codex_turn = id.clone();
@@ -685,7 +690,10 @@ impl CodexAdapter {
             if r.turn.as_ref() != Some(turn_id) || !r.interrupting {
                 return None;
             }
-            r.abandoned.extend(r.codex_turn.clone());
+            match r.codex_turn.clone() {
+                Some(t) => r.abandoned.insert(t),
+                None => r.unnamed.insert(turn_id.clone()),
+            };
             Some((
                 r.generation,
                 r.pending.values().cloned().collect::<Vec<_>>(),
