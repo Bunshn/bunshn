@@ -70,7 +70,7 @@ If Foo speaks the Agent Client Protocol over stdio, write `crates/bunshn-server/
 | `modes_are_agents` | Whether the session's `mode` option lists agents (not permission modes, as Antigravity's does) | yes | yes |
 | `steers` | Whether a second `session/prompt` goes into the running turn (Antigravity) | no | no |
 | `command_key` | The input field with the command that the agent runs; Auto lets one that only reads pass | `command` | `command` |
-| `command_tool` | The one tool whose `command_key` counts, if known (Antigravity: `run_command`) | any | any |
+| `command_tool` | The one tool whose `command_key` counts, if known (Antigravity: `run_command`; Grok gives no name, so its kind) | `execute` | any |
 
 Then add a field `foo: AcpAdapter` to `Core` in `lib.rs`, built with `AcpAdapter::new(store.clone(), foo_spec)`. `list_agents` and `list_models` come for free.
 
