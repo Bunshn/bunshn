@@ -641,11 +641,13 @@ impl BunshnApp {
             Workspace::Worktree { branch, .. } => Some(branch.clone()),
             _ => None,
         });
+        let stops = self.stops_actions(&thread_id);
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
             branch: branch.unwrap_or_default(),
             stashed,
+            stops,
             delete_branch,
             force: false,
             busy: false,
@@ -1283,6 +1285,8 @@ struct RemoveView {
     branch: String,
     /// Files in the thread's stashes, which are not in the worktree.
     stashed: usize,
+    /// The actions that this ends.
+    stops: Option<String>,
     delete_branch: bool,
     force: bool,
     busy: bool,
@@ -1344,7 +1348,8 @@ impl Render for RemoveView {
                     .when(self.stashed > 0, |d| {
                         let files = crate::branchmenu::files(self.stashed);
                         d.child(format!(" Its stash ({files}) stays with it."))
-                    }),
+                    })
+                    .children(self.stops.as_ref().map(|s| format!(" {s}"))),
             )
             .child(
                 Checkbox::new("rm-branch")

@@ -742,6 +742,8 @@ pub mod tests {
             single_thread: false,
             folders: Vec::new(),
             steering: String::new(),
+            actions: Vec::new(),
+            setup: Default::default(),
             update_method: Default::default(),
         }
     }

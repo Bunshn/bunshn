@@ -401,6 +401,8 @@ fn chats_have_a_card_for_each_place() {
         ended_at: None,
         code: None,
         last_line: "reload".into(),
+        action: None,
+        setup: false,
     };
     phone.hear(NetMsg::Response(id, Ok(Response::Runs(vec![run]))));
     let runs = "npm run dev | Running \u{b7} 12 min \u{b7} reload";
