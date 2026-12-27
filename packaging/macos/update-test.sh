@@ -73,7 +73,6 @@ settled() { ! runs bunshn-updater && runs bunshn-desktop && runs bunshn-server; 
 # ---- releases ----
 
 mkdir -p "$out/feed"
-# What sign.mjs calls the list of all systems is that of macOS here: it is alone in the folder.
 publish() { # VERSION ZIP [KEY]
     local dir="$out/feed/download/v$1" by=${3:-$key} name="bunshn-$1-macos-aarch64.zip"
     rm -rf "$dir"
@@ -81,8 +80,7 @@ publish() { # VERSION ZIP [KEY]
     cp "$2" "$dir/$name"
     node -e 'const key = require("crypto").createPublicKey(require("fs").readFileSync(process.argv[1]));
         console.log(Buffer.from(key.export({ format: "jwk" }).x, "base64url").toString("hex"))' "$by" > "$out/keys.txt"
-    (cd "$dir" && UPDATE_KEYS="$out/keys.txt" UPDATE_KEY=$(cat "$by") node "$repo/packaging/release/sign.mjs" "$1" > /dev/null)
-    mv "$dir/bunshn-$1-update.txt" "$dir/bunshn-$1-macos-update.txt"
+    (cd "$dir" && UPDATE_KEYS="$out/keys.txt" UPDATE_KEY=$(cat "$by") node "$repo/packaging/release/sign.mjs" "$1" macos > /dev/null)
     printf '[{"tag_name":"v%s","assets":[{"name":"bunshn-%s-macos-update.txt"}]}]' "$1" "$1" > "$out/feed/releases"
 }
 fetched() { grep -qsF "GET /download/v$1/bunshn-$1-macos-aarch64.zip" "$out/web.log"; }

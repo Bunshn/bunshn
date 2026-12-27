@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs or updates Bunshn for the current user, without root:
 #   curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.sh | sh
-# Linux (x86_64): ~/.local/share/bunshn-app. macOS (Apple Silicon): ~/Applications/Bunshn.app.
+# Linux (x86_64): ~/.local/share/bunshn-app. macOS (Apple Silicon): ~/Applications/Bunshn.app, which
+# has only test builds yet (--dev).
 # With options: ... | sh -s -- --dev               the newest test build
 #               ... | sh -s -- --version 0.5.0     that version, also if a newer one is installed
 #               ... | sh -s -- --uninstall
@@ -180,7 +181,9 @@ main() {
         tr ',{}' '\n\n\n' <"$temp/releases" >"$temp/fields"
         if [ -n "$dev" ]; then
             # The highest test build that has a file for this system. A release's tag comes before its files.
-            version=$(awk -F'"' -v end="$end" '
+            # On macOS the files are added to a release that is out, the list last: only with it are all there.
+            if [ "$system" = macos ]; then last=macos-update.txt; else last=$end; fi
+            version=$(awk -F'"' -v end="$last" '
                 /^[ \t]*"tag_name"[ \t]*:/ { v = $4 ~ /^v[0-9.]+-dev\.[0-9]+$/ ? substr($4, 2) : "" }
                 v != "" && /^[ \t]*"name"[ \t]*:/ && $4 == "bunshn-" v "-" end { print v }' "$temp/fields" |
                 awk -F'[.-]' '
@@ -208,6 +211,10 @@ main() {
     for f in "$list" "$list.sig"; do
         code=0
         get "$files/v$version/$f" "$temp/$f" 2>"$temp/why" || code=$?
+        case $code$system$version in
+            22macos*-dev.*) ;;
+            22macos*) fail "There is no $f: there are only test builds for macOS yet. To install the newest, use --dev." ;;
+        esac
         [ "$code" != 22 ] ||
             fail "There is no $f, so this script cannot check Bunshn $version: it is not out, not for this system, or older than such signatures. See $page"
         [ "$code" = 0 ] || fail "The download failed: $(cat "$temp/why")"

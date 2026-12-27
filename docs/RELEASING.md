@@ -23,6 +23,13 @@ push ─┬─ CI (changes + protocol, lint, test, deps) ───────�
                   └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
 ```
 
+On `dev` macOS goes beside this, and nothing above waits for it ("macOS"):
+
+```
+version ── build-macos ── attest-macos ── sign-macos ──┐
+                                             publish ──┴─ add-macos ─ update-test-macos
+```
+
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
 published. So a broken phone build stops a desktop release too.
 
@@ -165,13 +172,39 @@ gh attestation verify FILE -R Bunshn/bunshn \
 | `bunshn-X.Y.Z-windows-x86_64.zip`, `-setup.exe` | `packaging/windows/package.ps1` (NSIS, `bunshn.nsi`; the runner installs it with choco) |
 | `bunshn-X.Y.Z-linux-x86_64.tar.gz`, `.deb` | `packaging/linux/package.sh` (`dpkg-deb`) |
 | `bunshn-mobile-X.Y.Z-arm64.apk` | `mobile/scripts/android.sh`, signed in `sign-apk` |
-
-macOS has no download yet. `macos.yml` makes one to try, `bunshn-0.0.0-dev-macos-aarch64.zip`, as an
-artifact of its run: `Bunshn.app` with an ad hoc signature (`packaging/macos/package.sh`).
+| `bunshn-X.Y.Z-dev.N-macos-aarch64.zip` | `packaging/macos/package.sh`: `Bunshn.app` with an ad hoc signature; test builds only |
 
 The scripts take a folder with the programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
 The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui changes.
+
+### macOS
+
+Only `dev` has files for macOS, and only for Apple Silicon. `build-macos` starts with the other builds.
+Once the release is out, `add-macos` adds the zip and then its signed list,
+`bunshn-X.Y.Z-dev.N-macos-update.txt` with its `.sig` (`packaging/release/add-macos.mjs`): so the Mac gets
+a build some minutes after the rest. The list is one of its own (`sign.mjs VERSION macos`), or Windows and
+Linux would have to wait for the Mac. Bunshn on macOS takes only a release that has it, so one without
+reads as "Up to date" there.
+
+- **The build, its proof or its list fails:** the release has no files for macOS, and `add-macos` warns.
+  The next good build is the way on. If the failure was a passing one:
+  `gh run rerun RUN --job JOB`, with the ID of the failed job, runs that and what comes after it. If the
+  protocol changed, Macs cannot talk to phones and other computers until they have a build with it.
+- **`add-macos` fails:** the run is red, and the release may have the zip without its list. Re-run the job:
+  it adds what is missing, and never replaces a file. After a damaged upload it refuses, and names the
+  file: delete that by hand first, `gh release delete-asset TAG FILE`, then re-run.
+- **The release is not out,** as the branch moved on: `add-macos` does nothing.
+- **`update-test-macos` fails:** see "The update test".
+
+A slow Mac can hold up the *next* test build, never the current one: a push waits until the whole run
+before it has ended, with these jobs. So `build-macos` is stopped after 30 minutes.
+
+The update key is used in one more job for this, `sign-macos`, which like `sign` runs no build and no npm
+packages. The token of `add-macos` can write to every release, as GitHub knows no narrower one; the script
+adds three files, by name, to the release of its own version and commit.
+
+`macos.yml` is apart from all this: it lints, tests and tries the app and its update on every push to `dev`.
 
 ### The install scripts
 
@@ -179,8 +212,8 @@ The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui ch
 `bunshn-X.Y.Z-update.txt.sig` is the signature of `bunshn-X.Y.Z-update.txt` by a key written in the
 script; then that the list is of that version, and the size and SHA-256 of the file. People run them
 straight from `main` (stable) and `dev` (test builds), so a change reaches users with the push. They
-install only releases that have the `.sig`. macOS has a list of its own,
-`bunshn-X.Y.Z-macos-update.txt`; no release has it yet.
+install only releases that have the `.sig`. macOS has a list of its own ("macOS"), and only on test
+builds.
 
 `scripts/install.test.mjs` runs the real lines against a web server on the computer, with stand-in
 programs and a throwaway key, and tries what they must refuse. CI runs it on every change
@@ -278,7 +311,10 @@ After a desktop version is published, the job `update-test` installs the version
 same line on a Windows runner, once `gh attestation verify` has shown that this workflow built it,
 lets its own updater find, check and install the new one, and waits
 until that has reached its server (`scripts/update-test.ps1`; it also runs on your computer). If it
-fails the run is red, and nothing is deleted: take the build back. It does not try the Linux update,
+fails the run is red, and nothing is deleted: take the build back. On `dev`, `update-test-macos` does the
+same on a Mac (`packaging/macos/release-test.sh`), from the last build that has files for macOS; the first
+one with them has nothing to start from, and warns. To take back only the macOS files, delete the
+`-macos-update.txt` of the release first, then the other two. The tests do not try the Linux update,
 "Restart to update", the undo of a version that does not work, or the phone app.
 
 It asks GitHub without a token, as installs do, so GitHub's limit per address can fail it on a shared
