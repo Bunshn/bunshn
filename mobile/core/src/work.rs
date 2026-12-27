@@ -211,7 +211,8 @@ fn title(a: &Approval) -> String {
 }
 
 impl State {
-    fn sub_thread(&self, t: &Thread, up: &Thread, works: usize) -> shared::Worker {
+    /// The row of the sub-thread `t` of `up`, below which so many work.
+    pub fn sub_thread(&self, t: &Thread, up: &Thread, works: usize) -> shared::Worker {
         let log = self.logs.get(&t.id);
         let working = t.status != ThreadStatus::Idle;
         let last = log.and_then(|log| log.turns.last());

@@ -58,7 +58,7 @@ import uniffi.bunshn_mobile_core.WorkerState
 import uniffi.bunshn_mobile_core.WorkingLine
 import uniffi.bunshn_mobile_core.timeSince
 
-private fun WorkerKind.icon() = when (this) {
+fun WorkerKind.icon() = when (this) {
     WorkerKind.SUB_THREAD -> R.drawable.split
     WorkerKind.HELPER -> R.drawable.bot
     WorkerKind.COMMAND -> R.drawable.terminal

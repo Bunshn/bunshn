@@ -105,22 +105,26 @@ class Live(private val app: App) {
         .setCategory(Notification.CATEGORY_PROGRESS)
         // Android would fold it into one with those about threads.
         .setGroup(App.WORK)
-        .setWhen(lead.since)
-        .setShowWhen(true)
+        .setWhen(lead.since ?: 0)
+        .setShowWhen(lead.since != null)
+        .setUsesChronometer(lead.since != null && lead.heard == null)
 
     /** For a locked phone. */
     private fun numbers(glance: Glance, lead: Progress): Notification.Builder {
-        val works = if (glance.working == 1u) "1 agent is working" else "${glance.working} agents are working"
+        val works = if (glance.working == 1u) "1 thread at work" else "${glance.working} threads at work"
         val waits = if (glance.needsYou == 1u) "1 needs you" else "${glance.needsYou} need you"
-        val texts = listOfNotNull(waits.takeIf { glance.needsYou > 0u }, lead.heard?.let(::heard))
+        val below = if (glance.below == 1u) "1 worker below" else "${glance.below} workers below"
+        val quiet = glance.working == 0u
+        val texts = listOfNotNull(
+            waits.takeIf { glance.needsYou > 0u && !quiet }, below.takeIf { glance.below > 0u }, lead.heard?.let(::heard),
+        )
         return base(lead).setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setContentTitle(works)
+            .setContentTitle(if (quiet) waits else works)
             .setContentText(texts.joinToString(" · ").ifEmpty { null })
     }
 
     private fun whole(glance: Glance, lead: Progress): Notification.Builder {
-        val others = glance.working - 1u
-        val more = when (others) {
+        val more = when (val others = glance.others) {
             0u -> ""
             1u -> "1 more works"
             else -> "$others more work"
@@ -129,20 +133,24 @@ class Live(private val app: App) {
         val step = if (of > 0) "$at of $of" else ""
         // Beside the title there is no room for it in large text.
         val large = app.resources.configuration.fontScale > 1.15f
-        val does = lead.heard?.let(::heard) ?: listOf(if (of > 0) "Task $step" else "Working", lead.task).join()
+        val does = lead.heard?.let(::heard) ?: lead.text
+        val below = if (lead.heard == null) lead.below else ""
+        val bar = of > 0 && Build.VERSION.SDK_INT >= 36
         val note = base(lead).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentTitle(lead.title)
             .setContentText(if (large) listOf(does, more).join() else does)
-            .setSubText(listOf(lead.computerName, if (large) "" else more).join().ifEmpty { null })
-            // Without tasks to count: how long it has worked, while that is known.
-            .setUsesChronometer(of == 0 && lead.heard == null)
+            // The style with the bar has one line of text.
+            .setSubText(listOf(lead.computerName, if (large) "" else more, if (bar) below else "").join().ifEmpty { null })
+        if (below.isNotEmpty() && !bar) {
+            note.setStyle(Notification.BigTextStyle().bigText(listOf(does, below, if (large) more else "").filter { it.isNotEmpty() }.joinToString("\n")))
+        }
         if (Build.VERSION.SDK_INT < 36) return if (of > 0) note.setProgress(of, at, false) else note
-        if (of > 0) {
+        if (bar) {
             // More would be too small to tell apart.
             val parts = if (of <= PARTS) List(of) { 1 } else listOf(of)
-            val bar = Notification.ProgressStyle().setProgress(at)
+            val style = Notification.ProgressStyle().setProgress(at)
                 .setProgressSegments(parts.map { Notification.ProgressStyle.Segment(it).setColor(accent()) })
-            note.setStyle(bar).setShortCriticalText(step)
+            note.setStyle(style).setShortCriticalText(step)
         }
         // `setRequestPromotedOngoing` came with 36.1. Without the user's leave it stays a usual one.
         return note.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })

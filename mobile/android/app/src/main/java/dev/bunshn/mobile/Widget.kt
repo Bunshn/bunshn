@@ -15,6 +15,7 @@ import android.view.View
 import android.widget.RemoteViews
 import java.util.Date
 import uniffi.bunshn_mobile_core.Glance
+import uniffi.bunshn_mobile_core.LineMark
 import uniffi.bunshn_mobile_core.Link
 
 /** The widget was put on the home screen, or has another size. */
@@ -56,7 +57,7 @@ class Widgets(private val app: App) {
     }
 
     /** Without what only the notification shows. */
-    private fun bare(its: Glance) = its.copy(lead = null, working = 0u)
+    private fun bare(its: Glance) = its.copy(lead = null, working = 0u, others = 0u, below = 0u)
 
     fun draw() {
         val ids = ids()
@@ -90,7 +91,7 @@ class Widgets(private val app: App) {
 
         val time = if (now.known) DateFormat.getTimeFormat(app).format(Date(now.heard ?: System.currentTimeMillis())) else ""
         if (small) {
-            val names = if (app.prefs.widgetTitles) now.rows.filter { it.needsYou == now.rows[0].needsYou }.joinToString { it.title } else ""
+            val names = if (app.prefs.widgetTitles) now.rows.filter { (it.mark == LineMark.NEEDS_YOU) == (now.rows[0].mark == LineMark.NEEDS_YOU) }.joinToString { it.title } else ""
             val under = listOf(time, names).filter { it.isNotEmpty() }.joinToString(" · ")
             views.setTextViewText(R.id.names, under)
             views.setTextColor(R.id.names, colour("muted-fg"))
@@ -103,9 +104,25 @@ class Widgets(private val app: App) {
             val row = rows.getOrNull(n)
             // One that is not there keeps the others from growing.
             views.setViewVisibility(its.row, if (n >= room) View.GONE else if (row == null) View.INVISIBLE else View.VISIBLE)
+            if (its.line != 0) {
+                views.setViewVisibility(its.line, if (n >= room) View.GONE else if (row == null) View.INVISIBLE else View.VISIBLE)
+                views.setInt(its.line, "setColorFilter", colour("border"))
+            }
             if (row == null) continue
-            views.setImageViewResource(its.dot, if (row.needsYou) R.drawable.widget_round else R.drawable.widget_works)
-            views.setInt(its.dot, "setColorFilter", colour(if (row.needsYou) "warning" else "primary"))
+            val (mark, tint) = when (row.mark) {
+                LineMark.NEEDS_YOU -> R.drawable.widget_round to "warning"
+                LineMark.WORKS -> R.drawable.widget_works to "primary"
+                LineMark.WAITS -> R.drawable.hourglass to "muted-fg"
+                LineMark.LIMIT -> R.drawable.clock to "muted-fg"
+            }
+            views.setImageViewResource(its.mark, mark)
+            views.setInt(its.mark, "setColorFilter", colour(tint))
+            views.setTextViewText(its.before, row.before)
+            views.setTextColor(its.before, colour("muted-fg"))
+            views.setViewVisibility(its.before, if (row.before.isEmpty()) View.GONE else View.VISIBLE)
+            views.setViewVisibility(its.icon, if (row.kind == null) View.GONE else View.VISIBLE)
+            row.kind?.let { views.setImageViewResource(its.icon, it.icon()) }
+            views.setInt(its.icon, "setColorFilter", colour("muted-fg"))
             views.setTextViewText(its.title, row.title)
             views.setTextColor(its.title, colour("foreground"))
             views.setTextViewText(its.text, row.text)
@@ -119,7 +136,7 @@ class Widgets(private val app: App) {
         if (app.core.link() == Link.Unpaired) return "Not paired yet"
         if (!now.known) return "Waiting for your computer"
         val waits = if (now.needsYou == 1u) "1 needs you" else "${now.needsYou} need you"
-        val works = if (now.atWork == 1u) "1 works" else "${now.atWork} work"
+        val works = "${now.atWork} at work"
         val both = listOfNotNull(waits.takeIf { now.needsYou > 0u }, works.takeIf { now.atWork > 0u })
         return both.joinToString(" · ").ifEmpty { "All quiet" }
     }
@@ -129,13 +146,16 @@ class Widgets(private val app: App) {
         app, 0, Intent(app, QuickActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private class Row(val row: Int, val dot: Int, val title: Int, val text: Int)
+    /** `line` is above it. */
+    private class Row(
+        val row: Int, val line: Int, val mark: Int, val title: Int, val before: Int, val icon: Int, val text: Int,
+    )
 
     private companion object {
         val ROWS = listOf(
-            Row(R.id.row1, R.id.dot1, R.id.title1, R.id.text1),
-            Row(R.id.row2, R.id.dot2, R.id.title2, R.id.text2),
-            Row(R.id.row3, R.id.dot3, R.id.title3, R.id.text3),
+            Row(R.id.row1, 0, R.id.mark1, R.id.title1, R.id.before1, R.id.icon1, R.id.text1),
+            Row(R.id.row2, R.id.line2, R.id.mark2, R.id.title2, R.id.before2, R.id.icon2, R.id.text2),
+            Row(R.id.row3, R.id.line3, R.id.mark3, R.id.title3, R.id.before3, R.id.icon3, R.id.text3),
         )
     }
 }

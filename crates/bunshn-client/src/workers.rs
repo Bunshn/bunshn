@@ -584,7 +584,12 @@ pub fn limit_name(s: &LimitStop) -> String {
 pub fn limit_ends(s: &LimitStop, at: At) -> (String, Option<i64>) {
     let goes_on = if s.held { s.resets_at } else { s.resume_at };
     match (goes_on, s.resets_at) {
-        (Some(t), _) => (format!("goes on {}", at(t)), Some(t)),
+        (Some(t), _) => {
+            let when = at(t);
+            // Not "goes on on Wed".
+            let when = when.strip_prefix("on ").unwrap_or(&when);
+            (format!("goes on {when}"), Some(t))
+        }
         (None, Some(t)) => (format!("resets {}", at(t)), Some(t)),
         (None, None) => (String::new(), None),
     }

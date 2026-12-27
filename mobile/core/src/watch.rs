@@ -204,7 +204,7 @@ impl Room {
 #[derive(Debug, Default)]
 pub struct Asks {
     /// The oldest first. One without any input was too large to keep.
-    list: Vec<Approval>,
+    pub list: Vec<Approval>,
     /// There are more than those.
     more: bool,
 }
@@ -932,7 +932,7 @@ pub fn on_watch(
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
         me.telling(computer, &tell);
         me.watches.insert(computer.to_owned(), w);
-        (tell, moved, me.new_glance())
+        (tell, moved, me.new_glance(&|at| listener.offset(at)))
     };
     // The list of computers shows it.
     if moved {

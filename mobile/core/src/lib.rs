@@ -1452,7 +1452,7 @@ fn on_net(
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
-        (tell, me.new_glance())
+        (tell, me.new_glance(&|at| listener.offset(at)))
     };
     listener.changed();
     if glance {
@@ -1854,7 +1854,7 @@ impl Core {
                 }
             }
             me.keep_here();
-            me.new_glance();
+            me.new_glance(&|at| self.listener.offset(at));
         }
         self.listener.changed();
         self.listener.glance();
@@ -2673,7 +2673,7 @@ mod tests {
     use crate::live::Seen;
     use crate::model::tests::{msg, project, thread, tid};
     use crate::strip::{Reach, Sheet};
-    use crate::work::{Worker, WorkerState};
+    use crate::work::{LineMark, Worker, WorkerKind, WorkerState};
     use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
         DiffScope, ErrorCode, Message, ORCHESTRATOR_PROJECT, PermissionMode, PlanEntry, PlanStatus,
@@ -2995,11 +2995,14 @@ mod tests {
         phone.begins("a", "one");
         assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
         // By the computer's clock.
-        assert_eq!(phone.core.glance().lead.unwrap().since, 5);
+        assert_eq!(phone.core.glance().lead.unwrap().since, Some(5));
         let told = *phone.told.5.lock().unwrap();
         phone.hear(plans("a", 2, 5));
         assert_eq!(phone.glance(), ("a".into(), 3, 5, 1, 0));
-        assert_eq!(phone.core.glance().lead.unwrap().task, "Task 3");
+        assert_eq!(
+            phone.core.glance().lead.unwrap().text,
+            "Plan 3 of 5 · Task 3"
+        );
         // The same again is no news.
         phone.hear(plans("a", 2, 5));
         assert_eq!(*phone.told.5.lock().unwrap(), told + 1);
@@ -3008,15 +3011,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(3));
         phone.begins("b", "two");
         assert_eq!(phone.glance(), ("b".into(), 0, 0, 2, 0));
-        // One that waits for the user does not work.
+        // One that waits for the user does not work, and says so.
         phone.hear(turns("b", NeedsYou));
-        assert_eq!(phone.glance(), ("a".into(), 3, 5, 1, 1));
+        assert_eq!(phone.glance(), ("b".into(), 0, 0, 1, 1));
+        let lead = phone.core.glance().lead.unwrap();
+        assert_eq!(lead.text, "Needs you");
         phone.hear(turns("b", Working));
         // What joins a turn begins none, from wherever it came.
         phone.hear(said("b", "and this", Some(STEERED)));
         assert_eq!(phone.glance().3, 2);
 
-        // The desktop, an automation or a sub-thread began the next turn.
+        // The desktop or an automation began the next turn.
         phone.hear(ended("b"));
         phone.hear(said("b", "from there", None));
         phone.hear(turns("b", Working));
@@ -3104,7 +3109,7 @@ mod tests {
         ]);
         assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
         let lead = phone.core.glance().lead.unwrap();
-        assert_eq!((lead.since, lead.heard), (7, None));
+        assert_eq!((lead.since, lead.heard), (Some(7), None));
 
         // What is repeated of earlier changes nothing until the computer has answered.
         phone.hear(gone());
@@ -3185,13 +3190,14 @@ mod tests {
         phone.hear(NetMsg::Online(Some(snapshot), vec![]));
         let rows = || {
             let g = core.glance();
-            let row = |r: Seen| (r.title, r.text);
+            let row = |r: Seen| (r.title, format!("{}{}", r.before, r.text));
             let rows: Vec<_> = g.rows.into_iter().map(row).collect();
             (g.needs_you, g.at_work, rows)
         };
         let row = |title: &str, text: &str| (title.to_owned(), text.to_owned());
         let now = |asks: &str| {
-            let first = [row("kid asks", asks), row("asks", "Needs you")];
+            let asks = format!("Sub-thread · {asks}");
+            let first = [row("kid asks", &asks), row("asks", "Needs you")];
             (2, 2, [&first[..], &[row("new", "Working")]].concat())
         };
         assert_eq!(rows(), now("Needs you"));
@@ -3235,7 +3241,7 @@ mod tests {
         phone.hear(turns("asks", Idle));
         phone.hear(turns("kid asks", Idle));
         phone.hear(plans("new", 2, 5));
-        assert_eq!(rows().2[0], row("new", "Task 3 of 5"));
+        assert_eq!(rows().2[0], row("new", "Plan 3 of 5"));
         assert_eq!(core.glance().lead, None);
         phone.hear(ended("new"));
         assert_eq!(rows().2[0], row("new", "Working"));
@@ -3252,6 +3258,171 @@ mod tests {
         assert!(quiet.known && quiet.heard.is_some());
         phone.hear(NetMsg::Offline(Link::Unknown));
         assert!(!core.glance().known);
+    }
+
+    fn kid(id: &str, parent: &str, status: ThreadStatus) -> NetMsg {
+        NetMsg::Event(Event::ThreadUpdated(Thread {
+            status,
+            parent_id: Some(tid(parent)),
+            origin: Some(ThreadOrigin::Agent),
+            title: format!("Kid {id}"),
+            ..thread(id, "p", 6)
+        }))
+    }
+
+    fn step(thread: &str, call: &str, name: &str, input: &str) -> NetMsg {
+        NetMsg::Event(Event::ToolCallStarted {
+            thread_id: tid(thread),
+            call_id: call.into(),
+            name: name.into(),
+            input_summary: String::new(),
+            input_json: input.into(),
+        })
+    }
+
+    #[test]
+    fn live_progress_stays_while_sub_threads_work_and_through_their_reports() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        let phone = Phone::new(vec![]);
+        let says = || {
+            let lead = phone.core.glance().lead;
+            lead.map(|l| (l.text, l.below, l.since.is_some()))
+        };
+        let is = |text: &str, below: &str| Some((text.to_owned(), below.to_owned(), true));
+        phone.begins("a", "one");
+        assert_eq!(says(), is("Working", ""));
+        phone.hear(step("a", "s", "Bash", r#"{"command":"cargo test"}"#));
+        assert_eq!(says(), is("Running cargo test", ""));
+        phone.hear(step("a", "h", "Task", r#"{"description":"Look"}"#));
+        phone.hear(kid("k1", "a", Working));
+        phone.hear(kid("k2", "a", Working));
+        let below = "2 sub-threads, 1 helper below";
+        assert_eq!(says(), is("Running cargo test", below));
+        assert_eq!(phone.core.glance().below, 3);
+        // A plan goes before the steps.
+        phone.hear(plans("a", 1, 5));
+        assert_eq!(says(), is("Plan 2 of 5 · Task 2", below));
+
+        // Its own turn is over: it still counts, on the widget too.
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+        assert_eq!(says(), is("2 sub-threads at work", ""));
+        assert_eq!(phone.glance(), ("a".into(), 0, 0, 1, 0));
+        let row = phone.core.glance().rows.remove(0);
+        let look = (row.text.as_str(), row.kind, row.mark);
+        let kind = Some(WorkerKind::SubThread);
+        assert_eq!(look, ("2 sub-threads at work", kind, LineMark::Waits));
+
+        // One asks: that is said, in words that name no command.
+        phone.hear(kid("k1", "a", NeedsYou));
+        phone.hear(NetMsg::Event(Event::ApprovalRequested {
+            thread_id: tid("k1"),
+            approval_id: ApprovalId("x".into()),
+            call_id: None,
+            tool_name: "Bash".into(),
+            input_summary: "cat secret".into(),
+            input_json: r#"{"command":"cat secret"}"#.into(),
+        }));
+        let lead = phone.core.glance().lead.unwrap();
+        assert_eq!(lead.text, "Needs you · Kid k1 asks to run a command");
+        // The other sub-thread still works: it leads, so there are no others.
+        let g = phone.core.glance();
+        assert_eq!((g.working, g.others, g.needs_you), (1, 0, 1));
+        phone.hear(NetMsg::Event(Event::ApprovalResolved {
+            approval_id: ApprovalId("x".into()),
+            decision: ApprovalDecision::AllowOnce,
+            thread_id: tid("k1"),
+        }));
+
+        // Both end, and the report of the last starts the next turn.
+        phone.hear(kid("k1", "a", Idle));
+        phone.hear(kid("k2", "a", Idle));
+        assert_eq!(says(), None);
+        let report = bunshn_protocol::ChildReport {
+            title: "k2",
+            id: "k2",
+            ok: true,
+            reply: Some("Done."),
+        };
+        phone.hear(said("a", &report.to_string(), None));
+        phone.hear(turns("a", Working));
+        assert_eq!(says(), is("Working", ""));
+        // It ends when nothing works any more.
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+        assert_eq!((says(), phone.glance().3), (None, 0));
+        // A sub-thread that others start much later does not bring it back.
+        lock(&phone.core.inner).live().later(120_000);
+        phone.hear(kid("k1", "a", Working));
+        assert_eq!(says(), None);
+    }
+
+    #[test]
+    fn live_progress_and_the_widget_say_rounds_and_limits() {
+        use ThreadStatus::{Idle, Working};
+        let phone = Phone::new(vec![]);
+        let lead = || phone.core.glance().lead.map(|l| (l.text, l.since));
+        let row = || {
+            let r = phone.core.glance().rows.remove(0);
+            (format!("{}{}", r.before, r.text), r.mark)
+        };
+        phone.begins("a", "one");
+        let round = bunshn_protocol::GoalRound {
+            number: 4,
+            started_at: 9,
+            ended_at: None,
+            tokens: 0,
+            reason: String::new(),
+        };
+        phone.hear(NetMsg::Event(Event::GoalChanged {
+            thread_id: tid("a"),
+            goal: Some(bunshn_protocol::Goal {
+                thread_id: tid("a"),
+                text: "all green".into(),
+                status: bunshn_protocol::GoalStatus::Working,
+                cap: Default::default(),
+                rounds: vec![round],
+                cents: 0,
+                tokens: 0,
+            }),
+        }));
+        phone.hear(step("a", "s", "Bash", r#"{"command":"cargo test"}"#));
+        let words = "Round 4 of 25 · Running cargo test";
+        assert_eq!(lead(), Some((words.into(), Some(9))));
+        // No single step on the widget.
+        assert_eq!(row(), ("Round 4 of 25".into(), LineMark::Works));
+        phone.hear(step("a", "h", "Task", r#"{"description":"Look"}"#));
+        assert_eq!(row().0, "Round 4 of 25 · 1 helper");
+
+        // A limit ends the turn; the server goes on with it at 02:00 by the phone's clock.
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+        let limit = |resume_at| {
+            NetMsg::Event(Event::LimitStopChanged {
+                thread_id: tid("a"),
+                stop: Some(bunshn_protocol::LimitStop {
+                    thread_id: tid("a"),
+                    name: "5-hour".into(),
+                    resets_at: Some(0),
+                    resume_at,
+                    held: false,
+                    tries: 0,
+                }),
+            })
+        };
+        phone.hear(limit(Some(0)));
+        let words = "5-hour limit · goes on Thu 02:00";
+        assert_eq!(lead(), Some((words.into(), None)));
+        assert_eq!(row(), (words.into(), LineMark::Limit));
+        assert_eq!(phone.glance().3, 1);
+        phone.hear(said("a", "[Bunshn] Continue where you left off.", None));
+        phone.hear(turns("a", Working));
+        assert_eq!(phone.glance().3, 1);
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+        // Until the user has it go on, nothing works.
+        phone.hear(limit(None));
+        assert_eq!((lead(), phone.core.glance().rows.len()), (None, 0));
     }
 
     /// Titles of before the app started may still be on the widget.
