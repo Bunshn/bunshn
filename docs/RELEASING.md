@@ -169,7 +169,7 @@ gh attestation verify FILE -R Bunshn/bunshn \
 macOS has no download yet. `macos.yml` makes one to try, `bunshn-0.0.0-dev-macos-aarch64.zip`, as an
 artifact of its run: `Bunshn.app` with an ad hoc signature (`packaging/macos/package.sh`).
 
-The scripts take a folder with the two programs and `licences/`, so they also run on your machine. A test
+The scripts take a folder with the programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
 The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui changes.
 
@@ -218,6 +218,26 @@ GitHub releases ─ newer, same line? ─ signed list ─ download ─ size, SHA
   version without these is undone.
 - **To try it**: `BUNSHN_UPDATE_FEED=http://127.0.0.1:PORT` takes the place of GitHub: `/releases`,
   `/releases/latest`, `/download/vX.Y.Z/FILE`. The signature must be good all the same.
+
+On macOS (`crates/bunshn-update/src/app.rs`) the same checks hold, and these differ:
+
+- Nothing is written into `Bunshn.app`, as its signature covers all of it. The update folder is
+  `~/Library/Application Support/bunshn-app/`, with one folder for each place an app is in.
+- The app cannot replace itself. It starts a copy of its `bunshn-updater` from the update folder and
+  quits; that waits until the app and its server have ended, checks the download, and swaps the two
+  apps in one step. `swap` has the numbers (inodes) of both, which tell after a power cut which is where.
+- The new app must also pass `codesign --verify` as `dev.bunshn.desktop`. That finds damage; who made
+  it only the signed list says. One with a quarantine mark is not installed.
+- It is opened with `open -W`, whose end gives the same code for a quit, a crash and a kill. So only
+  `ok` says that a version works.
+- An app in Downloads, Desktop or Documents, on a disk image, or run by macOS from a hidden copy asks to
+  be moved to Applications. One that macOS does not let the updater replace is not tried again by
+  itself; Settings has the install line.
+- `bunshn-updater APP DATA ARGS...` is part of the contract: the updater that began an update also
+  settles it, so an older one may be started by a newer app.
+
+The job `update` of `macos.yml` tries all of this between two builds with a throwaway key
+(`packaging/macos/update-test.sh`).
 
 A breaking release (`PROTOCOL_VERSION`) reaches desktops by themselves, but not phones and servers
 on other computers: those cannot connect until they are updated too.

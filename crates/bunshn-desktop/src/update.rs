@@ -13,7 +13,9 @@ use bunshn_update::{
     BACKUP, DESKTOP, KEYS, ON_TRIAL, Programs, Swapped, TRIAL, TRIED, probe, server_running,
     unsettled, wait_for_server_end,
 };
-pub use bunshn_update::{CURRENT, Folder, Got, Hold, Version, current, find, page, program};
+pub use bunshn_update::{
+    CURRENT, Folder, Got, Hold, Version, current, find, install_line, page, program,
+};
 
 /// Wait for the Bunshn that started this one to end (its end closes our stdin).
 const AFTER_QUIT: &str = "--after-quit";

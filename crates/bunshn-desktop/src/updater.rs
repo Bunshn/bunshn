@@ -41,6 +41,8 @@ pub enum State {
     Ready(Version),
     /// The user has to install it.
     Tell(Version),
+    /// macOS: once the app is in Applications it can update itself.
+    Move(Version),
     Failed(String),
 }
 
@@ -52,10 +54,8 @@ impl State {
             State::Downloading(v) => format!("Downloading {v}…"),
             State::Newest => "Up to date".into(),
             State::Ready(v) => format!("{v} is ready. The next start of Bunshn installs it."),
-            State::Tell(v) => match Folder::here().and_then(|f| f.hold()) {
-                Some(Hold::Move) => format!("{v} is out. {MOVE}"),
-                _ => format!("{v} is out. This copy cannot replace itself."),
-            },
+            State::Tell(v) => format!("{v} is out. This copy cannot replace itself."),
+            State::Move(v) => format!("{v} is out. {MOVE}"),
             State::Failed(why) => format!("Could not update: {why}"),
         }
     }
@@ -72,6 +72,8 @@ pub struct Updates {
     task: Option<Task<()>>,
     /// Since when another device waits for this app to restart.
     pub(crate) asked: Option<Instant>,
+    /// macOS: a version that did not get here by itself. The install line may bring it.
+    by_hand: Option<Version>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -106,11 +108,13 @@ impl BunshnApp {
                 && let Some((v, why)) = here.stuck()
             {
                 self.updates.state = State::Failed(format!("{v} could not be installed ({why})"));
+                self.updates.by_hand = Some(v);
             } else if let Some(v) = here.ready() {
                 here.claim();
                 self.updates.state = State::Ready(v);
             } else if let Some((v, why)) = here.bad() {
                 self.updates.state = State::Failed(format!("{v} did not work here ({why})"));
+                self.updates.by_hand = here.is_app().then_some(v);
             }
         }
         cx.spawn(async move |this, cx| {
@@ -164,6 +168,7 @@ impl BunshnApp {
                     });
                     match got.await {
                         Ok(Got::Ready) => State::Ready(v),
+                        Ok(Got::Tell) if here.hold() == Some(Hold::Move) => State::Move(v),
                         Ok(Got::Tell) => State::Tell(v),
                         Err(e) => failed(&data, &e),
                     }
@@ -234,11 +239,30 @@ impl BunshnApp {
                 .disabled(state.busy())
                 .on_click(cx.listener(|app, _, _, cx| app.look_for_update(true, cx))),
         };
+        let by_hand = match state {
+            State::Tell(v) if cfg!(target_os = "macos") => Some(*v),
+            State::Failed(_) => self.updates.by_hand,
+            _ => None,
+        };
+        let copy = by_hand.map(|v| {
+            Button::new("update-line")
+                .label("Copy install line")
+                .small()
+                .tooltip("Quit Bunshn, then paste it in Terminal")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(update::install_line(v)));
+                })
+        });
+        let buttons = div()
+            .flex()
+            .gap(px(8.))
+            .children(copy)
+            .child(button.small());
         let words = state.words();
         let words = (!words.is_empty()).then_some(words.as_str());
         vec![
             row(pal, "Update automatically", Some(line), auto),
-            row(pal, &format!("Bunshn {current}"), words, button.small()),
+            row(pal, &format!("Bunshn {current}"), words, buttons),
         ]
     }
 
@@ -246,7 +270,7 @@ impl BunshnApp {
     pub(crate) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let tip = match &self.updates.state {
             State::Ready(v) => format!("Restart to update to {v}"),
-            State::Tell(v) => format!("Bunshn {v} is out"),
+            State::Tell(v) | State::Move(v) => format!("Bunshn {v} is out"),
             _ => return None,
         };
         let open = |app: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {

@@ -347,6 +347,15 @@ pub fn page(v: Version) -> String {
     format!("{DOWNLOADS}/tag/v{v}")
 }
 
+/// What installs a version from Terminal.
+pub fn install_line(v: Version) -> String {
+    let branch = if v.is_dev() { "dev" } else { "main" };
+    format!(
+        "curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/{branch}/scripts/install.sh \
+         | sh -s -- --version {v}"
+    )
+}
+
 // ---- the folder of the programs ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]

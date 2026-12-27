@@ -100,18 +100,16 @@ pub(crate) fn id(path: &Path) -> io::Result<Id> {
 }
 
 /// The number of a disk is another one after a restart of the Mac: never keep it.
+#[cfg(unix)]
 fn disk_and_id(path: &Path) -> io::Result<(u64, Id)> {
+    use std::os::unix::fs::MetadataExt as _;
     let meta = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        drop(meta);
-        Err(io::ErrorKind::Unsupported.into())
-    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn disk_and_id(_: &Path) -> io::Result<(u64, Id)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Write every file under `dir` to the disk itself.
