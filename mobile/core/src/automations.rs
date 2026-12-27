@@ -157,7 +157,8 @@ fn every(minutes: u32) -> String {
 
 /// When something is next, of what is so many minutes apart.
 fn in_a_while(next: i64, now: i64) -> String {
-    let minutes = ((next - now).max(0) as u64).div_ceil(MINUTE as u64) as i64;
+    // To the nearest, as the clocks of the two may be some seconds apart.
+    let minutes = next.saturating_sub(now).max(0).saturating_add(MINUTE / 2) / MINUTE;
     let round = match minutes {
         0 => return "now".to_owned(),
         m if m >= 2 * DAY => (m + DAY / 2) / DAY * DAY,
