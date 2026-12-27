@@ -29,7 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
-    limits::{BUILT_IN, ChildSetup, permits, upward},
+    limits::{BUILT_IN, ChildSetup, Limits, permits, upward},
     store::{Store, lock},
 };
 
@@ -739,7 +739,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "when_needs_approval": {"type": "string", "description": "Thread id: fire when it waits for the user's approval."},
                 "include_children": {"type": "boolean", "description": "Also fire for threads below the source."},
                 "only": {"type": "string", "enum": ["success", "failure"], "description": "With when_thread_ends: only turns that succeeded or failed."},
-                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run) or a thread id."},
+                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run, with the harness and permission mode of the project's main thread) or a thread id. Neither of those two may have a wider permission mode, access or tools than you: then ask the user to create the automation."},
             }, "required": ["name", "prompt"]},
         }),
         json!({
@@ -1502,6 +1502,34 @@ impl Scope {
         }
     }
 
+    /// Refuse an automation of the caller whose prompts would go where more is done without the user
+    /// than in its own thread. Only the user makes such a one.
+    fn may_automate(&self, st: &Store, a: &Automation) -> Result<(), String> {
+        let own = Limits::of(&self.me, self.access);
+        let (who, more) = match &a.target {
+            AutomationTarget::Thread(id) if *id != self.me.id => {
+                let t = self.get(&id.0)?;
+                ("that thread has", Limits::of(t, st.access(t)).beyond(&own))
+            }
+            AutomationTarget::NewThread => {
+                let (_, _, mode) = st.top_setup(&a.project_id).map_err(|e| e.message)?;
+                let new = Limits {
+                    mode,
+                    access: AgentAccess::default_for(false),
+                    tools: None,
+                };
+                ("a new thread would have", new.beyond(&own))
+            }
+            // Itself, or children, which start with what it has then.
+            AutomationTarget::Thread(_) | AutomationTarget::NewChild(_) => return Ok(()),
+        };
+        more.map_or(Ok(()), |more| {
+            Err(format!(
+                "{who} {more} than you: ask the user to create this automation"
+            ))
+        })
+    }
+
     /// The caller may prompt, interrupt or wait on `id` (never itself).
     pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
@@ -1847,6 +1875,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "create_automation" => {
             let a = automation_from(&scope, args)?;
+            scope.may_automate(&lock(&core.store), &a)?;
             let a = core.save_automation(a).await.map_err(|e| e.message)?;
             Ok(automation_json(&a, &scope.me.id))
         }
@@ -2241,9 +2270,6 @@ fn automation_from(scope: &Scope, args: &Value) -> Result<Automation, String> {
         "new_thread" => {
             if matches!(scope.access, AgentAccess::Tree) {
                 return Err("new_thread needs Project or All access".into());
-            }
-            if scope.me.tools.is_some() {
-                return Err("new_thread would not have the limits of this thread".into());
             }
             AutomationTarget::NewThread
         }

@@ -89,6 +89,39 @@ pub fn only_reads(command: &str) -> bool {
     known && !words.any(risky)
 }
 
+/// What a thread may do without the user.
+pub struct Limits<'a> {
+    pub mode: PermissionMode,
+    pub access: AgentAccess,
+    pub tools: Option<&'a [String]>,
+}
+
+impl<'a> Limits<'a> {
+    pub fn of(t: &'a Thread, access: AgentAccess) -> Self {
+        Self {
+            mode: t.permission_mode,
+            access,
+            tools: t.tools.as_deref(),
+        }
+    }
+
+    /// What of these goes beyond `own`, in words.
+    pub fn beyond(&self, own: &Limits) -> Option<&'static str> {
+        if self.mode.rank() > own.mode.rank() {
+            return Some("a wider permission mode");
+        }
+        // The levels are declared from the narrowest to the widest.
+        if self.access as u8 > own.access as u8 {
+            return Some("a wider access");
+        }
+        let more = match self.tools {
+            None => own.tools.is_some(),
+            Some(tools) => tools.iter().any(|t| !permits(own.tools, t)),
+        };
+        more.then_some("more tools")
+    }
+}
+
 /// What `spawn_thread` asks for its child; `None` is what the parent has (of `access`, the
 /// default; of `model`, that of another harness).
 #[derive(Default)]
@@ -173,6 +206,39 @@ pub(crate) mod tests {
             unread_at: None,
         })
         .collect()
+    }
+
+    #[test]
+    fn limits_beyond_ones_own() {
+        use AgentAccess::{All, Project, Tree};
+        use PermissionMode::{BypassPermissions, Default, Plan};
+        let list = |l: &[&str]| l.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        let (few, more) = (list(&["shell"]), list(&["shell", "web"]));
+        let beyond = |of: (_, _, Option<&Vec<String>>), own: (_, _, Option<&Vec<String>>)| {
+            let limits = |(mode, access, tools): (_, _, Option<&Vec<String>>)| {
+                let mut t = family().remove(0);
+                t.permission_mode = mode;
+                t.tools = tools.cloned();
+                (t, access)
+            };
+            let ((of, a), (own, b)) = (limits(of), limits(own));
+            Limits::of(&of, a).beyond(&Limits::of(&own, b))
+        };
+        let me = (Default, Project, Some(&few));
+        assert_eq!(beyond(me, me), None);
+        assert_eq!(beyond((Plan, Tree, Some(&few)), me), None);
+        assert_eq!(beyond((Plan, Tree, Some(&vec![])), me), None);
+        let mode = Some("a wider permission mode");
+        assert_eq!(beyond((BypassPermissions, Tree, Some(&few)), me), mode);
+        assert_eq!(
+            beyond((Default, All, Some(&few)), me),
+            Some("a wider access")
+        );
+        // One without a list has every tool.
+        for tools in [None, Some(&more)] {
+            assert_eq!(beyond((Default, Tree, tools), me), Some("more tools"));
+            assert_eq!(beyond((Default, Tree, tools), (Default, Tree, None)), None);
+        }
     }
 
     #[test]
