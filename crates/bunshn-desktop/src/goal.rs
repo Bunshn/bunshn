@@ -546,6 +546,7 @@ impl BunshnApp {
         let at_cap = g.status == GoalStatus::Capped && form.is_some_and(|f| f.text.is_none());
         let button = |key: &'static str, glyph_name: &str, tip: &'static str| {
             Button::new(key)
+                .debug_selector(move || key.into())
                 .ghost()
                 .small()
                 .icon(icon(glyph_name))
@@ -558,7 +559,7 @@ impl BunshnApp {
         };
         let thread_id = id.clone();
         let run = match g.status {
-            GoalStatus::Working => {
+            GoalStatus::Working | GoalStatus::Limited => {
                 let pause = Request::PauseGoal { thread_id };
                 Some(ask("goal-pause", "pause", "Pause the goal", pause))
             }
@@ -1038,7 +1039,10 @@ pub(crate) mod tests {
             let r = &c.req;
             matches!(
                 r,
-                Request::SetGoal { .. } | Request::ResumeGoal { .. } | Request::SetGoalDefaults(_)
+                Request::SetGoal { .. }
+                    | Request::PauseGoal { .. }
+                    | Request::ResumeGoal { .. }
+                    | Request::SetGoalDefaults(_)
             )
         };
         let (about, other): (Vec<_>, Vec<_>) = all.partition(about);
@@ -1092,6 +1096,27 @@ pub(crate) mod tests {
         assert!(!strip(cx));
         hear(&app, cx, changed(None));
         assert!(app.read_with(cx, |app, _| app.goal_of(&id).is_none()));
+    }
+
+    /// While it waits for a limit it can be paused; paused, it can go on.
+    #[gpui_kit::test]
+    fn the_strip_pauses_a_goal_that_waits(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        for (status, key) in [
+            (GoalStatus::Working, "goal-pause"),
+            (GoalStatus::Limited, "goal-pause"),
+            (GoalStatus::Paused, "goal-play"),
+        ] {
+            hear(&app, cx, changed(Some(goal(status, 1, 0))));
+            let at = cx.debug_bounds(key).unwrap().center();
+            cx.simulate_click(at, Default::default());
+            let to = asked(&sent).remove(0);
+            match key {
+                "goal-pause" => assert!(matches!(to.req, Request::PauseGoal { .. })),
+                _ => assert!(matches!(to.req, Request::ResumeGoal { cap: None, .. })),
+            }
+            std::mem::forget(to.reply);
+        }
     }
 
     #[gpui_kit::test]

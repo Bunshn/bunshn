@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate},
+    acp_adapter::{approval_json, input_json},
     checkpoint::fail_turn,
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
@@ -704,7 +704,7 @@ impl ClaudeAdapter {
         } else if v["owned_by_subagent"] != true {
             // Of a command: `Background command "…" completed (exit code 0)`.
             let line = summary.lines().next().unwrap_or_default();
-            st.woke = Some(truncate(line, SUMMARY_MAX));
+            st.woke = Some(lock(&self.0.store).short_line(line));
         }
         if st.agent_calls.remove(call_id) {
             drop(st);
@@ -712,7 +712,7 @@ impl ClaudeAdapter {
                 thread_id: s.thread_id.clone(),
                 call_id: call_id.to_owned(),
                 ok: v["status"] == "completed",
-                output_excerpt: truncate(summary, OUTPUT_EXCERPT_MAX),
+                output_excerpt: summary.to_owned(),
             };
             self.emit(&s.thread_id, None, vec![ended]);
         }
@@ -1048,10 +1048,7 @@ impl ClaudeAdapter {
                             thread_id: thread_id.clone(),
                             call_id,
                             ok: !block["is_error"].as_bool().unwrap_or(false),
-                            output_excerpt: truncate(
-                                &tool_result_text(&block["content"]),
-                                OUTPUT_EXCERPT_MAX,
-                            ),
+                            output_excerpt: tool_result_text(&block["content"]),
                         });
                     }
                 }
@@ -1939,7 +1936,7 @@ fn todo_plan(input: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// One-line description of a tool call for cards and approval prompts.
+/// One-line description of a tool call for cards and approval prompts. The store cuts it.
 fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input[k].as_str();
     let text = match tool {
@@ -1957,8 +1954,7 @@ fn summarize(tool: &str, input: &Value) -> String {
         _ => None,
     };
     let text = text.map_or_else(|| input.to_string(), str::to_owned);
-    let line = text.lines().next().unwrap_or_default();
-    truncate(line, SUMMARY_MAX)
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]
@@ -1967,6 +1963,7 @@ mod tests {
 
     #[test]
     fn truncates_on_char_boundary() {
+        use crate::acp_adapter::truncate;
         assert_eq!(truncate("abc", 8), "abc");
         assert_eq!(truncate("aéé", 2), "a…");
     }
@@ -1976,6 +1973,9 @@ mod tests {
         assert_eq!(summarize("Bash", &json!({"command": "ls\nmore"})), "ls");
         assert_eq!(summarize("Edit", &json!({"file_path": "a.rs"})), "a.rs");
         assert_eq!(summarize("Other", &json!({"x": 1})), r#"{"x":1}"#);
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        assert_eq!(summarize("Bash", &json!({"command": long})), long);
     }
 
     #[test]

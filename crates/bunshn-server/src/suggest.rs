@@ -125,6 +125,7 @@ mod tests {
         let near = |state| {
             let provider = Provider::ClaudeCode;
             let l = AccountLimits {
+                account: None,
                 provider,
                 plan: None,
                 state,

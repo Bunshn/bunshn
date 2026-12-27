@@ -277,12 +277,29 @@ impl BunshnApp {
                 let main = self
                     .selected_thread()
                     .is_none_or(|t| t.workspace == Workspace::Main);
-                main && self.project(&v.project_id).is_some()
+                main && self
+                    .project(&v.project_id)
+                    .is_some_and(|p| p.folder().is_some())
                     && !v.started
                     && v.status == bunshn_protocol::ThreadStatus::Idle
             }
             None => false,
         }
+    }
+
+    /// Where the open thread works, in words.
+    pub(crate) fn ws_label(&self) -> &'static str {
+        let own = match self.selected_thread().map(|t| &t.workspace) {
+            _ if self.new_worktree() => return NEW_WORKTREE,
+            Some(Workspace::Worktree { .. }) => return WORKTREE,
+            Some(w) => matches!(w, Workspace::Folder { .. }),
+            // "No project" is not among those that `project` finds.
+            None => self.cview().is_some_and(|v| {
+                let p = self.project(&v.project_id);
+                p.and_then(|p| p.folder()).is_none()
+            }),
+        };
+        if own { crate::picker::NO_FOLDER } else { LOCAL }
     }
 
     /// The open thread gets a new worktree with its first message.
@@ -604,11 +621,13 @@ impl BunshnApp {
             Workspace::Worktree { branch, .. } => Some(branch.clone()),
             _ => None,
         });
+        let stops = self.stops_actions(&thread_id);
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
             branch: branch.unwrap_or_default(),
             stashed,
+            stops,
             delete_branch,
             force: false,
             busy: false,
@@ -1246,6 +1265,8 @@ struct RemoveView {
     branch: String,
     /// Files in the thread's stashes, which are not in the worktree.
     stashed: usize,
+    /// The actions that this ends.
+    stops: Option<String>,
     delete_branch: bool,
     force: bool,
     busy: bool,
@@ -1307,7 +1328,8 @@ impl Render for RemoveView {
                     .when(self.stashed > 0, |d| {
                         let files = crate::branchmenu::files(self.stashed);
                         d.child(format!(" Its stash ({files}) stays with it."))
-                    }),
+                    })
+                    .children(self.stops.as_ref().map(|s| format!(" {s}"))),
             )
             .child(
                 Checkbox::new("rm-branch")

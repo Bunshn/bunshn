@@ -10,8 +10,10 @@ use bunshn_protocol::{
 };
 
 use crate::attach::{self, Attached};
-use crate::log::{Log, Place, Row};
+use crate::log::{Log, Place, Row, Step};
 use crate::model::{self, State};
+use crate::places::{Lead, Spot};
+use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
 use crate::{Hold, Inner, Link, Status, key, now_ms};
@@ -92,7 +94,7 @@ pub enum Item {
         heading: String,
         text: String,
     },
-    /// The files a finished turn changed; `Core::changes(turn_id)` has them.
+    /// The files a finished turn changed; `Core::changes` has them.
     Changed {
         turn_id: String,
         /// "Turn 3".
@@ -100,6 +102,14 @@ pub enum Item {
         files: u32,
         additions: u32,
         deletions: u32,
+    },
+    /// Something an agent showed, started or wrote on. `is` says how a command is.
+    Place {
+        spot: Spot,
+        title: String,
+        /// "Running · 12 min · its last line", "Line 12", "Scratchpad · 2 of 4 tasks done".
+        line: String,
+        is: CommandIs,
     },
     SubThread {
         card: Card,
@@ -157,6 +167,8 @@ pub struct Ask {
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
+    /// This is what was kept of it, so it cannot be answered.
+    pub closed: bool,
     /// What is typed under a permission, to say with a no (`Core::deny`).
     pub instead: String,
     /// Goes up when `questions` or `instead` have what was not filled in here (`Core::fill`).
@@ -262,6 +274,8 @@ pub struct Chat {
     /// The message in the box goes by itself once this is over, "" if it does not.
     /// `Core::hold_back` keeps it.
     pub waits: String,
+    /// The computer is away, and this phone keeps nothing of the chat.
+    pub missing: bool,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -328,12 +342,15 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
+        // The turn whose cards are added.
+        let placed = std::cell::Cell::new(0);
         let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
             if let Some(item) = item {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
+                    Item::Place { spot, .. } => format!("place {} {spot:?}", placed.get()),
                     _ => number.to_string(),
                 };
                 let shown = Shown {
@@ -351,8 +368,26 @@ impl Inner {
         let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         let mut turn = log.users_before;
+        let mut leads: Vec<&Lead> = Vec::new();
+        // What a turn led to, at its end.
+        let places = |leads: &mut Vec<&Lead>, turn: usize| {
+            placed.set(turn);
+            let its = turn.checked_sub(1).and_then(|n| log.turns.get(n));
+            let cards = self
+                .state
+                .places(leads, its.map(|t| (turn, t)), self.online());
+            leads.clear();
+            (cards, its.is_some_and(|t| t.reverted))
+        };
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
+            if let Row::Step(Step { lead: Some(l), .. }) = row {
+                leads.push(l);
+            }
             if matches!(row, Row::User(_)) {
+                let (cards, undone) = places(&mut leads, turn);
+                for card in cards {
+                    add(Some(card), undone, true, None);
+                }
                 if let Some((item, undone)) = changed(log, turn) {
                     add(Some(item), undone, true, None);
                 }
@@ -387,6 +422,19 @@ impl Inner {
             }
             add(item, undone, matches!(row, Row::Kid(_)), said);
         }
+        // What streams in goes over them, where it stays once it is all there.
+        for text in log.live_rows() {
+            let item = Item::Assistant {
+                text,
+                images: Vec::new(),
+                files: Vec::new(),
+            };
+            add(Some(item), false, false, None);
+        }
+        let (cards, undone) = places(&mut leads, turn);
+        for card in cards {
+            add(Some(card), undone, true, None);
+        }
         if let Some((item, undone)) = changed(log, turn) {
             add(Some(item), undone, true, None);
         }
@@ -397,20 +445,13 @@ impl Inner {
                 files: u.files.iter().cloned().map(attach::there).collect(),
             });
         }
-        for text in log.live_rows() {
-            last(Item::Assistant {
-                text,
-                images: Vec::new(),
-                files: Vec::new(),
-            });
-        }
         if let Some(e) = &log.failed {
             let why = error_text(e);
             let again = idle && log.last_said().is_some();
             last(Item::Failed { why, again });
         }
         for a in &log.asks {
-            let ask = self.state.ask(a);
+            let ask = self.state.ask_in(a, log);
             last(Item::Asks { ask });
         }
         sum_up(&mut items);
@@ -447,7 +488,7 @@ impl Inner {
             branch: branch.cloned().unwrap_or_default(),
             status,
             refilled: self.state.refilled,
-            first: log.earlier,
+            first: log.earlier.filter(|_| self.online()),
             items,
             error: self.error.clone(),
             hold: self.hold.clone(),
@@ -472,6 +513,7 @@ impl Inner {
                 None => "",
             }
             .to_owned(),
+            missing: t.is_some_and(|t| self.is_missing(&t.id, log)),
         })
     }
 
@@ -487,7 +529,7 @@ impl Inner {
 }
 
 /// The turn has ended, and there are files to look at.
-fn changes(t: &TurnInfo) -> bool {
+pub(crate) fn changes(t: &TurnInfo) -> bool {
     t.finished_at.is_some() && t.has_checkpoint && t.files_changed > 0
 }
 
@@ -525,6 +567,14 @@ pub(crate) fn shown(text: &str) -> String {
 }
 
 impl State {
+    /// What `log`'s agent asks. What is kept of it does not say all that a yes would allow.
+    fn ask_in(&self, a: &Approval, log: &Log) -> Ask {
+        Ask {
+            closed: log.is_old(&a.approval_id),
+            ..self.ask(a)
+        }
+    }
+
     /// A row of the open chat, unless something else on screen shows it.
     fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
@@ -615,7 +665,7 @@ impl State {
             steps: log.map_or(String::new(), |log| run_summary(&log.done())),
             line,
             question,
-            ask: ask.map(|a| self.ask(a)),
+            ask: ask.and_then(|a| Some(self.ask_in(a, log?))),
             below,
             asking,
         })
@@ -658,6 +708,7 @@ impl Ask {
             typed: String::new(),
         };
         Ask {
+            closed: false,
             id: a.approval_id.0.clone(),
             lines: lines(&permit, at.root()),
             title: permit.title,

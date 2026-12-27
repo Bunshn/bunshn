@@ -199,7 +199,8 @@ With `--prompt-suggestions` Claude sends `{"type":"prompt_suggestion","suggestio
 `{"type":"control_request","request_id":ID,"request":{"subtype":"get_usage"}}` (2.1.358, tried live; not documented). It runs no model, and a working Claude answers it too. The answer has `subscription_type` and `rate_limits.limits: [{kind, group, percent, percent_precise, resets_at, scope: {model: {display_name}}}]`. `kind` was `weekly_all` or `weekly_scoped` (one model); the 5-hour one was missing on the account that was tried, so its `kind` is not known and `rate_limits.five_hour` stands in for it. Recorded in `tests/fixtures/claude/usage.json`.
 
 - An API key and nobody signed in both answer `rate_limits_available: false`. `initialize` tells them apart: `account.apiKeySource`, or `account.tokenSource: "none"`.
-- A thread's running Claude is asked first. Else one is started for the question: 0.8 to 3 s, up to 200 MB while it lasts, 1.2 to 1.6 CPU seconds. `--settings {"disableAllHooks":true}` keeps the user's own `SessionStart` hooks from running, `--strict-mcp-config` their MCP servers.
+- Only `initialize` names the account (`account.email`, `account.organization`), so the first look starts a Claude; Bunshn keeps a hash of the two.
+- After that a thread's running Claude is asked first. Else one is started for the question: 0.8 to 3 s, up to 200 MB while it lasts, 1.2 to 1.6 CPU seconds. `--settings {"disableAllHooks":true}` keeps the user's own `SessionStart` hooks from running, `--strict-mcp-config` their MCP servers.
 
 ## Known open issues
 

@@ -739,6 +739,7 @@ impl BunshnApp {
             | EphemeralEvent::RunChanged { .. }
             | EphemeralEvent::RunRemoved { .. }
             | EphemeralEvent::PlanLimitsChanged(_)
+            | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::RestartToUpdate => return,
         }
@@ -1022,7 +1023,7 @@ impl BunshnApp {
         let none = view.is_none() && front == 0;
         let bounds = self.term_bounds.clone();
         // What this terminal is: where the shell runs, or the tabs once there is a choice.
-        let what = if self.runs_here().is_empty() {
+        let what = if self.runs_here().is_empty() && self.actions_here().is_empty() {
             let path = crate::palette::short_path(&cwd);
             let mark = icon("terminal")
                 .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD)));
@@ -1032,7 +1033,11 @@ impl BunshnApp {
                 .font_family(theme::mono())
                 .child(path);
             let what = div().flex().flex_1().min_w_0().items_center().gap(px(8.));
-            what.child(mark).child(path).into_any_element()
+            let add = self.action_buttons(cx);
+            what.child(mark)
+                .child(path)
+                .children(add)
+                .into_any_element()
         } else {
             self.render_term_tabs(front, cx)
         };
@@ -1046,7 +1051,7 @@ impl BunshnApp {
                     .on_click(cx.listener(|app, _, _, cx| app.restart_terminal(cx))),
             ),
             Some(run) if over.is_none() => Some(self.stop_run_button(run, cx).label("Stop")),
-            Some(_) => None,
+            Some(run) => self.again_button(run, cx),
         };
         let header = div()
             .flex()

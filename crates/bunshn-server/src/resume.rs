@@ -147,12 +147,14 @@ pub fn reported(
     put(tx, events, stop)
 }
 
-/// The thread is no longer stopped, and nothing is planned for it.
+/// The thread is no longer stopped, and nothing is planned for it, nor for a goal that waited
+/// with it: what goes on with both asked for the goal before.
 pub fn clear(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     thread: &ThreadId,
 ) -> Result<(), ProtoError> {
+    crate::goal::pause_limited(tx, events, thread)?;
     let open = find(tx, thread, true)?.is_some();
     tx.execute("DELETE FROM limit_stops WHERE thread_id = ?1", [&thread.0])
         .map_err(internal)?;
@@ -277,9 +279,11 @@ impl Store {
         })
     }
 
-    /// Take back the plan of `thread`; it stays stopped. False when there was none.
+    /// Take back the plan of `thread`; it stays stopped, and so does its goal. False when there
+    /// was none.
     pub fn unplan_resume(&mut self, thread: &ThreadId) -> Result<bool, ProtoError> {
         self.mutate(|tx, events| {
+            crate::goal::pause_limited(tx, events, thread)?;
             let Some(mut s) = find(tx, thread, true)?.filter(|s| s.resume_at.is_some()) else {
                 return Ok(false);
             };
@@ -403,7 +407,9 @@ impl Core {
         if !ask {
             return;
         }
-        let read = self.plan_limits(t.provider, true, stop.is_some()).await;
+        let read = self
+            .plan_limits(t.provider, true, stop.is_some(), false)
+            .await;
         let Some(w) = full(&read, t.model.as_deref(), now_ms()) else {
             return;
         };
@@ -448,7 +454,7 @@ impl Core {
     }
 
     async fn resume(&self, thread: &ThreadId, provider: Provider, model: Option<&str>) {
-        let read = self.plan_limits(provider, true, true).await;
+        let read = self.plan_limits(provider, true, true, false).await;
         // Unknown: only sending shows whether it works.
         if let Some(w) = full(&read, model, now_ms()) {
             match lock(&self.store).still_limited(thread, w) {
