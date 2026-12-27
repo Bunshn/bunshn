@@ -1,6 +1,7 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actions;
 mod active;
 mod activity;
 mod add_tool;
@@ -22,6 +23,7 @@ mod dictate;
 mod diff;
 #[cfg(test)]
 mod drawn;
+mod edits;
 mod env;
 mod files;
 mod find;
@@ -61,6 +63,7 @@ mod search;
 mod serverupdate;
 mod session;
 mod settings;
+mod setup;
 mod shell;
 mod sidebar;
 mod subthread;
@@ -72,6 +75,7 @@ mod tool_paste;
 mod tools;
 #[cfg(windows)]
 mod tray;
+mod trust;
 mod unsent;
 mod update;
 mod updater;
@@ -160,6 +164,10 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The worktrees that are being made ready (`setup.rs`).
+    setups: HashMap<ThreadId, bunshn_protocol::SetupState>,
+    /// The actions that repositories bring.
+    brought: trust::Brought,
     /// The threads that a usage limit stops.
     stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
@@ -177,6 +185,7 @@ struct BunshnApp {
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    edits: edits::Edits,
     /// Files attached to message boxes, and thumbnails of sent ones.
     attached: attach::Attachments,
     host_sel: Entity<Choice>,
@@ -516,6 +525,7 @@ impl BunshnApp {
                 let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
+                    app.tend_edits(window, cx);
                     app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
@@ -526,6 +536,7 @@ impl BunshnApp {
                                 .iter()
                                 .any(|t| t.status == ThreadStatus::Working)
                     })
+                        || app.setup_here().is_some_and(|s| s.ended_at.is_none())
                         // The Overview's "now" and running bars move slowly: every 10 s. So do
                         // the minutes of a command.
                         || (tick.is_multiple_of(10)
@@ -648,6 +659,8 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            setups: HashMap::new(),
+            brought: Default::default(),
             stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
@@ -665,6 +678,7 @@ impl BunshnApp {
             error: None,
             input,
             unsent: Default::default(),
+            edits: Default::default(),
             review: Default::default(),
             host_sel,
             project_sel,
@@ -818,6 +832,10 @@ impl BunshnApp {
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
+            | Request::SetProjectActions { project_id, .. }
+            | Request::SetProjectSetup { project_id, .. }
+            | Request::SuggestActions { project_id }
+            | Request::ForgetActionsTrust { project_id }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
@@ -1101,6 +1119,7 @@ impl BunshnApp {
         self.kids.tl.clear();
         self.kids.turns.clear();
         self.load_kids(cx);
+        self.look_at_brought(&id, cx);
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1469,11 +1488,13 @@ impl BunshnApp {
                 limited,
                 auto_resume,
                 stashes,
+                setups,
             }) => {
                 self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
+                self.put_setups(&ids, setups);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.auto_resume = auto_resume;
                 }
@@ -1494,6 +1515,7 @@ impl BunshnApp {
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
+                self.edits_live(&env_id, window, cx);
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
@@ -1524,6 +1546,13 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
                 return self.run_removed(thread_id, id, window, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::FileChanged {
+                thread_id,
+                path,
+                version,
+            }) => {
+                return self.file_changed((thread_id, path), version, window, cx);
+            }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
                 if !remote::shown(&env_id, &p.id) => {}
@@ -1551,6 +1580,7 @@ impl BunshnApp {
                 self.automations.retain(|a| a.id != id);
             }
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
+                self.edits_of_gone(&thread_id);
                 self.thread_deleted(&thread_id, window, cx);
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
@@ -1559,6 +1589,12 @@ impl BunshnApp {
             NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
                 let was = self.stop_changed(thread_id.clone(), stop);
                 self.notify_limit(&thread_id, was, window, cx);
+            }
+            NetEvent::Event(Event::SetupChanged { thread_id, setup }) => {
+                self.setup_changed(thread_id, setup);
+            }
+            NetEvent::Event(Event::SharedActionsChanged { project_id }) => {
+                self.trust_changed(&project_id, cx);
             }
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1577,6 +1613,9 @@ impl BunshnApp {
                 let branch = self.git.get(&thread_id).map(|g| &g.branch);
                 if shown && branch != Some(&status.branch) {
                     self.fetch_branch_list(false, cx);
+                }
+                if shown {
+                    self.look_at_brought(&thread_id, cx);
                 }
                 self.git.insert(thread_id, status);
                 if shown && self.diff.view.git() {
@@ -1608,8 +1647,10 @@ impl BunshnApp {
                         _ => {}
                     }
                     self.fetch_turns(window, cx);
+                    self.look_at_brought(thread_id, cx);
                     // A turn, revert or rewind changed files on disk.
                     self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.agent_acted(thread_id, window, cx);
                     self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
                     self.reload_stale(window, cx);
                 }
@@ -1628,6 +1669,9 @@ impl BunshnApp {
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                if let Event::ToolCallFinished { .. } = &ev {
+                    self.agent_acted(&thread_id, window, cx);
+                }
                 if let Event::HandedOver { handoff, .. } = &ev {
                     self.handed_over(&thread_id, handoff.id, window, cx);
                 }
@@ -2169,6 +2213,7 @@ impl BunshnApp {
             Key::NextNeeding => self.next_needing(window, cx),
             Key::SideChat => self.ask_aside(window, cx),
             Key::OpenEditor => self.open_editor(window, cx),
+            Key::SaveFile => self.save_shown(window, cx),
         }
     }
 

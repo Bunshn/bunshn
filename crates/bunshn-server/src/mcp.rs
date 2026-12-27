@@ -20,8 +20,8 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
     MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
-    Response, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus,
-    Trigger, Workspace, page_title,
+    Response, ScratchPage, ServerMsg, SetupState, ShownPlace, StepState, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -363,6 +363,7 @@ pub(crate) async fn handle(
         "tools/list" => {
             let (access, line) = caller_may(core, &caller);
             let mut tools = tools(access);
+            with_actions(&mut tools, &told(core, &caller).await);
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
@@ -1050,6 +1051,35 @@ fn server_tools() -> Vec<Value> {
             "annotations": own,
         }),
     ]
+}
+
+/// The most characters of the project's actions that an agent is told.
+const ACTIONS_TOLD: usize = 2000;
+
+/// The project's actions for an agent, without those the user has not trusted.
+async fn told(core: &Core, caller: &ThreadId) -> Vec<bunshn_protocol::ProjectAction> {
+    let (store, caller) = (core.store.clone(), caller.clone());
+    let told = tokio::task::spawn_blocking(move || crate::repo_actions::told(&store, &caller));
+    told.await.unwrap_or_default()
+}
+
+/// Tell the agent which commands the user has saved, so that "run the tests" finds the right one.
+/// It runs one as any other command: with `run_command`, which asks the user.
+fn with_actions(tools: &mut [Value], actions: &[bunshn_protocol::ProjectAction]) {
+    let Some(tool) = tools.iter_mut().find(|t| t["name"] == "run_command") else {
+        return;
+    };
+    let mut told = String::new();
+    for a in actions {
+        let line = format!("\n- {}: {}", a.name, a.run);
+        if told.chars().count() + line.chars().count() > ACTIONS_TOLD {
+            break;
+        }
+        told += &line;
+    }
+    if let (false, Some(text)) = (told.is_empty(), tool["description"].as_str()) {
+        tool["description"] = format!("{text}\nCommands saved for this project:{told}").into();
+    }
 }
 
 /// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
@@ -1984,6 +2014,7 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,
         "steering": p.steering,
+        "actions": p.actions,
         "harness": t.map(|t| harness_str(t.provider)),
         "model": t.and_then(|t| t.model.as_ref()),
         "effort": t.and_then(|t| t.effort).map(|e| format!("{e:?}").to_lowercase()),
@@ -2018,6 +2049,22 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             // One that waits for a usage limit goes on by itself.
             ThreadStatus::Idle => {
                 let st = lock(&core.store);
+                let ended = |s: &SetupState| s.waits && s.ended_at.is_some();
+                if let Some(s) = st.setup(thread).filter(ended) {
+                    let locked = s.steps.iter().any(|s| s.state == StepState::Locked);
+                    return Err(match locked {
+                        true => {
+                            "the setup of its new worktree has commands of the repository that \
+                             the user has not trusted, so your message waits there until the \
+                             user has looked at them"
+                        }
+                        false => {
+                            "the setup of its new worktree failed, so your message waits \
+                             there; the user decides whether it runs again or starts anyway"
+                        }
+                    }
+                    .into());
+                }
                 !st.has_queued(thread) && !st.resume_planned(thread)
             }
             ThreadStatus::NeedsYou => true,
