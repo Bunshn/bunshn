@@ -8940,7 +8940,7 @@ async fn an_automation_saved_twice_with_its_own_id_is_one() {
         };
         assert_eq!(a.id, "its-own");
     }
-    let (_tx, _rx, w) = connect(&server.pairing(), None).await.unwrap();
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
     assert_eq!(w.snapshot.unwrap().automations.len(), 1);
     server.shutdown().await;
 }
