@@ -2,7 +2,7 @@
 //! "Restart to update". What an update does to the files is in `update.rs`.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bunshn_protocol::ThreadStatus;
 use gpui_kit::component::{
@@ -19,12 +19,11 @@ use crate::prefs::{Page, row};
 use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
 use crate::theme::Palette;
-use crate::update::{self, Folder, Got, Hold, Version};
+use crate::update::{self, EVERY, Folder, Got, Hold, Limited, Version};
 use crate::windows;
 
 /// After the start, so that it is not in the way of it.
 const FIRST: Duration = Duration::from_secs(15);
-const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long a restart that another device asked for waits for files that would be lost. That
 /// device gives up after a minute (`RESTART` in the server's `update.rs`).
@@ -49,6 +48,8 @@ pub enum State {
     Tell(Version),
     /// macOS: once the app is in Applications it can update itself.
     Move(Version),
+    /// GitHub answers no more requests until then, and whether Bunshn asks again by itself.
+    Limited(SystemTime, bool),
     Failed(String),
 }
 
@@ -75,7 +76,24 @@ impl State {
             State::Stuck(v, why) => format!("{v} could not be installed ({why})"),
             State::Tell(v) => format!("{v} is out. This copy cannot replace itself."),
             State::Move(v) => format!("{v} is out. {MOVE}"),
+            State::Limited(at, by_itself) => {
+                let at = chrono::DateTime::<chrono::Local>::from(*at).format("%H:%M");
+                let next = match by_itself {
+                    true => format!("Bunshn looks again at {at}"),
+                    false => format!("Look again after {at}"),
+                };
+                format!("GitHub is limiting requests from this network. {next}")
+            }
             State::Failed(why) => format!("Could not update: {why}"),
+        }
+    }
+
+    /// After a look that met GitHub's limit. It passes by itself, so only who `asked`, or has
+    /// read of it before, is told.
+    fn limited(self, at: SystemTime, asked: bool, by_itself: bool) -> Self {
+        match self {
+            before if !asked && !matches!(before, State::Limited(..)) => before,
+            _ => State::Limited(at, by_itself),
         }
     }
 
@@ -99,6 +117,8 @@ pub struct Updates {
     state: State,
     /// The look or download in progress; dropping it ends that.
     task: Option<Task<()>>,
+    /// The wait for the end of GitHub's limit.
+    again: Option<Task<()>>,
     /// Since when another device waits for this app to restart.
     pub(crate) asked: Option<Instant>,
     /// macOS: a version that did not work here. The install line may bring it.
@@ -168,6 +188,7 @@ impl BunshnApp {
         if self.updates.state.busy() {
             return;
         }
+        self.updates.again = None;
         let before = std::mem::replace(&mut self.updates.state, State::Looking);
         cx.notify();
         let data = self.data_dir.clone();
@@ -198,7 +219,11 @@ impl BunshnApp {
                     }
                 }
                 Err(e) => {
-                    let state = failed(&data, &e);
+                    let mut state = failed(&data, &e);
+                    if let Some(limit) = e.downcast_ref::<Limited>() {
+                        let auto = this.update(cx, |app, cx| app.look_again(limit.again, cx));
+                        state = before.limited(limit.again, asked, auto.unwrap_or_default());
+                    }
                     here.ready().map_or(state, |v| State::ready(&here, v))
                 }
             };
@@ -207,6 +232,20 @@ impl BunshnApp {
             }
             set(state, cx);
         }));
+    }
+
+    /// Look when GitHub answers again, not only at the next of the regular looks. False if the
+    /// setting is off: then only the user looks.
+    fn look_again(&mut self, at: SystemTime, cx: &mut Context<Self>) -> bool {
+        if self.settings.auto_update {
+            let wait = at.duration_since(SystemTime::now()).unwrap_or_default();
+            self.updates.again = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |app, cx| app.look_for_update(false, cx))
+                    .ok();
+            }));
+        }
+        self.settings.auto_update
     }
 
     fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -458,6 +497,32 @@ mod tests {
         let newer = State::ready_unless(v("0.7.0"), stuck());
         assert_eq!(newer, State::Ready(v("0.7.0")));
         assert_eq!(newer.by_hand(None), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn only_who_asked_reads_of_githubs_limit() {
+        let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        // By itself: nothing changes on the screen.
+        for before in [
+            State::Idle,
+            State::Newest,
+            State::Tell(Version::parse("0.6.0").unwrap()),
+        ] {
+            assert_eq!(before.clone().limited(at(60), false, true), before);
+        }
+        let told = State::Newest.limited(at(60), true, true);
+        assert_eq!(told, State::Limited(at(60), true));
+        // What is on the screen stays right.
+        let later = told.limited(at(3660), false, true);
+        assert_eq!(later, State::Limited(at(3660), true));
+        let clock = chrono::DateTime::<chrono::Local>::from(at(3660)).format("%H:%M");
+        let lead = "GitHub is limiting requests from this network.";
+        assert_eq!(
+            later.words(),
+            format!("{lead} Bunshn looks again at {clock}")
+        );
+        let off = State::Idle.limited(at(3660), true, false);
+        assert_eq!(off.words(), format!("{lead} Look again after {clock}"));
     }
 
     #[core::prelude::v1::test]

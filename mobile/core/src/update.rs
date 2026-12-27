@@ -1,9 +1,9 @@
 //! The app's own updates: which release to take, and whether what arrived is it. Kotlin moves the
 //! bytes and hands the file to Android; what counts is decided here.
 
-use std::{fs, io::Read as _};
+use std::{fs, io::Read as _, time::Duration};
 
-use bunshn_protocol::Version;
+use bunshn_protocol::{Refusal, Version};
 use ring::digest;
 
 use crate::{CoreError, failed};
@@ -66,6 +66,29 @@ pub fn update_url_allowed(url: String, feed: Option<String>) -> bool {
         && (host == "github.com"
             || host == "api.github.com"
             || host.ends_with(".githubusercontent.com"))
+}
+
+/// An answer of GitHub without the releases: its status and headers.
+#[derive(uniffi::Record, Debug, Clone)]
+pub struct Refused {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub remaining: Option<String>,
+    pub reset: Option<String>,
+}
+
+/// When to look again, if it was GitHub's limit on requests and it says when that ends. `now`,
+/// `every` (the time between two looks) and the answer are in milliseconds.
+#[uniffi::export]
+pub fn update_again(refused: Refused, now: u64, every: u64, random: u16) -> Option<u64> {
+    let refusal = Refusal {
+        status: refused.status,
+        retry_after: refused.retry_after.as_deref(),
+        remaining: refused.remaining.as_deref(),
+        reset: refused.reset.as_deref(),
+    };
+    let again = refusal.again(now / 1000, Duration::from_millis(every), random)?;
+    again.checked_mul(1000)
 }
 
 /// Whether this build looks for updates at all: a local one has no release version.
@@ -240,6 +263,21 @@ mod tests {
         assert_eq!(offer.version, "0.1.1");
         // None that is still newer than the app.
         assert_eq!(find("0.1.1", &list).unwrap().offer, None);
+    }
+
+    #[test]
+    fn the_end_of_githubs_limit_is_the_next_look() {
+        const HOUR: u64 = 3_600_000;
+        let now = 1_800_000_000_000;
+        let refused = |remaining: &str| Refused {
+            status: 403,
+            retry_after: None,
+            remaining: Some(remaining.into()),
+            reset: Some("1800001800".into()),
+        };
+        let again = |remaining| update_again(refused(remaining), now, 4 * HOUR, 0);
+        assert_eq!(again("0"), Some(now + HOUR / 2));
+        assert_eq!(again("5"), None);
     }
 
     #[test]

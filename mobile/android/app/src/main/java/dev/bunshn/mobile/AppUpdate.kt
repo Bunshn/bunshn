@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.compose.foundation.layout.size
@@ -34,7 +35,10 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Date
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
+import kotlin.random.nextUInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -43,6 +47,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Apk
 import uniffi.bunshn_mobile_core.Offer
+import uniffi.bunshn_mobile_core.Refused
+import uniffi.bunshn_mobile_core.updateAgain
 import uniffi.bunshn_mobile_core.updateCheckApk
 import uniffi.bunshn_mobile_core.updateCheckFile
 import uniffi.bunshn_mobile_core.updateFind
@@ -54,6 +60,9 @@ import uniffi.bunshn_mobile_core.updateUrlAllowed
 const val WEBSITE = "https://bunshn.dev/#mobile"
 private const val EVERY = 4 * 60 * 60 * 1000L
 private const val PAGES = 5
+
+/** GitHub answers no more requests from this network until then. */
+private class Limited(val until: Long) : Exception()
 
 /**
  * The app's own updates (docs/RELEASING.md "Phone app"): look on GitHub when the app is opened,
@@ -144,7 +153,7 @@ class AppUpdate(private val app: App) {
         if (!looks || busy) return
         val since = System.currentTimeMillis() - store.getLong("checked", 0)
         // A clock that went back must not stop the looking.
-        if (since !in 0 until EVERY) check() else carryOn()
+        if (since !in 0 until EVERY) check(asked = false) else carryOn()
     }
 
     /** Back in front: a confirmation that was left without an answer sends none. */
@@ -152,7 +161,7 @@ class AppUpdate(private val app: App) {
         if (step == Step.INSTALLING && work?.isActive != true) rest()
     }
 
-    fun check() {
+    fun check(asked: Boolean = true) {
         if (!looks || busy) return
         step = Step.CHECKING
         work = scope.launch {
@@ -165,6 +174,13 @@ class AppUpdate(private val app: App) {
                 carryOn()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Limited) {
+                // So that the first opening after it looks.
+                store.edit().putLong("checked", e.until - EVERY).apply()
+                val at = DateFormat.getTimeFormat(app).format(Date(e.until))
+                // It passes by itself: only who waits for the answer is told.
+                if (!asked && !wanted) rest()
+                else fail("GitHub is limiting requests from this network. Bunshn looks again when you open it after $at")
             } catch (e: Exception) {
                 store.edit().putLong("checked", System.currentTimeMillis()).apply()
                 fail(if (e is IOException) "GitHub cannot be reached" else why(e))
@@ -246,12 +262,24 @@ class AppUpdate(private val app: App) {
         throw IOException("Too many redirects")
     }
 
+    private fun limit(refused: HttpURLConnection): Long? {
+        val its = Refused(
+            refused.responseCode.toUShort(), refused.getHeaderField("Retry-After"),
+            refused.getHeaderField("X-RateLimit-Remaining"), refused.getHeaderField("X-RateLimit-Reset"),
+        )
+        val now = System.currentTimeMillis().toULong()
+        return updateAgain(its, now, EVERY.toULong(), Random.nextUInt().toUShort())?.toLong()
+    }
+
     private fun newest(): Offer? {
         val feed = updateFeed(app)
         var best: Offer? = null
         for (page in 1..PAGES) {
             val connection = open(updateReleasesUrl(page.toUInt(), feed), 0)
-            if (connection.responseCode != 200) throw IllegalStateException("GitHub answered ${connection.responseCode}")
+            if (connection.responseCode != 200) {
+                limit(connection)?.let { throw Limited(it) }
+                throw IllegalStateException("GitHub answered ${connection.responseCode}")
+            }
             val text = connection.inputStream.use { input ->
                 val bytes = input.readNBytesUpTo(4 shl 20)
                 String(bytes)
