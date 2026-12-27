@@ -35,7 +35,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `add_project` | Adds an existing folder (`path`, absolute) as a project, or with `name` instead makes one without a folder, with the settings of `update_project` if given |
 | `update_project` | Changes a project's settings: `one_main_thread`, `steering` (the user's standing instructions for its threads), and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle; a main thread in Default gets Antigravity, which edits without asking there, only from an agent that may do so itself) |
 | `remove_project` | Removes a project with its threads and automations; the folder stays. The server always asks the user, also in Bypass; Plan refuses. Not for the caller's own project |
-| `create_automation`, `list_automations`, `delete_automation` | Manage automations |
+| `create_automation`, `list_automations`, `delete_automation` | Manage automations. An agent makes none that prompts a thread which may do more than its own ([Automations](#automations-automationrs)) |
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
@@ -157,7 +157,8 @@ Further limits:
 - **Targets:**
   - A thread (prompts are queued while it is busy).
   - A new child each run.
-  - A new top-level thread each run.
+  - A new top-level thread each run, with the harness, model and permission mode of the project's main thread.
+- **Made by an agent** (`mcp.rs` `may_automate`): `create_automation` is refused when the target, an existing thread or the new top-level one, has a wider permission mode, access or list of tools than the agent's own thread (Antigravity in Default counts as Accept edits). The agent is told to ask the user. This is checked when the automation is made, not when it runs: if the user gives the target more later, the automation goes on with that. Automations that the user makes are not checked. Agents have no tool to edit one.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
 - **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes that work, its reply becomes the parent's next prompt, once: later turns there are the user's. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.

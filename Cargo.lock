@@ -1103,6 +1103,7 @@ dependencies = [
  "async-process",
  "bunshn-protocol",
  "futures-lite",
+ "libc",
  "ring",
  "serde_json",
  "windows-sys 0.61.2",

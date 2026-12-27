@@ -16,7 +16,7 @@ use crate::store::bad;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// OpenCode config for one-shot calls: every permission denied, so no tool runs.
-const OPENCODE_DENY: &str = r#"{"permission":{"*":"deny"}}"#;
+pub const OPENCODE_DENY: &str = r#"{"permission":{"*":"deny"}}"#;
 /// Antigravity session settings for one-shot calls: strict mode and every permission resource
 /// denied. Combined with [`ANTIGRAVITY_HOOKS`] (which denies tools like `search_web` that do not
 /// go through `permissions.deny`).
