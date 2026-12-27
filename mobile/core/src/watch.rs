@@ -322,13 +322,13 @@ impl State {
         self.asks.get(id)?.list.first()
     }
 
-    /// What a thread that waits for the user wants, in a few words that name no command.
+    /// What a thread that waits for the user wants, in a few words that say nothing of what it is about.
     pub fn asks_for(&self, id: &ThreadId) -> String {
         let Some(a) = self.first_ask(id) else {
             return "Needs you".to_owned();
         };
-        if let Some(q) = a.questions.first() {
-            return format!("Asks: {}", start(q.question.trim(), TITLE));
+        if !a.questions.is_empty() {
+            return "Asks a question".to_owned();
         }
         let glyph = permit(&a.tool_name, "", &a.input_json, &|id| id.to_owned()).glyph;
         let asks = match glyph {

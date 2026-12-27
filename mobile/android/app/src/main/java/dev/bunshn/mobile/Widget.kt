@@ -48,9 +48,11 @@ class Widgets(private val app: App) {
         }, 1000)
     }
 
-    /** Before a computer has said anything, what they show is the best there is, with its time. */
+    /** Before a computer has said anything, what they show is the best there is, with its time; not if
+     * one has turned this phone away: its titles go. */
     fun redraw() {
-        if (app.core.glance().known || app.core.link() == Link.Unpaired) draw()
+        val now = app.core.glance()
+        if (now.known || now.refused || app.core.link() == Link.Unpaired) draw()
     }
 
     /** Without what only the notification shows. */
