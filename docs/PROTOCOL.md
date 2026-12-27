@@ -304,12 +304,12 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `PrepareMergeFix{thread_id}` | `CheckFix`, without files | none. A message for the agent about what is left. Sends nothing |
 | `GetConflict{thread_id, path}` | `Conflicted(ConflictFile)` | none. The file taken apart at the places left. Files over 2 MB are refused |
 | `ResolveConflict{thread_id, path, version, place, keep}` | `Conflicted`, as the file is now | `MergesChanged`. Refused if the file is not at `version` any more |
-| `FinishMerge{thread_id}` | `Sync` | `MergesChanged`, `GitStatusChanged`, a note. Commits all that changed since the start; refused while a place is left. A merge that somebody else committed is left as it is |
-| `AbortMerge{thread_id}` | `Ok` | `MergesChanged`, `GitStatusChanged`, a note. The checkout is byte for byte as before the merge, but new untracked files stay. One that was only found is forgotten |
+| `FinishMerge{thread_id}` | `Sync` | `MergesChanged`, `GitStatusChanged`, a note. Commits the files of the merge; others that changed meanwhile are named and left uncommitted. Refused while a place is left. A merge that somebody else committed is left as it is |
+| `AbortMerge{thread_id}` | `Ok` | `MergesChanged`, `GitStatusChanged`, a note. The checkout is byte for byte as before the merge, but new files stay. Its files are kept in a snapshot first, or nothing is undone. A merge that was ended in a terminal is only forgotten. One that was only found is forgotten |
 | `SetUpdateMethod{project_id, method}` | `Ok` | `ProjectUpdated`. Whether `UpdateFromBase` and `Pull` merge or rebase in this project (`Project.update_method`) |
 | `BringIn{thread_id, what, method, stash}` | `Sync` | as `UpdateFromBase` (`what: Base`) or `Pull` (`Remote`), with the user's answer to `SyncOutcome::OnRemote`. `Merge` while a rebase with conflicts is found or under way undoes that first |
 | `UndoRebase{thread_id, stash}` | `Sync` | `RebasedChanged`, `GitStatusChanged`, a note. Back to the commits from before the rebase; refused after the next commit or push |
-| `ForcePush{thread_id, expect}` | `Ok` | `RebasedChanged`, `GitStatusChanged`. After a rebase only, never on the default branch, and only while the remote's branch is at `expect` (`--force-with-lease`). `Push` is refused meanwhile. Agents have no tool for this |
+| `ForcePush{thread_id, expect}` | `Ok` | `RebasedChanged`, `GitStatusChanged`. After a rebase only, only over the branch of the same name, never on the default branch, and only while the remote's branch is at `expect` (`--force-with-lease`). `Push` is refused meanwhile. Agents have no tool for this |
 | `TakeRemote{thread_id, stash}` | `Sync` | `GitStatusChanged`, a note. After `SyncOutcome::Replaced`: the own commits become the branch `<name>-mine`, and this one the remote's |
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
 

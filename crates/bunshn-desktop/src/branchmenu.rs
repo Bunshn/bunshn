@@ -707,11 +707,11 @@ impl BunshnApp {
                 rows.push(blocked_box(pal).child(files).into_any_element());
             }
         }
-        if let Some(p) = rebased.and_then(|r| r.push.as_ref()) {
+        if let Some((r, p)) = rebased.and_then(|r| Some((r, r.push.as_ref()?))) {
             // Someone's new commits have the row for a pull.
             if !p.moved {
                 let button = self.push_button(t, p, cx);
-                let what = crate::rebase::replaces(p);
+                let what = crate::rebase::replaces(p, &r.branch);
                 rows.push(row("arrow-up", what, String::new(), button));
             }
         } else if l.ahead > 0 && l.remote.is_some() {

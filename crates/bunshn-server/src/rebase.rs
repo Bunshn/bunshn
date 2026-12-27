@@ -32,7 +32,6 @@ use crate::{
     merge::{self, Copies, Merging, Phase, Stop},
     stash::Back,
     store::{Store, ThreadCtx, bad, lock, now_ms},
-    workspace::{git_err, repo_cwd},
 };
 
 type Shared = Arc<Mutex<Store>>;
@@ -58,8 +57,12 @@ pub struct Done {
     at: i64,
 }
 
+/// Commits that are kept for a while: before a rebase, or that an undo took off the branch. The id
+/// is a UUID that says when, for [`sweep`].
+const KEPT: &str = "refs/bunshn/rebased/";
+
 fn kept_ref(id: &str) -> String {
-    format!("refs/bunshn/rebased/{id}")
+    format!("{KEPT}{id}")
 }
 
 // ---- git's rebase ----
@@ -217,6 +220,14 @@ fn upstream(root: &Path, branch: &str) -> Option<(String, String)> {
     Some((full, commit))
 }
 
+/// [`upstream`], if it is the same branch on the remote. Another one, such as the base a branch was
+/// started from, is never replaced with this branch, and is not where its commits are.
+fn own_upstream(root: &Path, branch: &str) -> Option<(String, String)> {
+    let key = format!("branch.{branch}.merge");
+    let theirs = git::ok(root, &["config", "--get", &key]).ok()?;
+    upstream(root, branch).filter(|_| theirs == format!("refs/heads/{branch}"))
+}
+
 fn remote_name(full: &str) -> String {
     let name = full.trim_start_matches("refs/remotes/");
     name.split('/').next().unwrap_or(name).to_owned()
@@ -251,16 +262,13 @@ fn keeps_ids(
     }
     let mine = git::ok(root, &["var", "GIT_AUTHOR_IDENT"])?;
     let mine = mine.split(['<', '>']).nth(1).unwrap_or_default().to_owned();
-    let authors = git::ok(root, &["log", "--format=%ae%x09%an", "HEAD", &not])?;
-    let other = (authors.lines().filter_map(|l| l.split_once('\t')))
-        .find(|(mail, _)| !mail.eq_ignore_ascii_case(&mine));
-    if let Some((_, name)) = other {
-        let name: String = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(SUBJECT)
-            .collect();
-        return Ok(Some(format!("{name} has commits on the branch")));
+    let authors = git::ok(root, &["log", "--format=%ae", "HEAD", &not])?;
+    if authors
+        .lines()
+        .any(|mail| !mail.eq_ignore_ascii_case(&mine))
+    {
+        // Not who: agents are told this too, and whoever made the commit chose the name in it.
+        return Ok(Some("somebody else has commits on the branch".to_owned()));
     }
     let oldest = git::ok(root, &["rev-list", "--reverse", "HEAD", &not])?;
     let Some(oldest) = oldest.lines().next() else {
@@ -325,7 +333,7 @@ pub fn how(
     if let Some(why) = keeps_ids(store, ctx, root, here, onto, base)? {
         return Ok(How::Merge(Some(why)));
     }
-    let Some((full, there)) = upstream(root, here).filter(|_| base) else {
+    let Some((full, there)) = own_upstream(root, here).filter(|_| base) else {
         return Ok(How::Rebase);
     };
     let not = format!("^{onto}");
@@ -440,8 +448,8 @@ impl Place<'_> {
             // Over: with success, or only what comes after it failed.
             _ => return done,
         };
-        Err(match self.undo_all(&fresh) {
-            Ok(()) => why.context("the rebase could not be done, and nothing was changed"),
+        Err(match self.undo_all(now.as_ref().unwrap_or(&fresh)) {
+            Ok(left) => why.context(format!("the rebase could not be done, and {left}")),
             Err(undo) => why.context(format!(
                 "the rebase was cut off, and could not be undone yet: {undo:#}"
             )),
@@ -474,9 +482,22 @@ impl Place<'_> {
     /// All of this commit is solved: on to the next one that conflicts, or to the end.
     pub(crate) fn next_commit(&self, m: Merging) -> Result<SyncOutcome> {
         if m.commit.is_none() {
-            let added = git::run_git(&self.root, &["add", "-A"], self.limit)?;
-            if !added.ok {
-                bail!("git add: {}", added.stderr.trim());
+            self.stage_merge(&m)?;
+            // Git goes on over new files, but not over these.
+            let args = [
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--ignore-submodules",
+                "-z",
+            ];
+            let more = git::paths(&git::run_git(&self.root, &args, LOCAL)?.stdout);
+            if !more.is_empty() {
+                bail!(
+                    "changed, but not part of this commit: {}. Undo or stash that first, as a \
+                     rebase cannot go on over it",
+                    merge::named(more.iter().map(String::as_str))
+                );
             }
             let ran = self.git_rebase(&["--continue"]);
             return self.went(m, ran);
@@ -516,9 +537,13 @@ impl Place<'_> {
         told.map(|()| SyncOutcome::Done)
     }
 
-    /// Have git take its rebase back, if it is under way. The branch still has its old commits.
+    /// Have git take its rebase back, if it is under way. The branch still has its old commits;
+    /// those made since are kept too, as an agent can have made some of its own.
     pub(crate) fn abort_rebase(&self, m: &Merging) -> Result<()> {
         let root = &self.root;
+        if let Some(head) = commit_of(root, "HEAD").filter(|h| *h != m.theirs && *h != m.ours) {
+            self.keep_commit(&head)?;
+        }
         if under_way(root, m)?.is_some() {
             let out = self.git_rebase(&["--abort"])?;
             if !out.ok {
@@ -615,6 +640,12 @@ impl Place<'_> {
         Ok(SyncOutcome::Done)
     }
 
+    /// Keep a commit that an undo is about to take off the branch.
+    pub(crate) fn keep_commit(&self, commit: &str) -> Result<()> {
+        let name = kept_ref(&uuid::Uuid::now_v7().to_string());
+        git::ok(&self.root, &["update-ref", &name, commit]).map(drop)
+    }
+
     /// Without a record nothing can bring it back in the app, but git can: no error for the user.
     fn keep_ref(&self, id: &str, old: &str) {
         if let Err(e) = git::ok(&self.root, &["update-ref", &kept_ref(id), old]) {
@@ -650,6 +681,7 @@ impl Place<'_> {
         let paths: Vec<String> = changes.into_iter().collect();
         let staged = std::fs::read(&index);
         let moved = copies.save(root, &paths).and_then(|()| {
+            self.meanwhile();
             // Git goes by size and time, and would refuse over a file that was only touched.
             let _ = git::run_git(root, &["update-index", "-q", "--refresh"], self.limit);
             let out = git::run_git(root, &["reset", "-q", "--keep", to], self.limit)?;
@@ -660,10 +692,16 @@ impl Place<'_> {
         });
         if let Err(e) = moved {
             // The branch moves last: some of the files can be the new ones already.
-            let back = staged
-                .and_then(|bytes| std::fs::write(&index, bytes))
-                .map_err(anyhow::Error::from)
-                .and_then(|()| copies.put_back(root, &Default::default()));
+            // Not those that somebody saved meanwhile, over which git refused.
+            let mut left = Default::default();
+            let back = copies.since(root, to).and_then(|(gits, others)| {
+                left = others;
+                if gits.is_empty() {
+                    return Ok(Vec::new());
+                }
+                std::fs::write(&index, staged?)?;
+                copies.put_back(root, &left)
+            });
             match back {
                 Ok(wrote) => merge::look_again(root, &wrote),
                 Err(undo) => {
@@ -679,7 +717,13 @@ impl Place<'_> {
             if let Some(s) = &away {
                 self.undo(s)?;
             }
-            return Err(e.context("nothing was changed"));
+            return Err(match left.is_empty() {
+                true => e.context("nothing was changed"),
+                false => e.context(format!(
+                    "nothing was changed. Saved meanwhile, and left as it is: {}",
+                    merge::named(left.iter().map(String::as_str))
+                )),
+            });
         }
         copies.forget();
         if let Some(s) = &away {
@@ -770,7 +814,7 @@ pub fn keep_old(
     git::ok(root, &["update-ref", &kept_ref(&m.id), &m.ours])?;
     let n = count(root, &[head, "--not", &m.theirs])?;
     let before = live(store, ctx, &m.open.into)?.and_then(|d| d.seen);
-    let there = upstream(root, &m.open.into).map(|(_, commit)| commit);
+    let there = own_upstream(root, &m.open.into).map(|(_, commit)| commit);
     let seen = match there {
         // More than the user has seen is never replaced.
         Some(there) if before.as_ref() == Some(&there) || contains(root, &m.ours, &there)? => {
@@ -805,7 +849,7 @@ impl Done {
     fn now(&self, root: &Path) -> Result<Self> {
         let mut d = self.clone();
         let head = commit_of(root, "HEAD").context("there is no commit here")?;
-        let there = upstream(root, &d.open.branch);
+        let there = own_upstream(root, &d.open.branch);
         d.open.push = None;
         if !contains(root, &head, &d.new)? {
             (d.live, d.open.undo) = (false, false);
@@ -883,6 +927,12 @@ fn drop_ref(root: &Path, id: &str) {
     }
 }
 
+/// When a UUID of ours was made, in Unix ms.
+fn made_at(id: &str) -> Option<i64> {
+    let (secs, nanos) = uuid::Uuid::parse_str(id).ok()?.get_timestamp()?.to_unix();
+    i64::try_from(secs * 1000 + u64::from(nanos) / 1_000_000).ok()
+}
+
 /// Let go of commits that were kept long enough.
 pub fn sweep(store: &Shared) {
     let (all, projects) = {
@@ -902,43 +952,51 @@ pub fn sweep(store: &Shared) {
             eprintln!("rebase: {}", e.message);
         }
     }
+    // Those of an undo, or of a branch replaced on the remote, have no record.
+    for folder in projects.iter().filter_map(|p| p.folder()) {
+        let root = Path::new(folder);
+        let names = git::ok(root, &["for-each-ref", "--format=%(refname)", KEPT]);
+        for id in (names.unwrap_or_default().lines()).filter_map(|n| n.strip_prefix(KEPT)) {
+            if made_at(id).is_some_and(|at| at < old) {
+                drop_ref(root, id);
+            }
+        }
+    }
 }
 
 /// `Request::ForcePush`.
-fn force_push(store: &Shared, id: &ThreadId, expect: &str) -> Result<Response, ProtoError> {
-    let ctx = lock(store).ctx(id)?;
-    let root = repo_cwd(&ctx)?;
-    lock(store).no_merge(id)?;
-    let pushed = (|| -> Result<()> {
-        let here = git::current_branch(&root).context("check out a branch first")?;
-        let push = waiting(store, &ctx, &root, &here)?;
-        let push = push.context("there is nothing to replace on the remote")?;
-        if push.moved || push.expect != expect {
-            bail!("someone pushed to {here} meanwhile; pull first");
-        }
-        let get = |key: &str| git::ok(&root, &["config", "--get", &format!("branch.{here}.{key}")]);
-        let (remote, theirs) = (get("remote")?, get("merge")?);
-        let name = theirs.trim_start_matches("refs/heads/");
-        let default = git::default_branch(&root);
-        if default.is_some_and(|d| d == name || d.strip_prefix("origin/") == Some(name)) {
-            bail!("{name} is the default branch");
-        }
-        if !git::ok(&root, &["remote"])?.lines().any(|r| r == remote) {
-            bail!("{here} follows no remote");
-        }
-        let head = commit_of(&root, "HEAD").context("there is no commit here")?;
-        let out = git::push_over(&root, &remote, &theirs, &head, expect, NETWORK)?;
-        if out.ok {
-            return Ok(());
-        }
-        if out.stderr.contains("stale info") {
-            fetch_from(&root, &remote)?;
-            bail!("someone pushed to {here} meanwhile; pull first");
-        }
-        bail!("git push: {}", out.stderr.trim())
-    })();
-    let _ = crate::workspace::refresh(store, id);
-    pushed.map(|()| Response::Ok).map_err(git_err)
+fn force_push(p: &Place<'_>, expect: &str) -> Result<()> {
+    let root = &p.root;
+    lock(p.store).no_merge(p.id()).map_err(plain)?;
+    let here = git::current_branch(root).context("check out a branch first")?;
+    let get = |key: &str| git::ok(root, &["config", "--get", &format!("branch.{here}.{key}")]);
+    let (remote, theirs) = (get("remote")?, get("merge")?);
+    let name = theirs.trim_start_matches("refs/heads/");
+    if name != here {
+        bail!("{here} follows {remote}/{name}, which is another branch: it is never replaced");
+    }
+    let push = waiting(p.store, &p.ctx, root, &here)?;
+    let push = push.context("there is nothing to replace on the remote")?;
+    if push.moved || push.expect != expect {
+        bail!("someone pushed to {here} meanwhile; pull first");
+    }
+    let default = git::default_branch(root);
+    if default.is_some_and(|d| d == name || d.strip_prefix("origin/") == Some(name)) {
+        bail!("{name} is the default branch");
+    }
+    if !git::ok(root, &["remote"])?.lines().any(|r| r == remote) {
+        bail!("{here} follows no remote");
+    }
+    let head = commit_of(root, "HEAD").context("there is no commit here")?;
+    let out = git::push_over(root, &remote, &theirs, &head, expect, NETWORK)?;
+    if out.ok {
+        return Ok(());
+    }
+    if out.stderr.contains("stale info") {
+        fetch_from(root, &remote)?;
+        bail!("someone pushed to {here} meanwhile; pull first");
+    }
+    bail!("git push: {}", out.stderr.trim())
 }
 
 impl Core {
@@ -964,8 +1022,10 @@ impl Core {
                     .await
             }
             Request::ForcePush { thread_id, expect } => {
-                self.blocking_ok(move |store| force_push(store, &thread_id, &expect))
-                    .await
+                self.holding(thread_id, move |p| {
+                    force_push(p, &expect).map(|()| Response::Ok)
+                })
+                .await
             }
             _ => Err(bad("not a rebase request")),
         }
@@ -998,6 +1058,267 @@ mod tests {
 
     use super::*;
     use crate::temp::temp_dir;
+
+    /// `mine`, checked out, has two commits of which the second conflicts with `main` in `a.txt`.
+    struct Rig {
+        repo: PathBuf,
+        data: PathBuf,
+        store: Shared,
+        ctx: ThreadCtx,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (repo, data) = (temp_dir("rebase-repo"), temp_dir("rebase-data"));
+            let mut store = Store::open(&data.join("t.db")).unwrap();
+            let run = |args: &[&str]| git::ok(&repo, args).unwrap();
+            run(&["init", "-q", "-b", "main"]);
+            run(&["config", "user.name", "T"]);
+            run(&["config", "user.email", "t@localhost"]);
+            run(&["config", "core.autocrlf", "false"]);
+            let path = repo.to_string_lossy().into_owned();
+            let rig = |store, ctx| Rig {
+                repo: repo.clone(),
+                data: data.clone(),
+                store,
+                ctx,
+            };
+            let commit = |files: &[(&str, &str)]| {
+                for (name, text) in files {
+                    std::fs::write(repo.join(name), text).unwrap();
+                }
+                run(&["add", "."]);
+                run(&["commit", "-q", "-m", "x"]);
+            };
+            commit(&[("a.txt", "a\n"), ("other.txt", "other\n")]);
+            run(&["switch", "-q", "-c", "mine"]);
+            commit(&[("mine.txt", "mine\n")]);
+            commit(&[("a.txt", "mine\n")]);
+            run(&["switch", "-q", "main"]);
+            commit(&[("a.txt", "main\n"), ("main.txt", "main\n")]);
+            run(&["switch", "-q", "mine"]);
+            let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let store = Arc::new(Mutex::new(store));
+            let ctx = lock(&store).ctx(&p.default_thread_id).unwrap();
+            rig(store, ctx)
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git::ok(&self.repo, args).unwrap()
+        }
+
+        fn place(&self) -> Place<'_> {
+            Place::of(&self.store, self.ctx.clone()).unwrap()
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.repo.join(name), text).unwrap();
+        }
+
+        fn text(&self, name: &str) -> String {
+            std::fs::read_to_string(self.repo.join(name)).unwrap_or_else(|_| "-".into())
+        }
+
+        /// What a place's `meanwhile` is: an editor saves `name`.
+        fn saves(&self, name: &str) -> Option<Box<dyn Fn()>> {
+            let at = self.repo.join(name);
+            Some(Box::new(move || std::fs::write(&at, "saved\n").unwrap()))
+        }
+
+        /// Rebase onto main, up to the conflict.
+        fn stop(&self) {
+            let place = self.place();
+            let full = "refs/heads/main";
+            let found = place.rebase(MergeOf::Base, full, false, None).unwrap();
+            assert!(matches!(found, SyncOutcome::Conflicts(_)));
+            let m = self.open().unwrap();
+            let done = place.rebase(MergeOf::Base, full, false, Some(m)).unwrap();
+            assert_eq!(done, SyncOutcome::Done);
+            assert_eq!(self.open().unwrap().phase, Phase::Open);
+        }
+
+        fn open(&self) -> Option<Merging> {
+            lock(&self.store).merges().unwrap().pop()
+        }
+
+        fn kept(&self) -> String {
+            self.git(&["for-each-ref", "--format=%(objectname)", KEPT])
+        }
+
+        fn abort(&self) -> Result<Response, ProtoError> {
+            self.place()
+                .abort_merge()
+                .map(|()| Response::Ok)
+                .map_err(crate::workspace::git_err)
+        }
+    }
+
+    /// Git refuses over a changed file, and the user's save a moment before stays.
+    #[test]
+    fn a_file_saved_while_a_rebase_starts_stays() {
+        let rig = Rig::new();
+        let head = rig.git(&["rev-parse", "HEAD"]);
+        for name in ["other.txt", "mine.txt", "a.txt"] {
+            let mut place = rig.place();
+            let full = "refs/heads/main";
+            place.rebase(MergeOf::Base, full, false, None).unwrap();
+            place.meanwhile = rig.saves(name);
+            let e = place.rebase(MergeOf::Base, full, false, rig.open());
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("nothing was changed"), "{e}");
+            assert_eq!(rig.text(name), "saved\n");
+            assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
+            assert_eq!(git::current_branch(&rig.repo).as_deref(), Some("mine"));
+            assert_eq!(rig.git(&["status", "--porcelain"]), format!("M {name}"));
+            assert!(rig.open().is_none() && git::busy(&rig.repo).unwrap().is_none());
+            rig.git(&["checkout", "-q", "--", name]);
+        }
+    }
+
+    /// The same for "Undo" and for taking the remote's branch.
+    #[test]
+    fn a_file_saved_while_the_branch_is_put_elsewhere_stays() {
+        let rig = Rig::new();
+        let (head, to) = (
+            rig.git(&["rev-parse", "HEAD"]),
+            rig.git(&["rev-parse", "main"]),
+        );
+        let mut place = rig.place();
+        place.meanwhile = rig.saves("a.txt");
+        let e = format!("{:#}", place.go_to(&to, false, || Ok(())).unwrap_err());
+        assert!(e.contains("left as it is: a.txt"), "{e}");
+        assert_eq!(rig.text("a.txt"), "saved\n");
+        assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(rig.git(&["status", "--porcelain"]), "M a.txt");
+    }
+
+    /// A branch that follows another one, as `git switch -c feature origin/develop` makes it.
+    #[test]
+    fn only_a_branch_of_the_same_name_is_replaced() {
+        let rig = Rig::new();
+        let bare = temp_dir("rebase-bare");
+        git::ok(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        rig.git(&["remote", "add", "origin", &bare.to_string_lossy()]);
+        rig.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        rig.git(&["push", "-q", "-u", "origin", "mine:develop"]);
+        let old = rig.git(&["rev-parse", "HEAD"]);
+        let place = rig.place();
+        let full = "refs/heads/main";
+        let done = place.rebase(MergeOf::Base, full, false, None).unwrap();
+        assert_eq!(done, SyncOutcome::Done);
+        assert_ne!(rig.git(&["rev-parse", "HEAD"]), old);
+        let done = lock(&rig.store).rebases().unwrap().pop().unwrap();
+        assert_eq!(done.open.push, None);
+        let e = format!("{:#}", force_push(&place, &old).unwrap_err());
+        assert!(e.contains("follows origin/develop"), "{e}");
+        assert_eq!(git::ok(&bare, &["rev-parse", "develop"]).unwrap(), old);
+    }
+
+    /// An agent made commits of its own meanwhile: "Undo all" keeps them within reach.
+    #[test]
+    fn commits_that_an_undo_takes_away_are_kept() {
+        let rig = Rig::new();
+        let old = rig.git(&["rev-parse", "HEAD"]);
+        let more = |name: &str| {
+            rig.write("a.txt", "both\n");
+            rig.write(name, "more\n");
+            rig.git(&["add", "-A"]);
+            rig.git(&["commit", "-q", "-m", name]);
+            rig.git(&["rev-parse", "HEAD"])
+        };
+        // While it is under way.
+        rig.stop();
+        let extra = more("extra.txt");
+        rig.abort().unwrap();
+        assert_eq!(rig.git(&["rev-parse", "HEAD"]), old);
+        assert!(rig.kept().contains(&extra));
+
+        // After the agent went through with it.
+        rig.stop();
+        rig.write("a.txt", "both\n");
+        rig.git(&["add", "-A"]);
+        rig.git(&["-c", "core.editor=true", "rebase", "--continue"]);
+        let extra = more("extra2.txt");
+        rig.abort().unwrap();
+        assert_eq!(rig.git(&["rev-parse", "HEAD"]), old);
+        assert!(rig.kept().contains(&extra));
+    }
+
+    #[test]
+    fn merging_instead_keeps_what_was_solved() {
+        let rig = Rig::new();
+        rig.stop();
+        rig.write("a.txt", "solved\n");
+        let checkpoints = rig.data.join("checkpoints");
+        std::fs::write(&checkpoints, "in the way").unwrap();
+        let bring = || rig.place().bring(MergeOf::Base, UpdateMethod::Merge, false);
+        let e = format!("{:#}", bring().unwrap_err());
+        assert!(e.contains("nothing was undone"), "{e}");
+        assert_eq!(rig.text("a.txt"), "solved\n");
+        std::fs::remove_file(&checkpoints).unwrap();
+        // What comes after the undo is not the point: no base is known here.
+        let _ = bring();
+        assert_ne!(rig.text("a.txt"), "solved\n");
+        let shadow = checkpoints.join(format!("{}.git", rig.ctx.thread.project_id.0));
+        let kept = git::ok(&shadow, &["for-each-ref", "--format=%(objectname)"]).unwrap();
+        let of = format!("{}:a.txt", kept.trim());
+        assert_eq!(git::ok(&shadow, &["show", &of]).unwrap(), "solved");
+    }
+
+    #[test]
+    fn a_rebase_ended_in_a_terminal_is_dropped_and_no_file_is_touched() {
+        let rig = Rig::new();
+        rig.stop();
+        let m = rig.open().unwrap();
+        let mut now = m.clone();
+        now.phase = Phase::Undoing;
+        lock(&rig.store).update_merge(&m, &now).unwrap();
+        merge::recover(&rig.store);
+        assert!(rig.open().is_some(), "it is still under way");
+        rig.git(&["rebase", "--abort"]);
+        rig.write("a.txt", "new work\n");
+        assert!(rig.abort().unwrap_err().message.contains("ended outside"));
+        assert_eq!(rig.text("a.txt"), "new work\n");
+        assert!(rig.open().is_none());
+    }
+
+    /// An agent ran `git add -A` with more in the checkout than the commit.
+    #[test]
+    fn a_rebase_goes_on_with_the_files_of_the_commit_only() {
+        let rig = Rig::new();
+        rig.stop();
+        rig.write("a.txt", "both\n");
+        rig.write("new.txt", "of another thread\n");
+        rig.write("other.txt", "changed\n");
+        rig.git(&["add", "-A"]);
+        let e = format!("{:#}", rig.place().finish_merge().unwrap_err());
+        assert!(e.contains("not part of this commit: other.txt"), "{e}");
+        assert_eq!(rig.text("other.txt"), "changed\n");
+        rig.git(&["checkout", "-q", "--", "other.txt"]);
+        assert_eq!(rig.place().finish_merge().unwrap(), SyncOutcome::Done);
+        let names = rig.git(&["show", "--format=", "--name-only", "HEAD"]);
+        assert_eq!(names, "a.txt");
+        assert_eq!(rig.git(&["status", "--porcelain"]), "?? new.txt");
+    }
+
+    /// Also those that no record names.
+    #[test]
+    fn kept_commits_go_after_a_while() {
+        let rig = Rig::new();
+        let days = |n: i64| {
+            let secs = (now_ms() / 1000 - n * 24 * 60 * 60) as u64;
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, secs, 0)).to_string()
+        };
+        let (new, old) = (days(29), days(31));
+        for id in [&new, &old] {
+            rig.git(&["update-ref", &kept_ref(id), "HEAD"]);
+        }
+        sweep(&rig.store);
+        let left = rig.git(&["for-each-ref", "--format=%(refname)", KEPT]);
+        assert_eq!(left, kept_ref(&new));
+    }
 
     /// Git is killed at its time limit, or does not start: branch and files are as before.
     #[test]

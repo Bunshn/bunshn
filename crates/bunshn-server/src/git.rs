@@ -430,7 +430,7 @@ fn add_within(
     let dir = path.to_string_lossy();
     let added = run_git(
         project,
-        &["worktree", "add", "-b", &branch, &dir, base],
+        &["worktree", "add", "--no-track", "-b", &branch, &dir, base],
         timeout,
     );
     let err = match added {
@@ -1211,6 +1211,27 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert_eq!(add().unwrap().1, "bunshn/fix-it");
         // The next thread of that title has one of its own.
         assert_eq!(add().unwrap().1, "bunshn/fix-it-2");
+    }
+
+    /// Its own commits have nothing to do with the branch it starts from.
+    #[test]
+    fn a_new_worktree_follows_no_remote_branch() {
+        let (dir, repo) = repo();
+        let me = repo.to_string_lossy();
+        ok(&repo, &["remote", "add", "origin", &me]).unwrap();
+        ok(&repo, &["fetch", "-q", "origin"]).unwrap();
+        let refs = ok(
+            &repo,
+            &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        );
+        let refs = refs.unwrap();
+        let base = refs
+            .lines()
+            .find(|r| r.contains('/') && !r.ends_with("HEAD"))
+            .unwrap();
+        let root = dir.join("trees");
+        let (tree, _) = add_worktree(&repo, &root, "bunshn/", "x", Some(base)).unwrap();
+        assert!(ok(&tree, &["rev-parse", "@{upstream}"]).is_err());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to

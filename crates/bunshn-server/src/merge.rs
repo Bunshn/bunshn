@@ -31,7 +31,7 @@ use crate::{
         Place, commit_of, contains, count, differing, drop_stash, files, find, plain,
         refuse_ignored,
     },
-    checkpoint::remove_file,
+    checkpoint::{MAX_OUTPUT, Target, remove_file},
     git::{self, LOCAL, WORKTREE_ADD},
     rebase,
     stash::{self, Vault},
@@ -75,6 +75,8 @@ pub struct Merging {
     /// The files without lines to choose from, and those of them the user chose for.
     whole: Vec<String>,
     chosen: Vec<String>,
+    /// All files that git changed up to where it stopped. Only they are committed.
+    brought: Vec<String>,
     /// The branch is rebased instead: the commit it stopped at.
     #[serde(default)]
     pub(crate) rebase: Option<Stop>,
@@ -293,6 +295,39 @@ impl Copies {
         Ok(wrote)
     }
 
+    /// What is different now: the files that git wrote on its way to the tree or commit `to`, and
+    /// those that somebody else did meanwhile.
+    pub(crate) fn since(&self, root: &Path, to: &str) -> Result<(Vec<String>, HashSet<String>)> {
+        let (mut gits, mut others) = (Vec::new(), HashSet::new());
+        for (path, was) in self.list()? {
+            let full = root.join(&path);
+            let now = std::fs::symlink_metadata(&full).ok();
+            let by_git = match (&was, &now) {
+                (Was::Nothing, None) => continue,
+                (Was::File(n, _), Some(m))
+                    if m.is_file() && same(&self.dir.join(n.to_string()), &full)? =>
+                {
+                    continue;
+                }
+                (_, Some(m)) if m.is_file() => as_in(root, to, &path, &full)?,
+                (Was::Other, _) => {
+                    let args = ["ls-files", "-m", "-d", "-z", "--", &path];
+                    if git::run_git(root, &args, LOCAL)?.stdout.is_empty() {
+                        continue;
+                    }
+                    true
+                }
+                // Gone, or a link or folder instead.
+                _ => true,
+            };
+            match by_git {
+                true => gits.push(path),
+                false => drop(others.insert(path)),
+            }
+        }
+        Ok((gits, others))
+    }
+
     /// Whether `path` is still as it was.
     fn unchanged(&self, root: &Path, path: &str) -> Result<bool> {
         let list = self.list()?;
@@ -336,6 +371,16 @@ pub(crate) fn look_again(root: &Path, paths: &[String]) {
             eprintln!("merge: git add: {e:#}");
         }
     }
+}
+
+/// Whether the file at `full` is `path` as git writes it from `to`, or the start of that: git can be
+/// stopped in the middle of a file.
+fn as_in(root: &Path, to: &str, path: &str, full: &Path) -> Result<bool> {
+    let args = ["cat-file", "--filters", &format!("{to}:{path}")];
+    let out = git::run_git(root, &args, LOCAL)?;
+    let now = std::fs::read(full).with_context(|| format!("reading {path}"))?;
+    let cut = out.stdout.len() >= MAX_OUTPUT && now.starts_with(&out.stdout);
+    Ok(out.ok && (cut || out.stdout.starts_with(&now)))
 }
 
 fn same(a: &Path, b: &Path) -> Result<bool> {
@@ -467,6 +512,7 @@ pub(crate) fn new(
         whole: Vec::new(),
         chosen: Vec::new(),
         rebase: None,
+        brought: Vec::new(),
     };
     m.rebase = m.open.step.is_some().then(Stop::default);
     m.is(Phase::Found);
@@ -493,6 +539,24 @@ pub fn found_in_child(store: &Shared, ctx: &ThreadCtx, into: &Path) {
     }
 }
 
+/// The tree that git makes of `ours` and `theirs`, with the marks where they conflict.
+fn merged_tree(root: &Path, ours: &str, theirs: &str) -> Result<String> {
+    let args = [
+        "-c",
+        "merge.conflictStyle=merge",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        "-z",
+        ours,
+        theirs,
+    ];
+    let out = git::run_git(root, &args, LOCAL)?;
+    let tree = git::paths(&out.stdout).into_iter().next();
+    tree.with_context(|| format!("git merge-tree: {}", out.stderr.trim()))
+}
+
 // ---- where it stands ----
 
 #[allow(clippy::large_enum_variant)] // one at a time
@@ -511,6 +575,44 @@ fn unmerged(root: &Path) -> Result<HashSet<String>> {
     let lines = git::paths(&out.stdout);
     let path = |l: &String| Some(l.split_once('\t')?.1.to_owned());
     Ok(lines.iter().filter_map(path).collect())
+}
+
+/// Whether git's merge `m` is still under way. If not, somebody finished or aborted it, and what
+/// is in the checkout since is not ours to undo.
+fn going(root: &Path, m: &Merging) -> bool {
+    if m.rebase.is_some() {
+        return !matches!(rebase::under_way(root, m), Ok(None));
+    }
+    m.open.what == MergeOf::Stash
+        || (commit_of(root, "HEAD").as_ref() == Some(&m.ours)
+            && commit_of(root, "MERGE_HEAD").as_ref() == Some(&m.theirs))
+}
+
+/// `m` is over, and nothing of it is undone. A rebase that was gone through with is recorded: its
+/// commits may still have to replace others on the remote.
+fn forget(store: &Shared, ctx: &ThreadCtx, root: &Path, m: &Merging) -> Result<()> {
+    let head = m.rebase.as_ref().and(rebase::came_to(root, m)?);
+    let told = match &head {
+        Some(head) => rebase::landed(store, ctx, root, m, head),
+        None => Ok(()),
+    };
+    lock(store).drop_merge(m).map_err(plain)?;
+    Copies::of(store, &m.id).forget();
+    told
+}
+
+/// Whether `m` was cut off, and then ended by somebody else.
+fn ended(root: &Path, m: &Merging) -> bool {
+    match m.phase {
+        // Git records a merge last: some files can be written without one.
+        Phase::Starting => {
+            !going(root, m)
+                && (commit_of(root, "HEAD").as_ref() != Some(&m.ours)
+                    || stash::changed(root).is_ok_and(|c| c.is_empty()))
+        }
+        Phase::Undoing => !going(root, m),
+        Phase::Found | Phase::Open => false,
+    }
 }
 
 /// How an open merge stands, read from its files and from git.
@@ -583,10 +685,21 @@ fn stands(root: &Path, m: &Merging, copies: &Copies) -> Result<Now> {
     Ok(Now::Going(now))
 }
 
+/// The files whose content in the index is not that of HEAD, or is in conflict.
+fn staged(root: &Path) -> Result<Vec<String>> {
+    let args = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
+    let out = git::run_git(root, &args, LOCAL)?;
+    if !out.ok {
+        bail!("git diff: {}", out.stderr.trim());
+    }
+    Ok(git::paths(&out.stdout))
+}
+
 /// `m`, with the files that the merge or the rebase stopped at just now.
 fn with_files(root: &Path, m: &Merging) -> Result<Merging> {
     let mut m = m.clone();
     (m.whole, m.chosen, m.open.files) = Default::default();
+    m.brought = staged(root)?;
     let label = m.label();
     let mut open: Vec<String> = unmerged(root)?.into_iter().collect();
     open.sort();
@@ -623,7 +736,7 @@ pub fn refresh(store: &Shared, id: &ThreadId) {
         let s = lock(store);
         let Ok(Some(m)) = s.merge_in(id) else { return };
         // Who holds the checkout says how it ends.
-        if m.phase != Phase::Open || s.is_held(id) {
+        if m.phase == Phase::Found || s.is_held(id) {
             return;
         }
         let Ok(ctx) = s.ctx(id) else { return };
@@ -632,7 +745,12 @@ pub fn refresh(store: &Shared, id: &ThreadId) {
     let copies = Copies::of(store, &m.id);
     let done = (|| -> Result<()> {
         let root = stash::top(Path::new(&ctx.cwd))?;
-        match stands(&root, &m, &copies)? {
+        let now = match m.phase {
+            Phase::Open => stands(&root, &m, &copies)?,
+            _ if ended(&root, &m) => return forget(store, &ctx, &root, &m),
+            _ => return Ok(()),
+        };
+        match now {
             Now::Going(now) if now == m => {}
             Now::Going(now) => {
                 let mut s = lock(store);
@@ -670,7 +788,7 @@ pub fn refresh(store: &Shared, id: &ThreadId) {
 
 /// [`refresh`] beside the agent's work, if there is a merge at all.
 pub fn refresh_later(store: &Shared, id: &ThreadId) {
-    let open = |m: Merging| m.phase == Phase::Open;
+    let open = |m: Merging| m.phase != Phase::Found;
     if lock(store).merge_in(id).ok().flatten().is_some_and(open) {
         let (store, id) = (store.clone(), id.clone());
         std::thread::spawn(move || refresh(&store, &id));
@@ -689,37 +807,19 @@ pub fn recover(store: &Shared) {
         });
         let root = root.and_then(|r| stash::top(Path::new(&r)).ok());
         if matches!(m.phase, Phase::Starting | Phase::Undoing) {
-            let git = m.open.what != MergeOf::Stash;
-            if let (Some(_), Some(root)) = (&m.rebase, &root) {
-                // It was done, and only the word of it is missing.
-                let head = rebase::came_to(root, &m).ok().flatten();
+            if let Some(root) = root.as_ref().filter(|r| ended(r, &m)) {
                 let ctx = lock(store).ctx(&m.open.thread_id);
-                if let (Some(head), Ok(ctx)) = (head, ctx) {
-                    if let Err(e) = rebase::landed(store, &ctx, root, &m, &head) {
-                        eprintln!("rebase: {e:#}");
-                    }
-                    let _ = lock(store).drop_merge(&m);
-                    Copies::of(store, &m.id).forget();
-                    continue;
+                let done = ctx
+                    .map_err(plain)
+                    .and_then(|ctx| forget(store, &ctx, root, &m));
+                if let Err(e) = done {
+                    eprintln!("merge: {e:#}");
                 }
-            }
-            let at = |name| root.as_ref().and_then(|r| commit_of(r, name));
-            let rebasing = || match (&root, &m.rebase) {
-                (Some(root), Some(_)) => !matches!(rebase::under_way(root, &m), Ok(None)),
-                _ => false,
-            };
-            let merging = at("MERGE_HEAD");
-            let clean = || {
-                let changed = root.as_ref().map(|r| stash::changed(r));
-                at("HEAD").as_ref() == Some(&m.ours)
-                    && matches!(changed, Some(Ok(c)) if c.is_empty())
-            };
-            if git && merging.is_none() && !rebasing() && clean() {
-                let _ = lock(store).drop_merge(&m);
-                Copies::of(store, &m.id).forget();
                 continue;
             }
-            now.is(Phase::Undoing);
+            if root.is_some_and(|r| going(&r, &m)) {
+                now.is(Phase::Undoing);
+            }
         }
         if let Err(e) = lock(store).update_merge(&m, &now) {
             eprintln!("merge: {}", e.message);
@@ -835,6 +935,15 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(full)
 }
 
+/// The version of a file without lines to choose from, where nothing is one too.
+fn whole_version(full: &Path) -> Result<String> {
+    match std::fs::read(full) {
+        Ok(bytes) => Ok(version(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn version(bytes: &[u8]) -> String {
     let hash = Sha256::digest(bytes);
     hash.iter().map(|b| format!("{b:02x}")).collect()
@@ -876,7 +985,7 @@ fn conflict(
             let whole = ConflictPart::Whole { ours, theirs };
             return Ok(ConflictFile {
                 path: path.to_owned(),
-                version: String::new(),
+                version: whole_version(&full)?,
                 parts: (file.left > 0).then_some(whole).into_iter().collect(),
             });
         }
@@ -1030,13 +1139,17 @@ impl Place<'_> {
             let merge = Some(UpdateMethod::Merge);
             return self.bring_in(m.open.what, &m.full, merge, stash);
         }
+        // A file can also land where neither side has one, as a folder was renamed.
+        let tree = merged_tree(root, &ours, &theirs)?;
         refuse_ignored(root, &ours, &theirs)?;
+        refuse_ignored(root, &ours, &tree)?;
         let blocked = self.in_the_way(|_| true)?;
         if !blocked.is_empty() && !stash {
             return Ok(SyncOutcome::Blocked(blocked));
         }
         let commits = count(root, &[&theirs, "--not", &ours])?;
         let mut paths = differing(root, &ours, &theirs, "")?;
+        paths.extend(differing(root, &ours, &tree, "")?);
         paths.extend(files.iter().map(|f| f.path.clone()));
         let paths: Vec<String> = paths.into_iter().collect();
         let mut m = Merging { ours, theirs, ..m };
@@ -1044,7 +1157,7 @@ impl Place<'_> {
         self.begin(&mut m, &paths, &blocked)?;
         if let Err(e) = self.git_merge(&mut m) {
             return Err(match self.undo_all(&m) {
-                Ok(()) => e.context("the merge could not be started, and nothing was changed"),
+                Ok(left) => e.context(format!("the merge could not be started, and {left}")),
                 Err(undo) => e.context(format!(
                     "the merge was cut off, and could not be undone yet: {undo:#}"
                 )),
@@ -1092,6 +1205,7 @@ impl Place<'_> {
             }
             return Err(e);
         }
+        self.meanwhile();
         Ok(())
     }
 
@@ -1152,6 +1266,7 @@ impl Place<'_> {
             whole: Vec::new(),
             chosen: Vec::new(),
             rebase: None,
+            brought: Vec::new(),
         };
         let cp = lock(self.store).checkpoints();
         if let Err(e) = cp.keep(&self.ctx.target(), self.id()) {
@@ -1213,6 +1328,9 @@ impl Place<'_> {
                 Keep::Theirs => true,
                 _ => bail!("this file has no lines to choose from"),
             };
+            if whole_version(&full)? != seen {
+                bail!("{path} changed meanwhile; look at it again");
+            }
             self.take_side(&m, path, theirs)?;
         } else {
             let bytes = std::fs::read(&full).with_context(|| format!("reading {path}"))?;
@@ -1283,10 +1401,14 @@ impl Place<'_> {
         Ok(())
     }
 
-    fn finish_merge(&self) -> Result<SyncOutcome> {
+    pub(crate) fn finish_merge(&self) -> Result<SyncOutcome> {
         let root = &self.root;
         let m = started(self.store, self.id()).map_err(plain)?;
         if m.phase != Phase::Open {
+            if ended(root, &m) {
+                forget(self.store, &self.ctx, root, &m)?;
+                bail!("the merge was ended outside Bunshn");
+            }
             bail!("this was cut off half way; undo it, and start again");
         }
         let m = match stands(root, &m, &self.copies(&m))? {
@@ -1312,19 +1434,58 @@ impl Place<'_> {
             Some(commit) => commit.clone(),
             None => self.commit_merge(&m)?,
         };
-        let done = self.arrived(&m, &commit);
+        let mut left = Vec::new();
+        if m.commit.is_none() {
+            left = self.in_the_way(|_| true).unwrap_or_default();
+        }
+        let done = self.arrived(&m, &commit, left);
         self.drop_merge(&m)?;
         self.return_stash(&m)?;
         done.map(|()| SyncOutcome::Done)
     }
 
-    /// Everything that changed since the start is part of the merge: the checkout was clean.
+    /// Have the index hold the merge as it is on disk, and nothing else: other threads and the user
+    /// may have changed more in this checkout meanwhile, and an agent staged that.
+    pub(crate) fn stage_merge(&self, m: &Merging) -> Result<()> {
+        let root = &self.root;
+        let mut more = staged(root)?;
+        more.retain(|p| !m.brought.contains(p));
+        let names = |of: &mut dyn Iterator<Item = &String>| -> Vec<u8> {
+            of.map(|p| format!("{p}\0"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let run = |args: &[&str], paths: Vec<u8>| -> Result<()> {
+            if paths.is_empty() {
+                return Ok(());
+            }
+            let out = git::run_git_in(root, args, Some(&paths), self.limit)?;
+            if !out.ok {
+                bail!("git {}: {}", args[0], out.stderr.trim());
+            }
+            Ok(())
+        };
+        let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        run(
+            &[&["reset", "-q"], &from[..]].concat(),
+            names(&mut more.iter()),
+        )?;
+        // A folder is a repository of its own: the index has which commit of it was chosen.
+        let is_dir = |p: &String| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir());
+        let args = [
+            "update-index",
+            "--add",
+            "--remove",
+            "--replace",
+            "-z",
+            "--stdin",
+        ];
+        run(&args, names(&mut m.brought.iter().filter(|p| !is_dir(p))))
+    }
+
     fn commit_merge(&self, m: &Merging) -> Result<String> {
         let root = &self.root;
-        let added = git::run_git(root, &["add", "-A"], self.limit)?;
-        if !added.ok {
-            bail!("git add: {}", added.stderr.trim());
-        }
+        self.stage_merge(m)?;
         let message = m.message();
         let args = [
             "commit",
@@ -1345,8 +1506,8 @@ impl Place<'_> {
         }
     }
 
-    /// Tell what came in.
-    fn arrived(&self, m: &Merging, commit: &str) -> Result<()> {
+    /// Tell what came in, and what was `left` as it is no part of it.
+    fn arrived(&self, m: &Merging, commit: &str, left: Vec<InTheWay>) -> Result<()> {
         let n = differing(&self.root, &m.ours, commit, "").map_or(0, |f| f.len() as u32);
         lock(self.store)
             .checkout_moved(self.id(), &m.open.into, Some(&m.ours), Some(commit), false)
@@ -1359,6 +1520,16 @@ impl Place<'_> {
             m.open.from, m.open.into
         );
         self.tell(came, &agents);
+        if !left.is_empty() {
+            let list = named(left.iter().map(|f| f.file.path.as_str()));
+            let line = format!("Not part of the merge, and left uncommitted: {list}");
+            let agents = format!(
+                "Note: {} changed in this checkout meanwhile, are no part of the merge and were \
+                 left uncommitted.",
+                files(left.len() as u32)
+            );
+            self.tell(line, &agents);
+        }
         Ok(())
     }
 
@@ -1390,7 +1561,7 @@ impl Place<'_> {
         Ok(())
     }
 
-    fn abort_merge(&self) -> Result<()> {
+    pub(crate) fn abort_merge(&self) -> Result<()> {
         let m = lock(self.store).merge_in(self.id()).map_err(plain)?;
         let Some(m) = m else { return Ok(()) };
         if m.phase == Phase::Found {
@@ -1406,9 +1577,9 @@ impl Place<'_> {
                 }
             }
         }
-        let cp = lock(self.store).checkpoints();
-        if let Err(e) = cp.keep(&self.ctx.target(), self.id()) {
-            eprintln!("checkpoint: before a merge is undone: {e:#}");
+        if ended(&self.root, &m) {
+            forget(self.store, &self.ctx, &self.root, &m)?;
+            bail!("the merge was ended outside Bunshn; nothing was undone");
         }
         self.undo_all(&m)?;
         self.undone(&m);
@@ -1433,21 +1604,121 @@ impl Place<'_> {
         self.tell(line, &agents);
     }
 
-    /// Put the checkout back to before the merge, whatever became of it since.
-    pub(crate) fn undo_all(&self, m: &Merging) -> Result<()> {
+    /// Keep the files that undoing `m` can write to, from the whole checkout.
+    fn keep_files(&self, m: &Merging) -> Result<()> {
         let root = &self.root;
+        let args = ["diff", "--name-only", "--no-renames", "-z", &m.ours];
+        let out = git::run_git(root, &args, LOCAL)?;
+        if !out.ok {
+            bail!("git diff: {}", out.stderr.trim());
+        }
+        let mut paths = git::paths(&out.stdout);
+        paths.extend(self.copies(m).list()?.into_iter().map(|(p, _)| p));
+        paths.retain(|p| {
+            std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_file() || m.is_symlink())
+        });
+        let target = Target {
+            path: root.clone(),
+            // Its index names files from another folder than the thread's own does.
+            thread_id: format!("{}-top", self.id().0),
+            ..self.ctx.target()
+        };
+        let cp = lock(self.store).checkpoints();
+        cp.keep_these(&target, self.id(), &paths)
+            .context("nothing was undone, as the files could not be kept first")
+    }
+
+    /// Files that somebody added to the index are only files again: `git reset --hard` would delete
+    /// them. Not those that the merge brought.
+    fn unstage_new(&self, m: &Merging) -> Result<()> {
+        let root = &self.root;
+        let args = [
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            &m.ours,
+        ];
+        let out = git::run_git(root, &args, LOCAL)?;
+        if !out.ok {
+            bail!("git diff: {}", out.stderr.trim());
+        }
+        let list = self.copies(m).list()?;
+        // Commits of a rebase that are made already.
+        let made = differing(root, &m.ours, "HEAD", "A")?;
+        let known = list.iter().map(|(p, _)| p).chain(&m.brought).chain(&made);
+        let known: HashSet<&String> = known.collect();
+        let mut new = git::paths(&out.stdout);
+        new.retain(|p| !known.contains(p));
+        if new.is_empty() {
+            return Ok(());
+        }
+        let names: String = new.iter().map(|p| format!("{p}\0")).collect();
+        let args = ["update-index", "--force-remove", "-z", "--stdin"];
+        let out = git::run_git_in(root, &args, Some(names.as_bytes()), LOCAL)?;
+        if !out.ok {
+            bail!("git update-index: {}", out.stderr.trim());
+        }
+        Ok(())
+    }
+
+    /// A merge that git did not start: take back what it wrote on its way to `to`, if anything, and
+    /// leave what somebody else saved meanwhile. Says how that went.
+    fn take_back(&self, m: &Merging, to: &str) -> Result<String> {
+        let root = &self.root;
+        let copies = self.copies(m);
+        let (gits, others) = copies.since(root, to)?;
+        if !gits.is_empty() {
+            git::ok(root, &["reset", "-q", "--mixed", &m.ours])?;
+            let wrote = copies.put_back(root, &others)?;
+            look_again(root, &wrote);
+            for (path, _) in (copies.list()?.iter()).filter(|(_, was)| matches!(was, Was::Other)) {
+                if gits.contains(path) {
+                    git::ok(root, &["checkout", "-q", &m.ours, "--", path])?;
+                }
+            }
+        }
+        self.drop_merge(m)?;
+        self.return_stash(m)?;
+        Ok(match others.is_empty() {
+            true => "nothing was changed".to_owned(),
+            false => format!(
+                "nothing was changed. Saved meanwhile, and left as it is: {}",
+                named(others.iter().map(String::as_str))
+            ),
+        })
+    }
+
+    /// Put the checkout back to before the merge, whatever became of it since. Says how that went.
+    pub(crate) fn undo_all(&self, m: &Merging) -> Result<String> {
+        let root = &self.root;
+        if !going(root, m) {
+            if m.phase == Phase::Starting && commit_of(root, "HEAD").as_ref() == Some(&m.ours) {
+                // A rebase starts with the files of what it goes on.
+                let to = match m.rebase {
+                    Some(_) => m.theirs.clone(),
+                    None => merged_tree(root, &m.ours, &m.theirs)?,
+                };
+                return self.take_back(m, &to);
+            }
+            forget(self.store, &self.ctx, root, m)?;
+            bail!("the merge was ended outside Bunshn; nothing was undone");
+        }
+        self.keep_files(m)?;
         let mut m = m.clone();
         m.is(Phase::Undoing);
         self.put(&m)?;
         let copies = self.copies(&m);
+        if m.open.what != MergeOf::Stash {
+            self.unstage_new(&m)?;
+        }
         if m.rebase.is_some() {
             self.abort_rebase(&m)?;
-        }
-        if m.open.what != MergeOf::Stash {
-            if commit_of(root, "HEAD").as_ref() != Some(&m.ours) {
-                bail!("there is another commit here now; undoing the merge would lose it");
-            }
-            // The checkout was clean, so all that is in it came since. New files stay.
+        } else if m.open.what != MergeOf::Stash {
+            // The checkout was clean, so all that is in it came since. New files stay. The merge is
+            // over for git last of all: without it nothing is left to undo.
             let out = git::run_git(root, &["reset", "-q", "--hard", &m.ours], WORKTREE_ADD)?;
             if !out.ok {
                 bail!("git reset: {}", out.stderr.trim());
@@ -1458,13 +1729,18 @@ impl Place<'_> {
             look_again(root, &wrote);
         }
         self.drop_merge(&m)?;
-        self.return_stash(&m)
+        self.return_stash(&m)?;
+        Ok("nothing was changed".to_owned())
     }
 
     /// Take back a merge commit that somebody made instead of the user. Uncommitted changes stay,
     /// or git refuses.
     fn undo_commit(&self, m: &Merging) -> Result<()> {
         let root = &self.root;
+        // It can hold more than git's own merge or rebase made.
+        if let Some(commit) = &m.commit {
+            self.keep_commit(commit)?;
+        }
         let out = git::run_git(root, &["reset", "-q", "--keep", &m.ours], self.limit)?;
         if commit_of(root, "HEAD").as_ref() != Some(&m.ours) {
             bail!("git reset: {}", out.stderr.trim());
@@ -1499,6 +1775,16 @@ impl Merging {
     }
 }
 
+/// Some of `paths`, for a line in the chat.
+pub(crate) fn named<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = paths.len().saturating_sub(5);
+    let list = paths.take(5).collect::<Vec<_>>().join(", ");
+    match more {
+        0 => list,
+        n => format!("{list} and {n} more"),
+    }
+}
+
 /// What the user typed for a place, as whole lines with the file's line endings.
 fn typed(text: &str, crlf: bool) -> Vec<u8> {
     let mut text = text.replace("\r\n", "\n");
@@ -1515,6 +1801,7 @@ fn typed(text: &str, crlf: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::temp_dir;
 
     #[test]
     fn places_are_found_by_their_label_and_half_solved_ones_count() {
@@ -1533,6 +1820,284 @@ mod tests {
         assert_eq!(left("x\ny\n>>>>>>> abc\n"), 1);
         assert_eq!(left("<<<<<<< HEAD\nx\n"), 1);
         assert_eq!(left("<<<<<<< HEAD\nx\n>>>>>>> abc\n"), 1);
+    }
+
+    /// `mine`, checked out, conflicts with `main` in `sub/a.txt`; both have changed `b.txt` in
+    /// other lines; `main` brings `new.txt` and has no `gone.txt`, which `mine` changed.
+    fn conflicting() -> (PathBuf, PathBuf, Shared, ThreadCtx) {
+        let (repo, data) = (temp_dir("merge-repo"), temp_dir("merge-data"));
+        let run = |args: &[&str]| git::ok(&repo, args).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@localhost"]);
+        run(&["config", "core.autocrlf", "false"]);
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        let commit = |files: &[(&str, &str)]| {
+            for (name, text) in files {
+                std::fs::write(repo.join(name), text).unwrap();
+            }
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", "x"]);
+        };
+        let b = |a: &str, z: &str| format!("{a}\n2\n3\n4\n5\n6\n7\n{z}\n");
+        let (b0, b1, b2) = (b("1", "8"), b("mine", "8"), b("1", "main"));
+        commit(&[("sub/a.txt", "a\n"), ("b.txt", &b0), ("gone.txt", "g\n")]);
+        commit(&[("other.txt", "other\n")]);
+        run(&["switch", "-q", "-c", "mine"]);
+        commit(&[
+            ("sub/a.txt", "mine\n"),
+            ("b.txt", &b1),
+            ("gone.txt", "mine\n"),
+        ]);
+        run(&["switch", "-q", "main"]);
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        commit(&[
+            ("sub/a.txt", "main\n"),
+            ("b.txt", &b2),
+            ("new.txt", "new\n"),
+        ]);
+        run(&["switch", "-q", "mine"]);
+        let mut store = Store::open(&data.join("t.db")).unwrap();
+        // The project is a folder of the repository, and a merge is of all of it.
+        let path = repo.join("sub").to_string_lossy().into_owned();
+        let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let store = Arc::new(Mutex::new(store));
+        let ctx = lock(&store).ctx(&p.default_thread_id).unwrap();
+        (repo, data, store, ctx)
+    }
+
+    fn find_conflicts(place: &Place<'_>) {
+        let files = look(&place.root, "main").unwrap();
+        let full = "refs/heads/main";
+        found(
+            place.store,
+            &place.ctx,
+            &place.root,
+            MergeOf::Base,
+            full,
+            files,
+            None,
+        )
+        .unwrap();
+    }
+
+    fn start(place: &Place<'_>) {
+        find_conflicts(place);
+        assert_eq!(place.start_merge(false).unwrap(), SyncOutcome::Done);
+    }
+
+    fn cut_off(store: &Shared) {
+        let mut s = lock(store);
+        let m = s.merges().unwrap().remove(0);
+        let mut now = m.clone();
+        now.is(Phase::Undoing);
+        s.update_merge(&m, &now).unwrap();
+    }
+
+    fn text(repo: &Path, name: &str) -> String {
+        std::fs::read_to_string(repo.join(name)).unwrap_or_else(|_| "-".into())
+    }
+
+    /// The user's editor saves a file while the merge starts: git refuses, and the save stays.
+    #[test]
+    fn a_file_saved_while_a_merge_starts_stays() {
+        let (repo, data, store, ctx) = conflicting();
+        let head = commit_of(&repo, "HEAD");
+        let mut place = Place::of(&store, ctx).unwrap();
+        for name in ["b.txt", "sub/a.txt", "gone.txt", "new.txt"] {
+            let at = repo.join(name);
+            place.meanwhile = Some(Box::new(move || std::fs::write(&at, "saved\n").unwrap()));
+            find_conflicts(&place);
+            let e = format!("{:#}", place.start_merge(false).unwrap_err());
+            assert!(e.contains(name) && e.contains("left as it is"), "{e}");
+            assert_eq!(text(&repo, name), "saved\n");
+            assert_eq!(commit_of(&repo, "HEAD"), head);
+            assert_eq!(stash::changed(&repo).unwrap().len(), 1);
+            assert!(lock(&store).merges().unwrap().is_empty());
+            assert_eq!(std::fs::read_dir(data.join("merges")).unwrap().count(), 0);
+            git::ok(&repo, &["checkout", "-q", "-f", "HEAD"]).unwrap();
+            let _ = std::fs::remove_file(repo.join("new.txt"));
+        }
+
+        // Git was stopped with some files written, one of them half: these go back, and only they.
+        let at = repo.clone();
+        place.limit = std::time::Duration::ZERO;
+        place.meanwhile = Some(Box::new(move || {
+            let write = |name: &str, text: &str| std::fs::write(at.join(name), text).unwrap();
+            write("new.txt", "ne");
+            write("b.txt", "mine\n2\n3\n4\n5\n6\n7\nmain\n");
+            write("sub/a.txt", "saved\n");
+        }));
+        find_conflicts(&place);
+        place.start_merge(false).unwrap_err();
+        assert_eq!(text(&repo, "new.txt"), "-");
+        assert_eq!(text(&repo, "b.txt"), "mine\n2\n3\n4\n5\n6\n7\n8\n");
+        assert_eq!(text(&repo, "sub/a.txt"), "saved\n");
+        assert_eq!(stash::changed(&repo).unwrap().len(), 1);
+    }
+
+    /// Bunshn was cut off while it undid a merge, and the user ended that in a terminal: what is
+    /// there since is theirs.
+    #[test]
+    fn a_merge_ended_in_a_terminal_is_dropped_and_no_file_is_touched() {
+        let (repo, _data, store, ctx) = conflicting();
+        let place = Place::of(&store, ctx.clone()).unwrap();
+        let run = |args: &[&str]| git::ok(&repo, args).unwrap();
+        type End<'a> = &'a dyn Fn() -> bool;
+        let said = |done: Result<()>| {
+            let e = format!("{:#}", done.unwrap_err());
+            assert!(e.contains("ended outside"), "{e}");
+            true
+        };
+        let ends: [End; 4] = [
+            &|| said(place.abort_merge()),
+            &|| said(place.finish_merge().map(drop)),
+            &|| {
+                recover(&store);
+                true
+            },
+            &|| {
+                refresh(&store, &ctx.thread.id);
+                true
+            },
+        ];
+        for commits in [false, true] {
+            for end in &ends {
+                start(&place);
+                cut_off(&store);
+                // Still git's merge: it can be undone, and is not dropped.
+                recover(&store);
+                refresh(&store, &ctx.thread.id);
+                assert_eq!(lock(&store).merges().unwrap().len(), 1);
+                match commits {
+                    true => {
+                        run(&["add", "-A"]);
+                        run(&["commit", "-q", "-m", "merged"]);
+                    }
+                    false => drop(run(&["merge", "--abort"])),
+                }
+                let head = commit_of(&repo, "HEAD");
+                std::fs::write(repo.join("b.txt"), "new work\n").unwrap();
+                assert!(end());
+                assert_eq!(text(&repo, "b.txt"), "new work\n");
+                assert_eq!(commit_of(&repo, "HEAD"), head);
+                assert!(lock(&store).merges().unwrap().is_empty());
+                let to = if commits { "HEAD^1" } else { "HEAD" };
+                run(&["reset", "-q", "--hard", to]);
+            }
+        }
+    }
+
+    /// Before "Undo all" everything that it resets is kept, also outside the project's folder, or
+    /// it does not go on.
+    #[test]
+    fn a_merge_is_only_undone_once_its_files_are_kept() {
+        let (repo, data, store, ctx) = conflicting();
+        let place = Place::of(&store, ctx.clone()).unwrap();
+        start(&place);
+        std::fs::write(repo.join("b.txt"), "solved\n").unwrap();
+        // Tracked, though git ignores it.
+        std::fs::write(repo.join(".git/info/exclude"), "other.txt\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "changed\n").unwrap();
+        let checkpoints = data.join("checkpoints");
+        let aside = data.join("aside");
+        let there = checkpoints.exists();
+        if there {
+            std::fs::rename(&checkpoints, &aside).unwrap();
+        }
+        std::fs::write(&checkpoints, "in the way").unwrap();
+        let e = format!("{:#}", place.abort_merge().unwrap_err());
+        assert!(e.contains("nothing was undone"), "{e}");
+        assert_eq!(text(&repo, "b.txt"), "solved\n");
+        assert!(going(&repo, &lock(&store).merges().unwrap()[0]));
+
+        std::fs::remove_file(&checkpoints).unwrap();
+        if there {
+            std::fs::rename(&aside, &checkpoints).unwrap();
+        }
+        place.abort_merge().unwrap();
+        assert_eq!(text(&repo, "other.txt"), "other\n");
+        let shadow = checkpoints.join(format!("{}.git", ctx.thread.project_id.0));
+        let kept = git::ok(&shadow, &["for-each-ref", "--format=%(objectname)"]).unwrap();
+        let of = |name: &str| git::ok(&shadow, &["show", &format!("{}:{name}", kept.trim())]);
+        assert_eq!(of("b.txt").unwrap(), "solved");
+        assert_eq!(of("other.txt").unwrap(), "changed");
+        assert!(of("sub/a.txt").unwrap().contains("<<<<<<<"));
+    }
+
+    /// An agent ran `git add -A` with more in the checkout than the merge.
+    #[test]
+    fn only_the_files_of_the_merge_are_committed() {
+        let (repo, _data, store, ctx) = conflicting();
+        let place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        for (name, text) in [
+            ("sub/a.txt", "both\n"),
+            ("gone.txt", "kept\n"),
+            ("other.txt", "another thread's\n"),
+            ("untracked.txt", "x\n"),
+        ] {
+            std::fs::write(repo.join(name), text).unwrap();
+        }
+        let nested = repo.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@localhost"],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+        ] {
+            git::ok(&nested, args).unwrap();
+        }
+        git::ok(&repo, &["add", "-A"]).unwrap();
+        assert_eq!(place.finish_merge().unwrap(), SyncOutcome::Done);
+        let names = ["diff", "--name-only", "HEAD^1", "HEAD"];
+        assert_eq!(
+            git::ok(&repo, &names).unwrap(),
+            "b.txt\ngone.txt\nnew.txt\nsub/a.txt"
+        );
+        assert_eq!(git::ok(&repo, &["show", "HEAD:gone.txt"]).unwrap(), "kept");
+        let status = git::ok(&repo, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status, "M other.txt\n?? nested/\n?? untracked.txt");
+    }
+
+    /// A side of a whole file is only taken over the file the user saw.
+    #[test]
+    fn a_whole_file_that_changed_is_not_written_over() {
+        let (repo, _data, store, ctx) = conflicting();
+        let place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        let look = || match conflict(&store, &place.root, place.id(), "gone.txt").unwrap() {
+            Response::Conflicted(f) => f.version,
+            other => panic!("{other:?}"),
+        };
+        let seen = look();
+        std::fs::write(repo.join("gone.txt"), "saved\n").unwrap();
+        for keep in [Keep::Theirs, Keep::Ours] {
+            let e = place.resolve("gone.txt", &seen, 0, keep).unwrap_err();
+            assert!(format!("{e:#}").contains("changed meanwhile"), "{e:#}");
+            assert_eq!(text(&repo, "gone.txt"), "saved\n");
+        }
+        place.resolve("gone.txt", &look(), 0, Keep::Theirs).unwrap();
+        assert_eq!(text(&repo, "gone.txt"), "-");
+    }
+
+    /// Also if an agent ran `git add` on them.
+    #[test]
+    fn new_files_stay_when_a_merge_is_undone() {
+        let (repo, _data, store, ctx) = conflicting();
+        let place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        std::fs::write(repo.join("agent.txt"), "agent\n").unwrap();
+        git::ok(&repo, &["add", "-A"]).unwrap();
+        place.abort_merge().unwrap();
+        assert_eq!(text(&repo, "agent.txt"), "agent\n");
+        assert_eq!(text(&repo, "new.txt"), "-");
+        assert_eq!(text(&repo, "sub/a.txt"), "mine\n");
+        let status = git::ok(&repo, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status, "?? agent.txt");
     }
 
     #[test]

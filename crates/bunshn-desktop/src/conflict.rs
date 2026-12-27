@@ -353,7 +353,8 @@ impl BunshnApp {
             alert
                 .title(format!("Undo the {what}?"))
                 .description(format!(
-                    "What was solved so far is lost. The files are as before the {what}."
+                    "What was solved so far is lost. The files are as before the {what}; new files \
+                     stay."
                 ))
                 .confirm()
                 .ok_text("Undo all")
