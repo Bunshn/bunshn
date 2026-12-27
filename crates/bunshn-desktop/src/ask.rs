@@ -8,6 +8,7 @@ use std::{
 };
 
 use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
 use crate::windows::UpdateAt as _;
@@ -83,11 +84,12 @@ impl BunshnApp {
         .size_0()
     }
 
-    /// Whether a key may answer the approval that waits.
-    pub(crate) fn ask_seen(&self) -> bool {
+    /// Whether a key may answer the approval that waits. Not while a dialog is open: that can come
+    /// with the keyboard still in the message box, and the key is meant for it.
+    pub(crate) fn ask_seen(&self, window: &mut Window, cx: &mut App) -> bool {
         self.ask_row().is_some_and(|(row, key)| {
             shows(&self.tl_list, row) && seen(self.asked.card.get(), key, Instant::now())
-        })
+        }) && !window.has_active_dialog(cx)
     }
 
     /// Enter in the message box. It allows the approval that waits (or submits the answers to a
@@ -106,6 +108,10 @@ impl BunshnApp {
         else {
             return self.send(window, cx);
         };
+        let nothing = self.input.read(cx).value().trim().is_empty();
+        if nothing && window.has_active_dialog(cx) {
+            return;
+        }
         if let Some((row, _)) = self.ask_row()
             && !shows(&self.tl_list, row)
         {
@@ -114,7 +120,7 @@ impl BunshnApp {
             return cx.notify();
         }
         // The key was not meant for the card, so what is typed is a message.
-        if !self.ask_seen() || last.is_some_and(|t| now.duration_since(t) < HELD) {
+        if !self.ask_seen(window, cx) || last.is_some_and(|t| now.duration_since(t) < HELD) {
             return self.send(window, cx);
         }
         let Some(typed) = self.unsent.to.clone().map(|to| self.typed(&to, cx)) else {
@@ -125,7 +131,6 @@ impl BunshnApp {
             return self.send(window, cx);
         }
         // Comments alone answer nothing: they wait for the next message.
-        let nothing = self.input.read(cx).value().trim().is_empty();
         match (nothing, question) {
             (true, true) => self.submit_question(id, cx),
             (true, false) => self.allow(id, cx),
@@ -361,5 +366,98 @@ mod tests {
         // Out of view and back counts from the start.
         let back = note(note(second, None, at(6000)), Some(2), at(6100));
         assert!(!seen(back, 2, at(6200)) && seen(back, 2, at(6800)));
+    }
+
+    /// The keyboard stays in the text box while a dialog opens beside it: the next key may be meant
+    /// for that one.
+    #[gpui_kit::test]
+    fn a_key_beside_a_dialog_answers_nothing(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{drawn, timeline::Item};
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{Focusable as _, VisualTestContext, px, size};
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let mut answered = Vec::new();
+        // The key, what is typed before it, in the card's own field or not, beside a dialog or not.
+        let cases = [
+            ("enter", "", false, true),
+            ("escape", "", false, true),
+            ("enter", "No", false, true),
+            ("enter", "s3cret", true, true),
+            ("enter", "", false, false),
+            ("escape", "", false, false),
+            ("enter", "s3cret", true, false),
+        ];
+        for case @ (key, typed, own, beside) in cases {
+            let (app, cx) = drawn::main_window(cx);
+            cx.simulate_resize(size(px(1400.), px(900.)));
+            let (cmds, asked) = async_channel::unbounded();
+            app.update_in(cx, |app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                app.envs[0].cmds = cmds;
+                app.envs[0].status = crate::net::Status::Connected;
+                app.put_project(env, drawn::project("p", "t1"));
+                app.threads = vec![drawn::working(1)];
+                app.threads[0].status = bunshn_protocol::ThreadStatus::NeedsYou;
+                app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
+                app.tl.items.push(Item::Approval(ApprovalItem::new(
+                    ApprovalId("a".into()),
+                    None,
+                    "bunshn__add_mcp_server".into(),
+                    String::new(),
+                    r#"{"name":"x","source":"npx x","keys":["API_KEY"]}"#.into(),
+                )));
+                app.ensure_question_inputs(window, cx);
+                app.sync_timeline(false);
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+            app.update_in(cx, |app, window, cx| {
+                let field = match app.tl.items.last() {
+                    Some(Item::Approval(a)) => a.keys[0].1.clone(),
+                    _ => unreachable!(),
+                };
+                match own {
+                    true => field.update(cx, |i, cx| i.focus(window, cx)),
+                    false => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                }
+            });
+            draw(cx);
+            if !typed.is_empty() {
+                cx.simulate_input(typed);
+            }
+            app.update_in(cx, |app, window, cx| {
+                if beside {
+                    app.open_beside(window, cx, |window, cx| {
+                        window.open_alert_dialog(cx, |alert, _, _| alert.title("Start?").confirm())
+                    });
+                }
+            });
+            draw(cx);
+            app.update_in(cx, |app, window, cx| {
+                assert_eq!(window.has_active_dialog(cx), beside);
+                let boxed = app.input.read(cx).focus_handle(cx).is_focused(window);
+                assert_eq!(boxed, !own);
+                // In view for long enough.
+                let (key, _) = app.asked.card.get().expect("the card is in view");
+                let since = Instant::now().checked_sub(super::SEEN * 2).unwrap();
+                app.asked.card.set(Some((key, since)));
+            });
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                if matches!(
+                    cmd.req,
+                    Request::AllowWithKeys { .. } | Request::AnswerApproval { .. }
+                ) {
+                    answered.push(case);
+                }
+                std::mem::forget(cmd.reply);
+            }
+        }
+        assert_eq!(answered, cases[4..], "only without a dialog");
     }
 }

@@ -13,7 +13,7 @@ use bunshn_protocol::{
     ShownPlace, Thread, TurnInfo, Workspace,
 };
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, Size,
+    Disableable as _, Icon, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -32,6 +32,7 @@ use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Run, TimelineState, ToolItem, now_ms};
+use crate::windows::KeepWindow as _;
 
 /// A request that waits, in parts: the chat puts a border around them, the strip its own frame.
 pub(crate) struct AskCard {
@@ -1339,8 +1340,10 @@ impl BunshnApp {
                         let input = cx
                             .new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
                         let id = id.clone();
-                        cx.subscribe(&input, move |app, _, ev: &InputEvent, cx| {
-                            if let InputEvent::PressEnter { .. } = ev {
+                        cx.subscribe_at(&input, window, move |app, _, ev, window, cx| {
+                            if let InputEvent::PressEnter { .. } = ev
+                                && !window.has_active_dialog(cx)
+                            {
                                 app.allow(id.clone(), cx);
                             }
                         })

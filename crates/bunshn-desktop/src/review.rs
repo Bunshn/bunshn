@@ -495,7 +495,7 @@ mod tests {
         async_channel::Receiver<Cmd>,
         &mut VisualTestContext,
     ) {
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
         cx.simulate_resize(size(px(1400.), px(900.)));
         app.update_in(cx, |app, window, cx| {
@@ -813,7 +813,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(750));
         let _ = sent(&asked);
         app.update_in(cx, |app, window, cx| {
-            assert!(app.ask_seen());
+            assert!(app.ask_seen(window, cx));
             app.enter(window, cx)
         });
         let sent = sent(&asked);

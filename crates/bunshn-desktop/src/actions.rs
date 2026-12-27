@@ -113,10 +113,8 @@ impl BunshnApp {
         if self.untrusted(name) {
             return self.ask_trust(thread_id, Then::Run(name.to_owned()), window, cx);
         }
-        // Now, and not when it has started: the user may be writing elsewhere by then.
-        if self.connected() {
-            window.focus(&self.term_focus, cx);
-        }
+        // Its terminal gets the keyboard once it is there, and no other one before that.
+        window.blur(cx);
         self.start_action(name, window, cx);
     }
 
@@ -140,7 +138,7 @@ impl BunshnApp {
                             app.run_changed(thread_id.clone(), run, cx);
                         }
                         if app.selected.as_ref() == Some(&thread_id) && app.draft.is_none() {
-                            app.show_terminal(id, cx);
+                            app.show_started(id, window, cx);
                         }
                     }
                 }
@@ -151,11 +149,20 @@ impl BunshnApp {
                 }
                 other => app.on_reply(other, cx),
             }
-            // Not left in a terminal that is not there: shortcuts would go nowhere.
-            if !app.term_open && app.term_focus.is_focused(window) {
-                window.focus(&app.focus, cx);
-            }
         });
+    }
+
+    /// The terminal of an action that has started. It takes the keyboard unless the user went
+    /// elsewhere, and does not come in front of one that they type in.
+    fn show_started(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_focus.is_focused(window) && self.term_at().is_none_or(|(_, at)| at != id) {
+            self.offers.run = Some(id);
+            return cx.notify();
+        }
+        self.show_terminal(id, cx);
+        if window.focused(cx).is_none_or(|at| at == self.focus) {
+            window.focus(&self.term_focus, cx);
+        }
     }
 
     /// Beside the tabs of the terminal drawer: a button for each action that has no tab, and one
@@ -865,15 +872,35 @@ mod tests {
         use gpui_kit::Focusable as _;
         let (app, asked, cx) = crate::goal::tests::app(cx);
         let mut id = 6;
-        for (writes, fails) in [(false, false), (true, false), (false, true)] {
+        // A terminal is open or not, and where the user goes meanwhile: nowhere, to the message
+        // box, or to that terminal.
+        let cases = [false, true]
+            .into_iter()
+            .flat_map(|open| [0, 1, 2].map(|goes| (open, goes)))
+            .filter(|(open, goes)| *open || *goes != 2);
+        for ((open, goes), fails) in cases.flat_map(|c| [(c, false), (c, true)]) {
+            let what = format!("open {open}, goes {goes}, fails {fails}");
             id += 1;
             app.update_in(cx, |app, window, cx| {
-                app.term_open = false;
                 app.runs.clear();
+                app.term_front.clear();
+                app.offers.run = None;
+                if open {
+                    app.runs
+                        .insert(ThreadId("t1".into()), vec![run(1, "Dev", None)]);
+                    app.show_terminal(1, cx);
+                }
+                app.term_open = open;
                 app.input.update(cx, |i, cx| i.focus(window, cx));
                 app.run_action("Test", window, cx);
-                if writes {
-                    app.input.update(cx, |i, cx| i.focus(window, cx));
+            });
+            cx.run_until_parked();
+            app.update_in(cx, |app, window, cx| {
+                assert!(!app.term_focus.is_focused(window), "waiting: {what}");
+                match goes {
+                    1 => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                    2 => window.focus(&app.term_focus, cx),
+                    _ => {}
                 }
             });
             while let Ok(cmd) = asked.try_recv() {
@@ -888,11 +915,21 @@ mod tests {
             }
             cx.run_until_parked();
             app.update_in(cx, |app, window, cx| {
-                assert_eq!(app.term_open, !fails);
+                assert_eq!(app.term_open, open || !fails, "{what}");
                 let writing = app.input.read(cx).focus_handle(cx).is_focused(window);
-                assert_eq!(writing, writes);
-                assert_eq!(app.term_focus.is_focused(window), !writes && !fails);
-                assert_eq!(app.focus.is_focused(window), fails, "shortcuts go on");
+                assert_eq!(writing, goes == 1, "{what}");
+                let typing = app.term_focus.is_focused(window);
+                assert_eq!(typing, goes == 2 || goes == 0 && !fails, "{what}");
+                assert_eq!(app.focus.is_focused(window), goes == 0 && fails, "{what}");
+                // What the user types into keeps its place; the new one gets a dot.
+                let front = app.term_at().map_or(0, |(_, run)| run);
+                let new = !fails && goes != 2;
+                assert_eq!(front, if new { id } else { u64::from(open) }, "{what}");
+                assert_eq!(
+                    app.offers.run,
+                    (!fails && goes == 2).then_some(id),
+                    "{what}"
+                );
             });
         }
     }

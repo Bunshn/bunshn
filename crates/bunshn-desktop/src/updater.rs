@@ -324,7 +324,7 @@ impl BunshnApp {
         match self.asked_restart() {
             Some(Restart::Now) if self.note_waits(cx) => self.refuse_restart(window, cx),
             Some(Restart::Now) => restart(window, cx),
-            Some(Restart::Ask) => self.restart_to_update(window, cx),
+            Some(Restart::Ask) => self.ask_restart(false, window, cx),
             None => {}
         }
     }
@@ -355,17 +355,23 @@ impl BunshnApp {
 
     /// Quit and start again. Asks first if that ends work on this computer.
     pub(crate) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_restart(true, window, cx);
+    }
+
+    /// `pressed`: by the user here, and not by another device.
+    fn ask_restart(&mut self, pressed: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::net::owns_server() {
             let why = "The server on this computer was not started by this window. The update can \
                        be installed once that server has ended and Bunshn starts again.";
-            self.open_beside(window, cx, move |window, cx| {
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    alert
-                        .title("Bunshn cannot restart its server")
-                        .description(why)
-                })
-            });
-            return;
+            let say = move |alert: AlertDialog, _: &mut Window, _: &mut App| {
+                alert
+                    .title("Bunshn cannot restart its server")
+                    .description(why)
+            };
+            return match pressed {
+                true => window.open_alert_dialog(cx, say),
+                false => self.open_quietly(window, cx, |w, cx| w.open_alert_dialog(cx, say)),
+            };
         }
         let Some(work) = self.work_here() else {
             return restart(window, cx);
@@ -386,8 +392,10 @@ impl BunshnApp {
                     true
                 })
         };
-        // Another device may have asked for it.
-        self.open_beside(window, cx, |window, cx| window.open_alert_dialog(cx, ask));
+        match pressed {
+            true => window.open_alert_dialog(cx, ask),
+            false => self.open_quietly(window, cx, |w, cx| w.open_alert_dialog(cx, ask)),
+        }
     }
 
     /// What the end of this app and its server ends, in words.
@@ -461,5 +469,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(state, super::State::Failed("no answer: error 403".into()));
         assert_eq!(log.unwrap(), "could not update: no answer: error 403\n");
+    }
+
+    /// Another device asked: whatever has the keyboard here keeps it, also if it is no text box.
+    #[gpui_kit::test]
+    fn a_remote_question_takes_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (app, cx) = crate::drawn::main_window(cx);
+        for (pressed, none) in [(false, false), (false, true), (true, false)] {
+            app.update_in(cx, |app, window, cx| match none {
+                true => window.blur(cx),
+                false => window.focus(&app.focus, cx),
+            });
+            app.update_in(cx, |app, window, cx| app.ask_restart(pressed, window, cx));
+            cx.run_until_parked();
+            app.update_in(cx, |app, window, cx| {
+                assert!(window.has_active_dialog(cx), "it is seen");
+                assert_eq!(app.focus.is_focused(window), !pressed);
+                window.close_all_dialogs(cx);
+            });
+            cx.run_until_parked();
+        }
     }
 }

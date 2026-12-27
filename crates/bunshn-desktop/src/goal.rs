@@ -18,6 +18,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -362,7 +363,14 @@ impl BunshnApp {
         let app = cx.entity();
         // Enter was pressed in the box, and they may go on writing there.
         if window.has_active_dialog(cx) {
-            return;
+            struct Waits;
+            let text = "It would end what runs in the background. Close the dialog that is open \
+                        and send the goal again to decide.";
+            let note = Notification::warning(text)
+                .title("The goal has not started")
+                .id::<Waits>()
+                .autohide(false);
+            return window.push_notification(note, cx);
         }
         self.open_beside(window, cx, move |window, cx| {
             window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1241,5 +1249,27 @@ pub(crate) mod tests {
         assert!(matches!(ask.req, Request::SetGoal { anyway: true, .. }));
         // No answer, but no lost connection either.
         std::mem::forget(ask.reply);
+    }
+
+    /// Another dialog is open as the answer comes: the question is not lost without a word.
+    #[gpui_kit::test]
+    fn a_goal_that_cannot_ask_says_so(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (app, cx) = drawn::main_window(cx);
+        let u = Unsent {
+            text: "/goal all tests pass".into(),
+            ..Unsent::nothing(MessageTo::Thread(ThreadId("t1".into())))
+        };
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.select(ThreadId("t1".into()), window, cx);
+            window.open_alert_dialog(cx, |alert, _, _| alert.title("Another"));
+            assert!(window.notifications(cx).is_empty());
+            app.goal_would_end(u.clone(), vec!["npm run dev".into()], window, cx);
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert_eq!(app.typed(&u.to, cx).text, u.text, "it can be sent again");
+        });
     }
 }

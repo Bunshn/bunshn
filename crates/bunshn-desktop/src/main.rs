@@ -1957,11 +1957,22 @@ impl BunshnApp {
         cx: &mut App,
         open: impl FnOnce(&mut Window, &mut App),
     ) {
-        let at = window.focused(cx).filter(|_| self.writes(window, cx));
-        open(window, cx);
-        if let Some(at) = at {
-            window.focus(&at, cx);
+        match self.writes(window, cx) {
+            true => self.open_quietly(window, cx, open),
+            false => open(window, cx),
         }
+    }
+
+    /// For a dialog that nobody here asked for: it never takes the keyboard.
+    pub(crate) fn open_quietly(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let at = window.focused(cx);
+        open(window, cx);
+        window.focus(at.as_ref().unwrap_or(&self.focus), cx);
     }
 
     /// The user is in a text box or the terminal.
@@ -2269,7 +2280,7 @@ impl Render for BunshnApp {
                     && (app.chat_focus.contains_focused(window, cx)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                     && !ev.is_held
-                    && app.ask_seen()
+                    && app.ask_seen(window, cx)
                 {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
                 }
