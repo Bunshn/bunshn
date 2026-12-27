@@ -92,6 +92,7 @@ mod tools;
 #[cfg(windows)]
 mod tray;
 mod trust;
+mod turns;
 mod unsent;
 mod update;
 mod updater;
@@ -256,6 +257,10 @@ struct BunshnApp {
     tl_list: ListState,
     side_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
+    tl_laid: turns::Laid,
+    /// Why turns did not end well, of those that ended while the app ran: the server does not
+    /// keep it.
+    turn_errors: turns::Errors,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
@@ -765,6 +770,8 @@ impl BunshnApp {
                 list
             },
             tl_rows: Vec::new(),
+            tl_laid: Default::default(),
+            turn_errors: Default::default(),
             asked: Default::default(),
         };
         // Tests have folders of their own.
@@ -1788,6 +1795,11 @@ impl BunshnApp {
                 }
                 if let Event::HandedOver { handoff, .. } = &ev {
                     self.handed_over(&thread_id, handoff.id, window, cx);
+                }
+                if let Event::TurnCompleted { turn_id, error, .. } = &ev
+                    && let Some(error) = error
+                {
+                    self.turn_errors.insert(turn_id.clone(), error.clone());
                 }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());

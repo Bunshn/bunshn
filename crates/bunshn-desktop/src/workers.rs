@@ -344,6 +344,7 @@ impl BunshnApp {
                     .child(l.lead.clone()),
             )
             .child(what.flex_1().min_w_0().truncate())
+            .children(self.allowed_now(&pal))
             .children(l.below.iter().map(count))
             .children((!time.is_empty()).then(|| small(time, &pal)))
             .into_any_element()
@@ -797,7 +798,7 @@ mod tests {
                 rows.iter().filter(|r| matches!(r, Row::Beside(_))).count(),
                 1
             );
-            assert!(!rows.iter().any(|r| matches!(r, Row::Work(..))));
+            assert!(!rows.iter().any(|r| matches!(r, Row::Line(..))));
             let waits = "Waiting for Find the largest files";
             assert_eq!(line(app).as_deref(), Some(waits));
         });
