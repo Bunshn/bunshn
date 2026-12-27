@@ -24,7 +24,8 @@ use x11rb::{
 };
 use zbus::fdo::RequestNameFlags;
 
-use crate::{BunshnApp, settings_window::SETTINGS, windows};
+use crate::settings_window::{self, SETTINGS};
+use crate::{BunshnApp, windows};
 
 const PATH: &str = "/dev/bunshn/Desktop";
 const INTERFACE: &str = "dev.bunshn.Desktop";
@@ -272,7 +273,7 @@ fn close(window: &mut Window, cx: &mut App) {
         stays
     });
     if !stays.unwrap_or(false) {
-        return cx.quit();
+        return settings_window::quit(cx, |_| true);
     }
     let maximised = window.is_maximized();
     let settings = windows::find(SETTINGS, cx);
@@ -328,7 +329,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
                     Event::Show => show_window(window, cx),
                     // Not in front of what the user does now.
                     Event::NoTray => bring_back(window, cx),
-                    Event::Quit => cx.quit(),
+                    Event::Quit => settings_window::quit(cx, |_| true),
                 });
                 if done.is_err() {
                     break;

@@ -116,6 +116,28 @@ impl MemoryPage {
         let (id, _) = self.open?;
         self.list.as_ref()?.notes.iter().find(|n| n.id == id)
     }
+
+    /// The open note as it is typed, or why it cannot be saved so.
+    fn to_save(&self, cx: &App) -> Option<Result<Request, String>> {
+        let (n, (id, base)) = (self.note()?, self.open?);
+        Some(
+            checked(&self.typed(cx)).map(|(title, text)| Request::SaveNote {
+                id: Some(id),
+                scope: n.scope.clone(),
+                title,
+                text,
+                // Those on show.
+                files: notes::files(n).to_vec(),
+                base,
+            }),
+        )
+    }
+
+    /// The note the user changed and did not save, and its computer.
+    pub(crate) fn unsaved(&self, cx: &App) -> Option<(EnvId, Request)> {
+        let req = self.to_save(cx).filter(|_| self.changed(cx))?.ok()?;
+        Some((self.env.clone(), req))
+    }
 }
 
 fn count(n: usize) -> String {
@@ -1079,22 +1101,12 @@ impl BunshnApp {
 
     fn save_open_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = &self.prefs.memory;
-        let (Some(n), Some((id, base))) = (page.note(), page.open) else {
+        let (Some((id, base)), Some(req)) = (page.open, page.to_save(cx)) else {
             return;
         };
-        let (title, text) = match checked(&page.typed(cx)) {
-            Ok(words) => words,
+        let req = match req {
+            Ok(req) => req,
             Err(e) => return window.push_notification(Notification::error(e), cx),
-        };
-        // Those on show.
-        let files = notes::files(n);
-        let req = Request::SaveNote {
-            id: Some(id),
-            scope: n.scope.clone(),
-            title,
-            text,
-            files: files.to_vec(),
-            base,
         };
         let sent = page.typed(cx);
         let env = page.env.clone();
@@ -1405,5 +1417,72 @@ mod tests {
         });
         there.update(crate::windows::close);
         assert_eq!(find(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn quitting_asks_about_a_half_written_note(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::Memory, cx));
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let mut there = VisualTestContext::from_window(window, cx);
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.memory.open = Some((1, 3));
+            let text = app.prefs.memory.text.clone();
+            text.update(cx, |s, cx| s.set_value("Half", window, cx));
+            app.page = Page::General;
+        });
+        let quits = |cx: &mut VisualTestContext| {
+            let went = std::rc::Rc::new(std::cell::Cell::new(false));
+            let goes = went.clone();
+            // Asked for by the app at work, as an update does.
+            app.update(cx, |_, cx| {
+                crate::settings_window::quit(cx, move |_| {
+                    goes.set(true);
+                    false
+                })
+            });
+            cx.run_until_parked();
+            went.get()
+        };
+        assert!(!quits(cx));
+        app.update(cx, |app, cx| {
+            assert!(app.page == Page::Memory && app.prefs.memory.changed(cx));
+            app.prefs.memory.open = None;
+        });
+        assert!(quits(cx));
+    }
+
+    /// The system ends the session without asking: the note is saved as it is.
+    #[gpui_kit::test]
+    fn quitting_saves_a_half_written_note(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.open_settings(Page::General, cx);
+        });
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let mut there = VisualTestContext::from_window(window, cx);
+        app.update_in(&mut there, |app, window, cx| {
+            let page = &mut app.prefs.memory;
+            page.env.clone_from(&app.envs[0].cfg.id);
+            page.list = Some(Notes {
+                notes: some(),
+                on: true,
+                project_on: true,
+            });
+            page.open = Some((1, 3));
+            let (title, text) = (page.title.clone(), page.text.clone());
+            title.update(cx, |s, cx| s.set_value("Plain", window, cx));
+            text.update(cx, |s, cx| s.set_value("Half", window, cx));
+        });
+        cx.quit();
+        let sent = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|cmd| match cmd.req {
+            Request::SaveNote { id, text, base, .. } => Some((id, text, base)),
+            _ => None,
+        });
+        assert_eq!(sent, Some((Some(1), "Half".to_owned(), 3)));
     }
 }

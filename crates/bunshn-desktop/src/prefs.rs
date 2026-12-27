@@ -132,7 +132,7 @@ pub struct PrefSelects {
     pub(crate) offered: crate::actions::Offered,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
-    own_editor: Entity<InputState>,
+    pub(crate) own_editor: Entity<InputState>,
     /// The server's git settings, once it has answered.
     git: Option<bunshn_protocol::GitSettings>,
     /// The git hosts and who is signed in to each.
@@ -529,6 +529,31 @@ impl BunshnApp {
         self.save_all_goal_defaults(cx);
         self.steering_left(false, cx);
         true
+    }
+
+    /// At the end of the app, also one that could not ask first (the system ends the session): what
+    /// was typed in Settings reaches its server.
+    pub(crate) fn save_settings_at_quit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = ()> + use<> {
+        let mut replies = Vec::new();
+        if windows::find(SETTINGS, cx).is_some() {
+            self.save_own_editor(cx);
+            let git = self.git_settings_typed(cx);
+            let mut unsaved = self.unsaved_goal_defaults(cx);
+            unsaved.extend(git.map(|req| (self.prefs.git_env.clone(), req)));
+            unsaved.extend(self.unsaved_steering(cx));
+            unsaved.extend(self.prefs.memory.unsaved(cx));
+            for (env, req) in unsaved {
+                replies.extend(self.env(&env).and_then(|e| e.dispatch(req)));
+            }
+        }
+        async move {
+            for reply in replies {
+                reply.recv().await.ok();
+            }
+        }
     }
 
     fn save_own_editor(&mut self, cx: &mut Context<Self>) {
@@ -1268,24 +1293,25 @@ impl BunshnApp {
 
     /// Send the values that differ from what the server has.
     fn git_settings_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(known) = &self.prefs.git else {
-            return;
-        };
+        if let Some(req) = self.git_settings_typed(cx) {
+            self.git_settings_ask(req, window, cx);
+        }
+    }
+
+    /// What was typed and is not saved.
+    fn git_settings_typed(&self, cx: &App) -> Option<Request> {
+        let known = self.prefs.git.as_ref()?;
         let dir = self.prefs.git_dir.read(cx).value().trim().to_owned();
         let prefix = self.prefs.git_prefix.read(cx).value().trim().to_owned();
         let worktree_dir = (dir != known.worktree_dir).then_some(dir);
         let branch_prefix = (prefix != known.branch_prefix).then_some(prefix);
         if worktree_dir.is_none() && branch_prefix.is_none() {
-            return;
+            return None;
         }
-        self.git_settings_ask(
-            Request::SetGitSettings {
-                worktree_dir,
-                branch_prefix,
-            },
-            window,
-            cx,
-        );
+        Some(Request::SetGitSettings {
+            worktree_dir,
+            branch_prefix,
+        })
     }
 
     fn page_git(
@@ -2025,13 +2051,21 @@ mod tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{TestAppContext, VisualTestContext};
 
-    use super::Page;
+    use super::{Page, Request};
     use crate::{drawn, settings_window::SETTINGS, windows};
 
     fn settings(cx: &mut VisualTestContext) -> VisualTestContext {
         cx.run_until_parked();
         let window = cx.update(|_, cx| windows::find(SETTINGS, cx).unwrap());
         VisualTestContext::from_window(window, cx)
+    }
+
+    fn git() -> bunshn_protocol::GitSettings {
+        bunshn_protocol::GitSettings {
+            worktree_dir: String::new(),
+            branch_prefix: "bunshn/".into(),
+            author: None,
+        }
     }
 
     /// A field loses no focus when its window goes.
@@ -2057,6 +2091,84 @@ mod tests {
         settings(cx);
         app.read_with(cx, |app, cx| {
             assert_eq!(app.prefs.own_editor.read(cx).value(), "ed {file}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refusal_is_said_in_settings_or_after_it_in_the_main_window(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.open_settings(Page::General, cx);
+        });
+        let mut there = settings(cx);
+        let refuse = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                match cmd.req {
+                    Request::SetGitSettings { .. } => {
+                        let _ = cmd.reply.try_send(Err("Not a branch name".into()));
+                    }
+                    // Not answered, but not lost either: that has a notice of its own.
+                    _ => std::mem::forget(cmd.reply),
+                }
+            }
+            cx.run_until_parked();
+        };
+        let said = |cx: &mut VisualTestContext| cx.update(|w, cx| w.notifications(cx).len());
+        // Not `update_in`: that is always the main window.
+        there.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.prefs.git_env.clone_from(&app.envs[0].cfg.id);
+                app.prefs.git = Some(git());
+                let field = app.prefs.git_prefix.clone();
+                field.update(cx, |i, cx| i.set_value("no good", window, cx));
+                app.git_settings_save(window, cx);
+            })
+        });
+        refuse(cx);
+        assert_eq!((said(&mut there), said(cx)), (1, 0));
+
+        app.update_in(&mut there, |app, window, cx| {
+            let field = app.prefs.git_prefix.clone();
+            assert_eq!(field.read(cx).value(), "bunshn/");
+            field.update(cx, |i, cx| i.set_value("no good", window, cx));
+        });
+        there.update(windows::close);
+        refuse(cx);
+        assert!(cx.update(|_, cx| windows::find(SETTINGS, cx).is_none()));
+        assert_eq!(said(cx), 1);
+    }
+
+    /// Nor when Bunshn quits.
+    #[gpui_kit::test]
+    fn quitting_saves_what_was_typed_in_settings(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.open_settings(Page::General, cx);
+        });
+        let mut there = settings(cx);
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.git_env.clone_from(&app.envs[0].cfg.id);
+            app.prefs.git = Some(git());
+            for (field, text) in [
+                (&app.prefs.own_editor, "ed {file}"),
+                (&app.prefs.git_prefix, "mine/"),
+            ] {
+                field.update(cx, |i, cx| i.set_value(text, window, cx));
+            }
+        });
+        cx.quit();
+        let prefix = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|cmd| match cmd.req {
+            Request::SetGitSettings { branch_prefix, .. } => branch_prefix,
+            _ => None,
+        });
+        assert_eq!(prefix.as_deref(), Some("mine/"));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.settings.own_editor, "ed {file}");
         });
     }
 

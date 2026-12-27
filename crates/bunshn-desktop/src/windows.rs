@@ -172,8 +172,9 @@ pub fn raise(window: AnyWindowHandle, cx: &mut App) {
 /// Before the window closes by its close button, the system or [`close`]: `may` can keep it open, or
 /// save what is in it. GPUI has room for one such handler a window, and this module has it.
 ///
-/// Quitting Bunshn does not come through here, and it ends every window. Text typed in one must be
-/// saved then too, by whoever owns it (`cx.on_app_quit`, as `BunshnApp` does for unsent messages).
+/// Quitting Bunshn does not come through here, and it ends every window: `settings_window::quit` asks
+/// Settings. Text typed in another one must be saved then too, by whoever owns it (`cx.on_app_quit`,
+/// as `BunshnApp` does for unsent messages).
 pub fn on_close(
     window: &Window,
     cx: &mut App,
@@ -191,7 +192,8 @@ pub fn close(window: &mut Window, cx: &mut App) {
     }
 }
 
-fn may_close(window: &mut Window, cx: &mut App) -> bool {
+/// Whether what is in the window lets it close.
+pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
     let Some(w) = this(window, cx) else {
         return true;
     };

@@ -17,13 +17,14 @@ use windows_sys::Win32::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FindWindowW,
             FlashWindowEx, GWLP_HWNDPARENT, GetCursorPos, GetForegroundWindow, GetMessageW,
-            GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic, IsZoomed,
-            LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW,
-            RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSMICON, SM_CYSMICON,
-            SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowOwnedPopups,
-            ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-            WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-            WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPED,
+            GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic,
+            IsWindowVisible, IsZoomed, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            RegisterClassW, RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+            SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+            SetWindowLongPtrW, ShowOwnedPopups, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+            WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW,
+            WS_OVERLAPPED,
         },
     },
 };
@@ -209,6 +210,21 @@ fn fill(dst: &mut [u16], s: &str) {
         *d = c;
     }
     dst[n] = 0;
+}
+
+/// Show the app window again, and those above it, if it is hidden or minimised.
+pub fn show_if_hidden() {
+    let main = MAIN.load(Ordering::SeqCst);
+    let tray = TRAY.load(Ordering::SeqCst);
+    if main.is_null() || tray.is_null() {
+        return;
+    }
+    // SAFETY: `main` is the app window; the tray thread shows it.
+    unsafe {
+        if IsWindowVisible(main) == 0 || IsIconic(main) != 0 {
+            PostMessageW(tray, WM_SHOW, 0, 0);
+        }
+    }
 }
 
 fn show_main() {

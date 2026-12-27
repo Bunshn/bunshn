@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::{BunshnApp, keymap::Settings, windows};
+use crate::{BunshnApp, keymap::Settings, settings_window, windows};
 
 actions!(
     bunshn,
@@ -84,6 +84,40 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Windows of the panel kind (Settings) stay when another app is in front: AppKit hides them then,
+/// and GPUI has no option for it.
+#[cfg(target_os = "macos")]
+pub fn panels_stay() {
+    use std::ffi::{CStr, c_char, c_void};
+    type Id = *mut c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+    let send = objc_msgSend as unsafe extern "C" fn();
+    let sel = |name: &CStr| unsafe { sel_registerName(name.as_ptr()) };
+    // SAFETY: on the main thread, where GPUI runs. Each call has the signature of its AppKit method,
+    // and the array holds its windows while they are looked at.
+    unsafe {
+        let get: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(send);
+        let count: unsafe extern "C" fn(Id, Id) -> usize = std::mem::transmute(send);
+        let at: unsafe extern "C" fn(Id, Id, usize) -> Id = std::mem::transmute(send);
+        let is: unsafe extern "C" fn(Id, Id, Id) -> i8 = std::mem::transmute(send);
+        let set: unsafe extern "C" fn(Id, Id, i8) = std::mem::transmute(send);
+        let class = |name: &CStr| objc_getClass(name.as_ptr());
+        let app = get(class(c"NSApplication"), sel(c"sharedApplication"));
+        let windows = get(app, sel(c"windows"));
+        for i in 0..count(windows, sel(c"count")) {
+            let window = at(windows, sel(c"objectAtIndex:"), i);
+            if is(window, sel(c"isKindOfClass:"), class(c"NSPanel")) != 0 {
+                set(window, sel(c"setHidesOnDeactivate:"), 0);
+            }
+        }
+    }
+}
+
 /// The Dock shows it again.
 fn hide(app: &mut BunshnApp, window: &mut Window, cx: &mut Context<BunshnApp>) {
     app.window_hidden(window, cx);
@@ -128,7 +162,7 @@ impl BunshnApp {
             return;
         }
         let Some(work) = self.work_here().filter(|_| ends_server) else {
-            return cx.quit();
+            return settings_window::quit(cx, |_| true);
         };
         self.quit_asked.set(true);
         // It may be minimised.
@@ -144,7 +178,7 @@ impl BunshnApp {
                 .cancel_text("Cancel")
                 .on_close(move |_, _, _| asked.set(false))
                 .on_ok(|_, _, cx| {
-                    cx.quit();
+                    settings_window::quit(cx, |_| true);
                     true
                 })
         });

@@ -352,6 +352,8 @@ struct BunshnApp {
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Dragging the drawer's top edge: (pointer y, height) at the start.
     term_drag: Option<(f32, f32)>,
+    /// What the windows are told now is about the chat alone (`settings_window.rs`).
+    only_chat: bool,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -580,6 +582,7 @@ impl BunshnApp {
                             })
                     {
                         cx.notify();
+                        app.is_only_chat(cx);
                     }
                 });
                 if alive.is_err() {
@@ -589,6 +592,8 @@ impl BunshnApp {
         })
         .detach();
         cx.on_app_quit(|app, cx| app.save_unsent_at_quit(cx))
+            .detach();
+        cx.on_app_quit(|app, cx| app.save_settings_at_quit(cx))
             .detach();
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
@@ -661,6 +666,7 @@ impl BunshnApp {
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
+            only_chat: false,
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -1048,10 +1054,18 @@ impl BunshnApp {
         let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
-        cx.spawn_in(window, async move |this, cx| {
+        // Not `update_in`: that is always the main window. It is told when this one has closed.
+        let asked = window.window_handle();
+        cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| done(app, reply, window, cx))
-                .ok();
+            this.update(cx, |app, cx| {
+                let main =
+                    windows::find(windows::MAIN, cx).filter(|_| !cx.windows().contains(&asked));
+                app.in_window(main.unwrap_or(asked), cx, |app, window, cx| {
+                    done(app, reply, window, cx)
+                });
+            })
+            .ok();
         })
         .detach();
     }
@@ -1472,6 +1486,22 @@ impl BunshnApp {
             if self.kid_beside(&thread_id) {
                 cx.notify();
             }
+        }
+    }
+
+    /// What the servers said since the last time.
+    fn hear(
+        &mut self,
+        batch: Vec<(env::EnvId, NetEvent)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let only_chat = batch.iter().all(|(_, ev)| settings_window::only_chat(ev));
+        for (env, ev) in batch {
+            self.apply(env, ev, window, cx);
+        }
+        if only_chat {
+            self.is_only_chat(cx);
         }
     }
 
@@ -2472,8 +2502,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
             tray::hide(hwnd);
             let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
         } else {
-            tray::remove();
-            cx.quit();
+            settings_window::quit(cx, |_| true);
         }
         false
     });
@@ -2482,8 +2511,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     tray::TrayEvent::Quit => {
-                        tray::remove();
-                        cx.update(|_, cx| cx.quit()).ok();
+                        cx.update(|_, cx| settings_window::quit(cx, |_| true)).ok();
                     }
                     // A notification balloon was clicked: show its request, or its thread.
                     tray::TrayEvent::Open(id, ask) => {
@@ -2594,11 +2622,8 @@ fn main() {
                                 Err(_) => break,
                             }
                         }
-                        let applied = weak.update_in(cx, |app, window, cx| {
-                            for (env, ev) in batch {
-                                app.apply(env, ev, window, cx);
-                            }
-                        });
+                        let applied =
+                            weak.update_in(cx, |app, window, cx| app.hear(batch, window, cx));
                         if applied.is_err() {
                             break;
                         }

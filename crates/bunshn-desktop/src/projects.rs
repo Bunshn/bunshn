@@ -92,6 +92,13 @@ impl BunshnApp {
         (text != st.shown && text != p.steering).then(|| (p.id.clone(), text))
     }
 
+    /// The steering that was typed and is not saved, and its computer.
+    pub(crate) fn unsaved_steering(&self, cx: &App) -> Option<(crate::env::EnvId, Request)> {
+        let (project_id, text) = self.steering_edit(cx)?;
+        let env = self.project_env.get(&project_id)?.clone();
+        Some((env, Request::SetProjectSteering { project_id, text }))
+    }
+
     fn save_steering(&mut self, cx: &mut Context<Self>) {
         if let Some((project_id, text)) = self.steering_edit(cx) {
             self.fire(Request::SetProjectSteering { project_id, text }, cx);

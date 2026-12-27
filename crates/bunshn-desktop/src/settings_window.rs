@@ -4,6 +4,7 @@
 use gpui_kit::*;
 
 use crate::keymap;
+use crate::net::NetEvent;
 use crate::prefs::Page;
 use crate::windows::{self, MAIN};
 use crate::{BunshnApp, chrome, theme};
@@ -15,7 +16,61 @@ const FIRST: Size<Pixels> = size(px(860.), px(680.));
 
 struct SettingsWindow {
     app: Entity<BunshnApp>,
+    pages: Entity<Pages>,
     focus: FocusHandle,
+}
+
+/// What costs the most to draw, so it is kept until something in it changes.
+struct Pages {
+    app: Entity<BunshnApp>,
+}
+
+impl Pages {
+    fn new(app: Entity<BunshnApp>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&app, |_, app, cx| {
+            if !app.read(cx).only_chat {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { app }
+    }
+}
+
+impl Render for Pages {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        tests::DRAWN.set(tests::DRAWN.get() + 1);
+        self.app
+            .update(cx, |app, cx| app.render_settings(window, cx))
+    }
+}
+
+/// Whether this is about the chat alone: Settings shows nothing of it.
+pub fn only_chat(ev: &NetEvent) -> bool {
+    use bunshn_protocol::{EphemeralEvent as Now, Event};
+    match ev {
+        NetEvent::Ephemeral(ev) => matches!(
+            ev,
+            Now::TextDelta { .. }
+                | Now::ReasoningDelta { .. }
+                | Now::TerminalOutput { .. }
+                | Now::RunOutput { .. }
+        ),
+        NetEvent::Event(ev) => matches!(
+            ev,
+            Event::MessageAppended { .. }
+                | Event::TurnStarted { .. }
+                | Event::TurnCompleted { .. }
+                | Event::TurnCheckpointed { .. }
+                | Event::ToolCallStarted { .. }
+                | Event::ToolCallFinished { .. }
+                | Event::PlanUpdated { .. }
+                | Event::GitStatusChanged { .. }
+                | Event::QueueChanged { .. }
+        ),
+        _ => false,
+    }
 }
 
 impl Render for SettingsWindow {
@@ -25,6 +80,8 @@ impl Render for SettingsWindow {
             let focus = self.focus.clone();
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
+        let all = StyleRefinement::default().size_full();
+        let pages = self.pages.clone().cached(all);
         let root = self.app.update(cx, |app, cx| {
             let pal = theme::palette(cx);
             let root = div()
@@ -34,7 +91,7 @@ impl Render for SettingsWindow {
                 .bg(pal.background)
                 .text_color(pal.foreground)
                 .text_size(px(app.settings.ui_font_size))
-                .child(app.render_settings(window, cx))
+                .child(pages)
                 .children(chrome::caption_buttons(&pal, window));
             keymap::handlers(root, cx)
         });
@@ -44,6 +101,40 @@ impl Render for SettingsWindow {
             }
         })
     }
+}
+
+/// The one way to quit. Settings is asked first, as when it closes: a half-written note keeps it
+/// open, and Bunshn with it. `last` is done just before the end, and can stop it too.
+pub fn quit(cx: &mut App, last: impl FnOnce(&mut App) -> bool + 'static) {
+    // Whoever asks may be at work with the app or a window.
+    cx.defer(move |cx| {
+        if let Some(settings) = windows::find(SETTINGS, cx) {
+            let may = settings.update(cx, |_, window, cx| windows::may_close(window, cx));
+            if !may.unwrap_or(true) {
+                show_main(cx);
+                return windows::raise(settings, cx);
+            }
+        }
+        if last(cx) {
+            #[cfg(windows)]
+            crate::tray::remove();
+            cx.quit();
+        }
+    });
+}
+
+/// Settings is hidden with the main window.
+fn show_main(cx: &mut App) {
+    #[cfg(windows)]
+    crate::tray::show_if_hidden();
+    #[cfg(target_os = "macos")]
+    cx.activate(true);
+    #[cfg(target_os = "linux")]
+    if let Some(main) = windows::find(MAIN, cx) {
+        let _ = main.update(cx, |_, window, cx| crate::linux::show_window(window, cx));
+    }
+    #[cfg(windows)]
+    let _ = cx;
 }
 
 /// Open it, or raise the one there is.
@@ -61,6 +152,8 @@ fn open(app: &Entity<BunshnApp>, cx: &mut App) -> anyhow::Result<AnyWindowHandle
     windows::open(SETTINGS, Some(FIRST), options, cx, |window, cx| {
         #[cfg(windows)]
         above_main(window, cx);
+        #[cfg(target_os = "macos")]
+        crate::mac::panels_stay();
         app.update(cx, |app, cx| app.new_fields(window, cx));
         let leaves = app.downgrade();
         windows::on_close(window, cx, move |window, cx| {
@@ -72,6 +165,7 @@ fn open(app: &Entity<BunshnApp>, cx: &mut App) -> anyhow::Result<AnyWindowHandle
             window.focus(&focus, cx);
             SettingsWindow {
                 app: app.clone(),
+                pages: cx.new(|cx| Pages::new(app.clone(), cx)),
                 focus,
             }
         })
@@ -88,6 +182,14 @@ fn above_main(window: &Window, cx: &mut App) {
 }
 
 impl BunshnApp {
+    /// What this update tells the windows is about the chat alone.
+    pub(crate) fn is_only_chat(&mut self, cx: &mut Context<Self>) {
+        self.only_chat = true;
+        // The windows are told as the update ends, and this comes after that.
+        let app = cx.entity();
+        cx.defer(move |cx| app.update(cx, |app, _| app.only_chat = false));
+    }
+
     /// Settings in front, on this page; then `run` in its window.
     pub(crate) fn with_settings(
         &mut self,
@@ -154,13 +256,87 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, time::Duration};
+
+    use bunshn_protocol::{EphemeralEvent, Event, ThreadId};
     use gpui_kit::{AnyWindowHandle, TestAppContext, VisualTestContext};
 
     use crate::keymap::{Cmd, here};
+    use crate::net::NetEvent;
     use crate::prefs::Page;
     use crate::settings_window::SETTINGS;
     use crate::windows::{self, MAIN};
     use crate::{View, drawn};
+
+    thread_local! {
+        /// How often the pages were built.
+        pub static DRAWN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_at_work_does_not_redraw_settings(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let id = ThreadId("t1".into());
+        let env = app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env.clone(), drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.selected = Some(id.clone());
+            app.loading = false;
+            app.open_settings(Page::General, cx);
+            env
+        });
+        let window = opened(cx);
+        let hear = |events: Vec<NetEvent>, cx: &mut VisualTestContext| {
+            let was = DRAWN.get();
+            let batch = events.into_iter().map(|ev| (env.clone(), ev)).collect();
+            app.update_in(cx, |app, window, cx| app.hear(batch, window, cx));
+            cx.run_until_parked();
+            DRAWN.get() - was
+        };
+        let text = || {
+            NetEvent::Ephemeral(EphemeralEvent::TextDelta {
+                thread_id: id.clone(),
+                message_id: "m".into(),
+                text: "word ".into(),
+            })
+        };
+        let streamed: usize = (0..100).map(|_| hear(vec![text()], cx)).sum();
+        let was = DRAWN.get();
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        let clock = DRAWN.get() - was;
+        println!("redraws: {streamed} for 100 pieces of text, {clock} in 30 s of work");
+        assert_eq!((streamed, clock), (0, 0));
+
+        // What it does show is drawn, also when it comes with text.
+        let on = NetEvent::Event(Event::AutoResumeChanged { on: true });
+        assert!(hear(vec![text(), on, text()], cx) > 0);
+        let was = DRAWN.get();
+        let mut there = VisualTestContext::from_window(window, cx);
+        app.update_in(&mut there, |app, window, cx| {
+            let field = app.prefs.own_editor.clone();
+            field.update(cx, |i, cx| i.set_value("typed", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(DRAWN.get() > was, "what is typed");
+
+        app.update(cx, |app, _| {
+            app.threads[0].status = bunshn_protocol::ThreadStatus::Idle
+        });
+        cx.run_until_parked();
+        // The field comes to rest first.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let was = DRAWN.get();
+        for _ in 0..60 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(DRAWN.get(), was, "idle");
+    }
 
     fn settings(cx: &mut VisualTestContext) -> Option<AnyWindowHandle> {
         cx.run_until_parked();
