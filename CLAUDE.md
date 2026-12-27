@@ -32,10 +32,10 @@ Security
 
 1. **Idea:** one sentence says what a user will notice.
 2. **Design:** mockups shown, the user said yes. Small fixes skip this.
-3. **Build:** failing test first, or proof (below). Clippy and the change's own tests pass. Report written.
+3. **Build:** failing test first, or proof (below). Clippy and the tests of the crates you touched pass. Report written.
 4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
 5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, tests of the touched crates.
-6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally.
+6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally. macOS tests run separately and block nothing.
 7. **Try it:** the user tries the test build. A fault goes back to Build.
 
 Test first or proof (a change with both parts needs both)
@@ -43,9 +43,10 @@ Test first or proof (a change with both parts needs both)
 - **Proof** where you have to see it: screens, animation, install, update, release, speed. Give a screenshot, recording, command output or log. "It works" is not proof.
 
 Branches
-- Three kinds, no staging branch: `main` (stable, only on the user's word), `dev` (test line), `feat/…` or `fix/…` (one per change, each in its own worktree; remove both once released).
-- Only the integrator merges and pushes to `dev`. A red pull request is not merged.
-- Push reviewed work when it is done; it never waits more than 3 hours. Never push while a release run is in progress: wait for it to end.
+- Three kinds, no staging branch: `main` (stable, only on the user's word), `dev` (test line), `feat/…` or `fix/…` (one per change, each in its own worktree; remove both after release, with the user's yes). The one exception is `set/<date>`, below.
+- Integrator: the one thread the user or orchestrator names as such. Only it merges and pushes to `dev`; if that isn't you, never push to `dev`. `main` changes only when the user asks for a release ("Branches and releases"). Outside contributors: open a pull request to `dev`; skip the report.
+- A red pull request is not merged.
+- Push reviewed work when it is done; it never waits more than 3 hours, except for a running release: never push during one, wait for it to end.
 - A set that touches protocol, installer, updater or release workflows first goes through a pull request to `dev`, from a short-lived `set/<date>` branch.
 
 Builder's report: a file in the reports folder the orchestrator names in the brief. A message only points to it.
@@ -130,7 +131,7 @@ Commit types publish software (`docs/RELEASING.md`), so choose them by what a us
 - Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
 - A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
 - Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
-- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published, on `dev` too. There, only downloaded dependency sources may be cached.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published. Never a build cache in a `main` release. A `dev` release job may cache only Cargo's downloaded `.crate` files and git sources; never `target/`, `~/.cargo/bin`, sccache or other build output.
 
 ## Where to look
 
