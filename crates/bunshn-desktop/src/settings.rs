@@ -6,9 +6,12 @@ use std::{
     path::PathBuf,
 };
 
+use bunshn_client::turn::Detail;
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::ProjectId;
 use serde::{Deserialize, Serialize};
+
+use crate::place::Places;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -247,18 +250,16 @@ impl ChatWidth {
     }
 }
 
-/// How much of an agent's work the chat shows. The aliases load what earlier versions saved.
+/// How much of a turn is open by itself, as it is saved ([`Detail`] says what each means). The
+/// aliases load what earlier versions saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatDetail {
-    /// Complete: every turn open and every step listed.
-    #[default]
     #[serde(alias = "full", alias = "little")]
     ShowAll,
-    /// Each run of steps is one line, with the failed ones named under it.
+    #[default]
     #[serde(alias = "hidesuccessful", alias = "failed")]
     Summarised,
-    /// Only the reply that ends a turn.
     #[serde(alias = "hideall")]
     Minimal,
 }
@@ -266,19 +267,18 @@ pub enum ChatDetail {
 impl ChatDetail {
     pub const ALL: [ChatDetail; 3] = [Self::ShowAll, Self::Summarised, Self::Minimal];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ShowAll => "Show all",
-            Self::Summarised => "Summarised",
-            Self::Minimal => "Minimal",
-        }
+    /// For a file that does not say: when it was written the chat showed everything.
+    fn unsaid() -> Self {
+        Self::ShowAll
     }
+}
 
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::ShowAll => "Every step, unfolded",
-            Self::Summarised => "Steps folded into one line, failed ones named",
-            Self::Minimal => "Only the final reply, and what needs you",
+impl From<ChatDetail> for Detail {
+    fn from(d: ChatDetail) -> Self {
+        match d {
+            ChatDetail::ShowAll => Self::ShowAll,
+            ChatDetail::Summarised => Self::Summarised,
+            ChatDetail::Minimal => Self::Minimal,
         }
     }
 }
@@ -414,7 +414,9 @@ pub struct Settings {
     pub group: Group,
     /// Show the pinned global Orchestrator thread (opt-in; needs server support).
     pub global_thread: bool,
-    pub details_open: bool,
+    /// The tool panel: what is open, and where.
+    #[serde(flatten)]
+    pub places: Places,
     pub sidebar_open: bool,
     /// Base UI font size in px.
     pub ui_font_size: f32,
@@ -453,9 +455,6 @@ pub struct Settings {
     pub code_font: String,
     /// Syntax theme name from `theme::SYNTAX_THEMES`; empty matches the palette.
     pub syntax_theme: String,
-    pub panel_tab: PanelTab,
-    /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
-    pub panel_tabs: Vec<PanelTab>,
     /// Tool panel width in px (the user drags it).
     pub panel_width: f32,
     /// Tool panel fills the window up to the sidebar.
@@ -463,6 +462,7 @@ pub struct Settings {
     pub dictation: DictationSettings,
     pub aloud: AloudSettings,
     pub chat_width: ChatWidth,
+    #[serde(default = "ChatDetail::unsaid")]
     pub chat_detail: ChatDetail,
     /// The window's close button hides it to the tray (or minimises it, on a Linux without one)
     /// rather than quitting.
@@ -530,7 +530,7 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             group: Group::default(),
             global_thread: false,
-            details_open: false,
+            places: Places::default(),
             sidebar_open: true,
             ui_font_size: 14.,
             reduce_motion: false,
@@ -554,8 +554,6 @@ impl Default for Settings {
             palette: PaletteChoice::default(),
             code_font: String::new(),
             syntax_theme: String::new(),
-            panel_tab: PanelTab::default(),
-            panel_tabs: vec![PanelTab::Context],
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
@@ -659,19 +657,7 @@ impl Settings {
         if let Some(old) = s.notifications.take() {
             s.notify = crate::notify::Notify::from_old(old);
         }
-        // These show something of this session; the selected tab is always in the strip.
-        let gone = |t: PanelTab| {
-            use PanelTab::{Handoff, Log, Preview, Thread};
-            matches!(t, Preview | Thread | Handoff | Log)
-        };
-        s.panel_tabs.retain(|&t| !gone(t));
-        s.panel_tabs.dedup();
-        if gone(s.panel_tab) {
-            s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
-        }
-        if !s.panel_tabs.contains(&s.panel_tab) {
-            s.panel_tabs.push(s.panel_tab);
-        }
+        s.places.restore();
         s
     }
 
@@ -715,6 +701,35 @@ mod tests {
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn only_a_new_install_starts_with_summarised() {
+        let dir = std::env::temp_dir().join(format!("bunshn-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load(&dir).chat_detail, ChatDetail::Summarised);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |file: &str| {
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            Settings::load(&dir).chat_detail
+        };
+        let saved = [
+            ("showall", ChatDetail::ShowAll),
+            ("full", ChatDetail::ShowAll),
+            ("little", ChatDetail::ShowAll),
+            ("summarised", ChatDetail::Summarised),
+            ("hidesuccessful", ChatDetail::Summarised),
+            ("failed", ChatDetail::Summarised),
+            ("minimal", ChatDetail::Minimal),
+            ("hideall", ChatDetail::Minimal),
+        ];
+        for (name, detail) in saved {
+            let file = format!(r#"{{"version":1,"chat_detail":"{name}"}}"#);
+            assert_eq!(load(&file), detail, "{name}");
+        }
+        // One from before there was a choice.
+        assert_eq!(load(r#"{"version":1}"#), ChatDetail::ShowAll);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[core::prelude::v1::test]

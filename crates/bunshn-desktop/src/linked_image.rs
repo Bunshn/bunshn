@@ -25,7 +25,9 @@ use url::Url;
 
 use bunshn_update::system_program;
 
-use crate::{BunshnApp, panel::toolbar, settings::PanelTab, sidebar::icon, theme};
+use crate::{
+    BunshnApp, image_view::ImageView, panel::toolbar, settings::PanelTab, sidebar::icon, theme,
+};
 
 const CACHE_SIZE: usize = 18;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -501,6 +503,23 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// An empty picture of this size, as if loaded.
+    #[cfg(test)]
+    pub(crate) fn put(&mut self, source: Source, w: u32, h: u32) {
+        let pixels = image::RgbaImage::new(w, h);
+        let image = Arc::new(LinkedImage {
+            name: "a.png".into(),
+            bytes: Vec::new(),
+            rendered: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        });
+        let state = State::Ready {
+            image,
+            loaded_at: Instant::now(),
+            refresh: None,
+        };
+        self.entries.push_back((source, state));
+    }
+
     pub(crate) fn pin(&mut self, source: Option<Source>) {
         self.pinned = source;
     }
@@ -795,12 +814,12 @@ impl BunshnApp {
             .font_family(SharedString::from(font.to_owned()))
     }
 
-    /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `folder` is that
-    /// of the file it shows, if it is one: its links start there.
+    /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `page` is the tool
+    /// that shows it and the folder of its file, if it is one: its links start there.
     pub(crate) fn linked(
         &self,
         view: TextView,
-        folder: Option<&str>,
+        page: Option<(PanelTab, &str)>,
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> TextView {
@@ -813,8 +832,8 @@ impl BunshnApp {
         let inline_root = root.clone();
         let cache = self.linked_images.clone();
         let inline_cache = cache.clone();
-        let folder: Option<Arc<str>> = folder.map(Into::into);
-        let in_file = folder.is_some();
+        let tool = page.map(|(tool, _)| tool);
+        let folder: Option<Arc<str>> = page.map(|(_, folder)| folder.into());
         let resolve = move |link: &str| match &folder {
             Some(folder) => from_root(link, folder),
             None => link.to_owned(),
@@ -873,8 +892,8 @@ impl BunshnApp {
                     .or_else(|| folder_file(url, &click_folders))
                 {
                     let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
-                } else if let Some(name) = url.strip_prefix('#').filter(|_| in_file) {
-                    let _ = app.update(cx, |app, cx| match app.settings.panel_tab {
+                } else if let Some((name, tool)) = url.strip_prefix('#').zip(tool) {
+                    let _ = app.update(cx, |app, cx| match tool {
                         PanelTab::Scratch => app.scratch_heading(name, cx),
                         _ => app.files_heading(name, cx),
                     });
@@ -903,10 +922,11 @@ impl BunshnApp {
 
     pub(crate) fn render_image_preview(
         &self,
-        source: &Source,
+        view: &Entity<ImageView>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = theme::palette(cx);
+        let source = view.read(cx).source();
         let state = self.linked_images.read(cx).state(source);
         let Some(State::Ready { image, .. }) = state else {
             let body = div()
@@ -934,7 +954,6 @@ impl BunshnApp {
             .into_any_element();
         };
 
-        let rendered = image.rendered.clone();
         div()
             .flex()
             .flex_col()
@@ -952,13 +971,7 @@ impl BunshnApp {
                     )
                     .children(image_actions(image, cx)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .child(contained_image(rendered)),
-            )
+            .child(div().flex_1().min_h_0().p_3().child(view.clone()))
             .into_any_element()
     }
 }

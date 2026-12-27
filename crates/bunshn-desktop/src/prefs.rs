@@ -1,6 +1,7 @@
 //! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
+use bunshn_client::turn::Detail;
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
@@ -1337,9 +1338,9 @@ impl BunshnApp {
     fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let details = self.switch(
             "set-details",
-            self.settings.details_open,
+            self.settings.places.dock_open(),
             cx,
-            |a, v, _, _| a.settings.details_open = v,
+            |a, v, _, _| a.settings.places.show_dock(v),
         );
         let sidebar = self.switch(
             "set-sidebar",
@@ -1678,7 +1679,10 @@ impl BunshnApp {
                 cx.notify();
             }));
         let chat_detail = RadioGroup::horizontal("chat-detail")
-            .children(ChatDetail::ALL.map(|d| Radio::new(d.label()).label(d.label())))
+            .children(ChatDetail::ALL.map(|d| {
+                let label = Detail::from(d).label();
+                Radio::new(label).label(label)
+            }))
             .selected_index(
                 ChatDetail::ALL
                     .iter()
@@ -1833,7 +1837,7 @@ impl BunshnApp {
                     row(
                         pal,
                         "Agent's work",
-                        Some(self.settings.chat_detail.describe()),
+                        Some(Detail::from(self.settings.chat_detail).about()),
                         chat_detail,
                     ),
                     row(

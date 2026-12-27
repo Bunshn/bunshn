@@ -603,9 +603,7 @@ impl BunshnApp {
     /// Every second: save what the user left in a way that no editor told of, and keep what is
     /// not saved on this computer's disk.
     pub(crate) fn tend_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on = self.view == crate::View::Chat
-            && self.settings.details_open
-            && self.settings.panel_tab == PanelTab::Files;
+        let on = self.in_sight(PanelTab::Files);
         let here = self.shown_file().filter(|_| on);
         let mut left = Vec::new();
         for (key, o) in &self.edits.all {
