@@ -25,6 +25,18 @@ pub struct Day {
     of: Vec<Of>,
 }
 
+impl Day {
+    /// Nothing of a computer is counted any more, nor what it still answers.
+    pub fn forget(&mut self, computer: &str) {
+        self.of.retain(|o| o.computer != computer);
+    }
+
+    #[cfg(test)]
+    pub fn computers(&self) -> Vec<String> {
+        self.of.iter().map(|o| o.computer.clone()).collect()
+    }
+}
+
 /// What came of one computer.
 struct Of {
     computer: String,

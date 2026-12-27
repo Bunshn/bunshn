@@ -60,16 +60,18 @@ import uniffi.bunshn_mobile_core.DayLine
 fun TodayScreen(app: App, version: Int, onClose: () -> Unit) {
     val core = app.core
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // A wait that goes on grows without news from the computer.
-    val minute by produceState(0) {
-        while (true) {
-            delay(60_000)
-            value += 1
+    val life = LocalLifecycleOwner.current
+    // A wait that goes on grows without news from the computer. Not in a pocket.
+    val minute by produceState(0, life) {
+        life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value += 1
+                delay(60_000)
+            }
         }
     }
     val today = remember(version, minute) { core.today() }
     val several = remember(version) { core.computers().size > 1 }
-    val life = LocalLifecycleOwner.current
     var asked by remember { mutableStateOf(false) }
     LaunchedEffect(today.now) {
         // Turns that begin and end one after the other ask once.

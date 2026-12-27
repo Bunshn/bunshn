@@ -135,6 +135,29 @@ fn all_computers_are_counted_together_and_one_that_is_away_is_not() {
 }
 
 #[test]
+fn a_computer_that_is_unpaired_or_refuses_the_phone_is_not_counted() {
+    let (phone, [_, b]) = two();
+    let other = beside(&phone, &b, listed(vec![is("x", ThreadStatus::Idle)]));
+    let core = &phone.core;
+    std::thread::scope(|s| {
+        let ask = s.spawn(|| smol::block_on(core.ask_today()));
+        let (id, _) = asked(&other);
+        hear_beside(&phone, &b, answer(vec![did("x", &[2.0], &[])])(id));
+        let (id, _) = asked(&phone.requests);
+        phone.hear(answer(vec![did("a", &[1.0], &[])])(id));
+        ask.join().unwrap();
+    });
+    assert_eq!(core.today().spent, "$3.00");
+    for _ in 0..2 {
+        phone.hear(NetMsg::Offline(Link::Unknown));
+    }
+    let left = || lock(&core.inner).day.computers();
+    assert_eq!(left(), std::slice::from_ref(&b));
+    core.forget(b);
+    assert!(left().is_empty());
+}
+
+#[test]
 fn the_largest_are_named_and_the_others_are_one_line() {
     let ids = ["a", "b", "c", "d", "e"];
     let phone = Phone::new(vec![]);
