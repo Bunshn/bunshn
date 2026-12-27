@@ -11781,10 +11781,30 @@ async fn a_file_is_saved_only_on_what_the_user_saw() {
         panic!("expected projects")
     };
     let folder = projects[0].folders[0].replace('\\', "/");
+    // A thread in a worktree shares them, so its clients and its agent hear of it too.
+    let away = rig.new_thread("away").await;
+    let (tree, _) = rig.worktree(&away, None).await;
+    turn_in(&mut rig, &away, &tree, "[text]").await;
+    (rig.thread, rig.dir) = (me.clone(), dir.clone());
     let b = format!("{folder}/b.txt");
     let seen = version_there(&mut rig, &b).await;
     let saved = written(&mut rig, &b, Some(&seen), "c\n").await;
     assert!(matches!(saved, Written::Saved { .. }));
+    terminal_until(
+        &mut other.rx,
+        0,
+        &mut Vec::new(),
+        |e, _| matches!(e, EphemeralEvent::FileChanged { thread_id, path, .. } if *thread_id == away && *path == b),
+    )
+    .await;
+    turn_in(&mut rig, &away, &tree, "next [text]").await;
+    let log = rig.fake_log();
+    assert!(
+        log.contains(&format!("the user edited the file `{b}`")),
+        "{log}"
+    );
+    assert!(!log.contains("`a.txt`"), "{log}");
+    (rig.thread, rig.dir) = (me.clone(), dir.clone());
     assert_eq!(std::fs::read(more.join("b.txt")).unwrap(), b"c\n");
     for path in [
         format!("{folder}/../x"),

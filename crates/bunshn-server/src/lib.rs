@@ -1920,8 +1920,9 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
-/// Requests that decide which commands of a repository may run. A paired device, be it a phone or
-/// another computer, looks the same to the server; neither may.
+/// Requests that decide which commands of a repository may run: only for `Who::Local`, a client
+/// on this machine or one that came in over SSH, which could run anything here anyway. A paired
+/// device, be it a phone or another computer, may not.
 fn trusts(req: &Request) -> bool {
     matches!(
         req,
