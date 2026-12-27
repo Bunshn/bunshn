@@ -247,6 +247,11 @@ impl Live {
         if crate::log::of(e).is_some_and(|id| self.asked.iter().any(|(a, _)| a == id)) {
             return;
         }
+        if let Some(id) = crate::log::of(e) {
+            // The app may have slept since: what comes this late is no report on it.
+            let now = now_ms();
+            self.mine.retain(|m| m.thread != *id || !m.late(now));
+        }
         match e {
             Event::MessageAppended {
                 thread_id,
@@ -388,7 +393,7 @@ impl Live {
                 m.rests = 0;
                 return true;
             }
-            let late = m.rests > 0 && now - m.rests > REPORT;
+            let late = m.late(now);
             m.rests = match m.goes(state, &works) {
                 true => 0,
                 false if m.rests > 0 => m.rests,
@@ -502,7 +507,9 @@ impl Live {
     fn says(&self, m: &Mine, t: &Thread, state: &State, work: &Work, at: workers::At) -> Says {
         let mut out = Says::default();
         // What asks is told first, also from further down.
-        let below = state.line(&t.id).into_iter().next();
+        let its = |id: &ThreadId| work.rows.iter().any(|(_, w)| w.thread() == Some(id));
+        let mut below = state.line(&t.id).into_iter();
+        let below = below.find(|(id, _)| its(id));
         let own = t.status == ThreadStatus::NeedsYou;
         if own || below.is_some() {
             let from = below.filter(|_| !own).map_or(t.id.clone(), |(id, _)| id);
@@ -541,7 +548,17 @@ impl Live {
             ..Now::default()
         };
         let Some(line) = workers::line(&t.id, now, work, at) else {
-            out.text = "Working".to_owned();
+            let kids = Kids::of(&t.id, state);
+            let hidden = |t: &Thread| state.off.contains(&t.project_id);
+            out.text = match kids
+                .limit
+                .map(|s| (workers::limit_name(s), workers::limit_ends(s, at).0))
+            {
+                _ if kids.asks.is_some_and(hidden) => "A sub-thread needs you".to_owned(),
+                Some((name, ends)) if ends.is_empty() => format!("Sub-thread: {name}"),
+                Some((name, ends)) => format!("Sub-thread: {name} · {ends}"),
+                None => "Working".to_owned(),
+            };
             return out;
         };
         out.text = start(&line.words(), TEXT);
@@ -618,7 +635,7 @@ impl Live {
     }
 }
 
-type Works<'a> = HashMap<&'a ThreadId, usize>;
+pub type Works<'a> = HashMap<&'a ThreadId, usize>;
 
 struct Row {
     before: String,
@@ -637,22 +654,60 @@ struct Says {
     since: Option<i64>,
 }
 
+/// What the sub-threads below a thread wait for, at any depth. Forks and side chats are none.
+#[derive(Default)]
+struct Kids<'a> {
+    /// One that waits for the user, also where the project does not show that above.
+    asks: Option<&'a Thread>,
+    /// A limit after which one goes on by itself.
+    limit: Option<&'a LimitStop>,
+}
+
+impl<'a> Kids<'a> {
+    fn of(top: &ThreadId, state: &'a State) -> Self {
+        let mut out = Self::default();
+        // Most of the time there is none.
+        let waits = |t: &Thread| t.status == ThreadStatus::NeedsYou;
+        if state.limits.is_empty() && !state.threads.iter().any(waits) {
+            return out;
+        }
+        let Some(top) = state.thread(top) else {
+            return out;
+        };
+        for (t, _) in workers::under(top, &state.threads) {
+            out.asks = out.asks.or(Some(t).filter(|t| waits(t)));
+            let limit = state.limits.get(&t.id).filter(|s| resumes(s));
+            out.limit = out.limit.or(limit);
+        }
+        out
+    }
+}
+
 impl Mine {
+    /// Nothing of it has worked for so long that a report would have come.
+    fn late(&self, now: i64) -> bool {
+        self.rests > 0 && now - self.rests > REPORT
+    }
+
     /// Its own turn is over, but what was written here has not come to its end.
     fn goes(&self, state: &State, works: &Works) -> bool {
-        works.contains_key(&self.thread)
-            || state.below(&self.thread).1 > 0
-            || state.limits.get(&self.thread).is_some_and(resumes)
+        if works.contains_key(&self.thread) || state.limits.get(&self.thread).is_some_and(resumes) {
+            return true;
+        }
+        let kids = Kids::of(&self.thread, state);
+        kids.asks.is_some() || kids.limit.is_some()
     }
 
     /// `Some(true)`: it works. `Some(false)`: it only waits for the user.
     fn stands(&self, state: &State, works: &Works) -> Option<bool> {
         let own = state.thread(&self.thread).map(|t| t.status);
         let own = own.filter(|_| !self.over);
+        let kids = Kids::of(&self.thread, state);
         let runs = own == Some(ThreadStatus::Working)
             || works.contains_key(&self.thread)
+            || kids.limit.is_some()
             || state.limits.get(&self.thread).is_some_and(resumes);
-        let asks = own == Some(ThreadStatus::NeedsYou) || state.below(&self.thread).1 > 0;
+        let asks = own == Some(ThreadStatus::NeedsYou) || kids.asks.is_some();
         (runs || asks).then_some(runs && own != Some(ThreadStatus::NeedsYou))
     }
 }
@@ -677,7 +732,7 @@ fn count(work: &Work, kinds: &[Kind]) -> String {
 
 /// Whether the widget counts a thread: as `counts` does, and also one that only waits for its
 /// sub-threads or a limit.
-fn shows(t: &Thread, state: &State, works: &Works) -> bool {
+pub fn shows(t: &Thread, state: &State, works: &Works) -> bool {
     let limit = || state.limits.get(&t.id).is_some_and(resumes);
     let waits = t.parent_id.is_none() && t.status == ThreadStatus::Idle;
     counts(t) || waits && (works.contains_key(&t.id) || limit())
@@ -685,7 +740,7 @@ fn shows(t: &Thread, state: &State, works: &Works) -> bool {
 
 /// Whether a thread is one of those that work or wait for the user. A sub-thread that works belongs
 /// to the work of another.
-pub fn counts(t: &Thread) -> bool {
+fn counts(t: &Thread) -> bool {
     match t.status {
         _ if t.origin == Some(ThreadOrigin::Side) => false,
         ThreadStatus::NeedsYou => true,
@@ -712,9 +767,14 @@ impl Inner {
     pub(crate) fn new_glance(&mut self, phone: &dyn Fn(i64) -> i32) -> bool {
         let mut all = std::mem::take(&mut self.live);
         for (id, live) in &mut all {
-            if let Some(state) = self.state_of(id) {
-                live.settle(state, now_ms());
+            let Some(state) = self.state_of(id) else {
+                continue;
+            };
+            if state.conn == Link::Unknown {
+                // Nothing is heard of them any more.
+                live.mine.clear();
             }
+            live.settle(state, now_ms());
         }
         self.live = all;
         let now = self.glance(phone);
@@ -736,6 +796,9 @@ impl Inner {
         let mut lead: Option<(i64, bool, Progress)> = None;
         for (id, live) in its.iter().copied().filter(|(_, l)| !l.mine.is_empty()) {
             let state = self.state_of(id);
+            if state.is_some_and(|s| s.conn == Link::Unknown) {
+                continue;
+            }
             let works = state.map_or_else(Works::new, |s| workers::works_below(&s.threads));
             let mut kids = HashSet::new();
             for m in &live.mine {

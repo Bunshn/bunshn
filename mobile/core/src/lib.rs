@@ -3357,6 +3357,121 @@ mod tests {
         assert_eq!(says(), None);
     }
 
+    /// Written to from here, and its turn is over.
+    fn rests() -> Phone {
+        let phone = Phone::new(vec![]);
+        phone.begins("a", "one");
+        phone.hear(ended("a"));
+        phone.hear(turns("a", ThreadStatus::Idle));
+        phone
+    }
+
+    impl Phone {
+        fn lead(&self) -> Option<String> {
+            self.core.glance().lead.map(|l| l.text)
+        }
+
+        fn later(&self) {
+            lock(&self.core.inner).live().later(120_000);
+        }
+    }
+
+    #[test]
+    fn live_progress_ends_when_the_computer_turns_the_phone_away() {
+        let phone = Phone::new(vec![]);
+        phone.begins("a", "one");
+        phone.hear(gone());
+        assert!(phone.lead().is_some(), "only away");
+        phone.hear(NetMsg::Offline(Link::Unknown));
+        let now = phone.core.glance();
+        assert_eq!((now.lead, now.working, now.below), (None, 0, 0));
+        assert!(now.refused);
+        // It does not come back with the connection.
+        phone.hear(list(&[("a", ThreadStatus::Working)]));
+        assert_eq!(phone.lead(), None);
+    }
+
+    #[test]
+    fn live_progress_does_not_come_back_with_what_begins_much_later() {
+        let timer = "[Bunshn] Continue where you left off.";
+        let begins = NetMsg::Event(Event::TurnStarted {
+            thread_id: tid("a"),
+            turn_id: TurnId("u".into()),
+        });
+        for first in [said("a", timer, None), begins] {
+            let phone = rests();
+            phone.later();
+            phone.hear(first);
+            phone.hear(turns("a", ThreadStatus::Working));
+            assert_eq!(phone.lead(), None);
+        }
+        // At once it is what the user waits for.
+        let phone = rests();
+        phone.hear(said("a", timer, None));
+        phone.hear(turns("a", ThreadStatus::Working));
+        assert_eq!(phone.lead().as_deref(), Some("Working"));
+    }
+
+    #[test]
+    fn live_progress_is_not_held_by_a_fork_or_a_side_chat() {
+        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+            let phone = rests();
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(Thread {
+                status: ThreadStatus::NeedsYou,
+                parent_id: Some(tid("a")),
+                origin: Some(origin),
+                ..thread("x", "p", 6)
+            })));
+            phone.hear(NetMsg::Event(wants_of("x", "1", "make")));
+            assert_eq!(phone.lead(), None, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn live_progress_waits_for_what_a_project_does_not_show_above() {
+        use ThreadStatus::{NeedsYou, Working};
+        let phone = rests();
+        phone.core.show_above("p".into(), false);
+        phone.hear(kid("k", "a", NeedsYou));
+        phone.hear(NetMsg::Event(wants_of("k", "1", "make")));
+        phone.later();
+        phone.hear(plans("b", 1, 2));
+        assert_eq!(phone.lead().as_deref(), Some("A sub-thread needs you"));
+        assert_eq!((phone.glance().3, phone.glance().4), (0, 1));
+        phone.hear(kid("k", "a", Working));
+        assert_eq!(phone.lead().as_deref(), Some("1 sub-thread at work"));
+    }
+
+    #[test]
+    fn live_progress_follows_a_sub_thread_through_its_limit() {
+        use ThreadStatus::{Idle, Working};
+        let phone = rests();
+        phone.hear(kid("k", "a", Working));
+        let limit = |resume_at| {
+            NetMsg::Event(Event::LimitStopChanged {
+                thread_id: tid("k"),
+                stop: Some(bunshn_protocol::LimitStop {
+                    thread_id: tid("k"),
+                    name: "5-hour".into(),
+                    resets_at: Some(0),
+                    resume_at,
+                    held: false,
+                    tries: 0,
+                }),
+            })
+        };
+        phone.hear(limit(Some(0)));
+        phone.hear(kid("k", "a", Idle));
+        phone.later();
+        phone.hear(plans("b", 1, 2));
+        let words = "Sub-thread: 5-hour limit · goes on Thu 02:00";
+        assert_eq!(phone.lead().as_deref(), Some(words));
+        assert_eq!(phone.glance().3, 1);
+        // Until the user has it go on, nothing works.
+        phone.hear(limit(None));
+        assert_eq!(phone.lead(), None);
+    }
+
     /// Only the open thread and its own sub-threads are loaded, and a page comes before its turns.
     #[test]
     fn how_a_sub_thread_ended_is_not_guessed() {

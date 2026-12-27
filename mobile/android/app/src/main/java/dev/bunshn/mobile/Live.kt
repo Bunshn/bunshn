@@ -33,6 +33,9 @@ class Live(private val app: App) {
     /** What it was last about, and since when it says so. */
     private var about: String? = null
     private var hid = false
+
+    /** What a locked phone showed of it. */
+    private var counted = emptyList<Any?>()
     private var at = -PAUSE
 
     init {
@@ -57,6 +60,7 @@ class Live(private val app: App) {
         val glance = app.core.glance()
         about = key(glance)
         hid = hidden()
+        counted = counts(glance)
         at = SystemClock.elapsedRealtime()
         return build(glance, hid)
     }
@@ -66,6 +70,8 @@ class Live(private val app: App) {
         if (!on) return
         val glance = app.core.glance()
         val new = key(glance) != about
+        // Nobody sees more than these numbers now, and each post costs power.
+        if (hid && hidden() && counts(glance) == counted) return
         val wait = at + PAUSE - SystemClock.elapsedRealtime()
         if (!new && hidden() == hid) {
             // Nothing of it is shown otherwise.
@@ -79,6 +85,10 @@ class Live(private val app: App) {
     }
 
     private fun key(glance: Glance) = glance.lead?.let { "${it.computer}/${it.threadId}/${it.of > 0u}" }
+
+    /** All that `numbers` shows, and what a tap opens. */
+    private fun counts(glance: Glance) =
+        glance.lead.let { listOf(it?.computer, it?.threadId, it?.heard, it?.since, glance.working, glance.needsYou, glance.below) }
 
     /** The screen is off or locked. */
     private fun hidden() = !app.getSystemService(PowerManager::class.java).isInteractive ||
