@@ -47,6 +47,16 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <!-- Dictating from the widget. Only this app opens it, and it reads nothing from who does. -->
+        <activity
+            android:name=".QuickActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|uiMode|keyboard|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.bunshn.mobile.quick"
+            android:theme="@style/Theme.Bunshn.Over"
+            android:windowSoftInputMode="adjustResize" />
         <!-- Shows a page an agent wrote. It keeps the page when the phone turns. -->
         <activity
             android:name=".PageActivity"
@@ -69,6 +79,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/camera" />
         </provider>
+        <receiver android:name=".Widget" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget" />
+        </receiver>
         <receiver android:name=".AnswerAlert" android:exported="false" />
         <receiver android:name=".InstallStatus" android:exported="false" />
         <receiver android:name=".Replaced" android:exported="false">

@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -39,6 +40,7 @@ class Dictation(private val app: App) {
     private val clips = mutableStateListOf<Job>()
     private var limit: Job? = null
     private var into: ((String) -> Unit)? = null
+    private var said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null
 
     /** The one that `into` is waiting for. */
     private var aside: Job? = null
@@ -59,9 +61,11 @@ class Dictation(private val app: App) {
     /** What was said is on its way to text. */
     val writing get() = clips.isNotEmpty()
 
-    /** `into` gets the words, if they are not for the message box. */
-    fun start(into: ((String) -> Unit)? = null) {
+    /** `into` gets the words, if they are not for the message box; `said` the recording itself, with
+     * how to tidy it and what `finish` was told. */
+    fun start(said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null, into: ((String) -> Unit)? = null) {
         this.into = into
+        this.said = said
         levels.clear()
         seconds = 0
         listening = recorder.start(app, app.prefs.mic) { level, length ->
@@ -90,11 +94,13 @@ class Dictation(private val app: App) {
             else -> Polish.CLEAN
         }
         val into = into
+        val said = said
         // What was picked before is a part of what is said.
         val key = app.here()?.key
         val copies = app.copying.filterValues { it == key }.keys.toList()
-        val clip = scope.launch {
+        val clip = run {
             try {
+                if (said != null) return@run said(pcm, mode, send)
                 copies.joinAll()
                 if (into == null) app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
                 else into(app.core.writeDown(pcm, mode, app.prefs.polishCustom))
@@ -103,8 +109,15 @@ class Dictation(private val app: App) {
             }
         }
         if (into != null) aside = clip
+    }
+
+    /** Until `work` is done the words are on their way: no other computer can be switched to. */
+    fun run(work: suspend () -> Unit): Job {
+        val clip = scope.launch(start = CoroutineStart.LAZY) { work() }
         clips += clip
         clip.invokeOnCompletion { clips -= clip }
+        clip.start()
+        return clip
     }
 
     /** Throw away what was said and is not written down yet. */
