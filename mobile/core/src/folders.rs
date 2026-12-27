@@ -16,8 +16,8 @@ pub struct Folder {
 /// What a project works in.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct ProjectFolders {
-    /// Its own folder, where agents start.
-    pub own: Folder,
+    /// Its own folder, where agents start. Without one each thread has an empty one.
+    pub own: Option<Folder>,
     /// The others.
     pub more: Vec<Folder>,
 }
@@ -84,7 +84,10 @@ impl State {
             return !self.projects.iter().any(|p| plain(&p.path) == plain(path));
         };
         self.real_project(id).is_some_and(|p| {
-            let mut its = std::iter::once(&p.path).chain(&p.folders);
+            let mut its = p
+                .folder()
+                .into_iter()
+                .chain(p.folders.iter().map(String::as_str));
             !its.any(|f| holds(f, path) || holds(path, f))
         })
     }
@@ -92,8 +95,7 @@ impl State {
     /// Where to look first: beside the project, or beside the one last worked in.
     fn look_from(&self, project: Option<&str>) -> Option<String> {
         let p = self.project_for_new(project)?;
-        p.main_thread()?;
-        Some(format!("{}/..", p.path))
+        Some(format!("{}/..", p.folder()?))
     }
 
     fn look(&self, list: FolderList, project: Option<&str>) -> Look {
@@ -126,7 +128,7 @@ impl Core {
         let me = lock(&self.inner);
         let p = me.state.real_project(&project_id)?;
         Some(ProjectFolders {
-            own: folder(&p.path),
+            own: p.folder().map(folder),
             more: p.folders.iter().map(|f| folder(f)).collect(),
         })
     }
@@ -246,6 +248,11 @@ mod tests {
         assert!(holds("/", "/srv") && holds("/srv", "/srv/a") && !holds("/srv", "/SRV/a"));
         // A new project may lie in another, but not be the same.
         assert!(s.free(r"C:\Work\web", None) && !s.free(r"C:\Work\shop\", None));
+        // One without a folder can get any.
+        let mut bare = state();
+        (bare.projects[0].path, bare.projects[0].folders) = (String::new(), Vec::new());
+        assert!(bare.free("/srv", Some("p")) && bare.free(r"D:\web", Some("p")));
+        assert_eq!(bare.look_from(None), None);
         // "No project" has no folders.
         assert!(!s.free(r"D:\web", Some("n")));
         assert_eq!(s.look_from(Some("n")), None);

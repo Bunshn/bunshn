@@ -398,13 +398,7 @@ impl BunshnApp {
         // The widths above are generous; without this the name would go while there is room for it.
         let show_name = show_bar && used + bar_w + name_w <= card + 40.;
         let new_worktree = self.new_worktree();
-        let ws_label = if new_worktree {
-            crate::git::NEW_WORKTREE
-        } else if view.worktree {
-            crate::git::WORKTREE
-        } else {
-            crate::git::LOCAL
-        };
+        let ws_label = self.ws_label();
         let can_ws = self.can_new_worktree();
         let thread = self.selected_thread();
         let branch = match (&self.draft, thread) {
@@ -527,6 +521,8 @@ impl BunshnApp {
             .child(ghost(
                 if view.worktree || new_worktree {
                     "folder-git-2"
+                } else if ws_label == crate::picker::NO_FOLDER {
+                    "folder"
                 } else {
                     "laptop"
                 },

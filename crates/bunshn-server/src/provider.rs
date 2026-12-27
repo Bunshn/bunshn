@@ -13,6 +13,12 @@ use crate::{
     store::{Store, ThreadCtx, lock},
 };
 
+/// What a harness is driven by.
+///
+/// An adapter never shortens the output of a tool (`output_excerpt`) or the line that says what a
+/// tool does (`input_summary`): it reports them whole, and the store cuts them (`Store::shorten`).
+/// The store takes the user's keys out first. In a text that was cut before, half a key could be
+/// left, which nothing would find any more.
 pub trait ProviderAdapter {
     /// Run a turn, starting the provider session for the thread or resuming it from
     /// `ctx.session_id` as needed. The turn is already recorded (`Store::begin_turn`); progress

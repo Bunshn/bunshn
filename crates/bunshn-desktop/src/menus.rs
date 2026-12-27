@@ -47,36 +47,40 @@ pub(crate) fn project_menu(
     cx: &App,
 ) -> PopupMenu {
     let a = app.read(cx);
-    let Some(path) = a.project(id).map(|p| p.path.clone()) else {
+    let Some(path) = a.project(id).map(|p| p.folder().map(str::to_owned)) else {
         return menu;
     };
     let id = || id.clone();
     let (rename, folders, up, down, settings, remove) = (id(), id(), id(), id(), id(), id());
-    menu.item(entry(app, "Rename…", "pencil", move |app, window, cx| {
-        app.open_rename(Renamed::Project(rename.clone()), window, cx)
-    }))
-    .item(entry(
-        app,
-        "Project folders…",
-        "folder-git-2",
-        move |app, window, cx| app.open_project_folders(folders.clone(), window, cx),
-    ))
-    .item(
-        entry(app, "Move up", "arrow-up", move |app, _, cx| {
-            app.move_project(&up, true, cx)
-        })
-        .disabled(a.project_beside(&id(), true).is_none()),
-    )
-    .item(
-        entry(app, "Move down", "arrow-down", move |app, _, cx| {
-            app.move_project(&down, false, cx)
-        })
-        .disabled(a.project_beside(&id(), false).is_none()),
-    )
-    .item(entry(app, "Copy path", "copy", move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-    }))
-    .item(entry(app, "Settings…", "settings", move |app, _, cx| {
+    let menu = menu
+        .item(entry(app, "Rename…", "pencil", move |app, window, cx| {
+            app.open_rename(Renamed::Project(rename.clone()), window, cx)
+        }))
+        .item(entry(
+            app,
+            "Project folders…",
+            "folder-git-2",
+            move |app, window, cx| app.open_project_folders(folders.clone(), window, cx),
+        ))
+        .item(
+            entry(app, "Move up", "arrow-up", move |app, _, cx| {
+                app.move_project(&up, true, cx)
+            })
+            .disabled(a.project_beside(&id(), true).is_none()),
+        )
+        .item(
+            entry(app, "Move down", "arrow-down", move |app, _, cx| {
+                app.move_project(&down, false, cx)
+            })
+            .disabled(a.project_beside(&id(), false).is_none()),
+        );
+    let menu = match path {
+        Some(path) => menu.item(entry(app, "Copy path", "copy", move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+        })),
+        None => menu,
+    };
+    menu.item(entry(app, "Settings…", "settings", move |app, _, cx| {
         app.open_project_settings(settings.clone(), cx)
     }))
     .separator()
