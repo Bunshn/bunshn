@@ -95,6 +95,10 @@ Questions: none (OpenCode has no question request here).
 
 `GET /api/experimental/usage/limits` (2.6.7, tried live): `data: null` when OpenCode is not signed in to its Console, else `budgets: [{limit, spent, coverage: "all" | "models", models, resetsAt}]` in dollars and, with the Go plan, `go: {rolling, weekly, monthly}` with `{percent, limited, resetsAt}` (from the schema, not seen). They count for models of `opencode/` and `opencode-go/` only. A thread's server is asked, else a short-lived one (about 2 s). Recorded in `tests/fixtures/opencode/usage_limits.json`.
 
+## Goals
+
+None in the API description (2.6.7), so Bunshn loops itself (`goalcheck.rs`). Each round is a prompt in the thread's session; at `session.execution.succeeded` the agent's last message is judged by `opencode run --standalone --format json -m <the thread's model>`, in `<data>/polish`, with every permission denied and the question on stdin (about 8 s and 4,500 tokens, most of them OpenCode's own prompt). Its lines: `{"type": "text", "part": {"text"}}` and `{"type": "step_finish", "part": {"cost", "tokens"}}`. The steps of subagents count towards the cap, and at the cap the run is interrupted after the step. On the account tried here every cost was 0, so the tokens counted. A rejected permission ends the run, so it pauses the goal.
+
 ## Known open issues
 
 - Whether the model sees a reject `message` before the run ends was not checked.
