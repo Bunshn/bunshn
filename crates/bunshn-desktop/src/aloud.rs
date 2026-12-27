@@ -646,7 +646,7 @@ impl BunshnApp {
             |_, _, _, _| {},
         )
         .absolute()
-        .size_full()
+        .inset_0()
     }
 
     /// Bring the reply that is read into the list's view if its row is not drawn: only then does
@@ -1222,6 +1222,34 @@ mod tests {
             0,
             "it needs no voice"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_paragraph_that_is_heard_is_brought_into_view(cx: &mut TestAppContext) {
+        let (app, cx, local, _) = rig(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(480.)));
+        let part = |n: usize| format!("Part {n} is about it. ").repeat(12);
+        let long: Vec<String> = (1..=6).map(part).collect();
+        said(&app, cx, &long.join("\n\n"));
+        act(&app, cx, |app, cx| app.read_last(cx));
+        answer(
+            cx,
+            next(&local).unwrap(),
+            Response::Voice(VoiceState::Ready),
+        );
+        let seen = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let view = app.read_with(cx, |app, _| app.tl_list.viewport_bounds());
+            let at = cx.debug_bounds("read-now").expect("it is drawn");
+            assert!(at.top() >= view.top(), "{at:?} in {view:?}");
+            assert!(at.top() < view.bottom(), "{at:?} in {view:?}");
+        };
+        seen(cx);
+        for _ in 0..5 {
+            act(&app, cx, |app, cx| app.read_step(true, cx));
+            seen(cx);
+        }
+        HEARD.with(|h| h.borrow_mut().clear());
     }
 
     #[gpui_kit::test]
