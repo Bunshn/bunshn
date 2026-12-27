@@ -515,3 +515,50 @@ fn looking_in_a_chat_goes_from_match_to_match() {
     core.open("b".into());
     assert_eq!((core.found(), phone.chat().part), (at(0, 0), 0));
 }
+
+#[test]
+fn a_part_shows_the_cards_about_notes_and_what_becomes_of_them() {
+    use bunshn_protocol::{CardState, NOTE, NoteAct, NoteCard, NoteScope};
+    let phone = Phone::new(vec![]);
+    let card = |state| NoteCard {
+        id: 3,
+        note: 7,
+        scope: NoteScope::You,
+        act: NoteAct::Added,
+        state,
+        why: None,
+        title: "Likes tea".into(),
+        text: "Green".into(),
+        files: vec![],
+        version: 1,
+    };
+    phone.core.open_hit("a".into(), Some(500));
+    while let Ok((id, req)) = phone.requests.try_recv() {
+        if let Request::GetTimelineAround { .. } = req {
+            let mut page = part(460, 540);
+            if let Ok(Response::TimelinePage { timeline, .. }) = &mut page {
+                timeline.messages[45].message_id = Some(format!("{NOTE}3"));
+                timeline.messages[45].role = Role::System;
+                timeline.notes = vec![card(CardState::Applied)];
+            }
+            phone.hear(NetMsg::Response(id, page));
+        }
+    }
+    let over = || {
+        let memo = |i| match i {
+            Item::Memo { memo } => Some(memo.over),
+            _ => None,
+        };
+        phone
+            .items()
+            .into_iter()
+            .filter_map(memo)
+            .collect::<Vec<_>>()
+    };
+    assert!(phone.chat().part > 0);
+    assert_eq!(over(), [false]);
+    let thread_id = tid("a");
+    let card = card(CardState::Declined);
+    phone.hear(NetMsg::Event(Event::NoteChanged { thread_id, card }));
+    assert_eq!(over(), [true]);
+}

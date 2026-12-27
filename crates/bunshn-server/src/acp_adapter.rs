@@ -113,6 +113,8 @@ struct Tool {
     started: bool,
     finished: bool,
     name: String,
+    /// What ACP says it does.
+    kind: Option<String>,
     title: String,
     input: Value,
 }
@@ -872,7 +874,14 @@ impl AcpAdapter {
         let thread_id = &s.thread_id;
         let mut st = s.state();
         // Replayed history, and updates of sub-sessions the agent spawned, are not ours.
-        if st.loading || st.session_id.as_deref() != params["sessionId"].as_str() {
+        if st.loading {
+            return;
+        }
+        if st.session_id.as_deref() != params["sessionId"].as_str() {
+            drop(st);
+            if params["update"]["sessionUpdate"] == "tool_call" {
+                lock(&self.0.store).web_below(thread_id);
+            }
             return;
         }
         let u = &params["update"];
@@ -927,6 +936,7 @@ impl AcpAdapter {
                             started: false,
                             finished: false,
                             name: String::new(),
+                            kind: None,
                             title: String::new(),
                             input: Value::Null,
                         },
@@ -1026,6 +1036,7 @@ impl AcpAdapter {
                     started: false,
                     finished: false,
                     name: String::new(),
+                    kind: None,
                     title: String::new(),
                     input: Value::Null,
                 },
@@ -1295,6 +1306,19 @@ fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
     })
 }
 
+/// What to call a tool of this kind and name: by whichever of the two can be the web
+/// (`lookup::is_web`), as either may look like a tool that stays here. Else by its name if that is
+/// `better`, or by its kind.
+fn called(kind: Option<&str>, name: Option<&str>, better: bool) -> Option<String> {
+    use crate::lookup::is_web;
+    // Kinds that say nothing where there is a name: a search in files is a `search` as well.
+    let vague = |k: &&str| name.is_none() || !matches!(*k, "search" | "other" | "use_tool");
+    let kind = kind.filter(vague);
+    let web = name.filter(|n| is_web(n)).or(kind.filter(|k| is_web(k)));
+    let plain = if better { name.or(kind) } else { kind.or(name) };
+    web.or(plain).map(str::to_owned)
+}
+
 /// Fold a `tool_call` / `tool_call_update` (or the tool call inside a permission request) into
 /// the tracked tool.
 fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
@@ -1302,14 +1326,17 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
         return;
     };
     // `name` is OpenCode's own tool name; ACP's `kind` is only the fallback.
-    if let Some(n) = u["name"].as_str().filter(|n| !n.is_empty()) {
-        t.name = n.to_owned();
-    } else if t.name.is_empty()
-        && let Some(k) = u["kind"]
-            .as_str()
-            .or(u["_meta"]["x.ai/tool"]["kind"].as_str())
-    {
-        t.name = k.to_owned();
+    let grok = &u["_meta"]["x.ai/tool"];
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(kind) = text(&u["kind"]).or_else(|| text(&grok["kind"])) {
+        t.kind = Some(kind);
+    }
+    let own = text(&grok["name"]);
+    let web = |n: &String| n != "use_tool" && crate::lookup::is_web(n);
+    if let Some(n) = text(&u["name"]) {
+        t.name = called(t.kind.as_deref(), Some(&n), true).unwrap_or(n);
+    } else if t.name.is_empty() || !t.started && own.as_ref().is_some_and(web) {
+        t.name = called(t.kind.as_deref(), own.as_deref(), false).unwrap_or_default();
     }
     if let Some(title) = u["title"].as_str() {
         t.title = title.to_owned();
@@ -1671,6 +1698,52 @@ impl ProviderAdapter for AcpAdapter {
 mod tests {
     use super::*;
 
+    /// `search` is a search in files or on the web: the name of the tool tells them apart. Else
+    /// either of the two is enough to count.
+    #[test]
+    fn a_kind_that_can_be_the_web_gives_way_to_the_name() {
+        for (kind, name, is) in [
+            ("search", "grep", "grep"),
+            ("search", "web_search", "web_search"),
+            ("execute", "run_terminal_command", "execute"),
+            ("search", "", "search"),
+            ("read", "web_fetch", "web_fetch"),
+            ("fetch", "read_file", "fetch"),
+            ("other", "todo_write", "todo_write"),
+        ] {
+            let mut st = SessionState::default();
+            let tool = Tool {
+                started: false,
+                finished: false,
+                name: String::new(),
+                kind: None,
+                title: String::new(),
+                input: Value::Null,
+            };
+            st.tools.insert("c".to_owned(), tool);
+            let u = json!({"_meta": {"x.ai/tool": {"kind": kind, "name": name}}});
+            merge_tool(&mut st, "c", &u);
+            merge_tool(&mut st, "c", &json!({"kind": kind}));
+            assert_eq!(st.tools["c"].name, is);
+        }
+    }
+
+    /// OpenCode names each tool, and its kinds are only rough.
+    #[test]
+    fn a_tool_with_a_name_keeps_it_unless_its_kind_is_the_web() {
+        for (kind, name, is) in [
+            ("search", "grep", "grep"),
+            ("other", "todowrite", "todowrite"),
+            ("other", "bunshn_read_thread", "bunshn_read_thread"),
+            ("execute", "shell", "shell"),
+            ("read", "docs_find", "docs_find"),
+            ("fetch", "webfetch", "webfetch"),
+            ("fetch", "read", "fetch"),
+        ] {
+            assert_eq!(called(Some(kind), Some(name), true).unwrap(), is);
+        }
+    }
+
     #[test]
     fn a_grok_call_is_the_tool_it_names() {
         let named = |raw: Value| {
@@ -1679,6 +1752,7 @@ mod tests {
                 started: false,
                 finished: false,
                 name: String::new(),
+                kind: None,
                 title: String::new(),
                 input: Value::Null,
             };

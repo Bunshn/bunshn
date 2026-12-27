@@ -9,8 +9,8 @@ use bunshn_client::words::{
     UNFINISHED, describe, error_text, fmt_secs, is_report, looked_up, one_line, own_tool,
 };
 use bunshn_protocol::{
-    Approval, ApprovalId, CONTEXT_CLEARED, Event, Message, PlanEntry, PlanStatus, Project, Role,
-    STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
+    Approval, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard, PlanEntry, PlanStatus,
+    Project, Role, STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
 };
 
 use crate::model::{DiagramKind, blocks, diagram};
@@ -30,6 +30,8 @@ pub enum Row {
     },
     /// A server note.
     Note(String),
+    /// What an agent did with a note of the memory: `Log::memos` has its card.
+    Memo(i64),
     Step(Step),
     /// A sub-thread, where its latest turn began.
     Kid(ThreadId),
@@ -212,6 +214,8 @@ pub struct Log {
     pub live: Option<(String, String)>,
     /// What the agent waits for, the newest last.
     pub asks: Vec<Approval>,
+    /// The cards about notes that `rows` name.
+    pub memos: Vec<NoteCard>,
     /// The tasks the agent tracks.
     plan: Vec<PlanEntry>,
     /// Why the last turn did not end well.
@@ -256,6 +260,7 @@ impl Log {
             since: asked.map_or(0, |m| m.created_at),
             reply: reply.map_or(String::new(), |m| m.text.clone()),
             asks: t.approvals,
+            memos: t.notes,
             plan: t.plan.unwrap_or_default(),
             users_before: users_before as usize,
             failed: self.failed.take(),
@@ -278,6 +283,7 @@ impl Log {
 
     /// The page before the first message.
     pub fn prepend(&mut self, t: &Timeline, more: bool, users_before: u32, at: &Place) {
+        self.memos.extend(t.notes.iter().cloned());
         // Sub-threads older than that message are at the top until their place is there.
         self.times.resize(self.rows.len(), (LIVE, 0));
         let top = self.rows.iter().take_while(|r| matches!(r, Row::Kid(_)));
@@ -312,6 +318,7 @@ impl Log {
     /// The messages behind the last one of a [`Log::part`], whose sub-threads are up to `from`.
     /// Returns what those of the next page are from.
     pub fn append(&mut self, t: &Timeline, from: i64, end: bool, at: &Place) -> i64 {
+        self.memos.extend(t.notes.iter().cloned());
         let last = t.messages.last().filter(|_| !end);
         let to = last.map_or(i64::MAX, |m| m.created_at);
         let kids = at.kids().into_iter().map(|k| (k.created_at, k));
@@ -381,7 +388,16 @@ impl Log {
                 if role == Role::User {
                     self.reply.clear();
                 }
-                self.rows.extend(message(role, text, steers, at));
+                let memo = memo(message_id.as_deref(), &self.memos);
+                let new = memo.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
+                self.rows.extend(new);
+            }
+            // A new one comes right before its message.
+            Event::NoteChanged { card, .. } => {
+                match self.memos.iter_mut().find(|c| c.id == card.id) {
+                    Some(c) => *c = card,
+                    None => self.memos.push(card),
+                }
             }
             Event::ToolCallStarted {
                 call_id,
@@ -731,6 +747,7 @@ pub fn of(e: &Event) -> Option<&ThreadId> {
         | Event::QuestionAsked { thread_id, .. }
         | Event::ApprovalResolved { thread_id, .. }
         | Event::PlanUpdated { thread_id, .. }
+        | Event::NoteChanged { thread_id, .. }
         | Event::TurnStarted { thread_id, .. }
         | Event::TurnCompleted { thread_id, .. } => Some(thread_id),
         _ => None,
@@ -762,11 +779,9 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<((i64, i64), R
     steps(0, &mut add);
     for m in &t.messages {
         let steers = steers(m.message_id.as_deref());
-        add(
-            m.created_at,
-            m.id,
-            message(m.role, m.text.clone(), steers, at),
-        );
+        let memo = memo(m.message_id.as_deref(), &t.notes);
+        let new = memo.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
+        add(m.created_at, m.id, new);
         steps(m.id, &mut add);
     }
     add(i64::MAX, 0, Vec::new());
@@ -776,6 +791,13 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<((i64, i64), R
 /// Where the page before `t` ends, if there is one.
 fn first(t: &Timeline, more: bool) -> Option<i64> {
     t.messages.first().map(|m| m.id).filter(|_| more)
+}
+
+/// The card that stands for a message with this id, if it is here.
+fn memo(message_id: Option<&str>, cards: &[NoteCard]) -> Option<Row> {
+    let id = message_id?.strip_prefix(NOTE)?.parse().ok()?;
+    let there = cards.iter().any(|c| c.id == id);
+    there.then_some(Row::Memo(id))
 }
 
 /// Whether a message of the user with this id steered a turn instead of starting one.
@@ -850,6 +872,7 @@ pub mod tests {
                 Row::User(t) | Row::Steer(t) | Row::Assistant(t) => t.clone(),
                 Row::Diagram { .. } => "diagram".to_owned(),
                 Row::Note(t) => format!("note: {t}"),
+                Row::Memo(id) => format!("memo: {id}"),
                 Row::Step(s) if s.on_card => format!("({})", s.words()),
                 Row::Step(s) => s.words(),
                 Row::Kid(id) => format!("[{}]", id.0),

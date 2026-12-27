@@ -285,6 +285,10 @@ impl Core {
         {
             lock(&self.store).carry_auto(&t.id, &target)?;
         }
+        // The prompt is that of the agent that made it, and can have a reply of `from`.
+        for by in a.created_by.iter().chain(from.map(|t| &t.id)) {
+            lock(&self.store).pass_web(by, &target)?;
+        }
         self.deliver(&target, prompt).await.map(|_| ())
     }
 

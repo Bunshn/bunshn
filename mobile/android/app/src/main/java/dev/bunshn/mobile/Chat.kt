@@ -496,6 +496,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Diagram -> Drawing(app, item.src, version)
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
+        is Item.Memo -> MemoCard(app, item.memo, online)
 
         is Item.Step -> StepLine(item.verb, item.target, item.failed) { look.step(item.id) }
         is Item.Thought -> Thought(item.heading, item.text)

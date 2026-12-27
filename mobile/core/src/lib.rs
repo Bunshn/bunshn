@@ -18,6 +18,7 @@ mod kept;
 mod list;
 mod live;
 mod log;
+mod memory;
 mod model;
 mod net;
 mod pads;
@@ -5662,6 +5663,7 @@ mod tests {
                             plan: None,
                             plan_after_message_id: None,
                             handoffs: vec![],
+                            notes: Vec::new(),
                         },
                         more: true,
                         users_before: 1,
@@ -5910,6 +5912,7 @@ mod tests {
                 plan: None,
                 plan_after_message_id: None,
                 handoffs: vec![],
+                notes: Vec::new(),
             },
             more: false,
             users_before: 0,

@@ -4,7 +4,8 @@
 
 use bunshn_client::find::{self, Term};
 use bunshn_protocol::{
-    ErrorCode, FoundMessage, MessageTo, ProtoError, Request, Response, ThreadId, Timeline, TurnInfo,
+    ErrorCode, FoundMessage, MessageTo, NoteCard, ProtoError, Request, Response, ThreadId,
+    Timeline, TurnInfo,
 };
 
 use crate::log::Log;
@@ -120,6 +121,17 @@ impl State {
         let part = self.around.part.as_mut();
         if let Some(part) = part.filter(|p| p.thread == *id) {
             part.log.turns = turns.to_vec();
+        }
+    }
+}
+
+impl State {
+    /// A card about a note changed: the part that is shown may have it too.
+    pub fn part_note(&mut self, id: &ThreadId, card: &NoteCard) {
+        let part = self.around.part.as_mut().filter(|p| p.thread == *id);
+        let memos = part.map(|p| p.log.memos.iter_mut());
+        for its in memos.into_iter().flatten().filter(|c| c.id == card.id) {
+            its.clone_from(card);
         }
     }
 }

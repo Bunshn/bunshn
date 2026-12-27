@@ -1021,6 +1021,13 @@ impl CodexAdapter {
     }
 
     fn handle_notification(&self, thread_id: &ThreadId, method: &str, p: &Value) {
+        // What an agent below it does is told of a Codex thread that is not ours.
+        if matches!(
+            p["item"]["type"].as_str(),
+            Some("collabAgentToolCall" | "subAgentActivity")
+        ) {
+            lock(&self.0.store).web_below(thread_id);
+        }
         if method == "thread/settings/updated" {
             let Some(mode) = mode_from(&p["threadSettings"]) else {
                 return;

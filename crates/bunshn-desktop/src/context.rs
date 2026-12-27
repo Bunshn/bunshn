@@ -231,6 +231,7 @@ impl BunshnApp {
                 .flex_col()
                 .gap(px(10.))
                 .children(self.render_context_bar(&t.id, cx))
+                .children(self.started_with(cx))
                 .child(self.context_buttons(t, cx))
                 .into_any_element();
             let summary = summary.unwrap_or_default();

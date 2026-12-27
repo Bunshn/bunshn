@@ -801,6 +801,7 @@ fn what_was_written_on_a_page_outlives_the_app() {
         version,
         by: None,
         mark: 0,
+        web: false,
     };
     for keep in [true, false] {
         let phone = read(&["a"]);
@@ -865,6 +866,7 @@ fn what_was_written_on_a_page_goes_with_its_computer() {
         version: 1,
         by: None,
         mark: 0,
+        web: false,
     };
     phone.pages(phone.asks_pages(), vec![sheet]);
     phone.core.scratch_typed("a".into(), 1, "mine".into());

@@ -285,7 +285,7 @@ impl State {
     pub fn runs(&self) -> Option<Runs> {
         let t = self.open_thread()?;
         let s = like(t);
-        let said = |r: &Row| !matches!(r, Row::Note(_));
+        let said = |r: &Row| !matches!(r, Row::Note(_) | Row::Memo(_));
         Some(Runs {
             harness: harness_key(s.provider).to_owned(),
             model: self.model(&s),
