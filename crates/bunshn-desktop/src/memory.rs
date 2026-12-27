@@ -1573,7 +1573,7 @@ mod tests {
             title.update(cx, |s, cx| s.set_value("Plain", window, cx));
             text.update(cx, |s, cx| s.set_value("Half", window, cx));
         });
-        cx.quit();
+        crate::drawn::quit(cx);
         let sent = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|cmd| match cmd.req {
             Request::SaveNote { id, text, base, .. } => Some((id, text, base)),
             _ => None,

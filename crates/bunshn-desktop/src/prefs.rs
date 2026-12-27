@@ -2167,7 +2167,7 @@ mod tests {
                 field.update(cx, |i, cx| i.set_value(text, window, cx));
             }
         });
-        cx.quit();
+        drawn::quit(cx);
         let prefix = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|cmd| match cmd.req {
             Request::SetGitSettings { branch_prefix, .. } => branch_prefix,
             _ => None,

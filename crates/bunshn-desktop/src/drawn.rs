@@ -128,6 +128,12 @@ pub(crate) fn asks_beside(
     }
 }
 
+/// The app ends. Not `cx.quit()` in a test: a context made with `into_mut` is freed by that, while
+/// it is still in use.
+pub(crate) fn quit(cx: &mut VisualTestContext) {
+    cx.cx.update(|cx| cx.shutdown());
+}
+
 pub(crate) fn working(n: i64) -> Thread {
     Thread {
         id: ThreadId(format!("t{n}")),

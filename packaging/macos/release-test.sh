@@ -40,6 +40,47 @@ logged() { grep -qsF "$1" "$out/data/desktop.log"; }
 file() { compgen -G "$updates/*/$1" > /dev/null; }
 ready() { cat "$updates"/*/ready 2> /dev/null | grep -qx "bunshn $new"; }
 said() { "$app/Contents/MacOS/$1" --version | awk '{ print $NF }'; }
+why() { grep '^could not update: ' "$out/data/desktop.log" | tail -n 1; }
+# GitHub answers this address no more without a token, for up to an hour. To ask this counts for nothing.
+limited() {
+    curl -qsS --max-time 20 -D - -o /dev/null https://api.github.com/rate_limit | tr -d '\r' |
+        awk 'tolower($1) == "x-ratelimit-remaining:" { left = $2 } END { exit (left != "0") }'
+}
+# Both files of the update come without a token, so a refusal was not theirs.
+served() {
+    local f
+    for f in macos-update.txt macos-aarch64.zip; do
+        curl -qfsSL --max-time 120 -o /dev/null \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$new/bunshn-$new-$f" || return 1
+    done
+}
+# The list the job got with its token, on a free port of this Mac; the files still come from GitHub.
+serve_list() {
+    [ -s "$out/releases.json" ] || return 1
+    python3 - "$out" "https://github.com/$GITHUB_REPOSITORY/releases" 2> "$out/feed.log" << 'PY' &
+import http.server, pathlib, sys
+out, github = pathlib.Path(sys.argv[1]), sys.argv[2]
+releases = (out / "releases.json").read_bytes()
+class Feed(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/download/"):
+            self.send_response(302)
+            self.send_header("Location", github + self.path)
+            self.end_headers()
+        elif self.path.split("?")[0] == "/releases":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(releases)))
+            self.end_headers()
+            self.wfile.write(releases)
+        else:
+            self.send_error(404)
+server = http.server.HTTPServer(("127.0.0.1", 0), Feed)
+(out / "feed.port").write_text(str(server.server_port))
+server.serve_forever()
+PY
+    web=$!
+    within 20 test -s "$out/feed.port"
+}
 start() { open -n "$app" --args --data-dir "$out/data"; }
 # Its server ends by itself.
 stop() {
@@ -61,10 +102,15 @@ zip="bunshn-$old-macos-aarch64.zip"
 gh release download "v$old" -R "$GITHUB_REPOSITORY" -p "$zip" -D "$out"
 gh attestation verify "$out/$zip" -R "$GITHUB_REPOSITORY" \
     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref refs/heads/dev
+# For serve_list. It can do without.
+gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq 'map(select(.draft | not))' \
+    > "$out/releases.json" || rm -f "$out/releases.json"
 # What is started below gets no token.
 unset GH_TOKEN GITHUB_TOKEN
 
-trap 'pkill -9 -x bunshn-updater; pkill -9 -x bunshn-desktop; pkill -9 -x bunshn-server; true' EXIT
+# `set +e`: one that does not run is no failed test.
+web=
+trap 'set +e; [ -z "$web" ] || kill "$web"; pkill -9 -x bunshn-updater; pkill -9 -x bunshn-desktop; pkill -9 -x bunshn-server' EXIT
 mkdir -p "$HOME/Applications"
 ditto -x -k "$out/$zip" "$HOME/Applications"
 [ "$(said bunshn-desktop)" = "$old" ] || fail "the installed desktop is not $old"
@@ -74,12 +120,31 @@ start
 # It looks once, 15 seconds after its start, and then not for hours. GitHub's limit per address, or a
 # list from a minute ago, is no failed update: so it is started again, once.
 if ! within 60 ready && ! file part && ! file package; then
-    why=$(grep '^could not update: ' "$out/data/desktop.log" | tail -n 1) || true
-    echo "::warning title=Restart needed::$old had downloaded nothing after 60 s, so it is started again, once. Its reason: ${why:-none in desktop.log}"
+    reason=$(why) || true
+    echo "::warning title=Restart needed::$old had downloaded nothing after 60 s, so it is started again, once. Its reason: ${reason:-none in desktop.log}"
     stop
+    # So that what is read below is from the second start.
+    mv "$out/data/desktop.log" "$out/data/desktop.first.log" || true
+    # The Macs of GitHub share addresses.
+    if limited; then
+        if serve_list; then
+            BUNSHN_UPDATE_FEED="http://127.0.0.1:$(cat "$out/feed.port")"
+            export BUNSHN_UPDATE_FEED
+            echo "::warning::GitHub's limit for the address of this Mac is used up, so $old gets the list of releases from this job"
+        else
+            echo '::warning::The list of releases could not be served to it'
+        fi
+    fi
     start
 fi
-within 240 ready || fail "$old has not downloaded $new"
+if ! within 240 ready; then
+    # Only the list has that limit: with the list from this job, or files that do not come, it is a fault.
+    if [ -z "${BUNSHN_UPDATE_FEED:-}" ] && [[ $(why) == *' 403' ]] && limited && served; then
+        echo "::warning::Update not tested: GitHub's limit for the address of this Mac is used up"
+        exit 0
+    fi
+    fail "$old has not downloaded $new"
+fi
 stop
 
 echo 'Downloaded and signed; starting again, which installs it'

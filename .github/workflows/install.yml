@@ -35,4 +35,4 @@ jobs:
       - if: runner.os == 'Windows'
         run: ./scripts/update-test.test.ps1
         shell: pwsh
-      - run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs
+      - run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs packaging/macos/release-test.test.mjs

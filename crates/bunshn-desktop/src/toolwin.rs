@@ -1059,7 +1059,7 @@ pub(crate) mod tests {
             app.review.type_in_draft("why?", window, cx)
         });
         while b.asked.try_recv().is_ok() {}
-        b.cx.quit();
+        drawn::quit(b.cx);
         let (mut pages, mut boxes) = (Vec::new(), Vec::new());
         while let Ok(cmd) = b.asked.try_recv() {
             match cmd.req {
