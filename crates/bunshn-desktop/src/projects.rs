@@ -72,11 +72,9 @@ impl BunshnApp {
     }
 
     /// Save when the field goes off screen (Settings closed, another page, the project folded):
-    /// it may not lose focus then.
-    pub(crate) fn steering_left(&mut self, cx: &mut Context<Self>) {
-        let open = matches!(self.view, crate::View::Settings)
-            && self.page == Page::Projects
-            && self.open_project == self.prefs.steering.of;
+    /// it may not lose focus then. `page`: the page with the field is shown.
+    pub(crate) fn steering_left(&mut self, page: bool, cx: &mut Context<Self>) {
+        let open = page && self.open_project == self.prefs.steering.of;
         if std::mem::replace(&mut self.prefs.steering.open, open) && !open {
             self.save_steering(cx);
             // The files may have changed when it is looked at again.
@@ -93,6 +91,13 @@ impl BunshnApp {
             .find(|p| Some(&p.id) == st.of.as_ref())?;
         let text = st.input.read(cx).value().trim().to_owned();
         (text != st.shown && text != p.steering).then(|| (p.id.clone(), text))
+    }
+
+    /// The steering that was typed and is not saved, and its computer.
+    pub(crate) fn unsaved_steering(&self, cx: &App) -> Option<(crate::env::EnvId, Request)> {
+        let (project_id, text) = self.steering_edit(cx)?;
+        let env = self.project_env.get(&project_id)?.clone();
+        Some((env, Request::SetProjectSteering { project_id, text }))
     }
 
     fn save_steering(&mut self, cx: &mut Context<Self>) {

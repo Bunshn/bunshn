@@ -43,6 +43,15 @@ macro_rules! commands {
                 match self { $(Cmd::$cmd => if mac { &[$($mac),*] } else { &[$($key),*] }),* }
             }
 
+            /// Done in the window in front; the others are about the main one.
+            pub fn for_every_window(self) -> bool {
+                use Cmd::*;
+                matches!(
+                    self,
+                    Settings | ToggleTheme | ZoomIn | ZoomOut | ZoomReset | SaveFile | MoveTool
+                )
+            }
+
             fn action(self) -> Box<dyn Action> {
                 match self { $(Cmd::$cmd => Box::new($cmd)),* }
             }

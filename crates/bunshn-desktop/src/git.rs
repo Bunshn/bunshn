@@ -395,7 +395,7 @@ impl BunshnApp {
             GitCmd::PullRequest => self.open_pr(thread, window, cx),
             GitCmd::NewWorktree => {
                 if self.can_new_worktree() {
-                    self.in_main(window, cx, |app, window, cx| {
+                    self.show_in_main(window, cx, |app, window, cx| {
                         app.set_new_worktree(true, window, cx);
                         app.input.update(cx, |i, cx| i.focus(window, cx));
                     });

@@ -24,7 +24,8 @@ use x11rb::{
 };
 use zbus::fdo::RequestNameFlags;
 
-use crate::BunshnApp;
+use crate::settings_window::{self, SETTINGS};
+use crate::{BunshnApp, windows};
 
 const PATH: &str = "/dev/bunshn/Desktop";
 const INTERFACE: &str = "dev.bunshn.Desktop";
@@ -254,6 +255,8 @@ struct Closing {
     x11: Option<X11>,
     /// It is hidden, and was maximised: a hidden window forgets that.
     hidden: Option<bool>,
+    /// The Settings window, hidden with it.
+    settings: Option<X11>,
 }
 
 impl Global for Closing {}
@@ -270,12 +273,15 @@ fn close(window: &mut Window, cx: &mut App) {
         stays
     });
     if !stays.unwrap_or(false) {
-        return cx.quit();
+        return settings_window::quit(cx, |_| true);
     }
     let maximised = window.is_maximized();
+    let settings = windows::find(SETTINGS, cx);
+    let settings = settings.and_then(|w| w.update(cx, |_, w, _| X11::of(w)).ok()?);
     let closing = cx.global_mut::<Closing>();
     if closing.hidden.is_none() && in_tray() && closing.x11.as_ref().is_some_and(X11::hide) {
         closing.hidden = Some(maximised);
+        closing.settings = settings.filter(X11::hide);
     } else {
         window.minimize_window();
     }
@@ -295,6 +301,7 @@ pub fn bring_back(window: &mut Window, cx: &mut App) {
     let closing = cx.global_mut::<Closing>();
     if let Some(maximised) = closing.hidden.take() {
         closing.x11.iter().for_each(X11::show);
+        closing.settings.take().iter().for_each(X11::show);
         if maximised && !window.is_maximized() {
             window.zoom_window();
         }
@@ -310,8 +317,9 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
         app,
         x11,
         hidden: None,
+        settings: None,
     });
-    crate::windows::on_close(window, cx, |window, cx| {
+    windows::on_close(window, cx, |window, cx| {
         close(window, cx);
         false
     });
@@ -322,7 +330,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
                     Event::Show => show_window(window, cx),
                     // Not in front of what the user does now.
                     Event::NoTray => bring_back(window, cx),
-                    Event::Quit => cx.quit(),
+                    Event::Quit => settings_window::quit(cx, |_| true),
                 });
                 if done.is_err() {
                     break;

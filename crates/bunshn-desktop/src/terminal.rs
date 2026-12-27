@@ -484,7 +484,7 @@ impl BunshnApp {
             return;
         };
         if !self.in_main_window(window) {
-            return self.in_main(window, cx, |app, window, cx| {
+            return self.show_in_main(window, cx, |app, window, cx| {
                 app.toggle_terminal(window, cx)
             });
         }
@@ -526,7 +526,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if !self.in_main_window(window) {
-            return self.in_main(window, cx, move |app, window, cx| {
+            return self.show_in_main(window, cx, move |app, window, cx| {
                 app.pick_terminal(front, window, cx)
             });
         }
@@ -683,6 +683,7 @@ impl BunshnApp {
         let wait = TERM_FRAME.saturating_sub(self.term_drawn.elapsed());
         if wait.is_zero() {
             self.term_drawn = std::time::Instant::now();
+            // `hear` knows whether anything else came with it.
             return cx.notify();
         }
         self.term_redraw_pending = true;
@@ -692,6 +693,7 @@ impl BunshnApp {
                 app.term_redraw_pending = false;
                 app.term_drawn = std::time::Instant::now();
                 cx.notify();
+                app.is_only_chat(cx);
             })
             .ok();
         })

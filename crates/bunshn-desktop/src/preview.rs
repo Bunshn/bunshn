@@ -35,7 +35,7 @@ impl BunshnApp {
     ) {
         // Its web view is a part of that window.
         if !self.in_main_window(window) {
-            return self.in_main(window, cx, |app, window, cx| {
+            return self.show_in_main(window, cx, |app, window, cx| {
                 app.open_preview(src, window, cx)
             });
         }

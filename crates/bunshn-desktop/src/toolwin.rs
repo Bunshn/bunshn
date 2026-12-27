@@ -180,26 +180,6 @@ impl BunshnApp {
         });
     }
 
-    /// Do `f` in the main window, for what the user did in a tool's that is about the chat. It
-    /// comes to the front then.
-    pub(crate) fn in_main(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        if self.in_main_window(window) {
-            return f(self, window, cx);
-        }
-        let (app, main) = (cx.entity(), self.main);
-        windows::raise(main, cx);
-        cx.defer(move |cx| {
-            let _ = main.update(cx, |_, window, cx| {
-                app.update(cx, |app, cx| f(app, window, cx))
-            });
-        });
-    }
-
     /// The user asked for `tool`: its window comes to the front, with the keyboard.
     pub(crate) fn raise_tool(&mut self, tool: PanelTab, cx: &mut Context<Self>) {
         self.sync_windows(cx);
@@ -261,7 +241,8 @@ impl BunshnApp {
     /// The front tool of this window goes to a window, or back beside the chat.
     pub(crate) fn move_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let from = self.strip_of(window, cx);
-        if from == Strip::Dock && (!self.settings.places.dock_open() || self.view != View::Chat) {
+        let dock = self.settings.places.dock_open() && self.view == View::Chat;
+        if from == Strip::Dock && !(dock && self.in_main_window(window)) {
             return;
         }
         let tool = self.front_tool(from);

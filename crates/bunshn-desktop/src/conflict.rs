@@ -318,7 +318,7 @@ impl BunshnApp {
             app.conflicts.busy = false;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    app.in_main(window, cx, move |app, window, cx| {
+                    app.show_in_main(window, cx, move |app, window, cx| {
                         let to = MessageTo::Thread(id.clone());
                         app.add_typed(&to, &text, &files, window, cx);
                         if app.selected.as_ref() == Some(&id) {

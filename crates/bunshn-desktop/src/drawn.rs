@@ -5,12 +5,12 @@ use bunshn_protocol::{
     Provider, Thread, ThreadId, ThreadStatus,
 };
 use gpui_kit::{
-    Entity, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, TestAppContext,
-    VisualTestContext, point, px,
+    App, AppContext as _, Entity, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point,
+    TestAppContext, VisualTestContext, point, px,
 };
 
 use crate::settings::{PanelTab, Settings};
-use crate::{BunshnApp, theme};
+use crate::{BunshnApp, theme, windows};
 
 /// The app in a window of its own, connected to nothing.
 pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
@@ -38,6 +38,43 @@ pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTes
         crate::windows::install(Default::default(), tell, cx);
     });
     (app, cx)
+}
+
+/// The app as the program opens it: in the main window, and others can open beside it.
+pub(crate) fn main_window(
+    cx: &mut TestAppContext,
+) -> (Entity<BunshnApp>, &'static mut VisualTestContext) {
+    let settings = Settings::default();
+    let made = std::rc::Rc::new(std::cell::OnceCell::<Entity<BunshnApp>>::new());
+    let window = cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::install(&settings, cx);
+        crate::keymap::bind(&Default::default(), cx);
+        let hears = made.clone();
+        let tell = move |event, cx: &mut App| {
+            if let Some(app) = hears.get() {
+                app.update(cx, |app, cx| app.window_event(event, cx));
+            }
+        };
+        windows::install(Default::default(), tell, cx);
+        let (net, _) = async_channel::unbounded();
+        let dir = std::env::temp_dir().join("bunshn-no-such-folder");
+        let options = crate::chrome::window_options();
+        windows::open(windows::MAIN, None, options, cx, |window, cx| {
+            let app = cx.new(|cx| {
+                let mut app = BunshnApp::new(net, dir, settings, window, cx);
+                app.settings.unread = Some("a test".into());
+                app.settings_err_shown.set(true);
+                app
+            });
+            let _ = made.set(app.clone());
+            app
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let app = made.get().unwrap().clone();
+    (app, VisualTestContext::from_window(window, cx).into_mut())
 }
 
 pub(crate) fn working(n: i64) -> Thread {

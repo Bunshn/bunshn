@@ -633,7 +633,7 @@ impl BunshnApp {
                     .hover(|s| s.bg(pal.accent))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         let (of, under) = (of.clone(), under.clone());
-                        app.in_main(window, cx, move |app, window, cx| match &of {
+                        app.show_in_main(window, cx, move |app, window, cx| match &of {
                             Of::Thread(id) => app.select(id.clone(), window, cx),
                             // It is in the chat of its own thread.
                             _ if !own => app.select(under, window, cx),

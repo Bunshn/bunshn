@@ -387,18 +387,19 @@ impl BunshnApp {
     }
 }
 
-pub(crate) fn restart(window: &mut Window, cx: &mut App) {
-    if let Err(e) = update::start_after_quit(&crate::data_dir()) {
+/// Quit and start again. A half-written note in Settings stops it: a restart that was not done now
+/// installs its update at the next start.
+pub(crate) fn restart(window: &Window, cx: &mut App) {
+    let window = window.window_handle();
+    crate::settings_window::quit(cx, move |cx| {
+        let Err(e) = update::start_after_quit(&crate::data_dir()) else {
+            return true;
+        };
         let why = format!("Bunshn could not start again: {e:#}");
-        window.push_notification(
-            gpui_kit::component::notification::Notification::error(why),
-            cx,
-        );
-        return;
-    }
-    #[cfg(windows)]
-    crate::tray::remove();
-    cx.quit();
+        let why = gpui_kit::component::notification::Notification::error(why);
+        let _ = window.update(cx, |_, window, cx| window.push_notification(why, cx));
+        false
+    });
 }
 
 #[cfg(test)]

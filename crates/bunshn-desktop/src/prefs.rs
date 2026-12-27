@@ -1,4 +1,4 @@
-//! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
+//! The pages of the Settings window (`settings_window.rs`). General, Appearance and Providers are
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_protocol::{Request, Response};
@@ -22,9 +22,11 @@ use crate::settings::{
     ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight,
     PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
 };
+use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
-use crate::{BunshnApp, Choice, choice, opts};
+use crate::windows::KeepWindow as _;
+use crate::{BunshnApp, Choice, choice, opts, windows};
 
 /// First entry of the chat font list: follow the UI font.
 const SAME_AS_UI: &str = "Same as UI font";
@@ -131,7 +133,7 @@ pub struct PrefSelects {
     pub(crate) offered: crate::actions::Offered,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
-    own_editor: Entity<InputState>,
+    pub(crate) own_editor: Entity<InputState>,
     /// The server's git settings, once it has answered.
     git: Option<bunshn_protocol::GitSettings>,
     /// The git hosts and who is signed in to each.
@@ -144,6 +146,8 @@ pub struct PrefSelects {
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
     pub(crate) memory: crate::memory::MemoryPage,
+    /// The search of the model pickers on these pages.
+    pub(crate) pick: Entity<InputState>,
 }
 
 /// A select's confirmed value, if any.
@@ -163,7 +167,7 @@ impl PrefSelects {
             let ix = (app.inbox_mode == InboxMode::Every) as usize;
             s.set_selected_value(&SharedString::from(INBOX_LABELS[ix]), window, cx)
         });
-        cx.subscribe_in(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.inbox_mode = if v.as_ref() == INBOX_LABELS[1] {
                     InboxMode::Every
@@ -180,7 +184,7 @@ impl PrefSelects {
         group.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(app.group.label()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &group,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -203,7 +207,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.code_font = if v.as_ref() == theme::MONO {
                     String::new()
@@ -226,7 +230,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &syntax_theme,
             window,
             |this, _, ev: &SelectEvent<_>, _, cx| {
@@ -252,7 +256,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&ui_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&ui_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.ui_font = if v.as_ref() == theme::SANS {
                     String::new()
@@ -277,7 +281,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&chat_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&chat_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.chat_font = if v.as_ref() == SAME_AS_UI {
                     String::new()
@@ -298,7 +302,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &reply_font,
             window,
             |this, _, ev: &SelectEvent<_>, _, cx| {
@@ -323,7 +327,7 @@ impl PrefSelects {
         dict_mode.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(d.mode.label()), window, cx)
         });
-        cx.subscribe_in(&dict_mode, window, |this, _, ev, _, cx| {
+        cx.subscribe_at(&dict_mode, window, |this, _, ev, _, cx| {
             if let Some(v) = confirmed(ev)
                 && let Some(m) = DictationMode::ALL.into_iter().find(|m| m.label() == v)
             {
@@ -340,7 +344,7 @@ impl PrefSelects {
             s.set_value(d.custom.clone(), window, cx);
             s
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &dict_custom,
             window,
             |this, s, ev: &gpui_kit::component::input::InputEvent, _, cx| {
@@ -355,7 +359,7 @@ impl PrefSelects {
         let git_dir = cx.new(|cx| InputState::new(window, cx));
         let git_prefix = cx.new(|cx| InputState::new(window, cx));
         for input in [&git_dir, &git_prefix] {
-            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
+            cx.subscribe_at(input, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.git_settings_save(window, cx);
                 }
@@ -372,14 +376,9 @@ impl PrefSelects {
                 .default_value(app.own_editor.clone())
                 .placeholder(example)
         });
-        cx.subscribe(&own_editor, |this, input, ev: &InputEvent, cx| {
+        cx.subscribe(&own_editor, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let typed = input.read(cx).value().trim().to_owned();
-                if typed != this.settings.own_editor {
-                    this.settings.own_editor = typed;
-                    this.save_settings();
-                    cx.notify();
-                }
+                this.save_own_editor(cx);
             }
         })
         .detach();
@@ -405,6 +404,7 @@ impl PrefSelects {
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
             memory: crate::memory::MemoryPage::new(window, cx),
+            pick: crate::modelpick::search(window, cx),
         }
     }
 }
@@ -499,8 +499,74 @@ pub(crate) fn title_strip(rightmost: bool) -> Div {
 }
 
 impl BunshnApp {
+    /// The Settings window in front, on this page.
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.view = crate::View::Settings;
+        self.with_settings(page, cx, |_, _, _| {});
+    }
+
+    /// Text boxes belong to the window that made them: all of Settings' are made anew, for
+    /// `window`.
+    pub(crate) fn new_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut prefs = PrefSelects::new(window, cx, &self.settings);
+        prefs.memory.keep_of_thread(&mut self.prefs.memory);
+        self.prefs = prefs;
+        self.keys.new_fields(window, cx);
+        self.drop_goal_defaults();
+        if self.pick.open != Some(PickTarget::View) {
+            self.pick.open = None;
+        }
+    }
+
+    /// Whether the Settings window can close. What was typed in its fields is saved, as when they
+    /// lose the focus: they do not when their window goes.
+    pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.leave_note(window, cx) {
+            self.page = Page::Memory;
+            cx.notify();
+            return false;
+        }
+        self.git_settings_save(window, cx);
+        self.save_own_editor(cx);
+        self.save_all_goal_defaults(cx);
+        self.steering_left(false, cx);
+        true
+    }
+
+    /// At the end of the app, also one that could not ask first (the system ends the session): what
+    /// was typed in Settings reaches its server.
+    pub(crate) fn save_settings_at_quit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = ()> + use<> {
+        let mut replies = Vec::new();
+        if windows::find(SETTINGS, cx).is_some() {
+            self.save_own_editor(cx);
+            let git = self.git_settings_typed(cx);
+            let mut unsaved = self.unsaved_goal_defaults(cx);
+            unsaved.extend(git.map(|req| (self.prefs.git_env.clone(), req)));
+            unsaved.extend(self.unsaved_steering(cx));
+            unsaved.extend(self.prefs.memory.unsaved(cx));
+            for (env, req) in unsaved {
+                replies.extend(self.env(&env).and_then(|e| e.dispatch(req)));
+            }
+        }
+        async move {
+            for reply in replies {
+                reply.recv().await.ok();
+            }
+        }
+    }
+
+    fn save_own_editor(&mut self, cx: &mut Context<Self>) {
+        let typed = self.prefs.own_editor.read(cx).value().trim().to_owned();
+        if typed != self.settings.own_editor {
+            self.settings.own_editor = typed;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.suggests_asked = false;
@@ -517,12 +583,22 @@ impl BunshnApp {
     pub(crate) fn set_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.group = g;
         self.save_settings();
-        let label = SharedString::from(g.label());
-        self.group_sel
-            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
-        self.prefs
-            .group
-            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        // Each window has a picker for it.
+        let pick = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let label = SharedString::from(app.settings.group.label());
+            app.group_sel
+                .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        };
+        if !self.to_main(window, cx, pick) {
+            pick(self, window, cx);
+        }
+        if let Some(settings) = windows::find(SETTINGS, cx) {
+            self.in_window(settings, cx, |app, window, cx| {
+                let label = SharedString::from(app.settings.group.label());
+                let group = app.prefs.group.clone();
+                group.update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+            });
+        }
         cx.notify();
     }
 
@@ -543,6 +619,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.steering_left(self.page == Page::Projects, cx);
+        self.goal_defaults_sync(window, cx);
         let pal = palette(cx);
         let nav_item = |p: Page, cx: &mut Context<Self>| {
             let active = self.page == p;
@@ -584,24 +662,8 @@ impl BunshnApp {
             .border_r_1()
             .border_color(pal.border)
             .text_size(px(crate::theme::text::MD))
-            .child(
-                div()
-                    .id("back")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(44.))
-                    .px_3()
-                    .cursor_pointer()
-                    .text_color(pal.muted_fg)
-                    .hover(|s| s.text_color(pal.foreground))
-                    .child(icon("arrow-left").with_size(Size::Size(px(crate::theme::glyph::MD))))
-                    .child("Back to threads")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.view = crate::View::Chat;
-                        cx.notify();
-                    })),
-            )
+            // Below the traffic lights.
+            .when(cfg!(target_os = "macos"), |d| d.child(title_strip(false)))
             .child(
                 div()
                     .flex()
@@ -910,7 +972,8 @@ impl BunshnApp {
             row(
                 pal,
                 "Allow other devices",
-                Some("Applies when Bunshn next starts"),
+                self.pair_restart()
+                    .then_some("Applies when Bunshn next starts"),
                 self.switch(
                     "set-listen-public",
                     self.settings.listen_public,
@@ -918,7 +981,6 @@ impl BunshnApp {
                     |a, v, _, cx| {
                         a.settings.listen_public = v;
                         crate::net::set_listen_public(v);
-                        a.pair_phone.restart = v;
                         a.hide_pair_code(cx);
                     },
                 ),
@@ -1075,7 +1137,7 @@ impl BunshnApp {
         crate::theme::set_reduce_motion(self.settings.reduce_motion);
         let g = self.settings.group;
         self.set_group(g, window, cx);
-        self.prefs = PrefSelects::new(window, cx, &self.settings);
+        self.new_fields(window, cx);
         self.sync_selects(window, cx);
         window.push_notification(
             gpui_kit::component::notification::Notification::success("Settings reset"),
@@ -1232,24 +1294,25 @@ impl BunshnApp {
 
     /// Send the values that differ from what the server has.
     fn git_settings_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(known) = &self.prefs.git else {
-            return;
-        };
+        if let Some(req) = self.git_settings_typed(cx) {
+            self.git_settings_ask(req, window, cx);
+        }
+    }
+
+    /// What was typed and is not saved.
+    fn git_settings_typed(&self, cx: &App) -> Option<Request> {
+        let known = self.prefs.git.as_ref()?;
         let dir = self.prefs.git_dir.read(cx).value().trim().to_owned();
         let prefix = self.prefs.git_prefix.read(cx).value().trim().to_owned();
         let worktree_dir = (dir != known.worktree_dir).then_some(dir);
         let branch_prefix = (prefix != known.branch_prefix).then_some(prefix);
         if worktree_dir.is_none() && branch_prefix.is_none() {
-            return;
+            return None;
         }
-        self.git_settings_ask(
-            Request::SetGitSettings {
-                worktree_dir,
-                branch_prefix,
-            },
-            window,
-            cx,
-        );
+        Some(Request::SetGitSettings {
+            worktree_dir,
+            branch_prefix,
+        })
     }
 
     fn page_git(
@@ -1982,5 +2045,175 @@ impl BunshnApp {
         div()
             .child(div().mt(px(14.)).child(card(pal, rows)))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::{Page, Request};
+    use crate::{drawn, settings_window::SETTINGS, windows};
+
+    fn settings(cx: &mut VisualTestContext) -> VisualTestContext {
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| windows::find(SETTINGS, cx).unwrap());
+        VisualTestContext::from_window(window, cx)
+    }
+
+    fn git() -> bunshn_protocol::GitSettings {
+        bunshn_protocol::GitSettings {
+            worktree_dir: String::new(),
+            branch_prefix: "bunshn/".into(),
+            author: None,
+        }
+    }
+
+    /// A field loses no focus when its window goes.
+    #[gpui_kit::test]
+    fn closing_settings_saves_what_was_typed(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        let mut there = settings(cx);
+        app.update_in(&mut there, |app, window, cx| {
+            let field = app.prefs.own_editor.clone();
+            field.update(cx, |i, cx| {
+                i.set_value("ed {file}", window, cx);
+                i.focus(window, cx);
+            });
+        });
+        there.update(windows::close);
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.settings.own_editor, "ed {file}");
+        });
+        // The fields of the next window say so.
+        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        settings(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(app.prefs.own_editor.read(cx).value(), "ed {file}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refusal_is_said_in_settings_or_after_it_in_the_main_window(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.open_settings(Page::General, cx);
+        });
+        let mut there = settings(cx);
+        let refuse = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                match cmd.req {
+                    Request::SetGitSettings { .. } => {
+                        let _ = cmd.reply.try_send(Err("Not a branch name".into()));
+                    }
+                    // Not answered, but not lost either: that has a notice of its own.
+                    _ => std::mem::forget(cmd.reply),
+                }
+            }
+            cx.run_until_parked();
+        };
+        let said = |cx: &mut VisualTestContext| cx.update(|w, cx| w.notifications(cx).len());
+        // Not `update_in`: that is always the main window.
+        there.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.prefs.git_env.clone_from(&app.envs[0].cfg.id);
+                app.prefs.git = Some(git());
+                let field = app.prefs.git_prefix.clone();
+                field.update(cx, |i, cx| i.set_value("no good", window, cx));
+                app.git_settings_save(window, cx);
+            })
+        });
+        refuse(cx);
+        assert_eq!((said(&mut there), said(cx)), (1, 0));
+
+        app.update_in(&mut there, |app, window, cx| {
+            let field = app.prefs.git_prefix.clone();
+            assert_eq!(field.read(cx).value(), "bunshn/");
+            field.update(cx, |i, cx| i.set_value("no good", window, cx));
+        });
+        there.update(windows::close);
+        refuse(cx);
+        assert!(cx.update(|_, cx| windows::find(SETTINGS, cx).is_none()));
+        assert_eq!(said(cx), 1);
+    }
+
+    /// Nor when Bunshn quits.
+    #[gpui_kit::test]
+    fn quitting_saves_what_was_typed_in_settings(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.open_settings(Page::General, cx);
+        });
+        let mut there = settings(cx);
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.git_env.clone_from(&app.envs[0].cfg.id);
+            app.prefs.git = Some(git());
+            for (field, text) in [
+                (&app.prefs.own_editor, "ed {file}"),
+                (&app.prefs.git_prefix, "mine/"),
+            ] {
+                field.update(cx, |i, cx| i.set_value(text, window, cx));
+            }
+        });
+        cx.quit();
+        let prefix = std::iter::from_fn(|| asked.try_recv().ok()).find_map(|cmd| match cmd.req {
+            Request::SetGitSettings { branch_prefix, .. } => branch_prefix,
+            _ => None,
+        });
+        assert_eq!(prefix.as_deref(), Some("mine/"));
+        // `cx` ends with the app.
+        app.read_with(&there, |app, _| {
+            assert_eq!(app.settings.own_editor, "ed {file}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_reset_reaches_the_fields_of_both_windows(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update_in(cx, |app, window, cx| {
+            app.open_settings(Page::Advanced, cx);
+            app.set_group(crate::settings::Group::ALL[1], window, cx);
+        });
+        let mut there = settings(cx);
+        let shown = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            app.read_with(cx, |app, cx| {
+                let one = |s: &gpui_kit::Entity<crate::Choice>| {
+                    s.read(cx).selected_value().map(|v| v.to_string())
+                };
+                (one(&app.group_sel), one(&app.prefs.group))
+            })
+        };
+        let says = |g: crate::settings::Group| Some(g.label().to_owned());
+        let second = says(crate::settings::Group::ALL[1]);
+        assert_eq!(shown(cx), (second.clone(), second));
+        let said = app.update_in(&mut there, |app, window, cx| {
+            app.reset_settings(window, cx);
+            window.notifications(cx).len()
+        });
+        assert_eq!(said, 1, "where it was asked for");
+        let first = says(crate::settings::Settings::default().group);
+        assert_eq!(shown(cx), (first.clone(), first));
+    }
+
+    /// Only a changed switch waits for the next start.
+    #[gpui_kit::test]
+    fn the_restart_line_comes_and_goes_with_the_change(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, _| {
+            assert!(!app.pair_restart());
+            app.settings.listen_public = true;
+            assert!(app.pair_restart());
+            app.settings.listen_public = false;
+            assert!(!app.pair_restart());
+        });
     }
 }

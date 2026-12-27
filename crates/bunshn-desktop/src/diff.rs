@@ -1004,7 +1004,7 @@ impl BunshnApp {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
                         if let Some(text) = edit {
-                            app.in_main(window, cx, |app, window, cx| {
+                            app.show_in_main(window, cx, |app, window, cx| {
                                 app.restore(crate::unsent::message(id, text), window, cx);
                                 app.input.update(cx, |i, cx| i.focus(window, cx));
                             });

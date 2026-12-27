@@ -16,14 +16,15 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FindWindowW,
-            FlashWindowEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed,
-            LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW,
-            RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSMICON, SM_CYSMICON,
-            SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND,
-            WNDCLASSW, WS_OVERLAPPED,
+            FlashWindowEx, GWLP_HWNDPARENT, GetCursorPos, GetForegroundWindow, GetMessageW,
+            GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON, IsIconic,
+            IsWindowVisible, IsZoomed, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            RegisterClassW, RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+            SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+            SetWindowLongPtrW, ShowOwnedPopups, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+            WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW,
+            WS_OVERLAPPED,
         },
     },
 };
@@ -120,18 +121,28 @@ pub fn hwnd(window: &gpui_kit::Window) -> Option<HWND> {
     }
 }
 
-/// Hide the app window (to the tray).
+/// Hide the app window (to the tray), and with it those that are kept above it.
 pub fn hide(main: HWND) {
     // SAFETY: `main` is our live window.
-    unsafe { ShowWindow(main, SW_HIDE) };
+    unsafe {
+        ShowOwnedPopups(main, 0);
+        ShowWindow(main, SW_HIDE);
+    }
 }
 
-/// On the screen again after [`hide`]. Any other window stays as it is.
+/// Keep `window` above `main`, and only above that: `main` owns it from now on.
+pub fn keep_above(main: HWND, window: HWND) {
+    // SAFETY: both are live windows of this thread.
+    unsafe { SetWindowLongPtrW(window, GWLP_HWNDPARENT, main as isize) };
+}
+
+/// On the screen again after [`hide`], with those above it. Any other window stays as it is.
 pub fn unhide(hwnd: HWND) {
     // SAFETY: `hwnd` is a live window of this app.
     unsafe {
         if IsWindowVisible(hwnd) == 0 {
             ShowWindow(hwnd, SW_SHOW);
+            ShowOwnedPopups(hwnd, 1);
         }
     }
 }
@@ -212,6 +223,21 @@ fn fill(dst: &mut [u16], s: &str) {
     dst[n] = 0;
 }
 
+/// Show the app window again, and those above it, if it is hidden or minimised.
+pub fn show_if_hidden() {
+    let main = MAIN.load(Ordering::SeqCst);
+    let tray = TRAY.load(Ordering::SeqCst);
+    if main.is_null() || tray.is_null() {
+        return;
+    }
+    // SAFETY: `main` is the app window; the tray thread shows it.
+    unsafe {
+        if IsWindowVisible(main) == 0 || IsIconic(main) != 0 {
+            PostMessageW(tray, WM_SHOW, 0, 0);
+        }
+    }
+}
+
 fn show_main() {
     let main = MAIN.load(Ordering::SeqCst);
     if main.is_null() {
@@ -228,6 +254,8 @@ fn show_main() {
                 SW_SHOW
             },
         );
+        // Those that `hide` hid.
+        ShowOwnedPopups(main, 1);
         SetForegroundWindow(main);
     }
 }
@@ -385,7 +413,9 @@ fn icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use gpui_kit::WindowControlArea as A;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, PM_REMOVE, PeekMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GW_OWNER, GetWindow, IsWindowVisible, PM_REMOVE, PeekMessageW, SW_SHOWNA,
+    };
 
     use super::*;
 
@@ -442,5 +472,22 @@ mod tests {
         MAIN.store(std::ptr::null_mut(), Ordering::SeqCst);
         // SAFETY: both were made above.
         unsafe { (DestroyWindow(main), DestroyWindow(tool)) };
+    }
+
+    /// Settings goes to the tray with the main window, and comes back with it.
+    #[core::prelude::v1::test]
+    fn a_window_kept_above_the_main_one_hides_with_it() {
+        let (main, settings) = (window(), window());
+        // SAFETY: both were made above, on this thread.
+        let seen = |w| unsafe { IsWindowVisible(w) != 0 };
+        unsafe { (ShowWindow(main, SW_SHOWNA), ShowWindow(settings, SW_SHOWNA)) };
+        keep_above(main, settings);
+        assert_eq!(unsafe { GetWindow(settings, GW_OWNER) }, main);
+        hide(main);
+        assert!(!seen(main) && !seen(settings));
+        unsafe { (ShowWindow(main, SW_SHOWNA), ShowOwnedPopups(main, 1)) };
+        assert!(seen(settings));
+        // The main one last: it takes the other with it.
+        unsafe { (DestroyWindow(settings), DestroyWindow(main)) };
     }
 }

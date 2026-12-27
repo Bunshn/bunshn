@@ -700,7 +700,7 @@ impl BunshnApp {
             match reply {
                 // Its tab is always docked.
                 Some(Ok(Response::CheckLog(Some(end)))) => {
-                    app.in_main(window, cx, move |app, window, cx| {
+                    app.show_in_main(window, cx, move |app, window, cx| {
                         let text = cx.new(|cx| {
                             let last = end.len();
                             let mut t = TextareaState::new(window, cx).default_value(end);
@@ -732,7 +732,7 @@ impl BunshnApp {
             app.fixing = None;
             match reply {
                 Some(Ok(Response::CheckFix { text, files })) => {
-                    app.in_main(window, cx, move |app, window, cx| {
+                    app.show_in_main(window, cx, move |app, window, cx| {
                         // Gone elsewhere meanwhile: the message waits in its box.
                         if app.selected == from && from.as_ref() != Some(&id) {
                             app.open_thread(id.clone(), window, cx);
@@ -916,7 +916,7 @@ impl BunshnApp {
                             .small()
                             .label("Git settings")
                             .on_click(cx.listener(|app, _, window, cx| {
-                                app.in_main(window, cx, |app, _, cx| {
+                                app.show_in_main(window, cx, |app, _, cx| {
                                     app.open_settings(Page::Git, cx)
                                 })
                             })),
