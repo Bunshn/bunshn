@@ -124,8 +124,10 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             }
             Toggle("Thread titles on the widget", prefs.widgetTitles, "Off, it shows only how many") {
                 prefs.widgetTitles = it
+                // Also while the computer is away: titles must not stay.
+                app.widgets.draw()
             }
-            LaunchedEffect(prefs.widgetTitles, prefs.theme, prefs.palette) { app.widgets.redraw() }
+            LaunchedEffect(prefs.theme, prefs.palette) { app.widgets.redraw() }
 
             Gap()
             Toggle("Read replies aloud", prefs.readAloud, "Your computer downloads a voice once, 312 MB") {
