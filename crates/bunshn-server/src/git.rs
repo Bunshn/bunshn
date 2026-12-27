@@ -572,34 +572,42 @@ pub fn remove_worktree(
 }
 
 /// Whether all files in `folder`, which need not be a worktree any more, are as in the commit `rev`
-/// or ignored by git. Some may be missing.
+/// or ignored by git. Some may be missing; a missing `.gitignore` is put back to tell what that is.
 pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
     // As git writes it: git does not take the `\\?\` form that `common_dir` gives on Windows.
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let git_dir = PathBuf::from(ok(project, &args)?);
     let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
     let quiet = Quiet::of(project)?;
-    let run = |args: &[&str]| -> Result<Output> {
+    let run = |args: &[&str], stdin: Option<&[u8]>| -> Result<Output> {
         let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
         quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
         cmd.env("GIT_DIR", &git_dir)
             .env("GIT_WORK_TREE", folder)
             .env("GIT_INDEX_FILE", &index);
-        let out = run_with(cmd, None, WORKTREE_ADD)?;
+        let out = run_with(cmd, stdin, WORKTREE_ADD)?;
         if !out.ok {
             bail!("git {}: {}", args[0], out.stderr.trim());
         }
         Ok(out)
     };
-    let look = run(&["read-tree", rev]).and_then(|_| {
-        run(&[
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ])
-    });
+    let look = (|| {
+        run(&["read-tree", rev], None)?;
+        // A removal that stopped may have taken these first, and then what they ignore looks new.
+        let mut rules = Vec::new();
+        for path in paths(&run(&["ls-files", "-z"], None)?.stdout) {
+            let at = folder.join(&path);
+            if at.ends_with(".gitignore") && !at.exists() && at.parent().is_some_and(Path::is_dir) {
+                rules.extend_from_slice(path.as_bytes());
+                rules.push(0);
+            }
+        }
+        if !rules.is_empty() {
+            run(&["checkout-index", "-z", "--stdin"], Some(&rules))?;
+        }
+        let args = ["--porcelain", "-z", "--untracked-files=all", "--no-renames"];
+        run(&[&["status"], &args[..]].concat(), None)
+    })();
     let _ = std::fs::remove_file(&index);
     // What was staged is told from HEAD, which is the project's here: only the second column counts.
     let lines = paths(&look?.stdout);
@@ -1381,6 +1389,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             ok(&repo, &add).unwrap();
             std::fs::remove_file(tree.join(".git")).unwrap();
             std::fs::remove_file(tree.join("b.txt")).unwrap();
+            std::fs::remove_file(tree.join(".gitignore")).unwrap();
             ok(&repo, &["worktree", "prune"]).unwrap();
             std::fs::write(tree.join("x.log"), "ignored").unwrap();
         };
