@@ -1035,7 +1035,7 @@ mod window_tests {
 
     #[gpui_kit::test]
     fn environments_are_added_renamed_paired_again_and_removed(cx: &mut TestAppContext) {
-        let (app, cx) = crate::drawn::app(cx);
+        let (app, cx) = crate::drawn::main_window(cx);
         app.update_in(cx, |app, window, cx| {
             app.add_environment(server("aa", "1"), "Tower", window, cx);
             app.add_environment(server("bb", "2"), "", window, cx);

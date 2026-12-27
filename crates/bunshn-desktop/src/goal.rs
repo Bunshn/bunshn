@@ -379,9 +379,6 @@ impl BunshnApp {
 
     /// Make the fields that are about to be drawn.
     pub(crate) fn goal_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view == View::Settings {
-            self.goal_defaults_sync(window, cx);
-        }
         let Some((id, p)) = self.selected_thread().map(|t| (t.id.clone(), t.provider)) else {
             return;
         };
@@ -803,7 +800,8 @@ impl BunshnApp {
         )
     }
 
-    fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Make the fields in Settings > General.
+    pub(crate) fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let caps: Vec<_> = self
             .envs
             .iter()
@@ -841,6 +839,18 @@ impl BunshnApp {
                     );
                 }
             }
+        }
+    }
+
+    /// Their window is another one now.
+    pub(crate) fn drop_goal_defaults(&mut self) {
+        self.goals.defaults.clear();
+    }
+
+    pub(crate) fn save_all_goal_defaults(&mut self, cx: &mut Context<Self>) {
+        let machines: Vec<_> = self.goals.defaults.keys().cloned().collect();
+        for env in machines {
+            self.save_goal_defaults(&env, cx);
         }
     }
 

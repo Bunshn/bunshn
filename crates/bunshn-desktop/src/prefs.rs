@@ -1,4 +1,4 @@
-//! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
+//! The pages of the Settings window (`settings_window.rs`). General, Appearance and Providers are
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_protocol::{Request, Response};
@@ -22,9 +22,10 @@ use crate::settings::{
     ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight,
     PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
 };
+use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
-use crate::{BunshnApp, Choice, choice, opts};
+use crate::{BunshnApp, Choice, choice, opts, windows};
 
 /// First entry of the chat font list: follow the UI font.
 const SAME_AS_UI: &str = "Same as UI font";
@@ -144,6 +145,8 @@ pub struct PrefSelects {
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
     pub(crate) memory: crate::memory::MemoryPage,
+    /// The search of the model pickers on these pages.
+    pub(crate) pick: Entity<InputState>,
 }
 
 /// A select's confirmed value, if any.
@@ -372,14 +375,9 @@ impl PrefSelects {
                 .default_value(app.own_editor.clone())
                 .placeholder(example)
         });
-        cx.subscribe(&own_editor, |this, input, ev: &InputEvent, cx| {
+        cx.subscribe(&own_editor, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let typed = input.read(cx).value().trim().to_owned();
-                if typed != this.settings.own_editor {
-                    this.settings.own_editor = typed;
-                    this.save_settings();
-                    cx.notify();
-                }
+                this.save_own_editor(cx);
             }
         })
         .detach();
@@ -405,6 +403,7 @@ impl PrefSelects {
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
             memory: crate::memory::MemoryPage::new(window, cx),
+            pick: crate::modelpick::search(window, cx),
         }
     }
 }
@@ -499,8 +498,49 @@ pub(crate) fn title_strip(rightmost: bool) -> Div {
 }
 
 impl BunshnApp {
+    /// The Settings window in front, on this page.
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.view = crate::View::Settings;
+        self.with_settings(page, cx, |_, _, _| {});
+    }
+
+    /// Text boxes belong to the window that made them: all of Settings' are made anew, for
+    /// `window`.
+    pub(crate) fn new_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut prefs = PrefSelects::new(window, cx, &self.settings);
+        prefs.memory.keep_of_thread(&mut self.prefs.memory);
+        self.prefs = prefs;
+        self.keys.new_fields(window, cx);
+        self.drop_goal_defaults();
+        if self.pick.open != Some(PickTarget::View) {
+            self.pick.open = None;
+        }
+    }
+
+    /// Whether the Settings window can close. What was typed in its fields is saved, as when they
+    /// lose the focus: they do not when their window goes.
+    pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.leave_note(window, cx) {
+            self.page = Page::Memory;
+            cx.notify();
+            return false;
+        }
+        self.git_settings_save(window, cx);
+        self.save_own_editor(cx);
+        self.save_all_goal_defaults(cx);
+        self.steering_left(false, cx);
+        true
+    }
+
+    fn save_own_editor(&mut self, cx: &mut Context<Self>) {
+        let typed = self.prefs.own_editor.read(cx).value().trim().to_owned();
+        if typed != self.settings.own_editor {
+            self.settings.own_editor = typed;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.suggests_asked = false;
@@ -517,12 +557,22 @@ impl BunshnApp {
     pub(crate) fn set_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.group = g;
         self.save_settings();
-        let label = SharedString::from(g.label());
-        self.group_sel
-            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
-        self.prefs
-            .group
-            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        // Each window has a picker for it.
+        let pick = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let label = SharedString::from(app.settings.group.label());
+            app.group_sel
+                .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        };
+        if !self.to_main(window, cx, pick) {
+            pick(self, window, cx);
+        }
+        if let Some(settings) = windows::find(SETTINGS, cx) {
+            self.in_window(settings, cx, |app, window, cx| {
+                let label = SharedString::from(app.settings.group.label());
+                let group = app.prefs.group.clone();
+                group.update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+            });
+        }
         cx.notify();
     }
 
@@ -543,6 +593,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.steering_left(self.page == Page::Projects, cx);
+        self.goal_defaults_sync(window, cx);
         let pal = palette(cx);
         let nav_item = |p: Page, cx: &mut Context<Self>| {
             let active = self.page == p;
@@ -584,24 +636,8 @@ impl BunshnApp {
             .border_r_1()
             .border_color(pal.border)
             .text_size(px(crate::theme::text::MD))
-            .child(
-                div()
-                    .id("back")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(44.))
-                    .px_3()
-                    .cursor_pointer()
-                    .text_color(pal.muted_fg)
-                    .hover(|s| s.text_color(pal.foreground))
-                    .child(icon("arrow-left").with_size(Size::Size(px(crate::theme::glyph::MD))))
-                    .child("Back to threads")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.view = crate::View::Chat;
-                        cx.notify();
-                    })),
-            )
+            // Below the traffic lights.
+            .when(cfg!(target_os = "macos"), |d| d.child(title_strip(false)))
             .child(
                 div()
                     .flex()
@@ -910,7 +946,8 @@ impl BunshnApp {
             row(
                 pal,
                 "Allow other devices",
-                Some("Applies when Bunshn next starts"),
+                self.pair_restart()
+                    .then_some("Applies when Bunshn next starts"),
                 self.switch(
                     "set-listen-public",
                     self.settings.listen_public,
@@ -918,7 +955,6 @@ impl BunshnApp {
                     |a, v, _, cx| {
                         a.settings.listen_public = v;
                         crate::net::set_listen_public(v);
-                        a.pair_phone.restart = v;
                         a.hide_pair_code(cx);
                     },
                 ),
@@ -1075,7 +1111,7 @@ impl BunshnApp {
         crate::theme::set_reduce_motion(self.settings.reduce_motion);
         let g = self.settings.group;
         self.set_group(g, window, cx);
-        self.prefs = PrefSelects::new(window, cx, &self.settings);
+        self.new_fields(window, cx);
         self.sync_selects(window, cx);
         window.push_notification(
             gpui_kit::component::notification::Notification::success("Settings reset"),
@@ -1981,5 +2017,88 @@ impl BunshnApp {
         div()
             .child(div().mt(px(14.)).child(card(pal, rows)))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::Page;
+    use crate::{drawn, settings_window::SETTINGS, windows};
+
+    fn settings(cx: &mut VisualTestContext) -> VisualTestContext {
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| windows::find(SETTINGS, cx).unwrap());
+        VisualTestContext::from_window(window, cx)
+    }
+
+    /// A field loses no focus when its window goes.
+    #[gpui_kit::test]
+    fn closing_settings_saves_what_was_typed(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        let mut there = settings(cx);
+        app.update_in(&mut there, |app, window, cx| {
+            let field = app.prefs.own_editor.clone();
+            field.update(cx, |i, cx| {
+                i.set_value("ed {file}", window, cx);
+                i.focus(window, cx);
+            });
+        });
+        there.update(windows::close);
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.settings.own_editor, "ed {file}");
+        });
+        // The fields of the next window say so.
+        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        settings(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(app.prefs.own_editor.read(cx).value(), "ed {file}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_reset_reaches_the_fields_of_both_windows(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update_in(cx, |app, window, cx| {
+            app.open_settings(Page::Advanced, cx);
+            app.set_group(crate::settings::Group::ALL[1], window, cx);
+        });
+        let mut there = settings(cx);
+        let shown = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            app.read_with(cx, |app, cx| {
+                let one = |s: &gpui_kit::Entity<crate::Choice>| {
+                    s.read(cx).selected_value().map(|v| v.to_string())
+                };
+                (one(&app.group_sel), one(&app.prefs.group))
+            })
+        };
+        let says = |g: crate::settings::Group| Some(g.label().to_owned());
+        let second = says(crate::settings::Group::ALL[1]);
+        assert_eq!(shown(cx), (second.clone(), second));
+        let said = app.update_in(&mut there, |app, window, cx| {
+            app.reset_settings(window, cx);
+            window.notifications(cx).len()
+        });
+        assert_eq!(said, 1, "where it was asked for");
+        let first = says(crate::settings::Settings::default().group);
+        assert_eq!(shown(cx), (first.clone(), first));
+    }
+
+    /// Only a changed switch waits for the next start.
+    #[gpui_kit::test]
+    fn the_restart_line_comes_and_goes_with_the_change(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, _| {
+            assert!(!app.pair_restart());
+            app.settings.listen_public = true;
+            assert!(app.pair_restart());
+            app.settings.listen_public = false;
+            assert!(!app.pair_restart());
+        });
     }
 }

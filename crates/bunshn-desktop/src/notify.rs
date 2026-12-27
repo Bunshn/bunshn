@@ -831,7 +831,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(hear(&app, cx, vec![asks("t1")]), []);
         assert_eq!(hear(&app, cx, vec![asks("t2")]).len(), 1);
-        app.update(cx, |app, _| app.view = View::Settings);
+        app.update(cx, |app, _| app.view = View::Overview);
         assert_eq!(hear(&app, cx, vec![asks("t1")]).len(), 1, "not in sight");
         set(&app, cx, |n| n.in_front = false);
         assert_eq!(hear(&app, cx, vec![asks("t2")]), []);

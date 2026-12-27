@@ -240,8 +240,11 @@ impl BunshnApp {
                 Button::new("brought-open")
                     .label("Open")
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.select(thread.clone(), window, cx);
-                        app.open_file_at(SHARED_ACTIONS_FILE.into(), 0, 0, window, cx);
+                        let thread = thread.clone();
+                        app.show_in_main(window, cx, move |app, window, cx| {
+                            app.open_thread(thread, window, cx);
+                            app.open_file_at(SHARED_ACTIONS_FILE.into(), 0, 0, window, cx);
+                        });
                     })),
             )
         } else if s.trusted {

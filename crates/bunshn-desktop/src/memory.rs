@@ -89,6 +89,12 @@ impl MemoryPage {
         }
     }
 
+    /// What it knows of the open thread, and not of the page.
+    pub(crate) fn keep_of_thread(&mut self, old: &mut Self) {
+        self.of_thread = std::mem::take(&mut old.of_thread);
+        self.telling = old.telling;
+    }
+
     fn scope(&self) -> NoteScope {
         match &self.project {
             Some(p) if !self.you => NoteScope::Project(p.clone()),
@@ -139,26 +145,24 @@ impl BunshnApp {
     }
 
     /// Settings > Memory with this note open, of the open thread's computer.
-    pub(crate) fn open_memory(
-        &mut self,
-        at: Option<(NoteScope, i64)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.leave_note(window, cx) {
-            return self.open_settings(Page::Memory, cx);
-        }
-        self.memory_for(self.current_env().cfg.id.clone());
-        if let Some((scope, id)) = at {
-            let page = &mut self.prefs.memory;
-            match scope {
-                NoteScope::You => page.you = true,
-                NoteScope::Project(p) => page.project = Some(p),
+    pub(crate) fn open_memory(&mut self, at: Option<(NoteScope, i64)>, cx: &mut Context<Self>) {
+        let env = self.current_env().cfg.id.clone();
+        self.with_settings(Page::Memory, cx, move |app, window, cx| {
+            if !app.leave_note(window, cx) {
+                return;
             }
-            // Filled in once the list is here.
-            page.open = Some((id, 0));
-        }
-        self.open_settings(Page::Memory, cx);
+            app.memory_for(env);
+            if let Some((scope, id)) = at {
+                let page = &mut app.prefs.memory;
+                match scope {
+                    NoteScope::You => page.you = true,
+                    NoteScope::Project(p) => page.project = Some(p),
+                }
+                // Filled in once the list is here.
+                page.open = Some((id, 0));
+            }
+            cx.notify();
+        });
     }
 
     fn memory_for(&mut self, env: EnvId) {
@@ -226,7 +230,7 @@ impl BunshnApp {
     }
 
     /// Whether the open note can be left: what the user typed is not thrown away.
-    fn leave_note(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn leave_note(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let free = !self.prefs.memory.changed(cx);
         if !free {
             let text = "Save the note you changed first, or cancel the change";
@@ -358,7 +362,7 @@ impl BunshnApp {
                     .small()
                     .on_click(cx.listener(move |note, _, window, cx| {
                         note.dismiss(window, cx);
-                        app.update(cx, |a, cx| a.open_memory(None, window, cx)).ok();
+                        app.update(cx, |a, cx| a.open_memory(None, cx)).ok();
                     }))
             });
         Some(note)
@@ -410,10 +414,9 @@ impl BunshnApp {
                         .text_color(pal.muted_fg),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(text))
-                .on_click(Context::listener(
-                    cx,
-                    move |app: &mut Self, _, window, cx| app.open_memory(at.clone(), window, cx),
-                ))
+                .on_click(Context::listener(cx, move |app: &mut Self, _, _, cx| {
+                    app.open_memory(at.clone(), cx)
+                }))
         };
         let rows = notes.iter().take(MOST).map(|n| {
             let id = SharedString::from(format!("thread-note-{}", n.id));
@@ -856,8 +859,10 @@ impl BunshnApp {
                 .hover(|s| s.underline())
                 .child(title)
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.view = crate::View::Chat;
-                    app.select(id.clone(), window, cx);
+                    app.show_in_main(window, cx, {
+                        let id = id.clone();
+                        move |app, window, cx| app.open_thread(id, window, cx)
+                    });
                 }));
             fact("In", link.into_any_element())
         });
@@ -1195,6 +1200,7 @@ mod tests {
 
     use super::of_page;
     use crate::prefs::Page;
+    use crate::settings_window::SETTINGS;
 
     fn note(id: i64, title: &str) -> Note {
         Note {
@@ -1294,17 +1300,20 @@ mod tests {
 
     #[gpui_kit::test]
     fn what_is_typed_is_kept_until_it_is_saved(cx: &mut TestAppContext) {
-        let (app, cx) = crate::drawn::app(cx);
+        let (app, main) = crate::drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
-        app.update_in(cx, |app, window, cx| {
+        app.update(main, |app, cx| {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
             app.projects = vec![crate::drawn::project("p", "t1")];
             let env = app.envs[0].cfg.id.clone();
             app.project_env.insert(app.projects[0].id.clone(), env);
             let at = note(1, "").scope;
-            app.open_memory(Some((at, 1)), window, cx);
+            app.open_memory(Some((at, 1)), cx);
         });
+        main.run_until_parked();
+        let window = main.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let cx = &mut VisualTestContext::from_window(window, main);
         // The server has these notes; what it was asked for else comes back.
         let answer = |notes: Vec<Note>, cx: &mut VisualTestContext| {
             cx.run_until_parked();
@@ -1368,5 +1377,33 @@ mod tests {
         let asked = answer(some(), cx);
         let is = |r: &Request| matches!(r, Request::SaveNote { files, .. } if files == &["new.rs"]);
         assert!(asked.iter().any(is), "{asked:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_half_written_note_keeps_settings_open(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::Memory, cx));
+        cx.run_until_parked();
+        let find = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| crate::windows::find(SETTINGS, cx))
+        };
+        let window = find(cx).expect("a window of its own");
+        let mut there = VisualTestContext::from_window(window, cx);
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.memory.open = Some((1, 3));
+            let text = app.prefs.memory.text.clone();
+            text.update(cx, |s, cx| s.set_value("Half", window, cx));
+            // Also from another page: the note is shown.
+            app.page = Page::General;
+        });
+        there.update(crate::windows::close);
+        assert_eq!(find(cx), Some(window));
+        app.update(cx, |app, cx| {
+            assert!(app.page == Page::Memory && app.prefs.memory.changed(cx));
+            app.prefs.memory.open = None;
+        });
+        there.update(crate::windows::close);
+        assert_eq!(find(cx), None);
     }
 }

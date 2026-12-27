@@ -75,6 +75,7 @@ mod search;
 mod serverupdate;
 mod session;
 mod settings;
+mod settings_window;
 mod setup;
 mod shell;
 mod sidebar;
@@ -137,11 +138,10 @@ const TIMELINE_PAGE: u32 = 200;
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
-/// What fills the window: the thread view, the settings screen or the Overview.
+/// What fills the main window: the thread view or the Overview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Chat,
-    Settings,
     Overview,
 }
 
@@ -598,6 +598,7 @@ impl BunshnApp {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let unsent_dir = data_dir.clone();
+        let pair_phone = pairphone::PairPhone::new(settings.listen_public);
         let mut app = Self {
             view: View::Chat,
             overview: Default::default(),
@@ -678,7 +679,7 @@ impl BunshnApp {
             settings,
             data_dir,
             notes: Default::default(),
-            pair_phone: Default::default(),
+            pair_phone,
             collapsed: HashSet::new(),
             no_path_tip: false,
             filter: Filter::All,
@@ -1056,6 +1057,10 @@ impl BunshnApp {
     }
 
     pub(crate) fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let there = id.clone();
+        if self.to_main(window, cx, |app, window, cx| app.select(there, window, cx)) {
+            return;
+        }
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
         };
@@ -1089,6 +1094,9 @@ impl BunshnApp {
 
     /// Show the composer's host, project, harness, model and permission mode in its selects.
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.to_main(window, cx, Self::sync_selects) {
+            return;
+        }
         let Some(v) = self.cview() else {
             return;
         };
@@ -1914,7 +1922,6 @@ fn click_focus(
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.mark_read(window, cx);
-        self.steering_left(cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
         // The git status, the messages and the agent's state come after the thread was opened.
@@ -1965,7 +1972,7 @@ impl Render for BunshnApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
-        // Back from Settings or the Overview, with a tab that changed meanwhile.
+        // Back from the Overview, with a tab that changed meanwhile.
         self.reload_stale(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
@@ -2027,11 +2034,10 @@ impl Render for BunshnApp {
             self.follow_read();
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
-        // Hidden views are not built: the chat behind Settings or a maximised panel, the
-        // closed panel and the hidden sidebar.
-        let settings = self.view == View::Settings;
+        // Hidden views are not built: the chat behind a maximised panel, the closed panel
+        // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
-            _ if settings || max => Empty.into_any_element(),
+            _ if max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
@@ -2084,72 +2090,69 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = (open && !settings)
-            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
+        let panel =
+            open.then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
         let status_bar = self.render_status_bar(usage, cx);
-        let content: AnyElement = match self.view {
-            View::Settings => self.render_settings(window, cx),
-            View::Chat | View::Overview => {
-                let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
-                let range = |min: f32, max: f32| {
-                    let top = plan.dock_max.min(max);
-                    px(min.min(top))..px(top)
-                };
-                let dock = match (open, max) {
-                    (false, _) => "none",
-                    (true, true) => "max",
-                    (true, false) => "dock",
-                };
-                let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
-                let state = self
-                    .shells
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        let s = cx.new(|_| ResizableState::default());
-                        // Save the dragged width once, when the drag ends.
-                        cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
-                            this.save_settings()
-                        })
-                        .detach();
-                        s
+        let content: AnyElement = {
+            let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
+            let range = |min: f32, max: f32| {
+                let top = plan.dock_max.min(max);
+                px(min.min(top))..px(top)
+            };
+            let dock = match (open, max) {
+                (false, _) => "none",
+                (true, true) => "max",
+                (true, false) => "dock",
+            };
+            let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
+            let state = self
+                .shells
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let s = cx.new(|_| ResizableState::default());
+                    // Save the dragged width once, when the drag ends.
+                    cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
+                        this.save_settings()
                     })
-                    .clone();
-                self.shell_key = key.clone();
-                let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if let Some(sidebar) = sidebar {
-                    group = group.child(
-                        resizable_panel()
-                            .size(px(theme::layout::SIDEBAR))
-                            .size_range(px(200.)..px(420.))
-                            .fixed()
-                            .child(sidebar),
-                    );
-                }
-                if !max {
-                    group = group.child(
-                        resizable_panel()
-                            // The smallest window is narrower than both beside each other.
-                            .size_range(
-                                px(layout::MIN_CHAT
-                                    .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
-                                    ..px(f32::MAX / 4.),
-                            )
-                            .child(main),
-                    );
-                }
-                match panel {
-                    Some(panel) if max => group.child(resizable_panel().child(panel)),
-                    Some(panel) => group.child(
-                        resizable_panel()
-                            .size(px(dock_w))
-                            .size_range(range(PANEL_MIN, PANEL_MAX))
-                            .fixed()
-                            .child(panel),
-                    ),
-                    None => group,
-                }
-                .into_any_element()
+                    .detach();
+                    s
+                })
+                .clone();
+            self.shell_key = key.clone();
+            let mut group = h_resizable(SharedString::from(key)).with_state(&state);
+            if let Some(sidebar) = sidebar {
+                group = group.child(
+                    resizable_panel()
+                        .size(px(theme::layout::SIDEBAR))
+                        .size_range(px(200.)..px(420.))
+                        .fixed()
+                        .child(sidebar),
+                );
             }
+            if !max {
+                group = group.child(
+                    resizable_panel()
+                        // The smallest window is narrower than both beside each other.
+                        .size_range(
+                            px(layout::MIN_CHAT
+                                .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
+                                ..px(f32::MAX / 4.),
+                        )
+                        .child(main),
+                );
+            }
+            match panel {
+                Some(panel) if max => group.child(resizable_panel().child(panel)),
+                Some(panel) => group.child(
+                    resizable_panel()
+                        .size(px(dock_w))
+                        .size_range(range(PANEL_MIN, PANEL_MAX))
+                        .fixed()
+                        .child(panel),
+                ),
+                None => group,
+            }
+            .into_any_element()
         };
         let palette = self.render_palette(window, cx);
         let viewer = self.render_viewer(window, cx);
@@ -2189,7 +2192,7 @@ impl Render for BunshnApp {
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
-                } else if matches!(app.view, View::Settings | View::Overview) {
+                } else if app.view == View::Overview {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
@@ -2276,6 +2279,7 @@ impl BunshnApp {
         match event {
             windows::Event::Front(front) => {
                 self.limits_front(front, cx);
+                self.keys_front(cx);
                 if front {
                     // The chat beside the window in front is read now.
                     cx.notify();
@@ -2290,6 +2294,10 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let main = windows::find(windows::MAIN, cx);
+        if !cmd.for_every_window() && main.is_some_and(|m| m != window.window_handle()) {
+            return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
+        }
         match cmd {
             Key::NewThread => self.new_draft_here(window, cx),
             Key::Palette => {
