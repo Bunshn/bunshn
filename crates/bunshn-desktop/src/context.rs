@@ -1,7 +1,7 @@
 //! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, running commands, latest changes, how full
 //! the model's context is, MCP servers, usage (cost per turn) and details (harness, workspace, branch, agent tools).
 
-use bunshn_client::choices::mode_label;
+use bunshn_client::choices::{mode_label, mode_note};
 use bunshn_protocol::{PlanStatus, Thread, ThreadStatus, ToolServerState, Usage, Workspace};
 use gpui_kit::component::{Disableable as _, Sizable as _, Size, button::Button};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -318,6 +318,7 @@ impl BunshnApp {
                         },
                         mode_label(t.permission_mode)
                     )))
+                    .children(mode_note(t.provider, t.permission_mode).map(|n| sub(n.to_owned())))
                     .children(t.tools.as_ref().map(|tools| {
                         sub(if tools.is_empty() {
                             "Only tools that read".to_owned()

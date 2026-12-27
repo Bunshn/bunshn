@@ -45,6 +45,7 @@ pub fn fits(provider: Provider, tools: Option<&[String]>) -> Result<(), String> 
             Err("Codex cannot tell edit and shell apart: give both of them or neither".into())
         }
         Provider::Grok => Err("Grok cannot be held to a list of tools".into()),
+        Provider::Antigravity => Err("Antigravity cannot be held to a list of tools".into()),
     }
 }
 
@@ -100,6 +101,32 @@ pub struct ChildSetup {
     pub tools: Option<Vec<String>>,
 }
 
+/// [`PermissionMode::rank`] by what the harness really does: Antigravity edits files without asking
+/// in Default too.
+fn rank(provider: Provider, mode: PermissionMode) -> u8 {
+    match (provider, mode) {
+        (Provider::Antigravity, PermissionMode::Default) => PermissionMode::AcceptEdits.rank(),
+        _ => mode.rank(),
+    }
+}
+
+/// Whether an agent in `me` may give a thread that runs `was` the harness `to`; its mode stays.
+pub fn may_switch(
+    me: &Thread,
+    was: (Provider, PermissionMode),
+    to: Provider,
+) -> Result<(), String> {
+    let own = rank(me.provider, me.permission_mode);
+    if rank(to, was.1) > own.max(rank(was.0, was.1)) {
+        return Err(
+            "Antigravity edits files without asking in default mode, which you cannot do: \
+             choose another harness, or ask the user to switch the main thread"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 impl ChildSetup {
     /// Refuse what the parent does not have itself.
     pub fn check(&self, parent: &Thread, access: AgentAccess) -> Result<(), ProtoError> {
@@ -108,6 +135,14 @@ impl ChildSetup {
             .is_some_and(|m| m.rank() > parent.permission_mode.rank())
         {
             return Err(bad("a child cannot have a wider permission mode than you"));
+        }
+        let provider = self.provider.unwrap_or(parent.provider);
+        let mode = self.mode.unwrap_or(parent.permission_mode);
+        if rank(provider, mode) > rank(parent.provider, parent.permission_mode) {
+            return Err(bad(
+                "Antigravity edits files without asking in default mode, which you cannot do: \
+                 start it with permission_mode plan, or use another harness",
+            ));
         }
         // The levels are declared from the narrowest to the widest.
         if self.access.is_some_and(|a| a as u8 > access as u8) {
@@ -123,7 +158,7 @@ impl ChildSetup {
             }
         }
         let tools = self.tools.as_deref().or(own);
-        fits(self.provider.unwrap_or(parent.provider), tools).map_err(bad)
+        fits(provider, tools).map_err(bad)
     }
 }
 
@@ -173,6 +208,59 @@ pub(crate) mod tests {
             unread_at: None,
         })
         .collect()
+    }
+
+    #[test]
+    fn an_antigravity_child_edits_no_more_than_its_parent() {
+        use PermissionMode::{AcceptEdits, BypassPermissions, Default, Plan};
+        use Provider::{Antigravity, ClaudeCode};
+        let ok = |own: (Provider, PermissionMode), child, mode| {
+            let mut parent = family().remove(0);
+            (parent.provider, parent.permission_mode) = own;
+            let setup = ChildSetup {
+                provider: child,
+                mode,
+                ..ChildSetup::default()
+            };
+            setup.check(&parent, AgentAccess::Tree).is_ok()
+        };
+        let agy = Some(Antigravity);
+        // In Default, said or inherited, it would edit without asking.
+        assert!(!ok((ClaudeCode, Default), agy, None));
+        assert!(!ok((ClaudeCode, Default), agy, Some(Default)));
+        assert!(!ok((ClaudeCode, Plan), agy, Some(Default)));
+        assert!(ok((ClaudeCode, Default), agy, Some(Plan)));
+        assert!(ok((ClaudeCode, Plan), agy, None));
+        for mode in [AcceptEdits, BypassPermissions] {
+            assert!(ok((ClaudeCode, mode), agy, None));
+            assert!(ok((ClaudeCode, mode), agy, Some(Default)));
+        }
+        // One of its own kind has the same, and still gives no wider mode by name.
+        assert!(ok((Antigravity, Default), None, None));
+        assert!(ok((Antigravity, Default), Some(ClaudeCode), None));
+        assert!(!ok((Antigravity, Default), None, Some(AcceptEdits)));
+    }
+
+    #[test]
+    fn a_switch_to_antigravity_gives_no_more_than_the_agent_has() {
+        use PermissionMode::{AcceptEdits, Auto, BypassPermissions, Default, Plan};
+        use Provider::{Antigravity, ClaudeCode, Codex};
+        let ok = |own: (Provider, PermissionMode), was, to| {
+            let mut me = family().remove(0);
+            (me.provider, me.permission_mode) = own;
+            may_switch(&me, was, to).is_ok()
+        };
+        for mode in [Plan, Default] {
+            assert!(!ok((ClaudeCode, mode), (Codex, Default), Antigravity));
+            // These do there what they did before.
+            for was in [Plan, AcceptEdits, Auto, BypassPermissions] {
+                assert!(ok((ClaudeCode, mode), (Codex, was), Antigravity));
+            }
+            assert!(ok((ClaudeCode, mode), (Antigravity, Default), Antigravity));
+            assert!(ok((ClaudeCode, mode), (Antigravity, Default), Codex));
+        }
+        assert!(ok((ClaudeCode, AcceptEdits), (Codex, Default), Antigravity));
+        assert!(ok((Antigravity, Default), (Codex, Default), Antigravity));
     }
 
     #[test]
@@ -239,5 +327,7 @@ pub(crate) mod tests {
         assert!(fits(Provider::Codex, Some(&[])).is_ok());
         assert!(fits(Provider::Grok, Some(&[])).is_err());
         assert!(fits(Provider::Grok, None).is_ok());
+        assert!(fits(Provider::Antigravity, Some(&[])).is_err());
+        assert!(fits(Provider::Antigravity, None).is_ok());
     }
 }

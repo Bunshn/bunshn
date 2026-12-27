@@ -157,11 +157,12 @@ pub(crate) fn is_side(t: &Thread) -> bool {
     t.origin == Some(ThreadOrigin::Side)
 }
 
-/// What the card of a side chat says it is. Grok cannot be held to reading but by its Plan mode.
+/// What the card of a side chat says it is. Grok and Antigravity cannot be held to reading but by
+/// their Plan mode.
 pub(crate) fn side_label(t: &Thread) -> &'static str {
     match (t.provider, t.permission_mode) {
-        (Provider::Grok, PermissionMode::Plan) => "Side chat in Plan mode",
-        (Provider::Grok, _) => "Side chat that can change files",
+        (Provider::Grok | Provider::Antigravity, PermissionMode::Plan) => "Side chat in Plan mode",
+        (Provider::Grok | Provider::Antigravity, _) => "Side chat that can change files",
         _ => "Side chat",
     }
 }

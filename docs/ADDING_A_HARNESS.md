@@ -17,7 +17,14 @@ flowchart LR
 
 ## 1. Protocol
 
-Append `Foo` at the end of `Provider` in `crates/bunshn-protocol/src/lib.rs`. Postcard encodes variants by position, so never insert it earlier. Appending is not a breaking change, so `PROTOCOL_VERSION` stays as it is.
+Append `Foo` at the end of `Provider` in `crates/bunshn-protocol/src/lib.rs`. Postcard encodes variants by position, so never insert it earlier.
+
+Because `Provider` appears on every thread in the `Welcome` snapshot and in `ListHarnesses`, an older client cannot decode replies once `Foo` exists. Adding a harness therefore requires a protocol bump:
+
+1. Bump `PROTOCOL_VERSION` in `crates/bunshn-protocol/src/lib.rs`.
+2. Update the current version and version list in `docs/PROTOCOL.md`.
+3. Regenerate `crates/bunshn-protocol/tests/golden.txt` with `BUNSHN_UPDATE_GOLDEN=1 cargo test -p bunshn-protocol --test golden` and verify only expected lines changed.
+4. Use a `feat!:` commit so semantic-release bumps the version for desktop and mobile together.
 
 Most `match`es on `Provider` are exhaustive, so `cargo build --workspace` lists nearly every place to extend. These will **not** fail to compile, so check them by hand:
 
@@ -59,6 +66,11 @@ If Foo speaks the Agent Client Protocol over stdio, write `crates/bunshn-server/
 | `env` | Extra environment from the thread (permission policy) | none | `OPENCODE_CONFIG_CONTENT` with edit/bash/`bunshn_*` rules |
 | `mode` | Session mode for a `PermissionMode` | `plan` or `default` | `plan` in Plan mode only |
 | `after_open` | Notifications sent once the session is open | `_x.ai/yolo_mode_changed` | none |
+| `extra_args` | Arguments after `args` that depend on the thread (Antigravity's Bypass flag) | none | none |
+| `modes_are_agents` | Whether the session's `mode` option lists agents (not permission modes, as Antigravity's does) | yes | yes |
+| `steers` | Whether a second `session/prompt` goes into the running turn (Antigravity) | no | no |
+| `command_key` | The input field with the command that the agent runs; Auto lets one that only reads pass | `command` | `command` |
+| `command_tool` | The one tool whose `command_key` counts, if known (Antigravity: `run_command`; Grok gives no name, so its kind) | `execute` | any |
 
 Then add a field `foo: AcpAdapter` to `Core` in `lib.rs`, built with `AcpAdapter::new(store.clone(), foo_spec)`. `list_agents` and `list_models` come for free.
 
@@ -128,7 +140,7 @@ Bunshn's own tools reach the agent as an MCP server: the `bunshn-server mcp` shi
 | `Spec::codex_config()` | Codex's per-thread `config` |
 | inline config | OpenCode HTTP (`opencode_http.rs`, through `OPENCODE_CONFIG_CONTENT`) |
 
-If Foo names MCP tools in a new way, teach `mcp::bunshn_tool` to strip its prefix. The adapters use it to answer approvals for read-only Bunshn tools themselves. Check that Foo's permission policy asks before Bunshn tools unless the thread bypasses permissions.
+If Foo names MCP tools in a new way, teach `own_tool` (`bunshn-client` `words.rs`) to strip its prefix. The adapters answer approvals for read-only Bunshn tools themselves, and find those with `mcp::own_call`, never `own_tool` alone: with one `_` between server and tool, another server named `bunshn_x` looks like ours. Check that Foo's permission policy asks before Bunshn tools unless the thread bypasses permissions.
 
 ## 4. Desktop
 
@@ -171,7 +183,7 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 
 ## Checklist
 
-- [ ] `Provider::Foo` appended last in `bunshn-protocol`
+- [ ] `Provider::Foo` appended last in `bunshn-protocol`, `PROTOCOL_VERSION` bumped, `docs/PROTOCOL.md` updated, `tests/golden.txt` regenerated, and `feat!:` commit used
 - [ ] `foo.rs` with an `AcpSpec`, or an adapter implementing `ProviderAdapter`
 - [ ] `Config.foo_bin`, `BUNSHN_FOO_BIN` via `resolve_program`, `main.rs` sets `None`
 - [ ] `Core` field, every `Provider` match in `lib.rs`, `(Provider::Foo, bin)` in `bins`
@@ -188,5 +200,5 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 - [ ] `drive.rs` `--provider foo`
 - [ ] Fake binary, fixtures, integration tests, ignored `real_foo_smoke` and `real_foo_agent_tools`
 - [ ] `real_defaults` and `real_commands` cases
-- [ ] `docs/providers/foo.md`, a `docs/STATUS.md` line
+- [ ] `docs/providers/foo.md`, a `docs/STATUS.md` line, and `.github/ISSUE_TEMPLATE/bug.yml` option
 - [ ] `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`

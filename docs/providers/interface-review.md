@@ -8,6 +8,7 @@ Which programmatic interface each harness should use for Bunshn (long-lived sess
 | Codex | `codex app-server` | OpenAI's interface for rich clients; `exec --json` has no approvals, codex-acp wraps app-server in Node |
 | OpenCode | HTTP API (`/api/...` + `/api/event` SSE) on a Bunshn-owned `opencode serve` | switched from `opencode acp` (below); ACP stays as a fallback |
 | Grok Build | `grok agent --no-leader stdio` (ACP) | xAI's integration path; headless `-p` has no approvals |
+| Antigravity | `agy acp --stdio` (ACP) | Google's native ACP server with approvals, modes, effort, MCP injection, images and steering; headless `stream-json` has no interactive approvals |
 
 ## OpenCode: why ACP was not enough
 
@@ -44,3 +45,13 @@ Still unused, from the docs bundled with grok 1.0.98 (`~/.grok/docs/user-guide/1
 - Agent profiles: `_meta.agentProfile` on `session/new`; list from `grok inspect --json` `.agents` (`general-purpose`, `explore`, `plan`, user and project agents).
 - `available_commands_update` (likely sent; unverified), `_meta.yoloMode`, `x.ai/session/fork`, `x.ai/rewind/*`.
 - Grok's docs list effort levels `minimal, low, medium, high, xhigh`; the recorded session offered `low, medium, high, xhigh`.
+
+## Antigravity
+
+Now used: `model`, `thought_level` and `mode` config options, `--dangerously-skip-permissions` for Bypass, `--add-dir` for extra folders, `mcpServers` for Bunshn tools (`mcp_bunshn_` prefix), `usage_update` for the context bar, concurrent `session/prompt` for mid-turn steering, `/compact`, `available_commands_update` (completions), `agy -p /model` (defaults), and headless `stream-json` with a deny-all `--settings` override (one-shot polish and commit messages).
+
+Still unused (observed on `agy` 1.5.18):
+
+- `session/resume` (avoids replaying history during load) and `session/fork`.
+- Custom agents (`agy agents` and `agy acp --agent`).
+- ACP elicitation forms for clarifying questions.

@@ -41,6 +41,8 @@ mod limitlens;
 mod limits;
 mod limitstop;
 mod linked_image;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
 mod menus;
@@ -91,7 +93,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use bunshn_client::choices::{MODES, mode_label};
+use bunshn_client::choices::{MODES, mode_name, mode_named};
 use bunshn_client::words::tokens;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
@@ -426,9 +428,9 @@ impl BunshnApp {
         .detach();
         cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some((_, m)) = MODES.iter().find(|(l, _)| *l == v.as_ref())
+                && let Some(m) = this.cview().and_then(|c| mode_named(c.provider, v))
             {
-                this.set_options(None, Some(*m), cx);
+                this.set_options(None, Some(m), cx);
             }
         })
         .detach();
@@ -1081,9 +1083,12 @@ impl BunshnApp {
         self.sync_agents(window, cx);
         // Warm the composer completions before the first `/`, `@` or `$`.
         self.fetch_commands(false, cx);
-        let mode = SharedString::from(mode_label(v.mode));
-        self.mode_sel
-            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
+        let mode = SharedString::from(mode_name(v.provider, v.mode));
+        let modes = opts(MODES.map(|(_, m)| mode_name(v.provider, m)));
+        self.mode_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(modes), window, cx);
+            s.set_selected_value(&mode, window, cx)
+        });
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
         let hosts: Vec<composer::Opt> = self
             .envs
@@ -2427,6 +2432,10 @@ fn main() {
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && linux::show_running_instance() {
+        return;
+    }
     // Release builds have no console, so panics go to `<data>/desktop.log`.
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
@@ -2446,6 +2455,10 @@ fn main() {
         ))
     };
     if update::at_start(&dir, &note) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
         return;
     }
     let settings = Settings::load(&dir);
@@ -2469,6 +2482,8 @@ fn main() {
             install_tray(weak.clone(), window, cx);
             #[cfg(not(windows))]
             notify::listen(weak.clone(), window, cx);
+            #[cfg(target_os = "linux")]
+            linux::install(weak.clone(), window, cx);
             #[cfg(target_os = "macos")]
             mac::install(weak.clone(), window, cx);
             window
