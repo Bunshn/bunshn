@@ -35,6 +35,9 @@ const CHUNK: usize = 16 * 1024;
 const GATHER_GAP: Duration = Duration::from_millis(2);
 /// The longest output is held back while more keeps arriving.
 const GATHER_MAX: Duration = Duration::from_millis(8);
+/// How long a shell may take to end after a hangup, before it is killed.
+#[cfg(unix)]
+const HANGUP: Duration = Duration::from_secs(2);
 
 /// The next output to send: one read, plus any that follow it closely (each within
 /// `GATHER_GAP`, for at most `GATHER_MAX`, until it reaches `CHUNK` bytes). `None` once the pty
@@ -156,6 +159,23 @@ struct Term {
     pty: Mutex<Pty>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     out: Arc<Mutex<Scroll>>,
+    /// Closes once the shell has ended.
+    #[cfg(unix)]
+    ended: Mutex<Receiver<()>>,
+    #[cfg(unix)]
+    tree: crate::job::Tree,
+}
+
+#[cfg(unix)]
+impl Term {
+    /// Elsewhere than on Windows `killer` only hangs up, which a shell can ignore, and which bash
+    /// misses while it makes its prompt.
+    fn kill_if_it_stays(&self) {
+        let left = lock(&self.ended).recv_timeout(HANGUP);
+        if left == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            self.tree.kill();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -230,10 +250,16 @@ impl Terminals {
                 data,
             });
         })?;
+        #[cfg(unix)]
+        let (runs, ended) = std::sync::mpsc::channel();
         let term = Arc::new(Term {
             pty: Mutex::new(pty),
             killer: Mutex::new(child.clone_killer()),
             out,
+            #[cfg(unix)]
+            ended: Mutex::new(ended),
+            #[cfg(unix)]
+            tree: crate::job::contain_pty(&*child),
         });
         map.insert(thread_id.clone(), term.clone());
         drop(map);
@@ -243,6 +269,8 @@ impl Terminals {
         let (store, map, id) = (self.store.clone(), self.map.clone(), thread_id.clone());
         std::thread::spawn(move || {
             let code = child.wait().ok().map(|s| s.exit_code() as i32);
+            #[cfg(unix)]
+            drop::<Sender<()>>(runs);
             {
                 let mut map = lock(&map);
                 if map.get(&id).is_some_and(|t| Arc::ptr_eq(t, &term)) {
@@ -305,6 +333,8 @@ impl Terminals {
         let t = lock(&self.map).remove(thread_id);
         if let Some(t) = t {
             let _ = lock(&t.killer).kill();
+            #[cfg(unix)]
+            std::thread::spawn(move || t.kill_if_it_stays());
         }
     }
 
