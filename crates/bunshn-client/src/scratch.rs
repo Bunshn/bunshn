@@ -96,11 +96,24 @@ fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
         .collect()
 }
 
-/// Put two changes of `base` into one text. Where both touch the same lines, `ours` stays and
-/// `theirs` is left out, unless those lines were blank: then both stay.
+/// Put two changes of `base` into one text. Where both touch the same lines, both versions stay:
+/// `ours` and then `theirs`.
 fn merge(base: &str, ours: &str, theirs: &str) -> String {
     let [base, ours, theirs] = [base, ours, theirs].map(|t| t.split('\n').collect::<Vec<_>>());
-    let mine = hunks(&base, &ours);
+    // Where as many lines came as went, each stands for its own: only those that both changed
+    // are there twice.
+    let lines = |new: &[&str]| {
+        let mut out = Vec::new();
+        for (from, to) in hunks(&base, new) {
+            if from.len() == to.len() {
+                out.extend(from.zip(to).map(|(from, to)| (from..from + 1, to..to + 1)));
+            } else {
+                out.push((from, to));
+            }
+        }
+        out
+    };
+    let mine = lines(&ours);
     // The line of `ours` where line `at` of `base` is now, after what was added before it.
     let place = |at: usize| {
         let before = mine.iter().filter(|(old, _)| old.end <= at);
@@ -108,16 +121,18 @@ fn merge(base: &str, ours: &str, theirs: &str) -> String {
     };
     let mut out: Vec<&str> = Vec::new();
     let mut next = 0;
-    for (old, new) in hunks(&base, &theirs) {
+    for (old, new) in lines(&theirs) {
         let touching = mine
             .iter()
             .filter(|(m, _)| m.start < old.end && old.start < m.end);
-        let (at, replaced) = match touching.map(|(m, _)| m.end).max() {
+        let same = |(m, to): &(Range<usize>, Range<usize>)| {
+            *m == old && ours[to.clone()] == theirs[new.clone()]
+        };
+        let (at, replaced) = match touching.clone().map(|(m, _)| m.end).max() {
             None => (place(old.start), old.len()),
-            Some(end) if base[old.clone()].iter().all(|l| l.trim().is_empty()) => {
-                (place(end.max(old.end)), 0)
-            }
-            Some(_) => continue,
+            // Both did the same.
+            Some(_) if touching.clone().any(same) => continue,
+            Some(end) => (place(end.max(old.end)), 0),
         };
         out.extend(&ours[next..at]);
         out.extend(&theirs[new]);
@@ -216,15 +231,30 @@ mod tests {
             ),
             "# New plan\n\nhalf\none\n\ntwo more|\n"
         );
-        // The same line: what was typed stays, and the rest of the change is taken.
+        // The same line: both versions stay, and the rest of the change is taken.
         assert_eq!(
             case(
                 plan,
                 "# Plan\n\none!|\n\ntwo\n",
                 "# Plan\n\nONE\n\ntwo\nthree\n"
             ),
-            "# Plan\n\none!|\n\ntwo\nthree\n"
+            "# Plan\n\none!|\nONE\n\ntwo\nthree\n"
         );
+        // Of several lines in a row only the one that both changed is there twice.
+        assert_eq!(
+            case(
+                "- [ ] a\n- [ ] b\n- [ ] c",
+                "- [ ] a\n- [x] b|\n- [ ] c",
+                "- [x] a\n- [ ] b2\n- [x] c"
+            ),
+            "- [x] a\n- [x] b|\n- [ ] b2\n- [x] c"
+        );
+        // Both did the same, or one of them took the line out.
+        assert_eq!(case("a\nb", "a\nB|", "a\nB"), "a\nB|");
+        assert_eq!(case("a\nb\nc", "a\nb!|\nc", "a\nc"), "a\nb!|\nc");
+        assert_eq!(case("a\nb\nc", "a|\nc", "a\nB\nc"), "a|\nB\nc");
+        // A line in what the agent wrote anew.
+        assert_eq!(case("a\nb\nc", "a\nb!|\nc", "x"), "a\nb!|\nc\nx");
         // Both write on an empty page, or at the end.
         assert_eq!(case("", "mine|", "# Plan"), "mine|\n# Plan");
         assert_eq!(case("a\n", "a\nmine|", "a\ntheirs\n"), "a\ntheirs\nmine|");
