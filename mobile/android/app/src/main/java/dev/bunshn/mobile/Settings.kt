@@ -51,7 +51,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.ComputerInfo
+import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.detailWords
 
 /** A value of a setting; `hint` where its name is not enough. */
 private class Option<T>(val value: T, val name: String, val hint: String = "")
@@ -61,11 +63,8 @@ private val CODE_FONTS = listOf(Option("jetbrains", "JetBrains Mono"), Option("s
 private val REPLY_FONTS = listOf(Option("noto", "Noto Serif"), Option("app", "Same as Font"))
 private val SIZES = listOf(Option(0.85f, "Small"), Option(1f, "Normal"), Option(1.15f, "Large"), Option(1.3f, "Huge"))
 private val GROUPS = listOf(Option("none", "None"), Option("projects", "Project"))
-private val DETAILS = listOf(
-    Option("all", "Show all", "Every step"),
-    Option("summarised", "Summarised", "Steps folded into one line, failed ones named"),
-    Option("minimal", "Minimal", "Only the answers, and what needs you"),
-)
+private val DETAILS = listOf("all" to Detail.SHOW_ALL, "summarised" to Detail.SUMMARISED, "minimal" to Detail.MINIMAL)
+    .map { (name, detail) -> detailWords(detail).let { Option(name, it.label, it.about) } }
 private val POLISH = listOf(
     Option("verbatim", "Off", "The words as heard"),
     Option("clean", "Clean up", "No fillers and false starts, better punctuation"),

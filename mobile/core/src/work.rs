@@ -109,6 +109,8 @@ pub struct WorkingLine {
     pub what: String,
     /// `what` is a command or a file.
     pub code: bool,
+    /// The user allowed what it runs.
+    pub allowed: bool,
     /// "3m 10s", "in 1h 20m".
     pub time: String,
     pub below: Vec<WorkCount>,
@@ -370,6 +372,7 @@ impl State {
             time: l.time(now_ms()),
             what: cut(&l.what),
             lead: l.lead,
+            allowed: l.code && steps.first().is_some_and(|s| log.allowed(s)),
             code: l.code,
             below: (l.below.into_iter())
                 .map(|(kind, n)| WorkCount {
@@ -413,6 +416,12 @@ impl Log {
     pub fn asks_for(&self, s: &Step) -> bool {
         let its = |a: &Approval| a.call_id.as_ref() == Some(&s.call_id);
         self.asks.iter().any(its)
+    }
+
+    /// Whether the user said yes to a step.
+    fn allowed(&self, s: &Step) -> bool {
+        let yes = |r: &Row| matches!(r, Row::Answered(a) if a.yes && a.call_id.as_ref() == Some(&s.call_id));
+        self.rows.iter().any(yes)
     }
 }
 

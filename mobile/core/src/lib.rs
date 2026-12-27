@@ -31,6 +31,7 @@ mod search;
 mod setup;
 mod strip;
 mod today;
+mod turns;
 mod unsent;
 mod update;
 mod usage;
@@ -2688,6 +2689,7 @@ mod tests {
     mod runs;
     mod search;
     mod today;
+    mod turns;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
@@ -4904,6 +4906,7 @@ mod tests {
     fn what_a_turn_did_can_be_looked_into() {
         let phone = Phone::new(vec![]);
         phone.core.open("a".into());
+        phone.hear(turns("a", ThreadStatus::Working));
         phone.asked();
         let tell = |e| phone.hear(NetMsg::Event(e));
         let say = |role, text: &str| {
@@ -4924,11 +4927,8 @@ mod tests {
         say(Role::User, "one");
         think("Let me ");
         think("look");
-        let thought = |heading: &str| Item::Thought {
-            heading: heading.into(),
-            text: "Let me look".into(),
-        };
-        assert_eq!(phone.items(), [user("one"), thought("Thinking\u{2026}")]);
+        // The line above the message box says that it goes on.
+        assert_eq!(phone.items(), [user("one")]);
         tell(Event::ToolCallStarted {
             thread_id: tid("a"),
             call_id: "c".into(),
@@ -4964,7 +4964,8 @@ mod tests {
         say(Role::User, "two");
 
         let items = phone.items();
-        assert_eq!(items[1], thought("Thought for 0s"));
+        let thought = "Let me look";
+        assert!(matches!(&items[3], Item::Step { text, .. } if text == thought));
         let changed = Item::Changed {
             turn_id: "x".into(),
             title: "Turn 1".into(),
@@ -4972,12 +4973,12 @@ mod tests {
             additions: 5,
             deletions: 1,
         };
-        assert_eq!(items[4..], [changed, user("two")]);
+        assert_eq!(items[6..], [changed, user("two")]);
         assert_eq!(phone.chat().changes, 1);
-        // The answers alone: no reasoning and no steps, but the files.
+        // The answers alone, a way to the reasoning and the steps, and the files.
         let brief = phone.core.chat(Detail::Minimal).unwrap().items;
         let keys: Vec<_> = brief.iter().map(|i| &*i.key).collect();
-        assert_eq!(keys, ["0", "3", "changed x", "4"]);
+        assert_eq!(keys, ["0", "turn 1", "3", "changed x", "4"]);
 
         let step = phone.core.step("c".into()).unwrap();
         assert_eq!(
@@ -6154,7 +6155,7 @@ mod tests {
         };
         phone.hear(NetMsg::Event(end));
         let failed = phone.items().pop();
-        assert!(matches!(failed, Some(Item::Failed { again: true, .. })));
+        assert!(matches!(failed, Some(Item::Again)));
         core.typed("typed since".into());
         core.save();
         phone.asked();

@@ -180,11 +180,11 @@ impl StepView {
         let secs = s.finished_at.map_or(0, |end| (end - s.started_at) / 1000);
         StepView {
             verb: s.verb().to_owned(),
-            input: input(&permit, &s.target, root),
+            input: input(&permit, &s.words.target, root),
             target: if said {
                 String::new()
             } else {
-                s.target.clone()
+                s.words.target.clone()
             },
             took: if s.started_at > 0 && secs > 0 {
                 fmt_secs(secs)

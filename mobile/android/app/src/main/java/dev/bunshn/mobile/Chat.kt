@@ -335,11 +335,18 @@ private fun Part(
         if (sent != seen) list.scrollToItem(0)
         seen = sent
     }
+    // What was opened or folded last, and how it is then.
+    val tapped = remember { arrayOfNulls<Pair<String, Boolean>>(1) }
     // The list stays with the item at its bottom. A sub-thread's card moves when it starts a turn,
     // so where one is there, hold on to the next item instead.
     remember(chat.items) {
         val shown = Snapshot.withoutReadObservation { list.layoutInfo.visibleItemsInfo }
-        if (shown.firstOrNull()?.key.let { it.isCard() || it == LATER }) {
+        val turned = tapped[0]?.let { (key, open) -> chat.items.asReversed().indexOfFirst { it.key == key && it.item.isOpen() == open } } ?: -1
+        val its = if (turned < 0) null else shown.firstOrNull { it.key == tapped[0]?.first }
+        // What opens or folds comes in below what was tapped, which stays under the finger.
+        if (turned >= 0) tapped[0] = null
+        if (its != null) list.requestScrollToItem(turned + 1, -its.offset)
+        else if (shown.firstOrNull()?.key.let { it.isCard() || it == LATER }) {
             val keys = chat.items.asReversed().map { it.key }
             shown.firstOrNull { !it.key.isCard() && it.key in keys }?.let {
                 // The "end" item is before them.
@@ -349,8 +356,8 @@ private fun Part(
     }
     Box(modifier.fillMaxSize()) { LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
-        contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
-        reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+        reverseLayout = true, verticalArrangement = Arrangement.Bottom,
     ) {
         // The list stays where its lowest item is: at the end, that is this one.
         item(if (chat.newer == null) "end" else LATER) {
@@ -363,7 +370,12 @@ private fun Part(
                 drawContent()
                 drawRoundRect(mark, cornerRadius = CornerRadius(14.dp.toPx()))
             } else Modifier
-            Box(if (it.undone) here.then(undone) else here) { ItemRow(app, it.item, online, version, look, it.said) }
+            Box(Modifier.padding(top = gap(it.item)).then(if (it.undone) here.then(undone) else here)) {
+                ItemRow(app, it.item, online, version, look, it.said) { open ->
+                    tapped[0] = it.key to open
+                    app.core.fold(it.key, open)
+                }
+            }
         }
         chat.first?.let { first ->
             item {
@@ -382,6 +394,12 @@ private fun Part(
 /** The place of the messages behind the part that is shown. */
 private const val LATER = "later"
 
+private fun Item.isOpen() = when (this) {
+    is Item.Turn -> open
+    is Item.Line -> open
+    else -> null
+}
+
 private fun Any?.isCard() = this is String && startsWith("thread ")
 
 /** `text` as markdown. It is parsed at once when it comes on screen: a chat that is shown again
@@ -398,9 +416,9 @@ private fun parsed(text: String): State {
     return state
 }
 
-/** A reply as markdown: text in the reply font, code in the code font. */
+/** A reply as markdown: text in the reply font, code in the code font. `past`: grey. */
 @Composable
-fun Reply(text: String, prefs: Prefs) {
+fun Reply(text: String, prefs: Prefs, past: Boolean = false) {
     val type = MaterialTheme.typography.let { if (prefs.replyFont == "noto") it.inFamily(NotoSerif) else it }
     val app = MaterialTheme.typography
     val dark = prefs.isDark()
@@ -413,7 +431,11 @@ fun Reply(text: String, prefs: Prefs) {
     // The renderer takes its other text styles from the theme.
     MaterialTheme(typography = type) {
         Links { Markdown(
-            parsed(text), colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+            parsed(text),
+            colors = markdownColor(
+                text = if (past) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
+                codeBackground = back, inlineCodeBackground = back,
+            ),
             animations = markdownAnimations { this },
             components = markdownComponents(
                 codeBlock = { MarkdownCodeBlock(it.content, it.node, it.typography.code, block) },
@@ -430,7 +452,7 @@ fun Reply(text: String, prefs: Prefs) {
 }
 
 @Composable
-private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: Look, said: Said?) {
+private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: Look, said: Said?, onFold: (Boolean) -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     when (item) {
@@ -483,7 +505,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         }
 
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (item.text.isNotBlank()) Reply(item.text, app.prefs)
+            if (item.text.isNotBlank()) Reply(item.text, app.prefs, item.past)
             Attached(app, item.images, item.files)
         }
 
@@ -497,42 +519,17 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
         is Item.Memo -> MemoCard(app, item.memo, online)
 
-        is Item.Step -> StepLine(item.verb, item.target, item.failed) { look.step(item.id) }
-        is Item.Thought -> Thought(item.heading, item.text)
+        is Item.Turn -> TurnHead(item, onFold)
+        is Item.Line -> WorkLine(item, onFold)
+        is Item.Step -> StepRow(item, look.step)
+        is Item.Answered -> AnsweredLine(item, look.step)
         is Item.Changed -> ChangedRow(item, look.away) { look.changed(item) }
-
-        // Folded, it still names what failed and what runs.
-        is Item.Run -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            var open by rememberSaveable { mutableStateOf(false) }
-            if (item.summary.isNotEmpty()) Row(
-                Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_right),
-                    if (open) "Fold" else "Show the steps", Modifier.size(14.dp), tint = muted,
-                )
-                Text(item.summary, color = muted, style = small)
-            }
-            for (act in item.acts) {
-                if (open || act.failed || act.running) StepLine(act.verb, act.target, act.failed) { look.step(act.id) }
-            }
-        }
 
         is Item.Place -> PlaceCard(app, item, look.away, look.go)
         is Item.Workers -> WorkerBlock(app, item.rows, online, look.worker)
         is Item.Beside -> BesideLine(app, item, online)
         is Item.Asks -> AskBox(app, item.ask, online)
-        is Item.Failed -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(
-                painterResource(R.drawable.circle_x), null, Modifier.padding(top = 2.dp).size(16.dp),
-                tint = MaterialTheme.colorScheme.error,
-            )
-            Column {
-                Text(item.why, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-                if (item.again) Again(app, online)
-            }
-        }
+        is Item.Again -> Again(app, online)
     }
 }
 
@@ -561,22 +558,6 @@ fun Drawing(app: App, src: String, version: Int) {
         }
     }
 }
-
-/** "Ran", "cargo test"; a tap shows the rest. */
-@Composable
-private fun StepLine(verb: String, target: String, failed: Boolean, onOpen: () -> Unit) =
-    Row(
-        Modifier.fillMaxWidth().clickable(onClickLabel = "Show input and output", onClick = onOpen).padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val colour = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-        val small = MaterialTheme.typography.bodySmall
-        Text(verb, color = colour, style = small)
-        Text(
-            target, color = colour, style = small, fontFamily = LocalCodeFont.current,
-            maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-        )
-    }
 
 private val ASK = 15.5.sp
 
