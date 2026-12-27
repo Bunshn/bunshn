@@ -1,4 +1,4 @@
-# What CI checks, on this computer, before a push:
+# What CI checks, on this computer:
 #   pwsh -File scripts/check.ps1
 # Windows as CI's lint, test and deps jobs; then, if there is WSL, the Linux lint and tests
 # (scripts/check-linux.sh) of the last commit. Stops at the first failure and retries nothing.
