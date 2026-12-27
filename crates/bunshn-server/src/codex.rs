@@ -125,8 +125,8 @@ struct Agent {
     quiet: bool,
     /// The process it runs in, and ends with.
     generation: u64,
-    /// How often it was named: it may be at work again when this has grown.
-    named: u32,
+    /// Archived, and not named since: it is not at work.
+    archived: bool,
 }
 
 #[derive(Default)]
@@ -1015,14 +1015,14 @@ impl CodexAdapter {
                     rank,
                     quiet,
                     generation,
-                    named: 0,
+                    archived: false,
                 }
             });
             if a.thread == *thread_id {
                 widened |= rank > a.rank;
                 a.rank = a.rank.max(rank);
                 a.quiet &= quiet;
-                a.named += 1;
+                a.archived = false;
             }
         }
         drop((agents, own));
@@ -1047,12 +1047,23 @@ impl CodexAdapter {
     ) -> anyhow::Result<()> {
         let ending = self.run(thread_id, |r| r.ending.clone());
         let _one = ending.lock().await;
-        let wider: Vec<String> = lock(&self.0.agents)
-            .iter()
+        let mut wider: Vec<String> = lock(&self.0.agents)
+            .iter_mut()
             .filter(|(_, a)| a.thread == *thread_id && a.rank > mode.rank())
-            .map(|(id, _)| id.clone())
+            .map(|(id, a)| {
+                a.archived = false;
+                id.clone()
+            })
             .collect();
+        if wider.is_empty() {
+            return Ok(());
+        }
+        // Codex's ids are in the order of time: those above come first, and take those below along.
+        wider.sort();
         let (mut failed, mut deleted) = (None, false);
+        let list = tokio::time::timeout(ASK_TIMEOUT, loaded(rpc)).await;
+        // Not known: none is archived.
+        let were_loaded = list.ok().and_then(Result::ok).unwrap_or_default();
         for id in wider {
             // A conversation of the user's is no agent, whoever named it.
             let own = lock(&self.0.own).contains(&id);
@@ -1062,9 +1073,12 @@ impl CodexAdapter {
                     lock(&self.0.agents).remove(&id);
                     continue;
                 }
-                Ok(_) => tokio::time::timeout(ASK_TIMEOUT, self.end_agent(rpc, thread_id, &id))
-                    .await
-                    .unwrap_or_else(|_| Err("no answer".to_owned())),
+                Ok(_) => tokio::time::timeout(
+                    ASK_TIMEOUT,
+                    self.end_agent(rpc, thread_id, &id, were_loaded.contains(&id)),
+                )
+                .await
+                .unwrap_or_else(|_| Err("no answer".to_owned())),
                 Err(e) => Err(e.to_string()),
             };
             match ended {
@@ -1090,37 +1104,39 @@ impl CodexAdapter {
     /// Archiving keeps it, and an archived agent that is used again gets the thread's policy of
     /// then. But that holds only for one that is loaded (Codex saves the access of one it unloads,
     /// and brings it back with that), works only once, and does not last while a turn of the
-    /// earlier mode can use the agent again. Deleting always works.
+    /// earlier mode can use the agent again. Deleting always works. `was_loaded`: before any agent
+    /// of the thread was archived, which unloads those below it too.
     async fn end_agent(
         &self,
         rpc: &Arc<AcpProcess>,
         thread_id: &ThreadId,
         id: &str,
+        was_loaded: bool,
     ) -> Result<bool, String> {
-        let loaded = async || {
-            let list = rpc.request("thread/loaded/list", json!({})).await;
-            let list = list.map_err(|e| e.to_string())?;
-            let list = list["data"].as_array().ok_or("no list of threads")?;
-            Ok::<_, String>(list.iter().any(|v| *v == *id))
-        };
-        let named = || lock(&self.0.agents).get(id).map(|a| a.named);
-        let before = named();
+        let archived = || lock(&self.0.agents).get(id).is_some_and(|a| a.archived);
         let p = json!({"threadId": id});
-        if !self.run(thread_id, |r| r.turn.is_some())
-            && loaded().await?
-            && rpc.request("thread/archive", p.clone()).await.is_ok()
-            && !loaded().await?
-        {
-            let mut agents = lock(&self.0.agents);
-            if agents.get(id).map(|a| a.named) == before {
-                agents.remove(id);
-                return Ok(false);
+        if was_loaded && !self.run(thread_id, |r| r.turn.is_some()) {
+            if !archived() {
+                // When it fails the agent is deleted.
+                let _ = rpc.request("thread/archive", p.clone()).await;
+            }
+            // The notice of it comes before the answer to this.
+            if !loaded(rpc).await?.contains(id) {
+                let mut agents = lock(&self.0.agents);
+                if agents.get(id).is_some_and(|a| a.archived) {
+                    agents.remove(id);
+                    return Ok(false);
+                }
             }
         }
         let deleted = match rpc.request("thread/delete", p).await {
             Ok(_) => true,
             // Deleted before, and named once more since.
-            Err(e) if e.message.contains("no rollout found") && !loaded().await? => false,
+            Err(e)
+                if e.message.contains("no rollout found") && !loaded(rpc).await?.contains(id) =>
+            {
+                false
+            }
             Err(e) => return Err(e.to_string()),
         };
         lock(&self.0.agents).remove(id);
@@ -1240,7 +1256,13 @@ impl CodexAdapter {
                 self.on_exit(generation, tail);
             }
             Incoming::Notification { method, params } => {
-                // Not `thread/archived`: Codex can bring such an agent back with its old access.
+                if method == "thread/archived" {
+                    let id = params["threadId"].as_str().unwrap_or_default();
+                    // It stays: Codex can bring it back with its old access.
+                    if let Some(a) = lock(&self.0.agents).get_mut(id) {
+                        a.archived = true;
+                    }
+                }
                 if method == "thread/deleted" {
                     let id = params["threadId"].as_str().unwrap_or_default();
                     lock(&self.0.agents).remove(id);
@@ -1929,6 +1951,18 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         }
     })
     .collect()
+}
+
+/// The Codex threads that the process has loaded.
+async fn loaded(rpc: &AcpProcess) -> Result<HashSet<String>, String> {
+    let list = rpc.request("thread/loaded/list", json!({})).await;
+    let list = list.map_err(|e| e.to_string())?;
+    let list = list["data"].as_array().ok_or("no list of threads")?;
+    Ok(list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The item tells of an agent that the thread started or uses.

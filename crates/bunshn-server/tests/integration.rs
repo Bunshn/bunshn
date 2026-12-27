@@ -4068,6 +4068,62 @@ async fn codex_agents_end_when_the_mode_gets_narrower() {
     server.shutdown().await;
 }
 
+/// Whatever an agent names, a conversation that is a thread's own is not ended as an agent: the one
+/// a thread has now, and the one it left for another harness.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_never_ends_a_conversation_of_the_users() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let (top, other) = {
+        let top = rig.thread.clone();
+        (top.clone(), child_of(&mut rig, &top).await)
+    };
+    rig.thread = other.clone();
+    rig.turn("[text]").await;
+    rig.thread = top.clone();
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.turn("[agent done]").await;
+    let log = rig.codex_log();
+    let named = log.lines().find_map(|l| l.strip_prefix("agent ")).unwrap();
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let set = |sql: &str| assert_eq!(db.execute(sql, [&other.0, named]).unwrap(), 1);
+    let ended = |rig: &Rig| {
+        let log = rig.codex_log();
+        log.contains("\narchive ") || log.contains("\ndelete ")
+    };
+
+    set("UPDATE threads SET session_id = ?2 WHERE id = ?1");
+    mode(&mut rig, PermissionMode::Plan).await;
+    rig.turn("[text]").await;
+    assert!(!ended(&rig), "{}", rig.codex_log());
+
+    let switch = Request::SetThreadProvider {
+        thread_id: other.clone(),
+        provider: Provider::OpenCode,
+        model: None,
+    };
+    assert_eq!(rig.call(switch).await, Response::Ok);
+    let parked = "SELECT session_id IS NULL AND instr(handoff, ?2) > 0 FROM threads WHERE id = ?1";
+    let parked: bool = db
+        .query_row(parked, [&other.0, named], |r| r.get(0))
+        .unwrap();
+    assert!(parked);
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.turn("[agent reused]").await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    rig.turn("[text]").await;
+    assert!(!ended(&rig), "{}", rig.codex_log());
+
+    // No thread's any more: it is an agent like others.
+    set("UPDATE threads SET handoff = NULL WHERE id = ?1 AND ?2 <> ''");
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.turn("[agent reused]").await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    codex_logs(&rig, "\narchive ", 1).await;
+    server.shutdown().await;
+}
+
 /// Archiving an agent does not take its access for good: Codex brings one that it had unloaded
 /// back as it was, archives none twice, and a turn that runs can use it again. Such are deleted.
 #[tokio::test(flavor = "multi_thread")]

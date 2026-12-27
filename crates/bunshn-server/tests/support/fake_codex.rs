@@ -39,6 +39,8 @@ struct Agent {
     loaded: bool,
     /// It cannot be archived again, also when it was used since.
     archived: bool,
+    /// The agent above it, if any: ended with that one.
+    above: Option<String>,
 }
 
 struct Fake {
@@ -241,9 +243,11 @@ impl Fake {
             cwd: cwd.to_owned(),
             loaded,
             archived: false,
+            above: None,
         };
         let unloads = text.contains("[agent unloads]");
         self.agents.insert(child.clone(), agent(!unloads));
+        log(cwd, &format!("agent {child}"));
         started(thread, &child);
         if unloads || text.contains("[agent done]") || text.contains("[agent late]") {
             return done();
@@ -262,7 +266,9 @@ impl Fake {
         if text.contains("[agent asks]") {
             self.answered(&ask);
             started(&child, &grandchild);
-            self.agents.insert(grandchild.clone(), agent(true));
+            let mut below = agent(true);
+            below.above = Some(child.clone());
+            self.agents.insert(grandchild.clone(), below);
             // It writes to the thread above it.
             started(&child, thread);
             // Others have an item with the same id.
@@ -306,26 +312,34 @@ impl Fake {
         match method {
             "thread/archive" | "thread/delete" => {
                 let archive = method == "thread/archive";
-                let found = self.agents.get_mut(id).filter(|a| {
+                let found = self.agents.get(id).filter(|a| {
                     !(archive && a.archived || PathBuf::from(&a.cwd).join("keep-agents").exists())
                 });
-                let Some(a) = found else {
+                if found.is_none() {
                     send(&json!({"id": m["id"], "error": {"code": -32600,
                         "message": format!("no rollout found for thread id {id}")}}));
                     return true;
-                };
+                }
                 let (word, news) = if archive {
                     ("archive", "thread/archived")
                 } else {
                     ("delete", "thread/deleted")
                 };
-                log(&a.cwd, &format!("{word} {id}"));
-                (a.loaded, a.archived) = (false, true);
-                if !archive {
-                    self.agents.remove(id);
-                }
                 self.reply(&m["id"], json!({}));
-                send(&json!({"method": news, "params": {"threadId": id}}));
+                let mut ended = Vec::new();
+                for (k, a) in &mut self.agents {
+                    if k == id || a.above.as_deref() == Some(id) && !a.archived {
+                        log(&a.cwd, &format!("{word} {k}"));
+                        (a.loaded, a.archived) = (false, true);
+                        ended.push(k.clone());
+                    }
+                }
+                for k in ended {
+                    send(&json!({"method": news, "params": {"threadId": k}}));
+                    if !archive {
+                        self.agents.remove(&k);
+                    }
+                }
             }
             "thread/loaded/list" => {
                 let agents = self.agents.iter().filter(|(_, a)| a.loaded);
