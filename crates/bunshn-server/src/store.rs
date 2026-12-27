@@ -5133,22 +5133,30 @@ impl Store {
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
+        let (provider, model, mode) = self.top_setup(project_id)?;
+        match self.create_thread(project_id.clone(), title, provider, model, mode)? {
+            Response::Thread(t) => Ok(t),
+            _ => Err(internal("create_thread returned no thread")),
+        }
+    }
+
+    /// What [`Self::new_top_thread`] starts with: as the project's main thread, if it has one.
+    pub fn top_setup(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<(Provider, Option<String>, PermissionMode), ProtoError> {
         let project = self
             .projects()?
             .into_iter()
             .find(|p| &p.id == project_id)
             .ok_or_else(|| not_found("project"))?;
-        let (provider, model, permission_mode) = match project.main_thread() {
+        Ok(match project.main_thread() {
             Some(main) => {
                 let main = self.ctx(main)?.thread;
                 (main.provider, main.model, main.permission_mode)
             }
             None => (Provider::ClaudeCode, None, PermissionMode::Default),
-        };
-        match self.create_thread(project.id, title, provider, model, permission_mode)? {
-            Response::Thread(t) => Ok(t),
-            _ => Err(internal("create_thread returned no thread")),
-        }
+        })
     }
 
     pub fn automations(&self) -> Result<Vec<Automation>, ProtoError> {
@@ -5265,6 +5273,11 @@ impl Store {
             .map_err(internal)?;
             queue_changed(tx, events, thread)
         })
+    }
+
+    pub fn first_queued(&self, thread: &ThreadId) -> Option<i64> {
+        let queue = queue_of(&self.db, Some(thread)).ok()?;
+        queue.first().map(|p| p.id)
     }
 
     /// Take the queued prompt `id` of `thread` out, wherever it stands.

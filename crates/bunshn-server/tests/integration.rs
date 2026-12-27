@@ -9470,6 +9470,120 @@ fn automation(
     }))
 }
 
+/// An agent makes no automation that prompts where more is done without the user than in its own
+/// thread. The user may, and one that is there keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_make_no_automation_that_may_do_more_than_they() {
+    use bunshn_protocol::{
+        AgentAccess::{All, Project},
+        AutomationTarget,
+    };
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let me = rig.new_thread("Agent").await;
+    rig.thread = me.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let access = |t: &ThreadId, access| Request::SetAgentAccess {
+        thread_id: t.clone(),
+        access: Some(access),
+    };
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: main.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(access(&me, Project)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let make = |target: &str| json!({"name": "Mine", "prompt": "look [text]", "daily_at": "03:00", "target": target});
+
+    // The project's main thread, and so a new one, does as much as this agent.
+    for target in ["new_thread", &main.0] {
+        let made = mcp.tool("create_automation", make(target)).await;
+        assert!(made.is_ok(), "{target}: {made:?}");
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    let before = list["automations"].as_array().unwrap().clone();
+    assert_eq!(before.len(), 2);
+
+    // Now it does more.
+    rig.call(mode(PermissionMode::BypassPermissions)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("a wider permission mode"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+    }
+    for target in ["self", "new_child"] {
+        let made = mcp.tool("create_automation", make(target)).await.unwrap();
+        let id = json!({"id": made["id"]});
+        mcp.tool("delete_automation", id).await.unwrap();
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    assert_eq!(list["automations"], json!(before));
+
+    // The one made before runs on, and the user's own is not held to anything.
+    let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
+    let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
+    else {
+        unreachable!()
+    };
+    users.target = AutomationTarget::NewThread;
+    let Response::Automation(users) = rig.call(Request::SaveAutomation(users)).await else {
+        panic!("automation")
+    };
+    let old = before
+        .iter()
+        .find(|a| a["target"] != format!("thread {}", main.0));
+    let old = old.unwrap()["id"].as_str().unwrap().to_owned();
+    for id in [old, users.id] {
+        rig.call(Request::RunAutomation { id }).await;
+        let new = rig
+            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+            .await;
+        let Event::ThreadCreated(new) = new else {
+            unreachable!()
+        };
+        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
+    }
+
+    // Antigravity edits without asking in Default too.
+    rig.call(mode(PermissionMode::Default)).await;
+    let harness = |provider| Request::SetThreadProvider {
+        thread_id: main.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(harness(Provider::Antigravity)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("Antigravity edits files"), "{err}");
+    }
+    rig.call(harness(Provider::ClaudeCode)).await;
+
+    // The same for what the thread may reach.
+    rig.call(access(&main, All)).await;
+    let said = mcp.tool("create_automation", make(&main.0)).await;
+    let err = said.expect_err("wider access");
+    assert!(err.contains("a wider access"), "{err}");
+
+    // And for its tools: a new thread has them all.
+    let few = json!({"prompt": "work [text]", "access": "project", "tools": ["create_automation"]});
+    let child = mcp.tool("spawn_thread", few).await.unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &child));
+    let said = mcp.tool("create_automation", make("new_thread")).await;
+    let err = said.expect_err("more tools");
+    assert!(err.contains("more tools"), "{err}");
+    server.shutdown().await;
+}
+
 /// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
 /// ends; a `NeedsApproval` automation fires when a thread asks for approval.
 #[tokio::test(flavor = "multi_thread")]
@@ -18665,18 +18779,10 @@ async fn where_there_is_no_goal() {
     };
     let plan = say(&rig, PermissionMode::Plan);
     rig.call(plan).await;
-    let e = rig.try_call(typed.clone()).await.unwrap_err();
+    let e = rig.try_call(typed).await.unwrap_err();
     assert!(e.message.contains("plan mode"), "{}", e.message);
     let back = say(&rig, PermissionMode::Default);
     rig.call(back).await;
-    let to_grok = Request::SetThreadProvider {
-        thread_id: thread_id.clone(),
-        provider: Provider::Grok,
-        model: None,
-    };
-    rig.call(to_grok).await;
-    let e = rig.try_call(typed).await.unwrap_err();
-    assert!(e.message.contains("Claude Code and Codex"), "{}", e.message);
     server.shutdown().await;
 }
 
@@ -18734,6 +18840,425 @@ async fn a_goal_and_the_queue() {
     let g = goal_rests(&mut rig).await;
     assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
     wait_users(&mut rig, &["[slow]", "/goal soon [met 4]", "after [text]"]).await;
+    server.shutdown().await;
+}
+
+// ---- Goals in Bunshn's own loop, on OpenCode and Grok ----
+
+/// What the fakes of a loop wrote: the agent, and those that judge.
+fn loop_logs(data: &Path, rig: &Rig) -> (String, String) {
+    let read = |dir: &Path| {
+        let logs = ["fake-opencode.log", "fake-acp.log"];
+        logs.map(|l| std::fs::read_to_string(dir.join(l)).unwrap_or_default())
+            .concat()
+    };
+    (read(&rig.dir), read(&data.join("polish")))
+}
+
+/// A thread of `provider`, whose goals work in Bunshn's loop.
+async fn loop_goals(data: &Path, dir: &Path, provider: Provider) -> (Server, Rig) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut config = limits_config(data);
+    if provider == Provider::OpenCode {
+        config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+        config.opencode_acp = false;
+    }
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    let to = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(to).await;
+    (server, rig)
+}
+
+const LOOPS: [Provider; 2] = [Provider::OpenCode, Provider::Grok];
+
+/// Nothing could check its rounds, so it is given no goal, nor one that another harness had.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_works_on_no_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::SetGoalDefaults(cap(1, 1000))).await;
+    rig.prompt("/goal pass [met 3]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Capped);
+    let to = Request::SetThreadProvider {
+        thread_id: thread_id.clone(),
+        provider: Provider::Antigravity,
+        model: None,
+    };
+    rig.call(to).await;
+    let resume = Request::ResumeGoal {
+        thread_id: thread_id.clone(),
+        cap: Some(cap(5, 1000)),
+    };
+    let new = Request::SetGoal {
+        thread_id,
+        text: "another".into(),
+        cap: None,
+        anyway: true,
+    };
+    for ask in [resume, new] {
+        let e = rig.try_call(ask).await.unwrap_err();
+        assert!(e.message.contains("Antigravity"), "{}", e.message);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshn_loops_until_a_goal_is_met() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.prompt("/goal pass [met 3] [cost 0.01] [check 0.02]")
+            .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 3), "{g:?}");
+        assert_eq!(g.rounds[0].reason, "1 is not enough");
+        assert_eq!(g.rounds[2].reason, "round 3 did it");
+        // OpenCode takes two steps a round; the checks count too.
+        let cents = if provider == Provider::OpenCode {
+            12
+        } else {
+            9
+        };
+        assert_eq!((g.cents, g.tokens), (cents, 0), "{provider:?}");
+        let notes = goal_notes(&rig);
+        assert!(notes[0].contains("Not yet: 1 is not enough"), "{notes:?}");
+        let last = notes.last().unwrap();
+        assert!(last.starts_with("Goal met after 3 rounds"), "{notes:?}");
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (3, 3));
+        assert!(log.contains("Not yet: 2 is not enough"), "{log}");
+        // Each is asked in a folder without a project, and leaves nothing there.
+        let left = std::fs::read_dir(data.join("polish")).unwrap();
+        assert_eq!(left.count(), 1);
+        // All of it is one turn, with all it cost.
+        let over = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
+        let turns: Vec<_> = rig.events.iter().filter(over).collect();
+        let [
+            (
+                _,
+                Event::TurnCompleted {
+                    usage: Some(u), ok, ..
+                },
+            ),
+        ] = turns[..]
+        else {
+            panic!("{turns:?}")
+        };
+        assert!(
+            *ok && (u.cost_usd * 100.0 - f64::from(cents)).abs() < 0.01,
+            "{u:?}"
+        );
+
+        // The next goal begins anew, and one that can never be met says why.
+        rig.events.clear();
+        rig.prompt("/goal pigs fly [never 1]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Unmet, 1));
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.ends_with(": pigs cannot fly"), "{last}");
+        // Afterwards a prompt is one again.
+        rig.turn("hello").await;
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), 4);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_ends_at_every_cap() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.call(Request::SetGoalDefaults(cap(4, 1000))).await;
+        rig.prompt("/goal never").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 4));
+        // The last round was judged as well: it could have met the goal.
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (4, 4));
+
+        // What the checks cost ends it too.
+        rig.events.clear();
+        rig.prompt("/goal dear [check 6]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.starts_with("Paused at $10, after 2 rounds"), "{last}");
+        // Nothing is left for a check, so there is none.
+        let before = count(&loop_logs(&data, &rig).1, "judge: ");
+        rig.events.clear();
+        rig.prompt("/goal dear [cost 11]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), before);
+
+        // Without a cost it is the tokens: 1,010 a round and 105 a check.
+        let tokens = GoalCap {
+            tokens: 2000,
+            ..cap(25, 1000)
+        };
+        rig.call(Request::SetGoalDefaults(tokens)).await;
+        rig.events.clear();
+        rig.prompt("/goal free [idle]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        server.shutdown().await;
+    }
+}
+
+/// One round can take any number of steps: OpenCode says what each cost, so it ends at the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_round_ends_at_the_cap() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal dear [many 1] [cost 1]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert!((1000..1400).contains(&g.cents), "{}", g.cents);
+    // Its subagents spend the same money.
+    rig.events.clear();
+    rig.prompt("/goal dear [child] [idle] [cost 6]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert_eq!(g.cents, 1200);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_stops_bunshns_loop() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        let thread_id = rig.thread.clone();
+        let stop = Request::Interrupt {
+            thread_id: thread_id.clone(),
+        };
+        let pause = Request::PauseGoal {
+            thread_id: thread_id.clone(),
+        };
+        rig.prompt("/goal later [hold 2]").await;
+        in_round(&mut rig, 2).await;
+        rig.call(stop).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+        // While it is judged: the check ends at once, and so does its process.
+        rig.events.clear();
+        rig.prompt("/goal later [wait 20]").await;
+        let mut waited = 0;
+        while count(&loop_logs(&data, &rig).1, "judge: ") < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+            assert!(waited < 400, "nobody judges");
+        }
+        let at = std::time::Instant::now();
+        rig.call(pause).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        let e = rig.wait_idle_after_turn().await;
+        assert!(
+            matches!(&e, Event::TurnCompleted { error: Some(e), .. } if e == "interrupted"),
+            "{e:?}"
+        );
+        // The one check that a request for its verdict was lost with says nothing any more.
+        let rounds = count(&loop_logs(&data, &rig).0, "round ");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count(&loop_logs(&data, &rig).0, "round "), rounds);
+        let kept = std::fs::read_dir(data.join("polish")).unwrap().count();
+        assert_eq!(kept, 1, "its question is gone");
+
+        // It got nowhere, or nobody could say.
+        for (text, status, n, why) in [
+            (
+                "again [same]",
+                GoalStatus::Stuck,
+                3,
+                "the same reason 3 times",
+            ),
+            ("lost [mute]", GoalStatus::Failed, 1, ""),
+        ] {
+            rig.events.clear();
+            rig.prompt(&format!("/goal {text}")).await;
+            let g = goal_rests(&mut rig).await;
+            assert_eq!((g.status, g.rounds.len()), (status, n), "{text}");
+            if why.is_empty() {
+                let e = rig.wait_idle_after_turn().await;
+                let Event::TurnCompleted { error, .. } = e else {
+                    panic!("{e:?}")
+                };
+                let error = error.unwrap();
+                assert!(error.starts_with("Nothing said whether"), "{error}");
+            } else {
+                assert!(goal_notes(&rig).pop().unwrap().contains(why));
+            }
+        }
+
+        // A no to what the agent asks ends its run; the goal waits.
+        rig.events.clear();
+        rig.prompt("/goal ask [ask 1]").await;
+        let e = rig
+            .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        let Event::ApprovalRequested { approval_id, .. } = e else {
+            unreachable!()
+        };
+        rig.call(Request::AnswerApproval {
+            approval_id,
+            decision: ApprovalDecision::Deny,
+            message: None,
+        })
+        .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        server.shutdown().await;
+    }
+}
+
+/// Costs a little; a file that grows by a line in each round.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real opencode CLI"]
+async fn real_opencode_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let provider = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider: Provider::OpenCode,
+        model: Some("opencode-go/glm-5.3-flash".into()),
+    };
+    rig.call(provider).await;
+    let mode = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("opencode-go/glm-5.3-flash".into()),
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(mode).await;
+    rig.call(Request::SetGoalDefaults(cap(5, 50))).await;
+    rig.prompt(
+        "/goal count.txt has two lines. Rule: add exactly one line in each reply, then stop and \
+         say how many lines it has",
+    )
+    .await;
+    let g = goal_rests(&mut rig).await;
+    println!("{g:#?}\n{:#?}", goal_notes(&rig));
+    assert_eq!(g.status, GoalStatus::Met);
+    assert!(g.rounds.len() >= 2 && g.rounds[0].tokens > 0);
+    let lines = std::fs::read_to_string(dir.join("count.txt")).unwrap();
+    assert!(lines.lines().count() >= 2, "{lines}");
+    server.shutdown().await;
+}
+
+/// What the user wants read now goes along with the next round; it does not stop the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_bunshns_loop() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    let steer = |text: &str| Request::SteerPrompt {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        files: vec![],
+    };
+    rig.prompt("/goal later [met 40]").await;
+    in_round(&mut rig, 2).await;
+    rig.call(steer("mind the gap")).await;
+    let read = |e: &Event| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "mind the gap");
+    rig.wait_event(read).await;
+    let next = rig.events.iter().rev().find_map(|(_, e)| match e {
+        Event::GoalRound { round, .. } => Some(round.number),
+        _ => None,
+    });
+    in_round(&mut rig, next.unwrap() + 1).await;
+    rig.call(Request::PauseGoal {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Paused);
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    assert_eq!(count(&log, "mind the gap"), 1, "it went once");
+    server.shutdown().await;
+
+    // OpenCode takes one into its round, but between two rounds it does nothing.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal later [wait 1] [met 2]").await;
+    let mut waited = 0;
+    while count(&loop_logs(&data, &rig).1, "judge: ") == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += 1;
+        assert!(waited < 1000, "nobody judges");
+    }
+    rig.call(Request::SteerPrompt {
+        thread_id: rig.thread.clone(),
+        text: "mind the gap".into(),
+        files: vec![],
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 2));
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_waits_for_a_usage_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Limited, 2));
+    rig.events.clear();
+    let thread_id = rig.thread.clone();
+    let provider = None;
+    rig.call(Request::GoOn {
+        thread_id,
+        provider,
+    })
+    .await;
+    goal_goes_on(&mut rig).await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
+    server.shutdown().await;
+
+    // Grok says nothing of a limit: its account does, a little later.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    rig.wait_event(|e| {
+        matches!(e, Event::GoalChanged { goal: Some(g), .. } if g.status == GoalStatus::Limited)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+/// Grok's account takes its time to say that a limit failed the goal's turn. The user paused the
+/// goal meanwhile: after the reset the thread goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_paused_before_its_limit_is_known_stays_paused() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let hold = dir.join("hold-billing");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Failed);
+    let thread_id = rig.thread.clone();
+    rig.events.clear();
+    rig.prompt("/goal pause").await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(next_stop(&mut rig, &thread_id).await.is_some());
+    let g = goal_of(&rig, &thread_id).await.unwrap();
+    assert_eq!(g.status, GoalStatus::Paused);
     server.shutdown().await;
 }
 

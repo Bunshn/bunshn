@@ -233,10 +233,12 @@ sub-threads in any project. It cannot be archived or deleted.
   waits for it; until then it is only in the app. Files are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
-- **Goals** (Claude Code, Codex): `/goal` and what must be true at the end, such as
+- **Goals**: `/goal` and what must be true at the end, such as
   `/goal all tests pass`. The agent works round after round until a check of its harness says it
-  is so. The strip above the message box shows the round, the time and the cost. It stops at 25
-  rounds or $10, for Codex and wherever Claude's work has no price at 10 million tokens, and asks whether to go on; the numbers for new
+  is so. OpenCode and Grok have no such check, so Bunshn asks the thread's model after each round
+  whether the agent's last message shows it; that one small call counts towards the cap. Grok says
+  what a round cost only at its end, so there one long round can go over the cap. The strip above the message box shows the round, the time and the cost. It stops at 25
+  rounds or $10, for Codex and wherever the work has no price at 10 million tokens, and asks whether to go on; the numbers for new
   goals are in Settings > General. On a subscription the cost is what the tokens would cost, not a
   bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
   strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
