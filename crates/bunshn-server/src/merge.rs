@@ -1753,9 +1753,10 @@ impl Place<'_> {
         if let Some(commit) = &m.commit {
             self.keep_commit(commit)?;
         }
-        let out = git::run_git(root, &["reset", "-q", "--keep", &m.ours], self.limit)?;
+        let out = git::run_git(root, &["reset", "-q", "--keep", &m.ours], self.limit);
+        // Git moves the branch last: once there, all of it is done, whatever git said.
         if commit_of(root, "HEAD").as_ref() != Some(&m.ours) {
-            bail!("git reset: {}", out.stderr.trim());
+            bail!("git reset: {}", out?.stderr.trim());
         }
         let commit = m.commit.as_deref();
         lock(self.store)
@@ -2044,6 +2045,28 @@ mod tests {
         assert_eq!(of("b.txt").unwrap(), "solved");
         assert_eq!(of("other.txt").unwrap(), "changed");
         assert!(of("sub/a.txt").unwrap().contains("<<<<<<<"));
+    }
+
+    /// Git is stopped at its time limit, but had taken the commit back: the merge is undone.
+    #[test]
+    fn a_merge_commit_taken_back_before_the_time_limit_is_undone() {
+        let (repo, _data, store, ctx) = conflicting();
+        let mut place = Place::of(&store, ctx).unwrap();
+        start(&place);
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "merged"]] {
+            git::ok(&repo, args).unwrap();
+        }
+        let m = lock(&store).merges().unwrap().remove(0);
+        let Now::Going(m) = stands(&repo, &m, &place.copies(&m)).unwrap() else {
+            panic!("the merge is over")
+        };
+        assert!(m.commit.is_some());
+        place.limit = std::time::Duration::ZERO;
+        git::ok(&repo, &["reset", "-q", "--keep", &m.ours]).unwrap();
+        place.undo_commit(&m).unwrap();
+        assert_eq!(commit_of(&repo, "HEAD"), Some(m.ours));
+        assert!(lock(&store).merges().unwrap().is_empty());
+        assert!(stash::changed(&repo).unwrap().is_empty());
     }
 
     /// An agent ran `git add -A` with more in the checkout than the merge.
