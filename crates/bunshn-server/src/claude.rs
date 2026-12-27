@@ -820,7 +820,7 @@ impl ClaudeAdapter {
         if nested && v["type"] == "assistant" {
             let blocks = v["message"]["content"].as_array().into_iter().flatten();
             let mut tools = blocks.filter(|b| b["type"] == "tool_use");
-            if tools.any(|b| b["name"].as_str().is_none_or(crate::lookup::is_web)) {
+            if tools.any(crate::lookup::block_is_web) {
                 lock(&self.0.store).web_below(thread_id);
             }
         }

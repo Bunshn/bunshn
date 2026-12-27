@@ -153,6 +153,12 @@ fn reaches_out(input_json: &str) -> bool {
     }
 }
 
+/// Whether a `tool_use` of an agent within Claude can bring in text from outside.
+pub(crate) fn block_is_web(block: &Value) -> bool {
+    let name = block["name"].as_str();
+    name.is_none_or(is_web) || name == Some("Monitor") && !block["input"]["ws"].is_null()
+}
+
 /// Whether Claude's `Monitor` with this input listens to a WebSocket, not to a command.
 fn listens_out(input_json: &str) -> bool {
     // Cut at its end, it does not say.
@@ -1024,6 +1030,20 @@ mod tests {
             let mut st = lock(&r.store);
             st.emit(&t, None, vec![call]).unwrap();
             assert_eq!(st.called_web(&t), web, "{input}");
+        }
+        // Of an agent within Claude, whose calls are not kept.
+        for (name, input, web) in [
+            ("Monitor", json!({"command": "tail -f build.log"}), false),
+            (
+                "Monitor",
+                json!({"ws": {"url": "wss://example.com/feed"}}),
+                true,
+            ),
+            ("Read", json!({}), false),
+            ("WebFetch", json!({}), true),
+        ] {
+            let block = json!({"type": "tool_use", "name": name, "input": input});
+            assert_eq!(block_is_web(&block), web, "{block}");
         }
     }
 
