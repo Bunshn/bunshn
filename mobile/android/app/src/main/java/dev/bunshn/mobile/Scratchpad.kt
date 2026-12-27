@@ -133,7 +133,8 @@ fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version
         @Suppress("DEPRECATION")
         LaunchedEffect(window) { window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
         // Without the computer pages are only read.
-        val writing = editing && online && here != null
+        val listening = app.dictation.listening
+        val writing = editing && online && here != null && !listening
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.systemBarsPadding().imePadding()) {
                 Row(Modifier.padding(end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -150,7 +151,7 @@ fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version
                             )
                         }
                     }
-                    if (here != null && online) {
+                    if (here != null && online && !listening) {
                         IconButton({ editing = !editing }) {
                             Icon(
                                 painterResource(if (editing) R.drawable.check else R.drawable.pencil), if (editing) "Done" else "Edit",
@@ -187,7 +188,9 @@ fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version
                         if (writing) PageText(app, id, here) else Page(app, id, here, online, version)
                     }
                 }
-                if (here != null && online && !writing) Speak(app, chat, pad, here, draft) { draft = it }
+                // A recording can always be ended, whatever became of the page or the computer.
+                if (here != null && (listening || online && !writing)) Speak(app, chat, pad, here, draft) { draft = it }
+                else if (listening) Box(Modifier.padding(14.dp, 8.dp)) { Recording(app.dictation) { app.dictation.finish(false) } }
             }
         }
     }
@@ -342,7 +345,7 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
     val dictation = app.dictation
     val muted = colours.onSurfaceVariant
     LocalView.current.keepScreenOn = dictation.listening
-    if (!pad.writes) return Text(
+    if (!pad.writes && !dictation.listening) return Text(
         "The agent of a side chat only reads these pages.", Modifier.fillMaxWidth().padding(14.dp), muted,
         style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
     )
