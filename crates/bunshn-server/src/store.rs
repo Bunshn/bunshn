@@ -1441,6 +1441,10 @@ impl Store {
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::PairToken
             | Request::ListClients
             | Request::RemoveDevice { .. }

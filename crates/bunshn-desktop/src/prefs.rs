@@ -36,7 +36,7 @@ pub enum Page {
     Projects,
     Providers,
     Tools,
-    Dictation,
+    Voice,
     Notifications,
     Keybindings,
     Environments,
@@ -51,7 +51,7 @@ impl Page {
         Page::Projects,
         Page::Providers,
         Page::Tools,
-        Page::Dictation,
+        Page::Voice,
         Page::Notifications,
         Page::Keybindings,
         Page::Environments,
@@ -66,7 +66,7 @@ impl Page {
             Page::Projects => "Projects",
             Page::Providers => "Providers",
             Page::Tools => "Tools",
-            Page::Dictation => "Dictation",
+            Page::Voice => "Voice",
             Page::Notifications => "Notifications",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
@@ -82,7 +82,7 @@ impl Page {
             Page::Projects => "folder",
             Page::Providers => "plug",
             Page::Tools => "wrench",
-            Page::Dictation => "mic",
+            Page::Voice => "mic",
             Page::Notifications => "bell",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
@@ -480,8 +480,10 @@ impl BunshnApp {
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.tools.asked = false;
-        if page == Page::Environments {
-            self.look_at_servers(cx);
+        match page {
+            Page::Environments => self.look_at_servers(cx),
+            Page::Voice => self.voice_look(cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -536,8 +538,10 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
-                    if p == Page::Environments {
-                        app.look_at_servers(cx);
+                    match p {
+                        Page::Environments => app.look_at_servers(cx),
+                        Page::Voice => app.voice_look(cx),
+                        _ => {}
                     }
                     cx.notify();
                 }))
@@ -597,7 +601,7 @@ impl BunshnApp {
             Page::Projects => self.page_projects(&pal, window, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
-            Page::Dictation => self.page_dictation(&pal, cx),
+            Page::Voice => self.page_voice(&pal, cx),
             Page::Notifications => self.page_notifications(&pal, cx),
             Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
@@ -681,7 +685,24 @@ impl BunshnApp {
             }))
     }
 
-    fn page_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn page_voice(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let part = |title: &'static str| {
+            div()
+                .mt(px(22.))
+                .mb(px(8.))
+                .text_size(px(theme::text::MD))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title)
+        };
+        div()
+            .child(part("Read aloud"))
+            .child(card(pal, self.aloud_rows(pal, cx)))
+            .child(part("Dictation"))
+            .child(self.card_dictation(pal, cx))
+            .into_any_element()
+    }
+
+    fn card_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.settings.dictation;
         let rewrites = d.mode.instruction(&d.custom).is_some();
         let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
@@ -736,7 +757,7 @@ impl BunshnApp {
                 self.render_settings_pick(PickTarget::Dictation, 300., cx),
             ));
         }
-        div().mt(px(22.)).child(card(pal, rows)).into_any_element()
+        card(pal, rows)
     }
 
     fn page_environments(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {

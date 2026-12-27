@@ -148,6 +148,7 @@ impl BunshnApp {
         if matches!(self.dictation.phase, Phase::Recording { .. }) {
             self.toggle_dictation(window, cx);
         }
+        self.stop_reading(cx);
         if matches!(self.preview, Some(crate::preview::Preview::Html)) {
             self.close_preview(window, cx);
         }
@@ -177,6 +178,7 @@ impl BunshnApp {
             self.download_model(path, cx);
             return;
         }
+        self.hush();
         let rec = match Recorder::start() {
             Ok(r) => r,
             Err(e) => {

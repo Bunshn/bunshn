@@ -46,6 +46,7 @@ import uniffi.bunshn_mobile_core.Listener
 import uniffi.bunshn_mobile_core.Picked
 import uniffi.bunshn_mobile_core.Place
 import uniffi.bunshn_mobile_core.Reach
+import uniffi.bunshn_mobile_core.Voice
 
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
 class App : Application(), Listener {
@@ -55,6 +56,21 @@ class App : Application(), Listener {
 
     /** Replies being read aloud. */
     var speaking = 0
+
+    /** The question before the computer downloads its voice is up, or how that goes on. */
+    var voiceAsk by mutableStateOf(false)
+
+    /** Read finished replies aloud. Without a voice on the computer the user is asked first. */
+    fun readAloud(on: Boolean, failed: (String) -> Unit) {
+        prefs.readAloud = false
+        if (on) scope.launch {
+            try {
+                if (core.voice() is Voice.Missing) voiceAsk = true else prefs.readAloud = true
+            } catch (e: CoreException) {
+                failed(why(e))
+            }
+        }
+    }
 
     /** Cards with an answer typed or picked and not sent. */
     val answering = mutableSetOf<String>()

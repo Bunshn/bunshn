@@ -10,7 +10,20 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +38,7 @@ import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.Polish
+import uniffi.bunshn_mobile_core.Voice
 import uniffi.bunshn_mobile_core.loudness
 import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
@@ -108,6 +122,70 @@ class Dictation(private val app: App) {
         listening = false
         limit?.cancel()
         return recorder.stop()
+    }
+}
+
+/** Asks before the computer downloads its voice, and shows how that goes on. */
+@Composable
+fun VoiceDialog(app: App, version: Int) {
+    val scope = rememberCoroutineScope()
+    val voice = remember(version) { app.core.voiceNow() }
+    var failed by remember { mutableStateOf("") }
+    val close = { app.voiceAsk = false }
+    LaunchedEffect(voice) { if (voice == null || voice == Voice.Ready) close() }
+    val run = { after: suspend () -> Unit ->
+        scope.launch {
+            failed = ""
+            try {
+                after()
+            } catch (e: CoreException) {
+                failed = why(e)
+            }
+        }
+        Unit
+    }
+    when (voice) {
+        is Voice.Missing -> AlertDialog(
+            close,
+            title = { Text("Download the English voice?") },
+            text = {
+                val said = failed.ifEmpty { voice.why }
+                Text(
+                    "${voice.mb} MB, once, to your computer. About 1 GB of memory there while it reads." +
+                        if (said.isEmpty()) "" else "\n\n$said",
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    run {
+                        app.core.downloadVoice()
+                        app.prefs.readAloud = true
+                    }
+                }) { Text("Download") }
+            },
+            dismissButton = { TextButton(close) { Text("Not now") } },
+        )
+        is Voice.Downloading -> AlertDialog(
+            close,
+            title = { Text("Downloading the voice") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(failed.ifEmpty { "${voice.got} of ${voice.mb} MB" })
+                    LinearProgressIndicator({ voice.got.toFloat() / voice.mb.toFloat().coerceAtLeast(1f) }, Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = { TextButton(close) { Text("Hide") } },
+            dismissButton = {
+                TextButton({
+                    run {
+                        app.core.cancelVoice()
+                        app.prefs.readAloud = false
+                        close()
+                    }
+                }) { Text("Cancel") }
+            },
+        )
+        else -> {}
     }
 }
 

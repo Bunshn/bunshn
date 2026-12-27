@@ -4,6 +4,7 @@
 mod active;
 mod activity;
 mod add_tool;
+mod aloud;
 mod ask;
 mod attach;
 mod automations;
@@ -324,6 +325,7 @@ struct BunshnApp {
     term_redraw_pending: bool,
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
+    aloud: aloud::Aloud,
     updates: updater::Updates,
     /// Whether Bunshn may quit is being asked.
     #[cfg(any(target_os = "macos", test))]
@@ -616,6 +618,7 @@ impl BunshnApp {
             term_drawn: std::time::Instant::now(),
             term_redraw_pending: false,
             dictation: Default::default(),
+            aloud: Default::default(),
             updates: Default::default(),
             #[cfg(any(target_os = "macos", test))]
             quit_asked: Default::default(),
@@ -1528,6 +1531,9 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::PlanLimitsChanged(l)) => {
                 return self.limits_got(&env_id, l, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::VoiceProgress(s)) => {
+                return self.voice_progress(&env_id, s, cx);
+            }
             NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
                 return self.run_removed(thread_id, id, window, cx);
             }
@@ -1696,7 +1702,11 @@ impl BunshnApp {
                         // unless the user scrolled up.
                         self.stick_bottom();
                     }
+                    let ended = matches!(ev, Event::TurnCompleted { ok: true, .. });
                     self.tl.apply(ev);
+                    if ended {
+                        self.read_new(cx);
+                    }
                 } else if let Some(kid) = self.kids.tl.get_mut(&thread_id) {
                     let ended = matches!(ev, Event::TurnCompleted { .. });
                     kid.apply(ev);
@@ -1869,6 +1879,8 @@ impl Render for BunshnApp {
         let view = self.cview();
         if let Some(v) = &view {
             self.sync_find(cx);
+            self.aloud_sync();
+            self.follow_read();
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
         // Hidden views are not built: the chat behind Settings or a maximised panel, the
@@ -2152,6 +2164,7 @@ impl BunshnApp {
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
             Key::Dictate => self.toggle_dictation(window, cx),
+            Key::ReadAloud => self.read_last(cx),
             Key::ZoomIn => self.zoom_step(1, cx),
             Key::ZoomOut => self.zoom_step(-1, cx),
             Key::ZoomReset => self.set_zoom(1., cx),

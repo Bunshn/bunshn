@@ -70,6 +70,7 @@ commands! {
     Stop "stop" "Stop the running turn" ["ctrl-."] ["cmd-."]
     PickModel "pick-model" "Pick harness and model" ["ctrl-shift-m"] ["cmd-shift-m"]
     Dictate "dictate" "Dictate into the composer" ["ctrl-shift-space"] ["cmd-shift-space"]
+    ReadAloud "read-aloud" "Read the last reply aloud, or stop" ["ctrl-shift-r"] ["cmd-shift-r"]
     ToggleSidebar "toggle-sidebar" "Toggle sidebar" ["ctrl-b"] ["cmd-b"]
     ToggleDetails "toggle-details" "Toggle details panel" ["ctrl-shift-d"] ["cmd-shift-d"]
     ToggleDiff "toggle-diff" "Toggle diff panel" ["ctrl-shift-g"] ["cmd-shift-g"]

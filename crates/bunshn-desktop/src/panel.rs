@@ -332,6 +332,7 @@ impl BunshnApp {
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
             self.takeover_leave();
+            self.aloud_leave(cx);
             self.pull.leave();
             self.offers.at_end = None;
             self.diff.go_to = None;

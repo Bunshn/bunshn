@@ -1353,6 +1353,7 @@ impl BunshnApp {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .on_scroll(cx.listener(|app, _, _, _| app.aloud_scrolled()))
             .children(self.render_find(cx))
             .child(
                 list(
@@ -1505,7 +1506,12 @@ impl BunshnApp {
                     let group = SharedString::from(format!("amsg-{}", a.key));
                     let message = prepared.prepare(text, image_workspace().as_ref(), true);
                     let id = format!("msg{}", a.key);
-                    let shown = self.gallery_message(id, text, &message, visible_images, &pal, cx);
+                    let read = self.render_read(a.key, message.markdown(text), &pal, cx);
+                    let shown = read.unwrap_or_else(|| {
+                        self.gallery_message(id, text, &message, visible_images, &pal, cx)
+                    });
+                    let speaker = self.render_speaker(a.key, cx);
+                    let stays = self.speaker_stays(a.key);
                     self.mark_message(&format!("msg{}", a.key), a.key, message.markdown(text), cx);
                     div()
                         .group(group.clone())
@@ -1513,9 +1519,25 @@ impl BunshnApp {
                         .flex_col()
                         .gap(px(2.))
                         .child(shown)
-                        .when(self.settings.show_timestamps, |d| {
-                            d.child(hover_time(*at, group, &pal))
-                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .ml(px(-5.))
+                                .child(
+                                    div()
+                                        .when(!stays, |d| {
+                                            d.opacity(0.)
+                                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                        })
+                                        .child(speaker),
+                                )
+                                .when(self.settings.show_timestamps, |d| {
+                                    d.child(hover_time(*at, group, &pal))
+                                }),
+                        )
+                        .children(self.render_voice_ask(a.key, cx))
                         .into_any_element()
                 }
                 _ => div().into_any_element(),
