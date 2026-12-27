@@ -82,7 +82,7 @@ static QUEUE: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
         .spawn(move || {
             for job in jobs {
                 let path = std::env::var_os("PATH").unwrap_or_default();
-                let drawn = match installed(&path) {
+                let drawn = match installed(&path, Path::new(SNAPS)) {
                     Some(browser) => draw(&browser, &job.html, job.width, TIMEOUT),
                     None => Err("this needs Chrome, Chromium, Edge or Brave".into()),
                 };
@@ -99,9 +99,14 @@ pub fn request(html: String, width: f32, reply: Reply) {
     }
 }
 
-fn installed(path: &OsStr) -> Option<PathBuf> {
+/// Where snaps have their programs. Looked at even if it is not in the path: Ubuntu's
+/// /usr/bin/chromium-browser is a script that starts the snap, and does not look like one.
+const SNAPS: &str = "/snap/bin";
+
+fn installed(path: &OsStr, snaps: &Path) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|d| d.is_absolute())
+        .chain([snaps.to_owned()])
         .collect();
     let file = |name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file());
     NAMES.into_iter().find_map(file)
@@ -113,6 +118,33 @@ fn snap_dir(name: &str) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// Deletes the profiles of a Bunshn that ended while it drew.
+pub fn clear_old() {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let snaps = home.and_then(|home| std::fs::read_dir(home.join("snap")).ok());
+    let snaps = snaps.into_iter().flatten().flatten();
+    for dir in snaps.map(|snap| snap.path().join("common")) {
+        clear_old_in(&dir);
+    }
+    clear_old_in(&std::env::temp_dir());
+}
+
+fn clear_old_in(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = (name.to_str())
+            .and_then(|name| name.strip_prefix(PROFILE)?.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        // Another Bunshn may be drawing.
+        if pid.is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// What a profile's folder is called, before the process id and the time.
+const PROFILE: &str = "bunshn-page-";
+
 /// A folder only we can read, deleted with this.
 struct Profile(PathBuf);
 
@@ -123,7 +155,7 @@ impl Profile {
         let parent = name.filter(|_| snap).and_then(snap_dir);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let dir = parent.unwrap_or_else(std::env::temp_dir).join(format!(
-            "bunshn-page-{}-{}",
+            "{PROFILE}{}-{}",
             std::process::id(),
             now.unwrap_or_default().as_nanos()
         ));
@@ -308,23 +340,45 @@ fn draw(browser: &Path, html: &str, width: f32, time: Duration) -> Result<Snapsh
     Browser::start(browser, time)?.picture(html, width)
 }
 
+/// Runs after `NO_WEBRTC` and takes every frame out of the page before scripts run in it: one with
+/// a page of its own (`srcdoc`) would have WebRTC again, and neither Chrome nor Firefox obeys the
+/// CSP's `webrtc 'block'`. Other frames could not load anything. A frame in a shadow root would be
+/// out of its sight, so there are none: `page` renames the attribute that declares one, and what
+/// makes one from a script is gone. It keeps the function it needs, for the page may replace it.
+const NO_INNER: &str = r"(() => {
+  for (const [of, names] of [[Element, ['attachShadow', 'setHTMLUnsafe']],
+    [ShadowRoot, ['setHTMLUnsafe']], [Document, ['write', 'writeln']]])
+    for (const name of names) delete of.prototype[name];
+  delete Document.parseHTMLUnsafe;
+  const remove = Function.prototype.call.bind(Element.prototype.remove);
+  const frames = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'iframe');
+  new MutationObserver(() => { while (frames[0]) remove(frames[0]); })
+    .observe(document, { childList: true, subtree: true });
+})()";
+
 /// The page for "Open in browser". Scripts run, in a frame that has nothing of the browser's: no
 /// storage, no other windows, no forms. The CSP of the outer page holds for the frame too, and
 /// keeps it from going to another address, which a page of its own could always do. What is left:
-/// a browser may look up and connect to a host the page names before it refuses to go there. It
-/// sends that host nothing.
+/// a browser may look up and connect to a host the page names before it refuses to go there. No
+/// request is sent, but the host sees the address of this computer, and a script can put data in
+/// the name that is looked up.
 fn page(src: &str, base: &Base) -> String {
-    let inner = document(src, base, true)
+    let mut src = src.to_owned();
+    let lower = src.to_ascii_lowercase();
+    for (at, declared) in lower.match_indices("shadowrootmode") {
+        src.replace_range(at..at + declared.len(), "data-shadow-md");
+    }
+    let inner = document(&src, base, true)
         .replacen(
             "</head>",
-            &format!("<script>{NO_WEBRTC}</script></head>"),
+            &format!("<script>{NO_WEBRTC};{NO_INNER}</script></head>"),
             1,
         )
         .replace('&', "&amp;")
         .replace('"', "&quot;");
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta \
-         http-equiv=\"Content-Security-Policy\" content=\"{CSP_SCRIPTS}; webrtc 'block'\">\
+         http-equiv=\"Content-Security-Policy\" content=\"{CSP_SCRIPTS}\">\
          <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><title>Preview</title>\
          <style>html,body{{margin:0;height:100%}}iframe{{display:block;border:0;width:100%;\
          height:100%}}</style></head><body><iframe sandbox=\"allow-scripts\" srcdoc=\"{inner}\">\
@@ -332,17 +386,32 @@ fn page(src: &str, base: &Base) -> String {
     )
 }
 
+/// What `command` prints. It is ended after `time`.
+fn printed(command: &mut Command, time: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(std::io::read_to_string(stdout?).ok()?).ok());
+    let text = rx.recv_timeout(time).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    text
+}
+
 /// Writes `src` as a page and says where, for the default browser to open. There is one such
 /// file: the last page opened.
 pub fn save_page(src: &str, base: &Base, data_dir: &Path) -> std::io::Result<url::Url> {
     // Ubuntu's own Firefox and Chromium are snaps: their desktop files are "firefox_firefox".
-    let asked = Command::new("xdg-settings")
-        .args(["get", "default-web-browser"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let default = asked.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let snap = default.ok().and_then(|d| snap_dir(d.split_once('_')?.0));
+    let default = printed(
+        Command::new("xdg-settings").args(["get", "default-web-browser"]),
+        Duration::from_secs(2),
+    );
+    let snap = default.and_then(|d| snap_dir(d.split_once('_')?.0));
     let file = snap
         .unwrap_or_else(|| data_dir.to_owned())
         .join("bunshn-preview.html");
@@ -486,10 +555,52 @@ mod tests {
     fn finds_a_browser_that_can_draw() {
         let file = fake("found", "");
         let dir = file.parent().unwrap();
-        assert_eq!(installed(dir.as_os_str()), Some(file.clone()));
-        std::fs::rename(&file, dir.join("firefox")).unwrap();
-        assert_eq!(installed(dir.as_os_str()), None);
+        let none = Path::new("/none");
+        assert_eq!(installed(dir.as_os_str(), none), Some(file.clone()));
+        // Ubuntu's script for the snap: the snap itself is found, in the path or not.
+        let script = dir.join("chromium-browser");
+        std::fs::rename(&file, &script).unwrap();
+        assert_eq!(installed(dir.as_os_str(), none), Some(script.clone()));
+        let snaps = dir.join("snaps");
+        std::fs::create_dir(&snaps).unwrap();
+        std::fs::write(snaps.join("chromium"), "").unwrap();
+        let found = installed(dir.as_os_str(), &snaps);
+        assert_eq!(found, Some(snaps.join("chromium")));
+        std::fs::rename(&script, dir.join("firefox")).unwrap();
+        assert_eq!(installed(dir.as_os_str(), none), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_profiles_go_and_others_stay() {
+        let dir = std::env::temp_dir().join(format!("bunshn-old-{}", std::process::id()));
+        // No process has a number this high.
+        let old = dir.join(format!("{PROFILE}4294967295-1"));
+        let ours = dir.join(format!("{PROFILE}{}-1", std::process::id()));
+        let other = dir.join("bunshn-page-notes");
+        for dir in [&old.join("Default"), &ours, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        clear_old_in(&dir);
+        assert_eq!(
+            [&old, &ours, &other].map(|d| d.exists()),
+            [false, true, true]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_that_hangs_says_nothing() {
+        let sh = |script: &str| printed(Command::new("sh").args(["-c", script]), WAIT);
+        const WAIT: Duration = Duration::from_millis(500);
+        assert_eq!(
+            sh("echo firefox_firefox.desktop").unwrap(),
+            "firefox_firefox.desktop\n"
+        );
+        let start = Instant::now();
+        // The second one also leaves a child with the pipe.
+        assert_eq!((sh("exec sleep 20"), sh("sleep 5; true")), (None, None));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -503,6 +614,9 @@ mod tests {
         assert_eq!(rest, "></iframe></body></html>");
         assert!(inner.contains("<p title=&quot;a &amp; b&quot;></iframe>"));
         assert!(inner.find("RTCPeerConnection").unwrap() < inner.find("go()").unwrap());
+        // A closed shadow root in the markup would hide a frame from `NO_INNER`.
+        let html = page("é<template ShadowRootMode=closed>", &base());
+        assert!(html.contains("é<template data-shadow-md=closed>"));
     }
 
     /// With the browser of this computer. The picture may not even connect. The page that opens
@@ -512,9 +626,15 @@ mod tests {
     fn pages_cannot_reach_the_network() {
         use std::net::{TcpListener, UdpSocket};
 
-        let browser = installed(&std::env::var_os("PATH").unwrap()).expect("a browser");
+        let path = std::env::var_os("PATH").unwrap();
+        let browser = installed(&path, Path::new(SNAPS)).expect("a browser");
+        let firefox = std::env::split_paths(&path).map(|d| d.join("firefox"));
+        let firefox = firefox.into_iter().find(|p| p.is_file());
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Firefox sends no WebRTC to 127.0.0.1. This sends nothing, but tells our own address.
+        let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.connect("192.0.2.1:9").unwrap();
+        let udp = UdpSocket::bind((udp.local_addr().unwrap().ip(), 0)).unwrap();
         tcp.set_nonblocking(true).unwrap();
         udp.set_nonblocking(true).unwrap();
         let web = format!("http://{}", tcp.local_addr().unwrap());
@@ -523,19 +643,39 @@ mod tests {
             "<link rel=preconnect href='{web}'><link rel=prefetch href='{web}/p'>\
              <meta http-equiv=refresh content='1;url={web}/r'>"
         );
-        let body = format!(
-            "<img src='{web}/i'><iframe src='{web}/s'></iframe><p style='height:300px'>text</p>\
-             <script>
-             const call = w => {{ try {{
+        let call = format!(
+            "w => {{ try {{
                  const c = new w.RTCPeerConnection({{ iceServers: [{{ urls: '{stun}' }}] }});
                  c.createDataChannel('x');
                  c.createOffer().then(o => c.setLocalDescription(o));
-             }} catch {{}} }};
+             }} catch {{}} }}"
+        );
+        let body = format!(
+            "<img src='{web}/i'><iframe src='{web}/s'></iframe><p style='height:300px'>text</p>\
+             <script>
+             const call = {call};
              call(window);
-             call(document.body.appendChild(document.createElement('iframe')).contentWindow);
+             const frame = () => document.body.appendChild(document.createElement('iframe'));
+             try {{ call(frame().contentWindow) }} catch {{}}
+             const inner = '<script>(' + call + ')(window)<' + '/script>';
+             frame().srcdoc = inner;
+             const bare = frame();
+             bare.srcdoc = inner;
+             bare.src = 'javascript:void 0';
+             bare.removeAttribute('srcdoc');
+             const own = JSON.stringify('javascript:' + JSON.stringify(inner))
+                 .replaceAll('</', '<\\\\/');
+             const deep = document.createElement('iframe');
+             deep.srcdoc = inner;
+             frame().srcdoc = deep.outerHTML;
+             frame().srcdoc = `<script>setTimeout(() => location = ${{own}}, 300)<` + '/script>';
+             const host = document.body.appendChild(document.createElement('div'));
+             try {{ host.attachShadow({{ mode: 'open', clonable: true }}) }} catch {{}}
+             const twin = document.body.appendChild(host.cloneNode(true));
+             twin.shadowRoot?.append(deep);
              fetch('{web}/f').catch(() => {{}});
              open('{web}/o');
-             setTimeout(() => location = '{web}/l', 500);
+             setTimeout(() => location = '{web}/l', 3000);
              </script>"
         );
         let shot = draw(&browser, &(hints.clone() + &body), 400., TIMEOUT).unwrap();
@@ -547,31 +687,58 @@ mod tests {
         assert!(tcp.accept().is_err(), "the picture connected");
         assert!(udp.recv(&mut [0; 64]).is_err());
 
-        for (what, src) in [("the page", &body), ("a hint", &hints)] {
-            let dir = Profile::new(Path::new("x")).unwrap();
-            let url = save_page(src, &base(), &dir.0).unwrap();
-            let mut child = Command::new(&browser)
-                .args(["--headless=new", "--no-first-run", url.as_str()])
-                .arg("--remote-debugging-port=0")
-                .arg(format!("--user-data-dir={}", dir.0.display()))
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            std::thread::sleep(Duration::from_secs(4));
-            let _ = child.kill();
-            let _ = child.wait();
-            assert!(
-                udp.recv(&mut [0; 64]).is_err(),
-                "{what} sent a WebRTC packet"
-            );
-            while let Ok((mut connection, _)) = tcp.accept() {
-                connection.set_nonblocking(false).unwrap();
-                let wait = Some(Duration::from_millis(200));
-                connection.set_read_timeout(wait).unwrap();
-                let mut sent = [0; 64];
-                let n = connection.read(&mut sent).unwrap_or(0);
-                let sent = &sent[..n];
-                assert!(sent.is_empty(), "{what}: {}", String::from_utf8_lossy(sent));
+        let mut browsers = vec![(browser, vec!["--headless=new", "--remote-debugging-port=0"])];
+        browsers.extend(firefox.map(|f| (f, vec!["--headless", "--no-remote"])));
+        let declared = format!(
+            "<div><template ShadowRootMode=closed><iframe srcdoc=\"<script>
+             const c = new RTCPeerConnection({{ iceServers: [{{ urls: '{stun}' }}] }});
+             c.createDataChannel('x');
+             c.createOffer().then(o => c.setLocalDescription(o));
+             </script>\"></iframe></template></div>"
+        );
+        let body = body + &declared;
+        // The page puts another in its own place, where nothing of ours has run.
+        let replaced = format!(
+            "<script>
+             const call = {call};
+             const page = '<script>(' + call + ')(window)<' + '/script>';
+             setTimeout(() => location = 'javascript:' + JSON.stringify(page), 300);
+             </script>"
+        );
+        let pages = [
+            ("the page", &body),
+            ("a hint", &hints),
+            ("another", &replaced),
+        ];
+        for (browser, args) in &browsers {
+            for (what, src) in pages {
+                let dir = Profile::new(Path::new("x")).unwrap();
+                let url = save_page(src, &base(), &dir.0).unwrap();
+                let mut run = Command::new(browser);
+                match browser.ends_with("firefox") {
+                    true => run.arg("--profile").arg(&dir.0),
+                    false => run.arg(format!("--user-data-dir={}", dir.0.display())),
+                };
+                let mut child = run
+                    .args(args)
+                    .arg(url.as_str())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                std::thread::sleep(Duration::from_secs(5));
+                let _ = child.kill();
+                let _ = child.wait();
+                let what = format!("{what} in {}", browser.display());
+                assert!(udp.recv(&mut [0; 64]).is_err(), "{what} sent WebRTC");
+                while let Ok((mut connection, _)) = tcp.accept() {
+                    connection.set_nonblocking(false).unwrap();
+                    let wait = Some(Duration::from_millis(200));
+                    connection.set_read_timeout(wait).unwrap();
+                    let mut sent = [0; 64];
+                    let n = connection.read(&mut sent).unwrap_or(0);
+                    let sent = &sent[..n];
+                    assert!(sent.is_empty(), "{what}: {}", String::from_utf8_lossy(sent));
+                }
             }
         }
     }
