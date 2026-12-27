@@ -11,6 +11,8 @@ mod attach;
 mod automations;
 mod below;
 mod branchmenu;
+#[cfg(target_os = "linux")]
+mod browser;
 mod cards;
 mod children;
 mod chrome;

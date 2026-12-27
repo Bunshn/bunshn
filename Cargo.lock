@@ -990,6 +990,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "bunshn-brand",
  "bunshn-client",
  "bunshn-dictate",
