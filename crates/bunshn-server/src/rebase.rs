@@ -494,8 +494,8 @@ impl Place<'_> {
             let more = git::paths(&git::run_git(&self.root, &args, LOCAL)?.stdout);
             if !more.is_empty() {
                 bail!(
-                    "changed, but not part of this commit: {}. Undo or stash that first, as a \
-                     rebase cannot go on over it",
+                    "changed, but not part of this commit: {}. A rebase cannot go on over \
+                     that: revert those files first, and keep a copy elsewhere of what you need",
                     merge::named(more.iter().map(String::as_str))
                 );
             }
@@ -1301,6 +1301,25 @@ mod tests {
         let names = rig.git(&["show", "--format=", "--name-only", "HEAD"]);
         assert_eq!(names, "a.txt");
         assert_eq!(rig.git(&["status", "--porcelain"]), "?? new.txt");
+    }
+
+    /// Windows has no executable bit on disk, and a file in conflict has it only in its sides.
+    #[test]
+    fn a_solved_file_of_a_commit_stays_executable() {
+        let rig = Rig::new();
+        rig.git(&["config", "core.filemode", "false"]);
+        // From the first commit on, so that each side has it.
+        for branch in ["main", "mine"] {
+            rig.git(&["switch", "-q", branch]);
+            rig.git(&["update-index", "--chmod=+x", "a.txt"]);
+            rig.git(&["commit", "-q", "--amend", "--no-edit"]);
+        }
+        rig.stop();
+        rig.write("a.txt", "both\n");
+        assert_eq!(rig.place().finish_merge().unwrap(), SyncOutcome::Done);
+        assert_eq!(rig.text("a.txt"), "both\n");
+        let tree = rig.git(&["ls-tree", "HEAD", "a.txt"]);
+        assert!(tree.starts_with("100755"), "{tree}");
     }
 
     /// Also those that no record names.
