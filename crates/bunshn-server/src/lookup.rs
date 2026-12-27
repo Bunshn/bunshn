@@ -690,7 +690,8 @@ mod tests {
     }
 
     /// The key of a shared tool.
-    const KEY: &str = "k3y-0123456789-abcdefghij";
+    /// No part of it that a test looks for can be in a random mark or id, which are hexadecimal.
+    const KEY: &str = "k3y-ghijklmnop-qrstuvwxyz";
 
     impl Rig {
         fn shares_key(&self) {
@@ -1039,13 +1040,13 @@ mod tests {
         r.say(&r.me, Role::User, "now");
         for query in ["needle", "title"] {
             let found = r.ask("search_threads", json!({"query": query})).unwrap();
-            for part in ["k3y", "0123", "abcd", "ghij"] {
+            for part in ["k3y", "ghij", "mnop", "wxyz"] {
                 assert!(!found.contains(part), "{found}");
             }
             assert!(found.contains("[secret"), "{found}");
         }
         // Nor does it say that a guess is right.
-        let guess = r.ask("search_threads", json!({"query": "0123456789"}));
+        let guess = r.ask("search_threads", json!({"query": "ghijklmnop"}));
         assert!(guess.unwrap().contains("; 0 places in 0 threads"));
     }
 
