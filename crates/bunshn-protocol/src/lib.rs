@@ -1624,7 +1624,8 @@ pub enum Request {
         pcm: Vec<i16>,
     },
     /// Text to speech on the server's machine: at most `MAX_SPEAK_CHARS` of plain English,
-    /// in a Kokoro voice ("bf_emma"). Responds `Audio`.
+    /// in a Kokoro voice ("bf_emma"). Responds `Audio`. Refused while the voice is not there
+    /// (`GetVoice`).
     Speak {
         text: String,
         voice: String,
@@ -2205,6 +2206,20 @@ pub enum Request {
     GetPromptSuggestions {
         provider: Provider,
     },
+    /// Whether this server can `Speak` in `voice`. Responds `Voice`, as the next three
+    /// (appended, v26).
+    GetVoice {
+        voice: String,
+    },
+    /// Fetch what `voice` still needs, for which the user was asked: nothing else starts it.
+    /// `VoiceProgress` tells how it goes on.
+    DownloadVoice {
+        voice: String,
+    },
+    /// End the download and delete what had arrived.
+    CancelVoiceDownload,
+    /// Delete every voice and the model from the disk and the memory.
+    RemoveVoice,
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2569,6 +2584,10 @@ impl Request {
             | Request::SetGoalDefaults(_)
             | Request::SetPromptSuggestions { .. }
             | Request::GetPromptSuggestions { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2749,6 +2768,8 @@ pub enum Response {
     GoalWouldEnd(Vec<String>),
     /// `Request::SetPromptSuggestions` (appended, v32).
     PromptSuggestions(bool),
+    /// Appended, v26.
+    Voice(VoiceState),
 }
 
 /// What one file of a project offers as actions.
@@ -3208,6 +3229,23 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         text: String,
     },
+    /// How the download of a voice goes on, or that it or a removal ended (appended, v26).
+    VoiceProgress(VoiceState),
+}
+
+/// The files that `Request::Speak` needs for one voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceState {
+    /// `bytes` are to be fetched. `why`: how the last download failed, in words for the user.
+    Missing {
+        bytes: u64,
+        why: Option<String>,
+    },
+    Downloading {
+        got: u64,
+        bytes: u64,
+    },
+    Ready,
 }
 
 /// How much of its plan the account that a harness is signed in to has used.

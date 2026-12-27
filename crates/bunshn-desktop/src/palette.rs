@@ -636,6 +636,12 @@ impl BunshnApp {
                 }
                 if view.is_some() {
                     cmd("Dictate", "mic", key(Cmd::Dictate), Act::Run(Cmd::Dictate));
+                    cmd(
+                        "Read the last reply aloud",
+                        "volume-2",
+                        key(Cmd::ReadAloud),
+                        Act::Run(Cmd::ReadAloud),
+                    );
                 }
                 cmd(
                     "Overview",

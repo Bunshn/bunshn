@@ -558,7 +558,7 @@ Ctrl+, opens settings. Esc closes them.
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off; for Claude Code, whether it suggests the next prompt |
-| Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
+| Voice | [reading aloud](#reading-replies-aloud): the English voice, its speed, every reply; dictation: the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
 | Keybindings | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
@@ -580,6 +580,14 @@ the old one comes back with your data as it was. The Linux `.deb` only tells you
 Turn it off with **Update automatically**: then only **Look now** checks.
 A check asks GitHub for the list of releases, and says nothing about you or your projects.
 
+### Reading replies aloud
+
+On Windows for now. The speaker button under a reply, or Ctrl+Shift+R for the last one, reads it in
+English. The first time Bunshn asks before it downloads the voice (318 MB); Settings > Voice removes it again. The computer
+you sit at speaks, also for threads on other machines. The paragraph you hear is marked, and the
+bar above the message box goes back, pauses, goes on and changes the speed. **After every reply**
+reads each new reply of the open thread by itself.
+
 ## Keyboard shortcuts
 
 These are the defaults; change them in Settings > Keybindings. On macOS they have Cmd in place of
@@ -597,6 +605,7 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+G | Toggle Diff tab |
 | Ctrl+J, Ctrl+` | Toggle terminal |
 | Ctrl+Shift+Space | Dictate (Windows) |
+| Ctrl+Shift+R | Read the last reply aloud, or stop (Windows) |
 | Ctrl+=, Ctrl++ | Zoom in (Windows) |
 | Ctrl+- | Zoom out (Windows) |
 | Ctrl+0 | Reset zoom (Windows) |

@@ -7,6 +7,7 @@ mod math;
 mod mel;
 pub mod mic;
 mod model;
+pub mod play;
 
 pub use mel::SAMPLE_RATE;
 pub use model::Model;
@@ -27,7 +28,9 @@ pub enum Error {
     Format(String),
     #[error("{0}")]
     Mic(String),
-    #[error("microphone capture is only built for Windows so far")]
+    #[error("{0}")]
+    Speaker(String),
+    #[error("sound is only built for Windows so far")]
     Unsupported,
     #[error("could not run curl to download the model: {0}")]
     Curl(std::io::Error),

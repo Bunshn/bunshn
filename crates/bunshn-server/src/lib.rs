@@ -199,6 +199,7 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     plans: plan::Plans,
+    voices: Arc<speak::Voices>,
     commands: Arc<commands::Commands>,
     updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
@@ -1109,10 +1110,33 @@ impl Core {
                 self.client_list()
             }
             Request::Speak { text, voice } => {
-                let data = lock(&self.store).data_dir().to_path_buf();
-                tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
+                let voices = self.voices.clone();
+                tokio::task::spawn_blocking(move || voices.speak(&text, &voice))
                     .await
                     .map_err(|e| internal_err(e.into()))?
+            }
+            Request::GetVoice { voice } => {
+                speak::check(&voice)?;
+                Ok(Response::Voice(self.voices.state(&voice)))
+            }
+            Request::DownloadVoice { voice } => {
+                speak::check(&voice)?;
+                let store = self.store.clone();
+                Ok(Response::Voice(self.voices.download(&voice, move |s| {
+                    lock(&store).ephemeral(EphemeralEvent::VoiceProgress(s))
+                })))
+            }
+            Request::CancelVoiceDownload | Request::RemoveVoice => {
+                let voices = self.voices.clone();
+                let remove = matches!(req, Request::RemoveVoice);
+                let state = tokio::task::spawn_blocking(move || match remove {
+                    true => voices.remove(),
+                    false => voices.cancel(),
+                })
+                .await
+                .map_err(|e| internal_err(e.into()))?;
+                lock(&self.store).ephemeral(EphemeralEvent::VoiceProgress(state.clone()));
+                Ok(Response::Voice(state))
             }
             Request::OpenTerminal {
                 thread_id,
@@ -1790,6 +1814,7 @@ impl Server {
             (Provider::Codex, codex_bin.clone()),
             (Provider::Grok, grok_spec.bin.clone()),
         ];
+        let voices = Arc::new(speak::Voices::new(&config.data_dir));
         let core = Arc::new(Core {
             pr: workspace::PrTools {
                 hosts: workspace::Hosts {
@@ -1834,6 +1859,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             plans: Default::default(),
+            voices,
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
@@ -1913,6 +1939,8 @@ impl Server {
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
         self.core.auto.stop();
+        let voices = self.core.voices.clone();
+        let _ = tokio::task::spawn_blocking(move || voices.cancel()).await;
         self.core.claude.shutdown().await;
         self.core.opencode.shutdown().await;
         self.core.codex.shutdown().await;
@@ -2325,7 +2353,8 @@ impl Follows {
             | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::PromptSuggested { .. }
-            | EphemeralEvent::PlanLimitsChanged(_) => true,
+            | EphemeralEvent::PlanLimitsChanged(_)
+            | EphemeralEvent::VoiceProgress(_) => true,
         }
     }
 }
@@ -2367,6 +2396,8 @@ fn lane(req: &Request) -> Lane {
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }
+        | Request::CancelVoiceDownload
+        | Request::RemoveVoice
         | Request::ListModels { .. }
         | Request::ListAgents { .. }
         | Request::ListToolServers { .. }

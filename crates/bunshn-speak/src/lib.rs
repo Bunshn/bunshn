@@ -111,6 +111,11 @@ pub fn valid_voice(voice: &str) -> bool {
     VOICES.iter().any(|(v, ..)| *v == voice)
 }
 
+/// The ids of all voices.
+pub fn voices() -> impl Iterator<Item = &'static str> {
+    VOICES.iter().map(|(v, ..)| *v)
+}
+
 fn british(voice: &str) -> bool {
     voice.starts_with('b')
 }

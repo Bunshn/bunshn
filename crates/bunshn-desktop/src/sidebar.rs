@@ -1355,6 +1355,12 @@ impl BunshnApp {
                     .into_any_element(),
             ),
             // One line has room for the pull request or the age.
+            ThreadStatus::Idle if self.reading_of() == Some(&t.id) => Some(
+                icon("volume-2")
+                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                    .text_color(pal.primary)
+                    .into_any_element(),
+            ),
             ThreadStatus::Idle if !two_lines && t.pr.is_some() => {
                 t.pr.as_ref()
                     .map(|pr| pr_badge(ix, pr, true, pal).into_any_element())

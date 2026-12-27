@@ -5,11 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use bunshn_client::aloud::{CODE, DIAGRAM, plain};
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
     ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
     ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
+    VoiceState,
 };
 
 use crate::Link;
@@ -43,6 +45,8 @@ pub enum Diagram {
 #[derive(Default)]
 pub struct State {
     pub conn: Link,
+    /// Of the computer's voice, once it said.
+    pub voice: Option<VoiceState>,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     /// The messages that wait for the end of their thread's turn, oldest first.
@@ -326,6 +330,10 @@ impl State {
                 self.on_log(&thread_id, |log, _| log.think(&text));
                 true
             }
+            EphemeralEvent::VoiceProgress(s) => {
+                self.voice = Some(s);
+                true
+            }
             _ => false,
         }
     }
@@ -599,8 +607,8 @@ pub fn speakable(rows: &[Row]) -> Vec<String> {
     let mut out = Vec::new();
     for row in turn {
         let text = match row {
-            Row::Diagram { .. } => "There is a diagram here.".to_owned(),
-            Row::Assistant(t) if t.starts_with("```") => "There is a code block here.".to_owned(),
+            Row::Diagram { .. } => DIAGRAM.to_owned(),
+            Row::Assistant(t) if t.starts_with("```") => CODE.to_owned(),
             Row::Assistant(t) => plain(t),
             _ => continue,
         };
@@ -610,30 +618,6 @@ pub fn speakable(rows: &[Row]) -> Vec<String> {
         }
     }
     out
-}
-
-/// Markdown without its marks: emphasis, code ticks, heading and quote prefixes, bullets,
-/// and links (the label stays, the address goes).
-fn plain(markdown: &str) -> String {
-    let mut out = String::new();
-    for line in markdown.lines() {
-        let line = line.trim_start().trim_start_matches(['#', '>', ' ']);
-        let line = line.strip_prefix("- ").unwrap_or(line);
-        let mut rest = line;
-        while let Some(c) = rest.chars().next() {
-            rest = &rest[c.len_utf8()..];
-            match c {
-                '*' | '`' | '\\' | '[' => {}
-                // "](address)" ends a link.
-                ']' if rest.starts_with('(') => {
-                    rest = rest.find(')').map_or("", |i| &rest[i + 1..]);
-                }
-                _ => out.push(c),
-            }
-        }
-        out.push('\n');
-    }
-    out.trim().to_owned()
 }
 
 #[cfg(test)]
