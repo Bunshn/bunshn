@@ -193,6 +193,9 @@ you can by hand:
 gh workflow run release.yml --ref dev -f macos=X.Y.Z-dev.N
 ```
 
+This works for v0.5.0-dev.33 or later: the `sign.mjs` of an older one has no `macos` mode, so its run would
+fail after the whole build and publish nothing.
+
 That run builds the commit of the release, also when `dev` has moved on. `add-macos` adds the zip and then
 its signed list, `bunshn-X.Y.Z-dev.N-macos-update.txt` with its `.sig` (`packaging/release/add-macos.mjs`).
 Bunshn on macOS takes only a release that has the list, so one without reads as "Up to date" there. Runs
@@ -223,8 +226,18 @@ The update key is used in one more job for this, `sign-macos`, which like `sign`
 packages, in the same environment. The token of `add-macos` can write to every release, as GitHub knows no
 narrower one; the script adds three files, by name, to the release of its own version and commit. That of
 `start-macos` may start, stop and delete any workflow run (`actions: write`, again the narrowest); the job
-has no checkout. The attestation of the zip names the commit of `dev` whose workflow ran, which can be a
-later one than that of the release.
+has no checkout.
+
+The attestation of the zip names the head of `dev` when the run was started, which can be a later commit than
+that of the release. So it does not by itself prove which commit the zip was built of: the check in
+`macos-release` does.
+
+All this relies on three settings of the repository:
+
+- the environment `release` is limited to the branches `dev` and `main`, and `UPDATE_KEY` is a secret of it
+  and nowhere else;
+- only admins update `dev`;
+- immutable releases are off, or no macOS files can be added to a release that is out.
 
 It is not a workflow file of its own because GitHub starts one by hand, or after another (`workflow_run`),
 only if the default branch, `main`, has it, and because the update test and the line under "Who can publish"
