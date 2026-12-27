@@ -204,7 +204,8 @@ The update key is used in one more job for this, `sign-macos`, which like `sign`
 packages. The token of `add-macos` can write to every release, as GitHub knows no narrower one; the script
 adds three files, by name, to the release of its own version and commit.
 
-`macos.yml` is apart from all this: it lints, tests and tries the app and its update on every push to `dev`.
+`macos.yml` is apart from all this: it lints and tests on every push to `dev`, and tries the app and its
+update when the push touches the updater, the start, packaging or the build (the list is in its job `changes`).
 
 ### The install scripts
 

@@ -1,7 +1,7 @@
 name: macOS
-# Whether Bunshn builds, passes its tests and starts on Apple Silicon. A check of its own: nothing
-# waits for it, and a release does not use it. It may be red. The app it builds is kept as an artifact
-# to try by hand: ad hoc signed, not attested, and not a release.
+# Whether Bunshn passes its tests on Apple Silicon and, where a push could break that, updates itself
+# and starts. A check of its own: nothing waits for it, and a release does not use it. It may be red.
+# The app to try by hand comes from a release (release.yml `build-macos`).
 on:
   push:
     branches: [dev, 'parity/p2-macos-*']
@@ -11,14 +11,46 @@ on:
 permissions:
   contents: read
 
-# A new push stops the run of the old one.
-concurrency:
-  group: macos-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  # Whether the push could break an update or the start of the app. When in doubt, yes.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      update: ${{ steps.paths.outputs.update }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        # Against the branch before the push. If that is not there, as for a new branch: yes.
+        run: |
+          update=true
+          if files=$(git -c core.quotePath=false diff --name-only --no-renames "$BEFORE" HEAD --); then
+            grep -qE "$PATHS" <<<"$files" || update=false
+          fi
+          echo "update=$update" | tee -a "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+          # A pattern on each line: the updater; the start of the app and of its server; packaging and
+          # the list of an update; what decides how it is built; and this file.
+          PATHS: |-
+            ^crates/bunshn-(update|client)/
+            ^crates/bunshn-desktop/src/(main|net|update|updater|mac)\.rs$
+            ^crates/bunshn-server/src/(main|lib|update|port|identity|shell_path)\.rs$
+            ^packaging/(macos/|release/sign\.mjs$)
+            ^scripts/release-(build|notices)\.ps1$
+            ^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/[^/]+/(Cargo\.toml|build\.rs))$
+            ^\.github/workflows/macos\.yml$
+
   # Not named `check`: the "main" ruleset goes by that name (ci.yml).
   macos:
+    # A push that comes meanwhile waits, and a further one takes its place: Macs are few. Not for the
+    # whole workflow: a push whose `update` is needed must not lose its place to one without.
+    concurrency:
+      group: macos-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -32,65 +64,26 @@ jobs:
         with:
           persist-credentials: false
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
-      # No build cache: it would push the Windows and Linux ones out of GitHub's 10 GB.
+      # This job ships nothing. `update` has no cache: it builds as a release does.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       # Each step runs even if one before it failed, so that one run shows all there is to mend.
       # The tests take about 8 minutes.
       - if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: cargo test --workspace --locked --no-fail-fast
-
-  install:
-    uses: ./.github/workflows/install.yml
-    with:
-      os: '["macos-26"]'
-
-  # Bunshn.app, as a user would get it, opened on this Mac.
-  app:
-    runs-on: macos-26
-    timeout-minutes: 60
-    env:
-      # packaging/macos/package.sh checks it.
-      MACOSX_DEPLOYMENT_TARGET: '12.0'
-      VERSION: 0.0.0-dev
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: echo "DIR=bunshn-$VERSION-macos-aarch64" >> "$GITHUB_ENV"
-      # What can be wrong with the licences comes before the long build. No build cache.
-      - run: pwsh -File scripts/release-notices.ps1 -Out "$DIR"
-      - run: pwsh -File scripts/release-build.ps1
-      - name: Package
-        run: |
-          cp target/release/bunshn-{server,desktop,updater} "$DIR"
-          sh packaging/macos/package.sh "$DIR" "$VERSION"
-      - name: Start the app
-        timeout-minutes: 10
-        run: |
-          ditto -x -k "$DIR.zip" "$RUNNER_TEMP/app"
-          bash packaging/macos/start-test.sh "$RUNNER_TEMP/app/Bunshn.app" "$RUNNER_TEMP/start"
+      # The install lines, as install.yml runs them elsewhere. Last, as they put programs in place.
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos-screens
-          path: ${{ runner.temp }}/start/*.png
-          if-no-files-found: ignore
-          retention-days: 7
-      # Only an app that started. As it is: a zip in a zip would only be in the way.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: ${{ env.DIR }}.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+        timeout-minutes: 10
+        run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs
 
   # Two versions, and the first one updates itself to the second. With a key made here, which ends
   # with this Mac: the release's key is in an environment that this workflow does not name.
   update:
+    needs: changes
+    if: needs.changes.outputs.update == 'true'
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -127,3 +120,16 @@ jobs:
         run: >
           bash packaging/macos/update-test.sh "bunshn-$OLD-macos-aarch64.zip" "bunshn-$NEW-macos-aarch64.zip"
           "$RUNNER_TEMP/key.pem" target/debug/examples/ask_update "$RUNNER_TEMP/update"
+      # Its window, menu and Dock. After the update, which wants a Mac where no Bunshn has run.
+      - name: Start the app
+        timeout-minutes: 10
+        run: |
+          ditto -x -k "bunshn-$NEW-macos-aarch64.zip" "$RUNNER_TEMP/app"
+          bash packaging/macos/start-test.sh "$RUNNER_TEMP/app/Bunshn.app" "$RUNNER_TEMP/start"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-screens
+          path: ${{ runner.temp }}/start/*.png
+          if-no-files-found: ignore
+          retention-days: 7
