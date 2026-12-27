@@ -53,14 +53,16 @@ picture window
 menus=$(ui 'get name of every menu bar item of menu bar 1') || fail 'a script may not use the window here'
 echo "menus: $menus"
 [ "$menus" = 'Apple, Bunshn, Edit, Window' ] || fail 'these are not the menus'
-hidden() { [ "$(ui 'get visible')" = false ]; }
-shown() { [ "$(ui 'get visible')" = true ]; }
+# Only the main window hides, not the app: windows of tools stay. Here it is the only one.
+hidden() { [ "$(ui 'count windows')" = 0 ]; }
+shown() { [ "$(ui 'count windows')" = 1 ]; }
+shown || fail 'there is not one window'
 ui 'click (first button of window 1 whose subrole is "AXCloseButton")'
-within 10 hidden || fail 'the red button did not hide the app'
+within 10 hidden || fail 'the red button did not hide the window'
 runs bunshn-desktop && runs bunshn-server || fail 'the red button ended the app'
 picture hidden
 open "$app"
-within 10 shown || fail 'the app did not come back'
+within 10 shown || fail 'the window did not come back'
 sleep 1
 picture again
 # Nothing is at work, so it does not ask.
