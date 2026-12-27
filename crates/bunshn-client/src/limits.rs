@@ -115,16 +115,20 @@ impl Reading {
         Some((1. - left as f32 / length as f32).clamp(0., 1.))
     }
 
-    /// Whether to ask again now that somebody looks.
-    pub fn stale(&self, now: i64) -> bool {
-        let reset = match &self.limits.state {
+    /// Whether one of the limits was reset since it was read.
+    pub fn reset_since(&self, now: i64) -> bool {
+        match &self.limits.state {
             LimitState::Known(w) => w.iter().any(|w| {
                 // One that was over when it was read is no news.
                 self.passed(w, now) && w.resets_at.is_some_and(|at| at > self.limits.read_at)
             }),
             _ => false,
-        };
-        reset || self.age(now).is_none_or(|a| a >= REFRESH)
+        }
+    }
+
+    /// Whether to ask again now that somebody looks.
+    pub fn stale(&self, now: i64) -> bool {
+        self.reset_since(now) || self.age(now).is_none_or(|a| a >= REFRESH)
     }
 
     /// The limits to list, when they are recent enough to show.
@@ -237,6 +241,7 @@ mod tests {
             state,
             read_at: NOW,
             now: NOW,
+            account: None,
         };
         Reading::new(limits, NOW)
     }

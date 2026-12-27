@@ -19,7 +19,7 @@ The phone app updates itself too ("Phone app").
 
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
-      └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
+      └─ version ─┬─ build Windows + Linux ── attest ── sign ── install-test ─────┤
                   └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
 ```
 
@@ -135,9 +135,9 @@ Whoever may write to the repository can still:
 - create, edit and delete releases, mark one "latest", and replace the files of a published one;
 - push other branches, open pull requests, and run, cancel or re-run workflows.
 
-They cannot sign. Installed desktops take only what is signed, but a fresh install does not check
-that: `install.ps1` and `install.sh` compare only the SHA-256 that GitHub gives for the file, and a
-download by hand checks nothing. `gh attestation verify` (below) does.
+They cannot sign. Installed desktops, `install.ps1` and `install.sh` take only what is signed; a
+download by hand checks nothing. `gh attestation verify` (below) does. An old release that is marked
+"latest" is still signed, so a first install would take it.
 
 Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
 workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
@@ -172,8 +172,21 @@ artifact of its run: `Bunshn.app` with an ad hoc signature (`packaging/macos/pac
 The scripts take a folder with the two programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
 The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui changes.
-`scripts/install.ps1` and `install.sh` download from a release and check the SHA-256 GitHub gives for
-the file. People run them from `main`, so a change to them reaches users with the next merge there.
+
+### The install scripts
+
+`scripts/install.ps1` and `install.sh` check, with `ssh-keygen -Y verify`, that
+`bunshn-X.Y.Z-update.txt.sig` is the signature of `bunshn-X.Y.Z-update.txt` by a key written in the
+script; then that the list is of that version, and the size and SHA-256 of the file. People run them
+straight from `main` (stable) and `dev` (test builds), so a change reaches users with the push. They
+install only releases that have the `.sig`. macOS has a list of its own,
+`bunshn-X.Y.Z-macos-update.txt`; no release has it yet.
+
+`scripts/install.test.mjs` runs the real lines against a web server on the computer, with stand-in
+programs and a throwaway key, and tries what they must refuse. CI runs it on every change
+(`install.yml`; on macOS from `macos.yml`, which blocks nothing). Before `publish`, the job
+`install-test` installs the signed files that are about to go out in the same way, with the real key.
+On your computer: `node --test scripts/install.test.mjs` (Windows: with `makensis` on `PATH`).
 
 ## Updates
 
@@ -212,7 +225,8 @@ on other computers: those cannot connect until they are updated too.
 ### Update key
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
-signed with Ed25519 (`packaging/release/sign.mjs`). A line `protocol N` names the protocol of that
+signed with Ed25519 (`packaging/release/sign.mjs`). Beside it, `bunshn-X.Y.Z-update.txt.sig` is a
+signature of that file by the same key in OpenSSH's format, for the install scripts. A line `protocol N` names the protocol of that
 version, so that a client can be warned before it updates a server past what it speaks. Bunshn takes only what a key in
 `crates/bunshn-update/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
@@ -230,7 +244,9 @@ To set it up, once:
 4. Commit and push. The first build with the key must be installed by hand; later ones come by
    themselves.
 
-To change the key, first release a version that lists both, signed with the old one. With no key in
+To change the key, first release a version that lists both, signed with the old one. The keys are also
+in `scripts/install.sh` and `install.ps1`, as OpenSSH writes them; the install test fails, and says
+which, while they differ. With no key in
 the file releases are not signed; with one but no secret the `sign` job fails, and nothing is
 published.
 
@@ -244,7 +260,9 @@ fails the run is red, and nothing is deleted: take the build back. It does not t
 "Restart to update", the undo of a version that does not work, or the phone app.
 
 It asks GitHub without a token, as installs do, so GitHub's limit per address can fail it on a shared
-runner; the log then says so. A run that only passes when run again is marked with a warning.
+runner. If nothing is downloaded after a minute, the test starts the old version again, once, and warns
+"Restart needed" with the reason from its `desktop.log` (`could not update: ...`; versions before that
+line give none). Read it even if the run is green: it may be a fault in the updater. A run that only passes when run again is marked with a warning.
 
 ## Taking back a test build
 

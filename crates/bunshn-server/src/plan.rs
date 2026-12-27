@@ -13,13 +13,14 @@ use std::{
 
 use bunshn_protocol::{AccountLimits, EphemeralEvent, LimitState, LimitWindow, Provider};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     Core,
     acp::{AcpProcess, Incoming},
     lock,
-    store::now_ms,
+    store::{SAME_RESET, now_ms},
 };
 
 /// A harness is not asked again before this.
@@ -30,8 +31,23 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounds what a harness can make us keep and send.
 const MAX_WINDOWS: usize = 24;
 
-/// The plan's name and what is used of it.
-type Reading = (Option<String>, LimitState);
+/// The plan's name, what is used of it and `AccountLimits::account`.
+type Reading = (Option<String>, LimitState, Option<String>);
+
+/// `AccountLimits::account` for what the harness calls the account. That itself, often an email,
+/// never leaves the server.
+fn hashed(p: Provider, id: &[&str]) -> Option<String> {
+    if id.iter().all(|s| s.is_empty()) {
+        return None;
+    }
+    let of = format!(
+        "bunshn account\n{}\n{}",
+        crate::defaults::key(p),
+        id.join("\n")
+    );
+    let hash = Sha256::digest(of);
+    Some(hash[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
 
 /// The last reading of each harness. The lock is held while one is asked, so that several
 /// clients cause one reading.
@@ -53,7 +69,7 @@ impl Plans {
 /// Why nothing is known. Every client sees it, so only words of our own: what a harness says of an
 /// error can name an account or a path.
 fn unknown(why: &'static str) -> Reading {
-    (None, LimitState::Unknown(why.to_owned()))
+    (None, LimitState::Unknown(why.to_owned()), None)
 }
 
 /// A failed reading, in words that every client may see.
@@ -98,8 +114,29 @@ fn fresh(r: &AccountLimits, again: Option<Duration>, now: i64) -> bool {
     (0..keep).contains(&age) && !reset
 }
 
+/// Whether `windows` can be of the account that `last` was read from: a limit that was not reset
+/// since still has its reset at the same time.
+fn same_account(last: &AccountLimits, windows: &[LimitWindow], now: i64) -> bool {
+    let LimitState::Known(before) = &last.state else {
+        return false;
+    };
+    let open = |w: &&LimitWindow| w.resets_at.is_some_and(|at| at > now);
+    before.iter().filter(open).all(|b| {
+        let same = |w: &&LimitWindow| w.short == b.short;
+        let resets = windows.iter().find(same).and_then(|w| w.resets_at);
+        resets.is_some_and(|at| (at - b.resets_at.unwrap_or(0)).abs() < SAME_RESET)
+    })
+}
+
 impl Core {
-    pub async fn plan_limits(&self, p: Provider, again: bool, start: bool) -> AccountLimits {
+    /// `name`: worth a new process if it is not known yet whose limits these are.
+    pub async fn plan_limits(
+        &self,
+        p: Provider,
+        again: bool,
+        start: bool,
+        name: bool,
+    ) -> AccountLimits {
         let again = again.then_some(self.timeouts.limits_again);
         let mut slot = self.plans.of(p).lock().await;
         if let Some(r) = slot.as_ref().filter(|r| fresh(r, again, now_ms())) {
@@ -108,10 +145,20 @@ impl Core {
                 ..r.clone()
             };
         }
-        let asked = match self.ask_running(p).await {
-            Some(r) => Some(r),
-            None if start => Some(self.ask_new(p).await),
-            None => None,
+        // A Claude at work does not say whose it is, one that starts does.
+        let nameless = slot.as_ref().is_none_or(|r| r.account.is_none());
+        let new = match name && start && nameless && p == Provider::ClaudeCode {
+            true => Some(self.ask_new(p).await),
+            false => None,
+        };
+        let asked = match new {
+            Some(Ok(r)) if matches!(r.1, LimitState::Known(_)) => Some(Ok(r)),
+            new => match (self.ask_running(p).await, new) {
+                (Some(r), _) => Some(r),
+                (None, Some(r)) => Some(r),
+                (None, None) if start => Some(self.ask_new(p).await),
+                (None, None) => None,
+            },
         };
         let now = now_ms();
         let Some(reading) = asked else {
@@ -121,15 +168,22 @@ impl Core {
                 state: LimitState::Unknown(String::new()),
                 read_at: 0,
                 now,
+                account: None,
             });
             return AccountLimits { now, ..last };
         };
         // A failed reading takes the place of the last one: an old number is never shown.
-        let (plan, mut state) = reading.unwrap_or_else(|e| failed(&e));
+        let (plan, mut state, mut account) = reading.unwrap_or_else(|e| failed(&e));
         if let LimitState::Known(windows) = &mut state {
             windows.truncate(MAX_WINDOWS);
             if let Err(e) = lock(&self.store).pace(p, windows, now) {
                 eprintln!("limits: {e:#}");
+            }
+            if let Some(last) = slot.as_ref().filter(|r| same_account(r, windows, now))
+                && account.is_none()
+                && last.plan == plan
+            {
+                account = last.account.clone();
             }
         }
         let read = AccountLimits {
@@ -138,6 +192,7 @@ impl Core {
             state,
             read_at: now,
             now,
+            account,
         };
         *slot = Some(read.clone());
         lock(&self.store).ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
@@ -261,11 +316,13 @@ async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
                 _ => continue,
             }
             if let (Some(i), Some(u)) = (&init, &usage) {
-                return Ok(if u["rate_limits_available"] == false {
-                    claude_without_plan(&i["account"])
-                } else {
-                    claude(u)
-                });
+                let of = &i["account"];
+                if u["rate_limits_available"] == false {
+                    return Ok(claude_without_plan(of));
+                }
+                let id = ["email", "organization"].map(|k| of[k].as_str().unwrap_or_default());
+                let (plan, state, _) = claude(u);
+                return Ok((plan, state, hashed(Provider::ClaudeCode, &id)));
             }
         }
         Err(NO_ANSWER.into())
@@ -288,7 +345,7 @@ pub fn claude_answer(r: &Value) -> anyhow::Result<Value> {
 fn claude_without_plan(account: &Value) -> Reading {
     let is = |k: &str| account[k].as_str().filter(|s| *s != "none");
     if is("apiKeySource").is_some() || is("apiProvider").is_some_and(|p| p != "firstParty") {
-        (None, LimitState::None)
+        (None, LimitState::None, None)
     } else if account["tokenSource"] == "none" {
         unknown("Claude Code is not signed in.")
     } else {
@@ -339,10 +396,10 @@ fn claude(v: &Value) -> Reading {
         }
     }
     if windows.is_empty() {
-        return (plan, unknown("Claude Code named no limit.").1);
+        return (plan, unknown("Claude Code named no limit.").1, None);
     }
     windows.sort_by_key(|w| w.minutes.unwrap_or(u32::MAX));
-    (plan, LimitState::Known(windows))
+    (plan, LimitState::Known(windows), None)
 }
 
 // Codex.
@@ -366,9 +423,9 @@ async fn ask_codex(rpc: &AcpProcess) -> anyhow::Result<Reading> {
 fn codex_without_plan(v: &Value) -> Option<Reading> {
     match v["account"]["type"].as_str() {
         Some("chatgpt") => None,
-        Some(_) => Some((None, LimitState::None)),
+        Some(_) => Some((None, LimitState::None, None)),
         // A model provider of the user's own.
-        None if v["requiresOpenaiAuth"] == false => Some((None, LimitState::None)),
+        None if v["requiresOpenaiAuth"] == false => Some((None, LimitState::None, None)),
         None => Some(unknown("Codex is not signed in.")),
     }
 }
@@ -410,9 +467,13 @@ fn codex(v: &Value) -> Reading {
     }
     let plan = main["planType"].as_str().map(str::to_owned);
     if windows.is_empty() {
-        return (plan, unknown("Codex named no limit.").1);
+        return (plan, unknown("Codex named no limit.").1, None);
     }
-    (plan, LimitState::Known(windows))
+    let account = hashed(
+        Provider::Codex,
+        &[v["accountId"].as_str().unwrap_or_default()],
+    );
+    (plan, LimitState::Known(windows), account)
 }
 
 // OpenCode.
@@ -473,7 +534,7 @@ fn opencode(v: &Value) -> Reading {
             windows.push(w);
         }
     }
-    (None, LimitState::Known(windows))
+    (None, LimitState::Known(windows), None)
 }
 
 // Grok Build. From its source only, not tried: Grok is not installed on the machine this was
@@ -503,7 +564,7 @@ fn grok(v: &Value) -> Reading {
         Some(of("used")? / limit * 100.0)
     });
     let Some(percent) = percent else {
-        return (plan, unknown("Grok did not say.").1);
+        return (plan, unknown("Grok did not say.").1, None);
     };
     let period = &c["currentPeriod"];
     let kind = period["type"].as_str().unwrap_or_default();
@@ -516,7 +577,7 @@ fn grok(v: &Value) -> Reading {
     w.short = name.into();
     let end = period["end"].as_str().or(c["billingPeriodEnd"].as_str());
     w.resets_at = end.and_then(rfc3339);
-    (plan, LimitState::Known(vec![w]))
+    (plan, LimitState::Known(vec![w]), None)
 }
 
 // Antigravity.
@@ -620,7 +681,7 @@ fn antigravity(v: &Value) -> Reading {
     if windows.is_empty() {
         return unknown("Antigravity named no limit.");
     }
-    (None, LimitState::Known(windows))
+    (None, LimitState::Known(windows), None)
 }
 
 /// A window of `minutes`, named by its length, else `name`.
@@ -704,7 +765,7 @@ mod tests {
     #[test]
     fn claude_answers() {
         let mut v = fixture!("claude/usage.json");
-        let (plan, _) = claude(&v);
+        let (plan, ..) = claude(&v);
         assert_eq!(plan.as_deref(), Some("max"));
         let w = known(claude(&v));
         assert_eq!(
@@ -875,6 +936,28 @@ mod tests {
     }
 
     #[test]
+    fn another_account_has_other_resets() {
+        let at = |short: &str, resets_at| LimitWindow {
+            short: short.into(),
+            resets_at,
+            ..window(Some(300), "", 10.0)
+        };
+        let last = AccountLimits {
+            provider: Provider::ClaudeCode,
+            plan: None,
+            state: LimitState::Known(vec![at("5h", Some(50)), at("7d", Some(9_000_000))]),
+            read_at: 1,
+            now: 1,
+            account: Some("a".into()),
+        };
+        let same = |w: &[LimitWindow]| same_account(&last, w, 100);
+        // The 5-hour one was reset since.
+        assert!(same(&[at("5h", None), at("7d", Some(9_020_000))]));
+        assert!(!same(&[at("5h", Some(50)), at("7d", Some(20_000_000))]));
+        assert!(!same(&[at("5h", Some(50))]));
+    }
+
+    #[test]
     fn when_to_ask_again() {
         let mut r = AccountLimits {
             provider: Provider::Codex,
@@ -882,6 +965,7 @@ mod tests {
             state: LimitState::Known(vec![window(Some(300), "", 10.0)]),
             read_at: 1_000_000,
             now: 0,
+            account: None,
         };
         let at = |min: i64| 1_000_000 + min * 60_000;
         let ten = Some(Duration::from_secs(10));

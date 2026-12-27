@@ -405,7 +405,7 @@ impl Core {
         }
         let start = stop.is_some()
             || (t.provider == Provider::Antigravity && self.antigravity.running().is_some());
-        let read = self.plan_limits(t.provider, true, start).await;
+        let read = self.plan_limits(t.provider, true, start, false).await;
         let default_model = if t.model.is_none() {
             self.defaults
                 .cached(t.provider)
@@ -458,7 +458,7 @@ impl Core {
     }
 
     async fn resume(&self, thread: &ThreadId, provider: Provider, model: Option<&str>) {
-        let read = self.plan_limits(provider, true, true).await;
+        let read = self.plan_limits(provider, true, true, false).await;
         let default_model = if model.is_none() {
             self.defaults
                 .cached(provider)

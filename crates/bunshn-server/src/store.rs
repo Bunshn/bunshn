@@ -14,12 +14,13 @@ use anyhow::Result;
 use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
-    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
-    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
-    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt, Request, Response,
-    Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitReading,
+    LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
+    MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
+    PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt,
+    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
+    Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -44,6 +45,10 @@ pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 /// A client further behind than this gets a snapshot instead of a replay.
 const MAX_REPLAY: u64 = 5_000;
+/// Harnesses give the time of the same reset with some seconds of difference.
+pub const SAME_RESET: i64 = 5 * 60_000;
+/// The most readings of one limit that a client gets: one every five minutes for eight days fit.
+const MAX_HISTORY: i64 = 2_400;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
 const KEEP_EVENTS: u64 = 20_000;
 
@@ -1260,8 +1265,6 @@ impl Store {
         windows: &mut [LimitWindow],
         now: i64,
     ) -> anyhow::Result<()> {
-        /// Harnesses give the time of the same reset with some seconds of difference.
-        const SAME: i64 = 5 * 60_000;
         let key = crate::defaults::key(provider);
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
@@ -1280,7 +1283,7 @@ impl Store {
             let read: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM limit_readings
                  WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
-                params![key, w.short, resets, SAME],
+                params![key, w.short, resets, SAME_RESET],
                 |r| r.get(0),
             )?;
             let length = i64::from(minutes) * 60_000;
@@ -1293,6 +1296,36 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// How the limit called `name` filled up until the reset at `resets_at`.
+    fn limit_history(
+        &self,
+        provider: Provider,
+        name: &str,
+        resets_at: Option<i64>,
+    ) -> anyhow::Result<Vec<LimitReading>> {
+        let key = crate::defaults::key(provider);
+        let mut newest = self
+            .db
+            .prepare(
+                "SELECT at, used FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2
+                   AND (resets_at IS ?3 OR ABS(resets_at - ?3) < ?4)
+                 ORDER BY at DESC LIMIT ?5",
+            )?
+            .query_map(
+                params![key, name, resets_at, SAME_RESET, MAX_HISTORY],
+                |r| {
+                    Ok(LimitReading {
+                        at: r.get(0)?,
+                        used: r.get(1)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        newest.reverse();
+        Ok(newest)
     }
 
     /// Broadcast a live-only event (never logged).
@@ -1436,6 +1469,14 @@ impl Store {
                 .and_then(|()| self.turns(&thread_id))
                 .map(Response::Turns),
             Request::Overview { since } => self.overview(since).map(Response::Overview),
+            Request::LimitHistory {
+                provider,
+                name,
+                resets_at,
+            } => self
+                .limit_history(provider, &name, resets_at)
+                .map(Response::LimitHistory)
+                .map_err(internal),
             Request::CancelQueuedPrompt { thread_id, id } => {
                 self.cancel_queued(&thread_id, id).map(|()| Response::Ok)
             }
