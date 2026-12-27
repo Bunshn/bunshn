@@ -145,8 +145,22 @@ fn main() {
                         mode["currentValue"] = json!("auto");
                     }
                 }
+                if std::path::Path::new("no-default-mode").exists()
+                    && let Some(opts) = r["configOptions"].as_array_mut()
+                    && let Some(mode) = opts.iter_mut().find(|o| o["id"] == "mode")
+                    && let Some(offered) = mode["options"].as_array_mut()
+                {
+                    offered.retain(|m| m["value"] != "default");
+                }
                 keep(&fake.session_id, &p["cwd"]);
                 fake.reply(&id, r);
+            }
+            "session/set_config_option" | "session/set_mode"
+                if std::path::Path::new("refuse-mode").exists()
+                    && (method == "session/set_mode" || p["configId"] == "mode") =>
+            {
+                send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32602, "message": "Invalid params"}}));
             }
             // Grok finds a session only in the folder it was made in.
             "session/load"

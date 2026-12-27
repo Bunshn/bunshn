@@ -325,8 +325,37 @@ pub fn one_shot(
     Ok(text)
 }
 
-/// Extract the final response from `agy --output-format stream-json` NDJSON output.
+/// Whether a tool ran in `agy`'s `stream-json` output. A tool step says `tool_info`, with an `error`
+/// if it came to nothing; one that never got there counts as run.
+fn antigravity_ran_a_tool(stdout: &str) -> bool {
+    let mut ran = std::collections::HashSet::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let s = &v["step_update"];
+        if s["step_type"] != "tool" && s["tool_info"].is_null() && s["subagent_info"].is_null() {
+            continue;
+        }
+        let step = (
+            s["conversation_id"].to_string(),
+            s["step_index"].to_string(),
+        );
+        if s["tool_info"]["error"].is_null() {
+            ran.insert(step);
+        } else {
+            ran.remove(&step);
+        }
+    }
+    !ran.is_empty()
+}
+
+/// Extract the final response from `agy --output-format stream-json` NDJSON output. None if a tool
+/// ran: `agy` lets a call through when the hook that denies them fails.
 fn parse_antigravity_stream(stdout: &str) -> Result<String, ProtoError> {
+    if antigravity_ran_a_tool(stdout) {
+        return Err(bad("Antigravity used a tool, which it may not do here"));
+    }
     for line in stdout.lines().rev() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -475,6 +504,35 @@ mod tests {
             parse_antigravity_stream(err).unwrap_err().message,
             "unknown model"
         );
+        let step = |index: u8, more: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"conversation_id":"c","step_index":{index},{more}}}}}"#
+            )
+        };
+        let with =
+            |steps: &[String]| parse_antigravity_stream(&format!("{}\n{ok}", steps.join("\n")));
+        let begun = step(
+            1,
+            r#""state":"ACTIVE","step_type":"tool","tool_name":"search_web""#,
+        );
+        let done = step(
+            1,
+            r#""state":"DONE","step_type":"tool","tool_info":{"name":"search_web","output":"x"}"#,
+        );
+        let denied = step(
+            1,
+            r#""state":"DONE","step_type":"tool","tool_info":{"name":"search_web","error":{"message":"no"}}"#,
+        );
+        let sub = step(2, r#""state":"DONE","subagent_info":{"subagents":[]}"#);
+        let said = step(
+            3,
+            r#""state":"DONE","step_type":"agent_response","text_delta":"Done.""#,
+        );
+        assert!(with(&[begun.clone(), denied.clone(), said]).is_ok());
+        assert!(with(std::slice::from_ref(&begun)).is_err());
+        assert!(with(&[begun, done.clone()]).is_err());
+        assert!(with(&[denied, sub]).is_err());
+        assert!(with(&[done]).is_err());
     }
 
     #[test]

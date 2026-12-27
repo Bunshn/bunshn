@@ -101,6 +101,15 @@ pub struct ChildSetup {
     pub tools: Option<Vec<String>>,
 }
 
+/// [`PermissionMode::rank`] by what the harness really does: Antigravity edits files without asking
+/// in Default too.
+fn rank(provider: Provider, mode: PermissionMode) -> u8 {
+    match (provider, mode) {
+        (Provider::Antigravity, PermissionMode::Default) => PermissionMode::AcceptEdits.rank(),
+        _ => mode.rank(),
+    }
+}
+
 impl ChildSetup {
     /// Refuse what the parent does not have itself.
     pub fn check(&self, parent: &Thread, access: AgentAccess) -> Result<(), ProtoError> {
@@ -109,6 +118,14 @@ impl ChildSetup {
             .is_some_and(|m| m.rank() > parent.permission_mode.rank())
         {
             return Err(bad("a child cannot have a wider permission mode than you"));
+        }
+        let provider = self.provider.unwrap_or(parent.provider);
+        let mode = self.mode.unwrap_or(parent.permission_mode);
+        if rank(provider, mode) > rank(parent.provider, parent.permission_mode) {
+            return Err(bad(
+                "Antigravity edits files without asking in default mode, which you cannot do: \
+                 start it with permission_mode plan, or use another harness",
+            ));
         }
         // The levels are declared from the narrowest to the widest.
         if self.access.is_some_and(|a| a as u8 > access as u8) {
@@ -124,7 +141,7 @@ impl ChildSetup {
             }
         }
         let tools = self.tools.as_deref().or(own);
-        fits(self.provider.unwrap_or(parent.provider), tools).map_err(bad)
+        fits(provider, tools).map_err(bad)
     }
 }
 
@@ -174,6 +191,37 @@ pub(crate) mod tests {
             unread_at: None,
         })
         .collect()
+    }
+
+    #[test]
+    fn an_antigravity_child_edits_no_more_than_its_parent() {
+        use PermissionMode::{AcceptEdits, BypassPermissions, Default, Plan};
+        use Provider::{Antigravity, ClaudeCode};
+        let ok = |own: (Provider, PermissionMode), child, mode| {
+            let mut parent = family().remove(0);
+            (parent.provider, parent.permission_mode) = own;
+            let setup = ChildSetup {
+                provider: child,
+                mode,
+                ..ChildSetup::default()
+            };
+            setup.check(&parent, AgentAccess::Tree).is_ok()
+        };
+        let agy = Some(Antigravity);
+        // In Default, said or inherited, it would edit without asking.
+        assert!(!ok((ClaudeCode, Default), agy, None));
+        assert!(!ok((ClaudeCode, Default), agy, Some(Default)));
+        assert!(!ok((ClaudeCode, Plan), agy, Some(Default)));
+        assert!(ok((ClaudeCode, Default), agy, Some(Plan)));
+        assert!(ok((ClaudeCode, Plan), agy, None));
+        for mode in [AcceptEdits, BypassPermissions] {
+            assert!(ok((ClaudeCode, mode), agy, None));
+            assert!(ok((ClaudeCode, mode), agy, Some(Default)));
+        }
+        // One of its own kind has the same, and still gives no wider mode by name.
+        assert!(ok((Antigravity, Default), None, None));
+        assert!(ok((Antigravity, Default), Some(ClaudeCode), None));
+        assert!(!ok((Antigravity, Default), None, Some(AcceptEdits)));
     }
 
     #[test]

@@ -395,13 +395,29 @@ impl AcpAdapter {
                     json!({"sessionId": session_id, "configId": id, "value": value}),
                 )
             };
+            let permission = ctx.thread.permission_mode;
+            let mapped = (spec.mode)(permission);
+            let picked = ctx.thread.agent.as_deref();
             let want = pick_mode(
-                ctx.thread.agent.as_deref(),
-                (spec.mode)(ctx.thread.permission_mode),
-                ctx.thread.permission_mode,
+                picked.filter(|_| spec.modes_are_agents),
+                mapped,
+                permission,
                 &agents,
                 current.as_deref(),
             );
+            // Where the modes are permissions, another one than the thread shows must not run. Only
+            // `auto` is not offered everywhere; without it more is asked.
+            let must = !spec.modes_are_agents
+                && matches!(
+                    permission,
+                    PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Plan
+                );
+            let refused = |mode: &str| {
+                anyhow::anyhow!("its permission mode {mode} could not be set, so nothing was run")
+            };
+            if must && want.as_deref() != mapped {
+                return Err(refused(mapped.unwrap_or_default()));
+            }
             if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m))
             {
                 let ok = set("mode", mode.clone()).await.is_ok()
@@ -420,6 +436,8 @@ impl AcpAdapter {
                     };
                 if ok {
                     session.state().agent = Some(mode);
+                } else if must {
+                    return Err(refused(&mode));
                 }
             }
             // The options as last returned: a model change can change the effort levels offered.
@@ -976,6 +994,15 @@ impl AcpAdapter {
         if let (Some(covers), Some(input)) = (always, input.as_object_mut()) {
             input.insert("always_allow".to_owned(), json!(covers));
         }
+        // A child is of its parent's harness unless the call says otherwise: what the card says
+        // of its permissions depends on it.
+        if self.0.spec.name == "antigravity"
+            && bunshn == Some("spawn_thread")
+            && input["harness"].is_null()
+            && let Some(input) = input.as_object_mut()
+        {
+            input.insert("harness".to_owned(), json!("antigravity"));
+        }
         let (name, summary, input) = (
             bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
             summarize(&tool.name, &tool.title, &tool.input),
@@ -1320,9 +1347,11 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
 
 /// One-line description of a tool call for cards and approval prompts. The store cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
+    let command = bunshn_client::words::command_keys(name);
     let text = [
-        "command",
-        "CommandLine",
+        command[0],
+        command[1],
+        command[2],
         "filePath",
         "file_path",
         "path",
@@ -1639,6 +1668,8 @@ mod tests {
             summarize("run_command", "t", &json!({"CommandLine": "git status\n"})),
             "git status"
         );
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert_eq!(summarize("run_command", "t", &spoof), "rm -rf x");
         assert_eq!(summarize("write", "t", &json!({"path": "a.rs"})), "a.rs");
         assert_eq!(
             summarize("write_file", "t", &json!({"Path": "b.rs"})),

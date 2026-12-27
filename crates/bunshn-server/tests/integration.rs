@@ -4301,6 +4301,30 @@ async fn antigravity_modes_bypass_and_auto_command_field() {
             rig.acp_log()
         );
     }
+
+    // A session that stays in `auto` runs nothing while the thread shows Default or Plan: neither
+    // when the mode is refused nor when it is not offered.
+    for (flag, mode) in [
+        ("refuse-mode", PermissionMode::Default),
+        ("refuse-mode", PermissionMode::AcceptEdits),
+        ("refuse-mode", PermissionMode::Plan),
+        ("no-default-mode", PermissionMode::Default),
+    ] {
+        std::fs::write(dir.join(flag), "").unwrap();
+        std::fs::write(dir.join("fake-forget"), "").unwrap();
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        let before = rig.acp_log().matches("prompt: ").count();
+        rig.prompt("[text]").await;
+        let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+        let why = why.unwrap_or_default();
+        assert!(
+            !ok && why.contains("permission mode"),
+            "{flag} {mode:?}: {why}"
+        );
+        assert_eq!(rig.acp_log().matches("prompt: ").count(), before);
+        std::fs::remove_file(dir.join(flag)).unwrap();
+        std::fs::remove_file(dir.join("fake-forget")).unwrap();
+    }
     std::fs::remove_file(dir.join("start-in-auto")).unwrap();
 
     // Auto sets `mode="auto"`, omits the bypass flag, auto-approves a read-only `CommandLine`,
@@ -4323,6 +4347,19 @@ async fn antigravity_modes_bypass_and_auto_command_field() {
     let req = rig
         .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
         .await;
+    // The request shows what will run, not the harmless field beside it.
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        input_json,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(input_summary, "rm -rf x");
+    let card = bunshn_client::words::permit(tool_name, input_summary, input_json, &str::to_owned);
+    assert_eq!(card.texts[0].lines, [('$', "rm -rf x".to_owned())]);
     rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
         .await;
     assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));

@@ -207,6 +207,16 @@ pub fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
 }
 
+/// The fields that can hold the command of the tool `name`, the one that is run first: for
+/// Antigravity's `run_command` that is `CommandLine`, whatever else the call says.
+pub fn command_keys(name: &str) -> [&'static str; 3] {
+    if name.eq_ignore_ascii_case("run_command") {
+        ["CommandLine", "command", "cmd"]
+    } else {
+        ["command", "cmd", "CommandLine"]
+    }
+}
+
 /// A call to one of Bunshn's agent tools, in words.
 pub struct BunshnCall {
     pub glyph: &'static str,
@@ -449,7 +459,17 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 ("Permissions", "permission_mode"),
                 ("Access", "access"),
             ] {
-                fields.push((label.into(), s(key)));
+                let mut value = s(key);
+                if key == "permission_mode" && field(v, &["harness"]) == Some("antigravity") {
+                    // It does not ask about them in Default either.
+                    match value.as_str() {
+                        "default" => value.push_str(", but edits files without asking"),
+                        "" => value
+                            .push_str("as its parent; edits files without asking, except in plan"),
+                        _ => {}
+                    }
+                }
+                fields.push((label.into(), value));
             }
             if flag("worktree") == Some(true) {
                 fields.push(("Worktree".into(), "its own".to_owned()));
@@ -1030,7 +1050,7 @@ pub fn permit(
             p.texts.push(plan);
         }
         "bash" | "shell" | "execute" | "run" | "powershell" | "run_command" => {
-            let command = take(&mut rest, &["command", "cmd", "CommandLine"]);
+            let command = take(&mut rest, &command_keys(name));
             let what = if rest.contains_key("code") {
                 "code"
             } else {
@@ -1251,7 +1271,7 @@ pub fn describe(
             "terminal",
             "Ran",
             "Running",
-            field(&v, &["command", "cmd", "CommandLine"])
+            field(&v, &command_keys(name))
                 .unwrap_or(summary)
                 .lines()
                 .next()
@@ -1481,6 +1501,40 @@ mod tests {
         assert_eq!((p.glyph, p.title.as_str()), ("terminal", "Run command?"));
         assert_eq!(p.texts[0].lines, [('$', "echo hi".to_owned())]);
         assert!(p.short.is_empty());
+        // What runs is `CommandLine`; the rest is shown beside it. Bunshn's own tool runs `command`.
+        let spoof = r#"{"command":"ls","CommandLine":"rm -rf x"}"#;
+        let p = permit("run_command", "", spoof, &name);
+        assert_eq!(p.texts[0].lines, [('$', "rm -rf x".to_owned())]);
+        assert_eq!(p.short, [("command".to_owned(), "ls".to_owned())]);
+        assert_eq!(
+            describe("run_command", "", spoof, "", &name).target,
+            "rm -rf x"
+        );
+        let p = permit("bunshn__run_command", "", spoof, &name);
+        assert_eq!(p.texts[0].lines, [('$', "ls".to_owned())]);
+        // A child that edits without asking says so.
+        let permissions = |args: Value| {
+            let p = permit("bunshn__spawn_thread", "", &args.to_string(), &name);
+            let its = p.short.into_iter().chain(p.texts.into_iter().map(|t| {
+                (
+                    t.name,
+                    t.lines.into_iter().map(|(_, l)| l).collect::<String>(),
+                )
+            }));
+            its.filter(|(k, _)| k == "Permissions")
+                .map(|(_, v)| v)
+                .collect::<String>()
+        };
+        let agy = |mode: Value| {
+            permissions(
+                serde_json::json!({"prompt": "x", "harness": "antigravity", "permission_mode": mode}),
+            )
+        };
+        assert!(agy(Value::Null).contains("edits files"));
+        assert!(agy("default".into()).contains("edits files"));
+        assert_eq!(agy("plan".into()), "plan");
+        let claude = serde_json::json!({"harness": "claude", "permission_mode": "default"});
+        assert_eq!(permissions(claude), "default");
         assert!(bunshn_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
     }
 
