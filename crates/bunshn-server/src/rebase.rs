@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use bunshn_protocol::{
     InTheWay, MergeOf, ProtoError, RebaseAsk, RebaseStep, Rebased, Replaces, Request, Response,
-    SyncOutcome, ThreadId, UpdateMethod,
+    SyncOutcome, ThreadId, UpdateMethod, Workspace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -278,7 +278,7 @@ fn keeps_ids(
     let mut found = Vec::new();
     for t in lock(store).threads().map_err(plain)? {
         let branch = match &t.workspace {
-            bunshn_protocol::Workspace::Worktree { branch, .. } => Some(branch),
+            Workspace::Worktree { branch, .. } => Some(branch),
             _ => t.branch.as_ref(),
         };
         if t.project_id == ctx.thread.project_id
@@ -312,6 +312,11 @@ pub fn how(
     let set = lock(store).update_method(&ctx.thread.project_id);
     if asked.unwrap_or(set) == UpdateMethod::Merge || !(base || of == MergeOf::Remote) {
         return Ok(How::Merge(None));
+    }
+    // A rebase is known by its project and branch, and here each thread has its own repository.
+    if matches!(ctx.thread.workspace, Workspace::Folder { .. }) {
+        let why = "this thread works in a folder of its own";
+        return Ok(How::Merge(Some(why.to_owned())));
     }
     let waits = waiting(store, ctx, root, here)?;
     if !base && waits.is_some() {
@@ -889,8 +894,9 @@ pub fn sweep(store: &Shared) {
     };
     let old = now_ms() - KEPT_MS;
     for d in all.iter().filter(|d| d.at < old) {
-        if let Some(p) = projects.iter().find(|p| p.id == d.open.project_id) {
-            drop_ref(Path::new(&p.path), &d.id);
+        let project = projects.iter().find(|p| p.id == d.open.project_id);
+        if let Some(folder) = project.and_then(|p| p.folder()) {
+            drop_ref(Path::new(folder), &d.id);
         }
         if let Err(e) = lock(store).drop_rebase(d) {
             eprintln!("rebase: {}", e.message);
