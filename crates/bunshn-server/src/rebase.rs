@@ -545,9 +545,12 @@ impl Place<'_> {
             self.keep_commit(&head)?;
         }
         if under_way(root, m)?.is_some() {
-            let out = self.git_rebase(&["--abort"])?;
-            if !out.ok {
-                bail!("git rebase --abort: {}", out.stderr.trim());
+            self.meanwhile();
+            let out = self.git_rebase(&["--abort"]);
+            // Git ends the rebase last: once it has, all of it is done, whatever git said.
+            let over = under_way(root, m)?.is_none();
+            if !over || commit_of(root, "HEAD").as_ref() != Some(&m.ours) {
+                bail!("git rebase --abort: {}", out?.stderr.trim());
             }
         }
         if git::current_branch(root).as_ref() != Some(&m.open.into) {
@@ -1360,6 +1363,24 @@ mod tests {
         assert_eq!(rig.git(&["rev-parse", "mine"]), to);
         assert_eq!(rig.text("a.txt"), "main\n");
         assert_eq!(rig.git(&["status", "--porcelain"]), "?? open.txt");
+    }
+
+    /// The same for a rebase that git had taken back.
+    #[test]
+    fn a_rebase_taken_back_before_the_time_limit_is_undone() {
+        let rig = Rig::new();
+        let old = rig.git(&["rev-parse", "HEAD"]);
+        rig.stop();
+        let mut place = rig.place();
+        let repo = rig.repo.clone();
+        place.limit = Duration::ZERO;
+        place.meanwhile = Some(Box::new(move || {
+            git::ok(&repo, &["rebase", "--abort"]).unwrap();
+        }));
+        place.abort_merge().unwrap();
+        assert_eq!(rig.git(&["rev-parse", "mine"]), old);
+        assert_eq!(rig.git(&["status", "--porcelain"]), "");
+        assert!(rig.open().is_none());
     }
 
     /// Git has no time left, and so does not start: branch and files are as before.
