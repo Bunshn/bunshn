@@ -1,20 +1,27 @@
 name: Release
+# Empty for the others, which GitHub then names itself.
+run-name: ${{ inputs.macos && format('macOS files of v{0}', inputs.macos) || '' }}
 # A push to main or dev is checked and, if a commit asks for a new version of the desktop and server
 # or of the phone app, built and published (docs/RELEASING.md). Both come from one run: if anything
-# fails, neither is published. Started by hand it only builds: the downloads are then artifacts.
+# fails, neither is published. Started by hand it only builds: the downloads are then artifacts. Started
+# with a version it makes the macOS files of that test build, and nothing else.
 on:
   push:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: A published test build (X.Y.Z-dev.N) to add the macOS files to; empty to try all builds.
+        type: string
 permissions:
   contents: read
 # One run per branch at a time, and none is stopped once begun: stopped while it publishes, it would
 # leave a tag without a release. A push that comes meanwhile waits, and a further one takes its place
 # in the queue: nothing is lost, as a run releases every commit since the last release. A run whose
 # branch has moved on publishes nothing. Runs started by hand publish nothing either, and have a queue
-# of their own, or one could take a waiting push's place.
+# of their own, or one could take a waiting push's place. So has each version's run for macOS.
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.macos }}
   cancel-in-progress: false
 jobs:
   ci:
@@ -54,10 +61,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
   # At the same time as CI, to be quick; nothing is published unless both pass.
-  # macOS has jobs of its own at the end, which nothing waits for.
+  # macOS has a run of its own (at the end).
   build:
     needs: version
-    if: ${{ !cancelled() && (needs.version.outputs.desktop || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && (needs.version.outputs.desktop || (github.event_name == 'workflow_dispatch' && !inputs.macos)) }}
     strategy:
       matrix:
         # An old Ubuntu: a Linux build needs the glibc of its build machine or a newer one.
@@ -216,7 +223,7 @@ jobs:
 
   mobile:
     needs: version
-    if: ${{ !cancelled() && (needs.version.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && (needs.version.result == 'success' || (github.event_name == 'workflow_dispatch' && !inputs.macos)) }}
     uses: ./.github/workflows/mobile.yml
     with:
       version: ${{ needs.version.outputs.mobile }}
@@ -427,19 +434,77 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   # ---- macOS, test builds only ----
-  # On the side: `sign` and `publish` do not wait for these jobs and do not know of them, so nothing here
-  # can hold up or change what Windows, Linux and the phone get. If the build, its proof or its list
-  # fails, the release has no files for macOS, and `add-macos` warns.
-  # They can hold up the next release: that waits for the end of this whole run (`concurrency` above).
+  # In a run of its own, as Macs are few and slow: nothing here is part of the run of a push, so it cannot
+  # hold up, change or redden what Windows, Linux and the phone get, nor the next release. Once a test
+  # build is out, `start-macos` starts this workflow again with its version. The jobs below it are that run.
+  # In this file and not in one of its own: GitHub starts by hand, or by `workflow_run`, only what the
+  # default branch (main) has too, and what checks an attestation goes by this file's name.
 
-  # Started by hand it builds too, as `build` does.
-  build-macos:
-    needs: version
-    if: ${{ !cancelled() && ((github.ref == 'refs/heads/dev' && needs.version.outputs.desktop) || github.event_name == 'workflow_dispatch') }}
+  # `actions: write` is the least that may start a workflow. So this job has no checkout and runs nothing
+  # of ours. The run of the push stays green if it fails.
+  start-macos:
+    needs: [version, publish]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/dev'
+      && needs.publish.result == 'success' && needs.version.outputs.desktop
     continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - run: |
+          # `publish` succeeds without a release when dev has moved on.
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '.[] | select(.draft | not) | .tag_name') || tags="v$VERSION"
+          if ! grep -qxF "v$VERSION" <<< "$tags"; then echo "::notice::v$VERSION is not out, so there is nothing to build for macOS"; exit 0; fi
+          gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref dev -f macos="$VERSION" || {
+            echo "::warning title=No macOS files::The macOS build of v$VERSION was not started. By hand: gh workflow run release.yml --ref dev -f macos=$VERSION"
+            exit 1
+          }
+        env:
+          VERSION: ${{ needs.version.outputs.desktop }}
+          GH_TOKEN: ${{ github.token }}
+
+  # What is to be built. Anyone who may write to the repository can start this run and make a tag, but not
+  # get another commit signed: the signed list ties the version to the Linux file (macos-release.mjs), and
+  # the attestation ties that to the commit, built by a push to dev.
+  macos-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: release
+        run: node packaging/release/macos-release.mjs "$VERSION" "$RUNNER_TEMP/release"
+        env:
+          VERSION: ${{ inputs.macos }}
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: >
+          gh attestation verify "$RUNNER_TEMP/release/$FILE" -R "$GITHUB_REPOSITORY"
+          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          --source-ref refs/heads/dev --source-digest "$COMMIT"
+        env:
+          FILE: ${{ steps.release.outputs.file }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+
+  # Started by hand without a version it builds too, as `build` does.
+  build-macos:
+    needs: macos-release
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (!inputs.macos || needs.macos-release.result == 'success') }}
+    continue-on-error: ${{ !inputs.macos }}
     runs-on: macos-26
-    # It takes about 13. Kept short for the next release, which waits for it.
-    timeout-minutes: 30
+    # It takes about 13.
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -447,13 +512,15 @@ jobs:
     env:
       # packaging/macos/package.sh checks it.
       MACOSX_DEPLOYMENT_TARGET: '12.0'
-      VERSION: ${{ needs.version.outputs.desktop || '0.0.0-test' }}
+      VERSION: ${{ needs.macos-release.outputs.version || '0.0.0-test' }}
     defaults:
       run:
         shell: bash
     steps:
+      # The commit of the release: dev may have moved on.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.macos-release.outputs.commit || github.sha }}
           persist-credentials: false
       # No build cache, as in `build`.
       - name: Version
@@ -477,30 +544,26 @@ jobs:
 
   # Jobs of their own and artifacts by ID, for the reasons at `attest` and `sign`.
   attest-macos:
-    needs: [ci, build-macos]
-    if: github.event_name == 'push' && needs.build-macos.outputs.app
-    continue-on-error: true
+    needs: [macos-release, build-macos]
+    if: inputs.macos
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       id-token: write
       attestations: write
-    outputs:
-      done: ${{ steps.attest.outcome == 'success' }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos.outputs.app || 'missing' }}
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        id: attest
         with:
           subject-path: bunshn-*
 
-  # A list of its own (docs/RELEASING.md "macOS"). No npm packages and no build here: see `sign`.
+  # A list of its own (docs/RELEASING.md "macOS"). No npm packages and no build here: see `sign`. sign.mjs,
+  # the keys and the protocol number are those of the release's commit, which `macos-release` has proven.
   sign-macos:
-    needs: [version, build-macos, attest-macos]
-    if: needs.attest-macos.outputs.done == 'true'
-    continue-on-error: true
+    needs: [macos-release, build-macos, attest-macos]
+    if: inputs.macos
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -511,6 +574,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.macos-release.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -519,23 +583,21 @@ jobs:
       - run: node ../packaging/release/sign.mjs "$VERSION" macos
         working-directory: dist
         env:
-          VERSION: ${{ needs.version.outputs.desktop }}
+          VERSION: ${{ needs.macos-release.outputs.version }}
           UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: release-macOS-update
           path: dist/bunshn-*-macos-update.txt*
-          if-no-files-found: ignore
+          if-no-files-found: error
 
-  # The one job for macOS that may write to releases. add-macos.mjs adds to the release of this run and
-  # to no other, and does nothing if that is not out. It runs no npm packages. If it fails the run is
-  # red, as the release may have half of the files: re-run this job.
+  # The one job for macOS that may write to releases. add-macos.mjs adds to the release of this version and
+  # commit and to no other. It runs no npm packages. If it fails the release may have half of the files:
+  # re-run this job. This and the test are dev's newest, so that a mended script serves an older release.
   add-macos:
-    needs: [version, build-macos, sign-macos, publish]
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/dev'
-      && needs.publish.result == 'success' && needs.version.outputs.desktop
+    needs: [macos-release, build-macos, sign-macos]
+    if: inputs.macos
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -543,35 +605,28 @@ jobs:
     outputs:
       added: ${{ steps.add.outputs.added }}
     steps:
-      - if: ${{ !needs.sign-macos.outputs.update }}
-        run: echo "::warning title=No macOS files::The macOS build, its proof or its list failed, so v$VERSION has no files for macOS (docs/RELEASING.md \"macOS\")"
-        env:
-          VERSION: ${{ needs.version.outputs.desktop }}
-      - if: needs.sign-macos.outputs.update
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: needs.sign-macos.outputs.update
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos.outputs.app || 'missing' }}
           path: dist
-      - if: needs.sign-macos.outputs.update
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign-macos.outputs.update || 'missing' }}
           path: dist
-      - if: needs.sign-macos.outputs.update
-        id: add
+      - id: add
         run: node packaging/release/add-macos.mjs "$VERSION" dist
         env:
-          VERSION: ${{ needs.version.outputs.desktop }}
+          VERSION: ${{ needs.macos-release.outputs.version }}
+          COMMIT: ${{ needs.macos-release.outputs.commit }}
           GITHUB_TOKEN: ${{ github.token }}
 
   # As `update-test`, on a Mac.
   update-test-macos:
-    needs: [version, add-macos]
-    if: ${{ !cancelled() && needs.add-macos.result == 'success' && needs.add-macos.outputs.added == 'true' }}
+    needs: [macos-release, add-macos]
+    if: needs.add-macos.outputs.added == 'true'
     runs-on: macos-26
     timeout-minutes: 20
     # To read the releases and their attestations; nothing to write.
@@ -584,5 +639,5 @@ jobs:
           persist-credentials: false
       - run: bash packaging/macos/release-test.sh "$VERSION" "$RUNNER_TEMP/update"
         env:
-          VERSION: ${{ needs.version.outputs.desktop }}
+          VERSION: ${{ needs.macos-release.outputs.version }}
           GH_TOKEN: ${{ github.token }}

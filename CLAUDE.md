@@ -46,7 +46,7 @@ Branches
 - Three kinds, no staging branch: `main` (stable, only on the user's word), `dev` (test line), `feat/…` or `fix/…` (one per change, each in its own worktree; remove both after release, with the user's yes). The one exception is `set/<date>`, below.
 - Integrator: the one thread the user or orchestrator names as such. Only it merges and pushes to `dev`; if that isn't you, never push to `dev`. `main` changes only when the user asks for a release ("Branches and releases"). Outside contributors: open a pull request to `dev`; skip the report.
 - A red pull request is not merged.
-- Push reviewed work when it is done; it never waits more than 3 hours, except for a running release: never push during one, wait for it to end.
+- Push reviewed work when it is done; it never waits more than 3 hours, except for a running release: never push during one, wait for the push's run to end. The runs for macOS are not part of it: never wait for a Mac.
 - A set that touches protocol, installer, updater or release workflows first goes through a pull request to `dev`, from a short-lived `set/<date>` branch.
 
 Builder's report: a file in the reports folder the orchestrator names in the brief. A message only points to it.
