@@ -40,7 +40,7 @@ are in the data folder, `%APPDATA%\bunshn` on Windows):
 | File | Written by |
 |---|---|
 | `server.log` (previous run: `server.log.1`) | the server the desktop starts itself |
-| `desktop.log` | desktop panics, with a backtrace |
+| `desktop.log` | desktop panics, with a backtrace, and why an update failed |
 | stderr | a `bunshn-server` you start by hand |
 
 ### 0. Setup
