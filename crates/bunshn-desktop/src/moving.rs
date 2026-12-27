@@ -102,13 +102,26 @@ impl BunshnApp {
                     true => "Move back to the local checkout",
                     false => "Move to its own worktree",
                 };
-                window.open_dialog(cx, move |d, _, _| {
-                    d.title(title).w(px(725.)).child(view.clone())
+                app.open_beside(window, cx, move |window, cx| {
+                    window.open_dialog(cx, move |d, _, _| {
+                        d.title(title).w(px(725.)).child(view.clone())
+                    })
                 });
             }
             Some(Err(e)) => notify_err(window, cx, e),
             _ => {}
         });
+    }
+
+    /// The user picks the move: the question gets the keyboard, unless they write by then.
+    pub(crate) fn press_move(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.blur(cx);
+        self.open_move(thread_id, window, cx);
     }
 
     /// Commit the files of the local checkout that are in the way, then ask about the move again.
@@ -994,5 +1007,18 @@ mod tests {
             default_branch: None,
         };
         assert_eq!(offers(Some(status)), [LOCAL, OWN]);
+    }
+
+    #[gpui_kit::test]
+    fn the_question_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        drawn::asks_beside(
+            cx,
+            false,
+            |app, window, cx| app.press_move(ThreadId("t1".into()), window, cx),
+            |req| {
+                let found = Response::MovePreview(MovePreview::default());
+                matches!(req, Request::PreviewMove { .. }).then_some(found)
+            },
+        );
     }
 }

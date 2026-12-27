@@ -400,13 +400,13 @@ impl BunshnApp {
                         app.input.update(cx, |i, cx| i.focus(window, cx));
                     });
                 } else if self.can_move() && thread.workspace == Workspace::Main {
-                    self.open_move(thread.id, window, cx);
+                    self.press_move(thread.id, window, cx);
                 } else {
                     notify_err(window, cx, "This thread cannot move to a worktree now.");
                 }
             }
             GitCmd::MergeIntoParent => self.merge_into_parent(thread.id, window, cx),
-            GitCmd::Move => self.open_move(thread.id, window, cx),
+            GitCmd::Move => self.press_move(thread.id, window, cx),
             GitCmd::RemoveWorktree => {
                 if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);

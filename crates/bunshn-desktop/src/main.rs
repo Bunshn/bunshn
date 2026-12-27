@@ -368,6 +368,8 @@ struct BunshnApp {
     only_chat: bool,
     /// See `draw_chat`.
     chat_text: Entity<()>,
+    /// Each second while something runs: for the tools that count its time, in their windows.
+    clock: Entity<()>,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -494,7 +496,7 @@ impl BunshnApp {
                     let to = v.as_ref();
                     if this.can_move() && to != this.ws_label() {
                         if let Some(id) = this.selected.clone() {
-                            this.open_move(id, window, cx);
+                            this.press_move(id, window, cx);
                         }
                         // It shows where the thread is, not where it may go.
                         return this.sync_selects(window, cx);
@@ -578,8 +580,8 @@ impl BunshnApp {
                                 }
                             })
                     {
-                        cx.notify();
-                        app.is_only_chat(cx);
+                        app.draw_chat(cx);
+                        app.clock.update(cx, |_, cx| cx.notify());
                     }
                 });
                 if alive.is_err() {
@@ -672,6 +674,7 @@ impl BunshnApp {
             term_drawn: std::time::Instant::now(),
             only_chat: false,
             chat_text: cx.new(|_| ()),
+            clock: cx.new(|_| ()),
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -1942,6 +1945,24 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     match items.iter().position(|i| key(i) == key(&item)) {
         Some(ix) => items[ix] = item,
         None => items.push(item),
+    }
+}
+
+impl BunshnApp {
+    /// For a dialog that an answer opens: the user may be writing in a text box or the terminal by
+    /// now, and then that keeps the keyboard.
+    pub(crate) fn open_beside(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let writes = window.has_focused_input(cx) || self.term_focus.is_focused(window);
+        let at = window.focused(cx).filter(|_| writes);
+        open(window, cx);
+        if let Some(at) = at {
+            window.focus(&at, cx);
+        }
     }
 }
 

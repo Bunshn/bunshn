@@ -360,22 +360,34 @@ impl BunshnApp {
         // It stays in its box until the user agrees.
         self.restore(u.clone(), window, cx);
         let app = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (app, u) = (app.clone(), u.clone());
-            alert
-                .title("Start the goal and end what runs in the background?")
-                .description(what.join("\n"))
-                .confirm()
-                .ok_text("Start")
-                .cancel_text("Cancel")
-                .on_ok(move |_, window, cx| {
-                    app.update(cx, |app, cx| {
-                        app.put_typed(Unsent::nothing(u.to.clone()), window, cx);
-                        app.start_goal(u.clone(), true, window, cx);
-                    });
-                    true
-                })
+        // Enter was pressed in the box, and they may go on writing there.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.open_beside(window, cx, move |window, cx| {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let (app, u) = (app.clone(), u.clone());
+                alert
+                    .title("Start the goal and end what runs in the background?")
+                    .description(what.join("\n"))
+                    .confirm()
+                    .ok_text("Start")
+                    .cancel_text("Cancel")
+                    .on_ok(move |_, window, cx| {
+                        app.update(cx, |app, cx| app.goal_agreed(u.clone(), window, cx));
+                        true
+                    })
+            })
         });
+    }
+
+    fn goal_agreed(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        // What was written after it meanwhile stays.
+        let now = self.typed(&u.to, cx);
+        let rest = now.text.strip_prefix(&u.text).unwrap_or(&now.text);
+        let text = rest.trim_start().to_owned();
+        self.put_typed(Unsent { text, ..now }, window, cx);
+        self.start_goal(u, true, window, cx);
     }
 
     /// Make the fields that are about to be drawn.
@@ -1190,5 +1202,44 @@ pub(crate) mod tests {
         std::mem::forget(to.reply);
         assert!(asked(&sent).is_empty());
         assert_eq!(fields(&app, cx), ["25", "$5", "10M"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_question_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        let u = || Unsent {
+            text: "/goal all tests pass".into(),
+            ..Unsent::nothing(MessageTo::Thread(ThreadId("t1".into())))
+        };
+        drawn::asks_beside(
+            cx,
+            true,
+            |app, window, cx| assert!(app.send_goal(&u(), window, cx)),
+            |req| {
+                let ends = bunshn_protocol::Response::GoalWouldEnd(vec!["npm run dev".into()]);
+                matches!(req, Request::SetGoal { .. }).then_some(ends)
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn what_was_typed_behind_the_question_stays(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        let to = MessageTo::Thread(ThreadId("t1".into()));
+        let goal = Unsent {
+            text: "/goal all tests pass".into(),
+            ..Unsent::nothing(to.clone())
+        };
+        app.update_in(cx, |app, window, cx| {
+            app.select(ThreadId("t1".into()), window, cx);
+            app.restore(goal.clone(), window, cx);
+            app.add_typed(&to, "Then this", &[], window, cx);
+            app.goal_agreed(goal, window, cx);
+            assert_eq!(app.typed(&to, cx).text, "Then this");
+        });
+        cx.run_until_parked();
+        let ask = asked(&sent).remove(0);
+        assert!(matches!(ask.req, Request::SetGoal { anyway: true, .. }));
+        // No answer, but no lost connection either.
+        std::mem::forget(ask.reply);
     }
 }

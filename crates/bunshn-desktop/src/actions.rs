@@ -100,6 +100,12 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
+        if !self.in_main_window(window) {
+            let name = name.to_owned();
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.run_action(&name, window, cx)
+            });
+        }
         let going = self.run_of(name).filter(|r| r.ended_at.is_none());
         if let Some(id) = going.map(|r| r.id) {
             return self.pick_terminal(id, window, cx);
@@ -107,10 +113,14 @@ impl BunshnApp {
         if self.untrusted(name) {
             return self.ask_trust(thread_id, Then::Run(name.to_owned()), window, cx);
         }
+        // Now, and not when it has started: the user may be writing elsewhere by then.
+        if self.connected() {
+            window.focus(&self.term_focus, cx);
+        }
         self.start_action(name, window, cx);
     }
 
-    /// Start an action that has nothing to ask, as far as is known here.
+    /// Start an action that has nothing to ask, as far as is known here, and show its terminal.
     pub(crate) fn start_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.selected.clone() else {
             return;
@@ -119,26 +129,32 @@ impl BunshnApp {
             thread_id: thread_id.clone(),
             name: name.to_owned(),
         };
-        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(Response::Runs(runs))) => {
-                for run in runs {
-                    let id = run.id;
-                    // It may have ended before this came.
-                    let known = app.runs.get(&thread_id).into_iter().flatten();
-                    if !known.into_iter().any(|r| r.id == id) {
-                        app.run_changed(thread_id.clone(), run, cx);
-                    }
-                    if app.selected.as_ref() == Some(&thread_id) && app.draft.is_none() {
-                        app.pick_terminal(id, window, cx);
+        self.request_in(req, window, cx, move |app, reply, window, cx| {
+            match reply {
+                Some(Ok(Response::Runs(runs))) => {
+                    for run in runs {
+                        let id = run.id;
+                        // It may have ended before this came.
+                        let known = app.runs.get(&thread_id).into_iter().flatten();
+                        if !known.into_iter().any(|r| r.id == id) {
+                            app.run_changed(thread_id.clone(), run, cx);
+                        }
+                        if app.selected.as_ref() == Some(&thread_id) && app.draft.is_none() {
+                            app.show_terminal(id, cx);
+                        }
                     }
                 }
+                Some(Err(e)) => {
+                    window.push_notification(Notification::error(e), cx);
+                    // The repository's file may be another one than was last seen here.
+                    app.look_at_brought(&thread_id, cx);
+                }
+                other => app.on_reply(other, cx),
             }
-            Some(Err(e)) => {
-                window.push_notification(Notification::error(e), cx);
-                // The repository's file may be another one than was last seen here.
-                app.look_at_brought(&thread_id, cx);
+            // Not left in a terminal that is not there: shortcuts would go nowhere.
+            if !app.term_open && app.term_focus.is_focused(window) {
+                window.focus(&app.focus, cx);
             }
-            other => app.on_reply(other, cx),
         });
     }
 
@@ -842,5 +858,42 @@ mod tests {
         );
         assert_eq!(front, Some(b.main), "the press shows the message box");
         b.act(|app, _, cx| assert_eq!(app.input.read(cx).value(), "It failed."));
+    }
+
+    #[gpui_kit::test]
+    fn a_started_action_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        let (app, asked, cx) = crate::goal::tests::app(cx);
+        let mut id = 6;
+        for (writes, fails) in [(false, false), (true, false), (false, true)] {
+            id += 1;
+            app.update_in(cx, |app, window, cx| {
+                app.term_open = false;
+                app.runs.clear();
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                app.run_action("Test", window, cx);
+                if writes {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                }
+            });
+            while let Ok(cmd) = asked.try_recv() {
+                if matches!(cmd.req, Request::RunAction { .. }) {
+                    let runs = if fails {
+                        Vec::new()
+                    } else {
+                        vec![run(id, "Test", None)]
+                    };
+                    cmd.reply.try_send(Ok(Response::Runs(runs))).unwrap();
+                }
+            }
+            cx.run_until_parked();
+            app.update_in(cx, |app, window, cx| {
+                assert_eq!(app.term_open, !fails);
+                let writing = app.input.read(cx).focus_handle(cx).is_focused(window);
+                assert_eq!(writing, writes);
+                assert_eq!(app.term_focus.is_focused(window), !writes && !fails);
+                assert_eq!(app.focus.is_focused(window), fails, "shortcuts go on");
+            });
+        }
     }
 }

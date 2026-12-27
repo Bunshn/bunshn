@@ -138,7 +138,8 @@ impl BunshnApp {
         }
     }
 
-    /// Ask the user to trust the commands of the thread's repository, as the file is now.
+    /// The user pressed what needs their trust in the commands of the thread's repository: ask for
+    /// it, with the file as it is now. The question gets the keyboard, unless they write by then.
     pub(crate) fn ask_trust(
         &mut self,
         thread_id: ThreadId,
@@ -146,6 +147,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.blur(cx);
         let req = Request::GetSharedActions {
             thread_id: thread_id.clone(),
         };
@@ -164,18 +166,20 @@ impl BunshnApp {
             if s.trusted || s.version.is_empty() {
                 return app.trusted(&thread_id, &then, window, cx);
             }
-            let app = cx.entity().downgrade();
+            let weak = cx.entity().downgrade();
             let view = cx.new(|_| TrustView {
-                app,
+                app: weak,
                 thread_id,
                 then,
                 shown: s,
                 busy: false,
             });
-            window.open_dialog(cx, move |d, _, _| {
-                d.title("Trust the commands of this repository?")
-                    .w(px(660.))
-                    .child(view.clone())
+            app.open_beside(window, cx, move |window, cx| {
+                window.open_dialog(cx, move |d, _, _| {
+                    d.title("Trust the commands of this repository?")
+                        .w(px(660.))
+                        .child(view.clone())
+                })
             });
         });
     }
@@ -687,5 +691,24 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("trust").is_some());
         assert!(cx.debug_bounds("trust-ok").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_question_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        drawn::asks_beside(
+            cx,
+            false,
+            |app, window, cx| app.ask_trust(ThreadId("t1".into()), Then::Nothing, window, cx),
+            |req| {
+                let brought = SharedActions {
+                    version: "v1".into(),
+                    actions: vec![action("Test", "t")],
+                    may_trust: true,
+                    ..Default::default()
+                };
+                let asks = matches!(req, Request::GetSharedActions { .. });
+                asks.then_some(Response::SharedActions(brought))
+            },
+        );
     }
 }
