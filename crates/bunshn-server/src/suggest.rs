@@ -19,7 +19,8 @@ fn key(p: Provider) -> Option<&'static str> {
     (p == Provider::ClaudeCode).then_some("suggest_claude")
 }
 
-/// The first line with something in it, without what does not show: the text is a model's.
+/// The first line with something in it, without what does not show: the text is a model's. Nothing
+/// for a command, such as `/goal`: the user may send it without a second look.
 fn one_line(text: &str) -> String {
     let clean = |l: &str| {
         let shown = l.replace('\t', " ");
@@ -28,7 +29,8 @@ fn one_line(text: &str) -> String {
         cut.trim_end().to_owned()
     };
     let mut lines = text.lines().map(clean);
-    lines.find(|l| !l.is_empty()).unwrap_or_default()
+    let line = lines.find(|l| !l.is_empty());
+    line.filter(|l| !l.starts_with('/')).unwrap_or_default()
 }
 
 /// Whether a limit of the plan is nearly used up. One that has reset since is not.
@@ -98,6 +100,14 @@ mod tests {
         assert_eq!(one_line("run\u{1b}[31m it\u{202e}\u{200b}"), "run[31m it");
         assert_eq!(one_line(&"é".repeat(300)).chars().count(), MAX_CHARS);
         assert_eq!(one_line("\u{200b}\n \r\n"), "");
+    }
+
+    #[test]
+    fn a_command_is_never_suggested() {
+        for text in ["/goal all tests pass", " \u{200b}/clear\nand test", "/"] {
+            assert_eq!(one_line(text), "");
+        }
+        assert_eq!(one_line("Look at src/lib.rs"), "Look at src/lib.rs");
     }
 
     #[test]

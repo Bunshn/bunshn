@@ -2370,6 +2370,24 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, false)
+    }
+
+    /// As [`Self::begin_turn`], for a thread that goes on after a usage limit.
+    pub fn begin_resumed(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, true)
+    }
+
+    fn begin(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+        resumed: bool,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
         let mut ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
@@ -2394,7 +2412,7 @@ impl Store {
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
-            crate::resume::began(tx, events, thread_id, text)?;
+            crate::resume::began(tx, events, thread_id, resumed)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -3713,6 +3731,7 @@ impl Store {
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 if archived {
+                    crate::goal::stays(tx, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }
@@ -4225,6 +4244,7 @@ impl Store {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 }
                 if settled {
+                    crate::goal::settled(tx, events, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }

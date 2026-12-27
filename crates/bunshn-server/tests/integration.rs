@@ -16320,6 +16320,164 @@ async fn nobody_but_the_user_gives_a_goal() {
     server.shutdown().await;
 }
 
+/// Only the user has a goal go on that a usage limit stopped, whatever anybody writes; paused, it
+/// stays paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_but_the_user_goes_on_with_a_limited_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.turn("hi").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let main = rig.thread.clone();
+    let other = new_thread(&mut rig, "other").await;
+    rig.thread = other.clone();
+    limited(&dir, 3600);
+    rig.prompt("/goal soon [met 2]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    not_limited(&dir);
+
+    // An agent and an automation cannot say it.
+    for text in [GO_ON.to_owned(), format!(" {GO_ON}\n")] {
+        let args = serde_json::json!({"name": "send_message",
+            "arguments": {"thread_id": other.0, "text": text}});
+        let v = mcp.rpc("tools/call", args).await;
+        assert_eq!(v["result"]["isError"], true, "{v}");
+    }
+    let auto = bunshn_protocol::Automation {
+        id: String::new(),
+        project_id: rig.project.id.clone(),
+        name: "nightly".into(),
+        prompt: GO_ON.into(),
+        trigger: bunshn_protocol::Trigger::Every { minutes: 60 },
+        target: bunshn_protocol::AutomationTarget::Thread(other.clone()),
+        enabled: true,
+        created_by: None,
+        last_run: None,
+        next_run: None,
+        last_error: None,
+    };
+    let Response::Automation(a) = rig.call(Request::SaveAutomation(Box::new(auto))).await else {
+        panic!("expected automation")
+    };
+    rig.call(Request::RunAutomation { id: a.id }).await;
+    let e = rig
+        .wait_event(|e| matches!(e, Event::AutomationSaved(a) if a.last_run.is_some()))
+        .await;
+    assert!(matches!(e, Event::AutomationSaved(a) if a.last_error.is_some()));
+    // Nor are the words what does it, not even the user's own.
+    rig.turn(GO_ON).await;
+    let goals = |rig: &Rig| count(&rig.fake_log(), "goal, blocks");
+    assert_eq!(goals(&rig), 0);
+    let status = |g: Option<Goal>| g.unwrap().status;
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Limited);
+
+    // Paused while it waits, also "Go on now" leaves it.
+    let (thread_id, provider) = (other.clone(), None);
+    let go = Request::GoOn {
+        thread_id: thread_id.clone(),
+        provider,
+    };
+    rig.call(Request::PauseGoal { thread_id }).await;
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Paused);
+    rig.events.clear();
+    rig.call(go.clone()).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(goals(&rig), 0);
+    assert_eq!(status(goal_of(&rig, &other).await), GoalStatus::Paused);
+
+    // Not paused, the user's button has it go on.
+    rig.thread = main;
+    limited(&dir, 3600);
+    rig.events.clear();
+    rig.prompt("/goal soon [met 2]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    not_limited(&dir);
+    rig.events.clear();
+    let thread_id = rig.thread.clone();
+    rig.call(Request::GoOn {
+        thread_id,
+        provider,
+    })
+    .await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Met);
+    server.shutdown().await;
+}
+
+/// Changed, a goal stops its round to go on with the new text. Stopped or paused before that
+/// round has ended, it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_goal_that_is_stopped_does_not_go_on() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    let thread_id = rig.thread.clone();
+    for (n, stop) in [
+        Request::Interrupt {
+            thread_id: thread_id.clone(),
+        },
+        Request::PauseGoal {
+            thread_id: thread_id.clone(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.events.clear();
+        rig.prompt("/goal later [hold 1] [late] [serve]").await;
+        in_round(&mut rig, 1).await;
+        rig.call(Request::SetGoal {
+            thread_id: thread_id.clone(),
+            text: "sooner [met 1]".into(),
+            cap: Some(cap(30, 1000)),
+            anyway: false,
+        })
+        .await;
+        rig.call(stop).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!(g.status, GoalStatus::Paused);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(count(&rig.fake_log(), "goal, blocks"), n + 1);
+        // What Claude had started went with it.
+        let last = goal_notes(&rig).pop().unwrap();
+        assert_eq!(last, "Ended with the goal's turn: npm run dev.");
+    }
+    server.shutdown().await;
+}
+
+/// Where Claude's work costs nothing, its tokens are what stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_without_a_cost_stops_at_its_tokens() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.prompt("/goal never [cost 0] [tokens 4000000]").await;
+    let g = goal_rests(&mut rig).await;
+    // The round that ran as it was reached is in it.
+    assert_eq!(g.status, GoalStatus::Capped);
+    assert!((3..=4).contains(&g.rounds.len()), "{g:?}");
+    let last = goal_notes(&rig).pop().unwrap();
+    assert!(last.starts_with("Paused at 10M tokens, after "), "{last}");
+    server.shutdown().await;
+}
+
+/// Settling a thread ends its goal with the round that runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_thread_pauses_its_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.thread = new_thread(&mut rig, "other").await;
+    rig.prompt("/goal never").await;
+    in_round(&mut rig, 2).await;
+    let thread_id = rig.thread.clone();
+    let settled = true;
+    rig.call(Request::SettleThread { thread_id, settled }).await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Paused);
+    assert!(g.rounds.len() < 25, "{}", g.rounds.len());
+    let said = goal_notes(&rig);
+    let told = "The goal pauses after this round: the thread was settled.";
+    assert!(said.iter().any(|n| n == told), "{said:?}");
+    server.shutdown().await;
+}
+
 /// Stop, a failed turn, a restart, archiving: afterwards nothing goes on by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_stops_a_goal() {

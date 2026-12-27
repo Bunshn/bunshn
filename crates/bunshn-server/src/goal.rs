@@ -8,7 +8,10 @@
 //! - Every round begins in [`Store::goal_next`] or [`Store::goal_begins`], and nowhere else. Both
 //!   ask [`Held::full`].
 //! - When the turn ends, however it ends, the goal no longer works ([`turn_over`], in the same
-//!   transaction). Nothing goes on by itself but after a usage limit, where the user planned that.
+//!   transaction). Nothing goes on by itself but after a usage limit, where the user planned that,
+//!   and after an edit, unless it was stopped, paused, settled or archived meanwhile.
+//! - A goal that a usage limit stopped goes on only with `IfRestarting::Resume` (the user's plan)
+//!   and `IfRestarting::GoOn` (the user's button). No text does that.
 
 use bunshn_client::goals::{Word, minutes, money, round_ms, rounds, stops_at, time, worked_ms};
 use bunshn_protocol::{
@@ -66,6 +69,12 @@ struct Held {
     idle: usize,
     /// How many rounds there were when it last went on.
     since: usize,
+    /// Tokens of a harness that says what its work costs, before it has said so.
+    #[serde(default)]
+    unpriced: u64,
+    /// The harness's process ends with the turn, and these with it.
+    #[serde(default)]
+    takes: Option<Vec<String>>,
 }
 
 /// What a harness needs to know of a goal it is to work on, with what is left of the cap.
@@ -110,6 +119,8 @@ impl Held {
             tools: false,
             idle: 0,
             since: 0,
+            unpriced: 0,
+            takes: None,
         }
     }
 
@@ -154,6 +165,14 @@ impl Held {
         self.goal.cents = cents.clamp(0.0, f64::from(u32::MAX)) as u32;
     }
 
+    /// The harness was asked for the cost. Where it is nothing, the cap's tokens count.
+    fn priced(&mut self) {
+        let tokens = std::mem::take(&mut self.unpriced);
+        if self.usd + self.live <= 0.0 {
+            self.goal.tokens += tokens;
+        }
+    }
+
     /// "Paused at $10, after 9 rounds and 52m." Nothing for what the thread shows anyway.
     fn last_words(&self, p: Provider, now: i64) -> Option<String> {
         let g = &self.goal;
@@ -171,7 +190,7 @@ impl Held {
             GoalStatus::Unmet => format!("The goal cannot be met, {after}{cost}."),
             GoalStatus::Ended => format!("The goal is over, {after}{cost}."),
             GoalStatus::Capped if self.spent() => {
-                format!("Paused at {}, {after}.", stops_at(&g.cap, p))
+                format!("Paused at {}, {after}.", stops_at(g, p))
             }
             GoalStatus::Capped => format!("Paused {after}."),
             GoalStatus::Stuck if self.idle >= SAME => {
@@ -181,6 +200,32 @@ impl Held {
             _ => return None,
         })
     }
+
+    /// The chat line that ends the goal's turn, with what ended with it.
+    fn end_line(&self, p: Provider, now: i64) -> Option<String> {
+        let words = self.last_words(p, now);
+        match (words, self.takes.as_deref()) {
+            (Some(w), Some([])) => Some(format!("{w} Anything it left running ended too.")),
+            (Some(w), Some(names)) => Some(format!("{w} Ended with it: {}.", listed(names))),
+            (None, Some(names @ [_, ..])) => {
+                Some(format!("Ended with the goal's turn: {}.", listed(names)))
+            }
+            (words, _) => words,
+        }
+    }
+}
+
+/// The names are the agent's words.
+fn listed(names: &[String]) -> String {
+    let one = |n: &String| -> String {
+        let n = bunshn_client::words::visible(n);
+        n.trim_end_matches('.').chars().take(80).collect()
+    };
+    let mut out: Vec<String> = names.iter().take(5).map(one).collect();
+    if names.len() > 5 {
+        out.push(format!("{} more", names.len() - 5));
+    }
+    out.join(", ")
 }
 
 fn find(db: &Connection, id: &ThreadId) -> Result<Option<Held>, ProtoError> {
@@ -301,6 +346,7 @@ pub fn turn_over(
     h.usd += usage.map_or(0.0, |u| u.cost_usd).max(h.live);
     h.live = 0.0;
     h.count();
+    h.priced();
     h.goal.status = match h.ending.take() {
         Some(s) => s,
         None if end.iter().any(limited) => GoalStatus::Limited,
@@ -320,7 +366,7 @@ pub fn turn_over(
         )
         .map(crate::store::provider_from_i)
         .map_err(internal)?;
-    match h.last_words(provider, now) {
+    match h.end_line(provider, now) {
         Some(line) => say(tx, events, thread, line),
         None => Ok(()),
     }
@@ -372,6 +418,31 @@ fn above(db: &Connection, thread: &ThreadId) -> rusqlite::Result<Vec<ThreadId>> 
     .collect()
 }
 
+/// `thread` was settled: its goal begins no other round.
+pub fn settled(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    thread: &ThreadId,
+) -> Result<(), ProtoError> {
+    stays(tx, thread)?;
+    let Some(mut h) = find(tx, thread)?.filter(|h| h.working() && h.ending.is_none()) else {
+        return Ok(());
+    };
+    h.ending = Some(GoalStatus::Paused);
+    write(tx, &h)?;
+    let line = "The goal pauses after this round: the thread was settled.";
+    say(tx, events, thread, line.to_owned())
+}
+
+/// A goal that was changed does not go on by itself after all. True when it would have.
+pub fn stays(tx: &Transaction<'_>, thread: &ThreadId) -> Result<bool, ProtoError> {
+    let Some(mut h) = find(tx, thread)?.filter(|h| h.again) else {
+        return Ok(false);
+    };
+    h.again = false;
+    write(tx, &h).map(|()| true)
+}
+
 /// The thread has no goal any more.
 pub fn clear(
     tx: &Transaction<'_>,
@@ -393,10 +464,16 @@ pub fn clear(
 
 /// The turns that worked on goals ended with the last server; no goal goes on by itself.
 pub fn recover(tx: &Transaction<'_>, events: &mut Vec<SeqEvent>) -> Result<(), ProtoError> {
-    for mut h in all(tx)?.into_iter().filter(Held::working) {
+    for mut h in all(tx)? {
+        if !h.working() {
+            // The last server ended before it went on.
+            stays(tx, &h.goal.thread_id)?;
+            continue;
+        }
         h.goal.status = GoalStatus::Failed;
         (h.usd, h.live) = (h.usd + h.live, 0.0);
         (h.ending, h.again) = (None, false);
+        h.priced();
         let now = now_ms();
         if let Some(r) = h.goal.rounds.last_mut() {
             r.ended_at.get_or_insert(now);
@@ -499,18 +576,42 @@ impl Store {
         })
     }
 
-    /// Whether the goal of `thread` goes on now that its turn ended: it was changed. Says so once.
-    fn goal_again(&mut self, thread: &ThreadId) -> bool {
-        self.mutate(|tx, _| {
-            let Some(mut h) = find(tx, thread)?.filter(|h| h.again && !h.working()) else {
-                return Ok(false);
+    /// Whether the goal of `thread` goes on now that its turn ended: it was changed, and did not
+    /// end for another reason meanwhile. Asked again under the lock the turn begins in.
+    pub(crate) fn goal_again(&self, thread: &ThreadId) -> bool {
+        let h = find(self.db(), thread).ok().flatten();
+        h.is_some_and(|h| h.again && h.goal.status == GoalStatus::Paused)
+    }
+
+    /// See [`stays`].
+    pub(crate) fn goal_stays(&mut self, thread: &ThreadId) -> bool {
+        self.mutate(|tx, _| stays(tx, thread)).unwrap_or(false)
+    }
+
+    /// The user pauses a goal that waits for a usage limit.
+    fn pause_limited(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Limited);
+            let Some(mut h) = h else {
+                return Ok(());
             };
-            h.again = false;
-            write(tx, &h)?;
-            // Not when it ended for another reason meanwhile.
-            Ok(h.goal.status == GoalStatus::Paused)
+            h.goal.status = GoalStatus::Paused;
+            put(tx, events, &h)
         })
-        .unwrap_or(false)
+    }
+
+    /// The process that works on the goal ends with its turn, and `running` with it.
+    pub(crate) fn goal_takes(&mut self, thread: &ThreadId, running: Vec<String>) {
+        let done = self.mutate(|tx, _| {
+            let Some(mut h) = find(tx, thread)?.filter(Held::working) else {
+                return Ok(());
+            };
+            h.takes = Some(running);
+            write(tx, &h)
+        });
+        if let Err(e) = done {
+            eprintln!("goal: {}", e.message);
+        }
     }
 
     /// What is left of the goal that `thread` is about to work on, or why it may not.
@@ -545,6 +646,7 @@ impl Store {
             };
             h.goal.status = GoalStatus::Working;
             (h.ending, h.again, h.idle) = (None, false, 0);
+            h.takes = None;
             h.since = h.goal.rounds.len();
             h.open_round(now_ms());
             put(tx, events, &h)
@@ -571,6 +673,8 @@ impl Store {
             let p = tx.query_row(codex, [&thread.0], |r| r.get(0));
             if !bunshn_client::goals::priced(crate::store::provider_from_i(p.map_err(internal)?)) {
                 h.goal.tokens += tokens;
+            } else if h.usd + h.live <= 0.0 {
+                h.unpriced += tokens;
             }
             put_round(tx, events, &h)
         });
@@ -579,7 +683,7 @@ impl Store {
         }
     }
 
-    /// What the running turn has cost so far. False: the cap is reached, and the turn has to end.
+    /// What the running turn has cost so far, 0 when its harness does not say. False: the cap is reached, and the turn has to end.
     pub(crate) fn goal_cost(&mut self, thread: &ThreadId, usd: f64) -> bool {
         self.mutate(|tx, events| {
             let Some(mut h) = find(tx, thread)?.filter(Held::working) else {
@@ -587,6 +691,7 @@ impl Store {
             };
             h.live = h.live.max(usd);
             h.count();
+            h.priced();
             let over = h.spent();
             if over {
                 h.ending.get_or_insert(GoalStatus::Capped);
@@ -631,12 +736,17 @@ impl Store {
         })
     }
 
-    /// Why the turn that works on the goal is about to end; the first reason stands.
+    /// Why the turn that works on the goal is about to end; the first reason stands, but for a
+    /// pause during a round that met the goal.
     pub(crate) fn goal_ends(&mut self, thread: &ThreadId, how: GoalStatus) {
         let done = self.mutate(|tx, _| {
             let Some(mut h) = find(tx, thread)?.filter(Held::working) else {
                 return Ok(());
             };
+            let judged = matches!(how, GoalStatus::Met | GoalStatus::Unmet);
+            if judged && h.ending == Some(GoalStatus::Paused) {
+                h.ending = Some(how);
+            }
             h.ending.get_or_insert(how);
             write(tx, &h)
         });
@@ -713,11 +823,11 @@ impl Core {
             st.user_wrote(thread)?;
             st.new_goal(thread, text)?;
         }
-        self.run_goal(thread).await.map(|()| Response::Ok)
+        self.run_goal(thread, false).await.map(|()| Response::Ok)
     }
 
-    /// Have the agent work on the thread's goal.
-    async fn run_goal(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// Have the agent work on the thread's goal. `again`: by itself, because it was changed.
+    async fn run_goal(&self, thread: &ThreadId, again: bool) -> Result<(), ProtoError> {
         let text = {
             let st = lock(&self.store);
             match st.goal(thread) {
@@ -725,7 +835,7 @@ impl Core {
                 _ => AGAIN.to_owned(),
             }
         };
-        Box::pin(self.start_prompt(thread.clone(), text, IfRestarting::Goal)).await
+        Box::pin(self.start_prompt(thread.clone(), text, IfRestarting::Goal { again })).await
     }
 
     pub(crate) async fn resume_goal(
@@ -744,7 +854,7 @@ impl Core {
             st.user_wrote(thread)?;
             st.edit_goal(thread, None, cap)?;
         }
-        self.run_goal(thread).await.map(|()| Response::Ok)
+        self.run_goal(thread, false).await.map(|()| Response::Ok)
     }
 
     pub(crate) async fn pause_goal(&self, thread: &ThreadId) -> Result<Response, ProtoError> {
@@ -754,7 +864,10 @@ impl Core {
                 lock(&self.store).goal_ends(thread, GoalStatus::Paused);
                 self.stop_turn(thread).await?;
             }
-            Some(s) if s.open() => self.cancel_resume(thread),
+            Some(s) if s.open() => {
+                lock(&self.store).pause_limited(thread)?;
+                self.cancel_resume(thread);
+            }
             _ => return Err(bad("this thread has no goal")),
         }
         Ok(Response::Ok)
@@ -838,15 +951,224 @@ impl Core {
                 eprintln!("goal: {}", e.message);
             }
         }
-        if !lock(&self.store).goal_again(thread) {
-            return false;
+        {
+            let mut st = lock(&self.store);
+            if !st.goal_again(thread) {
+                st.goal_stays(thread);
+                return false;
+            }
         }
-        match self.run_goal(thread).await {
+        match self.run_goal(thread, true).await {
             Ok(()) => true,
             Err(e) => {
-                let _ = lock(&self.store).note(thread, format!("The goal waits: {}", e.message));
+                let mut st = lock(&self.store);
+                // Not when it was stopped meanwhile.
+                if st.goal_stays(thread) {
+                    let _ = st.note(thread, format!("The goal waits: {}", e.message));
+                }
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::{Request, TurnId};
+
+    use super::*;
+
+    /// A store with a thread whose goal works.
+    fn at_work(dir: &std::path::Path) -> (Store, ThreadId) {
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let create = Request::CreateThread {
+            project_id: p.id,
+            title: "t".into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        };
+        let Response::Thread(t) = s.handle(create).unwrap() else {
+            panic!("thread")
+        };
+        s.new_goal(&t.id, "g".into()).unwrap();
+        begin(&mut s, &t.id);
+        (s, t.id)
+    }
+
+    fn begin(s: &mut Store, id: &ThreadId) -> TurnId {
+        let (_, turn) = s.begin_turn(id, "go").unwrap();
+        s.goal_begins(id).unwrap();
+        turn
+    }
+
+    /// The turn of `id` ends; `cost` is what its harness says of it.
+    fn end(s: &mut Store, id: &ThreadId, error: Option<&str>, cost: f64) -> Goal {
+        let turn_id = s.open_turn(id).unwrap();
+        let usage = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: cost,
+            context_used: None,
+            context_window: None,
+        };
+        let over = Event::TurnCompleted {
+            thread_id: id.clone(),
+            turn_id: turn_id.clone(),
+            ok: error.is_none(),
+            error: error.map(str::to_owned),
+            usage: Some(usage.clone()),
+        };
+        let (idle, usage) = (Some(ThreadStatus::Idle), Some(&usage));
+        s.finish_turn(
+            id,
+            &turn_id,
+            error.is_none(),
+            None,
+            (0, 0, 0),
+            usage,
+            idle,
+            vec![over],
+        )
+        .unwrap();
+        s.goal(id).unwrap()
+    }
+
+    fn notes(s: &Store) -> Vec<String> {
+        let sql = "SELECT text FROM messages WHERE message_id = ?1 ORDER BY id";
+        let mut q = s.db().prepare(sql).unwrap();
+        let rows = q.query_map([bunshn_protocol::GOAL_NOTE], |r| r.get(0));
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    fn settle(s: &mut Store, id: &ThreadId) {
+        let thread_id = id.clone();
+        let settled = true;
+        s.handle(Request::SettleThread { thread_id, settled })
+            .unwrap();
+    }
+
+    /// It was changed, so its turn ends and it is to go on; meanwhile the thread is put away.
+    #[test]
+    fn a_changed_goal_stays_where_it_was_stopped() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        let archive = Request::ArchiveThread {
+            thread_id: id.clone(),
+            archived: true,
+        };
+        let stops: [&dyn Fn(&mut Store); 3] = [
+            &|s| assert!(s.goal_stays(&id)),
+            &|s| drop(s.handle(archive.clone()).unwrap()),
+            &|s| settle(s, &id),
+        ];
+        for stop in stops {
+            assert!(s.edit_goal(&id, Some("other".into()), None).unwrap());
+            assert_eq!(
+                end(&mut s, &id, Some("interrupted"), 0.1).status,
+                GoalStatus::Paused
+            );
+            assert!(s.goal_again(&id));
+            stop(&mut s);
+            assert!(!s.goal_again(&id));
+            begin(&mut s, &id);
+        }
+        // Nor after a restart that came in between.
+        s.edit_goal(&id, None, None).unwrap();
+        end(&mut s, &id, Some("interrupted"), 0.1);
+        drop(s);
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        assert!(!s.goal_again(&id));
+    }
+
+    #[test]
+    fn a_settled_thread_begins_no_other_round() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        assert!(s.goal_next(&id, "not yet"));
+        settle(&mut s, &id);
+        settle(&mut s, &id);
+        let said = notes(&s);
+        let said = said.iter().filter(|n| n.contains("the thread was settled"));
+        assert_eq!(said.count(), 1);
+        assert!(!s.goal_next(&id, "nor now"));
+        let g = end(&mut s, &id, None, 0.1);
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+        // But the round that ran can still meet the goal.
+        begin(&mut s, &id);
+        settle(&mut s, &id);
+        s.goal_ends(&id, GoalStatus::Met);
+        assert_eq!(end(&mut s, &id, None, 0.1).status, GoalStatus::Met);
+    }
+
+    #[test]
+    fn tokens_count_where_work_costs_nothing() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        let cap = GoalCap::default().tokens;
+        // A cost is not known yet: that is no reason to stop.
+        s.goal_progress(&id, cap, true);
+        assert!(s.goal_next(&id, "a"));
+        assert!(s.goal_cost(&id, 0.5), "it costs money, which counts");
+        s.goal_progress(&id, cap, true);
+        assert!(s.goal_next(&id, "b"));
+        assert_eq!(s.goal(&id).unwrap().tokens, 0);
+        end(&mut s, &id, Some("interrupted"), 0.5);
+
+        s.new_goal(&id, "free".into()).unwrap();
+        begin(&mut s, &id);
+        s.goal_progress(&id, cap - 1, true);
+        assert!(s.goal_next(&id, "a") && s.goal_cost(&id, 0.0));
+        s.goal_progress(&id, 1, true);
+        assert!(!s.goal_cost(&id, 0.0));
+        let g = end(&mut s, &id, None, 0.0);
+        assert_eq!((g.status, g.tokens), (GoalStatus::Capped, cap));
+        let last = notes(&s).pop().unwrap();
+        assert!(
+            last.starts_with("Paused at 10M tokens, after 2 rounds"),
+            "{last}"
+        );
+        assert!(s.goal_run(&id).is_err());
+    }
+
+    #[test]
+    fn the_last_line_names_what_ends_with_the_process() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        let many = (1..=7).map(|n| format!("server {n}")).collect();
+        for (runs, how, line) in [
+            (
+                vec!["npm run dev".to_owned()],
+                GoalStatus::Ended,
+                "Ended with it: npm run dev.",
+            ),
+            (many, GoalStatus::Ended, "server 5, 2 more."),
+            (
+                vec![],
+                GoalStatus::Ended,
+                "Anything it left running ended too.",
+            ),
+            (
+                vec!["npm run dev".to_owned()],
+                GoalStatus::Paused,
+                "Ended with the goal's turn: npm run dev.",
+            ),
+        ] {
+            s.goal_takes(&id, runs);
+            s.goal_ends(&id, how);
+            end(&mut s, &id, None, 0.1);
+            let last = notes(&s).pop().unwrap();
+            assert!(last.ends_with(line), "{last}");
+            s.new_goal(&id, "g".into()).unwrap();
+            begin(&mut s, &id);
+        }
+        // Another harness ends nothing.
+        s.goal_ends(&id, GoalStatus::Ended);
+        end(&mut s, &id, None, 0.1);
+        assert!(notes(&s).pop().unwrap().ends_with("$0.10."));
     }
 }

@@ -232,11 +232,13 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Goals** (Claude Code, Codex): `/goal` and what must be true at the end, such as
   `/goal all tests pass`. The agent works round after round until a check of its harness says it
   is so. The strip above the message box shows the round, the time and the cost. It stops at 25
-  rounds or $10, for Codex at 10 million tokens, and asks whether to go on; the numbers for new
+  rounds or $10, for Codex and wherever Claude's work has no price at 10 million tokens, and asks whether to go on; the numbers for new
   goals are in Settings > General. On a subscription the cost is what the tokens would cost, not a
   bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
   strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
-  rounds. What you queue meanwhile goes after the goal, unless you send it now.
+  rounds. What you queue meanwhile goes after the goal, unless you send it now. When a goal of
+  Claude Code ends, what it left running, such as a development server, ends too; the chat says so.
+  Settling the thread pauses its goal after the round that runs.
 - **Suggested next prompt** (Claude Code): turn it on in Settings > Providers. After a reply the
   empty message box then shows in grey what you may want to ask next. Tab puts it in the box;
   typing or Esc removes it. It is never sent by itself. Each one is one more request from your
