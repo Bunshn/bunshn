@@ -6,7 +6,8 @@
 //! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`, any of them a second late with `[slow]`; anything else
 //! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
 //! `[left]` starts a command that goes on after the turn and
-//! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
+//! `[left_ends]` ends it. `[agent asks]` has an agent below ask for a command and one below that
+//! for a file change, `[agent left]` ends the turn with the agent's request open. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
@@ -190,6 +191,71 @@ impl Fake {
         }
     }
 
+    /// Requests of agents below, as Codex 0.180 sends them: under the agent's own thread, which
+    /// only `subAgentActivity` above it has named.
+    fn agent_asks(&mut self, thread: &str, turn: &str, cwd: &str, waits: bool) {
+        let started = |above: &str, below: &str| {
+            send(
+                &json!({"method": "item/started", "params": {"threadId": above, "turnId": turn,
+                "item": {"type": "subAgentActivity", "id": format!("start_{below}"),
+                    "kind": "started", "agentThreadId": below}}}),
+            );
+        };
+        let (child, grandchild) = (format!("child_{turn}"), format!("grandchild_{turn}"));
+        started(thread, &child);
+        let ask = format!("child_ask_{turn}");
+        self.asked.insert(ask.clone(), cwd.to_owned());
+        send(&approval(&ask, &child, "turn_child"));
+        if waits {
+            self.answered();
+            started(&child, &grandchild);
+            let at = json!({"threadId": grandchild, "turnId": "turn_grandchild"});
+            let mut item = at.clone();
+            item["item"] = json!({"type": "fileChange", "id": "below_edit", "status": "inProgress",
+                "changes": [{"path": "below.txt", "kind": {"type": "add"}, "diff": "ok"}]});
+            send(&json!({"method": "item/started", "params": item}));
+            let ask = format!("grandchild_ask_{turn}");
+            self.asked.insert(ask.clone(), cwd.to_owned());
+            let mut p = at;
+            p["itemId"] = json!("below_edit");
+            send(&json!({"method": "item/fileChange/requestApproval", "id": ask, "params": p}));
+            self.answered();
+            // The end of an agent's turn is not that of the thread.
+            send(
+                &json!({"method": "turn/completed", "params": {"threadId": child,
+                "turn": {"id": "turn_child", "status": "failed", "error": null}}}),
+            );
+        }
+        send(
+            &json!({"method": "turn/completed", "params": {"threadId": thread,
+            "turn": {"id": turn, "status": "completed", "error": null}}}),
+        );
+    }
+
+    /// Wait for the client's answer to one of our requests.
+    fn answered(&mut self) {
+        while let Ok(m) = self.stdin.recv() {
+            if self.log_answer(&m) {
+                return;
+            }
+        }
+    }
+
+    fn log_answer(&mut self, m: &Value) -> bool {
+        let key = m["id"].as_str().unwrap_or_default();
+        let Some(cwd) = self.asked.remove(key) else {
+            return false;
+        };
+        let result = &m["result"];
+        let said = if result["answers"].is_null() {
+            &result["decision"]
+        } else {
+            &result["answers"]
+        };
+        log(&cwd, &format!("answer {key}: {said}"));
+        true
+    }
+
     /// The client's next message, if one comes in time.
     fn next_within(&mut self, wait: std::time::Duration) -> Option<Value> {
         self.stdin.recv_timeout(wait).ok()
@@ -329,6 +395,10 @@ fn main() {
                     fake.rounds(&thread, &turn, &cwd, "");
                     continue;
                 }
+                if text.contains("[agent asks]") || text.contains("[agent left]") {
+                    fake.agent_asks(&thread, &turn, &cwd, text.contains("[agent asks]"));
+                    continue;
+                }
                 if text.contains("[rounds]") {
                     fake.rounds(&thread, &turn, &cwd, &text);
                     continue;
@@ -457,16 +527,7 @@ fn main() {
             "initialized" => {}
             // The client's answer to one of our own requests.
             "" if !id.is_null() => {
-                let key = id.as_str().unwrap_or_default();
-                if let Some(cwd) = fake.asked.remove(key) {
-                    let result = &m["result"];
-                    let said = if result["answers"].is_null() {
-                        &result["decision"]
-                    } else {
-                        &result["answers"]
-                    };
-                    log(&cwd, &format!("answer {key}: {said}"));
-                }
+                fake.log_answer(&m);
             }
             _ if !id.is_null() => {
                 send(&json!({"id": id, "error": {"code": -32601, "message": "Method not found"}}));

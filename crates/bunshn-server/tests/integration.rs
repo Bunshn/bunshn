@@ -3890,6 +3890,69 @@ async fn codex_abandoned_turn_declines_its_approvals() {
     server.shutdown().await;
 }
 
+/// What an agent below a Codex thread asks reaches the user as the thread's own requests do, at
+/// any depth, and never when the thread may only read.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_agents_below_ask_the_user() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let answers = |rig: &Rig| -> Vec<String> {
+        let log = rig.codex_log();
+        let said = log.lines().filter(|l| l.starts_with("answer "));
+        said.map(|l| l.rsplit(' ').next().unwrap().to_owned())
+            .collect()
+    };
+    let asks = |tool: &'static str| move |e: &Event| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == tool);
+
+    rig.prompt("[agent asks]").await;
+    let req = rig.wait_event(asks("shell")).await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { thread_id, input_summary, .. }
+        if *thread_id == rig.thread && input_summary == "echo late")
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    // The card of a file change says what it changes.
+    let req = rig.wait_event(asks("patch")).await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { input_summary, input_json, .. }
+        if input_summary == "below.txt" && input_json.contains("+ok"))
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(answers(&rig), [r#""accept""#, r#""decline""#]);
+
+    // Its request is still open when the turn ends: the agent gets an answer all the same.
+    rig.prompt("[agent left]").await;
+    rig.wait_idle_after_turn().await;
+    let left = async {
+        while answers(&rig).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let left = tokio::time::timeout(Duration::from_secs(10), left).await;
+    assert!(left.is_ok(), "{}", rig.codex_log());
+    assert_eq!(answers(&rig)[2], r#""decline""#);
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // An agent keeps the mode it was started in; in Plan mode the thread does not ask.
+    let plan = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gpt-6-luna".into()),
+        permission_mode: PermissionMode::Plan,
+    };
+    assert_eq!(rig.call(plan).await, Response::Ok);
+    rig.prompt("[agent asks]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(answers(&rig)[3..], [r#""decline""#, r#""decline""#]);
+    let asked = |(_, e): &(u64, Event)| matches!(e, Event::ApprovalRequested { .. });
+    assert!(!rig.events.iter().any(asked));
+    server.shutdown().await;
+}
+
 // ---- Grok Build through the generic ACP adapter, against fake-acp (tests/fixtures/grok) ----
 
 #[tokio::test(flavor = "multi_thread")]
