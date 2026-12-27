@@ -170,16 +170,17 @@ pub fn clear(
     )
 }
 
-/// A turn begins with `text`. One that Bunshn planned counts as a try until it gets somewhere.
+/// A turn begins. One that goes on after a limit as planned (`resumed`) counts as a try until it
+/// gets somewhere.
 pub fn began(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     thread: &ThreadId,
-    text: &str,
+    resumed: bool,
 ) -> Result<(), ProtoError> {
     let stop = find(tx, thread, true)?;
     clear(tx, events, thread)?;
-    let Some(s) = stop.filter(|s| text == GO_ON && s.resume_at.is_some()) else {
+    let Some(s) = stop.filter(|s| resumed && s.resume_at.is_some()) else {
         return Ok(());
     };
     tx.execute(

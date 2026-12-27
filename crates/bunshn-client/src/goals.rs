@@ -1,7 +1,7 @@
 //! A thread's goal in words: the same on the server, which writes them in the chat, and in every
 //! app.
 
-use bunshn_protocol::{Goal, GoalCap, GoalRound, GoalStatus, Provider};
+use bunshn_protocol::{Goal, GoalRound, GoalStatus, Provider};
 
 use crate::words::tokens;
 
@@ -18,17 +18,23 @@ pub fn money(cents: u32) -> String {
     }
 }
 
+/// Whether money counts for this goal. Tokens do where the harness does not say what its work
+/// costs, or says that it costs nothing, and once they are at their own cap.
+pub fn by_money(g: &Goal, p: Provider) -> bool {
+    priced(p) && (g.cents > 0 || g.tokens == 0) && g.tokens < g.cap.tokens
+}
+
 /// `$10`, `10M tokens`.
-pub fn stops_at(cap: &GoalCap, p: Provider) -> String {
-    match priced(p) {
-        true => money(cap.cents),
-        false => format!("{} tokens", tokens(cap.tokens)),
+pub fn stops_at(g: &Goal, p: Provider) -> String {
+    match by_money(g, p) {
+        true => money(g.cap.cents),
+        false => format!("{} tokens", tokens(g.cap.tokens)),
     }
 }
 
 /// `$3.42`, `1.2M tokens`; `None` as long as nothing is known.
 pub fn spent(g: &Goal, p: Provider) -> Option<String> {
-    match priced(p) {
+    match by_money(g, p) {
         true => (g.cents > 0).then(|| money(g.cents)),
         false => (g.tokens > 0).then(|| format!("{} tokens", tokens(g.tokens))),
     }
@@ -104,7 +110,7 @@ pub fn outcome(g: &Goal, p: Provider, now: i64) -> Option<String> {
         },
         GoalStatus::Unmet => format!("It cannot be met, {after}"),
         GoalStatus::Ended => format!("It is over, {after}"),
-        GoalStatus::Capped if at_money(g, p) => format!("At {}, {after}", stops_at(&g.cap, p)),
+        GoalStatus::Capped if at_money(g, p) => format!("At {}, {after}", stops_at(g, p)),
         GoalStatus::Capped => format!("Paused {after}"),
         GoalStatus::Stuck => format!("Stuck {after}"),
         GoalStatus::Failed => format!("Failed {after}"),
@@ -114,7 +120,7 @@ pub fn outcome(g: &Goal, p: Provider, now: i64) -> Option<String> {
 
 /// It used up its money or tokens, not only its rounds.
 pub fn at_money(g: &Goal, p: Provider) -> bool {
-    match priced(p) {
+    match by_money(g, p) {
         true => g.cents >= g.cap.cents,
         false => g.tokens >= g.cap.tokens,
     }
@@ -150,6 +156,8 @@ pub fn command(text: &str) -> Option<Word<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use bunshn_protocol::GoalCap;
+
     use super::*;
 
     #[test]
@@ -163,9 +171,24 @@ mod tests {
             [59, 1080, 3900].map(|s| minutes(s * 1000)),
             ["under 1m", "18m", "1h 05m"]
         );
-        let cap = GoalCap::default();
-        assert_eq!(stops_at(&cap, Provider::ClaudeCode), "$10");
-        assert_eq!(stops_at(&cap, Provider::Codex), "10M tokens");
+        let mut g = Goal {
+            thread_id: bunshn_protocol::ThreadId("t".into()),
+            text: String::new(),
+            status: GoalStatus::Capped,
+            cap: GoalCap::default(),
+            rounds: Vec::new(),
+            cents: 0,
+            tokens: 0,
+        };
+        let (claude, codex) = (Provider::ClaudeCode, Provider::Codex);
+        assert_eq!(stops_at(&g, claude), "$10");
+        assert_eq!(stops_at(&g, codex), "10M tokens");
+        // Claude's work costs nothing here: its tokens count.
+        g.tokens = g.cap.tokens;
+        assert_eq!(stops_at(&g, claude), "10M tokens");
+        assert!(at_money(&g, claude));
+        (g.cents, g.tokens) = (342, 1_000);
+        assert_eq!(spent(&g, claude).unwrap(), "$3.42");
     }
 
     #[test]

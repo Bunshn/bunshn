@@ -405,8 +405,9 @@ impl Fake {
 
     /// `/goal TEXT`, in lines as Claude 2.1.358 writes them. `[met N]`: met in round N, or never.
     /// Every round uses a tool, but for `[idle]`, and has a reason of its own, but for `[same]`.
-    /// Each costs `[cost USD]`. `[hold N]` stays in round N until it is stopped. `[broke]` runs
-    /// into the budget it was started with. `[recorded]` is a real one, met in round 3.
+    /// Each costs `[cost USD]` and reads `[tokens N]`. `[hold N]` stays in round N until it is stopped. `[broke]` runs
+    /// into the budget it was started with. `[serve]` leaves a server running from round 1 on.
+    /// `[late]` takes a while to stop. `[recorded]` is a real one, met in round 3.
     fn goal(&mut self, text: &str) {
         fs::write("fake-goal", text).unwrap();
         let blocks = std::env::var("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").unwrap_or_default();
@@ -417,6 +418,7 @@ impl Fake {
         };
         let cost = tag("cost").unwrap_or(0.01);
         let met = tag("met").unwrap_or(f64::MAX);
+        let tokens = tag("tokens").unwrap_or(1000.0) as u64;
         let session = self.session_id.clone();
         let result = |usd: f64, more: Value| {
             let mut r = json!({"type": "result", "subtype": "success", "is_error": false,
@@ -450,7 +452,7 @@ impl Fake {
             log(&format!("round {round}"));
             let mut lines = vec![
                 json!({"type": "stream_event", "event": {"type": "message_delta",
-                    "usage": {"input_tokens": 1000, "output_tokens": 10}}})
+                    "usage": {"input_tokens": tokens, "output_tokens": 10}}})
                 .to_string(),
             ];
             if !text.contains("[idle]") {
@@ -465,6 +467,13 @@ impl Fake {
                     .to_string(),
                 );
             }
+            if text.contains("[serve]") && round == 1 {
+                lines.push(
+                    json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+                        {"task_type": "local_bash", "description": "npm run dev"}]})
+                    .to_string(),
+                );
+            }
             self.emit(&lines);
             if text.contains("[broke]") && round == 2 {
                 let broke = json!({"subtype": "error_max_budget_usd", "is_error": true,
@@ -474,6 +483,9 @@ impl Fake {
             let stopped = json!({"terminal_reason": "aborted_streaming"});
             if tag("hold") == Some(round.into()) {
                 while self.asked_cost(usd) {}
+                if text.contains("[late]") {
+                    std::thread::sleep(Duration::from_millis(700));
+                }
                 return self.emit(&[result(usd, stopped)]);
             }
             if f64::from(round) >= met {

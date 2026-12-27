@@ -187,7 +187,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SetThreadAgent{thread_id, agent}` | `Ok` | `ThreadUpdated` |
 | `SetThreadEffort{thread_id, effort}` | `Ok` | `ThreadUpdated` |
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
-| `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. Refused for a project's default thread |
+| `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. A goal that works there pauses after its round. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
 | `MarkRead{thread_id}` | `Ok` | `ThreadUpdated`, if the thread was unread. Since protocol 18. The user has the thread on screen: clears `Thread.unread_at`, which the end of a turn sets (not for sub-threads and side chats) and a new turn clears |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
@@ -388,10 +388,10 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PlanLimits{provider, again, start}` | `PlanLimits(AccountLimits)` | `PlanLimitsChanged` (ephemeral), when the harness was asked. How much of its plan the harness's account has used: `state` is `Unknown(reason)`, `None` (an API key or own provider: nothing to use up) or `Known` windows, `used` in tenths of a percent. A reading under 5 minutes old is answered from memory; `again` asks anew, at most every 10 seconds. `start: false` asks only a harness that runs already. A failed reading replaces the last one: a client never shows an old number, and treats one read over 10 minutes ago, or past its reset, as unknown (`bunshn_client::limits`). `now` is the server's clock (v19) |
 | `ResumeAtReset{thread_id}` | `Ok`; an error unless a usage limit stops the thread and its reset is known | `LimitStopChanged`. The server sends the thread "[Bunshn] Continue where you left off." one minute after the reset, whether or not a client is connected; its queue waits until then and follows (v20) |
 | `CancelResume{thread_id}` | `Ok` | `LimitStopChanged`. The thread stays stopped (v20) |
-| `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v20) |
+| `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v20). Only this and the planned continuation take a goal that the limit stopped along, never a prompt's text |
 | `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now whose plan was not taken back, goes on after the reset if that is less than a day away (v20) |
 | `SetGoal{thread_id, text, cap, anyway}` | `Ok`, or `GoalWouldEnd(names)` when it would end what Claude runs in the background (send it again with `anyway`) | `GoalChanged`, then those of `SendPrompt`. Without `cap`: a new goal for an idle thread, with the machine's caps, which starts at once. With `cap`: the one it has gets this text and these caps; the counts go on, and a round that runs starts again. Claude and Codex only, not in Plan mode or a side chat (v25) |
-| `PauseGoal{thread_id}` | `Ok` | `GoalChanged` and the end of the turn. The goal stays (v25) |
+| `PauseGoal{thread_id}` | `Ok` | `GoalChanged` and the end of the turn. The goal stays, also one that waits for a usage limit: it no longer goes on with its thread (v25) |
 | `ResumeGoal{thread_id, cap}` | `Ok`; an error when it is at its cap and `cap` is no higher | `GoalChanged` and those of `SendPrompt`. `cap` is the new total, not extra (v25) |
 | `ClearGoal{thread_id}` | `Ok` | `GoalChanged{goal: None}`; a turn that works on it ends (v25) |
 | `SetGoalDefaults(GoalCap)` | `Ok` | `GoalDefaultsChanged`. Where new goals on this machine stop: at most 200 rounds, $1000 and 1,000M tokens (v25) |

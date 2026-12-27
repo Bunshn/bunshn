@@ -744,13 +744,14 @@ impl ClaudeAdapter {
             "request": {"subtype": "get_usage"}}));
         let (this, s) = (self.clone(), s.clone());
         tokio::spawn(async move {
-            // Unknown: the cap Claude was started with still holds.
-            let Ok(Ok(r)) = tokio::time::timeout(ASK_TIMEOUT, answer).await else {
-                return;
+            let answer = tokio::time::timeout(ASK_TIMEOUT, answer).await;
+            // Unknown: the cap Claude was started with still holds, and its tokens count as long
+            // as no cost is known.
+            let usd = match answer {
+                Ok(Ok(r)) => r["response"]["session"]["total_cost_usd"].as_f64(),
+                _ => None,
             };
-            let Some(usd) = r["response"]["session"]["total_cost_usd"].as_f64() else {
-                return;
-            };
+            let usd = usd.unwrap_or(0.0);
             if s.state().goal.is_none() {
                 return;
             }
@@ -1339,10 +1340,18 @@ impl ClaudeAdapter {
         };
         let capped = v["subtype"] == "error_max_budget_usd";
         let error = error.filter(|_| !(s.goal && (capped || st.stopping)));
+        // Claude still holds the goal, and would go on with one that is not met by itself. What
+        // ran before the goal was named as it began; what it started since is named in the chat.
+        let ends = s.goal && {
+            let mut store = lock(&self.0.store);
+            let armed = store.goal_armed(&s.thread_id);
+            if armed {
+                store.goal_takes(&s.thread_id, st.background.clone());
+            }
+            armed
+        };
         self.end_turn(s, st, error);
-        // Claude still holds a goal that is not met, and would go on with it by itself. What ends
-        // here was named before the goal began.
-        if s.goal && lock(&self.0.store).goal_armed(&s.thread_id) {
+        if ends {
             s.kill();
         }
     }

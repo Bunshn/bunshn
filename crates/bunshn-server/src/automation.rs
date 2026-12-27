@@ -167,6 +167,10 @@ impl Core {
         if bunshn_client::goals::command(&text).is_some() {
             return Err(bad("only the user gives a thread a goal"));
         }
+        // Whoever reads the chat would take it for the user's.
+        if text.trim() == crate::resume::GO_ON {
+            return Err(bad("only the user has a thread go on in these words"));
+        }
         let (idle, count) = {
             let st = lock(&self.store);
             let count = st.charge_auto(thread)?;

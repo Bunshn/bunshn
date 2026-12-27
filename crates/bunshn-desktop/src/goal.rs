@@ -7,7 +7,7 @@ use std::{
 };
 
 use bunshn_client::goals::{
-    self, Word, at_money, minutes, money, parse_money, parse_tokens, priced, round_ms, rounds,
+    self, Word, at_money, by_money, minutes, money, parse_money, parse_tokens, round_ms, rounds,
     spent, stops_at, time, worked_ms,
 };
 use bunshn_protocol::{
@@ -59,6 +59,8 @@ struct Form {
     text: Option<Entity<TextareaState>>,
     rounds: Entity<InputState>,
     amount: Entity<InputState>,
+    /// Whether `amount` is money, not tokens.
+    dollars: bool,
     error: Option<String>,
 }
 
@@ -85,18 +87,18 @@ fn now() -> i64 {
 }
 
 /// `$10`, `10M`: what stands in a field.
-fn amount(cap: &GoalCap, p: Provider) -> String {
-    match priced(p) {
+fn amount(cap: &GoalCap, dollars: bool) -> String {
+    match dollars {
         true => money(cap.cents),
         false => tokens(cap.tokens),
     }
 }
 
 /// `cap` with what the fields say.
-fn typed_cap(cap: GoalCap, p: Provider, rounds: &str, amount: &str) -> Result<GoalCap, String> {
+fn typed_cap(cap: GoalCap, dollars: bool, rounds: &str, amount: &str) -> Result<GoalCap, String> {
     let mut cap = cap;
     cap.rounds = rounds.trim().parse().map_err(|_| "Rounds is a number.")?;
-    match priced(p) {
+    match dollars {
         true => cap.cents = parse_money(amount).ok_or("Stop at an amount like $20.")?,
         false => cap.tokens = parse_tokens(amount).ok_or("Stop at an amount like 20M.")?,
     }
@@ -106,7 +108,7 @@ fn typed_cap(cap: GoalCap, p: Provider, rounds: &str, amount: &str) -> Result<Go
 /// What a goal at its cap is offered: twice what stopped it.
 fn raised(g: &Goal, p: Provider) -> GoalCap {
     let mut cap = g.cap;
-    match (at_money(g, p), priced(p)) {
+    match (at_money(g, p), by_money(g, p)) {
         (true, true) => cap.cents = cap.cents.saturating_mul(2),
         (true, false) => cap.tokens = cap.tokens.saturating_mul(2),
         _ => {}
@@ -118,10 +120,10 @@ fn raised(g: &Goal, p: Provider) -> GoalCap {
 }
 
 /// "Go on to $20", "Go on to 50 rounds".
-fn go_on(from: &GoalCap, to: &GoalCap, p: Provider) -> String {
-    match amount(from, p) == amount(to, p) {
+fn go_on(from: &GoalCap, to: &GoalCap, dollars: bool) -> String {
+    match amount(from, dollars) == amount(to, dollars) {
         true => format!("Go on to {}", rounds(to.rounds as usize)),
-        false => format!("Go on to {}", amount(to, p)),
+        false => format!("Go on to {}", amount(to, dollars)),
     }
 }
 
@@ -142,12 +144,8 @@ fn line(g: &Goal, p: Provider, asks: bool, now: i64) -> Vec<String> {
         out.push(minutes(worked_ms(g, now)));
     }
     out.push(match spent(g, p) {
-        Some(s) => format!(
-            "{} of {}",
-            s.trim_end_matches(" tokens"),
-            stops_at(&g.cap, p)
-        ),
-        None => format!("stops at {}", stops_at(&g.cap, p)),
+        Some(s) => format!("{} of {}", s.trim_end_matches(" tokens"), stops_at(g, p)),
+        None => format!("stops at {}", stops_at(g, p)),
     });
     out
 }
@@ -270,7 +268,7 @@ impl BunshnApp {
         let p = self.threads.iter().find(|t| &t.id == id)?.provider;
         let label = match g.status {
             GoalStatus::Stuck => "stuck".to_owned(),
-            _ if at_money(g, p) => format!("at {}", amount(&g.cap, p)),
+            _ if at_money(g, p) => format!("at {}", amount(&g.cap, by_money(g, p))),
             _ => rounds(g.cap.rounds as usize),
         };
         Some(
@@ -407,7 +405,7 @@ impl BunshnApp {
         }
         let capped = |g: &&Goal| g.status == GoalStatus::Capped;
         if let Some(g) = self.goals.by.get(&id).filter(capped) {
-            let form = self.goal_form(None, raised(g, p), p, window, cx);
+            let form = self.goal_form(None, raised(g, p), by_money(g, p), window, cx);
             self.goals.forms.insert(id, form);
         }
     }
@@ -416,7 +414,7 @@ impl BunshnApp {
         &self,
         text: Option<String>,
         cap: GoalCap,
-        p: Provider,
+        dollars: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Form {
@@ -440,7 +438,8 @@ impl BunshnApp {
                 })
             }),
             rounds: input(cap.rounds.to_string(), window, cx),
-            amount: input(amount(&cap, p), window, cx),
+            amount: input(amount(&cap, dollars), window, cx),
+            dollars,
             error: None,
         }
     }
@@ -452,7 +451,7 @@ impl BunshnApp {
         let Some(g) = self.goals.by.get(&id) else {
             return;
         };
-        let form = self.goal_form(Some(g.text.clone()), g.cap, p, window, cx);
+        let form = self.goal_form(Some(g.text.clone()), g.cap, by_money(g, p), window, cx);
         if let Some(text) = &form.text {
             text.update(cx, |i, cx| i.focus(window, cx));
         }
@@ -465,10 +464,13 @@ impl BunshnApp {
         let (Some(g), Some(f)) = (self.goals.by.get(id), self.goals.forms.get(id)) else {
             return Err(String::new());
         };
-        let t = self.threads.iter().find(|t| &t.id == id);
-        let p = t.map_or(Provider::ClaudeCode, |t| t.provider);
         let typed = |i: &Entity<InputState>| i.read(cx).value().to_string();
-        let cap = Some(typed_cap(g.cap, p, &typed(&f.rounds), &typed(&f.amount))?);
+        let cap = Some(typed_cap(
+            g.cap,
+            f.dollars,
+            &typed(&f.rounds),
+            &typed(&f.amount),
+        )?);
         let thread_id = id.clone();
         Ok(match &f.text {
             None => Request::ResumeGoal { thread_id, cap },
@@ -629,7 +631,7 @@ impl BunshnApp {
                                 .text_color(pal.muted_fg)
                                 .child(line),
                         )
-                        .children(form.map(|f| self.goal_fields(g, p, f, at_cap, &pal, cx))),
+                        .children(form.map(|f| self.goal_fields(g, f, at_cap, &pal, cx))),
                 )
                 .child(
                     div()
@@ -646,7 +648,6 @@ impl BunshnApp {
     fn goal_fields(
         &self,
         g: &Goal,
-        p: Provider,
         f: &Form,
         at_cap: bool,
         pal: &Palette,
@@ -654,9 +655,9 @@ impl BunshnApp {
     ) -> Div {
         let live = self.connected();
         let typed = |i: &Entity<InputState>| i.read(cx).value().to_string();
-        let to = typed_cap(g.cap, p, &typed(&f.rounds), &typed(&f.amount));
+        let to = typed_cap(g.cap, f.dollars, &typed(&f.rounds), &typed(&f.amount));
         let ok = match (at_cap, to) {
-            (true, Ok(to)) => go_on(&g.cap, &to, p),
+            (true, Ok(to)) => go_on(&g.cap, &to, f.dollars),
             (true, Err(_)) => "Go on".to_owned(),
             (false, _) => "Save".to_owned(),
         };
@@ -719,7 +720,7 @@ impl BunshnApp {
         let tiles = [
             ("rounds", g.rounds.len().to_string()),
             ("worked", minutes(worked_ms(g, now))),
-            ("stops at", amount(&g.cap, p)),
+            ("stops at", amount(&g.cap, by_money(g, p))),
         ];
         let tiles = tiles.map(|(l, v)| crate::activity::tile(pal, l, v, None));
         let early = g.rounds.len().saturating_sub(MAX_ROUNDS);
@@ -929,7 +930,7 @@ pub(crate) mod tests {
 
     use super::{
         Goal, GoalCap, GoalRound, GoalStatus, MessageTo, Provider, Request, ThreadId, ThreadStatus,
-        Unsent, amount, go_on, line, raised, typed_cap,
+        Unsent, amount, by_money, go_on, line, raised, typed_cap,
     };
     use crate::{BunshnApp, drawn, env::EnvConfig, net::NetEvent};
 
@@ -972,7 +973,8 @@ pub(crate) mod tests {
     fn at_its_cap_twice_as_much_is_offered() {
         let offer = |g: &Goal, p| {
             let to = raised(g, p);
-            (to.rounds, amount(&to, p), go_on(&g.cap, &to, p))
+            let dollars = by_money(g, p);
+            (to.rounds, amount(&to, dollars), go_on(&g.cap, &to, dollars))
         };
         let claude = Provider::ClaudeCode;
         let g = goal(GoalStatus::Capped, 9, 1004);
@@ -984,8 +986,10 @@ pub(crate) mod tests {
         g.tokens = g.cap.tokens;
         let tokens = (25, "20M".into(), "Go on to 20M".into());
         assert_eq!(offer(&g, Provider::Codex), tokens);
+        // Claude's too, where its work costs nothing.
+        assert_eq!(offer(&g, claude), tokens);
         // What is typed is never read as something else.
-        let typed = |r, a| typed_cap(g.cap, claude, r, a);
+        let typed = |r, a| typed_cap(g.cap, true, r, a);
         assert_eq!(typed(" 30 ", "$7.50").unwrap().cents, 750);
         assert!(typed("many", "$20").is_err() && typed("30", "lots").is_err());
     }
