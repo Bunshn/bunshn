@@ -408,10 +408,7 @@ impl Inner {
         }
         // What is kept of a chat does not say all that a yes would allow.
         let mut logs = self.state.logs.values_mut().filter(|log| !log.is_old(id));
-        let kept = logs.find_map(|log| {
-            let at = log.asks.iter().position(|a| a.approval_id == *id)?;
-            Some(log.asks.remove(at))
-        });
+        let kept = logs.find_map(|log| log.take_ask(id));
         let sheet = whole.is_some();
         let a = whole.or(kept)?;
         self.state.moved = Some(now);

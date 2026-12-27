@@ -480,25 +480,6 @@ private fun LazyListScope.part(
     }
 }
 
-/** The agent's reasoning, folded to one line. Some agents do not tell it: the line is all then. */
-@Composable
-fun Thought(heading: String, text: String) = Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val small = MaterialTheme.typography.bodySmall
-    Row(
-        Modifier.fillMaxWidth().clickable(text.isNotEmpty()) { open = !open }.padding(vertical = 2.dp),
-        Arrangement.spacedBy(6.dp), Alignment.CenterVertically,
-    ) {
-        if (text.isNotEmpty()) Icon(
-            painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_right),
-            if (open) "Fold" else "Show the reasoning", Modifier.size(14.dp), tint = muted,
-        )
-        Text(heading, color = muted, style = small)
-    }
-    if (open) Text(text, Modifier.padding(start = 20.dp), color = muted, style = small)
-}
-
 /** A code block of a reply: its language, a button that copies it, and the code in colours. Code is
  * written for its line breaks, so its lines do not wrap: a long one is dragged into sight. */
 @Composable

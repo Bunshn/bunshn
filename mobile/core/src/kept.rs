@@ -13,12 +13,13 @@ use std::{
 
 use bunshn_protocol::{
     Automation, Event, Goal, LimitStop, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response,
-    ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
+    ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, ToolCall, TurnInfo, Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::computers::write_whole;
+use crate::log::{Log, Numbers, Place};
 use crate::model::State;
 use crate::places::kept_output;
 use crate::{Core, Inner, Link, Listener, PAGE, Pending, attach, draw_new_diagrams, lock, now_ms};
@@ -50,10 +51,15 @@ pub struct Page {
     more: bool,
     users_before: u32,
     turns: Vec<TurnInfo>,
+    /// Of the steps, by call: their changes and output are not kept.
+    #[serde(default)]
+    numbers: HashMap<String, Numbers>,
 }
 
 impl Page {
     pub fn new(timeline: &Timeline, more: bool, users_before: u32) -> Self {
+        let numbered = |c: &ToolCall| Some((c.call_id.clone(), Numbers::of(c)?));
+        let numbers = timeline.tool_calls.iter().filter_map(numbered).collect();
         let mut timeline = timeline.clone();
         for c in &mut timeline.tool_calls {
             // What starting a sub-thread returned is its id: its card stands for the step.
@@ -72,7 +78,15 @@ impl Page {
             more,
             users_before,
             turns: Vec::new(),
+            numbers,
         }
+    }
+
+    pub fn open(self, log: &mut Log, at: &Place) {
+        log.load(self.timeline, self.more, self.users_before, at);
+        log.number(&self.numbers);
+        log.turns(&self.turns);
+        log.keep();
     }
 }
 
@@ -251,7 +265,7 @@ impl Disk {
 
 /// What comes back from a thread of its own.
 pub enum Back {
-    Read(ThreadId, Option<Page>),
+    Read(ThreadId, Option<Box<Page>>),
     ReadPad(ThreadId, Option<Vec<ScratchPage>>, i64),
     /// Fetch the chats that are due.
     Fetch,
@@ -715,7 +729,7 @@ impl Inner {
         self.kept.reading_pads.contains(top)
     }
 
-    fn kept_read(&mut self, id: ThreadId, page: Option<Page>) {
+    fn kept_read(&mut self, id: ThreadId, page: Option<Box<Page>>) {
         self.kept.reading.remove(&id);
         let Some(log) = self.state.logs.get(&id) else {
             return;
@@ -726,9 +740,7 @@ impl Inner {
         match (page, entry) {
             (Some(p), Some(e)) if waits => {
                 self.state.on_log(&id, |log, at| {
-                    log.load(p.timeline, p.more, p.users_before, at);
-                    log.turns(&p.turns);
-                    log.keep();
+                    p.open(log, at);
                     log.current = !e.stale;
                     log.saved = if e.stale { e.at } else { 0 };
                 });

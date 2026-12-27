@@ -1,45 +1,51 @@
 //! What the chat screen draws.
 
 use bunshn_client::unsent::answers_in;
-use bunshn_client::words::{Permit, Text, TextKind, error_text, permit, run_summary, shorten};
+use bunshn_client::words::{Permit, Text, TextKind, permit, shorten};
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
     Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
-    ThreadId, ThreadOrigin, ThreadStatus, TurnInfo, Workspace,
+    ThreadId, ThreadOrigin, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
-use crate::log::{Log, Place, Row, Step};
+use crate::log::{Log, Place, Row};
 use crate::memory::MemoInfo;
 use crate::model::{self, State};
-use crate::places::{Lead, Spot};
+use crate::places::Spot;
 use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
+use crate::turns;
 use crate::usage::Used;
 use crate::work::{Worker, WorkerState};
 use crate::{Hold, Inner, Link, Status, key};
 
-/// How much of an agent's work the chat shows, with the desktop's names.
+/// How much of a turn is open by itself, with the desktop's names. The user can open or fold any
+/// turn and line in all three (`Core::fold`).
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
 pub enum Detail {
     /// Every step.
     ShowAll,
-    /// Each run of steps is one line, with the failed and running ones named under it.
+    /// What the agent says, with one line for its steps. A turn folds when it ends.
     Summarised,
-    /// Only the prompt and the answer of each turn.
+    /// Only the answer.
     Minimal,
 }
 
-/// One step of a folded run.
+/// `retry.rs, 2 more +52 \u{2212}3`: a part of the line that says what was done.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Act {
-    /// For `Core::step`.
-    pub id: String,
+pub struct LinePart {
     pub icon: String,
-    pub verb: String,
-    pub target: String,
-    pub failed: bool,
-    pub running: bool,
+    pub name: String,
+    /// `name` is a file, a command or what was searched for.
+    pub code: bool,
+    /// "2 more", or "".
+    pub more: String,
+    /// "+52", or "".
+    pub plus: String,
+    pub minus: String,
+    /// `name` failed or was denied: red, and the last to be cut short.
+    pub bad: bool,
 }
 
 /// One item of the open thread.
@@ -55,6 +61,8 @@ pub enum Item {
         text: String,
         images: Vec<String>,
         files: Vec<String>,
+        /// Said along the way of a turn that is over: grey.
+        past: bool,
     },
     /// An HTML page the agent wrote.
     Html {
@@ -82,22 +90,51 @@ pub enum Item {
         /// The sub-thread, if it is still there.
         thread_id: Option<String>,
     },
-    /// "Ran", "cargo test". `Core::step(id)` has what went in and came back.
-    Step {
-        id: String,
-        verb: String,
-        target: String,
-        failed: bool,
-    },
-    /// Steps in a row. `summary` says what the finished ones did, "" if none has finished.
-    Run {
-        summary: String,
-        acts: Vec<Act>,
-    },
-    /// The agent's reasoning, folded to `heading`. `text` is "" when the agent keeps it to itself.
-    Thought {
-        heading: String,
+    /// "Worked for 6m 12s": opens and folds its turn (`Core::fold`).
+    Turn {
         text: String,
+        /// The turn itself failed or was stopped: red.
+        bad: bool,
+        /// Why it failed, "" if there is no more to say.
+        why: String,
+        open: bool,
+        /// It hides something.
+        folds: bool,
+    },
+    /// What was done, in one line that opens to its steps (`Core::fold`).
+    Line {
+        parts: Vec<LinePart>,
+        open: bool,
+        /// It is what was done for the words right above it.
+        under: bool,
+    },
+    /// A step or thought of an opened line. What is not there is "".
+    Step {
+        /// `Core::step(id)` has what went in and came back.
+        id: String,
+        /// A thought opens to this.
+        text: String,
+        icon: String,
+        name: String,
+        /// As in `LinePart`.
+        code: bool,
+        /// Where it searched.
+        scope: String,
+        plus: String,
+        minus: String,
+        /// "exit 101".
+        exit: String,
+        time: String,
+        /// The user allowed it.
+        allowed: bool,
+        bad: bool,
+    },
+    /// A question that the user has answered (`yes`) or declined.
+    Answered {
+        /// `Core::step(step)` has the answers, unless it is "".
+        step: String,
+        question: String,
+        yes: bool,
     },
     /// The files a finished turn changed; `Core::changes` has them.
     Changed {
@@ -134,12 +171,8 @@ pub enum Item {
     Asks {
         ask: Ask,
     },
-    /// The last turn did not end well.
-    Failed {
-        why: String,
-        /// Its message can be sent again: `Core::retry`.
-        again: bool,
-    },
+    /// The last turn did not end well, and its message can be sent again: `Core::retry`.
+    Again,
 }
 
 /// What a thread is to the one above it.
@@ -312,16 +345,8 @@ pub enum TaskState {
     Done,
 }
 
-/// Adds `next`, to the run before it if both are steps.
+/// Adds `next`; workers in a row share a frame.
 fn push(items: &mut Vec<Shown>, mut next: Shown) {
-    if let Some(last) = items.last_mut()
-        && last.undone == next.undone
-        && let Item::Run { acts, .. } = &mut last.item
-        && let Item::Run { acts: more, .. } = &mut next.item
-    {
-        acts.append(more);
-        return;
-    }
     if let Some(last) = items.last_mut()
         && last.undone == next.undone
         && let Item::Workers { rows } = &mut last.item
@@ -331,17 +356,6 @@ fn push(items: &mut Vec<Shown>, mut next: Shown) {
         return;
     }
     items.push(next);
-}
-
-/// Says what each run did, counting the steps that have finished.
-fn sum_up(items: &mut [Shown]) {
-    for shown in items {
-        if let Item::Run { summary, acts } = &mut shown.item {
-            let done = acts.iter().filter(|a| !a.running);
-            let done: Vec<_> = done.map(|a| (&*a.icon, &*a.target)).collect();
-            *summary = run_summary(&done);
-        }
-    }
 }
 
 /// The older ones of a block that ended well fold, unless one waits for a word of the user.
@@ -357,8 +371,7 @@ fn fold(items: &mut [Shown]) {
 }
 
 impl Inner {
-    /// The open chat, with as much of the agent's work as `detail` says. [`Detail::Minimal`]
-    /// leaves out steps and what the agent wrote before the last one of a turn.
+    /// The open chat, with as much of the agent's work open as `detail` says.
     pub fn chat(&self, detail: Detail) -> Option<Chat> {
         let to = self.state.open.as_ref()?;
         let t = self.state.open_thread();
@@ -370,153 +383,68 @@ impl Inner {
         let log = self.state.shown_log().unwrap_or(&nothing);
         let at = self.state.whereabouts();
         let part = at.part > 0;
-        let mut spot = None;
         let starting = self.starting(to);
         let status = match (t, starting) {
             (Some(t), _) => t.status.into(),
             (None, Some(_)) => Status::Working,
             (None, None) => Status::Idle,
         };
-        let mut items = Vec::new();
-        let mut number = -log.prepended;
-        // Those of a part are others than those of the end.
-        let numbered = |n: i64| match at.part {
-            0 => n.to_string(),
-            part => format!("{part} {n}"),
+        let idle = turns::idle(t.map(|t| t.status));
+        let its = turns::Chat {
+            log,
+            detail,
+            part: at.part,
+            cut: at.newer.is_some(),
+            idle,
+            sought: at.row,
+            numbers: turns::numbers(log),
         };
-        // The turn whose cards are added.
-        let placed = std::cell::Cell::new(0);
-        let keyed = std::cell::Cell::new(number);
-        let mut add = |item: Option<Item>, undone: bool, moves: bool, said: Option<Said>| {
-            if let Some(item) = item {
-                let key = match &item {
-                    Item::Workers { rows } if moves => rows[0].key.clone(),
-                    Item::Beside { thread_id, .. } => format!("thread {thread_id}"),
-                    Item::Asks { ask } => format!("ask {}", ask.id),
-                    Item::Changed { turn_id, .. } => format!("changed {turn_id}"),
-                    Item::Place { spot, .. } => format!("place {} {spot:?}", placed.get()),
-                    _ => numbered(number),
-                };
+        let mut items = Vec::new();
+        let stretches = log.stretches();
+        for (i, turn) in stretches.iter().enumerate() {
+            let first = log.rows.get(turn.rows.start);
+            if let Some(row @ Row::User(_)) = first
+                && let Some(item) = self.state.item(row, log)
+            {
+                let info = log.turn(turn.n);
+                let undone = info.is_some_and(|t| t.reverted);
+                // What a sub-thread reports was not said by the user.
+                let said = matches!(item, Item::User { .. }) && idle;
                 let shown = Shown {
-                    key,
+                    key: its.numbered(its.numbers[turn.rows.start]),
                     item,
                     undone,
-                    said,
+                    said: said.then(|| Said {
+                        nth: turn.n as u32 - 1,
+                        edit: !part && info.is_some_and(|t| t.has_checkpoint && !t.reverted),
+                    }),
                 };
                 push(&mut items, shown);
             }
-            // Cards have no number: they move, and the other rows keep theirs. The files of a turn
-            // come in behind its rows later on.
-            number += i64::from(!moves);
-            keyed.set(number);
+            let rest = self.turn(&its, turn, i + 1 == stretches.len());
+            rest.into_iter().for_each(|next| push(&mut items, next));
+        }
+        let mut last = |key, item| {
+            items.push(Shown {
+                key,
+                item,
+                undone: false,
+                said: None,
+            });
         };
-        let idle = t.is_some_and(|t| t.status == ThreadStatus::Idle);
-        let latest = log.latest();
-        let marks = model::work(&log.rows).into_iter().zip(log.undone());
-        let mut turn = log.users_before;
-        let mut leads: Vec<&Lead> = Vec::new();
-        // What a turn led to, at its end.
-        let places = |leads: &mut Vec<&Lead>, turn: usize| {
-            placed.set(turn);
-            let its = turn.checked_sub(1).and_then(|n| log.turns.get(n));
-            let cards = self
-                .state
-                .places(leads, its.map(|t| (turn, t)), self.online());
-            leads.clear();
-            (cards, its.is_some_and(|t| t.reverted))
-        };
-        for (i, (row, (work, undone))) in log.rows.iter().zip(marks).enumerate() {
-            let here = at.row == Some(i);
-            if let Row::Step(Step { lead: Some(l), .. }) = row {
-                leads.push(l);
-            }
-            if matches!(row, Row::User(_)) {
-                let (cards, undone) = places(&mut leads, turn);
-                for card in cards {
-                    add(Some(card), undone, true, None);
-                }
-                if let Some((item, undone)) = changed(log, turn) {
-                    add(Some(item), undone, true, None);
-                }
-                turn += 1;
-            }
-            let begun = match row {
-                Row::Step(s) => {
-                    let open = !idle && !part && i >= latest;
-                    self.state.step_worker(s, log, open, self.online())
-                }
-                _ => None,
-            };
-            let item = match row {
-                _ if begun.is_some() => begun.map(|w| Item::Workers { rows: vec![w] }),
-                _ if work && detail == Detail::Minimal && !here => None,
-                Row::Step(s) if detail == Detail::Summarised => {
-                    self.state.item(row, log).map(|_| Item::Run {
-                        summary: String::new(),
-                        acts: vec![Act {
-                            id: s.call_id.clone(),
-                            icon: s.icon.to_owned(),
-                            verb: s.verb().to_owned(),
-                            target: s.target.clone(),
-                            failed: s.ok == Some(false),
-                            running: s.ok.is_none(),
-                        }],
-                    })
-                }
-                _ => self.state.item(row, log),
-            };
-            let mut said = None;
-            if let Row::User(_) = row {
-                let nth = turn - 1;
-                let its = log.said(nth).and_then(|(_, turn)| turn);
-                // What a sub-thread reports was not said by the user.
-                said = matches!(item, Some(Item::User { .. }) if idle).then(|| Said {
-                    nth: nth as u32,
-                    edit: !part && its.is_some_and(|t| t.has_checkpoint && !t.reverted),
-                });
-            }
-            if here && item.is_some() {
-                spot = Some(numbered(keyed.get()));
-            }
-            add(item, undone, matches!(row, Row::Kid(_)), said);
-        }
-        // What streams in goes over them, where it stays once it is all there.
-        for text in log.live_rows() {
-            let item = Item::Assistant {
-                text,
-                images: Vec::new(),
-                files: Vec::new(),
-            };
-            add(Some(item), false, false, None);
-        }
-        // The turn may go on behind a part.
-        if at.newer.is_none() {
-            let (cards, undone) = places(&mut leads, turn);
-            for card in cards {
-                add(Some(card), undone, true, None);
-            }
-            if let Some((item, undone)) = changed(log, turn) {
-                add(Some(item), undone, true, None);
-            }
-        }
-        let mut last = |item| add(Some(item), false, false, None);
         if let Some(u) = starting.filter(|_| !part) {
-            last(Item::User {
+            let item = Item::User {
                 text: u.text.clone(),
                 files: u.files.iter().cloned().map(attach::there).collect(),
-            });
+            };
+            last(its.numbered(its.numbers[log.rows.len()]), item);
         }
-        if let Some(e) = &log.failed {
-            let why = error_text(e);
-            let again = idle && log.last_said().is_some();
-            last(Item::Failed { why, again });
+        if log.failed.is_some() && idle && log.last_said().is_some() {
+            last("again".to_owned(), Item::Again);
         }
-        for a in &log.asks {
-            let ask = self.state.ask_in(a, log);
-            last(Item::Asks { ask });
-        }
-        sum_up(&mut items);
         fold(&mut items);
+        let spot = at.row.map(|i| its.numbered(its.numbers[i]));
+        let spot = spot.filter(|key| items.iter().any(|i| i.key == *key));
         let project = self.state.project_of(to);
         let mut projects = self.state.projects.iter();
         let project = projects.find(|p| Some(&p.id) == project);
@@ -583,17 +511,16 @@ pub(crate) fn changes(t: &TurnInfo) -> bool {
     t.finished_at.is_some() && t.has_checkpoint && t.files_changed > 0
 }
 
-/// What the `n`-th turn changed (from 1), and whether it was rewound.
-fn changed(log: &Log, n: usize) -> Option<(Item, bool)> {
-    let t = log.turns.get(n.checked_sub(1)?).filter(|t| changes(t))?;
-    let item = Item::Changed {
+/// What the `n`-th turn changed (from 1).
+pub(crate) fn changed(log: &Log, n: usize) -> Option<Item> {
+    let t = log.turn(n).filter(|t| changes(t))?;
+    Some(Item::Changed {
         turn_id: t.turn_id.0.clone(),
         title: format!("Turn {n}"),
         files: t.files_changed,
         additions: t.additions,
         deletions: t.deletions,
-    };
-    Some((item, t.reverted))
+    })
 }
 
 /// A user's message as read: the names of its files instead of the block that lists their paths,
@@ -657,6 +584,7 @@ impl State {
                         text: r.text,
                         images: r.images,
                         files: r.files,
+                        past: false,
                     }
                 }
             },
@@ -677,22 +605,9 @@ impl State {
                     ),
                 }
             }
-            Row::Step(s) => {
-                let asked = |a: &Approval| a.call_id.as_ref() == Some(&s.call_id);
-                if s.on_card || log.asks.iter().any(asked) {
-                    return None;
-                }
-                Item::Step {
-                    id: s.call_id.clone(),
-                    verb: s.verb().to_owned(),
-                    target: s.target.clone(),
-                    failed: s.ok == Some(false),
-                }
-            }
-            Row::Thought(t) => Item::Thought {
-                heading: t.heading(),
-                text: t.text.trim().to_owned(),
-            },
+            Row::Answered(a) => turns::answer(a)?,
+            // The line they are in says them.
+            Row::Step(_) | Row::Thought(_) => return None,
             Row::Kid(id) => {
                 let t = self.thread(id)?;
                 if is_worker(t) {
@@ -951,66 +866,5 @@ mod tests {
         assert_eq!((&*name.text, parts.len()), ("level", 3));
         let parts: String = parts.iter().map(|l| &*l.text).collect();
         assert_eq!(parts, wide);
-    }
-}
-
-#[cfg(test)]
-mod run_tests {
-    use super::*;
-
-    fn step(icon: &str, target: &str, running: bool) -> Shown {
-        let act = Act {
-            id: target.into(),
-            icon: icon.into(),
-            verb: "Ran".into(),
-            target: target.into(),
-            failed: false,
-            running,
-        };
-        Shown {
-            key: target.into(),
-            item: Item::Run {
-                summary: String::new(),
-                acts: vec![act],
-            },
-            undone: false,
-            said: None,
-        }
-    }
-
-    #[test]
-    fn steps_in_a_row_are_one_run_that_counts_the_finished_ones() {
-        let note = Shown {
-            key: "n".into(),
-            item: Item::Note { text: "n".into() },
-            undone: false,
-            said: None,
-        };
-        let mut items = Vec::new();
-        for next in [
-            step("file-text", "a", false),
-            step("terminal", "b", false),
-            step("terminal", "c", true),
-            note,
-            step("terminal", "d", true),
-        ] {
-            push(&mut items, next);
-        }
-        sum_up(&mut items);
-        let runs: Vec<_> = items
-            .iter()
-            .map(|s| match &s.item {
-                Item::Run { summary, acts } => (s.key.as_str(), summary.as_str(), acts.len()),
-                _ => (s.key.as_str(), "-", 0),
-            })
-            .collect();
-        assert_eq!(
-            runs,
-            [
-                ("a", "Ran 1 command, read 1 file", 3),
-                ("n", "-", 0),
-                ("d", "", 1)
-            ]
-        );
     }
 }
