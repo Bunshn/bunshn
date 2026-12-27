@@ -29,7 +29,7 @@ use crate::{
     Core,
     branches::{
         Place, commit_of, contains, count, differing, drop_stash, files, find, plain,
-        refuse_ignored, worktree,
+        refuse_ignored,
     },
     checkpoint::remove_file,
     git::{self, LOCAL, WORKTREE_ADD},
@@ -448,7 +448,7 @@ pub(crate) fn new(
         open: OpenMerge {
             project_id: ctx.thread.project_id.clone(),
             thread_id: ctx.thread.id.clone(),
-            worktree: worktree(ctx).map(str::to_owned),
+            worktree: checkout(ctx),
             what: of,
             from: short(full),
             into,
@@ -727,6 +727,14 @@ pub fn recover(store: &Shared) {
     }
 }
 
+/// The checkout of a thread, as `OpenMerge::worktree` names it.
+fn checkout(ctx: &ThreadCtx) -> Option<String> {
+    match &ctx.thread.workspace {
+        Workspace::Main => None,
+        Workspace::Worktree { path, .. } | Workspace::Folder { path } => Some(path.clone()),
+    }
+}
+
 /// Forget the merges of worktrees and projects that are gone.
 pub fn sweep(store: &Shared) {
     let s = lock(store);
@@ -738,8 +746,7 @@ pub fn sweep(store: &Shared) {
         let there = |t: &bunshn_protocol::Thread| match &t.workspace {
             // The checkout of a project is there without its threads.
             _ if m.open.worktree.is_none() => t.project_id == m.open.project_id,
-            Workspace::Worktree { .. } => m.open.is_in(t),
-            _ => false,
+            _ => m.open.is_in(t),
         };
         if !threads.iter().any(there) {
             let _ = lock(store).drop_merge(&m);
@@ -1126,7 +1133,7 @@ impl Place<'_> {
             open: OpenMerge {
                 project_id: self.ctx.thread.project_id.clone(),
                 thread_id: self.id().clone(),
-                worktree: worktree(&self.ctx).map(str::to_owned),
+                worktree: checkout(&self.ctx),
                 what: MergeOf::Stash,
                 from: stash.branch.clone(),
                 into,

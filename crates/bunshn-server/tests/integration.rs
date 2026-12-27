@@ -16677,6 +16677,51 @@ async fn conflicts_with_the_parent_are_solved_in_the_sub_thread() {
     server.shutdown().await;
 }
 
+/// Threads of one project in folders of their own, each a repository: each solves its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_in_their_own_folders_each_have_their_merge() {
+    let data = temp_dir("data");
+    let mut server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("other")).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    rig.project = p;
+    let mut all = Vec::new();
+    for title in ["one", "two"] {
+        let t = rig.new_thread(title).await;
+        let Workspace::Folder { path } = rig.snapshot_thread(&t).await.workspace else {
+            panic!("no folder")
+        };
+        let d = PathBuf::from(path);
+        dirty_repo(&d);
+        branch_with(&d, "fix", "a.txt", "fixed\n");
+        std::fs::write(d.join("a.txt"), "main\n").unwrap();
+        git_in(&d, &["commit", "-qam", "main"]);
+        rig.switch(&t, "fix", false).await.unwrap();
+        let before = exactly(&d);
+        let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+        assert_eq!(rig.update(&t).await, Ok(found));
+        assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+        all.push((t, d, before));
+    }
+    assert_eq!(rig.merges().await.len(), 2);
+    drop(rig);
+    server.shutdown().await;
+    server = start_offline(&data).await;
+    let id = all[0].0.clone();
+    rig = Rig::new_existing(server.pairing(), &all[0].1, id).await;
+    assert_eq!(rig.merges().await.len(), 2);
+    for (t, d, before) in &all {
+        assert_ne!(exactly(d), *before);
+        rig.undo_merge(t).await.unwrap();
+        assert_eq!(exactly(d), *before);
+    }
+    assert_eq!(rig.merges().await, []);
+    server.shutdown().await;
+}
+
 /// Conflicts are finished and undone by a person's press only.
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_have_no_tool_for_an_open_merge() {
