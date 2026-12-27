@@ -153,10 +153,10 @@ workflow and `sign.mjs` of that commit are what get the key), new or updated dep
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
 before it builds. A dependency change in a shared crate needs both lock files.
-No build that is signed or published uses a build cache, test builds included: whatever got into one
-would ship. Never a build cache in a `main` release. A `dev` release job may cache only Cargo's
-downloaded `.crate` files and git sources; never `target/`, `~/.cargo/bin`, sccache or other build
-output. CI's lint and test jobs use a build cache.
+No build that is signed or published uses a cache, test builds included: whatever got into one
+would ship. Never a cache of any kind in a release build job, on `main` or `dev`: not `target/`, not
+`~/.cargo` (registry, git, bin), not sccache. Cargo compiles a changed `.crate` from its cache even
+with `--locked`: it checks the checksum only when it downloads. Test jobs that publish nothing may cache.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
 Anyone can check that a download came from this workflow, run for the branch that releases it

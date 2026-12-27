@@ -131,7 +131,7 @@ Commit types publish software (`docs/RELEASING.md`), so choose them by what a us
 - Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
 - A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
 - Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
-- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published. Never a build cache in a `main` release. A `dev` release job may cache only Cargo's downloaded `.crate` files and git sources; never `target/`, `~/.cargo/bin`, sccache or other build output.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a cache into a job whose output is signed or published. Never a cache of any kind in a release build job, on `main` or `dev`: not `target/`, not `~/.cargo` (registry, git, bin), not sccache. Test jobs that publish nothing may cache.
 
 ## Where to look
 
