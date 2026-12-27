@@ -3913,12 +3913,20 @@ async fn codex_agents_below_ask_the_user() {
     );
     rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
         .await;
-    // The card of a file change says what it changes.
+    let from = |e: &Event| -> serde_json::Value {
+        let Event::ApprovalRequested { input_json, .. } = e else {
+            unreachable!()
+        };
+        serde_json::from_str::<serde_json::Value>(input_json).unwrap()["from"].clone()
+    };
+    assert_eq!(from(&req), "sub-agent");
+    // The card of a file change says what it changes, not what another's item of that id does.
     let req = rig.wait_event(asks("patch")).await;
     assert!(
         matches!(&req, Event::ApprovalRequested { input_summary, input_json, .. }
         if input_summary == "below.txt" && input_json.contains("+ok"))
     );
+    assert_eq!(from(&req), "sub-agent");
     rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
         .await;
     let done = rig.wait_idle_after_turn().await;
@@ -3950,6 +3958,112 @@ async fn codex_agents_below_ask_the_user() {
     assert_eq!(answers(&rig)[3..], [r#""decline""#, r#""decline""#]);
     let asked = |(_, e): &(u64, Event)| matches!(e, Event::ApprovalRequested { .. });
     assert!(!rig.events.iter().any(asked));
+
+    // A thread that nobody named is refused, also in a mode that asks.
+    let ask = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gpt-6-luna".into()),
+        permission_mode: PermissionMode::Default,
+    };
+    assert_eq!(rig.call(ask).await, Response::Ok);
+    rig.prompt("[stranger]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(answers(&rig)[5..], ["-32601"]);
+    assert!(!rig.events.iter().any(asked));
+
+    // Codex takes the request back while the turn goes on: the thread works again.
+    rig.prompt("[agent withdraws]").await;
+    rig.wait_idle_after_turn().await;
+    let mut after = rig.events.iter().map(|(_, e)| e);
+    assert!(after.any(|e| matches!(e, Event::ApprovalResolved { .. })));
+    let next = after.find_map(|e| match e {
+        Event::ThreadUpdated(t) => Some(t.status),
+        _ => None,
+    });
+    assert_eq!(next, Some(ThreadStatus::Working));
+    server.shutdown().await;
+}
+
+/// An agent of Codex's keeps the mode it was started in, so it ends when its thread gets a
+/// narrower one: whatever became of the turn that started it, and before a turn in that mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_agents_end_when_the_mode_gets_narrower() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    async fn mode(rig: &mut Rig, permission_mode: PermissionMode) {
+        let req = Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gpt-6-luna".into()),
+            permission_mode,
+        };
+        assert_eq!(rig.call(req).await, Response::Ok);
+    }
+    async fn archived(rig: &Rig, n: usize) {
+        let there = async {
+            while rig.codex_log().matches("\narchive ").count() < n {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let there = tokio::time::timeout(Duration::from_secs(10), there).await;
+        assert!(there.is_ok(), "{}", rig.codex_log());
+    }
+
+    // The turn was given up, and its agent goes on.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.prompt("[agent hangs]").await;
+    while !rig.codex_log().contains("[agent hangs]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    mode(&mut rig, PermissionMode::Auto).await;
+    archived(&rig, 1).await;
+
+    // At any depth, at once, and never the thread itself, which an agent named too.
+    rig.prompt("[agent asks]").await;
+    for tool in ["shell", "patch"] {
+        let req = rig
+            .wait_event(
+                |e| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == tool),
+            )
+            .await;
+        rig.answer(&approval_id(&req), ApprovalDecision::AllowAlways, None)
+            .await;
+    }
+    rig.wait_idle_after_turn().await;
+    // Not for a wider mode.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.turn("[text]").await;
+    assert_eq!(rig.codex_log().matches("\narchive ").count(), 1);
+    std::fs::write(dir.join("keep-agents"), "").unwrap();
+    mode(&mut rig, PermissionMode::Plan).await;
+    let told = |e: &Event, start: &str| {
+        matches!(e, Event::MessageAppended { role: Role::System, text, .. }
+            if text.starts_with(start) && text.contains("sub-agent"))
+    };
+    rig.wait_event(|e| told(e, "Permission mode: ")).await;
+
+    // They cannot be ended: no turn starts in the narrower mode, and the user hears why.
+    let turns = |rig: &Rig| rig.codex_log().matches("\nturn ").count();
+    let before = turns(&rig);
+    rig.prompt("[text]").await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert!(
+        !ok && why.as_deref().is_some_and(|w| w.contains("sub-agent")),
+        "{why:?}"
+    );
+    assert_eq!(turns(&rig), before);
+
+    std::fs::remove_file(dir.join("keep-agents")).unwrap();
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    archived(&rig, 3).await;
+    let log = rig.codex_log();
+    assert!(!log.contains("archive thr_"), "{log}");
     server.shutdown().await;
 }
 

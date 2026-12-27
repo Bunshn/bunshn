@@ -7,7 +7,9 @@
 //! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
 //! `[left]` starts a command that goes on after the turn and
 //! `[left_ends]` ends it. `[agent asks]` has an agent below ask for a command and one below that
-//! for a file change, `[agent left]` ends the turn with the agent's request open. In a transcript, `< ` lines are sent to the client and `> ` lines are
+//! for a file change, `[agent left]` ends the turn with the agent's request open, `[agent withdraws]` takes the
+//! request back, `[agent hangs]` is `[hang]` with an agent, and `[stranger]` has a thread ask that
+//! nobody named. With a file `keep-agents` agents cannot be archived. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
@@ -37,6 +39,8 @@ struct Fake {
     hung: HashMap<String, String>,
     /// Codex thread -> its goal.
     goals: HashMap<String, Value>,
+    /// Codex thread id of an agent -> cwd.
+    agents: HashMap<String, String>,
     /// Our request id -> cwd, so the client's answer is logged with its thread.
     asked: HashMap<String, String>,
 }
@@ -193,7 +197,12 @@ impl Fake {
 
     /// Requests of agents below, as Codex 0.180 sends them: under the agent's own thread, which
     /// only `subAgentActivity` above it has named.
-    fn agent_asks(&mut self, thread: &str, turn: &str, cwd: &str, waits: bool) {
+    fn agent_asks(&mut self, thread: &str, turn: &str, cwd: &str, text: &str) {
+        let change = |thread: &str, path: &str| {
+            json!({"threadId": thread, "turnId": turn, "item":
+                {"type": "fileChange", "id": "below_edit", "status": "inProgress",
+                "changes": [{"path": path, "kind": {"type": "add"}, "diff": "ok"}]}})
+        };
         let started = |above: &str, below: &str| {
             send(
                 &json!({"method": "item/started", "params": {"threadId": above, "turnId": turn,
@@ -203,23 +212,37 @@ impl Fake {
         };
         let (child, grandchild) = (format!("child_{turn}"), format!("grandchild_{turn}"));
         started(thread, &child);
+        self.agents.insert(child.clone(), cwd.to_owned());
+        if text.contains("[agent hangs]") {
+            self.hung.insert(thread.to_owned(), turn.to_owned());
+            return;
+        }
         let ask = format!("child_ask_{turn}");
         self.asked.insert(ask.clone(), cwd.to_owned());
         send(&approval(&ask, &child, "turn_child"));
-        if waits {
-            self.answered();
+        if text.contains("[agent withdraws]") {
+            send(&json!({"method": "serverRequest/resolved",
+                "params": {"threadId": child, "requestId": ask}}));
+        }
+        if text.contains("[agent asks]") {
+            self.answered(&ask);
             started(&child, &grandchild);
+            self.agents.insert(grandchild.clone(), cwd.to_owned());
+            // It writes to the thread above it.
+            started(&child, thread);
+            // Others have an item with the same id.
+            for method in ["item/started", "item/completed"] {
+                send(&json!({"method": method, "params": change(thread, "own.txt")}));
+            }
+            send(&json!({"method": "item/started", "params": change(&grandchild, "below.txt")}));
+            send(&json!({"method": "item/started", "params": change(&child, "child.txt")}));
             let at = json!({"threadId": grandchild, "turnId": "turn_grandchild"});
-            let mut item = at.clone();
-            item["item"] = json!({"type": "fileChange", "id": "below_edit", "status": "inProgress",
-                "changes": [{"path": "below.txt", "kind": {"type": "add"}, "diff": "ok"}]});
-            send(&json!({"method": "item/started", "params": item}));
             let ask = format!("grandchild_ask_{turn}");
             self.asked.insert(ask.clone(), cwd.to_owned());
             let mut p = at;
             p["itemId"] = json!("below_edit");
             send(&json!({"method": "item/fileChange/requestApproval", "id": ask, "params": p}));
-            self.answered();
+            self.answered(&ask);
             // The end of an agent's turn is not that of the thread.
             send(
                 &json!({"method": "turn/completed", "params": {"threadId": child,
@@ -232,13 +255,41 @@ impl Fake {
         );
     }
 
-    /// Wait for the client's answer to one of our requests.
-    fn answered(&mut self) {
-        while let Ok(m) = self.stdin.recv() {
-            if self.log_answer(&m) {
+    /// Wait for the client's answer to our request `ask`.
+    fn answered(&mut self, ask: &str) {
+        while self.asked.contains_key(ask) {
+            let Ok(m) = self.stdin.recv() else {
                 return;
+            };
+            if !self.log_answer(&m) {
+                self.agent_request(&m);
             }
         }
+    }
+
+    /// `thread/archive` and `thread/loaded/list`, as Codex 0.180 answers them.
+    fn agent_request(&mut self, m: &Value) -> bool {
+        let id = m["params"]["threadId"].as_str().unwrap_or_default();
+        match m["method"].as_str().unwrap_or_default() {
+            "thread/archive" => {
+                let cwd = self.agents.get(id).cloned().unwrap_or_default();
+                if cwd.is_empty() || PathBuf::from(&cwd).join("keep-agents").exists() {
+                    send(&json!({"id": m["id"], "error": {"code": -32600,
+                        "message": format!("no rollout found for thread id {id}")}}));
+                    return true;
+                }
+                log(&cwd, &format!("archive {id}"));
+                self.agents.remove(id);
+                self.reply(&m["id"], json!({}));
+                send(&json!({"method": "thread/archived", "params": {"threadId": id}}));
+            }
+            "thread/loaded/list" => {
+                let all: Vec<_> = self.agents.keys().chain(self.threads.keys()).collect();
+                self.reply(&m["id"], json!({"data": all, "nextCursor": null}));
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn log_answer(&mut self, m: &Value) -> bool {
@@ -246,6 +297,10 @@ impl Fake {
         let Some(cwd) = self.asked.remove(key) else {
             return false;
         };
+        if !m["error"].is_null() {
+            log(&cwd, &format!("answer {key}: {}", m["error"]["code"]));
+            return true;
+        }
         let result = &m["result"];
         let said = if result["answers"].is_null() {
             &result["decision"]
@@ -295,11 +350,12 @@ fn main() {
         hung: HashMap::new(),
         goals: HashMap::new(),
         asked: HashMap::new(),
+        agents: HashMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
     while let Ok(m) = fake.stdin.recv() {
-        if fake.goal_request(&m) {
+        if fake.goal_request(&m) || fake.agent_request(&m) {
             continue;
         }
         let method = m["method"].as_str().unwrap_or_default().to_owned();
@@ -395,9 +451,14 @@ fn main() {
                     fake.rounds(&thread, &turn, &cwd, "");
                     continue;
                 }
-                if text.contains("[agent asks]") || text.contains("[agent left]") {
-                    fake.agent_asks(&thread, &turn, &cwd, text.contains("[agent asks]"));
+                if text.contains("[agent ") {
+                    fake.agent_asks(&thread, &turn, &cwd, &text);
                     continue;
+                }
+                if text.contains("[stranger]") {
+                    fake.asked.insert("stranger_ask".to_owned(), cwd.clone());
+                    send(&approval("stranger_ask", "nobody", &turn));
+                    fake.answered("stranger_ask");
                 }
                 if text.contains("[rounds]") {
                     fake.rounds(&thread, &turn, &cwd, &text);
