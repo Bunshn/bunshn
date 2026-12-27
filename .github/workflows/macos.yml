@@ -12,10 +12,15 @@ permissions:
   contents: read
 
 jobs:
-  # Whether the push could break an update or the start of the app. When in doubt, yes.
+  # Whether anything since the last commit whose `update` passed could break an update or the start of
+  # the app. When in doubt, yes.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read how the earlier runs of this workflow went.
+      actions: read
     outputs:
       update: ${{ steps.paths.outputs.update }}
     steps:
@@ -24,30 +29,42 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: paths
-        # Against the branch before the push. If that is not there, as for a new branch: yes.
+        # Not against the push before: its `update` may have failed, or got no Mac. If none of the last
+        # runs passed, GitHub does not answer or the commit is gone: yes.
         run: |
+          passed=
+          runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/macos.yml/runs" -f branch="$GITHUB_REF_NAME" \
+            -f event=push -F per_page=30 --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') || runs=
+          while read -r id sha; do
+            [[ $id ]] || break
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+              --jq 'any(.jobs[]; .name == "update" and .conclusion == "success")' < /dev/null) || break
+            if [[ $ok == true ]]; then passed=$sha; break; fi
+          done <<<"$runs"
+          echo "last passed: ${passed:-not found}"
           update=true
-          if files=$(git -c core.quotePath=false diff --name-only --no-renames "$BEFORE" HEAD --); then
+          if [[ $passed ]] && files=$(git -c core.quotePath=false diff --name-only --no-renames "$passed" HEAD --); then
             grep -qE "$PATHS" <<<"$files" || update=false
           fi
           echo "update=$update" | tee -a "$GITHUB_OUTPUT"
         env:
-          BEFORE: ${{ github.event.before }}
-          # A pattern on each line: the updater; the start of the app and of its server; packaging and
-          # the list of an update; what decides how it is built; and this file.
+          GH_TOKEN: ${{ github.token }}
+          # A pattern on each line: the updater; the protocol; the start of the app, its menu and its
+          # server; packaging and the list of an update; what decides how it is built; and this file.
           PATHS: |-
             ^crates/bunshn-(update|client)/
-            ^crates/bunshn-desktop/src/(main|net|update|updater|mac)\.rs$
+            ^crates/bunshn-protocol/src/(lib|version)\.rs$
+            ^crates/bunshn-desktop/(src/(main|net|update|updater|mac|keymap)\.rs|assets/icon/bunshn\.icns)$
             ^crates/bunshn-server/src/(main|lib|update|port|identity|shell_path)\.rs$
             ^packaging/(macos/|release/sign\.mjs$)
+            ^vendor/dirs/
             ^scripts/release-(build|notices)\.ps1$
             ^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/[^/]+/(Cargo\.toml|build\.rs))$
             ^\.github/workflows/macos\.yml$
 
   # Not named `check`: the "main" ruleset goes by that name (ci.yml).
   macos:
-    # A push that comes meanwhile waits, and a further one takes its place: Macs are few. Not for the
-    # whole workflow: a push whose `update` is needed must not lose its place to one without.
+    # A push that comes meanwhile waits, and a further one takes its place: Macs are few.
     concurrency:
       group: macos-${{ github.ref }}
       cancel-in-progress: false
@@ -84,6 +101,11 @@ jobs:
   update:
     needs: changes
     if: needs.changes.outputs.update == 'true'
+    # As above; none is stopped once begun. One that lost its place is made up for by the next, as
+    # `changes` looks back to the last that passed.
+    concurrency:
+      group: macos-update-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: macos-26
     timeout-minutes: 90
     env:

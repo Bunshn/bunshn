@@ -205,7 +205,8 @@ packages. The token of `add-macos` can write to every release, as GitHub knows n
 adds three files, by name, to the release of its own version and commit.
 
 `macos.yml` is apart from all this: it lints and tests on every push to `dev`, and tries the app and its
-update when the push touches the updater, the start, packaging or the build (the list is in its job `changes`).
+update when the updater, the start, packaging or the build has changed since that last passed (the list is
+in its job `changes`).
 
 ### The install scripts
 
