@@ -124,9 +124,11 @@ pub struct Layout {
     pub why: Option<String>,
     /// All there is, also what a folded turn hides.
     pub items: Vec<Item>,
-    /// Steps and thoughts that go on: the working line above the message box says them.
-    /// That the user allowed one shows once it has ended.
+    /// Steps and thoughts that go on: the working line above the message box says them. Also a
+    /// thought that ended last: it gets its place with what follows it.
     pub running: Vec<usize>,
+    /// The permissions given for steps in `running`. Each is on the row of its step once that ends.
+    pub allowed: Vec<usize>,
 }
 
 impl Layout {
@@ -177,7 +179,11 @@ pub enum Is {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub parts: Vec<Part>,
-    /// Never empty. The event of the first is the line's identity.
+    /// Which line it is, however it grows: the event of the first step or thought in it, also of a
+    /// step that still runs and so has no row. Keep under it whether the user opened the line, by a
+    /// key of your own if your events can move.
+    pub id: usize,
+    /// Never empty.
     pub rows: Vec<Row>,
     /// Whether it is open until the user says otherwise.
     pub open: bool,
@@ -272,7 +278,14 @@ pub struct Row {
     pub how: How,
 }
 
-/// Lay out a turn. `opened`: what the user made of it with its head, if anything.
+/// Lay out a turn.
+///
+/// `opened`: what the user made of it with its head, if anything. Forget that when the turn ends:
+/// a finished turn folds, also one that was opened while it worked. What the user does after that
+/// stays. Lines keep what the user made of them, by [`Line::id`].
+///
+/// The time is linear in the events, and every step allocates: keep the result until the turn or
+/// the choice changes, and do not call this for each draw.
 pub fn lay_out(turn: &Turn, detail: Detail, opened: Option<bool>) -> Layout {
     let waits = |e: &Event| {
         matches!(
@@ -281,10 +294,19 @@ pub fn lay_out(turn: &Turn, detail: Detail, opened: Option<bool>) -> Layout {
         )
     };
     let over = match turn.state {
-        State::Over { error } if !(turn.latest && turn.events.iter().any(waits)) => Some(error),
+        // One that ended well and still asks goes on; an error is never hidden.
+        State::Over { error }
+            if error.is_some() || !(turn.latest && turn.events.iter().any(waits)) =>
+        {
+            Some(error)
+        }
         _ => None,
     };
-    let Gathered { blocks, running } = gather(turn.events, over.is_some());
+    let Gathered {
+        blocks,
+        running,
+        allowed,
+    } = gather(turn.events, over.is_some());
     let answer = over.and_then(|error| answer(&blocks, error.is_none()));
     let items = items(blocks, answer, over.is_some(), detail);
     let folds = items.iter().any(|i| !i.stays);
@@ -296,6 +318,7 @@ pub fn lay_out(turn: &Turn, detail: Detail, opened: Option<bool>) -> Layout {
             .map(str::to_owned),
         items,
         running,
+        allowed,
     }
 }
 
@@ -356,9 +379,12 @@ struct Card {
 struct Block {
     /// Thoughts from before the texts that no step followed, and no line above could take.
     lead: Vec<Row>,
-    /// Thoughts that wait for the next step, to stand before it.
-    thoughts: Vec<Row>,
+    /// Thoughts that led to the texts. They are the first of `rows` in the end, but not under an
+    /// answer.
+    before: Vec<Row>,
     texts: Vec<usize>,
+    /// The first in `rows`, or a step that still runs.
+    first: Option<usize>,
     rows: Vec<Row>,
     cards: Vec<Card>,
     /// It has had a step, also one that still runs.
@@ -373,22 +399,33 @@ impl Block {
         !self.worked && self.cards.is_empty()
     }
 
-    /// Takes the thoughts that lead to the words after this block.
-    fn late(&mut self) -> Vec<Row> {
-        let said = self.texts.last().copied();
-        match self.closed {
-            true => Vec::new(),
-            false => (self.thoughts).split_off(
-                self.thoughts
-                    .partition_point(|t| said.is_some_and(|said| t.event < said)),
-            ),
+    fn add(&mut self, rows: impl IntoIterator<Item = Row>) {
+        for row in rows {
+            self.first.get_or_insert(row.event);
+            self.rows.push(row);
         }
+    }
+
+    /// Put `before` in the line, over what is there.
+    fn settle(&mut self) {
+        if let Some(row) = self.before.first() {
+            self.first = Some(row.event);
+            self.rows.splice(0..0, self.before.drain(..));
+        }
+    }
+
+    /// The step at `event` goes in here, once it has ended.
+    fn work(&mut self, event: usize) {
+        self.settle();
+        self.worked = true;
+        self.first.get_or_insert(event);
     }
 }
 
 struct Gathered {
     blocks: Vec<Block>,
     running: Vec<usize>,
+    allowed: Vec<usize>,
 }
 
 /// What became of the permissions of a turn.
@@ -438,21 +475,33 @@ impl Permits {
 
 fn gather(events: &[Event], over: bool) -> Gathered {
     let permits = Permits::new(events);
-    let mut running = Vec::new();
+    let (mut running, mut allowed) = (Vec::new(), Vec::new());
     let mut blocks = vec![Block::default()];
+    // Thoughts whose place is known with what follows them.
+    let mut late: Vec<Row> = Vec::new();
     for (i, e) in events.iter().enumerate() {
-        let speaks = matches!(e, Event::Text);
+        match *e {
+            Event::Thought { ms: None } if !over => {
+                running.push(i);
+                continue;
+            }
+            Event::Thought { ms } => {
+                late.push(thought(i, ms));
+                continue;
+            }
+            _ if permits.told[i] => continue,
+            _ => {}
+        }
         let last = &blocks[blocks.len() - 1];
-        if !permits.told[i] && (last.closed || speaks && !last.speaks()) {
-            let at = blocks.len() - 1;
-            let thoughts = blocks[at].late();
-            blocks.push(Block {
-                thoughts,
-                ..Block::default()
-            });
+        if last.closed || matches!(e, Event::Text) && !last.speaks() {
+            blocks.push(Block::default());
         }
         let at = blocks.len() - 1;
         let block = &mut blocks[at];
+        match *e {
+            Event::Text => block.before.append(&mut late),
+            _ => block.add(late.drain(..)),
+        }
         let mut card = |approval, stays, asks| {
             block.cards.push(Card {
                 event: i,
@@ -463,13 +512,12 @@ fn gather(events: &[Event], over: bool) -> Gathered {
         };
         match *e {
             Event::Text => block.texts.push(i),
-            Event::Thought { ms: None } if !over => running.push(i),
-            Event::Thought { ms } => block.thoughts.push(thought(i, ms)),
+            // Placed above.
+            Event::Thought { .. } => {}
             Event::Step {
                 did, ok, exit, ms, ..
             } => {
-                block.worked = true;
-                block.rows.append(&mut block.thoughts);
+                block.work(i);
                 let word = permits.of[i];
                 let how = match (ok, word) {
                     (_, Some((_, false))) => How::Denied,
@@ -478,21 +526,20 @@ fn gather(events: &[Event], over: bool) -> Gathered {
                     (None, _) if over => How::Unfinished,
                     (None, _) => {
                         running.push(i);
+                        allowed.extend(word.map(|(at, _)| at));
                         continue;
                     }
                 };
-                block.rows.push(step(i, &did, how, word, exit, ms));
+                block.add([step(i, &did, how, word, exit, ms)]);
             }
             Event::Approval { allowed: None, .. } => card(None, true, true),
-            Event::Approval { .. } if permits.told[i] => {}
             Event::Approval { did, allowed, .. } => {
-                block.worked = true;
-                block.rows.append(&mut block.thoughts);
+                block.work(i);
                 let yes = allowed == Some(true);
                 let how = if yes { How::Done } else { How::Denied };
                 let mut row = step(i, &did, how, None, None, None);
                 row.allowed = yes;
-                block.rows.push(row);
+                block.add([row]);
             }
             Event::Worker { .. } => card(permits.of[i].map(|(at, _)| at), true, false),
             Event::Plan => card(None, false, false),
@@ -506,21 +553,39 @@ fn gather(events: &[Event], over: bool) -> Gathered {
             }
         }
     }
-    settle(&mut blocks);
-    Gathered { blocks, running }
+    if !over {
+        running.extend(late.iter().map(|t| t.event));
+        running.sort_unstable();
+    } else if !late.is_empty() {
+        if blocks[blocks.len() - 1].closed {
+            blocks.push(Block::default());
+        }
+        let at = blocks.len() - 1;
+        let block = &mut blocks[at];
+        match block.speaks() {
+            true => block.before.append(&mut late),
+            false => block.add(late),
+        }
+    }
+    settle(&mut blocks, over);
+    Gathered {
+        blocks,
+        running,
+        allowed,
+    }
 }
 
-/// Give the thoughts that no step followed a line. Where there were no steps at all it is the one
-/// above, so that the answer has none.
-fn settle(blocks: &mut [Block]) {
+/// Give the thoughts that led to words without a step a line. While the turn works it is the one
+/// under the words, where a step may follow. Then it is the one above, so that the answer has none.
+fn settle(blocks: &mut [Block], over: bool) {
     for i in 0..blocks.len() {
-        let mut thoughts = std::mem::take(&mut blocks[i].thoughts);
-        if blocks[i].worked {
-            blocks[i].rows.append(&mut thoughts);
+        if !over {
+            blocks[i].settle();
             continue;
         }
+        let thoughts = std::mem::take(&mut blocks[i].before);
         match i.checked_sub(1).filter(|above| !blocks[*above].closed) {
-            Some(above) => blocks[above].rows.append(&mut thoughts),
+            Some(above) => blocks[above].add(thoughts),
             None => blocks[i].lead = thoughts,
         }
     }
@@ -543,10 +608,12 @@ fn items(blocks: Vec<Block>, answer: Option<usize>, over: bool, detail: Detail) 
             stay[i] = std::mem::take(&mut wanted) || answer == Some(i);
         }
     }
-    let line = |rows: Vec<Row>| {
-        (!rows.is_empty()).then(|| Item {
+    let line = |first: Option<usize>, rows: Vec<Row>| {
+        let id = first.filter(|_| !rows.is_empty())?;
+        Some(Item {
             is: Is::Line(Line {
                 parts: parts(&rows),
+                id,
                 rows,
                 open: detail == Detail::ShowAll,
             }),
@@ -555,7 +622,7 @@ fn items(blocks: Vec<Block>, answer: Option<usize>, over: bool, detail: Detail) 
     };
     let mut out = Vec::new();
     for (i, b) in blocks.into_iter().enumerate() {
-        out.extend(line(b.lead));
+        out.extend(line(b.lead.first().map(|r| r.event), b.lead));
         out.extend(b.texts.into_iter().map(|event| Item {
             is: Is::Text {
                 event,
@@ -563,7 +630,7 @@ fn items(blocks: Vec<Block>, answer: Option<usize>, over: bool, detail: Detail) 
             },
             stays: stay[i],
         }));
-        out.extend(line(b.rows));
+        out.extend(line(b.first, b.rows));
         out.extend(b.cards.into_iter().map(|c| Item {
             is: Is::Card {
                 event: c.event,
@@ -881,7 +948,7 @@ mod tests {
         for detail in Detail::ALL {
             let l = lay_out(t, detail, Some(true));
             assert!(l.open());
-            let mut all = l.running.clone();
+            let mut all = [l.running.clone(), l.allowed.clone()].concat();
             for item in l.shown() {
                 match &item.is {
                     Is::Text { event, .. } => all.push(*event),
@@ -1279,6 +1346,149 @@ mod tests {
                     nothing_is_lost(&turn(&events, WELL));
                 }
             }
+        }
+    }
+
+    /// The events in the opened turn from top to bottom, and the id and rows of each line.
+    fn places(l: &Layout) -> (Vec<usize>, Vec<(usize, Vec<usize>)>) {
+        let (mut all, mut lines) = (Vec::new(), Vec::new());
+        for item in &l.items {
+            match &item.is {
+                Is::Text { event, .. } | Is::Card { event, .. } => all.push(*event),
+                Is::Line(line) => {
+                    let rows: Vec<_> = line.rows.iter().map(|r| r.event).collect();
+                    all.extend(&rows);
+                    lines.push((line.id, rows));
+                }
+            }
+        }
+        (all, lines)
+    }
+
+    /// `new` has all of `old`, in the same order.
+    fn grew(old: &[usize], new: &[usize]) -> bool {
+        let mut new = new.iter();
+        old.iter().all(|o| new.any(|n| n == o))
+    }
+
+    /// While a turn works, nothing in it moves and every line keeps its id.
+    fn only_grows(events: &[Event]) {
+        let at = |n: usize| lay_out(&turn(&events[..n], State::Working), Detail::ShowAll, None);
+        for n in 0..events.len() {
+            let ((old, lines), (new, now)) = (places(&at(n)), places(&at(n + 1)));
+            assert!(grew(&old, &new), "{old:?} {new:?} {events:?}");
+            for (id, rows) in &lines {
+                let same = now.iter().find(|(i, _)| i == id);
+                let same = same.unwrap_or_else(|| panic!("line {id} went: {events:?}"));
+                assert!(grew(rows, &same.1));
+            }
+            let mut ids: Vec<_> = now.iter().map(|(id, _)| id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), now.len());
+        }
+    }
+
+    #[test]
+    fn a_line_keeps_its_id_when_a_later_step_ends_first() {
+        let line = |events: &[Event]| {
+            let l = lay_out(&turn(events, State::Working), Detail::Summarised, None);
+            places(&l).1
+        };
+        let b = done("Read", "b.rs");
+        let runs = [Event::Text, step("Read", "a.rs", None), b];
+        let ended = [Event::Text, done("Read", "a.rs"), b];
+        assert_eq!(line(&runs), [(1, vec![2])]);
+        assert_eq!(line(&ended), [(1, vec![1, 2])]);
+        let t = turn(&ended, WELL);
+        let over = lay_out(&t, Detail::Summarised, None);
+        assert_eq!(places(&over).1, [(1, vec![1, 2])]);
+    }
+
+    #[test]
+    fn a_thought_does_not_move_while_the_turn_works() {
+        let mut events = vec![Event::Text, done("Read", "a.rs"), thought(2)];
+        // Until something follows it, it has no place yet.
+        let l = lay_out(&turn(&events, State::Working), Detail::ShowAll, None);
+        assert_eq!((places(&l).0, l.running), (vec![0, 1], vec![2]));
+        events.push(Event::Text);
+        let t = turn(&events, State::Working);
+        assert_eq!(places(&lay_out(&t, Detail::ShowAll, None)).0, [0, 1, 3, 2]);
+        // The answer has no line under it.
+        let t = turn(&events, WELL);
+        assert_eq!(places(&lay_out(&t, Detail::ShowAll, None)).0, [0, 1, 2, 3]);
+        only_grows(&of_the_design());
+        let kinds = [
+            Event::Text,
+            done("Read", "a.rs"),
+            step("Read", "b.rs", None),
+            WORKER,
+            Event::Aside,
+            Event::Question { answered: true },
+            thought(1),
+        ];
+        for a in kinds {
+            for b in kinds {
+                for c in kinds {
+                    for d in kinds {
+                        only_grows(&[a, b, c, d]);
+                        only_grows(&[thought(1), a, thought(1), b, thought(1), c, d]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_error_wins_over_an_open_question() {
+        let events = [
+            Event::Text,
+            done("Read", "a.rs"),
+            Event::Question { answered: false },
+        ];
+        let error = Some("no credit");
+        let t = turn(&events, State::Over { error });
+        nothing_is_lost(&t);
+        let head = "! Failed after 2m 05s >";
+        assert_eq!(
+            draw(&t, Detail::Minimal),
+            [head, "no credit", "past 0", "card 2"]
+        );
+        for detail in [Detail::ShowAll, Detail::Summarised] {
+            let l = draw(&t, detail);
+            assert_eq!(l[..2], ["! Failed after 2m 05s v", "no credit"]);
+            assert_eq!(l.last().unwrap(), "card 2");
+        }
+        let t = turn(&events, STOPPED);
+        assert_eq!(draw(&t, Detail::Minimal)[0], "! Stopped after 2m 05s >");
+    }
+
+    #[test]
+    fn an_allowed_step_that_runs_is_not_lost() {
+        let mut events = [
+            Event::Text,
+            step("Ran", "make", None),
+            asked("make", Some(true)),
+        ];
+        let t = turn(&events, State::Working);
+        nothing_is_lost(&t);
+        let l = lay_out(&t, Detail::Summarised, None);
+        assert_eq!((l.running, l.allowed), (vec![1], vec![2]));
+        events[1] = ran("make", 0, 2);
+        let t = turn(&events, State::Working);
+        nothing_is_lost(&t);
+        assert!(lay_out(&t, Detail::Summarised, None).allowed.is_empty());
+    }
+
+    #[test]
+    fn a_turn_opened_while_it_works_folds_when_it_ends() {
+        let events = [done("Read", "a.rs"), Event::Text];
+        let working = turn(&events, State::Working);
+        assert!(lay_out(&working, Detail::Minimal, Some(true)).open());
+        // The app has forgotten the choice, as `lay_out` says.
+        for detail in [Detail::Summarised, Detail::Minimal] {
+            let ended = lay_out(&turn(&events, WELL), detail, None);
+            assert_eq!(drawn(&ended), ["Worked for 2m 05s >", "say 1"]);
         }
     }
 }
