@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -2086,7 +2086,8 @@ pub enum Request {
     },
     /// The message `at` of a thread, with up to `before` messages before it and `after` behind it,
     /// and their tool calls. With fewer than `after` behind it, the page ends with the newest.
-    /// Responds `TimelinePage`; `NotFound` if the thread does not have that message (appended).
+    /// Responds `TimelinePage`; `NotFound` if the thread does not have that message (appended,
+    /// v31).
     GetTimelineAround {
         thread_id: ThreadId,
         at: i64,

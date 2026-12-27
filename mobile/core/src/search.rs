@@ -198,7 +198,8 @@ impl Inner {
             match on {
                 true => self.request(req, Pending::Reply(tx)),
                 false => {
-                    self.until_online.push(wake);
+                    self.asks_wait.retain(|w| !w.is_closed());
+                    self.asks_wait.push(wake);
                     if let Some(net) = &self.net {
                         net.wake();
                     }
@@ -213,6 +214,7 @@ impl Inner {
         match on {
             true => w.request(req, Asked::Reply(tx)),
             false => {
+                w.until_online.retain(|w| !w.is_closed());
                 w.until_online.push(wake);
                 w.wake();
             }
@@ -403,6 +405,12 @@ impl Core {
 }
 
 impl Search {
+    /// Nothing of a computer is shown any more, nor what it still answers.
+    pub fn forget(&mut self, computer: &str) {
+        self.of.retain(|o| o.computer != computer);
+        self.old.retain(|h| h.computer != computer);
+    }
+
     #[cfg(test)]
     pub fn look_for(&mut self, query: &str) {
         self.query = query.to_owned();

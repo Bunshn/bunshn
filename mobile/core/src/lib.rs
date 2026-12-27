@@ -406,6 +406,8 @@ struct Inner {
     look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<smol::channel::Sender<()>>,
+    /// The same for what is only asked, such as a search: nothing is lost with it.
+    asks_wait: Vec<smol::channel::Sender<()>>,
     kept: kept::Kept,
     search: search::Search,
 }
@@ -426,6 +428,7 @@ impl Inner {
         self.error.clear();
         self.hold = None;
         self.until_online.clear();
+        self.asks_wait.clear();
         self.update = None;
         self.ask_again = None;
     }
@@ -1194,6 +1197,7 @@ fn on_net(
                 me.state.conn = Link::Online;
                 me.followed = None;
                 me.until_online.clear();
+                me.asks_wait.clear();
                 me.state.ask_again();
                 look(inner, listener, me);
                 if let Some(s) = snapshot {

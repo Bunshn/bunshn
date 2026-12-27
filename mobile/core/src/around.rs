@@ -19,6 +19,8 @@ pub struct Around {
     part: Option<Part>,
     /// Where to go, until its messages are here.
     goal: Option<Goal>,
+    /// Its messages were asked for: once, or a request that ends the connection would do so forever.
+    asked: bool,
     /// The message that was gone to last.
     at: Option<Goal>,
     find: Option<Find>,
@@ -60,6 +62,8 @@ struct Find {
     text: String,
     /// The messages that have it, oldest first; `None` until the computer has said.
     found: Option<Vec<FoundMessage>>,
+    /// The computer was asked: once.
+    asked: bool,
     at: usize,
 }
 
@@ -123,6 +127,7 @@ impl State {
 impl Inner {
     fn go_to(&mut self, goal: Goal) {
         self.state.around.goal = Some(goal);
+        self.state.around.asked = false;
         self.seek();
     }
 
@@ -150,12 +155,25 @@ impl Inner {
                 self.ask_around(&goal);
             }
         }
-        let asked = |p: &Pending| matches!(p, Pending::Found(..));
-        if let Some(f) = &self.state.around.find
+        let (online, waits) = (
+            self.online(),
+            self.pending
+                .values()
+                .any(|p| matches!(p, Pending::Found(..))),
+        );
+        if let Some(f) = &mut self.state.around.find
             && f.found.is_none()
-            && self.online()
-            && !self.pending.values().any(asked)
+            && !waits
         {
+            if f.asked {
+                f.found = Some(Vec::new());
+                self.error = "Could not search this chat. Try again.".to_owned();
+                return;
+            }
+            if !online {
+                return;
+            }
+            f.asked = true;
             let (thread_id, text) = (f.thread.clone(), f.text.clone());
             let what = Pending::Found(thread_id.clone(), text.clone());
             let before = None;
@@ -179,9 +197,18 @@ impl Inner {
     fn ask_around(&mut self, goal: &Goal) {
         let (thread_id, at) = (goal.thread.clone(), goal.message);
         let its = |p: &Pending| matches!(p, Pending::Around(of, m) if *of == thread_id && *m == at);
-        if !self.online() || self.pending.values().any(its) {
+        if self.pending.values().any(its) {
             return;
         }
+        if self.state.around.asked {
+            self.state.around.goal = None;
+            self.error = "Could not open that message. Try again.".to_owned();
+            return;
+        }
+        if !self.online() {
+            return;
+        }
+        self.state.around.asked = true;
         let what = Pending::Around(thread_id.clone(), at);
         let req = Request::GetTimelineAround {
             thread_id,
@@ -360,6 +387,7 @@ impl Core {
                 thread,
                 text,
                 found: None,
+                asked: false,
                 at: 0,
             });
         me.seek();
