@@ -1,6 +1,5 @@
 package dev.bunshn.mobile
 
-import android.app.Notification
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -20,18 +19,18 @@ class LinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as App
-        val note = Notification.Builder(this, App.LINK)
-            .setSmallIcon(R.drawable.mark)
-            .setContentTitle("Watching your agents")
-            .setContentIntent(app.openApp())
-            .setOngoing(true)
-            .build()
+        val note = app.live.note()
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(Live.ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
-            startForeground(1, note)
+            startForeground(Live.ID, note)
         }
+        app.live.on = true
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        (application as App).live.on = false
     }
 }
 
