@@ -371,6 +371,115 @@ fn a_message_that_is_gone_leaves_the_end_and_says_so() {
     assert_eq!(chat.error, "That message is not there any more.");
 }
 
+/// The requests of `phone` that go through all messages of a chat.
+fn seeks(phone: &Phone) -> usize {
+    let seek = |r: &&Request| {
+        matches!(
+            r,
+            Request::GetTimelineAround { .. } | Request::FindInThread { .. }
+        )
+    };
+    phone.asked().0.iter().filter(seek).count()
+}
+
+#[test]
+fn a_message_that_ends_the_connection_is_asked_for_once() {
+    let phone = Phone::new(vec![]);
+    let core = &phone.core;
+    core.open_hit("a".into(), Some(500));
+    assert_eq!(seeks(&phone), 1);
+    for _ in 0..2 {
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(seeks(&phone), 0);
+    }
+    let chat = phone.chat();
+    assert_eq!((chat.part, &*chat.spot), (0, ""));
+    assert_eq!(chat.error, "Could not open that message. Try again.");
+    // Tapped again, it is.
+    core.open_hit("a".into(), Some(500));
+    phone.has_all();
+    assert!(phone.spot().contains("A needle in 500"));
+
+    core.find("needle".into());
+    assert_eq!(seeks(&phone), 1);
+    phone.hear(gone());
+    phone.hear(NetMsg::Online(None, vec![]));
+    assert_eq!(seeks(&phone), 0);
+    assert!(!core.found().waiting);
+    assert_eq!(phone.chat().error, "Could not search this chat. Try again.");
+}
+
+#[test]
+fn a_result_tapped_while_the_computer_is_away_waits_for_it() {
+    let phone = Phone::new(vec![]);
+    phone.hear(gone());
+    phone.core.open_hit("a".into(), Some(500));
+    assert_eq!((seeks(&phone), &*phone.chat().error), (0, ""));
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.has_all();
+    assert!(phone.spot().contains("A needle in 500"));
+}
+
+/// Search with an answer of thread "a" from the computer in use and "x" from the other.
+fn both_found(phone: &Phone, b: &str, other: &Asks) {
+    let core = &phone.core;
+    std::thread::scope(|s| {
+        let search = s.spawn(|| smol::block_on(core.search("needle".into())));
+        let (id, _) = search_of(other);
+        let reply = found(vec![in_messages("x", 5, "needle")]);
+        hear_beside(phone, b, NetMsg::Response(id, Ok(reply)));
+        let (id, _) = search_of(&phone.requests);
+        let reply = found(vec![in_messages("a", 9, "needle")]);
+        phone.hear(NetMsg::Response(id, Ok(reply)));
+        search.join().unwrap();
+    });
+    assert_eq!(ids(&core.results()), ["a", "x"]);
+}
+
+#[test]
+fn nothing_found_on_a_computer_stays_when_it_is_unpaired() {
+    let (phone, [_, b]) = two();
+    let other = beside(&phone, &b, listed(vec![thread("x", "p", 1)]));
+    both_found(&phone, &b, &other);
+    phone.core.forget(b);
+    assert_eq!(ids(&phone.core.results()), ["a"]);
+    // Nor while the next search is on its way.
+    let mut next = Box::pin(phone.core.search("needles".into()));
+    assert!(smol::block_on(smol::future::poll_once(&mut next)).is_none());
+    assert_eq!(ids(&phone.core.results()), ["a"]);
+}
+
+#[test]
+fn nothing_found_on_a_computer_stays_when_it_knows_the_phone_no_more() {
+    let (phone, [_, b]) = two();
+    let other = beside(&phone, &b, listed(vec![thread("x", "p", 1)]));
+    both_found(&phone, &b, &other);
+    for _ in 0..2 {
+        phone.hear(NetMsg::Offline(Link::Unknown));
+    }
+    assert_eq!(ids(&phone.core.results()), ["x"]);
+    for _ in 0..2 {
+        hear_beside(&phone, &b, NetMsg::Offline(Link::Unknown));
+    }
+    assert!(phone.core.results().hits.is_empty());
+}
+
+#[test]
+fn a_search_that_waits_is_not_unsent_work() {
+    let phone = Phone::new(vec![]);
+    let core = &phone.core;
+    phone.hear(gone());
+    let mut search = Box::pin(core.search("needle".into()));
+    assert!(smol::block_on(smol::future::poll_once(&mut search)).is_none());
+    assert_eq!(lock(&core.inner).asks_wait.len(), 1);
+    assert!(!core.has_unsent("aa".repeat(32)));
+    // It goes on when the computer is back.
+    phone.hear(NetMsg::Online(None, vec![]));
+    assert!(smol::block_on(smol::future::poll_once(&mut search)).is_none());
+    search_of(&phone.requests);
+}
+
 #[test]
 fn looking_in_a_chat_goes_from_match_to_match() {
     let phone = Phone::new(vec![]);

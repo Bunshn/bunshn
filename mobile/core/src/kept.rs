@@ -930,6 +930,7 @@ impl Inner {
     /// and said here stays until the user unpairs.
     fn wipe(&mut self) {
         self.kept.clear(false);
+        self.search.forget(&self.computer);
         let was = std::mem::take(&mut self.state);
         let now = &mut self.state;
         (now.store, now.off) = (was.store, was.off);
@@ -1004,6 +1005,7 @@ pub fn delete(me: &mut Inner, dir: &Path, computer: &str) {
 
 /// Delete what was read from a computer, not what is only here.
 pub fn delete_chats(me: &mut Inner, dir: &Path, computer: &str) {
+    me.search.forget(computer);
     let chats = home(dir, computer);
     me.kept.disk.run(move || _ = fs::remove_dir_all(chats));
 }
