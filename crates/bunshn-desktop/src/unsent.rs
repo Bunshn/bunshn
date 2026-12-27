@@ -296,6 +296,7 @@ impl BunshnApp {
     pub(crate) fn load_unsent(&mut self, data_dir: &Path) {
         let Opened { store, here, note } = Store::open(data_dir);
         self.unsent.store = store.map(Arc::new);
+        self.load_edits();
         self.unsent.note = note;
         for t in &here.texts {
             let to = &t.now.to;
@@ -386,6 +387,9 @@ impl BunshnApp {
     /// Save at quit; done once the servers have everything.
     pub(crate) fn save_unsent_at_quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
         self.keep_comment(cx);
+        if let Some(write) = self.edits_to_write(cx) {
+            write();
+        }
         self.save_unsent(cx);
         // At once: there is not always time for the servers to answer.
         let left = self.unwritten(true, cx).map(|mut w| {

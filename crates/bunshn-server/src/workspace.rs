@@ -10,9 +10,9 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MergeOutcome, MessageTo,
-    PermissionMode, PrState, ProtoError, Provider, Request, Response, Thread, ThreadId,
-    ThreadSetup, ThreadStatus, Unsent, Workspace,
+    ChildOf, Effort, EphemeralEvent, ErrorCode, FileText, ForgeKind, GitStatus, HarnessInfo,
+    MergeOutcome, MessageTo, PermissionMode, PrState, ProtoError, Provider, Request, Response,
+    Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace, Written,
 };
 
 use crate::{
@@ -130,6 +130,48 @@ pub fn refresh_quiet(store: &Arc<Mutex<Store>>, thread_id: &ThreadId) {
     }
 }
 
+/// `Request::WriteFile`: save the file, and tell the other clients and the agents.
+fn write_file(
+    store: &Arc<Mutex<Store>>,
+    thread_id: &ThreadId,
+    path: &str,
+    base: Option<String>,
+    text: &str,
+) -> Result<Written, ProtoError> {
+    let (root, rel) = {
+        let s = lock(store);
+        s.checkout_free(thread_id)?;
+        s.ctx(thread_id)?.place(path)
+    };
+    let path = path.replace('\\', "/");
+    let written = crate::write::write_file(&root, &rel, base.as_deref(), text);
+    let version = match written.map_err(git_err)? {
+        Written::Saved { version } => version,
+        // As the client asked for it.
+        Written::Changed(f) => return Ok(Written::Changed(FileText { path, ..f })),
+        Written::Gone => return Ok(Written::Gone),
+    };
+    if base.as_ref() != Some(&version) {
+        {
+            let mut s = lock(store);
+            if let Err(e) = s.tell_edited(thread_id, &path) {
+                eprintln!("files: failed to store a note: {}", e.message);
+            }
+            for t in s.checkout_threads(thread_id)? {
+                s.ephemeral(EphemeralEvent::FileChanged {
+                    thread_id: t.id,
+                    path: path.clone(),
+                    version: version.clone(),
+                });
+            }
+        }
+        // Git can take long in a big project: the answer does not wait for it.
+        let (store, id) = (store.clone(), thread_id.clone());
+        tokio::task::spawn_blocking(move || refresh_quiet(&store, &id));
+    }
+    Ok(Written::Saved { version })
+}
+
 fn pr_title_check(title: &str) -> Result<(), ProtoError> {
     if title.trim().is_empty() {
         Err(bad("pull request title is empty"))
@@ -181,7 +223,7 @@ impl Core {
                     let (root, rel) = ctx(store, &thread_id)?.place(&path);
                     crate::files::read_file(&root, &rel)
                         .map(|f| {
-                            Response::File(bunshn_protocol::FileText {
+                            Response::File(FileText {
                                 path: path.replace('\\', "/"),
                                 ..f
                             })
@@ -190,6 +232,15 @@ impl Core {
                 })
                 .await
             }
+            Request::WriteFile {
+                thread_id,
+                path,
+                base,
+                text,
+            } => self
+                .blocking_ok(move |store| write_file(store, &thread_id, &path, base, &text))
+                .await
+                .map(Response::Written),
             Request::ReadImage { thread_id, path } => {
                 self.blocking_ok(move |store| {
                     let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
@@ -738,6 +789,7 @@ pub(crate) fn child_worktree(
     base: Option<&str>,
 ) -> Result<Response, ProtoError> {
     let res = create_worktree(store, child, base);
+    let res = res.and_then(|made| crate::setup::begin(store, child).map(|()| made));
     if res.is_err() {
         let _ = lock(store).handle(Request::ArchiveThread {
             thread_id: child.clone(),
@@ -875,6 +927,10 @@ fn remove_worktree(
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
         return Err(bad("thread has no worktree"));
     };
+    // Before anything goes: what waits for the worktree must not be lost with it. It waits until
+    // then, as a setup that was halted cannot come to its end.
+    crate::setup::halt(store, thread_id)?;
+    lock(store).take_back_waiting(thread_id)?;
     let switched = lock(store).switched(thread_id)?;
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),
