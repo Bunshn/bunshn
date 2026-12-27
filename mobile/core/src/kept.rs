@@ -278,6 +278,8 @@ pub struct Kept {
     was: Vec<(ThreadId, ThreadStatus)>,
     /// Cleared, and nothing new was heard since.
     blank: bool,
+    /// There is a file with what was written on scratchpads and not saved.
+    typed: bool,
     /// How often in a row the computer said that it does not know this phone.
     refused: u32,
     /// When all that is kept was last looked through.
@@ -497,6 +499,13 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     let paired = me.computers.list.iter().map(|c| crate::id_of(&c.pairing));
     let paired = paired.collect();
     me.kept.sweep(paired);
+    // Also if chats are not kept: this is nowhere else.
+    let typed = fs::read(attach::store(dir, &me.computer).join(attach::PADS)).ok();
+    if let Some(json) = typed {
+        me.kept.typed = true;
+        let typed = serde_json::from_slice(&json).unwrap_or_default();
+        me.state.pads.take_typed(typed);
+    }
     if me.kept.off {
         return;
     }
@@ -540,7 +549,10 @@ fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what
             me.kept.reading_pads.remove(&top);
             match pages {
                 Some(pages) => me.state.pads.read(&top, pages, at),
-                None => me.kept.drop_pad(&top),
+                None => {
+                    me.kept.drop_pad(&top);
+                    me.state.pads.only_typed(&top, me.kept.at);
+                }
             }
             drop(guard);
             listener.changed();
@@ -627,11 +639,11 @@ impl Inner {
         all
     }
 
-    /// Read what is kept of the pages that a thread shares, if anything is.
-    pub fn read_kept_pad(&mut self, top: &ThreadId) {
+    /// Read what is kept of the pages that a thread shares; false if nothing is.
+    pub fn read_kept_pad(&mut self, top: &ThreadId) -> bool {
         let kept = &mut self.kept;
         let (Some(e), Some(post)) = (kept.pads.get_mut(top), kept.post.clone()) else {
-            return;
+            return false;
         };
         e.read = now_ms();
         let at = e.at;
@@ -646,6 +658,30 @@ impl Inner {
             });
         }
         kept.write_soon();
+        true
+    }
+
+    /// Keep what was written on scratchpads until the computer has it, beside the files that wait for
+    /// it: Android may end the app. While the computer is there a save takes a moment, so that is
+    /// only for when the app may end (`now`) or there is a file already.
+    pub fn keep_pads(&mut self, now: bool) {
+        let kept = &mut self.kept;
+        if kept.post.is_none() {
+            return;
+        }
+        let typed = self.state.pads.typed();
+        let file = attach::store(&kept.dir, &kept.computer).join(attach::PADS);
+        if typed.is_empty() {
+            if std::mem::take(&mut kept.typed) {
+                let _ = fs::remove_file(file);
+            }
+        } else if (now || kept.typed || self.state.conn != Link::Online)
+            && let Ok(json) = serde_json::to_vec(&typed)
+        {
+            // Not on the thread for the storage: Android may end the app before its turn.
+            put(&file, &json);
+            kept.typed = true;
+        }
     }
 
     /// What is kept of the pages of a thread is about to be here.
