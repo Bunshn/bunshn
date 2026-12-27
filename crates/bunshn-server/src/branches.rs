@@ -386,7 +386,13 @@ impl Place<'_> {
         let place = worktree(&self.ctx);
         let kept = lock(self.store).stashes(&self.ctx.thread.project_id);
         let kept = kept.map_err(plain)?.into_iter().rev();
-        let mut mine = kept.filter(|s| s.branch == name && s.worktree.as_deref() == place);
+        // Without a worktree it is the project's checkout, or a folder that only its thread has.
+        let here = |s: &Stash| {
+            place.is_some()
+                || home(self.store, s).is_ok_and(|home| home == Path::new(&self.ctx.cwd))
+        };
+        let mut mine =
+            kept.filter(|s| s.branch == name && s.worktree.as_deref() == place && here(s));
         if let Some(s) = mine.next() {
             // The switch is done, whatever becomes of this.
             if let Err(e) = self.bring_back(&s) {
@@ -710,7 +716,8 @@ pub(crate) fn drop_stash(store: &Shared, stash: &Stash) -> Result<(), ProtoError
     Ok(())
 }
 
-/// Do `work` with a stash that nothing else is bringing back meanwhile, in the project's folder.
+/// Do `work` with a stash that nothing else is bringing back meanwhile, in the folder whose
+/// repository it was taken in.
 fn with_stash<T>(
     store: &Shared,
     thread_id: &ThreadId,
@@ -718,7 +725,8 @@ fn with_stash<T>(
     work: impl FnOnce(&Stash, &Path) -> Result<T, ProtoError>,
 ) -> Result<T, ProtoError> {
     let ctx = lock(store).ctx(thread_id)?;
-    let project = PathBuf::from(&ctx.project_path);
+    let of = find(store, &ctx, id)?.thread_id;
+    let project = PathBuf::from(lock(store).ctx(&of)?.project_path);
     let turn = git::common_dir(&project).map(|repo| lock_merges(&repo));
     let _turn = turn.as_ref().map(|t| lock(t));
     let solved = |m: &merge::Merging| m.solves(id);
