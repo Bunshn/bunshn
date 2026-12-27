@@ -39,7 +39,7 @@ Architecture: amd64
 Maintainer: Bunshn <https://github.com/Bunshn/bunshn>
 Installed-Size: $size
 Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0
-Recommends: git, mesa-vulkan-drivers | vulkan-icd, libwayland-egl1, libegl1
+Recommends: git, mesa-vulkan-drivers | vulkan-icd, libwayland-egl1, libegl1, pulseaudio-utils
 Section: devel
 Priority: optional
 Homepage: https://github.com/Bunshn/bunshn
