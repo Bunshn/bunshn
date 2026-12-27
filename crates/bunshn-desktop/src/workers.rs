@@ -54,6 +54,7 @@ fn state_mark(state: State, pal: &Palette) -> AnyElement {
         State::Done => ended("circle-check", pal.success_fg),
         State::Failed => ended("circle-x", pal.error_fg),
         State::Stopped => ended("circle-stop", pal.muted_fg),
+        State::Ended => ended("circle", pal.muted_fg),
     };
     div()
         .flex_none()
@@ -149,10 +150,11 @@ impl BunshnApp {
                 ));
             }
             all.extend(tl.into_iter().flat_map(|tl| helpers(t, tl)));
-            let root = self.thread_dir(t);
-            let runs = self.runs.get(&t.id).into_iter().flatten();
-            all.extend(runs.map(|r| workers::command(&t.id, r, run_label(r, &root))));
         }
+        // Those of its sub-threads show in their own chats: the phone knows no others either.
+        let root = self.thread_dir(top);
+        let runs = self.runs.get(&top.id).into_iter().flatten();
+        all.extend(runs.map(|r| workers::command(&top.id, r, run_label(r, &root))));
         Work::new(&top.id, all)
     }
 
@@ -160,6 +162,8 @@ impl BunshnApp {
     fn latest_turn(&self, t: &Thread, tl: Option<&TimelineState>) -> Turn {
         let working = t.status != ThreadStatus::Idle;
         let last = self.kids.turns.get(&t.id).and_then(|all| all.last());
+        // Once its turns are here, what happens is heard.
+        let heard = last.is_some();
         // A turn that does not match the thread's state is about to be fetched again.
         let last = last.filter(|l| l.finished_at.is_none() == working && l.started_at > 0);
         let mut turn = Turn {
@@ -182,6 +186,7 @@ impl BunshnApp {
         } else if let Some(tl) = tl {
             if !working {
                 turn.error = tl.turn_error.clone();
+                turn.known = heard;
             }
             let (line, question) = self.says(t, tl);
             turn.line = if line.is_empty() { question } else { line };
@@ -703,12 +708,14 @@ fn helpers<'a>(t: &'a Thread, tl: &'a TimelineState) -> impl Iterator<Item = Wor
 #[cfg(test)]
 mod tests {
     use bunshn_client::workers::State;
-    use bunshn_protocol::{Event, Role, Run, Thread, ThreadId, ThreadOrigin, ThreadStatus};
+    use bunshn_protocol::{
+        Event, Role, Run, Thread, ThreadId, ThreadOrigin, ThreadStatus, TurnId, TurnInfo,
+    };
     use gpui_kit::TestAppContext;
 
     use crate::BunshnApp;
     use crate::drawn::{app, project, working};
-    use crate::timeline::{Row, TlRow};
+    use crate::timeline::{Row, TimelineState, TlRow};
 
     #[gpui_kit::test]
     fn all_that_works_below_shows_in_the_chat_and_on_the_line(cx: &mut TestAppContext) {
@@ -764,6 +771,8 @@ mod tests {
                 action: None,
                 setup: false,
             };
+            // One of a sub-thread shows in its own chat only.
+            app.runs.insert(ThreadId("t2".into()), vec![run.clone()]);
             app.runs.insert(top.clone(), vec![run]);
             cx.notify();
         });
@@ -814,6 +823,48 @@ mod tests {
         app.update(cx, |app, _| {
             assert_eq!(line(app), None);
             assert_eq!(app.work.headline(), "1 at work");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn how_a_sub_thread_ended_is_not_guessed(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update(cx, |app, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            let kid = |n: i64, up: &str| Thread {
+                parent_id: Some(ThreadId(up.into())),
+                origin: Some(ThreadOrigin::Agent),
+                status: ThreadStatus::Idle,
+                ..working(n)
+            };
+            app.threads = vec![working(1), kid(2, "t1"), kid(3, "t2")];
+            app.selected = Some(ThreadId("t1".into()));
+            let two = ThreadId("t2".into());
+            app.kids.tl.insert(two.clone(), TimelineState::default());
+            let states = |app: &BunshnApp| -> Vec<State> {
+                app.work_below().rows.iter().map(|(_, w)| w.state).collect()
+            };
+            // The page of one is here without its turns; the other is never loaded.
+            assert_eq!(states(app), [State::Ended, State::Ended]);
+            app.work = app.work_below();
+            let row = super::key(&bunshn_client::workers::Of::Thread(two.clone()));
+            assert!(!app.worker_folds(row));
+            let turn = TurnInfo {
+                turn_id: TurnId("u".into()),
+                thread_id: two.clone(),
+                started_at: 1,
+                finished_at: Some(2),
+                ok: Some(true),
+                has_checkpoint: false,
+                reverted: false,
+                files_changed: 0,
+                additions: 0,
+                deletions: 0,
+                usage: None,
+            };
+            app.kids.turns.insert(two, vec![turn]);
+            assert_eq!(states(app), [State::Done, State::Ended]);
         });
     }
 }

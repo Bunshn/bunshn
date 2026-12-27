@@ -3357,6 +3357,60 @@ mod tests {
         assert_eq!(says(), None);
     }
 
+    /// Only the open thread and its own sub-threads are loaded, and a page comes before its turns.
+    #[test]
+    fn how_a_sub_thread_ended_is_not_guessed() {
+        use ThreadStatus::Idle;
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let made = |id: &str, up: &str| match kid(id, up, Idle) {
+            NetMsg::Event(Event::ThreadUpdated(t)) => {
+                phone.hear(NetMsg::Event(Event::ThreadCreated(t)))
+            }
+            _ => unreachable!(),
+        };
+        for n in 0..5 {
+            made(&format!("k{n}"), "a");
+        }
+        made("deep", "k0");
+        let state = |id: &str| {
+            let rows = phone.core.work().rows.into_iter();
+            let mut its = rows.map(|r| r.worker).filter(|w| w.id == id);
+            its.next().unwrap().state
+        };
+        lock(&phone.core.inner).state.logs.remove(&tid("deep"));
+        assert_eq!(state("deep"), WorkerState::Ended);
+        let cards = phone.workers();
+        assert_eq!(cards.len(), 5);
+        assert!(
+            cards
+                .iter()
+                .all(|w| w.state == WorkerState::Ended && !w.folds)
+        );
+
+        let ends = |ok| {
+            let turn = log::tests::turn(Some(ok), false);
+            let mut me = lock(&phone.core.inner);
+            let log = me.state.logs.get_mut(&tid("k0")).unwrap();
+            log.current = true;
+            log.turns(&[turn]);
+        };
+        ends(true);
+        assert_eq!(state("k0"), WorkerState::Done);
+        ends(false);
+        assert_eq!(state("k0"), WorkerState::Failed);
+        ends(true);
+        // A whole list came: what is loaded may have missed how the latest turn ended.
+        let all = lock(&phone.core.inner).state.threads.clone();
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: all,
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(snapshot), vec![]));
+        assert_eq!(state("k0"), WorkerState::Ended);
+    }
+
     #[test]
     fn live_progress_and_the_widget_say_rounds_and_limits() {
         use ThreadStatus::{Idle, Working};

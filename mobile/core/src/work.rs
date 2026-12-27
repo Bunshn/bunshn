@@ -37,6 +37,8 @@ pub enum WorkerState {
     Done,
     Failed,
     Stopped,
+    /// It is over, and how it ended is not known here.
+    Ended,
 }
 
 /// One that works below a chat, or did.
@@ -153,6 +155,7 @@ impl From<shared::Worker> for Worker {
                 Stands::Done => WorkerState::Done,
                 Stands::Failed => WorkerState::Failed,
                 Stands::Stopped => WorkerState::Stopped,
+                Stands::Ended => WorkerState::Ended,
             },
             time: w.time(now_ms()),
             since: w.began.filter(|_| !w.state.over()),
@@ -235,6 +238,8 @@ impl State {
             }
         } else if let Some(log) = log {
             turn.error = log.failed.clone().filter(|_| !working);
+            // Its page alone does not say how it ended, and a kept one may be older than that.
+            turn.known = log.current && !log.turns.is_empty();
             let (line, question) = log.outcome(working);
             turn.line = if line.is_empty() { question } else { line };
         }

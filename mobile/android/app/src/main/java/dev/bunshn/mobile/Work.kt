@@ -70,7 +70,10 @@ fun Branch.icon() = when (this) {
     Branch.SIDE -> R.drawable.message_circle
 }
 
-private fun WorkerState.over() = this == WorkerState.DONE || this == WorkerState.FAILED || this == WorkerState.STOPPED
+private fun WorkerState.over() = when (this) {
+    WorkerState.DONE, WorkerState.FAILED, WorkerState.STOPPED, WorkerState.ENDED -> true
+    WorkerState.WORKING, WorkerState.NEEDS_YOU, WorkerState.BELOW -> false
+}
 
 @Composable
 private fun StateMark(state: WorkerState, asking: UInt) = Box(Modifier.size(18.dp), Alignment.Center) {
@@ -85,6 +88,7 @@ private fun StateMark(state: WorkerState, asking: UInt) = Box(Modifier.size(18.d
         WorkerState.DONE -> mark(R.drawable.circle_check, "Done", colours.secondary)
         WorkerState.FAILED -> mark(R.drawable.circle_x, "Failed", colours.error)
         WorkerState.STOPPED -> mark(R.drawable.circle_stop, "Stopped", colours.onSurfaceVariant)
+        WorkerState.ENDED -> mark(R.drawable.circle, "Ended", colours.onSurfaceVariant)
     }
 }
 

@@ -55,11 +55,16 @@ pub enum State {
     Done,
     Failed,
     Stopped,
+    /// It is over, and how it ended is not known here.
+    Ended,
 }
 
 impl State {
     pub fn over(self) -> bool {
-        matches!(self, State::Done | State::Failed | State::Stopped)
+        matches!(
+            self,
+            State::Done | State::Failed | State::Stopped | State::Ended
+        )
     }
 }
 
@@ -214,6 +219,8 @@ pub struct Turn {
     pub ended: Option<i64>,
     /// Why it did not end well.
     pub error: Option<String>,
+    /// How it ended is known: without an `error`, well.
+    pub known: bool,
     /// What it does now, or its reply.
     pub line: String,
 }
@@ -237,6 +244,7 @@ pub fn sub_thread(
         (_, (_, works @ 1..), _) => (State::Working, waits(works)),
         (.., Some(why)) if why == "interrupted" => (State::Stopped, "Stopped".to_owned()),
         (.., Some(why)) => (State::Failed, one_line(&crate::words::error_text(&why))),
+        _ if !turn.known => (State::Ended, turn.line),
         _ => (State::Done, turn.line),
     };
     Worker {
@@ -645,6 +653,7 @@ mod tests {
         let turn = Turn {
             began: Some(at),
             ended: (status == ThreadStatus::Idle).then_some(at + 5_000),
+            known: true,
             ..Turn::default()
         };
         sub_thread(&t, t.title.clone(), Vec::new(), turn, (0, 0))
@@ -720,8 +729,9 @@ mod tests {
 
     #[test]
     fn a_sub_thread_shows_what_is_under_it() {
-        let state = |status, below, error: Option<&str>| {
+        let row = |status, below, error: Option<&str>, known| {
             let turn = Turn {
+                known,
                 error: error.map(str::to_owned),
                 line: "Reading a.rs".into(),
                 ..Turn::default()
@@ -730,6 +740,7 @@ mod tests {
             let w = sub_thread(&t, "a".into(), Vec::new(), turn, below);
             (w.state, w.line)
         };
+        let state = |status, below, error| row(status, below, error, true);
         use ThreadStatus::{Idle, NeedsYou, Working};
         let is = |s, l: &str| (s, l.to_owned());
         let does = "Reading a.rs";
@@ -745,6 +756,9 @@ mod tests {
             is(State::Failed, "Turn failed: no credit")
         );
         assert_eq!(state(Idle, (0, 0), None), is(State::Done, does));
+        // Nobody said that it went well.
+        assert_eq!(row(Idle, (0, 0), None, false), is(State::Ended, does));
+        assert!(State::Ended.over());
     }
 
     #[test]
