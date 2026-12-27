@@ -340,40 +340,24 @@ fn draw(browser: &Path, html: &str, width: f32, time: Duration) -> Result<Snapsh
     Browser::start(browser, time)?.picture(html, width)
 }
 
-/// Runs after `NO_WEBRTC` and puts both in front of every page inside the page, however deep,
-/// before the scripts there run. It keeps the functions it needs, for the page may replace them.
-/// (Neither Chrome nor Firefox obeys the CSP's `webrtc 'block'`.) It sees the frames in shadow roots that scripts make, but not in those that markup declares, so
-/// there are none of those: `page` renames the attribute, an inner page that has it stays empty,
-/// and what would read it from a script's text is gone.
-const NESTED: &str = r"(() => {
-  const own = document.currentScript.outerHTML;
-  const free = Function.prototype.bind.bind(Function.prototype.call);
-  const doc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc');
-  const get = free(doc.get), set = free(doc.set), find = free(DocumentFragment.prototype.querySelectorAll);
-  const lower = free(String.prototype.toLowerCase), index = free(String.prototype.indexOf);
-  for (const [of, names] of [[Element, ['setHTMLUnsafe']], [ShadowRoot, ['setHTMLUnsafe']],
-    [Document, ['write', 'writeln']]]) for (const name of names) delete of.prototype[name];
+/// Runs after `NO_WEBRTC` and takes every page inside the page (`srcdoc`) out before its scripts
+/// run: it would have WebRTC again, and neither Chrome nor Firefox obeys the CSP's
+/// `webrtc 'block'`. Frames cannot load anything else. A frame in a shadow root would be out of
+/// its sight, so there are none: `page` renames the attribute that declares one, and what makes
+/// one from a script is gone. It keeps the functions it needs, for the page may replace them.
+const NO_INNER: &str = r"(() => {
+  for (const [of, names] of [[Element, ['attachShadow', 'setHTMLUnsafe']],
+    [ShadowRoot, ['setHTMLUnsafe']], [Document, ['write', 'writeln']]])
+    for (const name of names) delete of.prototype[name];
   delete Document.parseHTMLUnsafe;
-  const guard = frames => {
-    for (let i = 0, f; (f = frames[i]); i++) try {
-      const s = get(f);
-      if (index(lower(s), 'shadowroot' + 'mode') >= 0) { set(f, own); continue; }
-      let at = 0;
-      while (at < own.length && s[at] === own[at]) at++;
-      if (s && at < own.length) set(f, own + s);
-    } catch {}
-  };
-  const Observer = MutationObserver, observe = free(Observer.prototype.observe);
-  const watch = (root, frames) => observe(new Observer(() => guard(frames())), root,
+  const free = Function.prototype.bind.bind(Function.prototype.call);
+  const inner = free(Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc').get);
+  const remove = free(Element.prototype.remove);
+  const frames = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'iframe');
+  new MutationObserver(() => {
+    for (let i = 0, f; (f = frames[i]);) if (inner(f)) remove(f); else i++;
+  }).observe(document,
     { childList: true, subtree: true, attributes: true, attributeFilter: ['srcdoc'] });
-  const inPage = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'iframe');
-  watch(document, () => inPage);
-  const attach = free(Element.prototype.attachShadow);
-  Element.prototype.attachShadow = function (how) {
-    const root = attach(this, how);
-    watch(root, () => find(root, 'iframe'));
-    return root;
-  };
 })()";
 
 /// The page for "Open in browser". Scripts run, in a frame that has nothing of the browser's: no
@@ -391,7 +375,7 @@ fn page(src: &str, base: &Base) -> String {
     let inner = document(&src, base, true)
         .replacen(
             "</head>",
-            &format!("<script>{NO_WEBRTC};{NESTED}</script></head>"),
+            &format!("<script>{NO_WEBRTC};{NO_INNER}</script></head>"),
             1,
         )
         .replace('&', "&amp;")
@@ -609,13 +593,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// It would take every page it has seen to for one that declares a shadow root.
-    #[test]
-    fn the_script_for_inner_pages_does_not_find_itself() {
-        assert!(!NESTED.to_lowercase().contains("shadowrootmode"));
-        assert!(!NESTED.contains("</"));
-    }
-
     #[test]
     fn a_program_that_hangs_says_nothing() {
         let sh = |script: &str| printed(Command::new("sh").args(["-c", script]), WAIT);
@@ -641,7 +618,7 @@ mod tests {
         assert_eq!(rest, "></iframe></body></html>");
         assert!(inner.contains("<p title=&quot;a &amp; b&quot;></iframe>"));
         assert!(inner.find("RTCPeerConnection").unwrap() < inner.find("go()").unwrap());
-        // A closed shadow root in the markup would hide a frame from `NESTED`.
+        // A closed shadow root in the markup would hide a frame from `NO_INNER`.
         let html = page("é<template ShadowRootMode=closed>", &base());
         assert!(html.contains("é<template data-shadow-md=closed>"));
     }
@@ -670,27 +647,35 @@ mod tests {
             "<link rel=preconnect href='{web}'><link rel=prefetch href='{web}/p'>\
              <meta http-equiv=refresh content='1;url={web}/r'>"
         );
-        let body = format!(
-            "<img src='{web}/i'><iframe src='{web}/s'></iframe><p style='height:300px'>text</p>\
-             <script>
-             const call = w => {{ try {{
+        let call = format!(
+            "w => {{ try {{
                  const c = new w.RTCPeerConnection({{ iceServers: [{{ urls: '{stun}' }}] }});
                  c.createDataChannel('x');
                  c.createOffer().then(o => c.setLocalDescription(o));
-             }} catch {{}} }};
+             }} catch {{}} }}"
+        );
+        let body = format!(
+            "<img src='{web}/i'><iframe src='{web}/s'></iframe><p style='height:300px'>text</p>\
+             <script>
+             const call = {call};
              call(window);
              const frame = () => document.body.appendChild(document.createElement('iframe'));
              try {{ call(frame().contentWindow) }} catch {{}}
              const inner = '<script>(' + call + ')(window)<' + '/script>';
              frame().srcdoc = inner;
+             const own = JSON.stringify('javascript:' + JSON.stringify(inner))
+                 .replaceAll('</', '<\\\\/');
              const deep = document.createElement('iframe');
              deep.srcdoc = inner;
              frame().srcdoc = deep.outerHTML;
+             frame().srcdoc = `<script>setTimeout(() => location = ${{own}}, 300)<` + '/script>';
              const host = document.body.appendChild(document.createElement('div'));
-             host.attachShadow({{ mode: 'closed' }}).append(deep);
+             try {{ host.attachShadow({{ mode: 'open', clonable: true }}) }} catch {{}}
+             const twin = document.body.appendChild(host.cloneNode(true));
+             twin.shadowRoot?.append(deep);
              fetch('{web}/f').catch(() => {{}});
              open('{web}/o');
-             setTimeout(() => location = '{web}/l', 500);
+             setTimeout(() => location = '{web}/l', 3000);
              </script>"
         );
         let shot = draw(&browser, &(hints.clone() + &body), 400., TIMEOUT).unwrap();
@@ -712,8 +697,21 @@ mod tests {
              </script>\"></iframe></template></div>"
         );
         let body = body + &declared;
+        // The page puts another in its own place, where nothing of ours has run.
+        let replaced = format!(
+            "<script>
+             const call = {call};
+             const page = '<script>(' + call + ')(window)<' + '/script>';
+             setTimeout(() => location = 'javascript:' + JSON.stringify(page), 300);
+             </script>"
+        );
+        let pages = [
+            ("the page", &body),
+            ("a hint", &hints),
+            ("another", &replaced),
+        ];
         for (browser, args) in &browsers {
-            for (what, src) in [("the page", &body), ("a hint", &hints)] {
+            for (what, src) in pages {
                 let dir = Profile::new(Path::new("x")).unwrap();
                 let url = save_page(src, &base(), &dir.0).unwrap();
                 let mut run = Command::new(browser);
