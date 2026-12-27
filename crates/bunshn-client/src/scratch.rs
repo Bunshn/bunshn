@@ -98,7 +98,7 @@ impl Page {
 }
 
 /// Where `new` differs from `old`: lines of both.
-fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
+pub(crate) fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
     // Two long texts with nothing in common take long; what is found by then is still right,
     // only coarser.
     let end = Instant::now() + Duration::from_millis(100);
