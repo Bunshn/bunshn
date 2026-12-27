@@ -232,7 +232,9 @@ On macOS (`crates/bunshn-update/src/app.rs`) the same checks hold, and these dif
   `ok` says that a version works.
 - An app in Downloads, Desktop or Documents, on a disk image, or run by macOS from a hidden copy asks to
   be moved to Applications. One that macOS does not let the updater replace is not tried again by
-  itself; Settings has the install line.
+  itself; Settings has the reason and the install line.
+- While an update is on trial, no app is opened before it is settled. If that cannot be done, or
+  Bunshn still runs, the user gets an alert instead.
 - `bunshn-updater APP DATA ARGS...` is part of the contract: the updater that began an update also
   settles it, so an older one may be started by a newer app.
 

@@ -144,7 +144,7 @@ pub(crate) fn end_windows(app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn none_left(app: &Path) -> bool {
+pub(crate) fn none_left(app: &Path) -> bool {
     let began = Instant::now();
     while !windows(app).is_empty() {
         if began.elapsed() > SERVER_END {
@@ -169,9 +169,14 @@ fn seal(app: &Path) -> Result<()> {
     sign(&["--verify", "-R", "=identifier \"dev.bunshn.desktop\""])
 }
 
-/// macOS would ask about the new app, or refuse it. Bunshn does not take the mark away.
-pub(crate) fn marked(app: &Path) -> bool {
-    sys::has_attribute(app, c"com.apple.quarantine")
+/// macOS would ask about the new app or something in it, or refuse it. Bunshn does not take the
+/// mark away. What cannot be looked into counts as marked.
+pub(crate) fn marked(path: &Path) -> bool {
+    sys::has_attribute(path, c"com.apple.quarantine")
+        || fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            && fs::read_dir(path).map_or(true, |mut inside| {
+                inside.any(|entry| entry.map_or(true, |e| marked(&e.path())))
+            })
 }
 
 /// Open `app` as the Dock does, so that what macOS allows is the app's own and not this program's.
@@ -197,9 +202,10 @@ impl Folder {
         let app = self.app.as_ref().context("this is not an app")?;
         private_dir(&self.files)?;
         let helper = self.at(UPDATER);
-        // An update that was cut off is settled by the updater that began it: that one has worked
-        // on this Mac.
-        if !(self.on_trial() && helper.is_file()) {
+        // An update that was cut off is settled by the updater that began it, of the version before
+        // it: that one has worked on this Mac. Not if it is damaged.
+        let began = self.cut_off().filter(|_| helper.is_file());
+        if !began.is_some_and(|note| probe(&helper, note.from).is_ok()) {
             // Never written over: macOS ends a program whose file changes. And only the content:
             // a mark for Gatekeeper is on the app, which the user has allowed.
             let part = self.at("updater.part");
@@ -210,6 +216,8 @@ impl Folder {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o700);
             let mut to = options.open(&part)?;
             io::copy(&mut fs::File::open(programs(app).join(UPDATER))?, &mut to)?;
+            // Before the rename relies on it: the computer may go off.
+            to.sync_all()?;
             drop(to);
             fs::rename(&part, &helper)?;
         }
@@ -226,8 +234,29 @@ impl Folder {
         Ok(cmd.spawn()?)
     }
 
-    /// What the updater does, but for its waits and starts. The app of version `from` and its
-    /// server have ended, and this holds `lock`.
+    /// Why there is nothing to install now, once this holds `lock`. Never while an update is on
+    /// trial: no app may be opened before that is settled, and `update_app` does it or says why not.
+    fn not_now(
+        &self,
+        waited: bool,
+        still_runs: impl FnOnce() -> bool,
+        log: &dyn Fn(&str),
+    ) -> Option<Next> {
+        if self.on_trial() {
+            return None;
+        }
+        if waited {
+            return Some(Next::Show);
+        }
+        // Nothing is replaced under a server that goes on, or another window of this app.
+        still_runs().then(|| {
+            log("an update waits: Bunshn still runs");
+            Next::Open
+        })
+    }
+
+    /// What the updater does, but for its waits and starts. This holds `lock`, and `not_now` had
+    /// nothing against it.
     fn update_app(
         &self,
         data: &Path,
@@ -254,6 +283,13 @@ impl Folder {
         let Some((to, _)) = self.ready_with(keys, from) else {
             return Next::Open;
         };
+        // The user may have installed another one while this waited.
+        if let Err(e) = (programs.probe)(&self.dir.join(DESKTOP), from) {
+            log(&format!(
+                "{to} is not installed: the app is not {from} any more: {e:#}"
+            ));
+            return Next::Open;
+        }
         let done = self.install(data, keys, from, programs);
         match done {
             Ok(Swapped::New) => {
@@ -278,6 +314,8 @@ enum Next {
     Runs,
     /// Open the app that is there.
     Open,
+    /// The same, or show it if it runs: another updater has just opened it.
+    Show,
     /// Its data is not fit to be opened. For the user.
     Broken(String),
 }
@@ -303,16 +341,12 @@ pub fn updater(mut args: impl Iterator<Item = String>) -> Result<()> {
         opened.wait().map(drop).context("open")
     };
     let lock = fs::File::create(here.at("lock"))?;
-    if lock.try_lock().is_err() {
-        // Another updater is at it: the user has opened Bunshn meanwhile.
+    // Another updater is at it: the user has opened Bunshn meanwhile.
+    let waited = lock.try_lock().is_err();
+    if waited {
         lock.lock()?;
-        return open_again(&[]);
     }
-    // A server that goes on, or another window of this app: nothing is replaced under them.
-    if !wait_for_server_end(&data) || !none_left(app) {
-        log("an update waits: Bunshn still runs");
-        return open_again(&["-n"]);
-    }
+    let still_runs = || !wait_for_server_end(&data) || !none_left(app);
     let from = Version::parse(crate::CURRENT).context("a build of your own")?;
     let programs = Programs {
         seal: &seal,
@@ -320,24 +354,30 @@ pub fn updater(mut args: impl Iterator<Item = String>) -> Result<()> {
         start: &|_| open(&["-n", "-W"], app, &args, ON_TRIAL),
         trial: TRIAL,
     };
-    match here.update_app(&data, KEYS, from, &programs, &log) {
+    let next = here.not_now(waited, still_runs, &log);
+    match next.unwrap_or_else(|| here.update_app(&data, KEYS, from, &programs, &log)) {
         Next::Runs => Ok(()),
         Next::Open => open_again(&["-n"]),
+        Next::Show => open_again(&[]),
         Next::Broken(why) => {
             log(&why);
-            tell(&why)
+            alert(&why)
         }
     }
 }
 
-/// There is no window.
-fn tell(text: &str) -> Result<()> {
+/// macOS: tell the user, when there is no window. Returns once that is read.
+pub fn alert(text: &str) -> Result<()> {
     let mut cmd = Command::new(system_program("osascript")?);
-    cmd.args(["-e", "on run argv"])
-        .args(["-e", "display alert \"Bunshn\" message (item 1 of argv)"])
-        .args(["-e", "end run", text]);
-    cmd.stdin(Stdio::null()).status()?;
+    let done = cmd.args(alert_args(text)).stdin(Stdio::null()).status()?;
+    ensure!(done.success(), "osascript: {done}");
     Ok(())
+}
+
+/// The text is an argument of the script and never a part of it.
+fn alert_args(text: &str) -> [&str; 7] {
+    let show = "display alert \"Bunshn\" message (item 1 of argv)";
+    ["-e", "on run argv", "-e", show, "-e", "end run", text]
 }
 
 #[cfg(target_os = "macos")]
@@ -431,8 +471,9 @@ mod sys {
         Ok(())
     }
 
-    pub fn has_attribute(_: &Path, _: &CStr) -> bool {
-        false
+    /// A file with this name stands for one with a mark.
+    pub fn has_attribute(path: &Path, _: &CStr) -> bool {
+        path.ends_with("marked")
     }
 
     pub fn running(_: &Path) -> Vec<i32> {
@@ -502,7 +543,7 @@ mod tests {
         });
         assert!(matches!(next, Next::Broken(_)), "{next:?}");
         assert!(matches!(update(&i, &ends_well).0, Next::Broken(_)));
-        drop(lock);
+        lock.unlock().unwrap();
         // The next start settles it, and installs nothing at once.
         assert_eq!(update(&i, &|| panic!("started")).0, Next::Open);
         i.is_as_before();
@@ -514,7 +555,8 @@ mod tests {
         let app = i.here.app.clone().unwrap();
         let args = ["--data-dir".to_owned(), "a b".to_owned()];
         // It says what it is given, once its stdin ends.
-        let script = "#!/bin/sh\nread x\nprintf '%s|' \"$0\" \"$@\" > \"$2/said\"\n";
+        let script = "#!/bin/sh\n[ \"$1\" != --version ] || { echo updater 0.5.0; exit; }\n\
+                      read x\nprintf '%s|' \"$0\" \"$@\" > \"$2/said\"\n";
         fs::write(programs(&app).join(UPDATER), script).unwrap();
         let mut child = i.here.hand_over(&i.data, &args).unwrap();
         assert!(child.try_wait().unwrap().is_none());
@@ -527,10 +569,106 @@ mod tests {
         assert!(!helper.starts_with(&app));
 
         // One that has begun an update ends it.
-        fs::write(i.here.at("swap"), "").unwrap();
-        fs::write(programs(&app).join(UPDATER), "another").unwrap();
+        let note = format!("0.5.0\n0.6.0\n1 2\n{}", i.data.display());
+        fs::write(i.here.at("swap"), note).unwrap();
+        let another = format!("{script}# another\n");
+        fs::write(programs(&app).join(UPDATER), &another).unwrap();
         i.here.hand_over(&i.data, &args).unwrap().wait().unwrap();
-        assert_eq!(fs::read_to_string(helper).unwrap(), script);
+        assert_eq!(fs::read_to_string(&helper).unwrap(), script);
+
+        // But not one that was cut short.
+        for cut in ["", &script[..30]] {
+            fs::write(&helper, cut).unwrap();
+            i.here.hand_over(&i.data, &args).unwrap().wait().unwrap();
+            assert_eq!(fs::read_to_string(&helper).unwrap(), another);
+        }
+    }
+
+    /// The updater from where it has `lock`, with nothing to install.
+    fn goes_on(i: &Install, waited: bool, runs: bool) -> (Next, String) {
+        let said = std::cell::RefCell::new(String::new());
+        let log = |text: &str| said.borrow_mut().push_str(text);
+        let next = i.here.not_now(waited, || runs, &log);
+        let next = next.unwrap_or_else(|| update(i, &|| panic!("started")).0);
+        (next, said.into_inner())
+    }
+
+    #[test]
+    fn an_update_on_trial_is_settled_before_any_app_opens() {
+        let i = Install::app("early");
+        assert_eq!(goes_on(&i, true, true).0, Next::Show);
+        let (next, said) = goes_on(&i, false, true);
+        assert_eq!(next, Next::Open);
+        assert_eq!(said, "an update waits: Bunshn still runs");
+
+        // After another updater, and beside a Bunshn that goes on.
+        for (waited, runs) in [(true, false), (true, true), (false, true)] {
+            i.keep(&i.package).unwrap();
+            let lock = fs::File::create(i.data.join(bunshn_protocol::SERVER_LOCK)).unwrap();
+            // Its undo fails: the new version is there, with its data.
+            let (next, _) = update(&i, &|| {
+                lock.lock()?;
+                fs::write(i.data.join("bunshn.db"), "new db")?;
+                ends_well()
+            });
+            assert!(matches!(next, Next::Broken(_)), "{next:?}");
+            let (next, _) = goes_on(&i, waited, runs);
+            let Next::Broken(why) = next else {
+                panic!("{next:?}")
+            };
+            assert!(why.contains("a server still runs"), "{why}");
+            assert!(i.here.on_trial());
+            // Nothing runs any more.
+            lock.unlock().unwrap();
+            assert_eq!(goes_on(&i, waited, runs).0, Next::Open);
+            i.is_as_before();
+        }
+    }
+
+    #[test]
+    fn an_app_that_was_replaced_meanwhile_stays() {
+        let i = Install::app("meanwhile");
+        i.keep(&i.package).unwrap();
+        let said = std::cell::RefCell::new(String::new());
+        let programs = Programs {
+            seal: &|_| panic!("unpacked it"),
+            probe: &|p, from| {
+                assert_eq!(p, i.here.dir().join(DESKTOP));
+                anyhow::bail!("not {from}")
+            },
+            start: &|_| panic!("started it"),
+            trial: Duration::ZERO,
+        };
+        let log = |text: &str| said.borrow_mut().push_str(text);
+        let (from, keys) = (Version::parse("0.5.0").unwrap(), i.key.public());
+        let next = i.here.update_app(&i.data, &keys, from, &programs, &log);
+        assert_eq!(next, Next::Open);
+        assert!(said.borrow().contains("not 0.5.0 any more"), "{said:?}");
+        i.is_as_before();
+        assert_eq!((i.here.stuck(), i.here.bad()), (None, None));
+    }
+
+    #[test]
+    fn a_mark_is_found_wherever_it_is() {
+        let i = Install::app("mark");
+        let app = i.here.app.clone().unwrap();
+        assert!(!marked(&app) && !marked(&app.join("nothing")));
+        let deep = programs(&app).join("licences/marked");
+        fs::write(&deep, "").unwrap();
+        if cfg!(target_os = "macos") {
+            let mut cmd = Command::new("/usr/bin/xattr");
+            cmd.args(["-w", "com.apple.quarantine", "0081;0;x;"]);
+            assert!(cmd.arg(&deep).status().unwrap().success());
+        }
+        assert!(marked(&app) && marked(&deep));
+    }
+
+    #[test]
+    fn an_alert_shows_the_text_and_does_not_run_it() {
+        let text = "\" & (do shell script \"id\")";
+        let args = alert_args(text);
+        assert_eq!(args.iter().filter(|a| a.contains(text)).count(), 1);
+        assert_eq!(args.last(), Some(&text));
     }
 
     #[test]

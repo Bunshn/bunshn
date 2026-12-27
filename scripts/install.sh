@@ -37,8 +37,10 @@ newer() {
 # The version a program says it is. Not our input: that is this script.
 said() { "$1" --version </dev/null 2>/dev/null | awk '{ v = $NF } END { print v }'; }
 
-# Whether a program from the install folder runs.
+# Whether a program from the install folder runs, or on macOS the updater, which runs outside the app
+# while it replaces that.
 running() {
+    if [ "$system" = macos ] && ps -axwwo comm= | grep -qF -e "$data-app/"; then return 0; fi
     [ -d "$app" ] || return 1
     real=$(cd "$app" && pwd -P)
     if [ "$system" = macos ]; then

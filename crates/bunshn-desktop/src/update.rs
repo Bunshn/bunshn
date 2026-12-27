@@ -105,8 +105,7 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
         true
     };
     if here.is_app() {
-        // Its updater has just opened this one: not again.
-        if given(TRIED) || !for_updater(&here, data) {
+        if !for_updater(&here, data, given(TRIED)) {
             return false;
         }
         return match hand_over(&here, data) {
@@ -172,8 +171,12 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
     }
 }
 
-/// macOS: whether the updater has something to do before a window opens.
-fn for_updater(here: &Folder, data: &Path) -> bool {
+/// macOS: whether the updater has something to do before a window opens. If it has just opened this
+/// one (`tried`), only an update on trial, which no window may open on.
+fn for_updater(here: &Folder, data: &Path, tried: bool) -> bool {
+    if tried {
+        return here.on_trial();
+    }
     // At it now, or cut off.
     let Some(_lock) = here.lock("lock") else {
         return true;
@@ -193,8 +196,7 @@ fn for_updater(here: &Folder, data: &Path) -> bool {
         here.discard();
         return false;
     }
-    // What macOS did not allow it will not allow now. The user can try again.
-    here.stuck().is_none()
+    here.blocked().is_none()
 }
 
 /// There is no window yet.
@@ -213,7 +215,11 @@ fn tell(text: &str) {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Err(e) = bunshn_update::alert(text) {
+        eprintln!("{text}\n{e:#}");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     eprintln!("{text}");
 }
 
@@ -272,10 +278,25 @@ fn name_in_apps(product: &str, dir: &Path, version: &str) -> bool {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_window_opens_on_an_update_that_is_on_trial() {
+        let dir = std::env::temp_dir().join(format!("bunshn-tried-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (here, data) = (Folder::at_dir(dir.clone()), dir.join("data"));
+        fs::create_dir_all(here.at("")).unwrap();
+        fs::create_dir(&data).unwrap();
+        let asks = |tried| for_updater(&here, &data, tried);
+        assert!(!asks(true) && !asks(false));
+        fs::write(here.at("swap"), "").unwrap();
+        assert!(asks(true) && asks(false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn settings_apps_shows_the_new_version_of_this_install_only() {
         let product = format!("BunshnTest-{}", std::process::id());

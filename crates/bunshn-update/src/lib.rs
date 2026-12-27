@@ -25,7 +25,7 @@ use ring::{digest, signature};
 
 mod app;
 mod system;
-pub use app::{Hold, updater};
+pub use app::{Hold, alert, updater};
 pub use system::system_program;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -426,6 +426,16 @@ fn sync(file: &Path) -> io::Result<()> {
     fs::File::options().write(true).open(file)?.sync_all()
 }
 
+/// A lock that ends with this. The end of the file alone may come later: a program that another
+/// thread is just starting has it too, for a moment.
+pub struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Folder {
     pub fn here() -> Option<Self> {
         Self::of(DESKTOP, SERVER)
@@ -515,9 +525,9 @@ impl Folder {
         (!own).then_some(Hold::Cannot)
     }
 
-    pub fn lock(&self, name: &str) -> Option<fs::File> {
+    pub fn lock(&self, name: &str) -> Option<Lock> {
         let file = fs::File::create(self.at(name)).ok()?;
-        file.try_lock().is_ok().then_some(file)
+        file.try_lock().is_ok().then(|| Lock(file))
     }
 
     /// Download `v` and check it.
@@ -561,6 +571,8 @@ impl Folder {
         fs::write(self.at("ready.part"), list)?;
         fs::rename(self.at("ready.part"), self.at("ready"))?;
         let _ = fs::remove_file(self.at("bad"));
+        // That was about the download before this one.
+        self.forget_stuck();
         Ok(())
     }
 
@@ -612,6 +624,17 @@ impl Folder {
         Some((Version::parse(v)?, why.to_owned()))
     }
 
+    /// macOS: why the next start does not install the download. What macOS did not allow it will
+    /// not allow by itself, so only the user has it tried again.
+    pub fn blocked(&self) -> Option<(Version, String)> {
+        self.blocked_with(KEYS, current()?)
+    }
+
+    fn blocked_with(&self, keys: &str, current: Version) -> Option<(Version, String)> {
+        let (ready, _) = self.ready_with(keys, current)?;
+        self.stuck().filter(|(v, _)| self.is_app() && *v == ready)
+    }
+
     pub fn forget_stuck(&self) {
         let _ = fs::remove_file(self.at("stuck"));
     }
@@ -653,9 +676,16 @@ impl Folder {
             Some(_) => self.swapped_app(),
             None => self.at("new").join(package_folder(to)),
         };
-        let sound = check_file(&self.at("package"), &asset).and_then(|()| {
+        let whole = check_file(&self.at("package"), &asset).and_then(|()| {
             fresh_dir(&self.at("new"))?;
-            unpack(&self.at("package"), &self.at("new"))?;
+            unpack(&self.at("package"), &self.at("new"))
+        });
+        // Before anything in it runs. The version is good, so this is not `bad`.
+        if whole.is_ok() && self.app.is_some() && app::marked(&unpacked) {
+            let _ = fs::remove_dir_all(self.at("new"));
+            bail!("macOS would ask about it, so it has to be installed by hand");
+        }
+        let sound = whole.and_then(|()| {
             if self.app.is_some() {
                 // Before anything in it runs.
                 (programs.seal)(&unpacked)?;
@@ -680,10 +710,6 @@ impl Folder {
         }
         let mut apps = String::new();
         if let Some(app) = &self.app {
-            ensure!(
-                !app::marked(&unpacked),
-                "macOS would ask about it, so it has to be installed by hand"
-            );
             let (old, new) = (app::id(app)?, app::id(&unpacked)?);
             apps = format!("{old} {new}\n");
         }
@@ -793,6 +819,9 @@ impl Folder {
     fn undo(&self, data: &Path) -> Result<()> {
         // Never under a server: it would go on with a database that is half another one.
         ensure!(wait_for_server_end(data), "a server still runs");
+        if let Some(app) = &self.app {
+            ensure!(app::none_left(app), "Bunshn still runs");
+        }
         // Which app is where, its number tells. If the note does not, the app stays that is there:
         // the data of before is good for both.
         if let Some(app) = &self.app
@@ -1085,8 +1114,11 @@ pub fn server_holds(data_dir: &Path) -> bool {
     else {
         return true;
     };
-    // Dropping the file releases the lock at once.
-    !matches!(file.try_lock(), Ok(()))
+    let free = file.try_lock().is_ok();
+    if free {
+        drop(Lock(file));
+    }
+    !free
 }
 
 #[cfg(test)]
@@ -1327,17 +1359,8 @@ mod tests {
             };
             let new = root.join("new").join(&folder);
             write(&if app { app::programs(&new) } else { new }, "new");
-            let file = root.join(package_name(to));
-            let packed = Command::new(system_program("tar").unwrap())
-                .args(["-a", "-cf"])
-                .arg(&file)
-                .arg("-C")
-                .arg(root.join("new"))
-                .arg(folder)
-                .status();
-            assert!(packed.unwrap().success());
+            let package = Self::pack(&root, &folder);
             assert!(here.own());
-            let package = fs::read(file).unwrap();
             let key = Key::new();
             Self {
                 root,
@@ -1346,6 +1369,20 @@ mod tests {
                 key,
                 package,
             }
+        }
+
+        /// The download, of what is in `new`.
+        fn pack(root: &Path, folder: &str) -> Vec<u8> {
+            let file = root.join(package_name(v("0.6.0")));
+            let packed = Command::new(system_program("tar").unwrap())
+                .args(["-a", "-cf"])
+                .arg(&file)
+                .arg("-C")
+                .arg(root.join("new"))
+                .arg(folder)
+                .status();
+            assert!(packed.unwrap().success());
+            fs::read(file).unwrap()
         }
 
         /// Hand over `bytes` as the download.
@@ -1594,7 +1631,7 @@ mod tests {
             lock.lock().unwrap();
             let end = i.swap(&|_| panic!("started beside a server"));
             assert!(end.is_err() && !i.here.at("swap").exists());
-            drop(lock);
+            lock.unlock().unwrap();
             i.is_as_before();
 
             let held = std::cell::RefCell::new(None);
@@ -1693,9 +1730,41 @@ mod tests {
             assert!(why.starts_with("a copy of the data"), "{why}");
             // Nothing changed, and the next start tries again.
             assert!(i.ready() && i.here.bad().is_none() && !i.here.on_trial());
-            i.here.forget_stuck();
+            // On macOS only when the user says so.
+            let blocked = || i.here.blocked_with(&i.key.public(), v("0.5.0"));
+            assert_eq!(blocked(), i.here.is_app().then_some((to, why)));
+            // That was another version than the one that is ready.
+            fs::write(i.here.at("stuck"), "0.5.9\nno room").unwrap();
+            assert_eq!(blocked(), None);
+            // A new download starts anew.
+            i.keep(&i.package).unwrap();
             assert_eq!(i.here.stuck(), None);
         }
+    }
+
+    /// Elsewhere than on macOS a file with that name stands for a marked one.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn nothing_of_a_marked_app_runs() {
+        let mut i = Install::app("marked");
+        let new = i.root.join("new").join(app::BUNDLE);
+        fs::write(app::programs(&new).join("licences/marked"), "").unwrap();
+        i.package = Install::pack(&i.root, app::BUNDLE);
+        i.keep(&i.package).unwrap();
+        let programs = Programs {
+            seal: &|_| panic!("looked at it"),
+            probe: &|_, _| panic!("ran it"),
+            start: &|_| panic!("started it"),
+            trial: Duration::ZERO,
+        };
+        let keys = i.key.public();
+        let done = i.here.install(&i.data, &keys, v("0.5.0"), &programs);
+        assert!(done.is_err());
+        // By hand it may work: it is told, and not called bad.
+        let (to, why) = i.here.blocked_with(&keys, v("0.5.0")).unwrap();
+        assert!(to == v("0.6.0") && why.contains("by hand"), "{why}");
+        assert!(i.here.bad().is_none() && !i.here.at("new").exists());
+        i.is_as_before();
     }
 
     /// An app whose update went off after the copy of the data: before the two apps changed places,
