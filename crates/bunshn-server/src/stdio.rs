@@ -17,7 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Config, Server};
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a server that runs may take to answer: less than the desktop waits for its welcome,
+/// so that it can still say why there is none.
+const ANSWER: Duration = Duration::from_secs(15);
 
 /// stdin, read by a thread of its own. With tokio's own stdin the process would stay until the
 /// client says something, and a waiting client would never learn that the server is gone.
@@ -133,7 +135,7 @@ pub async fn run(config: Config) -> Result<()> {
 /// `ClientMsg::Update` over SSH: the running server answers. Without one, nothing here can
 /// update, and no server is started for the question.
 async fn update(config: &Config, stdout: &mut tokio::io::Stdout, ask: UpdateAsk) -> Result<()> {
-    let state = match dial(&config.data_dir).await {
+    let state = match dial(&config.data_dir).await? {
         Some((mut tx, mut rx)) => {
             let token = bunshn_client::load_pairing(&config.data_dir)?.token;
             match bunshn_client::ask_update(&mut tx, &mut rx, &token, ask).await {
@@ -170,7 +172,7 @@ async fn refuse(stdout: &mut tokio::io::Stdout, why: String) -> Result<()> {
 
 /// A stream to the running local server, or to one started here.
 async fn upstream(config: &Config) -> Result<(ClientTx, ClientRx, Option<Server>)> {
-    if let Some((tx, rx)) = dial(&config.data_dir).await {
+    if let Some((tx, rx)) = dial(&config.data_dir).await? {
         return Ok((tx, rx, None));
     }
     eprintln!("bunshn-server --stdio: no server running; starting one for this session");
@@ -180,15 +182,31 @@ async fn upstream(config: &Config) -> Result<(ClientTx, ClientRx, Option<Server>
     })
     .await?;
     let (tx, rx) = dial(&config.data_dir)
-        .await
-        .context("could not reach the server started for this session")?;
+        .await?
+        .context("the server started for this session has ended")?;
     Ok((tx, rx, Some(server)))
 }
 
-async fn dial(data_dir: &Path) -> Option<(ClientTx, ClientRx)> {
-    let pairing = bunshn_client::load_pairing(data_dir).ok()?;
-    tokio::time::timeout(DIAL_TIMEOUT, bunshn_client::open_quic(&pairing))
-        .await
-        .ok()?
-        .ok()
+/// A stream to the server that runs on `data_dir`, or `None` without one. Its lock says which: on
+/// a busy computer a server can be slow to answer, or still be starting, and a second one could
+/// not run beside it.
+async fn dial(data_dir: &Path) -> Result<Option<(ClientTx, ClientRx)>> {
+    if !data_dir.is_dir() || !bunshn_update::server_holds(data_dir) {
+        return Ok(None);
+    }
+    let answer = async {
+        loop {
+            // Read again each time: a server that is starting has yet to write it.
+            if let Ok(pairing) = bunshn_client::load_pairing(data_dir)
+                && let Ok(stream) = bunshn_client::open_quic(&pairing).await
+            {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let stream = tokio::time::timeout(ANSWER, answer).await;
+    Ok(Some(stream.context(
+        "the Bunshn server on that computer is running but does not answer",
+    )?))
 }
