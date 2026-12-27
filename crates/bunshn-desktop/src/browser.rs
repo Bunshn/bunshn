@@ -340,24 +340,20 @@ fn draw(browser: &Path, html: &str, width: f32, time: Duration) -> Result<Snapsh
     Browser::start(browser, time)?.picture(html, width)
 }
 
-/// Runs after `NO_WEBRTC` and takes every page inside the page (`srcdoc`) out before its scripts
-/// run: it would have WebRTC again, and neither Chrome nor Firefox obeys the CSP's
-/// `webrtc 'block'`. Frames cannot load anything else. A frame in a shadow root would be out of
-/// its sight, so there are none: `page` renames the attribute that declares one, and what makes
-/// one from a script is gone. It keeps the functions it needs, for the page may replace them.
+/// Runs after `NO_WEBRTC` and takes every frame out of the page before scripts run in it: one with
+/// a page of its own (`srcdoc`) would have WebRTC again, and neither Chrome nor Firefox obeys the
+/// CSP's `webrtc 'block'`. Other frames could not load anything. A frame in a shadow root would be
+/// out of its sight, so there are none: `page` renames the attribute that declares one, and what
+/// makes one from a script is gone. It keeps the function it needs, for the page may replace it.
 const NO_INNER: &str = r"(() => {
   for (const [of, names] of [[Element, ['attachShadow', 'setHTMLUnsafe']],
     [ShadowRoot, ['setHTMLUnsafe']], [Document, ['write', 'writeln']]])
     for (const name of names) delete of.prototype[name];
   delete Document.parseHTMLUnsafe;
-  const free = Function.prototype.bind.bind(Function.prototype.call);
-  const inner = free(Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc').get);
-  const remove = free(Element.prototype.remove);
+  const remove = Function.prototype.call.bind(Element.prototype.remove);
   const frames = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'iframe');
-  new MutationObserver(() => {
-    for (let i = 0, f; (f = frames[i]);) if (inner(f)) remove(f); else i++;
-  }).observe(document,
-    { childList: true, subtree: true, attributes: true, attributeFilter: ['srcdoc'] });
+  new MutationObserver(() => { while (frames[0]) remove(frames[0]); })
+    .observe(document, { childList: true, subtree: true });
 })()";
 
 /// The page for "Open in browser". Scripts run, in a frame that has nothing of the browser's: no
@@ -663,6 +659,10 @@ mod tests {
              try {{ call(frame().contentWindow) }} catch {{}}
              const inner = '<script>(' + call + ')(window)<' + '/script>';
              frame().srcdoc = inner;
+             const bare = frame();
+             bare.srcdoc = inner;
+             bare.src = 'javascript:void 0';
+             bare.removeAttribute('srcdoc');
              const own = JSON.stringify('javascript:' + JSON.stringify(inner))
                  .replaceAll('</', '<\\\\/');
              const deep = document.createElement('iframe');
