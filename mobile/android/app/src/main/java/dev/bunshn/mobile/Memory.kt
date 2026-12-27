@@ -236,6 +236,8 @@ private fun NotePage(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var leaving by remember { mutableStateOf(false) }
+    // The earlier version that is open: it is read before it can be brought back.
+    var opened by rememberSaveable { mutableStateOf<Long?>(null) }
     val changed = title != from.title || text != from.text
     LaunchedEffect(draft) {
         if (!changed) {
@@ -304,14 +306,20 @@ private fun NotePage(
             its?.usedAt?.let { Fact("Last used") { Text(day(it)) } }
             if (its != null && its.older.isNotEmpty()) {
                 Text("Earlier", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Medium)
-                for (o in its.older) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(o.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                for (o in its.older) {
+                    val version = o.version.toLong()
+                    val open = opened == version
+                    Column(Modifier.fillMaxWidth().clickable { opened = if (open) null else version }.padding(vertical = 6.dp)) {
+                        Text(o.title, maxLines = if (open) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
                         Small("${o.by}, ${day(o.at)}")
                     }
-                    if (its.card == null && !its.deleted) TextButton(
-                        { act(false) { app.core.restoreNote(its.id, o.version) } }, enabled = online && !busy && !changed,
-                    ) { Text("Restore") }
+                    if (open) {
+                        SelectionContainer { Text(o.text) }
+                        if (o.files.isNotEmpty()) Small("Files: ${o.files.joinToString()}")
+                        if (its.card == null && !its.deleted) Secondary("Restore", online && !busy && !changed) {
+                            act(false) { app.core.restoreNote(its.id, o.version) }
+                        }
+                    }
                 }
             }
             ErrorNote(error)

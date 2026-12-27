@@ -212,6 +212,10 @@ impl Fake {
                        "content": [{"type": "text", "text": "wrote a.txt"}]}),
             );
         }
+        // By a session that nobody was told of.
+        if text.contains("[stray]") {
+            self.tool("ses_stray", "call_stray");
+        }
         say("hi");
         self.emit(
             "session.step.ended",
@@ -220,6 +224,9 @@ impl Fake {
                               "cache": {"read": 19000, "write": 48}}}),
         );
         self.emit("session.execution.succeeded", json!({"sessionID": s}));
+        if text.contains("[goes on]") {
+            self.tool(s, "call_after");
+        }
     }
 }
 

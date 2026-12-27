@@ -104,6 +104,9 @@ pub struct OlderNote {
     /// For `Core::restore_note`.
     pub version: u64,
     pub title: String,
+    /// To read before it is brought back, as are the files.
+    pub text: String,
+    pub files: Vec<String>,
     pub by: String,
     pub at: i64,
 }
@@ -178,6 +181,8 @@ impl State {
         let older = n.older.iter().map(|o| OlderNote {
             version: o.version,
             title: o.title.clone(),
+            text: o.text.clone(),
+            files: o.files.clone(),
             by: match &o.by {
                 None => "You",
                 Some(id) => self.thread(id).map_or("An agent", |t| t.provider.agent()),
@@ -413,8 +418,8 @@ mod tests {
             older: vec![NoteVersion {
                 version: 1,
                 title: "Old".into(),
-                text: String::new(),
-                files: Vec::new(),
+                text: "Old text".into(),
+                files: vec!["old.rs".into()],
                 by: Some(tid("gone")),
                 at: 1,
             }],
@@ -429,7 +434,9 @@ mod tests {
         );
         assert_eq!((&*info.yes, &*info.no), ("Keep", "Discard"));
         assert_eq!(info.thread_id.as_deref(), Some("t"));
-        assert_eq!(info.older[0].by, "An agent");
+        let old = &info.older[0];
+        assert_eq!((&*old.by, &*old.text), ("An agent", "Old text"));
+        assert_eq!(old.files, ["old.rs"]);
         n.waits = Some(card(5, NoteAct::Deleted, CardState::Waiting));
         let info = s.note_info(&n);
         assert_eq!((&*info.yes, &*info.no), ("Delete", "Leave it"));

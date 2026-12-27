@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -1918,12 +1919,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             Ok(automation_json(&a, &scope.me.id))
         }
         "list_automations" => {
-            let all = lock(&core.store).automations().map_err(|e| e.message)?;
-            let list: Vec<Value> = all
-                .iter()
-                .filter(|a| scope.manages(a))
-                .map(|a| automation_json(a, &scope.me.id))
-                .collect();
+            let st = lock(&core.store);
+            let mut all = st.automations().map_err(|e| e.message)?;
+            all.retain(|a| scope.manages(a));
+            // What an agent has from the web can be in the prompt that it wrote.
+            let me = &scope.me.id;
+            let by: HashSet<_> = all.iter().filter_map(|a| a.created_by.as_ref()).collect();
+            for by in by.into_iter().filter(|by| *by != me) {
+                st.pass_web(by, me).map_err(|e| e.message)?;
+            }
+            let list: Vec<Value> = all.iter().map(|a| automation_json(a, me)).collect();
             Ok(json!({"automations": list}))
         }
         "delete_automation" => {

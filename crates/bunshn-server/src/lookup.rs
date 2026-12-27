@@ -109,7 +109,7 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
 /// the tool `read` of a server `todo` is `todo_read` in OpenCode, whose own is `todoread`.
 #[rustfmt::skip]
 const LOCAL: &[&str] = &[
-    // Claude Code.
+    // Claude Code. `Monitor` can also listen to an address: see `listens_out`.
     "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS",
     "LSP", "Bash", "PowerShell", "BashOutput", "KillShell", "KillBash", "Monitor", "Agent", "Task",
     "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "SendMessage",
@@ -153,6 +153,12 @@ fn reaches_out(input_json: &str) -> bool {
     }
 }
 
+/// Whether Claude's `Monitor` with this input listens to a WebSocket, not to a command.
+fn listens_out(input_json: &str) -> bool {
+    // Cut at its end, it does not say.
+    serde_json::from_str::<Value>(input_json).map_or(true, |v| !v["ws"].is_null())
+}
+
 impl Store {
     /// Text from the web can be in the thread from now on, whatever becomes of where it came from.
     pub(crate) fn mark_web(&self, thread: &ThreadId) -> Result<(), ProtoError> {
@@ -190,7 +196,7 @@ impl Store {
         }
         // The answer of a look-up says it at its start, which is what is kept.
         let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%',
-                       iif(name = 'execute', input_json, NULL)
+                       iif(name IN ('execute', 'Monitor'), input_json, NULL)
                    FROM tool_calls WHERE thread_id = ?1";
         let read = || -> rusqlite::Result<bool> {
             let mut stmt = self.db().prepare_cached(sql)?;
@@ -199,8 +205,12 @@ impl Store {
                 let name: String = r.get(0)?;
                 let told = r.get::<_, Option<bool>>(1)?.unwrap_or_default();
                 let own = bunshn_client::words::own_tool(&name).is_some();
-                let code: Option<String> = r.get(2)?;
-                if is_web(&name) || (told && own) || code.is_some_and(|c| reaches_out(&c)) {
+                let input: Option<String> = r.get(2)?;
+                let out = input.is_some_and(|i| match name.as_str() {
+                    "Monitor" => listens_out(&i),
+                    _ => reaches_out(&i),
+                });
+                if is_web(&name) || (told && own) || out {
                     return Ok(true);
                 }
             }
@@ -975,6 +985,44 @@ mod tests {
             (r#"{"code":"await tools.bunshn.show({}); aaa"#, true),
         ] {
             assert_eq!(reaches_out(input), outside, "{input}");
+        }
+    }
+
+    /// Claude's `Monitor` waits for a command, or brings what a WebSocket says into the chat.
+    #[test]
+    fn a_monitor_of_an_address_counts_as_the_web() {
+        let r = Rig::new("t");
+        for (n, (input, web)) in [
+            (
+                r#"{"command":"tail -f build.log","description":"ws"}"#,
+                false,
+            ),
+            (r#"{"ws":{"url":"wss://example.com/feed"}}"#, true),
+            (r#"{"description":"aaa"#, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let new = Request::CreateThread {
+                project_id: r.me.project_id.clone(),
+                title: format!("Monitor {n}"),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            };
+            let Response::Thread(Thread { id: t, .. }) = lock(&r.store).handle(new).unwrap() else {
+                panic!("thread")
+            };
+            let call = Event::ToolCallStarted {
+                thread_id: t.clone(),
+                call_id: "c".into(),
+                name: "Monitor".into(),
+                input_summary: String::new(),
+                input_json: input.into(),
+            };
+            let mut st = lock(&r.store);
+            st.emit(&t, None, vec![call]).unwrap();
+            assert_eq!(st.called_web(&t), web, "{input}");
         }
     }
 

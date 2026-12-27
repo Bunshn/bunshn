@@ -7647,6 +7647,39 @@ async fn opencode_http_turns_and_approvals() {
     server.shutdown().await;
 }
 
+/// Tools that OpenCode uses in a session Bunshn does not know, or after the turn, are not in the
+/// log: they count as the web.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_tools_that_are_not_shown_count_as_the_web() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    for prompt in ["[stray]", "[goes on]"] {
+        rig.thread = rig.new_thread("t").await;
+        switch(&mut rig, Provider::OpenCode).await;
+        rig.turn("hello").await;
+        assert!(!web(&rig.thread), "{prompt}");
+        rig.prompt(prompt).await;
+        rig.wait_idle_after_turn().await;
+        let marked = async {
+            while !web(&rig.thread) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let marked = tokio::time::timeout(Duration::from_secs(10), marked).await;
+        assert!(marked.is_ok(), "{prompt}");
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opencode_http_agents_subagents_and_interrupt() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -16693,6 +16726,24 @@ async fn web_text_does_not_pass_unmarked() {
     assert!(no.contains("from the web"), "{no}");
     let brief = json!({"project": rig.project.id.0, "effort": "low"});
     its.tool("update_project", brief).await.unwrap();
+
+    // The prompt of an automation, as a clean thread lists it: a clean one's, then a marked one's.
+    let clean = spawn(&mut rig, &top, "[text]").await;
+    let reader = spawn(&mut rig, &top, "[text]").await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: reader.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    })
+    .await;
+    let mut reads = Mcp::start(&data, &mcp_token(&data, &reader));
+    for (by, marked) in [(&clean, false), (&child, true)] {
+        let mut its = Mcp::start(&data, &mcp_token(&data, by));
+        let nightly = json!({"name": "Nightly", "prompt": "check", "daily_at": "03:00"});
+        its.tool("create_automation", nightly).await.unwrap();
+        let all = reads.tool("list_automations", json!({})).await.unwrap();
+        let count = all["automations"].as_array().unwrap().len();
+        assert_eq!((count, web(&reader)), (1 + usize::from(marked), marked));
+    }
 }
 
 /// Nothing while the user has it off. Then an agent saves a note through the real shim, the chat

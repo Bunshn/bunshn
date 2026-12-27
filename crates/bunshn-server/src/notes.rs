@@ -156,11 +156,17 @@ impl Kept {
         self.counts.values().sum()
     }
 
-    /// This computer changes it, at `now`: the user, or the agent of the thread `by`.
-    fn change(&mut self, me: &str, by: Option<By>, now: i64) {
+    /// This computer changes it, at `now`. Who wrote it stays: deleting it and bringing it back
+    /// writes nothing.
+    fn touch(&mut self, me: &str, now: i64) {
         *self.counts.entry(me.to_owned()).or_default() += 1;
-        (self.by, self.harness) = by.map_or((None, None), |(t, h)| (Some(t), h));
         self.changed_at = now;
+    }
+
+    /// As [`Self::touch`], with words of the user, or of the agent of the thread `by`.
+    fn change(&mut self, me: &str, by: Option<By>, now: i64) {
+        self.touch(me, now);
+        (self.by, self.harness) = by.map_or((None, None), |(t, h)| (Some(t), h));
     }
 
     fn put(&self, tx: &Transaction<'_>) -> Result<(), ProtoError> {
@@ -1046,7 +1052,7 @@ impl Store {
                 set_card(tx, events, card, CardState::Declined)?;
             }
             n.state = NoteState::Deleted;
-            n.change(&me, None, now_ms());
+            n.touch(&me, now_ms());
             n.put(tx)
         })?;
         Ok(Response::Ok)
@@ -1122,7 +1128,7 @@ impl Store {
                 match c.act {
                     NoteAct::Added => {
                         n.state = NoteState::Deleted;
-                        n.change(&me, None, now_ms());
+                        n.touch(&me, now_ms());
                         n.put(tx)?;
                     }
                     NoteAct::Changed => {
@@ -1137,7 +1143,7 @@ impl Store {
             if !keep {
                 if c.act == NoteAct::Added {
                     n.state = NoteState::Deleted;
-                    n.change(&me, None, now_ms());
+                    n.touch(&me, now_ms());
                 }
                 n.put(tx)?;
                 return set_card(tx, events, card, CardState::Declined);
@@ -1155,7 +1161,10 @@ impl Store {
                 NoteAct::Deleted => NoteState::Deleted,
                 _ => NoteState::Active,
             };
-            n.change(&me, Some((thread, harness)), now_ms());
+            match c.act {
+                NoteAct::Deleted => n.touch(&me, now_ms()),
+                _ => n.change(&me, Some((thread, harness)), now_ms()),
+            }
             n.put(tx)?;
             set_version(tx, card, n.version())?;
             set_card(tx, events, card, CardState::Applied)
@@ -1364,7 +1373,7 @@ impl Store {
             }
             past(tx, events, id)?;
             n.state = NoteState::Deleted;
-            n.change(&server, Some(by(t)), now_ms());
+            n.touch(&server, now_ms());
             let version = n.version();
             if own {
                 // Nobody had it yet.
@@ -1516,7 +1525,7 @@ fn set_version(tx: &Transaction<'_>, card: i64, version: u64) -> Result<(), Prot
         .map_err(internal)
 }
 
-/// The user takes `n` back to `old`, or only brings it back.
+/// The user takes `n` back to `old`, or only brings it back. It stays the work of who wrote it.
 fn take_back(
     tx: &Transaction<'_>,
     n: &mut Kept,
@@ -1530,9 +1539,16 @@ fn take_back(
             text: old.text,
             files: old.files,
         });
+        if n.by != old.by {
+            // Its harness, for as long as the thread is there.
+            let sql = "SELECT provider FROM threads WHERE id = ?1";
+            let of = |t: &ThreadId| tx.query_row(sql, [&t.0], |r| r.get(0)).optional();
+            let harness = old.by.as_ref().map(of).transpose().map_err(internal)?;
+            (n.by, n.harness) = (old.by, harness.flatten().map(provider_from_i));
+        }
     }
     n.state = NoteState::Active;
-    n.change(me, None, now_ms());
+    n.touch(me, now_ms());
     n.put(tx)
 }
 
@@ -1980,6 +1996,44 @@ mod tests {
         st.delete_rows(&doomed).unwrap();
         drop(st);
         assert!(web(&top));
+    }
+
+    /// Bringing words back does not make them the user's.
+    #[test]
+    fn a_restored_note_is_still_its_authors() {
+        let r = Rig::new();
+        let id = r.save(&r.t, "Tests need Postgres").unwrap();
+        let reader = r.thread(&r.project);
+        let read = || {
+            let read = r.call(&reader, "read", json!({"note": id})).unwrap();
+            read.to_string()
+        };
+        let agents = format!("written by Codex in thread {}", r.t.0);
+        // Deleted by the user, or by an agent, and back.
+        r.ask(Request::DeleteNote { id });
+        r.ask(Request::RestoreNote { id, version: None });
+        assert!(read().contains(&agents), "{}", read());
+        let gone = json!({"note": id, "version": r.note(id).version});
+        r.call(&reader, "delete", gone).unwrap();
+        r.answer(&r.card(&reader), false);
+        assert!(read().contains(&agents), "{}", read());
+        // The agent's version, after one of the user, and the user's again.
+        let was = r.note(id).version;
+        r.ask(Request::SaveNote {
+            id: Some(id),
+            scope: NoteScope::Project(r.project.clone()),
+            title: "Mine".into(),
+            text: "edited".into(),
+            files: vec![],
+            base: was,
+        });
+        assert!(read().contains("written by the user"));
+        let mine = r.note(id).version;
+        for (version, by) in [(was, agents.as_str()), (mine, "written by the user")] {
+            let version = Some(version);
+            r.ask(Request::RestoreNote { id, version });
+            assert!(read().contains(by), "{}", read());
+        }
     }
 
     /// Grok may search the web on its servers and not say so.
