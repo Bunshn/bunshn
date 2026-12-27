@@ -5,6 +5,7 @@
 uniffi::setup_scaffolding!();
 
 mod around;
+mod ask;
 mod attach;
 mod automations;
 mod chat;
@@ -28,6 +29,7 @@ mod scan;
 mod search;
 mod setup;
 mod strip;
+mod today;
 mod unsent;
 mod update;
 mod usage;
@@ -408,6 +410,7 @@ struct Inner {
     until_online: Vec<smol::channel::Sender<()>>,
     kept: kept::Kept,
     search: search::Search,
+    day: today::Day,
 }
 
 impl Inner {
@@ -2631,6 +2634,7 @@ mod tests {
     mod pads;
     mod runs;
     mod search;
+    mod today;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {

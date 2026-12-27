@@ -304,6 +304,17 @@ impl Live {
     }
 }
 
+/// Whether a thread is one of those that work or wait for the user. A sub-thread that works belongs
+/// to the work of another.
+pub fn counts(t: &Thread) -> bool {
+    match t.status {
+        _ if t.origin == Some(ThreadOrigin::Side) => false,
+        ThreadStatus::NeedsYou => true,
+        ThreadStatus::Working => t.parent_id.is_none(),
+        ThreadStatus::Idle => false,
+    }
+}
+
 /// Which task the agent is at, of how many, and what it is; nothing once all are done.
 fn task(plan: &[PlanEntry]) -> Task {
     let done = plan.iter().filter(|e| e.status == PlanStatus::Completed);
@@ -363,12 +374,7 @@ impl Inner {
         let its: Vec<_> = its.collect();
         let mut seen = Vec::new();
         for (id, live, state) in its.iter().copied() {
-            let busy = state.threads.iter().filter(|t| match t.status {
-                _ if t.origin == Some(ThreadOrigin::Side) => false,
-                ThreadStatus::NeedsYou => true,
-                ThreadStatus::Working => t.parent_id.is_none(),
-                ThreadStatus::Idle => false,
-            });
+            let busy = state.threads.iter().filter(|t| counts(t));
             seen.extend(busy.map(|t| (id, live, state, t)));
         }
         let waits = |t: &Thread| t.status == ThreadStatus::NeedsYou;

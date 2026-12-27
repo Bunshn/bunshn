@@ -38,7 +38,7 @@ fn found(threads: Vec<ThreadHits>) -> Response {
     })
 }
 
-type Asks = smol::channel::Receiver<(u64, Request)>;
+pub type Asks = smol::channel::Receiver<(u64, Request)>;
 
 /// The next search that a computer is asked for.
 fn search_of(requests: &Asks) -> (u64, String) {
@@ -50,7 +50,7 @@ fn search_of(requests: &Asks) -> (u64, String) {
 }
 
 /// A connection to the computer beside the one in use.
-fn beside(phone: &Phone, computer: &str, msg: NetMsg) -> Asks {
+pub fn beside(phone: &Phone, computer: &str, msg: NetMsg) -> Asks {
     let (net, requests, _) = Net::queue();
     let watch = Watch::new(net, 7);
     lock(&phone.core.inner)
@@ -60,12 +60,12 @@ fn beside(phone: &Phone, computer: &str, msg: NetMsg) -> Asks {
     requests
 }
 
-fn hear_beside(phone: &Phone, computer: &str, msg: NetMsg) {
+pub fn hear_beside(phone: &Phone, computer: &str, msg: NetMsg) {
     let core = &phone.core;
     watch::on_watch(&core.inner, &core.listener, &core.dir, 7, computer, msg);
 }
 
-fn listed(threads: Vec<Thread>) -> NetMsg {
+pub fn listed(threads: Vec<Thread>) -> NetMsg {
     let snapshot = Snapshot {
         projects: vec![project("p", "Site")],
         threads,

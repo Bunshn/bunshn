@@ -67,7 +67,9 @@ import uniffi.bunshn_mobile_core.Status
 
 /** Every thread in one list, as in the desktop's sidebar. */
 @Composable
-fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onAutomations: () -> Unit, onSettings: () -> Unit) {
+fun ThreadsScreen(
+    app: App, link: Link, version: Int, onSearch: () -> Unit, onAutomations: () -> Unit, onToday: () -> Unit, onSettings: () -> Unit,
+) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val grouped = app.prefs.group == "projects"
     // Ages go up without news from the computer.
@@ -98,6 +100,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onAu
     val others = remember(version) { app.core.othersNeed() }
     val update = remember(version) { app.core.updateNote() }
     var switching by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
     // Ask once the phone is paired: approvals arrive as notifications.
     val notify = rememberLauncherForActivityResult(RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -137,6 +140,10 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onAu
                     Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
                         IconButton(onSearch) { Icon(painterResource(R.drawable.search), "Search", tint = muted) }
+                        Box {
+                            IconButton({ menu = true }) { Icon(painterResource(R.drawable.ellipsis_vertical), "More", tint = muted) }
+                            if (menu) HoldMenu(true, { menu = false }) { item -> item(R.drawable.chart, "Today", onToday) }
+                        }
                         if (computers.size > 1) {
                             TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
                                 val name = computers.firstOrNull { it.current }?.name ?: ""

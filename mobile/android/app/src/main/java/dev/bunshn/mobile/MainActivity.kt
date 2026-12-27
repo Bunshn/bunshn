@@ -142,12 +142,14 @@ private fun Root(app: App) {
     var settings by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf(false) }
     var automations by rememberSaveable { mutableStateOf(false) }
+    var today by rememberSaveable { mutableStateOf(false) }
     // The list is where the user says what another app's files are for.
     LaunchedEffect(app.shared) {
         if (app.shared != null) {
             settings = false
             search = false
             automations = false
+            today = false
         }
     }
     // Back from a chat, the list is where it was.
@@ -173,8 +175,14 @@ private fun Root(app: App) {
             }
         }
         automations -> AutomationsScreen(app, link, version) { automations = false }
+        today -> screens.SaveableStateProvider("today") {
+            TodayScreen(app, version) {
+                today = false
+                screens.removeState("today")
+            }
+        }
         else -> screens.SaveableStateProvider("threads") {
-            ThreadsScreen(app, link, version, { search = true }, { automations = true }) { settings = true }
+            ThreadsScreen(app, link, version, { search = true }, { automations = true }, { today = true }) { settings = true }
         }
     }
     app.update.Dialogs()
