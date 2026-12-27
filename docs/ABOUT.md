@@ -5,7 +5,8 @@
 Bunshn draws inspiration from [T3 Code](https://github.com/pingdotgg/t3code),
 [Warp](https://www.warp.dev), Orca and other agent harnesses, including
 [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex),
-[OpenCode](https://github.com/sst/opencode) and Grok Build.
+[OpenCode](https://github.com/sst/opencode), Grok Build and
+[Antigravity](https://antigravity.google).
 
 Bunshn shares no code with these projects; it is a separate implementation in Rust. Product names
 are trademarks of their owners and are used only to credit them.

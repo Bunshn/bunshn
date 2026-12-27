@@ -27,6 +27,7 @@ fn config(data_dir: &Path) -> Config {
         opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
+        antigravity_bin: None,
         forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
@@ -41,7 +42,7 @@ fn config(data_dir: &Path) -> Config {
     }
 }
 
-/// Fake OpenCode (over ACP), Codex and Grok; `claude_bin` as given.
+/// Fake OpenCode (over ACP), Codex, Grok and Antigravity; `claude_bin` as given.
 fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
     Config {
         claude_bin,
@@ -49,6 +50,7 @@ fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
         opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        antigravity_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         ..config(data_dir)
     }
 }
@@ -1029,6 +1031,32 @@ async fn tool_call_turn() {
     assert_eq!(tl.tool_calls[0].output_excerpt.as_deref(), Some("hi"));
     let last_user = tl.messages.iter().rfind(|m| m.role == Role::User).unwrap();
     assert!(tl.tool_calls[0].after_message_id >= last_user.id);
+    server.shutdown().await;
+}
+
+/// A tool of a server named `bunshn__x` reads like one that Bunshn shares, but nobody else asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_asks_about_a_tool_that_only_looks_like_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let asked = |rig: &Rig| rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+    rig.prompt("[asks mcp__bunshn__list_threads]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(asked(&rig), 0);
+    rig.prompt("[asks mcp__bunshn__x__y]").await;
+    let req = rig
+        .wait_event(|e| {
+            matches!(
+                e,
+                Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+            )
+        })
+        .await;
+    assert_eq!(asked(&rig), 1, "{req:?}");
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_idle_after_turn().await;
     server.shutdown().await;
 }
 
@@ -2888,6 +2916,7 @@ async fn opencode_failures_complete_the_turn() {
         opencode_bin: Some(dir.join("no-such-opencode")),
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-antigravity")),
         ..config(&data)
     })
     .await
@@ -4055,6 +4084,454 @@ async fn real_codex_smoke() {
 #[ignore]
 async fn real_grok_smoke() {
     real_provider_smoke(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+// ---- Antigravity through the generic ACP adapter, against fake-acp (tests/fixtures/antigravity) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_turns_approvals_steer_and_mcp() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // Antigravity's ACP `mode` option lists permission modes, not agents.
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Agents")
+    };
+    assert!(agents.is_empty() && current.is_none());
+
+    // Live models come from the session's `model` config option.
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected Models")
+    };
+    assert!(models.iter().any(|m| m.id == "gemini-4-neon"));
+    assert_eq!(current.as_deref(), Some("gemini-4-hydrogen"));
+
+    // Text turn: synthesised message id, token usage and context window from `usage_update`.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (12940, 30));
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(11970), Some(1_048_576))
+    );
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, "PONG");
+    let log = rig.acp_log();
+    assert!(log.contains("args: acp --stdio"), "{log}");
+    assert!(log.contains(r#"set "model"="gemini-4-hydrogen""#), "{log}");
+
+    // Shell command approval (allowed once), with output from `rawOutput.output`.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
+            if tool_name == "run_command" && input_summary == "echo bunshn"),
+        "{req:?}"
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"allow""#));
+
+    // Denied command: `rawOutput` string reaches `ToolCallFinished`, and the reply queues next.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("skip it"))
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"deny""#));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ToolCallFinished { ok: false, output_excerpt, .. }
+            if output_excerpt.contains("user denied permission")
+    )));
+    rig.wait_reply_turn("skip it").await;
+
+    // Read-only Bunshn MCP tool (`mcp_bunshn_list_threads`) is auto-approved without prompting.
+    rig.prompt("[tool]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    // Mid-turn steering sends a concurrent `session/prompt` and finishes cleanly with its reply.
+    rig.prompt("[steer]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    let r = rig
+        .call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "include STEERED_OK".into(),
+            files: Vec::new(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.contains("steered: include STEERED_OK"))
+    );
+    assert!(rig.acp_log().contains("steer: include STEERED_OK"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_bypass_cancel_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gemini-4-hydrogen".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.call(Request::SetThreadEffort {
+        thread_id: rig.thread.clone(),
+        effort: Some(Effort::Low),
+    })
+    .await;
+
+    // Cancel a running command: `tool_call` already started it as `in_progress`.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = rig.acp_log();
+    assert!(
+        log.contains("args: acp --stdio --dangerously-skip-permissions"),
+        "{log}"
+    );
+    assert!(log.contains(r#"set "thought_level"="low""#), "{log}");
+    assert!(log.contains("session/cancel"), "{log}");
+
+    // `/compact` succeeds and emits the compacted note.
+    rig.prompt("/compact").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::MessageAppended { role: Role::System, text, .. } if text == bunshn_protocol::COMPACTED
+    )));
+
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server: session loads and replayed history is not recorded as new events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains("load ses_fake"));
+    assert_eq!(assistant_texts(&rig).len(), 1);
+    server.shutdown().await;
+}
+
+/// Default, AcceptEdits, Plan, Auto and Bypass modes: checks the ACP `mode` option set on the
+/// session, verifies `--dangerously-skip-permissions` appears only in Bypass and disappears on
+/// leaving Bypass, and confirms Auto inspects only the agent's own command field (`CommandLine`
+/// for Antigravity, `command` for Grok).
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_modes_bypass_and_auto_command_field() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    let set_mode = |rig: &Rig, permission_mode: PermissionMode| Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gemini-4-hydrogen".into()),
+        permission_mode,
+    };
+    let last_args = |rig: &Rig| -> String {
+        rig.acp_log()
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("args: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // When `agy` starts in `auto` (its default on sandboxed personal accounts), Bunshn's Default
+    // mode still explicitly switches the session to `mode="default"`, without the bypass flag.
+    std::fs::write(dir.join("start-in-auto"), "").unwrap();
+    for (mode, expected) in [
+        (PermissionMode::Default, r#"set "mode"="default""#),
+        (PermissionMode::AcceptEdits, r#"set "mode"="accept-edits""#),
+        (PermissionMode::Plan, r#"set "mode"="plan""#),
+    ] {
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        rig.prompt("[text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let args = last_args(&rig);
+        assert!(
+            !args.contains("--dangerously-skip-permissions"),
+            "{mode:?}: {args}"
+        );
+        assert!(
+            rig.acp_log().contains(expected),
+            "{mode:?}: {}",
+            rig.acp_log()
+        );
+    }
+
+    // A session that stays in `auto` runs nothing while the thread shows Default or Plan: neither
+    // when the mode is refused nor when it is not offered.
+    for (flag, mode) in [
+        ("refuse-mode", PermissionMode::Default),
+        ("refuse-mode", PermissionMode::AcceptEdits),
+        ("refuse-mode", PermissionMode::Plan),
+        ("no-default-mode", PermissionMode::Default),
+    ] {
+        std::fs::write(dir.join(flag), "").unwrap();
+        std::fs::write(dir.join("fake-forget"), "").unwrap();
+        assert_eq!(rig.call(set_mode(&rig, mode)).await, Response::Ok);
+        let before = rig.acp_log().matches("prompt: ").count();
+        rig.prompt("[text]").await;
+        let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+        let why = why.unwrap_or_default();
+        assert!(
+            !ok && why.contains("permission mode"),
+            "{flag} {mode:?}: {why}"
+        );
+        assert_eq!(rig.acp_log().matches("prompt: ").count(), before);
+        std::fs::remove_file(dir.join(flag)).unwrap();
+        std::fs::remove_file(dir.join("fake-forget")).unwrap();
+    }
+    std::fs::remove_file(dir.join("start-in-auto")).unwrap();
+
+    // Auto sets `mode="auto"`, omits the bypass flag, auto-approves a read-only `CommandLine`,
+    // and still asks when a harmless `command` tries to spoof a destructive `CommandLine`.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Auto)).await,
+        Response::Ok
+    );
+    rig.prompt("[auto-read]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+    assert!(rig.acp_log().contains(r#"set "mode"="auto""#));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
+
+    rig.prompt("[auto-spoof]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    // The request shows what will run, not the harmless field beside it.
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        input_json,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(input_summary, "rm -rf x");
+    let card = bunshn_client::words::permit(tool_name, input_summary, input_json, &str::to_owned);
+    assert_eq!(card.texts[0].lines, [('$', "rm -rf x".to_owned())]);
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+
+    // Bypass adds `--dangerously-skip-permissions`, and leaving Bypass removes it again.
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::BypassPermissions))
+            .await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    assert_eq!(
+        rig.call(set_mode(&rig, PermissionMode::Default)).await,
+        Response::Ok
+    );
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(!last_args(&rig).contains("--dangerously-skip-permissions"));
+
+    // Grok in Auto ignores a harmless `CommandLine` when its own `command` field is destructive.
+    let grok = new_thread(&mut rig, "grok-auto").await;
+    assert_eq!(
+        rig.call(Request::SetThreadProvider {
+            thread_id: grok.clone(),
+            provider: Provider::Grok,
+            model: Some("grok-4.5".into()),
+        })
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        rig.call(Request::SetThreadOptions {
+            thread_id: grok.clone(),
+            model: Some("grok-4.5".into()),
+            permission_mode: PermissionMode::Auto,
+        })
+        .await,
+        Response::Ok
+    );
+    // Its own command that only reads passes; one that does not, and another server's tool with a
+    // field of that name, are asked about.
+    for (prompt, asks) in [("[auto-read]", 0), ("[auto-spoof]", 1), ("[auto-mcp]", 1)] {
+        rig.events.clear();
+        let send = Request::SendPrompt {
+            thread_id: grok.clone(),
+            text: prompt.into(),
+        };
+        assert_eq!(rig.call(send).await, Response::Ok);
+        let of = |e: &Event| {
+            matches!(e, Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. }
+                if *thread_id == grok)
+        };
+        let first = rig.wait_event(of).await;
+        let asked = rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+        assert_eq!(asked, asks, "{prompt}");
+        if asked > 0 {
+            rig.answer(&approval_id(&first), ApprovalDecision::Deny, None)
+                .await;
+        }
+        let end = |e: &Event| matches!(e, Event::ThreadUpdated(t) if t.id == grok && t.status == ThreadStatus::Idle);
+        let done =
+            |e: &Event| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == grok);
+        assert_eq!(completed(&rig.wait_event(done).await), (true, None));
+        rig.wait_event(end).await;
+    }
+
+    server.shutdown().await;
+}
+
+/// A steered `session/prompt` that fails is the turn's failure, and a message sent as a turn ends
+/// is always answered within a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_steer_failure_and_turn_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Antigravity,
+        "gemini-4-hydrogen",
+    )
+    .await;
+
+    // A steered `session/prompt` that fails surfaces its error as the turn's failure.
+    rig.prompt("[steer-fail]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "run_command"))
+        .await;
+    assert_eq!(
+        rig.call(Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "boom".into(),
+            files: Vec::new(),
+        })
+        .await,
+        Response::Ok
+    );
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("steer failed".into())));
+
+    // Sent around the end of a fast turn, a message either steers it or starts the next one. What
+    // it brings never arrives after the last turn has ended.
+    for round in 0..8 {
+        rig.prompt("[text]").await;
+        // The end comes right after the text.
+        while rig.deltas.is_empty() {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
+        }
+        tokio::time::sleep(Duration::from_millis(round)).await;
+        let steer = Request::SteerPrompt {
+            thread_id: rig.thread.clone(),
+            text: "[later] more".into(),
+            files: Vec::new(),
+        };
+        assert_eq!(rig.call(steer).await, Response::Ok);
+        // One that comes outside a turn is not kept, so this would wait in vain.
+        while rig.said().matches("PONG").count() < 2 || rig.status() != Some(ThreadStatus::Idle) {
+            let msg = rig.next_msg().await;
+            rig.absorb(msg);
+        }
+        let last = |pred: fn(&Event) -> bool| rig.events.iter().rposition(|(_, e)| pred(e));
+        let answer = last(|e| {
+            matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        });
+        let end = last(|e| matches!(e, Event::TurnCompleted { ok: true, .. }));
+        assert!(answer < end, "round {round}: an answer outside any turn");
+    }
+    server.shutdown().await;
+}
+
+/// Needs the real `agy` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_antigravity_smoke`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_antigravity_smoke() {
+    real_provider_smoke(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// A text turn, a command approval (allowed), and a resume after a server restart.
@@ -6295,7 +6772,8 @@ async fn harnesses_are_listed_with_the_server_binaries() {
             Provider::ClaudeCode,
             Provider::OpenCode,
             Provider::Codex,
-            Provider::Grok
+            Provider::Grok,
+            Provider::Antigravity,
         ]
     );
     // The configured executables are what is reported (the fakes, here).
@@ -6669,6 +7147,61 @@ async fn agent_tools_add_and_set_up_projects() {
     server.shutdown().await;
 }
 
+/// Antigravity edits without asking in Default: an agent that asks gives it to no thread there.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (other, new) = (temp_dir("other"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let path = other.to_string_lossy().into_owned();
+    let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
+        panic!("project")
+    };
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let before = mcp.tool("list_projects", json!({})).await.unwrap();
+
+    let update = json!({"project": p.id.0, "harness": "antigravity", "one_main_thread": true});
+    let add = json!({"path": new.to_string_lossy(), "harness": "antigravity"});
+    let named = json!({"name": "Notes", "harness": "antigravity"});
+    let spawn = json!({"project": p.id.0, "harness": "antigravity", "prompt": "x [text]"});
+    for (tool, args) in [
+        ("update_project", &update),
+        ("add_project", &add),
+        ("add_project", &named),
+        ("spawn_thread", &spawn),
+    ] {
+        let said = mcp.tool(tool, args.clone()).await;
+        let refused = |e: &String| e.contains("edits files without asking");
+        assert!(said.as_ref().is_err_and(refused), "{tool}: {said:?}");
+    }
+    // Nothing was changed or added on the way.
+    let after = mcp.tool("list_projects", json!({})).await.unwrap();
+    assert_eq!(after, before);
+
+    // One that may edit by itself gives nothing it does not have.
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::AcceptEdits,
+    })
+    .await;
+    for (tool, args) in [("update_project", update), ("add_project", add)] {
+        let p = mcp.tool(tool, args).await.unwrap();
+        assert_eq!(p["harness"], "antigravity", "{tool}: {p}");
+    }
+    server.shutdown().await;
+}
+
 /// `remove_project` asks the user, also in bypass, and leaves the folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_remove_a_project_only_after_the_user_says_so() {
@@ -6777,6 +7310,10 @@ async fn agent_tools_limit_a_child() {
             "Codex",
         ),
         (serde_json::json!({"tools": [], "harness": "grok"}), "Grok"),
+        (
+            serde_json::json!({"tools": [], "harness": "antigravity"}),
+            "Antigravity",
+        ),
     ] {
         let err = mcp.tool("spawn_thread", spawn(bad)).await.unwrap_err();
         assert!(err.contains(why), "{err}");
@@ -7110,6 +7647,13 @@ async fn real_opencode_agent_tools() {
 #[ignore = "runs the real grok CLI"]
 async fn real_grok_agent_tools() {
     real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// The same with real Antigravity CLI (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real agy CLI"]
+async fn real_antigravity_agent_tools() {
+    real_agent_tools(Provider::Antigravity, "gemini-4-hydrogen").await;
 }
 
 /// Real children that may only read write no file, though their mode is Bypass; those with `edit`
@@ -8922,6 +9466,142 @@ fn automation(
         next_run: None,
         last_error: None,
     }))
+}
+
+/// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_saved_twice_with_its_own_id_is_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut req = automation(&rig, "go", every, rig.thread.clone());
+    if let Request::SaveAutomation(a) = &mut req {
+        a.id = "its-own".into();
+    }
+    for _ in 0..2 {
+        let Response::Automation(a) = rig.call(req.clone()).await else {
+            panic!("expected automation")
+        };
+        assert_eq!(a.id, "its-own");
+    }
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
+    assert_eq!(w.snapshot.unwrap().automations.len(), 1);
+    server.shutdown().await;
+}
+
+/// An agent makes no automation that prompts where more is done without the user than in its own
+/// thread. The user may, and one that is there keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_make_no_automation_that_may_do_more_than_they() {
+    use bunshn_protocol::{
+        AgentAccess::{All, Project},
+        AutomationTarget,
+    };
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let me = rig.new_thread("Agent").await;
+    rig.thread = me.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let access = |t: &ThreadId, access| Request::SetAgentAccess {
+        thread_id: t.clone(),
+        access: Some(access),
+    };
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: main.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(access(&me, Project)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let make = |target: &str| json!({"name": "Mine", "prompt": "look [text]", "daily_at": "03:00", "target": target});
+
+    // The project's main thread, and so a new one, does as much as this agent.
+    for target in ["new_thread", &main.0] {
+        let made = mcp.tool("create_automation", make(target)).await;
+        assert!(made.is_ok(), "{target}: {made:?}");
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    let before = list["automations"].as_array().unwrap().clone();
+    assert_eq!(before.len(), 2);
+
+    // Now it does more.
+    rig.call(mode(PermissionMode::BypassPermissions)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("a wider permission mode"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+    }
+    for target in ["self", "new_child"] {
+        let made = mcp.tool("create_automation", make(target)).await.unwrap();
+        let id = json!({"id": made["id"]});
+        mcp.tool("delete_automation", id).await.unwrap();
+    }
+    let list = mcp.tool("list_automations", json!({})).await.unwrap();
+    assert_eq!(list["automations"], json!(before));
+
+    // The one made before runs on, and the user's own is not held to anything.
+    let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
+    let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
+    else {
+        unreachable!()
+    };
+    users.target = AutomationTarget::NewThread;
+    let Response::Automation(users) = rig.call(Request::SaveAutomation(users)).await else {
+        panic!("automation")
+    };
+    let old = before
+        .iter()
+        .find(|a| a["target"] != format!("thread {}", main.0));
+    let old = old.unwrap()["id"].as_str().unwrap().to_owned();
+    for id in [old, users.id] {
+        rig.call(Request::RunAutomation { id }).await;
+        let new = rig
+            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+            .await;
+        let Event::ThreadCreated(new) = new else {
+            unreachable!()
+        };
+        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
+    }
+
+    // Antigravity edits without asking in Default too.
+    rig.call(mode(PermissionMode::Default)).await;
+    let harness = |provider| Request::SetThreadProvider {
+        thread_id: main.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(harness(Provider::Antigravity)).await;
+    for target in ["new_thread", &main.0] {
+        let said = mcp.tool("create_automation", make(target)).await;
+        let err = said.expect_err(target);
+        assert!(err.contains("Antigravity edits files"), "{err}");
+    }
+    rig.call(harness(Provider::ClaudeCode)).await;
+
+    // The same for what the thread may reach.
+    rig.call(access(&main, All)).await;
+    let said = mcp.tool("create_automation", make(&main.0)).await;
+    let err = said.expect_err("wider access");
+    assert!(err.contains("a wider access"), "{err}");
+
+    // And for its tools: a new thread has them all.
+    let few = json!({"prompt": "work [text]", "access": "project", "tools": ["create_automation"]});
+    let child = mcp.tool("spawn_thread", few).await.unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &child));
+    let said = mcp.tool("create_automation", make("new_thread")).await;
+    let err = said.expect_err("more tools");
+    assert!(err.contains("more tools"), "{err}");
+    server.shutdown().await;
 }
 
 /// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
@@ -11572,6 +12252,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
         Provider::Codex,
         Provider::OpenCode,
         Provider::Grok,
+        Provider::Antigravity,
     ] {
         let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
         let more = std::fs::canonicalize(&more).unwrap();
@@ -11609,6 +12290,7 @@ async fn agents_may_work_in_every_folder_of_a_project() {
                 format!("{}/*\":\"allow", more.replace('\\', "/")),
             ),
             Provider::Grok => ("fake-acp.log", format!("--add-dir {more} agent")),
+            Provider::Antigravity => ("fake-acp.log", format!("--add-dir {more} acp --stdio")),
         };
         let seen = |rig: &Rig| {
             let log = std::fs::read_to_string(rig.dir.join(log)).unwrap();
@@ -12972,6 +13654,7 @@ async fn attachments_reach_every_harness() {
         (Provider::Codex, "gpt-6"),
         (Provider::OpenCode, "opencode-go/glm-5.3-flash"),
         (Provider::Grok, "grok-4.7-build-fast"),
+        (Provider::Antigravity, "gemini-4-hydrogen"),
     ] {
         rig.call(Request::SetThreadProvider {
             thread_id: rig.thread.clone(),
@@ -12991,7 +13674,9 @@ async fn attachments_reach_every_harness() {
             assert!(log.contains(r#"part: "image" "image/png""#), "{log}");
             let log = plain(log).replace('\\', "/");
             let granted = match provider {
-                Provider::Grok => format!("--add-dir {}", data.to_string_lossy()),
+                Provider::Grok | Provider::Antigravity => {
+                    format!("--add-dir {}", data.to_string_lossy())
+                }
                 _ => format!("{folder}/*\":\"allow\""),
             };
             assert!(
@@ -13661,7 +14346,8 @@ fn update_feed() -> (
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let zip = cfg!(any(windows, target_os = "macos"));
+    let end = if zip { "zip" } else { "tar.gz" };
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
     let sum = bunshn_client::fingerprint(b"package");
@@ -13681,7 +14367,7 @@ fn update_feed() -> (
                 .is_some_and(|l| !l.is_empty())
             {}
             let answer = if first.contains("/releases?") {
-                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+                r#"[{"tag_name":"v0.6.0-dev.2","assets":[{"name":"bunshn-0.6.0-dev.2-macos-update.txt"}]}]"#
             } else if first.contains("-update.txt") {
                 &list
             } else {
@@ -14108,7 +14794,7 @@ fn told(rig: &Rig, provider: Provider) -> String {
     match provider {
         Provider::ClaudeCode => rig.fake_log(),
         Provider::Codex => rig.codex_log(),
-        Provider::Grok => rig.acp_log(),
+        Provider::Grok | Provider::Antigravity => rig.acp_log(),
         Provider::OpenCode => http_log(rig),
     }
 }
@@ -14167,7 +14853,10 @@ async fn lost_session(provider: Provider) {
     }
     let server = start_all(&data).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
-    if matches!(provider, Provider::OpenCode | Provider::Grok) {
+    if matches!(
+        provider,
+        Provider::OpenCode | Provider::Grok | Provider::Antigravity
+    ) {
         let thread_id = rig.thread.clone();
         rig.call(Request::ListModels { thread_id }).await;
         let reason = thread_now(&rig).await.handoff;
@@ -14222,6 +14911,11 @@ async fn a_lost_session_starts_with_the_conversation_grok() {
     lost_session(Provider::Grok).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_antigravity() {
+    lost_session(Provider::Antigravity).await;
+}
+
 /// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What
 /// the harness was told since, and the note about the removal.
 async fn turn_then_no_worktree(
@@ -14272,6 +14966,7 @@ async fn a_session_follows_its_thread_out_of_a_worktree() {
             Provider::Codex => "resume ",
             Provider::OpenCode => "move ses_",
             Provider::Grok => "fork ",
+            Provider::Antigravity => unreachable!("Antigravity hands over on move"),
         };
         assert!(log.contains(did), "{provider:?}: {log}");
         assert!(log.contains("this thread now works in"), "{log}");
@@ -14319,9 +15014,10 @@ async fn a_session_that_cannot_follow_is_handed_over() {
         (Provider::Codex, "fake-forget"),
         (Provider::OpenCode, "fake-stays"),
         (Provider::Grok, "fake-forget"),
+        (Provider::Antigravity, "fake-forget"),
     ];
-    let [a, b, c, d] = cases.map(one);
-    tokio::join!(a, b, c, d);
+    let [a, b, c, d, e] = cases.map(one);
+    tokio::join!(a, b, c, d, e);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14506,6 +15202,7 @@ async fn plan_limits_of_each_harness() {
         (Provider::Codex, "1d", 920),
         (Provider::OpenCode, "budget", 15),
         (Provider::Grok, "week", 425),
+        (Provider::Antigravity, "5h Gemini", 64),
     ] {
         let l = plan_limits(&mut rig, provider, false).await;
         assert_eq!(
@@ -15087,6 +15784,35 @@ async fn a_limit_of_each_harness() {
     send(&mut rig, &grok, "[limit]").await;
     let s = next_stop(&mut rig, &grok).await.unwrap();
     assert_eq!(s.name, "7-day");
+
+    let agy = new_thread(&mut rig, "antigravity").await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: agy.clone(),
+        provider: Provider::Antigravity,
+        model: Some("gemini-4-hydrogen".into()),
+    })
+    .await;
+    send(&mut rig, &agy, "[limit]").await;
+    turn_of(&mut rig, &agy).await;
+    rig.settle().await;
+    let none =
+        |e: &Event| matches!(e, Event::LimitStopChanged { thread_id, .. } if *thread_id == agy);
+    assert_eq!(rig.count(none), 0, "that was no limit");
+    let full = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "description": "Models within this group: Gemini Hydrogen",
+             "buckets": [{"id": "gemini-weekly", "window": "weekly",
+                          "remaining_fraction": 0.0, "reset_time": "2099-12-30T15:07:43Z"}]},
+            {"name": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5",
+             "buckets": [{"id": "3p-weekly", "window": "weekly",
+                          "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}]}
+        ]}}
+    });
+    std::fs::write(data.join("polish/usage.json"), full.to_string()).unwrap();
+    send(&mut rig, &agy, "[limit]").await;
+    let s = next_stop(&mut rig, &agy).await.unwrap();
+    assert_eq!(s.name, "7-day Gemini");
     server.shutdown().await;
 }
 
@@ -18073,18 +18799,10 @@ async fn where_there_is_no_goal() {
     };
     let plan = say(&rig, PermissionMode::Plan);
     rig.call(plan).await;
-    let e = rig.try_call(typed.clone()).await.unwrap_err();
+    let e = rig.try_call(typed).await.unwrap_err();
     assert!(e.message.contains("plan mode"), "{}", e.message);
     let back = say(&rig, PermissionMode::Default);
     rig.call(back).await;
-    let to_grok = Request::SetThreadProvider {
-        thread_id: thread_id.clone(),
-        provider: Provider::Grok,
-        model: None,
-    };
-    rig.call(to_grok).await;
-    let e = rig.try_call(typed).await.unwrap_err();
-    assert!(e.message.contains("Claude Code and Codex"), "{}", e.message);
     server.shutdown().await;
 }
 
@@ -18142,6 +18860,425 @@ async fn a_goal_and_the_queue() {
     let g = goal_rests(&mut rig).await;
     assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
     wait_users(&mut rig, &["[slow]", "/goal soon [met 4]", "after [text]"]).await;
+    server.shutdown().await;
+}
+
+// ---- Goals in Bunshn's own loop, on OpenCode and Grok ----
+
+/// What the fakes of a loop wrote: the agent, and those that judge.
+fn loop_logs(data: &Path, rig: &Rig) -> (String, String) {
+    let read = |dir: &Path| {
+        let logs = ["fake-opencode.log", "fake-acp.log"];
+        logs.map(|l| std::fs::read_to_string(dir.join(l)).unwrap_or_default())
+            .concat()
+    };
+    (read(&rig.dir), read(&data.join("polish")))
+}
+
+/// A thread of `provider`, whose goals work in Bunshn's loop.
+async fn loop_goals(data: &Path, dir: &Path, provider: Provider) -> (Server, Rig) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut config = limits_config(data);
+    if provider == Provider::OpenCode {
+        config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+        config.opencode_acp = false;
+    }
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    let to = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider,
+        model: None,
+    };
+    rig.call(to).await;
+    (server, rig)
+}
+
+const LOOPS: [Provider; 2] = [Provider::OpenCode, Provider::Grok];
+
+/// Nothing could check its rounds, so it is given no goal, nor one that another harness had.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_works_on_no_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::SetGoalDefaults(cap(1, 1000))).await;
+    rig.prompt("/goal pass [met 3]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Capped);
+    let to = Request::SetThreadProvider {
+        thread_id: thread_id.clone(),
+        provider: Provider::Antigravity,
+        model: None,
+    };
+    rig.call(to).await;
+    let resume = Request::ResumeGoal {
+        thread_id: thread_id.clone(),
+        cap: Some(cap(5, 1000)),
+    };
+    let new = Request::SetGoal {
+        thread_id,
+        text: "another".into(),
+        cap: None,
+        anyway: true,
+    };
+    for ask in [resume, new] {
+        let e = rig.try_call(ask).await.unwrap_err();
+        assert!(e.message.contains("Antigravity"), "{}", e.message);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshn_loops_until_a_goal_is_met() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.prompt("/goal pass [met 3] [cost 0.01] [check 0.02]")
+            .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 3), "{g:?}");
+        assert_eq!(g.rounds[0].reason, "1 is not enough");
+        assert_eq!(g.rounds[2].reason, "round 3 did it");
+        // OpenCode takes two steps a round; the checks count too.
+        let cents = if provider == Provider::OpenCode {
+            12
+        } else {
+            9
+        };
+        assert_eq!((g.cents, g.tokens), (cents, 0), "{provider:?}");
+        let notes = goal_notes(&rig);
+        assert!(notes[0].contains("Not yet: 1 is not enough"), "{notes:?}");
+        let last = notes.last().unwrap();
+        assert!(last.starts_with("Goal met after 3 rounds"), "{notes:?}");
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (3, 3));
+        assert!(log.contains("Not yet: 2 is not enough"), "{log}");
+        // Each is asked in a folder without a project, and leaves nothing there.
+        let left = std::fs::read_dir(data.join("polish")).unwrap();
+        assert_eq!(left.count(), 1);
+        // All of it is one turn, with all it cost.
+        let over = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
+        let turns: Vec<_> = rig.events.iter().filter(over).collect();
+        let [
+            (
+                _,
+                Event::TurnCompleted {
+                    usage: Some(u), ok, ..
+                },
+            ),
+        ] = turns[..]
+        else {
+            panic!("{turns:?}")
+        };
+        assert!(
+            *ok && (u.cost_usd * 100.0 - f64::from(cents)).abs() < 0.01,
+            "{u:?}"
+        );
+
+        // The next goal begins anew, and one that can never be met says why.
+        rig.events.clear();
+        rig.prompt("/goal pigs fly [never 1]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Unmet, 1));
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.ends_with(": pigs cannot fly"), "{last}");
+        // Afterwards a prompt is one again.
+        rig.turn("hello").await;
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), 4);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_ends_at_every_cap() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        rig.call(Request::SetGoalDefaults(cap(4, 1000))).await;
+        rig.prompt("/goal never").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 4));
+        // The last round was judged as well: it could have met the goal.
+        let (log, judges) = loop_logs(&data, &rig);
+        assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (4, 4));
+
+        // What the checks cost ends it too.
+        rig.events.clear();
+        rig.prompt("/goal dear [check 6]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        let last = goal_notes(&rig).pop().unwrap();
+        assert!(last.starts_with("Paused at $10, after 2 rounds"), "{last}");
+        // Nothing is left for a check, so there is none.
+        let before = count(&loop_logs(&data, &rig).1, "judge: ");
+        rig.events.clear();
+        rig.prompt("/goal dear [cost 11]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+        assert_eq!(count(&loop_logs(&data, &rig).1, "judge: "), before);
+
+        // Without a cost it is the tokens: 1,010 a round and 105 a check.
+        let tokens = GoalCap {
+            tokens: 2000,
+            ..cap(25, 1000)
+        };
+        rig.call(Request::SetGoalDefaults(tokens)).await;
+        rig.events.clear();
+        rig.prompt("/goal free [idle]").await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 2), "{g:?}");
+        server.shutdown().await;
+    }
+}
+
+/// One round can take any number of steps: OpenCode says what each cost, so it ends at the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_round_ends_at_the_cap() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal dear [many 1] [cost 1]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert!((1000..1400).contains(&g.cents), "{}", g.cents);
+    // Its subagents spend the same money.
+    rig.events.clear();
+    rig.prompt("/goal dear [child] [idle] [cost 6]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Capped, 1));
+    assert_eq!(g.cents, 1200);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_stops_bunshns_loop() {
+    for provider in LOOPS {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let (server, mut rig) = loop_goals(&data, &dir, provider).await;
+        let thread_id = rig.thread.clone();
+        let stop = Request::Interrupt {
+            thread_id: thread_id.clone(),
+        };
+        let pause = Request::PauseGoal {
+            thread_id: thread_id.clone(),
+        };
+        rig.prompt("/goal later [hold 2]").await;
+        in_round(&mut rig, 2).await;
+        rig.call(stop).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+        // While it is judged: the check ends at once, and so does its process.
+        rig.events.clear();
+        rig.prompt("/goal later [wait 20]").await;
+        let mut waited = 0;
+        while count(&loop_logs(&data, &rig).1, "judge: ") < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+            assert!(waited < 400, "nobody judges");
+        }
+        let at = std::time::Instant::now();
+        rig.call(pause).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        let e = rig.wait_idle_after_turn().await;
+        assert!(
+            matches!(&e, Event::TurnCompleted { error: Some(e), .. } if e == "interrupted"),
+            "{e:?}"
+        );
+        // The one check that a request for its verdict was lost with says nothing any more.
+        let rounds = count(&loop_logs(&data, &rig).0, "round ");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count(&loop_logs(&data, &rig).0, "round "), rounds);
+        let kept = std::fs::read_dir(data.join("polish")).unwrap().count();
+        assert_eq!(kept, 1, "its question is gone");
+
+        // It got nowhere, or nobody could say.
+        for (text, status, n, why) in [
+            (
+                "again [same]",
+                GoalStatus::Stuck,
+                3,
+                "the same reason 3 times",
+            ),
+            ("lost [mute]", GoalStatus::Failed, 1, ""),
+        ] {
+            rig.events.clear();
+            rig.prompt(&format!("/goal {text}")).await;
+            let g = goal_rests(&mut rig).await;
+            assert_eq!((g.status, g.rounds.len()), (status, n), "{text}");
+            if why.is_empty() {
+                let e = rig.wait_idle_after_turn().await;
+                let Event::TurnCompleted { error, .. } = e else {
+                    panic!("{e:?}")
+                };
+                let error = error.unwrap();
+                assert!(error.starts_with("Nothing said whether"), "{error}");
+            } else {
+                assert!(goal_notes(&rig).pop().unwrap().contains(why));
+            }
+        }
+
+        // A no to what the agent asks ends its run; the goal waits.
+        rig.events.clear();
+        rig.prompt("/goal ask [ask 1]").await;
+        let e = rig
+            .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        let Event::ApprovalRequested { approval_id, .. } = e else {
+            unreachable!()
+        };
+        rig.call(Request::AnswerApproval {
+            approval_id,
+            decision: ApprovalDecision::Deny,
+            message: None,
+        })
+        .await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 1));
+        server.shutdown().await;
+    }
+}
+
+/// Costs a little; a file that grows by a line in each round.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real opencode CLI"]
+async fn real_opencode_goal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let provider = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider: Provider::OpenCode,
+        model: Some("opencode-go/glm-5.3-flash".into()),
+    };
+    rig.call(provider).await;
+    let mode = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("opencode-go/glm-5.3-flash".into()),
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(mode).await;
+    rig.call(Request::SetGoalDefaults(cap(5, 50))).await;
+    rig.prompt(
+        "/goal count.txt has two lines. Rule: add exactly one line in each reply, then stop and \
+         say how many lines it has",
+    )
+    .await;
+    let g = goal_rests(&mut rig).await;
+    println!("{g:#?}\n{:#?}", goal_notes(&rig));
+    assert_eq!(g.status, GoalStatus::Met);
+    assert!(g.rounds.len() >= 2 && g.rounds[0].tokens > 0);
+    let lines = std::fs::read_to_string(dir.join("count.txt")).unwrap();
+    assert!(lines.lines().count() >= 2, "{lines}");
+    server.shutdown().await;
+}
+
+/// What the user wants read now goes along with the next round; it does not stop the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_bunshns_loop() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let thread_id = rig.thread.clone();
+    let steer = |text: &str| Request::SteerPrompt {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        files: vec![],
+    };
+    rig.prompt("/goal later [met 40]").await;
+    in_round(&mut rig, 2).await;
+    rig.call(steer("mind the gap")).await;
+    let read = |e: &Event| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "mind the gap");
+    rig.wait_event(read).await;
+    let next = rig.events.iter().rev().find_map(|(_, e)| match e {
+        Event::GoalRound { round, .. } => Some(round.number),
+        _ => None,
+    });
+    in_round(&mut rig, next.unwrap() + 1).await;
+    rig.call(Request::PauseGoal {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Paused);
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    assert_eq!(count(&log, "mind the gap"), 1, "it went once");
+    server.shutdown().await;
+
+    // OpenCode takes one into its round, but between two rounds it does nothing.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal later [wait 1] [met 2]").await;
+    let mut waited = 0;
+    while count(&loop_logs(&data, &rig).1, "judge: ") == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += 1;
+        assert!(waited < 1000, "nobody judges");
+    }
+    rig.call(Request::SteerPrompt {
+        thread_id: rig.thread.clone(),
+        text: "mind the gap".into(),
+        files: vec![],
+    })
+    .await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 2));
+    let log = loop_logs(&data, &rig).0;
+    assert_eq!(count(&log, "This message came meanwhile:"), 1, "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bunshns_loop_waits_for_a_usage_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Limited, 2));
+    rig.events.clear();
+    let thread_id = rig.thread.clone();
+    let provider = None;
+    rig.call(Request::GoOn {
+        thread_id,
+        provider,
+    })
+    .await;
+    goal_goes_on(&mut rig).await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!((g.status, g.rounds.len()), (GoalStatus::Met, 4));
+    server.shutdown().await;
+
+    // Grok says nothing of a limit: its account does, a little later.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    rig.wait_event(|e| {
+        matches!(e, Event::GoalChanged { goal: Some(g), .. } if g.status == GoalStatus::Limited)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+/// Grok's account takes its time to say that a limit failed the goal's turn. The user paused the
+/// goal meanwhile: after the reset the thread goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_paused_before_its_limit_is_known_stays_paused() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let hold = dir.join("hold-billing");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Failed);
+    let thread_id = rig.thread.clone();
+    rig.events.clear();
+    rig.prompt("/goal pause").await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(next_stop(&mut rig, &thread_id).await.is_some());
+    let g = goal_of(&rig, &thread_id).await.unwrap();
+    assert_eq!(g.status, GoalStatus::Paused);
     server.shutdown().await;
 }
 

@@ -576,12 +576,12 @@ impl Core {
         polish: Polish,
         custom: String,
     ) -> Result<String, CoreError> {
-        let (to, on) = {
+        let (provider, on) = {
             let me = lock(&self.inner);
-            (me.state.open.clone(), me.computer.clone())
+            // Not all of these texts belong to a thread.
+            let provider = me.state.open.as_ref().and_then(|to| me.state.provider(to));
+            (provider, me.computer.clone())
         };
-        let to = to.ok_or_else(|| failed("No thread is open"))?;
-        let provider = lock(&self.inner).state.provider(&to);
         let said = self.transcribe(provider, &on, pcm, polish, &custom).await?;
         Ok(said.trim().to_owned())
     }

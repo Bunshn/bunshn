@@ -49,6 +49,8 @@ const MAX_REPLAY: u64 = 5_000;
 pub const SAME_RESET: i64 = 5 * 60_000;
 /// The most readings of one limit that a client gets: one every five minutes for eight days fit.
 const MAX_HISTORY: i64 = 2_400;
+/// Messages on each side of the one that `GetTimelineAround` is about.
+const MAX_AROUND: u32 = 200;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
 const KEEP_EVENTS: u64 = 20_000;
 
@@ -467,14 +469,20 @@ fn only_reads(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "read"
+            | "read_file"
             | "view"
             | "grep"
+            | "grep_search"
             | "glob"
             | "search"
+            | "search_web"
             | "find"
+            | "find_by_name"
             | "list"
+            | "list_dir"
             | "ls"
             | "fetch"
+            | "read_url_content"
             | "think"
             | "webfetch"
             | "websearch"
@@ -578,6 +586,7 @@ pub fn provider_name(p: Provider) -> &'static str {
         Provider::OpenCode => "OpenCode",
         Provider::Codex => "Codex",
         Provider::Grok => "Grok Build",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
@@ -587,6 +596,7 @@ fn provider_to_i(p: Provider) -> i64 {
         Provider::OpenCode => 1,
         Provider::Codex => 2,
         Provider::Grok => 3,
+        Provider::Antigravity => 4,
     }
 }
 
@@ -595,6 +605,7 @@ pub(crate) fn provider_from_i(i: i64) -> Provider {
         1 => Provider::OpenCode,
         2 => Provider::Codex,
         3 => Provider::Grok,
+        4 => Provider::Antigravity,
         _ => Provider::ClaudeCode,
     }
 }
@@ -1395,6 +1406,12 @@ impl Store {
                 before,
                 limit,
             } => self.get_timeline_page(thread_id, before, limit),
+            Request::GetTimelineAround {
+                thread_id,
+                at,
+                before,
+                after,
+            } => self.get_timeline_around(thread_id, at, before, after),
             Request::SetHandoff { thread_id, empty } => self.set_handoff(&thread_id, empty),
             Request::GetHandoff { thread_id, id } => self.get_handoff(&thread_id, id),
             Request::SetThreadOptions {
@@ -2089,6 +2106,33 @@ impl Store {
             more,
             users_before,
         })
+    }
+
+    fn get_timeline_around(
+        &self,
+        thread_id: ThreadId,
+        at: i64,
+        before: u32,
+        after: u32,
+    ) -> Result<Response, ProtoError> {
+        let (before, after) = (before.min(MAX_AROUND), after.min(MAX_AROUND));
+        // The message and those behind it, with one more: the page ends before that.
+        let ids: Vec<i64> = self
+            .db
+            .prepare(
+                "SELECT id FROM messages WHERE thread_id = ?1 AND id >= ?2 ORDER BY id LIMIT ?3",
+            )
+            .map_err(internal)?
+            .query_map(params![thread_id.0, at, i64::from(after) + 2], |r| r.get(0))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        if ids.first() != Some(&at) {
+            return Err(not_found("message"));
+        }
+        let end = ids.get(after as usize + 1).copied();
+        let behind = ids.len() as u32 - u32::from(end.is_some());
+        self.get_timeline_page(thread_id, end, before + behind)
     }
 
     /// The whole timeline, or with `page = (before, limit)` the latest `limit` messages before
@@ -3811,6 +3855,12 @@ impl Store {
         Some(launch.spec(&self.data_dir, token))
     }
 
+    /// The MCP servers whose tools come with Bunshn's.
+    pub fn shared_servers(&self) -> Vec<String> {
+        let mcp = self.mcp.as_ref();
+        mcp.map_or_else(Vec::new, |m| crate::shared::names(&m.defs))
+    }
+
     /// The keys of shared tools, which no agent may see.
     pub fn shared_secrets(&self) -> Vec<String> {
         let mcp = self.mcp.as_ref();
@@ -4818,22 +4868,30 @@ impl Store {
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
+        let (provider, model, mode) = self.top_setup(project_id)?;
+        match self.create_thread(project_id.clone(), title, provider, model, mode)? {
+            Response::Thread(t) => Ok(t),
+            _ => Err(internal("create_thread returned no thread")),
+        }
+    }
+
+    /// What [`Self::new_top_thread`] starts with: as the project's main thread, if it has one.
+    pub fn top_setup(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<(Provider, Option<String>, PermissionMode), ProtoError> {
         let project = self
             .projects()?
             .into_iter()
             .find(|p| &p.id == project_id)
             .ok_or_else(|| not_found("project"))?;
-        let (provider, model, permission_mode) = match project.main_thread() {
+        Ok(match project.main_thread() {
             Some(main) => {
                 let main = self.ctx(main)?.thread;
                 (main.provider, main.model, main.permission_mode)
             }
             None => (Provider::ClaudeCode, None, PermissionMode::Default),
-        };
-        match self.create_thread(project.id, title, provider, model, permission_mode)? {
-            Response::Thread(t) => Ok(t),
-            _ => Err(internal("create_thread returned no thread")),
-        }
+        })
     }
 
     pub fn automations(&self) -> Result<Vec<Automation>, ProtoError> {
@@ -4950,6 +5008,11 @@ impl Store {
             .map_err(internal)?;
             queue_changed(tx, events, thread)
         })
+    }
+
+    pub fn first_queued(&self, thread: &ThreadId) -> Option<i64> {
+        let queue = queue_of(&self.db, Some(thread)).ok()?;
+        queue.first().map(|p| p.id)
     }
 
     /// Take the queued prompt `id` of `thread` out, wherever it stands.
@@ -6424,6 +6487,42 @@ mod tests {
                 false,
                 0
             )
+        );
+        let ids: Vec<i64> = s.messages(&t).unwrap().iter().map(|m| m.id).collect();
+        let mut around = |at, before, after| {
+            let get = Request::GetTimelineAround {
+                thread_id: t.clone(),
+                at,
+                before,
+                after,
+            };
+            s.handle(get).map(|r| match r {
+                Response::TimelinePage {
+                    timeline,
+                    more,
+                    users_before,
+                } => {
+                    let texts = timeline.messages.into_iter().map(|m| m.text);
+                    let calls = timeline.tool_calls.into_iter().map(|c| c.call_id);
+                    (
+                        texts.chain(calls).collect::<Vec<_>>().join(" "),
+                        more,
+                        users_before,
+                    )
+                }
+                _ => panic!("page"),
+            })
+        };
+        assert_eq!(around(ids[1], 0, 1), Ok(("a1 u2 c2".into(), true, 1)));
+        assert_eq!(around(ids[1], 9, 0), Ok(("u1 a1 c0 c1".into(), false, 0)));
+        // At the end there is less behind it, and not more before it.
+        assert_eq!(
+            around(ids[3], 1, u32::MAX),
+            Ok(("u2 a2 c2".into(), true, 1))
+        );
+        assert_eq!(
+            around(ids[3] + 1, 1, 1).unwrap_err().code,
+            ErrorCode::NotFound
         );
     }
 

@@ -45,6 +45,7 @@ fn company(p: Provider) -> &'static str {
         Provider::Codex => "OpenAI",
         Provider::Grok => "xAI",
         Provider::OpenCode => "OpenCode",
+        Provider::Antigravity => "Google",
     }
 }
 

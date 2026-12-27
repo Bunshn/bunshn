@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -204,6 +204,7 @@ pub enum Provider {
     OpenCode,
     Codex,
     Grok,
+    Antigravity,
 }
 
 impl Provider {
@@ -220,6 +221,7 @@ impl Provider {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -2220,6 +2222,16 @@ pub enum Request {
     CancelVoiceDownload,
     /// Delete every voice and the model from the disk and the memory.
     RemoveVoice,
+    /// The message `at` of a thread, with up to `before` messages before it and `after` behind it,
+    /// and their tool calls. With fewer than `after` behind it, the page ends with the newest.
+    /// Responds `TimelinePage`; `NotFound` if the thread does not have that message (appended,
+    /// v35).
+    GetTimelineAround {
+        thread_id: ThreadId,
+        at: i64,
+        before: u32,
+        after: u32,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2518,6 +2530,7 @@ impl Request {
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
             | Request::GetTimelinePage { thread_id, .. }
+            | Request::GetTimelineAround { thread_id, .. }
             | Request::FindInThread { thread_id, .. }
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }

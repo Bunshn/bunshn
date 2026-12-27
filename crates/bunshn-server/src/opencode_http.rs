@@ -14,10 +14,9 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::words::own_tool;
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
-    PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
+    PermissionMode, ProtoError, Provider, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -30,6 +29,7 @@ use crate::{
     acp_adapter::effort_words,
     acp_adapter::{approval_json, changes_input, input_json, pick_mode, summarize},
     checkpoint::fail_turn,
+    goalcheck::{self, Judge, Rounds},
     http::{Endpoint, base64},
     limits::{only_reads, permits},
     provider::{
@@ -79,6 +79,8 @@ struct St {
     steers: Vec<String>,
     /// The turn compacts the conversation.
     compacting: bool,
+    /// The turn works on this goal.
+    goal: Option<Rounds>,
     interrupting: bool,
     denied: bool,
     error: Option<String>,
@@ -265,6 +267,12 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         error: s["status"]["error"].as_str().map(str::to_owned),
     })
     .collect()
+}
+
+/// The subagent that the user picked for the thread, if it is one.
+fn subagent(s: &Session, st: &St) -> Option<String> {
+    let picked = |a: &&AgentInfo| !s.limited && a.subagent && Some(&a.id) == s.picked.as_ref();
+    st.agents.iter().find(picked).map(|a| a.id.clone())
 }
 
 /// Where and what to post for a prompt: `/name rest` naming a known command runs it, and
@@ -881,12 +889,8 @@ impl OpenCodeHttp {
             st.compacting = is_compact(&text);
             st.error = None;
             (st.limit, st.waits) = (false, false);
-            let sub = st
-                .agents
-                .iter()
-                .find(|a| !s.limited && a.subagent && Some(&a.id) == s.picked.as_ref())
-                .map(|a| a.id.clone());
-            (st.session_id.clone().unwrap_or_default(), sub)
+            st.goal = ctx.goal.as_ref().map(|g| Rounds::new(g.text.clone()));
+            (st.session_id.clone().unwrap_or_default(), subagent(&s, &st))
         };
         // A picked subagent gets each prompt through an agent mention, as `@name` does in the
         // TUI; the primary agent hands the work to it.
@@ -921,15 +925,96 @@ impl OpenCodeHttp {
             .collect()
     }
 
+    /// A round of the goal ended well: judge it. False when no goal is worked on, or the turn is
+    /// to end anyway.
+    fn check_round(&self, s: &Arc<Session>) -> bool {
+        let mut st = s.state();
+        let events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        let (usd, turn, model) = (st.cost, st.turn.clone(), st.model.clone());
+        let on = !st.interrupting;
+        let Some(g) = st.goal.as_mut().filter(|g| on && !g.checking) else {
+            drop(st);
+            self.emit(&s.thread_id, None, events);
+            return false;
+        };
+        g.checking = true;
+        let (goal, reply) = (g.goal.clone(), std::mem::take(&mut g.reply));
+        let tools = g.tools;
+        drop(st);
+        self.emit(&s.thread_id, None, events);
+        lock(&self.0.store).goal_progress(&s.thread_id, 0, tools);
+        let (this, s) = (self.clone(), s.clone());
+        tokio::spawn(async move {
+            let stopped = || {
+                let st = s.state();
+                st.turn != turn || st.interrupting
+            };
+            let judge = Judge {
+                provider: Provider::OpenCode,
+                bin: &this.0.bin,
+                model,
+            };
+            let on = (goal.as_str(), reply.as_str());
+            let after =
+                goalcheck::after_round(&this.0.store, judge, &s.thread_id, on, usd, stopped).await;
+            let next = {
+                let mut st = s.state();
+                if st.turn != turn {
+                    return;
+                }
+                st.cost += after.spent.usd;
+                st.input_tokens += after.spent.input;
+                st.output_tokens += after.spent.output;
+                match after.next {
+                    _ if st.interrupting => Err(("interrupted", None)),
+                    Some(reason) => {
+                        st.goal.as_mut().expect("set above").next();
+                        (st.stepped, st.denied, st.error) = (false, false, None);
+                        Ok((reason, subagent(&s, &st)))
+                    }
+                    None => {
+                        // Over: for `finish_turn` it is a turn like any other.
+                        st.goal = None;
+                        let failed = after.error.is_some();
+                        Err((if failed { "failed" } else { "succeeded" }, after.error))
+                    }
+                }
+            };
+            let (reason, sub) = match next {
+                Ok(next) => next,
+                Err((outcome, why)) => return this.finish_turn(&s, outcome, why),
+            };
+            let heard = lock(&this.0.store).goal_heard(&s.thread_id);
+            let text = goalcheck::next_prompt(&goal, &reason, &heard);
+            let text = match sub {
+                Some(sub) => format!("@{sub} {text}"),
+                None => text,
+            };
+            let sid = s.sid();
+            let (path, body) = text_body(&s, &sid, text).await;
+            if let Err(e) = s.call("POST", &path, Some(&body)).await {
+                this.finish_turn(&s, "failed", Some(format!("{e:#}")));
+            }
+        });
+        true
+    }
+
     /// End the turn on the root session's execution end (`outcome`: succeeded, interrupted,
     /// failed).
     fn finish_turn(&self, s: &Arc<Session>, outcome: &str, reason: Option<String>) {
+        if outcome == "succeeded" && self.check_round(s) {
+            return;
+        }
         let mut st = s.state();
         let Some(turn_id) = st.turn.take() else {
             return;
         };
         let interrupted = std::mem::take(&mut st.interrupting);
         let denied = std::mem::take(&mut st.denied);
+        // A no ends OpenCode's run. The goal waits for what the user has to say.
+        if st.goal.take().is_some() && denied {
+            lock(&self.0.store).goal_ends(&s.thread_id, GoalStatus::Paused);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         for (call_id, t) in st.tools.drain() {
@@ -1058,6 +1143,8 @@ impl OpenCodeHttp {
         }
         let mut events = Vec::new();
         let mut status = None;
+        // What a step of the goal's round used, and whether it was the last.
+        let mut used = None;
         match ty {
             "session.text.delta" if is_root => {
                 let delta = d["delta"].as_str().unwrap_or_default();
@@ -1129,6 +1216,9 @@ impl OpenCodeHttp {
                     });
                     t.input = d["input"].clone();
                     events.extend(start_tool(&mut st, thread_id, id));
+                    if let Some(g) = &mut st.goal {
+                        g.tools = true;
+                    }
                 }
             }
             "session.tool.success" | "session.tool.failed" => {
@@ -1156,9 +1246,23 @@ impl OpenCodeHttp {
                     }
                 }
             }
-            "session.step.ended" if is_root => {
+            "session.step.ended" => {
                 let t = &d["tokens"];
                 let n = |v: &Value| v.as_u64().unwrap_or(0);
+                if st.goal.is_some() {
+                    // Its subagents spend the goal's money too.
+                    let cost = d["cost"].as_f64().unwrap_or(0.0);
+                    st.cost += if is_root { 0.0 } else { cost };
+                    let last = is_root && d["finish"] == "stop";
+                    let new = n(&t["input"]) + n(&t["cache"]["write"]) + n(&t["output"]);
+                    let usd = st.cost + if is_root { cost } else { 0.0 };
+                    used = Some((new, usd, last));
+                }
+                if !is_root {
+                    drop(st);
+                    self.emit(thread_id, None, events);
+                    return self.spent(s, used);
+                }
                 let input = n(&t["input"]) + n(&t["cache"]["read"]) + n(&t["cache"]["write"]);
                 st.input_tokens += input;
                 st.output_tokens += n(&t["output"]);
@@ -1218,7 +1322,10 @@ impl OpenCodeHttp {
             }
             "permission.asked" => {
                 events.extend(flush_msg(&mut st, thread_id));
-                let (ev, ask) = self.permission(&mut st, s, d);
+                drop(st);
+                let shared = lock(&self.0.store).shared_servers();
+                st = s.state();
+                let (ev, ask) = self.permission(&mut st, s, d, &shared);
                 events.extend(ev);
                 if ask {
                     status = Some(ThreadStatus::NeedsYou);
@@ -1280,10 +1387,34 @@ impl OpenCodeHttp {
         }
         drop(st);
         self.emit(thread_id, status, events);
+        self.spent(s, used);
+    }
+
+    /// A step of the goal's round used tokens, and the turn has cost so much. At the cap the
+    /// round ends there, unless that was its last step.
+    fn spent(&self, s: &Arc<Session>, used: Option<(u64, f64, bool)>) {
+        let Some((tokens, usd, last)) = used else {
+            return;
+        };
+        let left = {
+            let mut store = lock(&self.0.store);
+            store.goal_progress(&s.thread_id, tokens, false);
+            store.goal_cost(&s.thread_id, usd)
+        };
+        if !left && !last {
+            let (this, id) = (self.clone(), s.thread_id.clone());
+            tokio::spawn(async move { this.interrupt(&id).await });
+        }
     }
 
     /// A permission request: answered here for Bunshn's read-only tools, else an approval.
-    fn permission(&self, st: &mut St, s: &Arc<Session>, d: &Value) -> (Vec<Event>, bool) {
+    fn permission(
+        &self,
+        st: &mut St,
+        s: &Arc<Session>,
+        d: &Value,
+        shared: &[String],
+    ) -> (Vec<Event>, bool) {
         let (Some(req), Some(sid)) = (d["id"].as_str(), d["sessionID"].as_str()) else {
             return (Vec::new(), false);
         };
@@ -1337,7 +1468,8 @@ impl OpenCodeHttp {
         let reads = st.mode == PermissionMode::Auto
             && matches!(action.as_str(), "bash" | "shell")
             && input["command"].as_str().is_some_and(only_reads);
-        if reads || own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
+        let own = crate::mcp::own_call(&action, shared);
+        if reads || own.is_some_and(crate::mcp::is_free_tool) {
             let (ep, dir, path) = (
                 s.ep(),
                 crate::http::encode(&s.dir),
@@ -1356,7 +1488,7 @@ impl OpenCodeHttp {
         st.pending
             .insert(approval_id.clone(), (sid.to_owned(), req.to_owned()));
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
-        let tool_name = match own_tool(&action) {
+        let tool_name = match own {
             Some(t) => format!("bunshn__{t}"),
             None => action.clone(),
         };
@@ -1374,6 +1506,9 @@ impl OpenCodeHttp {
 
 fn flush_msg(st: &mut St, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = st.msg.take()?;
+    if let Some(g) = st.goal.as_mut().filter(|_| !text.trim().is_empty()) {
+        g.reply.clone_from(&text);
+    }
     (!text.trim().is_empty()).then(|| Event::MessageAppended {
         thread_id: thread_id.clone(),
         role: Role::Assistant,
@@ -1425,7 +1560,8 @@ impl ProviderAdapter for OpenCodeHttp {
         body["delivery"] = json!("steer");
         {
             let mut st = s.state();
-            if st.turn.is_none() || !st.stepped || st.compacting || st.interrupting {
+            let checking = st.goal.as_ref().is_some_and(|g| g.checking);
+            if st.turn.is_none() || !st.stepped || st.compacting || st.interrupting || checking {
                 return false;
             }
             st.steers.push(id.clone());
@@ -1450,6 +1586,10 @@ impl ProviderAdapter for OpenCodeHttp {
                 return Ok(());
             }
             st.interrupting = true;
+            // Between two rounds of a goal the agent does nothing: the check sees it.
+            if st.goal.as_ref().is_some_and(|g| g.checking) {
+                return Ok(());
+            }
             std::mem::take(&mut st.steers)
         };
         let sid = s.sid();

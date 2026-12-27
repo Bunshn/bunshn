@@ -186,6 +186,13 @@ pub fn ring<'a>(
     if provider == Provider::OpenCode && model.id.is_none() {
         return unknown("The model is not known.");
     }
+    if provider == Provider::Antigravity
+        && model.id.is_none()
+        && model.name.is_none()
+        && windows.iter().all(|w| !w.models.is_empty())
+    {
+        return unknown("The model is not known.");
+    }
     let mut counting = windows.iter().filter(|w| listed(w)).peekable();
     if counting.peek().is_none() {
         return match model.id {
@@ -369,6 +376,28 @@ mod tests {
         assert_eq!(ask(&out, "anthropic/claude"), "none");
         let any = ring(Some(&r), Provider::OpenCode, Model::default(), true, NOW);
         assert!(matches!(any, Ring::Unknown(_)));
+    }
+
+    #[test]
+    fn antigravity_scopes_quota_groups_by_model() {
+        let r = read(LimitState::Known(vec![
+            only(
+                window("5h Gemini", 64, 60),
+                &["Gemini", "Gemini Neon", "Orchestrator (Neon)"],
+            ),
+            only(
+                window("5h Claude and GPT", 950, 60),
+                &["Claude", "GPT", "Claude Opus 5.5"],
+            ),
+        ]));
+        let ask = |m| match ring(Some(&r), Provider::Antigravity, m, true, NOW) {
+            Ring::Limit(w) => w.short.clone(),
+            Ring::NoLimit => "none".into(),
+            Ring::Unknown(why) => why,
+        };
+        assert_eq!(ask(model("gemini-4-neon")), "5h Gemini");
+        assert_eq!(ask(model("claude-opus-5-5")), "5h Claude and GPT");
+        assert!(ask(Model::default()).contains("not known"));
     }
 
     #[test]

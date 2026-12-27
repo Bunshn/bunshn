@@ -1,0 +1,5 @@
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"session_info_update","title":"Replying With PONG"}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PO"}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"NG"}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"usage_update","used":11970,"size":1048576}}}
+< {"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":11940,"outputTokens":30,"cachedReadTokens":1000,"cachedWriteTokens":0,"thoughtTokens":27,"totalTokens":12970}}}

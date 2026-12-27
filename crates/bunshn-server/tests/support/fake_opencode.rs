@@ -12,6 +12,9 @@
 //! - `[crash]`: exits with "boom" on stderr
 //! - `[die]`: streams "working", then exits silently
 //!
+//! A prompt of Bunshn's goal loop plays a round (`Fake::round`), and `run` as the first argument
+//! judges one (`common::judges`).
+//!
 //! Requests that matter are appended to `fake-opencode.log` in the working directory. With a file
 //! `hang-start` there, it never gets ready.
 
@@ -46,6 +49,8 @@ struct Fake {
     steer: Mutex<String>,
     steered: Notify,
     late_reply: AtomicBool,
+    /// Rounds of the goal so far.
+    rounds: AtomicU64,
 }
 
 impl Fake {
@@ -86,8 +91,95 @@ impl Fake {
         );
     }
 
+    /// A round of the goal: a tool (not with `[idle]`), then "round N". Every step costs
+    /// `[cost USD]`. `[hold N]` stays in round N until it is stopped, `[many N]` takes step after
+    /// step in it, `[ask N]` asks for a permission, `[limit N]` runs into a usage limit, `[child]`
+    /// has a subagent spend as much.
+    async fn round(&self, s: &str, goal: &str, first: bool) {
+        if first {
+            self.rounds.store(0, Ordering::SeqCst);
+        }
+        let n = self.rounds.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = |name| common::tag(goal, name) == Some(n as f64);
+        log(&format!("round {n}"));
+        self.emit("session.execution.started", json!({"sessionID": s}));
+        let start = || {
+            self.emit(
+                "session.step.started",
+                json!({"sessionID": s, "agent": "build"}),
+            )
+        };
+        let end = |s: &str, finish| {
+            let cost = common::tag(goal, "cost").unwrap_or(0.0);
+            self.emit(
+                "session.step.ended",
+                json!({"sessionID": s, "finish": finish, "cost": cost,
+                    "tokens": {"input": 1000, "output": 10, "cache": {"read": 9000, "write": 0}}}),
+            );
+        };
+        let stopped = |reason| {
+            self.emit(
+                "session.execution.interrupted",
+                json!({"sessionID": s, "reason": reason}),
+            );
+        };
+        start();
+        if now("limit") {
+            let error = json!({"type": "provider.go-limit", "message": "OpenCode Go usage limit"});
+            let failed = json!({"sessionID": s, "error": error});
+            return self.emit("session.execution.failed", failed);
+        }
+        if now("hold") {
+            self.interrupt.notified().await;
+            return stopped("user");
+        }
+        if goal.contains("[child]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_child", "parentID": s}),
+            );
+            end("ses_child", "stop");
+        }
+        for step in 0..if now("many") { 100 } else { 1 } {
+            if goal.contains("[idle]") {
+                break;
+            }
+            let call = format!("call_{n}_{step}");
+            self.tool(s, &call);
+            if now("ask") && self.ask(s, &call).await == "reject" {
+                return stopped("permission");
+            }
+            self.emit(
+                "session.tool.success",
+                json!({"sessionID": s, "id": call, "content": []}),
+            );
+            end(s, "tool-calls");
+            let wait = std::time::Duration::from_millis(40);
+            if tokio::time::timeout(wait, self.interrupt.notified())
+                .await
+                .is_ok()
+            {
+                log(&format!("stopped after step {}", step + 1));
+                return stopped("user");
+            }
+            start();
+        }
+        let m = json!({"sessionID": s, "assistantMessageID": format!("msg_{n}"), "ordinal": 0,
+            "text": format!("round {n}")});
+        self.emit("session.text.ended", json!({"sessionID": s}));
+        let mut d = m.clone();
+        d["delta"] = m["text"].clone();
+        self.emit("session.text.delta", d);
+        self.emit("session.text.ended", m);
+        end(s, "stop");
+        self.emit("session.execution.succeeded", json!({"sessionID": s}));
+    }
+
     async fn run(&self, sid: String, text: String) {
         let s = sid.as_str();
+        if let Some(goal) = common::goal_in(&text) {
+            return self.round(s, goal, text.contains("Work until")).await;
+        }
         self.emit("session.execution.started", json!({"sessionID": s}));
         self.emit(
             "session.step.started",
@@ -450,6 +542,17 @@ fn base64(input: &[u8]) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Some((text, usd)) = common::judges("fake-opencode.log") {
+        println!("{}", json!({"type": "step_start", "part": {}}));
+        println!(
+            "{}",
+            json!({"type": "text", "part": {"type": "text", "text": text}})
+        );
+        let tokens = json!({"input": 100, "output": 5, "cache": {"read": 10, "write": 0}});
+        let part = json!({"type": "step-finish", "cost": usd, "tokens": tokens});
+        println!("{}", json!({"type": "step_finish", "part": part}));
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
     log(&format!(
@@ -482,6 +585,7 @@ async fn main() {
         next: AtomicU64::new(1),
         reply: Mutex::new(None),
         late_reply: AtomicBool::new(false),
+        rounds: AtomicU64::new(0),
         interrupt: Notify::new(),
         steer: Mutex::default(),
         steered: Notify::new(),

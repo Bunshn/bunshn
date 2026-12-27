@@ -8,7 +8,7 @@
 // installs the files of a release that is about to go out, with the key in the scripts. In CI only.
 // Needs, for the stand-ins: a C compiler and, on Linux, dpkg-deb; on Windows makensis on PATH.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { createServer } from "node:http";
@@ -90,6 +90,7 @@ function build(v, key, { server = v, desktopNeeds = [] } = {}) {
   const end = windows ? ".exe" : "";
   compile(join(dir, `bunshn-server${end}`), `bunshn-server ${server}`);
   compile(join(dir, `bunshn-desktop${end}`), `bunshn-desktop ${v}`, desktopNeeds);
+  if (mac) compile(join(dir, "bunshn-updater"), `bunshn-updater ${v}`);
   if (windows) execFileSync("pwsh", ["-NoProfile", "-File", at("packaging/windows/package.ps1"), "-Dir", dir, "-Version", v, "-Product", product]);
   else execFileSync("sh", [at(`packaging/${mac ? "macos" : "linux"}/package.sh`), dir, v], { stdio: "pipe" });
   fs.mkdirSync(folderOf(v));
@@ -269,6 +270,15 @@ test("the scripts trust the keys that the updater trusts", () => {
   assert.deepEqual(ps.split(",").map((k) => k.trim().replace(/^'|'$/g, "")), keys);
 });
 
+test("the updater of macOS, which runs outside the app, counts as Bunshn", { skip: windows }, () => {
+  const running = /^running\(\) \{\n[\s\S]*?^\}$/m.exec(source.replaceAll("\r", ""))[0];
+  const check = (program) => spawnSync("sh", ["-c", `${running}\nps() { echo "$program"; }\nrunning`], {
+    env: { PATH: process.env.PATH, system: "macos", app: join(work, "nothing"), data: "/Users/a/Library/Application Support/bunshn", program },
+  }).status;
+  assert.equal(check("/Users/a/Library/Application Support/bunshn-app/0123456789abcdef/bunshn-updater"), 0);
+  assert.equal(check("/Users/b/Library/Application Support/bunshn-app/0123456789abcdef/bunshn-updater"), 1);
+});
+
 for (const shell of shells) {
   describe(`${script} in ${shell}`, () => {
     if (real) {
@@ -328,6 +338,20 @@ for (const shell of shells) {
         await refuses(shell, { uninstall: true }, /Bunshn is running/);
       } finally {
         await new Promise((done) => running.on("close", done).kill());
+      }
+    });
+
+    test("refuses while the updater runs", { skip: !mac }, async () => {
+      const folder = join(`${data}-app`, "0123456789abcdef");
+      fs.mkdirSync(folder, { recursive: true });
+      fs.copyFileSync(exe("bunshn-updater"), join(folder, "bunshn-updater"));
+      const running = spawn(join(folder, "bunshn-updater"), [], { stdio: "ignore" });
+      await new Promise((done, failed) => running.on("spawn", done).on("error", failed));
+      try {
+        await refuses(shell, { dev: true }, /Bunshn is running/);
+      } finally {
+        await new Promise((done) => running.on("close", done).kill());
+        fs.rmSync(`${data}-app`, { recursive: true });
       }
     });
 

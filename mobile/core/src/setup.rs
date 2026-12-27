@@ -4,7 +4,7 @@
 
 use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
-    harness_key, harness_name, matches, mode_label, model_list,
+    harness_key, harness_name, matches, mode_label, mode_name, model_list,
 };
 use bunshn_client::complete::{self, word_at};
 use bunshn_client::unsent::{all, both};
@@ -23,7 +23,7 @@ use crate::{Inner, Link, Pending};
 pub struct Setup {
     /// It may go to another project: it is not for a certain thread.
     pub movable: bool,
-    /// "claude", "opencode", "codex" or "grok".
+    /// "claude", "opencode", "codex", "grok" or "antigravity".
     pub harness: String,
     /// "Claude Code · Opus 5.5 · High".
     pub agent: String,
@@ -380,7 +380,13 @@ impl State {
                 EFFORTS.iter().map(one).collect()
             }
             Part::Mode => {
-                let one = |(name, m): &(&str, _)| pick(to_string(m), name, *m == s.permission_mode);
+                let one = |(_, m): &(&str, _)| {
+                    pick(
+                        to_string(m),
+                        mode_name(s.provider, *m),
+                        *m == s.permission_mode,
+                    )
+                };
                 MODES.iter().map(one).collect()
             }
             Part::Checkout => {
@@ -749,7 +755,7 @@ mod tests {
             };
             [of(|p| p.on), of(|p| p.listed), of(|p| p.free)]
         };
-        let all = "claude opencode codex grok";
+        let all = "claude opencode codex grok antigravity";
         assert_eq!(harnesses(&s), ["codex", "codex", all]);
         // A look at another one changes nothing.
         assert_eq!(s.change(Part::Harness, "claude"), None);

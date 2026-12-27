@@ -1,6 +1,7 @@
 //! Composer completions (`Request::ListCommands`): each harness's slash commands, skills and
 //! agents, asked of the harness itself in the project folder and cached for a while. Claude
-//! `initialize`, Codex `skills/list`, a short-lived `opencode serve`, `grok inspect --json`.
+//! `initialize`, Codex `skills/list`, a short-lived `opencode serve`, `grok inspect --json`,
+//! and Antigravity's `available_commands_update`.
 //! Claude's `initialize` also gives its models and agents (`ListModels`, `ListAgents`).
 
 use std::{
@@ -125,6 +126,7 @@ pub async fn probe(
             .collect::<Vec<_>>()
             .into(),
         Provider::Grok => grok(bin, dir).await?.into(),
+        Provider::Antigravity => antigravity(bin, dir).await?.into(),
     })
 }
 
@@ -342,6 +344,75 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>>
         .collect())
 }
 
+/// Antigravity: a short-lived `agy acp --stdio` session emits `available_commands_update` right
+/// after `session/new`, listing slash commands and discovered workspace/global skills.
+pub async fn antigravity(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
+    let mut cmd = crate::defaults::command(bin, Path::new(dir));
+    cmd.args(["acp", "--stdio"]).stdin(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let _tree = crate::job::contain(&child);
+    let mut stdin = child.stdin.take().expect("piped");
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name": "bunshn", "version": env!("CARGO_PKG_VERSION")},
+        },
+    });
+    let new = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {"cwd": dir, "mcpServers": []},
+    });
+    stdin
+        .write_all(format!("{init}\n{new}\n").as_bytes())
+        .await?;
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        while let Some(l) = lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                continue;
+            };
+            if v["id"] == 2 && v["error"].is_object() {
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("session/new failed");
+                anyhow::bail!("antigravity: {msg}");
+            }
+            if v["method"] == "session/update"
+                && v["params"]["update"]["sessionUpdate"] == "available_commands_update"
+            {
+                return Ok(parse_antigravity(&v["params"]["update"]));
+            }
+        }
+        anyhow::bail!("antigravity closed before listing commands")
+    })
+    .await;
+    drop(stdin);
+    let _ = child.kill().await;
+    res?
+}
+
+fn parse_antigravity(update: &Value) -> Vec<CommandInfo> {
+    update["availableCommands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(item(
+                CommandKind::Command,
+                "/",
+                c["name"].as_str()?,
+                c["description"].as_str(),
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod real {
     /// `cargo test -p bunshn-server --lib -- --ignored real_commands --nocapture`
@@ -365,6 +436,7 @@ mod real {
         );
         show("grok", super::grok(&"grok".into(), dir).await);
         show("opencode", super::opencode(&"opencode".into(), dir).await);
+        show("antigravity", super::antigravity(&"agy".into(), dir).await);
     }
 }
 
@@ -442,5 +514,15 @@ mod tests {
         );
         let texts: Vec<_> = o.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["/init", "$opencode", "@oracle"]);
+        let a = parse_antigravity(&json!({
+            "availableCommands": [
+                {"name": "plan", "description": "Plan before coding"},
+                {"name": "compact", "description": "Summarize history"},
+            ]
+        }));
+        assert_eq!(
+            (a.len(), a[0].text.as_str(), a[0].description.as_deref()),
+            (2, "/plan", Some("Plan before coding"))
+        );
     }
 }

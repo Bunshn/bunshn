@@ -875,3 +875,32 @@ fn what_was_written_on_a_page_goes_with_its_computer() {
     phone.core.save();
     assert!(!store.exists());
 }
+
+#[test]
+fn automations_stay_without_the_computer_and_when_it_is_back() {
+    let daily = |id: &str| bunshn_protocol::Automation {
+        id: id.into(),
+        project_id: ProjectId("p".into()),
+        name: id.into(),
+        prompt: "Go".into(),
+        trigger: bunshn_protocol::Trigger::Every { minutes: 60 },
+        target: bunshn_protocol::AutomationTarget::NewThread,
+        enabled: true,
+        created_by: None,
+        last_run: None,
+        next_run: None,
+        last_error: None,
+    };
+    let phone = read(&[]);
+    phone.event(11, Event::AutomationSaved(daily("x")));
+    let phone = start(phone.stop());
+    let names = || {
+        let rows = phone.core.automations().into_iter();
+        rows.map(|r| r.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["x"]);
+    phone.at(11, 12);
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.event(12, Event::AutomationSaved(daily("y")));
+    assert_eq!(names(), ["x", "y"]);
+}

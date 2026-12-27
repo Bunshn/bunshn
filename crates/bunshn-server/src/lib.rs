@@ -3,6 +3,7 @@
 mod acp;
 mod acp_adapter;
 mod actions;
+mod antigravity;
 mod attachments;
 mod automation;
 mod branches;
@@ -18,6 +19,7 @@ mod folders;
 mod forge;
 mod git;
 mod goal;
+mod goalcheck;
 mod grok;
 mod handoff;
 mod harness;
@@ -109,6 +111,8 @@ pub struct Config {
     pub codex_bin: Option<PathBuf>,
     /// The `grok` executable; defaults to `BUNSHN_GROK_BIN`, then a lookup on `PATH`.
     pub grok_bin: Option<PathBuf>,
+    /// The `agy` executable; defaults to `BUNSHN_ANTIGRAVITY_BIN`, then a lookup on `PATH`.
+    pub antigravity_bin: Option<PathBuf>,
     /// GitHub REST API base for github.com pull requests; `None` means
     /// `https://api.github.com`, an empty string disables the REST path.
     pub github_api: Option<String>,
@@ -184,6 +188,7 @@ struct Core {
     opencode: opencode::OpenCode,
     codex: CodexAdapter,
     grok: AcpAdapter,
+    antigravity: AcpAdapter,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
     /// The executable of each harness, for `ListHarnesses`.
@@ -471,6 +476,7 @@ impl Core {
             Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
             Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
             Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
+            Provider::Antigravity => self.antigravity.send_turn(ctx, turn_id, text).await,
         }
         // Stop came while the harness took the prompt: now it can be told.
         let stopped = lock(&self.starting).remove(&thread_id);
@@ -517,6 +523,7 @@ impl Core {
             Provider::OpenCode => self.opencode.steer(ctx, text).await,
             Provider::Codex => self.codex.steer(ctx, text).await,
             Provider::Grok => self.grok.steer(ctx, text).await,
+            Provider::Antigravity => self.antigravity.steer(ctx, text).await,
         }
     }
 
@@ -526,6 +533,7 @@ impl Core {
             Provider::OpenCode => self.opencode.interrupt(thread_id).await,
             Provider::Codex => self.codex.interrupt(thread_id).await,
             Provider::Grok => self.grok.interrupt(thread_id).await,
+            Provider::Antigravity => self.antigravity.interrupt(thread_id).await,
         }
     }
 
@@ -888,6 +896,10 @@ impl Core {
                     self.grok
                         .answer_approval(&approval_id, decision, message)
                         .await?
+                } else if self.antigravity.has_approval(&approval_id) {
+                    self.antigravity
+                        .answer_approval(&approval_id, decision, message)
+                        .await?
                 } else {
                     self.claude
                         .answer_approval(&approval_id, decision, message)
@@ -940,7 +952,7 @@ impl Core {
                             .agents,
                         None,
                     ),
-                    Provider::Codex => (Vec::new(), None),
+                    Provider::Codex | Provider::Antigravity => (Vec::new(), None),
                 };
                 Ok(Response::Agents { agents, current })
             }
@@ -953,6 +965,11 @@ impl Core {
                         .await
                         .map_err(internal_err)?,
                     Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal_err)?,
+                    Provider::Antigravity => self
+                        .antigravity
+                        .list_models(&ctx)
+                        .await
+                        .map_err(internal_err)?,
                     Provider::Codex => {
                         (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
@@ -979,6 +996,7 @@ impl Core {
                     Provider::OpenCode => defaults::opencode(&bin, &dir).await,
                     Provider::Codex => self.codex.default_model().await,
                     Provider::Grok => defaults::grok(&bin, &dir).await,
+                    Provider::Antigravity => defaults::antigravity(&bin, &dir).await,
                 }
                 .map_err(internal_err)?;
                 self.defaults.store(provider, m.clone());
@@ -1424,7 +1442,7 @@ impl Core {
                             Provider::ClaudeCode => self.claude.set_mode(&ctx),
                             Provider::Grok => self.grok.set_mode(&ctx),
                             // Theirs starts with the next turn.
-                            Provider::OpenCode | Provider::Codex => {}
+                            Provider::OpenCode | Provider::Codex | Provider::Antigravity => {}
                         }
                     }
                 }
@@ -1631,8 +1649,8 @@ impl Core {
                 Provider::ClaudeCode => self.claude.tool_servers(&ctx, start).await,
                 Provider::OpenCode => self.opencode.tool_servers(&ctx, start).await,
                 Provider::Codex => self.codex.tool_servers(&ctx, start).await,
-                // Grok does not say.
-                Provider::Grok => Ok(Vec::new()),
+                // Grok and Antigravity do not say over ACP.
+                Provider::Grok | Provider::Antigravity => Ok(Vec::new()),
             }
             .map_err(internal_err)?;
             let list = self.with_shared(list);
@@ -1652,6 +1670,7 @@ impl Core {
         self.opencode.end_session(id).await;
         self.codex.end_session(id).await;
         self.grok.end_session(id).await;
+        self.antigravity.end_session(id).await;
     }
 
     /// Take the thread's session, if it has one, along to the project's own folder, where the
@@ -1669,6 +1688,7 @@ impl Core {
             Provider::OpenCode => self.opencode.move_session(&ctx).await,
             Provider::Codex => self.codex.move_session(&ctx).await,
             Provider::Grok => self.grok.move_session(&ctx).await,
+            Provider::Antigravity => self.antigravity.move_session(&ctx).await,
         };
         moved
             .inspect_err(|e| eprintln!("moving a session: {e:#}"))
@@ -1681,6 +1701,7 @@ impl Core {
         self.opencode.end_unused(before).await;
         self.codex.end_unused(before).await;
         self.grok.end_unused(before).await;
+        self.antigravity.end_unused(before).await;
         self.shared.end_unused(before);
     }
 }
@@ -1807,12 +1828,15 @@ impl Server {
             .map_or_else(claude::resolve_bin, PathBuf::into_os_string);
         let opencode_spec = opencode::spec(config.opencode_bin.map(PathBuf::into_os_string));
         let grok_spec = grok::spec(config.grok_bin.map(PathBuf::into_os_string));
+        let antigravity_spec =
+            antigravity::spec(config.antigravity_bin.map(PathBuf::into_os_string));
         let codex_bin = codex::resolve(config.codex_bin.map(PathBuf::into_os_string));
         let bins = vec![
             (Provider::ClaudeCode, claude_bin.clone()),
             (Provider::OpenCode, opencode_spec.bin.clone()),
             (Provider::Codex, codex_bin.clone()),
             (Provider::Grok, grok_spec.bin.clone()),
+            (Provider::Antigravity, antigravity_spec.bin.clone()),
         ];
         let voices = Arc::new(speak::Voices::new(&config.data_dir));
         let core = Arc::new(Core {
@@ -1844,6 +1868,7 @@ impl Server {
             },
             codex: CodexAdapter::new(store.clone(), codex_bin),
             grok: AcpAdapter::new(store.clone(), grok_spec),
+            antigravity: AcpAdapter::new(store.clone(), antigravity_spec),
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
@@ -1945,6 +1970,7 @@ impl Server {
         self.core.opencode.shutdown().await;
         self.core.codex.shutdown().await;
         self.core.grok.shutdown().await;
+        self.core.antigravity.shutdown().await;
         self.core.terminals.close_all();
         self.core.lsp.close_all().await;
         self.endpoint.close(0u32.into(), b"shutdown");
@@ -2553,6 +2579,7 @@ mod tests {
             opencode_acp: true,
             codex_bin: none.clone(),
             grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
             github_api: Some(String::new()),
             forge_clients: Vec::new(),
             mcp_bin: none.clone(),
@@ -2686,6 +2713,7 @@ mod tests {
             opencode_acp: true,
             codex_bin: none.clone(),
             grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
             github_api: Some(String::new()),
             forge_clients: Vec::new(),
             mcp_bin: none.clone(),
@@ -2731,6 +2759,7 @@ mod tests {
             opencode_acp: true,
             codex_bin: none.clone(),
             grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
             github_api: Some(String::new()),
             forge_clients: Vec::new(),
             mcp_bin: none.clone(),
@@ -2787,6 +2816,7 @@ mod tests {
             opencode_acp: true,
             codex_bin: none.clone(),
             grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
             github_api: Some(String::new()),
             forge_clients: Vec::new(),
             mcp_bin: none.clone(),

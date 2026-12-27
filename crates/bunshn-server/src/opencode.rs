@@ -18,10 +18,15 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         name: "opencode",
         bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_OPENCODE_BIN", "opencode")),
         args: vec!["acp".into()],
+        extra_args: |_| Vec::new(),
         folder_arg: None,
         fork: None,
         env,
         mode,
+        modes_are_agents: true,
+        steers: false,
+        command_key: "command",
+        command_tool: None,
         after_open: |_| Vec::new(),
     }
 }
