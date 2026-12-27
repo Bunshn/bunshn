@@ -749,7 +749,7 @@ impl BunshnApp {
                             query,
                             &p.name,
                             "folder-git-2",
-                            p.main_thread().map(|_| short_path(&p.path)),
+                            p.folder().map(short_path),
                             Right::None,
                             Act::Project(p.id.clone()),
                         ),

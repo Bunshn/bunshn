@@ -52,6 +52,10 @@ class Dictation(private val app: App) {
     private val scope = MainScope()
     private val clips = mutableStateListOf<Job>()
     private var limit: Job? = null
+    private var into: ((String) -> Unit)? = null
+
+    /** The one that `into` is waiting for. */
+    private var aside: Job? = null
 
     /** The mic is on. */
     var listening by mutableStateOf(false)
@@ -69,7 +73,9 @@ class Dictation(private val app: App) {
     /** What was said is on its way to text. */
     val writing get() = clips.isNotEmpty()
 
-    fun start() {
+    /** `into` gets the words, if they are not for the message box. */
+    fun start(into: ((String) -> Unit)? = null) {
+        this.into = into
         levels.clear()
         seconds = 0
         listening = recorder.start(app, app.prefs.mic) { level, length ->
@@ -97,23 +103,34 @@ class Dictation(private val app: App) {
             "custom" -> Polish.CUSTOM
             else -> Polish.CLEAN
         }
+        val into = into
         // What was picked before is a part of what is said.
         val key = app.here()?.key
         val copies = app.copying.filterValues { it == key }.keys.toList()
         val clip = scope.launch {
             try {
                 copies.joinAll()
-                app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
+                if (into == null) app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
+                else into(app.core.writeDown(pcm, mode, app.prefs.polishCustom))
             } catch (e: CoreException.Failed) {
                 error = e.why
             }
         }
+        if (into != null) aside = clip
         clips += clip
         clip.invokeOnCompletion { clips -= clip }
     }
 
     /** Throw away what was said and is not written down yet. */
     fun forget() = clips.toList().forEach { it.cancel() }
+
+    /** The place that `into` writes to is gone; words for the message box still get there. */
+    fun leave() {
+        if (into != null) stop()
+        into = null
+        aside?.cancel()
+        aside = null
+    }
 
     /** Turn the mic off and return what was recorded, if it was on. */
     fun stop(): ByteArray? {

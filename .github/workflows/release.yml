@@ -180,7 +180,8 @@ jobs:
         id: upload
         with:
           name: release-update
-          path: dist/bunshn-*-update.txt
+          # The list, and its signature for `ssh-keygen` (the install scripts).
+          path: dist/bunshn-*-update.txt*
           if-no-files-found: ignore
 
   mobile:

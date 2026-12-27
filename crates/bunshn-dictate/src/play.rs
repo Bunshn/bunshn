@@ -8,6 +8,7 @@ use std::sync::{
 
 use crate::Error;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 struct Control {
     stop: AtomicBool,
@@ -82,12 +83,15 @@ impl Drop for Playing {
 }
 
 /// Samples made at a time: 15 ms of the voice's 24 kHz, a few waves of the deepest one.
+#[cfg_attr(not(windows), allow(dead_code))]
 const HOP: usize = 360;
 /// How far around the right place the best fitting wave is looked for.
+#[cfg_attr(not(windows), allow(dead_code))]
 const SEEK: isize = 240;
 
 /// Speech at another speed and the same pitch: pieces of it overlap, each taken from where it
 /// continues the wave of the last one best (WSOLA). At speed 1 it is the speech itself.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Stretch {
     pcm: Vec<i16>,
     /// Where the next piece belongs.
@@ -96,6 +100,7 @@ struct Stretch {
     next: isize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Stretch {
     fn new(pcm: Vec<i16>) -> Self {
         Self {

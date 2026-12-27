@@ -528,6 +528,7 @@ fn a_thread_needs_no_project(cx: &mut TestAppContext) {
         app.new_draft_here(window, cx);
         assert_eq!(app.draft.as_ref().unwrap().project_id.0, "none");
         assert!(!app.can_new_worktree(), "there is nothing to branch from");
+        assert_eq!(app.ws_label(), "No folder");
 
         // Its newest thread stands for it, never a sub-thread or an archived one.
         app.threads = (1..=4).map(working).collect();
@@ -548,6 +549,18 @@ fn a_thread_needs_no_project(cx: &mut TestAppContext) {
         app.new_draft_here(window, cx);
         assert_eq!(app.draft.as_ref().unwrap().project_id.0, "a");
         assert!(app.can_new_worktree());
+        assert_eq!(app.ws_label(), "Local checkout");
+
+        // A project may have no folder either. A thread that began there keeps its own.
+        app.projects[0].path.clear();
+        assert_eq!(app.ws_label(), "No folder");
+        app.draft = None;
+        let id = app.threads[0].id.clone();
+        app.threads[0].project_id.0 = "a".into();
+        app.threads[0].workspace = bunshn_protocol::Workspace::Folder { path: "t1".into() };
+        app.projects[0].path = "a".into();
+        app.selected = Some(id);
+        assert_eq!(app.ws_label(), "No folder");
     });
 }
 

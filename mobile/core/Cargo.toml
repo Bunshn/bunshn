@@ -11,6 +11,8 @@ publish.workspace = true
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+# Reads what a command writes to its terminal, as the desktop and server do.
+alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = "1"
 # Colours shared by every Bunshn app and site.
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
