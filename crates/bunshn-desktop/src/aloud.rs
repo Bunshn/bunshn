@@ -184,7 +184,15 @@ impl BunshnApp {
             return;
         };
         self.aloud.then = Some((thread, key));
-        self.voice_look(cx);
+        self.look_and_read(cx);
+    }
+
+    fn look_and_read(&mut self, cx: &mut Context<Self>) {
+        // Before the voice is downloaded for nothing.
+        match no_player() {
+            Some(why) => self.aloud_fail(&why, cx),
+            None => self.voice_look(cx),
+        }
     }
 
     /// Whether the voice knows the language of a reply.
@@ -490,7 +498,7 @@ impl BunshnApp {
             Some(VoiceState::Missing { why, .. }) if why.is_some() && *why == failed => {
                 self.voice_download(cx)
             }
-            _ => self.voice_look(cx),
+            _ => self.look_and_read(cx),
         }
     }
 
@@ -1032,6 +1040,11 @@ fn voice_label(id: &str) -> String {
 }
 
 type Ended = async_channel::Sender<Result<(), String>>;
+
+fn no_player() -> Option<String> {
+    let missing = bunshn_dictate::play::missing().filter(|_| !cfg!(test));
+    missing.map(|e| format!("Reading aloud: {e}"))
+}
 
 #[cfg(not(test))]
 fn play(audio: Audio, speed: f32, ended: Ended) -> Result<Sound, String> {
