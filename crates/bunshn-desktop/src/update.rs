@@ -14,7 +14,7 @@ use bunshn_update::{
     unsettled, wait_for_server_end,
 };
 pub use bunshn_update::{
-    CURRENT, Folder, Got, Hold, Version, current, find, install_line, page, program,
+    CURRENT, EVERY, Folder, Got, Hold, Limited, Version, current, find, install_line, page, program,
 };
 
 /// Wait for the Bunshn that started this one to end (its end closes our stdin).

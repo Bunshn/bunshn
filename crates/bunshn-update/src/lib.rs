@@ -24,14 +24,18 @@ use futures_lite::io::AsyncReadExt as _;
 use ring::{digest, signature};
 
 mod app;
+mod limited;
 mod system;
 pub use app::{Hold, alert, updater};
+pub use limited::Limited;
 pub use system::system_program;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const KEYS: &str = include_str!("../update-keys.txt");
 const API: &str = "https://api.github.com/repos/Bunshn/bunshn";
 const DOWNLOADS: &str = "https://github.com/Bunshn/bunshn/releases";
+/// How often the desktop looks for a new version by itself.
+pub const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long a server may take to end its agents and itself.
 pub const SERVER_END: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
@@ -266,6 +270,11 @@ impl Source {
 
     /// The newest version of this line, if this install is behind it.
     pub async fn find(&self, current: Version) -> Result<Option<Version>> {
+        self.find_after(current, 0).await
+    }
+
+    /// `find`, after `limited` looks in a row that met GitHub's limit.
+    async fn find_after(&self, current: Version, limited: u32) -> Result<Option<Version>> {
         let api = self.feed.clone().unwrap_or_else(|| API.to_owned());
         // GitHub's "latest" is never a pre-release, and `newest` would not take one either.
         let url = if current.is_dev() {
@@ -273,7 +282,8 @@ impl Source {
         } else {
             format!("{api}/releases/latest")
         };
-        newest(current, &self.get(&url).await?, OWN_LIST)
+        let answer = limited::get(curl(&url, self.feed.is_some())?, limited).await?;
+        newest(current, &answer, OWN_LIST)
     }
 
     /// Where the files of `v` are.
@@ -324,22 +334,30 @@ fn curl_failed(stderr: &[u8]) -> anyhow::Error {
     anyhow!("{}", text.lines().last().unwrap_or("curl failed").trim())
 }
 
-/// A small text.
-async fn get(url: &str, http: bool) -> Result<Vec<u8>> {
+/// What `cmd` prints, a small text, and how it ended.
+async fn run(mut cmd: async_process::Command) -> Result<(Vec<u8>, Result<()>)> {
     const MAX: u64 = 4 << 20;
-    let mut child = curl(url, http)?.stdout(Stdio::piped()).spawn()?;
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
     let mut body = Vec::new();
     let out = child.stdout.take().context("curl")?;
     out.take(MAX + 1).read_to_end(&mut body).await?;
     ensure!(body.len() as u64 <= MAX, "the answer is too long");
     let done = child.output().await?;
-    ensure!(done.status.success(), curl_failed(&done.stderr));
-    Ok(body)
+    let good = done.status.success();
+    let end = good.then_some(()).ok_or_else(|| curl_failed(&done.stderr));
+    Ok((body, end))
 }
 
-/// The newest version of this line, if this install is behind it.
-pub async fn find(current: Version) -> Result<Option<Version>> {
-    Source::real().find(current).await
+/// A small text.
+async fn get(url: &str, http: bool) -> Result<Vec<u8>> {
+    let (body, end) = run(curl(url, http)?).await?;
+    end.map(|()| body)
+}
+
+/// The newest version of this line, if this install is behind it. `limited`: how many looks in a
+/// row met GitHub's limit before this one.
+pub async fn find(current: Version, limited: u32) -> Result<Option<Version>> {
+    Source::real().find_after(current, limited).await
 }
 
 /// Where a person downloads a version.

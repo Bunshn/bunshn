@@ -265,7 +265,9 @@ On your computer: `node --test scripts/install.test.mjs` (Windows: with `makensi
 ## Updates
 
 Bunshn updates itself (`crates/bunshn-desktop/src/update.rs`, `updater.rs`). It looks at GitHub 15
-seconds after the start and every 6 hours, with the system's `curl`:
+seconds after the start and every 6 hours, with the system's `curl`. When GitHub's limit on requests
+(60 an hour for one address) stops that, it looks again up to 5 minutes after the limit ends
+(`crates/bunshn-protocol/src/limit.rs`); the phone app does at its next opening after that:
 
 ```
 GitHub releases ─ newer, same line? ─ signed list ─ download ─ size, SHA-256 ─ "Restart to update"
