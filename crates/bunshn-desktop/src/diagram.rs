@@ -580,6 +580,21 @@ impl BunshnApp {
             State::Ready { image, w, h } => Some((image.clone(), *w, *h)),
             _ => None,
         };
+        #[cfg(target_os = "linux")]
+        let browser = (kind == Kind::Html).then(|| {
+            let src = src.to_owned();
+            Button::new(ElementId::Name(format!("browser-{id}").into()))
+                .ghost()
+                .xsmall()
+                .icon(icon("external-link"))
+                .label("Open in browser")
+                .tooltip("With scripts on")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_in_browser(src.clone(), window, cx);
+                }))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let browser: Option<Button> = None;
         let header = div()
             .flex()
             .items_center()
@@ -615,6 +630,7 @@ impl BunshnApp {
                         })),
                 )
             })
+            .children(browser)
             .child(
                 Clipboard::new(ElementId::Name(format!("copy-{id}").into()))
                     .value(src.to_owned())

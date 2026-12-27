@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+#[cfg(target_os = "linux")]
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -42,6 +44,33 @@ impl BunshnApp {
         // New webview: send its bounds again on the next paint.
         self.preview_rect.set(None);
         self.set_panel_tab(PanelTab::Preview, window, cx);
+    }
+
+    /// Opens `src` in the default browser, with its scripts on: where no webview fits in a tab.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_in_browser(
+        &mut self,
+        src: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pal = palette(cx);
+        let base = Base::of(&pal, cx.theme().is_dark(), pal.background);
+        let dir = self.data_dir.clone();
+        let saved = cx
+            .background_executor()
+            .spawn(async move { crate::browser::save_page(&src, &base, &dir) });
+        cx.spawn_in(window, async move |_, cx| {
+            let saved = saved.await;
+            let _ = cx.update(|window, cx| match saved {
+                Ok(url) => cx.open_url(url.as_str()),
+                Err(e) => window.push_notification(
+                    Notification::error(format!("Could not save the page: {e}")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {

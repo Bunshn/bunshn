@@ -67,6 +67,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 # Tray icon and one running Bunshn (linux.rs). ksni brings only itself and task-local; the others
 # are already in the lock file through gpui.
+base64 = "0.22" # browser.rs; in the lock file through alacritty_terminal
 ksni = { version = "0.3.9", default-features = false, features = ["async-io"] }
 raw-window-handle = "0.6"
 x11rb = "0.13"

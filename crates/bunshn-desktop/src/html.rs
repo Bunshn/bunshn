@@ -4,14 +4,14 @@
 //! `IDLE` without work. On Windows it is WebView2 (through `wry`) in an off-screen tool window on
 //! its own thread with its own message loop (WebView2 runs nested message loops, which must never
 //! run inside GPUI). The page is laid out at the chat's width, measured, resized to its height and
-//! captured as a PNG. Snapshots run one at a time. Other platforms report that HTML is not drawn
-//! yet, so the source shows as code.
+//! captured as a PNG. Snapshots run one at a time. On Linux an installed browser does it
+//! (`browser.rs`). macOS reports that HTML is not drawn yet, so the source shows as code.
 //!
 //! The page is untrusted (agent output): a CSP blocks every network fetch (only inline styles and
 //! `data:` images or fonts load), scripts are off, navigation and new windows are refused, and the
 //! profile is in-memory (incognito).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -20,11 +20,11 @@ use gpui_kit::*;
 #[cfg(windows)]
 pub const IDLE: Duration = Duration::from_secs(60);
 /// A snapshot that has not finished by then is abandoned and the webview restarted.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// Tallest page captured, in CSS px.
-#[cfg(windows)]
-const MAX_HEIGHT: f32 = 4000.;
+#[cfg(any(windows, target_os = "linux"))]
+pub const MAX_HEIGHT: f32 = 4000.;
 
 /// A captured page: PNG bytes and its size in CSS px.
 pub struct Snapshot {
@@ -48,8 +48,13 @@ pub struct Base {
 /// Blocks every fetch; only inline styles and `data:` images and fonts load.
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 /// The same plus inline scripts, for the interactive preview.
-const CSP_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
+pub const CSP_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
     font-src data:; script-src 'unsafe-inline'";
+/// WebRTC sends past the CSP and the proxy, so pages with scripts do not get it. Runs before the
+/// page's own scripts.
+#[cfg(any(windows, target_os = "linux"))]
+pub const NO_WEBRTC: &str =
+    "for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[k]";
 
 /// The document the webview loads: the CSP and base styles in the head, then the agent's HTML,
 /// whose own styles come later and win. `scripts` allows inline scripts (the preview tab).
@@ -110,8 +115,13 @@ impl BoundsSink {
 
 #[cfg(not(windows))]
 impl Host {
+    #[cfg(target_os = "linux")]
+    pub fn request(&self, html: String, width: f32, reply: Reply, _: &std::path::Path) {
+        crate::browser::request(html, width, reply);
+    }
+    #[cfg(not(target_os = "linux"))]
     pub fn request(&self, _: String, _: f32, reply: Reply, _: &std::path::Path) {
-        let _ = reply.try_send(Err("HTML is only drawn on Windows so far".into()));
+        let _ = reply.try_send(Err("HTML is not drawn on this system yet".into()));
     }
     pub fn open_preview(&self, _: String, _: &Window, _: &std::path::Path) -> bool {
         false
@@ -158,7 +168,7 @@ mod win {
 
     use gpui_kit::Window;
 
-    use super::{MAX_HEIGHT, PreviewRect, Reply, Snapshot};
+    use super::{MAX_HEIGHT, NO_WEBRTC, PreviewRect, Reply, Snapshot};
 
     /// Chromium flags that keep the helper processes down (~108 MB private instead of ~136 MB)
     /// and cut the network. The CSP blocks fetches, but not a page's hints to connect to a host
@@ -167,11 +177,6 @@ mod win {
         --proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback> \
         --host-resolver-rules=\"MAP * ~NOTFOUND\" \
         --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI";
-
-    /// WebRTC sends past the CSP and the proxy, so pages with scripts do not get it. Runs in
-    /// every frame before the page's own scripts.
-    const NO_WEBRTC: &str =
-        "for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[k]";
 
     struct Job {
         html: String,
@@ -781,8 +786,8 @@ mod win {
 }
 
 /// WebView2 loads HTML through a data URL; keep pages well under its 2 MB limit.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn truncate_for_webview(html: &str) -> String {
+#[cfg(any(windows, target_os = "linux"))]
+pub fn truncate_for_webview(html: &str) -> String {
     const MAX: usize = 1_000_000;
     if html.len() <= MAX {
         return html.to_owned();
