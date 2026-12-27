@@ -110,6 +110,23 @@ fn rank(provider: Provider, mode: PermissionMode) -> u8 {
     }
 }
 
+/// Whether an agent in `me` may give a thread that runs `was` the harness `to`; its mode stays.
+pub fn may_switch(
+    me: &Thread,
+    was: (Provider, PermissionMode),
+    to: Provider,
+) -> Result<(), String> {
+    let own = rank(me.provider, me.permission_mode);
+    if rank(to, was.1) > own.max(rank(was.0, was.1)) {
+        return Err(
+            "Antigravity edits files without asking in default mode, which you cannot do: \
+             choose another harness, or ask the user to switch the main thread"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 impl ChildSetup {
     /// Refuse what the parent does not have itself.
     pub fn check(&self, parent: &Thread, access: AgentAccess) -> Result<(), ProtoError> {
@@ -222,6 +239,28 @@ pub(crate) mod tests {
         assert!(ok((Antigravity, Default), None, None));
         assert!(ok((Antigravity, Default), Some(ClaudeCode), None));
         assert!(!ok((Antigravity, Default), None, Some(AcceptEdits)));
+    }
+
+    #[test]
+    fn a_switch_to_antigravity_gives_no_more_than_the_agent_has() {
+        use PermissionMode::{AcceptEdits, Auto, BypassPermissions, Default, Plan};
+        use Provider::{Antigravity, ClaudeCode, Codex};
+        let ok = |own: (Provider, PermissionMode), was, to| {
+            let mut me = family().remove(0);
+            (me.provider, me.permission_mode) = own;
+            may_switch(&me, was, to).is_ok()
+        };
+        for mode in [Plan, Default] {
+            assert!(!ok((ClaudeCode, mode), (Codex, Default), Antigravity));
+            // These do there what they did before.
+            for was in [Plan, AcceptEdits, Auto, BypassPermissions] {
+                assert!(ok((ClaudeCode, mode), (Codex, was), Antigravity));
+            }
+            assert!(ok((ClaudeCode, mode), (Antigravity, Default), Antigravity));
+            assert!(ok((ClaudeCode, mode), (Antigravity, Default), Codex));
+        }
+        assert!(ok((ClaudeCode, AcceptEdits), (Codex, Default), Antigravity));
+        assert!(ok((Antigravity, Default), (Codex, Default), Antigravity));
     }
 
     #[test]

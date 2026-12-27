@@ -7146,6 +7146,61 @@ async fn agent_tools_add_and_set_up_projects() {
     server.shutdown().await;
 }
 
+/// Antigravity edits without asking in Default: an agent that asks gives it to no thread there.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (other, new) = (temp_dir("other"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let path = other.to_string_lossy().into_owned();
+    let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
+        panic!("project")
+    };
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let before = mcp.tool("list_projects", json!({})).await.unwrap();
+
+    let update = json!({"project": p.id.0, "harness": "antigravity", "one_main_thread": true});
+    let add = json!({"path": new.to_string_lossy(), "harness": "antigravity"});
+    let named = json!({"name": "Notes", "harness": "antigravity"});
+    let spawn = json!({"project": p.id.0, "harness": "antigravity", "prompt": "x [text]"});
+    for (tool, args) in [
+        ("update_project", &update),
+        ("add_project", &add),
+        ("add_project", &named),
+        ("spawn_thread", &spawn),
+    ] {
+        let said = mcp.tool(tool, args.clone()).await;
+        let refused = |e: &String| e.contains("edits files without asking");
+        assert!(said.as_ref().is_err_and(refused), "{tool}: {said:?}");
+    }
+    // Nothing was changed or added on the way.
+    let after = mcp.tool("list_projects", json!({})).await.unwrap();
+    assert_eq!(after, before);
+
+    // One that may edit by itself gives nothing it does not have.
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::AcceptEdits,
+    })
+    .await;
+    for (tool, args) in [("update_project", update), ("add_project", add)] {
+        let p = mcp.tool(tool, args).await.unwrap();
+        assert_eq!(p["harness"], "antigravity", "{tool}: {p}");
+    }
+    server.shutdown().await;
+}
+
 /// `remove_project` asks the user, also in bypass, and leaves the folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_remove_a_project_only_after_the_user_says_so() {

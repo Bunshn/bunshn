@@ -29,7 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
-    limits::{BUILT_IN, ChildSetup, permits, upward},
+    limits::{BUILT_IN, ChildSetup, may_switch, permits, upward},
     store::{Store, lock},
 };
 
@@ -592,7 +592,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     let readable = json!({"type": "string", "description": "Thread id. Default: your own thread."});
     let project_settings = json!({
         "one_main_thread": {"type": "boolean", "description": "Keep a single pinned main thread, whose agent starts a sub-thread for each piece of work."},
-        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Harness of the project's main thread. Another one starts a new session there."},
+        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Harness of the project's main thread. Another one starts a new session there. Antigravity edits files without asking in default mode, so for a main thread in that mode it needs accept_edits or more of you."},
         "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
         "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
         "steering": {"type": "string", "description": "The user's standing instructions, given to every thread of the project before each prompt that is not a slash command. Replaces the old text; \"\" removes it. Set it only when the user asks."},
@@ -1729,6 +1729,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let settings = ProjectSettings::from(args)?;
             let id = if name == "add_project" {
+                // Refused before anything is added. A new main thread is a Claude in Default.
+                if let Some(to) = settings.provider {
+                    let was = (Provider::ClaudeCode, PermissionMode::Default);
+                    may_switch(&scope.me, was, to)?;
+                }
                 match (args["path"].as_str(), args["name"].as_str()) {
                     (Some(path), None) => add_project(core, path).await?,
                     (None, Some(name)) => {
@@ -1740,7 +1745,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             } else {
                 find_project(core, arg_str(args, "project")?)?
             };
-            settings.apply(core, &id).await?;
+            settings.apply(core, &scope.me, &id).await?;
             let st = lock(&core.store);
             let threads = st.threads().map_err(|e| e.message)?;
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1936,7 +1941,7 @@ impl ProjectSettings {
         })
     }
 
-    async fn apply(self, core: &Core, id: &ProjectId) -> Result<(), String> {
+    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
         let main = {
             let st = lock(&core.store);
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1949,6 +1954,7 @@ impl ProjectSettings {
         // First: only this one is refused while the main thread works, and then nothing changes.
         if self.provider.is_some() || self.model.is_some() {
             let provider = self.provider.unwrap_or(main.provider);
+            may_switch(me, (main.provider, main.permission_mode), provider)?;
             // A model belongs to its harness.
             let kept = main.model.filter(|_| provider == main.provider);
             steps.push(Request::SetThreadProvider {
