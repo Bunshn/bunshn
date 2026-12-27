@@ -212,6 +212,8 @@ class QuickActivity : ComponentActivity() {
         if (begun || isFinishing || getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
         begun = true
         app.quick.up = true
+        // It holds the process while the words wait. After a restart of the phone nothing has started it.
+        app.keepLink()
         if (!app.quick.waits) app.quick.begin()
     }
 

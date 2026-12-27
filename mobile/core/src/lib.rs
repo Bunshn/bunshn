@@ -3140,6 +3140,32 @@ mod tests {
             input_json: r#"{"command":"cat secret"}"#.into(),
         }));
         assert_eq!(rows(), now("Asks to run a command"));
+        // Nor what a question is about.
+        phone.hear(NetMsg::Event(Event::ApprovalResolved {
+            approval_id: ApprovalId("x".into()),
+            decision: ApprovalDecision::AllowOnce,
+            thread_id: tid("kid asks"),
+        }));
+        phone.hear(NetMsg::Event(Event::ApprovalRequested {
+            thread_id: tid("kid asks"),
+            approval_id: ApprovalId("y".into()),
+            call_id: None,
+            tool_name: "AskUserQuestion".into(),
+            input_summary: String::new(),
+            input_json: "{}".into(),
+        }));
+        phone.hear(NetMsg::Event(Event::QuestionAsked {
+            thread_id: tid("kid asks"),
+            approval_id: ApprovalId("y".into()),
+            questions: vec![bunshn_protocol::Question {
+                header: String::new(),
+                question: "Is the key sk-1 still right?".into(),
+                options: vec![],
+                multi_select: false,
+                allow_other: true,
+            }],
+        }));
+        assert_eq!(rows(), now("Asks a question"));
         // The tasks of a thread that the desktop wrote to show too, until the turn ends.
         phone.hear(turns("asks", Idle));
         phone.hear(turns("kid asks", Idle));
@@ -3161,6 +3187,20 @@ mod tests {
         assert!(quiet.known && quiet.heard.is_some());
         phone.hear(NetMsg::Offline(Link::Unknown));
         assert!(!core.glance().known);
+    }
+
+    /// Titles of before the app started may still be on the widget.
+    #[test]
+    fn a_computer_that_turns_the_phone_away_at_once_is_told_to_the_widget() {
+        let phone = Phone::start(folder());
+        let told = || *phone.told.5.lock().unwrap();
+        let before = told();
+        phone.hear(gone());
+        assert_eq!(told(), before);
+        phone.hear(NetMsg::Offline(Link::Unknown));
+        let now = phone.core.glance();
+        assert!(now.refused && !now.known);
+        assert_eq!(told(), before + 1);
     }
 
     /// A computer with an orchestrator and the project "Shop", with a thread by Codex.

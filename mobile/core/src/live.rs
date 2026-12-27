@@ -62,6 +62,8 @@ pub struct Glance {
     pub heard: Option<i64>,
     /// Some computer has said something since the app was started, and still knows this phone.
     pub known: bool,
+    /// Some computer no longer knows this phone: nothing of it may stay on screen.
+    pub refused: bool,
 }
 
 /// A thread on the widget.
@@ -356,6 +358,7 @@ impl Inner {
         });
         // One that turns this phone away has taken back what it said.
         let heard = |live: &Live, s: &State| live.heard > 0 && s.conn != Link::Unknown;
+        let refused = |id: &str| self.state_of(id).is_some_and(|s| s.conn == Link::Unknown);
         let its = its.into_iter().filter_map(|(id, live)| {
             let state = self.state_of(id).filter(|s| heard(live, s))?;
             Some((id, live, state))
@@ -403,6 +406,7 @@ impl Inner {
             rows: seen.iter().take(ROWS).map(row).collect(),
             heard,
             known: !its.is_empty(),
+            refused: known.iter().any(|id| refused(id)),
         }
     }
 }
