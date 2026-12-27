@@ -16192,7 +16192,9 @@ async fn the_web_read_by_an_agent_below_counts() {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(web, waits, "{provider:?} {prompt}");
+            // Grok can search without saying so: all its threads count.
+            let marked = waits || provider == Provider::Grok;
+            assert_eq!(web, marked, "{provider:?} {prompt}");
             // Only Claude Code is given its token in a file.
             if provider != Provider::ClaudeCode {
                 continue;
@@ -16270,7 +16272,7 @@ async fn the_switch_for_memory_waits_for_background_work() {
     let starts = |rig: &Rig| rig.fake_log().matches("args:").count();
     assert_eq!(starts(&rig), 1);
     rig.go_on();
-    rig.wait_turns(3).await;
+    rig.wait_turns(2).await;
     rig.settle().await;
     // Nothing is left to end.
     rig.turn("[text]").await;
