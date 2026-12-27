@@ -538,9 +538,10 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 
 ## Notifications and tray
 
-- **Close button** (Windows): hides Bunshn to the tray. The server and its agents keep running.
+- **Close button** (Windows, Linux): hides Bunshn to the tray. The server and its agents keep
+  running. On a Linux desktop without a tray (plain GNOME), and on Wayland, it minimises the window.
   Turn off Settings > Notifications > Keep running in the tray to make it quit instead.
-- **Tray menu** (Windows): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
   finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
   you only when they need you. Click a notification to open its thread; for a request, the top
@@ -645,6 +646,6 @@ build on macOS, but these features are Windows-only today:
 |---|---|
 | Dictation (microphone capture) | not available |
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
-| Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
+| Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
 | Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

@@ -41,6 +41,8 @@ mod limitlens;
 mod limits;
 mod limitstop;
 mod linked_image;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
 mod menus;
@@ -2430,6 +2432,10 @@ fn main() {
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && linux::show_running_instance() {
+        return;
+    }
     // Release builds have no console, so panics go to `<data>/desktop.log`.
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
@@ -2449,6 +2455,10 @@ fn main() {
         ))
     };
     if update::at_start(&dir, &note) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
         return;
     }
     let settings = Settings::load(&dir);
@@ -2472,6 +2482,8 @@ fn main() {
             install_tray(weak.clone(), window, cx);
             #[cfg(not(windows))]
             notify::listen(weak.clone(), window, cx);
+            #[cfg(target_os = "linux")]
+            linux::install(weak.clone(), window, cx);
             #[cfg(target_os = "macos")]
             mac::install(weak.clone(), window, cx);
             window
