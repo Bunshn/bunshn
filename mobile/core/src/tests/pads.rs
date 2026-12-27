@@ -41,7 +41,7 @@ impl Phone {
         phone
     }
 
-    fn pages(&self, id: u64, pages: Vec<ScratchPage>) {
+    pub fn pages(&self, id: u64, pages: Vec<ScratchPage>) {
         self.hear(NetMsg::Response(id, Ok(Response::Scratch(pages))));
     }
 
@@ -61,7 +61,7 @@ impl Phone {
         }));
     }
 
-    fn words(&self, page: i64) -> String {
+    pub fn words(&self, page: i64) -> String {
         self.core.scratch_text("a".into(), page)
     }
 
@@ -79,13 +79,20 @@ impl Phone {
     }
 
     /// The text it wants saved, with the number of its request and its mark.
-    fn saves(&self) -> Option<(String, u64, u64)> {
+    pub fn saves(&self) -> Option<(String, u64, u64)> {
         let (asked, id) = self.asked();
         let save = asked.into_iter().find_map(|r| match r {
             Request::SetScratch { text, mark, .. } => Some((text, mark)),
             _ => None,
         });
         save.map(|(text, mark)| (text, id, mark))
+    }
+
+    /// The number of the request for the pages that waits for its answer.
+    pub fn asks_pages(&self) -> u64 {
+        let me = lock(&self.core.inner);
+        let its = |p: &Pending| matches!(p, Pending::Pages(..));
+        *me.pending.iter().find(|(_, p)| its(p)).unwrap().0
     }
 
     /// The chat has these steps in its one turn: name, input, what came back.
@@ -256,12 +263,7 @@ fn what_was_typed_when_the_connection_went_is_saved_after() {
     );
     let its = |r: &Request| matches!(r, Request::GetScratch { .. });
     assert!(asked.iter().any(its));
-    let id = {
-        let me = lock(&phone.core.inner);
-        let its = |p: &Pending| matches!(p, Pending::Pages(..));
-        *me.pending.iter().find(|(_, p)| its(p)).unwrap().0
-    };
-    phone.pages(id, vec![page(1, 2, "a\nmore")]);
+    phone.pages(phone.asks_pages(), vec![page(1, 2, "a\nmore")]);
     assert_eq!(phone.saves().unwrap().0, "ab\nmore");
 }
 
@@ -505,4 +507,49 @@ fn a_kept_chat_has_its_cards_and_not_what_its_steps_returned() {
     let shown = crate::kept::short(r#"{"file":"a.rs","diff":true}"#);
     assert!(shown.contains(r#""diff":true"#), "{shown}");
     assert_eq!(crate::kept::short(r#"{"diff":"+ KEY=1"}"#), "{}");
+}
+
+#[test]
+fn both_versions_of_a_line_stay_and_a_tick_goes_to_the_new_words() {
+    let phone = Phone::with_pages(vec![page(1, 1, "# Plan\n\nfour\nfive\n\n- [ ] one\n")]);
+    let core = &phone.core;
+    core.scratch_typed(
+        "a".into(),
+        1,
+        "# Plan\n\nfour, I say\nfive\n\n- [ ] one\n".into(),
+    );
+    phone.tick(1, 0);
+    let theirs = "# Plan\n\nfour tries\nfive tries\n\n- [ ] one, soon\n";
+    phone.changed(by_agent(1, 2, theirs));
+    let both = "# Plan\n\nfour, I say\nfour tries\nfive tries\n\n- [x] one, soon\n";
+    assert_eq!(phone.words(1), both);
+    assert!(core.scratchpad("a".into()).pages[0].news);
+    assert!(phone.drawn(1).iter().any(|b| b.fresh));
+}
+
+#[test]
+fn pages_that_cannot_be_had_do_not_stop_the_saves() {
+    let no = || ProtoError {
+        code: ErrorCode::Internal,
+        message: "busy".into(),
+    };
+    let phone = Phone::with_pages(vec![page(1, 1, "a")]);
+    let core = &phone.core;
+    core.scratch_typed("a".into(), 1, "ab".into());
+    phone.hear(gone());
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.asked();
+    phone.hear(NetMsg::Response(phone.asks_pages(), Err(no())));
+    let (text, id, _) = phone.saves().unwrap();
+    assert_eq!(text, "ab");
+    // The save fails too, and what is there: it is not tried for ever.
+    phone.hear(NetMsg::Response(id, Err(no())));
+    let (_, id) = phone.asked();
+    phone.hear(NetMsg::Response(id, Err(no())));
+    assert_eq!(phone.saves(), None);
+    assert_eq!(core.scratchpad("a".into()).error, "busy");
+    // With the next key it is.
+    core.scratch_typed("a".into(), 1, "abc".into());
+    core.save();
+    assert_eq!(phone.saves().unwrap().0, "abc");
 }
