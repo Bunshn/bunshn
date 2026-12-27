@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::words::own_tool;
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
@@ -1218,7 +1217,10 @@ impl OpenCodeHttp {
             }
             "permission.asked" => {
                 events.extend(flush_msg(&mut st, thread_id));
-                let (ev, ask) = self.permission(&mut st, s, d);
+                drop(st);
+                let shared = lock(&self.0.store).shared_servers();
+                st = s.state();
+                let (ev, ask) = self.permission(&mut st, s, d, &shared);
                 events.extend(ev);
                 if ask {
                     status = Some(ThreadStatus::NeedsYou);
@@ -1283,7 +1285,13 @@ impl OpenCodeHttp {
     }
 
     /// A permission request: answered here for Bunshn's read-only tools, else an approval.
-    fn permission(&self, st: &mut St, s: &Arc<Session>, d: &Value) -> (Vec<Event>, bool) {
+    fn permission(
+        &self,
+        st: &mut St,
+        s: &Arc<Session>,
+        d: &Value,
+        shared: &[String],
+    ) -> (Vec<Event>, bool) {
         let (Some(req), Some(sid)) = (d["id"].as_str(), d["sessionID"].as_str()) else {
             return (Vec::new(), false);
         };
@@ -1337,7 +1345,8 @@ impl OpenCodeHttp {
         let reads = st.mode == PermissionMode::Auto
             && matches!(action.as_str(), "bash" | "shell")
             && input["command"].as_str().is_some_and(only_reads);
-        if reads || own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
+        let own = crate::mcp::own_call(&action, shared);
+        if reads || own.is_some_and(crate::mcp::is_free_tool) {
             let (ep, dir, path) = (
                 s.ep(),
                 crate::http::encode(&s.dir),
@@ -1356,7 +1365,7 @@ impl OpenCodeHttp {
         st.pending
             .insert(approval_id.clone(), (sid.to_owned(), req.to_owned()));
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
-        let tool_name = match own_tool(&action) {
+        let tool_name = match own {
             Some(t) => format!("bunshn__{t}"),
             None => action.clone(),
         };

@@ -535,10 +535,11 @@ impl Core {
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
         let mut setup = setup;
         if let MessageTo::Child(ChildOf::Side(_)) = &u.to {
-            // It reads where its parent works. Grok has no list of tools to hold it to that.
+            // It reads where its parent works. Grok and Antigravity have no list of tools to hold
+            // them to that.
             setup.worktree = false;
             setup.permission_mode = match setup.provider {
-                Provider::Grok => PermissionMode::Plan,
+                Provider::Grok | Provider::Antigravity => PermissionMode::Plan,
                 _ => PermissionMode::Default,
             };
         }

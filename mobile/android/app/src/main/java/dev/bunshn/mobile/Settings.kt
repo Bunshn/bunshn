@@ -130,9 +130,12 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             LaunchedEffect(prefs.theme, prefs.palette) { app.widgets.redraw() }
 
             Gap()
-            Toggle("Read replies aloud", prefs.readAloud, "Your computer downloads a voice once, 312 MB") {
-                prefs.readAloud = it
+            var unread by remember { mutableStateOf("") }
+            Toggle("Read replies aloud", prefs.readAloud, unread.ifEmpty { "In English, by your computer" }) {
+                unread = ""
+                app.readAloud(it) { why -> unread = why }
             }
+            if (app.voiceAsk) VoiceDialog(app, version)
             Toggle("Start with the mic", prefs.voiceFirst) { prefs.voiceFirst = it }
             Toggle("Send dictation at once", prefs.sendDictation) { prefs.sendDictation = it }
             Choice("Tidy dictation", POLISH, prefs.polish) { prefs.polish = it }

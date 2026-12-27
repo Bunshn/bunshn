@@ -15,6 +15,9 @@
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
+//! `/goal` works in rounds (`Fake::goal`) and leaves a file `fake-goal` for as long as the session
+//! holds the goal: any other prompt then goes on with it (`LOOSE`), as the real one does.
+//! Started with `--prompt-suggestions` it suggests a prompt after each reply.
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
 //! session Claude no longer has (as an error result line instead when the file holds
 //! `result`). Started without a session (a probe) it answers `initialize`
@@ -254,7 +257,26 @@ impl Fake {
     }
 
     fn approval(&mut self, name: &str) {
-        let lines = fixture(name);
+        self.approve(fixture(name));
+    }
+
+    /// `[asks TOOL]`: an approval of that tool.
+    fn asks(&mut self, prompt: &str) {
+        let (_, tool) = prompt.split_once("[asks ").unwrap();
+        let tool = tool.split(']').next().unwrap();
+        let mut lines = fixture("approval_allow");
+        for l in lines
+            .iter_mut()
+            .filter(|l| l.contains("\"control_request\""))
+        {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            v["request"]["tool_name"] = json!(tool);
+            *l = v.to_string();
+        }
+        self.approve(lines);
+    }
+
+    fn approve(&mut self, lines: Vec<String>) {
         let at = lines
             .iter()
             .position(|l| l.contains("\"control_request\""))
@@ -373,6 +395,160 @@ impl Fake {
     }
 
     /// Stream like `[slow]`, then ignore the interrupt until killed.
+    /// Read until Bunshn asks what the turn costs (true) or stops it (false).
+    fn asked_cost(&mut self, usd: f64) -> bool {
+        loop {
+            let Some(v) = common::next_msg(&mut self.stdin) else {
+                std::process::exit(0);
+            };
+            let id = &v["request_id"];
+            let answer = |r: Value| {
+                json!({"type": "control_response", "response":
+                    {"subtype": "success", "request_id": id, "response": r}})
+                .to_string()
+            };
+            match v["request"]["subtype"].as_str() {
+                Some("get_usage") => {
+                    let u = json!({"session": {"total_cost_usd": usd}});
+                    self.emit(&[answer(u)]);
+                    return true;
+                }
+                Some("interrupt") => {
+                    log("goal interrupted");
+                    self.emit(&[answer(json!({"still_queued": []}))]);
+                    return false;
+                }
+                _ => log(&format!("meanwhile: {v}")),
+            }
+        }
+    }
+
+    /// `/goal TEXT`, in lines as Claude 2.1.358 writes them. `[met N]`: met in round N, or never.
+    /// Every round uses a tool, but for `[idle]`, and has a reason of its own, but for `[same]`.
+    /// Each costs `[cost USD]` and reads `[tokens N]`. `[hold N]` stays in round N until it is stopped. `[broke]` runs
+    /// into the budget it was started with. `[serve]` leaves a server running from round 1 on.
+    /// `[late]` takes a while to stop. `[recorded]` is a real one, met in round 3.
+    fn goal(&mut self, text: &str) {
+        fs::write("fake-goal", text).unwrap();
+        let blocks = std::env::var("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").unwrap_or_default();
+        log(&format!("goal, blocks {blocks}"));
+        let tag = |name: &str| -> Option<f64> {
+            let rest = text.split_once(&format!("[{name} "))?.1;
+            rest.split_once(']')?.0.parse().ok()
+        };
+        let cost = tag("cost").unwrap_or(0.01);
+        let met = tag("met").unwrap_or(f64::MAX);
+        let tokens = tag("tokens").unwrap_or(1000.0) as u64;
+        let session = self.session_id.clone();
+        let result = |usd: f64, more: Value| {
+            let mut r = json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "", "total_cost_usd": usd, "session_id": session,
+                "usage": {"input_tokens": 1000, "output_tokens": 10}});
+            r.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            r.to_string()
+        };
+        if text.contains("[recorded]") {
+            let lines = fixture("goal_met");
+            let recorded = "the assistant has said the numbers one to three, one number per reply";
+            for l in lines.iter().map(|l| l.replace(recorded, text)) {
+                if l.contains(r#""result""#) {
+                    self.judged(text, json!({"met": true}));
+                }
+                self.emit(std::slice::from_ref(&l));
+                if l.contains("goal_not_met") && !self.asked_cost(0.003) {
+                    panic!("stopped");
+                }
+            }
+            return;
+        }
+        self.emit(&[
+            json!({"type": "system", "subtype": "init", "session_id": self.session_id}).to_string(),
+        ]);
+        // Bunshn is to stop it long before.
+        for round in 1..60u32 {
+            let usd = cost * f64::from(round);
+            log(&format!("round {round}"));
+            let mut lines = vec![
+                json!({"type": "stream_event", "event": {"type": "message_delta",
+                    "usage": {"input_tokens": tokens, "output_tokens": 10}}})
+                .to_string(),
+            ];
+            if !text.contains("[idle]") {
+                lines.push(
+                    json!({"type": "assistant", "message": {"id": format!("msg_{round}"), "content": [
+                        {"type": "tool_use", "id": format!("tool_{round}"), "name": "Read", "input": {}}]}})
+                    .to_string(),
+                );
+                lines.push(
+                    json!({"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": format!("tool_{round}"), "content": "ok"}]}})
+                    .to_string(),
+                );
+            }
+            if text.contains("[serve]") && round == 1 {
+                lines.push(
+                    json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+                        {"task_type": "local_bash", "description": "npm run dev"}]})
+                    .to_string(),
+                );
+            }
+            self.emit(&lines);
+            if text.contains("[broke]") && round == 2 {
+                let broke = json!({"subtype": "error_max_budget_usd", "is_error": true,
+                    "terminal_reason": "budget_exhausted"});
+                return self.emit(&[result(usd, broke)]);
+            }
+            let stopped = json!({"terminal_reason": "aborted_streaming"});
+            if tag("hold") == Some(round.into()) {
+                while self.asked_cost(usd) {}
+                if text.contains("[late]") {
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+                return self.emit(&[result(usd, stopped)]);
+            }
+            if f64::from(round) >= met {
+                self.judged(text, json!({"met": true}));
+                return self.emit(&[result(usd, json!({}))]);
+            }
+            let reason = match text.contains("[same]") {
+                true => "no luck".to_owned(),
+                false => format!("{round} is not enough"),
+            };
+            let words = format!("Stop hook feedback:\n[{text}]: {reason}");
+            self.emit(&[
+                json!({"type": "user", "isSynthetic": true, "goal_not_met": true,
+                "message": {"role": "user", "content": [{"type": "text", "text": words}]}})
+                .to_string(),
+            ]);
+            if !self.asked_cost(usd) {
+                return self.emit(&[result(usd, stopped)]);
+            }
+            // The cost it answered can still stop it.
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        log("endless");
+        std::process::exit(1);
+    }
+
+    /// The goal is over: the session holds it no more, and its file says how it was judged.
+    fn judged(&self, goal: &str, how: Value) {
+        fs::remove_file("fake-goal").unwrap();
+        let dir = Path::new("claude-home/projects/x");
+        fs::create_dir_all(dir).unwrap();
+        let mut a = json!({"type": "goal_status", "condition": goal});
+        a.as_object_mut()
+            .unwrap()
+            .extend(how.as_object().unwrap().clone());
+        let line = json!({"type": "attachment", "attachment": a});
+        fs::write(
+            dir.join(format!("{}.jsonl", self.session_id)),
+            format!("{line}\n"),
+        )
+        .unwrap();
+    }
+
     fn hang(&mut self) {
         let lines = fixture("interrupt");
         let at = lines
@@ -491,6 +667,20 @@ fn main() {
         let text = text.unwrap_or_default();
         apply_fs_ops(text);
         match text {
+            "/goal clear" => {
+                log("goal cleared");
+                let _ = fs::remove_file("fake-goal");
+                let words = json!({"type": "assistant", "message": {"id": "msg_clear",
+                    "content": [{"type": "text", "text": "Goal cleared"}]}});
+                let done = json!({"type": "result", "subtype": "success", "is_error": false,
+                    "result": "Goal cleared", "num_turns": 0, "total_cost_usd": 0.0, "usage": {}});
+                fake.emit(&[words.to_string(), done.to_string()]);
+            }
+            t if t.starts_with("/goal ") && !Path::new("limited").exists() => fake.goal(&t[6..]),
+            t if Path::new("fake-goal").exists() && !t.starts_with("/goal ") => {
+                log("LOOSE");
+                std::process::exit(1);
+            }
             _ if Path::new("limited").exists() => fake.limited(),
             t if t.contains("[waits]") => fake.waits(),
             t if t.contains("[crash]") => {
@@ -511,6 +701,7 @@ fn main() {
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
             t if t.contains("[todo]") => fake.emit(&fixture("todo_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if t.contains("[asks ") => fake.asks(t),
             t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
@@ -562,6 +753,10 @@ fn main() {
             }
             t if t.contains("[behind]") => fake.behind(&msg["uuid"]),
             _ => fake.emit(&fixture("text_turn")),
+        }
+        if args.iter().any(|a| a == "--prompt-suggestions") {
+            let text = "\u{1b}Add a test for a budget of zero\nand send it";
+            fake.emit(&[json!({"type": "prompt_suggestion", "suggestion": text}).to_string()]);
         }
     }
 }

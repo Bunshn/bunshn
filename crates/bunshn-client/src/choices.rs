@@ -34,7 +34,7 @@ pub struct Harness {
     pub key: &'static str,
 }
 
-pub static HARNESSES: [Harness; 4] = [
+pub static HARNESSES: [Harness; 5] = [
     Harness {
         name: "Claude Code",
         provider: Provider::ClaudeCode,
@@ -54,6 +54,11 @@ pub static HARNESSES: [Harness; 4] = [
         name: "Grok Build",
         provider: Provider::Grok,
         key: "grok",
+    },
+    Harness {
+        name: "Antigravity",
+        provider: Provider::Antigravity,
+        key: "antigravity",
     },
 ];
 
@@ -80,6 +85,30 @@ pub const MODES: [(&str, PermissionMode); 5] = [
 pub fn mode_label(mode: PermissionMode) -> &'static str {
     let its = MODES.iter().find(|(_, m)| *m == mode);
     its.map_or("Default", |(l, _)| l)
+}
+
+/// `name` of [`MODES`] as the pickers show it, which says where a harness does more in that mode.
+pub fn mode_name(p: Provider, mode: PermissionMode) -> &'static str {
+    match mode_note(p, mode) {
+        Some(_) => "Default (edits files)",
+        None => mode_label(mode),
+    }
+}
+
+/// The mode that a picker shows as `name` ([`mode_name`]).
+pub fn mode_named(p: Provider, name: &str) -> Option<PermissionMode> {
+    let mut modes = MODES.iter().map(|(_, m)| *m);
+    modes.find(|m| mode_name(p, *m) == name)
+}
+
+/// Plain note when a harness handles a permission mode differently from the usual promise.
+pub fn mode_note(p: Provider, mode: PermissionMode) -> Option<&'static str> {
+    match (p, mode) {
+        (Provider::Antigravity, PermissionMode::Default) => {
+            Some("Antigravity edits workspace files without asking in Default mode.")
+        }
+        _ => None,
+    }
 }
 
 /// Effort choices; the first is the harness default.
@@ -132,6 +161,14 @@ fn models_for(p: Provider) -> &'static [&'static str] {
         ],
         Provider::Codex => &["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
         Provider::Grok => &["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
+        Provider::Antigravity => &[
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+        ],
     }
 }
 
@@ -216,5 +253,16 @@ mod tests {
         assert_eq!(label(None, Some("ultra")), "Default (Ultra)");
         assert_eq!(effort_label(None), "Default");
         assert_eq!(effort_label(Some(Effort::XHigh)), "Extra high");
+        assert!(mode_note(Provider::Antigravity, PermissionMode::Default).is_some());
+        assert!(mode_note(Provider::Antigravity, PermissionMode::Plan).is_none());
+        assert!(mode_note(Provider::ClaudeCode, PermissionMode::Default).is_none());
+        let name = |p| mode_name(p, PermissionMode::Default);
+        assert!(name(Provider::Antigravity).contains("edits files"));
+        assert_eq!(name(Provider::ClaudeCode), "Default");
+        for p in [Provider::Antigravity, Provider::ClaudeCode] {
+            for (_, m) in MODES {
+                assert_eq!(mode_named(p, mode_name(p, m)), Some(m));
+            }
+        }
     }
 }

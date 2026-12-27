@@ -4,7 +4,9 @@
 
 use std::rc::Rc;
 
-use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
+use bunshn_client::choices::{
+    DEFAULT_MODEL, MODES, mode_label, mode_name, mode_named, mode_note, model_list,
+};
 use bunshn_protocol::{
     AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
     ThreadStatus,
@@ -382,7 +384,7 @@ impl BunshnApp {
             + if show_host { fit(&host_name) } else { 0. }
             + if show_project { fit(project) } else { 0. }
             + pick_w
-            + fit(mode_label(view.mode))
+            + fit(mode_name(view.provider, view.mode))
             + if queue.is_some() { 188. } else { 100. };
         let card = self.chat_w - 24.;
         // Where it is narrow the ring's name goes first, then the context bar; the ring stays.
@@ -407,9 +409,10 @@ impl BunshnApp {
             _ => None,
         };
         let pick_project: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_project(l, window, cx));
-        let pick_mode: Rc<PickFn> = Rc::new(|a, l, _, cx| {
-            if let Some((_, m)) = MODES.iter().find(|(n, _)| *n == l) {
-                a.set_options(None, Some(*m), cx);
+        let provider = view.provider;
+        let pick_mode: Rc<PickFn> = Rc::new(move |a, l, _, cx| {
+            if let Some(m) = mode_named(provider, l) {
+                a.set_options(None, Some(m), cx);
             }
         });
         let footer = if compact {
@@ -429,7 +432,7 @@ impl BunshnApp {
             let pick_host: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_host(l, window, cx));
             let mode_items: Vec<(String, bool)> = MODES
                 .iter()
-                .map(|(l, m)| ((*l).to_owned(), *m == view.mode))
+                .map(|(_, m)| (mode_name(provider, *m).to_owned(), *m == view.mode))
                 .collect();
             div()
                 .flex()
@@ -464,7 +467,10 @@ impl BunshnApp {
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",
-                    format!("Permissions: {}", mode_label(view.mode)),
+                    match mode_note(view.provider, view.mode) {
+                        Some(note) => format!("Permissions: {}. {note}", mode_label(view.mode)),
+                        None => format!("Permissions: {}", mode_label(view.mode)),
+                    },
                     mode_items,
                     !live || view.starting(),
                     pick_mode,
@@ -499,12 +505,18 @@ impl BunshnApp {
                     ))
                 })
                 .child(self.render_model_pick(view, false, pick_w, cx))
-                .child(ghost(
-                    "shield-check",
-                    fit(mode_label(view.mode)),
-                    200.,
-                    Select::new(&self.mode_sel).disabled(!live || view.starting()),
-                ))
+                .child(
+                    ghost(
+                        "shield-check",
+                        fit(mode_name(view.provider, view.mode)),
+                        200.,
+                        Select::new(&self.mode_sel).disabled(!live || view.starting()),
+                    )
+                    .id("mode-select")
+                    .when_some(mode_note(view.provider, view.mode), |d, note| {
+                        d.tooltip(crate::panel::tip(note.to_owned()))
+                    }),
+                )
                 .child(div().flex_1())
                 .child(self.render_marks(view, show_name, show_bar, cx))
                 .child(self.render_dictate(cx))
@@ -557,10 +569,15 @@ impl BunshnApp {
             .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
             .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
-                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
-                    .appearance(false)
-                    .bordered(false)
-                    .disabled(!live),
+                div()
+                    .relative()
+                    .child(
+                        self.paste_area(to.clone(), Textarea::new(&self.input), cx)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(!live),
+                    )
+                    .children(self.render_suggestion(&pal, cx)),
             )
             .child(footer);
         let card = self.drop_area(to, card, cx);
@@ -575,7 +592,9 @@ impl BunshnApp {
                     .filter(|_| !view.draft)
                     .and_then(|id| self.render_queued(id, cx)),
             )
+            .children(self.render_goal(cx))
             .children((!view.draft).then(|| self.render_takeover(cx)).flatten())
+            .children(self.render_aloud(cx))
             .child(self.complete_keys(card, cx))
             // Without a project there is no checkout to choose.
             .children(self.project(&view.project_id).map(|_| ws_row))

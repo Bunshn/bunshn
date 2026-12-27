@@ -29,7 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
-    limits::{BUILT_IN, ChildSetup, Limits, permits, upward},
+    limits::{BUILT_IN, ChildSetup, Limits, may_switch, permits, upward},
     store::{Store, lock},
 };
 
@@ -98,6 +98,16 @@ const SIDE_TOOLS: [&str; 20] = [
 pub fn is_free_tool(tool: &str) -> bool {
     // About a shared tool (`server__tool`) the server asks too.
     FREE_TOOLS.contains(&tool) || tool.contains("__")
+}
+
+/// The tool of Bunshn's that a harness's call `name` is. Where a harness joins server and tool with
+/// one `_`, `mcp_bunshn_x_a__b` can also be the tool `a__b` of another server named `bunshn_x`: it
+/// is Bunshn's only if the server it names is one of `shared`, those whose tools come with Bunshn's.
+pub fn own_call<'a>(name: &'a str, shared: &[String]) -> Option<&'a str> {
+    bunshn_client::words::own_tool(name).filter(|tool| {
+        tool.split_once("__")
+            .is_none_or(|(server, _)| shared.iter().any(|s| s == server))
+    })
 }
 
 const WAIT_DEFAULT: u64 = 50;
@@ -582,7 +592,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     let readable = json!({"type": "string", "description": "Thread id. Default: your own thread."});
     let project_settings = json!({
         "one_main_thread": {"type": "boolean", "description": "Keep a single pinned main thread, whose agent starts a sub-thread for each piece of work."},
-        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Harness of the project's main thread. Another one starts a new session there."},
+        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Harness of the project's main thread. Another one starts a new session there. Antigravity edits files without asking in default mode, so for a main thread in that mode it needs accept_edits or more of you."},
         "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
         "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
         "steering": {"type": "string", "description": "The user's standing instructions, given to every thread of the project before each prompt that is not a slash command. Replaces the old text; \"\" removes it. Set it only when the user asks."},
@@ -653,13 +663,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
-                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
+                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
-                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks, accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
+                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks (but Antigravity edits files without asking, so it needs accept_edits or more of you), accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
                 "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. At most yours. Default: tree."},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok cannot be limited. Default: yours."},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok and Antigravity cannot be limited. Default: yours."},
             }, "required": ["prompt"]},
         }),
         json!({
@@ -1512,8 +1522,9 @@ impl Scope {
                 ("that thread has", Limits::of(t, st.access(t)).beyond(&own))
             }
             AutomationTarget::NewThread => {
-                let (_, _, mode) = st.top_setup(&a.project_id).map_err(|e| e.message)?;
+                let (provider, _, mode) = st.top_setup(&a.project_id).map_err(|e| e.message)?;
                 let new = Limits {
+                    provider,
                     mode,
                     access: AgentAccess::default_for(false),
                     tools: None,
@@ -1627,6 +1638,7 @@ fn harness_str(p: Provider) -> &'static str {
         Provider::OpenCode => "opencode",
         Provider::Codex => "codex",
         Provider::Grok => "grok",
+        Provider::Antigravity => "antigravity",
     }
 }
 
@@ -1746,6 +1758,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             }
             let settings = ProjectSettings::from(args)?;
             let id = if name == "add_project" {
+                // Refused before anything is added. A new main thread is a Claude in Default.
+                if let Some(to) = settings.provider {
+                    let was = (Provider::ClaudeCode, PermissionMode::Default);
+                    may_switch(&scope.me, was, to)?;
+                }
                 match (args["path"].as_str(), args["name"].as_str()) {
                     (Some(path), None) => add_project(core, path).await?,
                     (None, Some(name)) => {
@@ -1757,7 +1774,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             } else {
                 find_project(core, arg_str(args, "project")?)?
             };
-            settings.apply(core, &id).await?;
+            settings.apply(core, &scope.me, &id).await?;
             let st = lock(&core.store);
             let threads = st.threads().map_err(|e| e.message)?;
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1910,6 +1927,7 @@ fn arg_harness(args: &Value) -> Result<Option<Provider>, String> {
         Some("opencode") => Provider::OpenCode,
         Some("codex") => Provider::Codex,
         Some("grok") => Provider::Grok,
+        Some("antigravity") => Provider::Antigravity,
         Some(o) => return Err(format!("unknown harness {o}")),
     }))
 }
@@ -1953,7 +1971,7 @@ impl ProjectSettings {
         })
     }
 
-    async fn apply(self, core: &Core, id: &ProjectId) -> Result<(), String> {
+    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
         let main = {
             let st = lock(&core.store);
             let projects = st.projects().map_err(|e| e.message)?;
@@ -1966,6 +1984,7 @@ impl ProjectSettings {
         // First: only this one is refused while the main thread works, and then nothing changes.
         if self.provider.is_some() || self.model.is_some() {
             let provider = self.provider.unwrap_or(main.provider);
+            may_switch(me, (main.provider, main.permission_mode), provider)?;
             // A model belongs to its harness.
             let kept = main.model.filter(|_| provider == main.provider);
             steps.push(Request::SetThreadProvider {
@@ -2321,6 +2340,21 @@ mod side_tests {
         "remove_mcp_server",
         "remove_project",
     ];
+
+    #[test]
+    fn a_tool_of_another_server_is_not_bunshns() {
+        let shared = ["web".to_owned()];
+        let free = |name: &str| own_call(name, &shared).is_some_and(is_free_tool);
+        for prefix in ["mcp_bunshn_", "bunshn_", "bunshn__", "mcp__bunshn__"] {
+            assert!(free(&format!("{prefix}list_threads")), "{prefix}");
+            assert!(free(&format!("{prefix}web__add")), "{prefix}");
+            assert!(!free(&format!("{prefix}spawn_thread")), "{prefix}");
+            // The tool `a__b` of a server named `bunshn_x`.
+            assert!(!free(&format!("{prefix}x_a__b")), "{prefix}");
+            assert!(!free(&format!("{prefix}x_web__add")), "{prefix}");
+        }
+        assert!(!free("mcp_other_list_threads"));
+    }
 
     #[test]
     fn every_free_tool_is_decided_on_for_side_chats() {
