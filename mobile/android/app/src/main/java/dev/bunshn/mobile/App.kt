@@ -171,6 +171,9 @@ class App : Application(), Listener {
         scope.launch { its.files.await().forEach { File(it.path).delete() } }
     }
 
+    /** What the user calls the computer in use. */
+    fun computerName() = core.computers().find { it.current }?.name ?: "Your computer"
+
     /** The open chat. */
     fun here(): Here? {
         val computer = core.computers().find { it.current }?.id ?: return null

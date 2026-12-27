@@ -331,7 +331,7 @@ mod tests {
         // It asks for a default key of a command that this version brings, for one key twice,
         // for nonsense, and for a command that is not known here.
         let file = r#"{"stop": ["ctrl-f", "Ctrl-Shift-Q"], "dictate": ["ctrl-f", "f7", "a-b-c"],
-                       "read-aloud": ["ctrl-k"]}"#;
+                       "not-yet": ["ctrl-k"]}"#;
         let own: Keys = serde_json::from_str(&here(&file.to_lowercase())).unwrap();
         assert!(has(&own, Cmd::Find).is_empty(), "the user's stays");
         assert_eq!(has(&own, Cmd::Stop), [here("ctrl-f"), here("ctrl-shift-q")]);
@@ -340,7 +340,7 @@ mod tests {
         let mut own = own;
         give(&mut own, Cmd::ZoomIn, vec!["f5".into()]);
         assert_eq!(
-            own["read-aloud"],
+            own["not-yet"],
             [here("ctrl-k")],
             "kept for the version that has it"
         );

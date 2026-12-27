@@ -82,6 +82,8 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
     val computers = remember(version) { app.core.computers() }
     var rename by remember { mutableStateOf<ComputerInfo?>(null) }
     var unpair by remember { mutableStateOf<ComputerInfo?>(null) }
+    var keeps by remember { mutableStateOf(app.core.keepsChats()) }
+    var cleared by remember { mutableStateOf(false) }
     var licences by remember { mutableStateOf(false) }
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
@@ -111,6 +113,9 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             Choice("Text size", SIZES, prefs.textScale) { prefs.textScale = it }
             Choice("Group threads", GROUPS, prefs.group) { prefs.group = it }
             Choice("Agent's work", DETAILS, prefs.detail) { prefs.detail = it }
+            Toggle("Open what the agent shows", prefs.openShown, "At once, while you read its chat. Off: a strip says what there is") {
+                prefs.openShown = it
+            }
 
             Gap()
             Toggle("Notify when a turn ends", prefs.notifyFinished, "Questions always notify") {
@@ -132,6 +137,19 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
                 Modifier.fillMaxWidth().padding(bottom = 10.dp),
             )
             Choice("Microphone", MICS, prefs.mic) { prefs.mic = it }
+
+            Gap()
+            Toggle("Keep chats on this phone", keeps, "The text of the last 14 days, to read while your computer is away") {
+                app.core.keepChats(it)
+                keeps = app.core.keepsChats()
+                cleared = false
+            }
+            if (keeps) Setting("Chats on this phone") {
+                TextButton({
+                    app.core.clearChats()
+                    cleared = true
+                }, enabled = !cleared) { Text(if (cleared) "Cleared" else "Clear") }
+            }
 
             Gap()
             for (its in computers) {
@@ -163,10 +181,16 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
     if (licences) Licences { licences = false }
     rename?.let { its -> Rename(its.name, { rename = null }, empty = true) { app.core.renameComputer(its.id, it) } }
     unpair?.let { its ->
+        val unsent = remember(its.id) { app.core.hasUnsent(its.id) }
         AlertDialog(
             onDismissRequest = { unpair = null },
             title = { Text("Unpair ${its.name}?") },
-            text = { Text("To pair again, show a new code on that computer.") },
+            text = {
+                Text(
+                    (if (unsent) "You have not sent everything you wrote, said or attached for it: that is lost. " else "") +
+                        "Its chats are deleted from this phone. To pair again, show a new code on that computer.",
+                )
+            },
             confirmButton = {
                 TextButton({
                     unpair = null

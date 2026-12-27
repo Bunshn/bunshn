@@ -1,5 +1,8 @@
 package dev.bunshn.mobile
 
+import android.content.Context
+import android.text.format.DateFormat
+import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +30,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -36,6 +40,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +70,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
@@ -98,7 +104,8 @@ fun Ring(count: UInt, number: Boolean = true) {
 /** Something is not as it should be; `act` is what to do about it. */
 @Composable
 fun Note(
-    icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, act: @Composable () -> Unit = {},
+    icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, under: String = "",
+    act: @Composable () -> Unit = {},
 ) = Surface(
     Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -108,7 +115,12 @@ fun Note(
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tint)
-        Text(text, Modifier.weight(1f).padding(vertical = 11.dp), style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.weight(1f).padding(vertical = 11.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+            if (under.isNotEmpty()) Text(
+                under, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+            )
+        }
         act()
     }
 }
@@ -132,11 +144,36 @@ fun ComputerInfo.hint(offline: String? = "Offline"): String {
     return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
 }
 
+/** The computer cannot be asked, and how old what is shown is. */
+@Composable
+private fun Away(app: App, what: String) {
+    val context = LocalContext.current
+    val saved = app.core.savedAt()?.let { "Saved on this phone ${clock(context, it)}" }
+    Note(R.drawable.cloud_off, what, under = saved ?: "")
+}
+
+/** "at 12:58", or "on Dec 3 at 12:58". */
+fun clock(context: Context, at: Long): String {
+    val time = DateFormat.getTimeFormat(context).format(at)
+    val day = if (DateUtils.isToday(at)) "" else "on ${DateUtils.formatDateTime(context, at, DateUtils.FORMAT_ABBREV_MONTH)} "
+    return "${day}at $time"
+}
+
 /** What is wrong with the connection, if anything. */
 @Composable
 fun LinkNote(app: App, link: Link) {
     when (link) {
-        is Link.Offline -> Note(R.drawable.cloud_off, "Offline")
+        is Link.Offline -> Away(app, "${app.computerName()} is away")
+        Link.Connecting -> {
+            // Most often it is there in a moment.
+            var late by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                delay(2000)
+                late = true
+            }
+            if (late) Away(app, "Connecting to ${app.computerName()}…")
+        }
+
         Link.OldApp -> {
             val update = app.update
             val idle = update.step == AppUpdate.Step.IDLE
@@ -166,6 +203,16 @@ val PADDING = PaddingValues(horizontal = 13.dp)
 @Composable
 fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
     Button(onClick, Modifier.height(BUTTON), enabled, BOX, contentPadding = PADDING) { Text(text) }
+
+/** What else can be done. */
+@Composable
+fun Secondary(text: String, enabled: Boolean, icon: Int? = null, onClick: () -> Unit) = FilledTonalButton(
+    onClick, Modifier.height(BUTTON), enabled, BOX, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    contentPadding = PADDING,
+) {
+    if (icon != null) Icon(painterResource(icon), null, Modifier.padding(end = 8.dp).size(16.dp))
+    Text(text)
+}
 
 /** A sheet from the bottom of the screen; its content can close it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -224,11 +271,12 @@ fun AddComputer(onClick: () -> Unit) = Row(
 @Composable
 fun Field(
     text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier, secret: Boolean = false,
+    caret: (String) -> Int = { it.length },
 ) = Typing(
     text, onText, hint, modifier,
     Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
         .padding(horizontal = 10.dp, vertical = 7.dp),
-    14.5.sp, Alignment.CenterStart, if (secret) 1 else Int.MAX_VALUE, secret,
+    14.5.sp, Alignment.CenterStart, if (secret) 1 else Int.MAX_VALUE, secret, caret = caret,
 )
 
 /** A text field with nothing around it but `box`. */
