@@ -13,8 +13,10 @@ use std::{
     time::Duration,
 };
 
-use bunshn_protocol::{MessageTo, UNSENT_HERE, UNSENT_UNDONE, Unsent, unsent_aside};
+use bunshn_protocol::{MessageTo, ThreadId, UNSENT_HERE, UNSENT_UNDONE, Unsent, unsent_aside};
 use serde_json::Value;
+
+use crate::edit::Base;
 
 /// The most bytes of attached files that are kept. More than that stays in memory only.
 const MAX_FILES: u64 = 256 << 20;
@@ -50,6 +52,27 @@ pub struct Here {
     pub files: Vec<File>,
 }
 
+/// A file that the user edited and that is not saved yet (`edit.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edited {
+    pub env: String,
+    pub thread: ThreadId,
+    pub path: String,
+    /// The folder that the thread worked in. The same path in another one is another file.
+    pub folder: String,
+    pub base: Base,
+    pub text: String,
+}
+
+type EditedEntry = (
+    String,
+    ThreadId,
+    String,
+    String,
+    (Option<String>, String),
+    String,
+);
+
 /// `Here` as it is written.
 type TextEntry = (String, Unsent, Unsent);
 type FileEntry = (String, MessageTo, String, String);
@@ -61,6 +84,8 @@ pub struct Store {
     /// The files that the list on the disk names.
     listed: Mutex<HashSet<String>>,
     failed: AtomicBool,
+    /// Of the list of edited files that is written.
+    edited: Mutex<u64>,
     /// Held while the app runs.
     _lock: fs::File,
 }
@@ -265,6 +290,7 @@ impl Store {
             }),
             listed: Mutex::new(listed),
             failed: AtomicBool::new(false),
+            edited: Mutex::new(0),
             _lock: lock,
         };
         Opened {
@@ -337,6 +363,68 @@ impl Store {
         gone.iter().for_each(|id| self.remove(id));
     }
 
+    /// Beside the folder, which has only what its own list names.
+    fn edited_file(&self) -> Option<(&Path, String)> {
+        Some((self.dir.parent()?, format!("{UNSENT_HERE}-files.json")))
+    }
+
+    /// The files that the last run left unsaved.
+    pub fn read_edited(&self) -> Vec<Edited> {
+        let file = self.edited_file().map(|(dir, name)| dir.join(name));
+        let Some(Ok(list)) = file.map(fs::read) else {
+            return Vec::new();
+        };
+        let list: Vec<Value> = serde_json::from_slice(&list).unwrap_or_default();
+        let list = list.into_iter().filter_map(|e| {
+            let e: EditedEntry = serde_json::from_value(e).ok()?;
+            let (env, thread, path, folder, (version, base), text) = e;
+            Some(Edited {
+                env,
+                thread,
+                path,
+                folder,
+                base: Base {
+                    version,
+                    text: base,
+                },
+                text,
+            })
+        });
+        list.collect()
+    }
+
+    /// Write that list, unless a newer one is there already. What is too much for it stays in
+    /// memory only.
+    pub fn write_edited(&self, version: u64, list: &[Edited]) -> io::Result<()> {
+        let mut last = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((dir, name)) = self.edited_file().filter(|_| version > *last) else {
+            return Ok(());
+        };
+        let mut room = MAX_TEXTS;
+        let fits = |e: &&Edited| {
+            let size = e.text.len() + e.base.text.len();
+            let fits = size <= room;
+            room -= if fits { size } else { 0 };
+            fits
+        };
+        let list: Vec<EditedEntry> = (list.iter().filter(fits).cloned())
+            .map(|e| {
+                let base = (e.base.version, e.base.text);
+                (e.env, e.thread, e.path, e.folder, base, e.text)
+            })
+            .collect();
+        if list.is_empty() {
+            match fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        } else {
+            put(dir, &name, &serde_json::to_vec(&list)?)?;
+        }
+        *last = version;
+        Ok(())
+    }
+
     /// The last list could not be written: try again.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
@@ -381,7 +469,6 @@ fn put(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bunshn_protocol::ThreadId;
 
     fn folder(name: &str) -> PathBuf {
         let data = std::env::temp_dir().join(format!("bunshn-{name}-{}", std::process::id()));
@@ -425,6 +512,40 @@ mod tests {
             },
             had: Unsent::nothing(to()),
         }
+    }
+
+    #[test]
+    fn edited_files_outlive_the_app() {
+        let data = folder("edited");
+        let (store, _) = open(&data);
+        assert_eq!(store.read_edited(), []);
+        store.write_edited(1, &[]).unwrap();
+        let one = Edited {
+            env: "e".into(),
+            thread: ThreadId("t".into()),
+            path: "src/a.rs".into(),
+            folder: "/p".into(),
+            base: Base {
+                version: Some("v".into()),
+                text: "a\n".into(),
+            },
+            text: "b\n".into(),
+        };
+        // What is too big stays out, and what comes after it does not.
+        let big = Edited {
+            text: "a".repeat(MAX_TEXTS + 1),
+            ..one.clone()
+        };
+        store.write_edited(3, &[big, one.clone()]).unwrap();
+        store.write_edited(2, &[]).unwrap();
+        drop(store);
+        let (store, here) = open(&data);
+        assert_eq!(here, Here::default());
+        assert_eq!(store.read_edited(), [one]);
+        store.write_edited(1, &[]).unwrap();
+        assert_eq!(store.read_edited(), []);
+        drop(store);
+        fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

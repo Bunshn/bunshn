@@ -1260,13 +1260,13 @@ impl BunshnApp {
                 }))
         });
         // A request, its own or below it, comes first: it waits for the user.
-        let stopped = (t.status != ThreadStatus::NeedsYou && t.asks == 0)
-            .then(|| self.stop_mark(&t.id, pal))
-            .flatten();
+        let free = t.status != ThreadStatus::NeedsYou && t.asks == 0;
+        let stopped = free.then(|| self.stop_mark(&t.id, pal)).flatten();
+        let setup = free.then(|| self.setup_mark(&t.id, pal)).flatten();
         // What stands at the end of the first line, with the space around it.
         let trailing_w = match (t.status, &t.pr) {
             _ if stopped.is_some() => 84.,
-            _ if t.asks > 0 => 38.,
+            _ if t.asks > 0 || setup.is_some() => 38.,
             (ThreadStatus::Idle, Some(pr)) if !two_lines => {
                 let digits = pr.number.map_or(0, |n| n.to_string().len() + 1);
                 28. + 7.5 * digits as f32
@@ -1334,7 +1334,7 @@ impl BunshnApp {
         };
         // Status sits where the age would be: the "needs you" dot, how many threads below need
         // you, a spinner, else the age.
-        let trailing: Option<AnyElement> = stopped.or_else(|| match t.status {
+        let trailing: Option<AnyElement> = stopped.or(setup).or_else(|| match t.status {
             ThreadStatus::Working | ThreadStatus::Idle if t.asks > 0 => {
                 Some(below_mark(pal, t.asks).into_any_element())
             }
@@ -1834,6 +1834,8 @@ mod tests {
             default_thread_id: ThreadId(default.into()),
             single_thread: false,
             steering: String::new(),
+            actions: Vec::new(),
+            setup: Default::default(),
             folders: Vec::new(),
         }
     }
