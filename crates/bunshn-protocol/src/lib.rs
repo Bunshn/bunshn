@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -2207,7 +2207,7 @@ pub enum Request {
         provider: Provider,
     },
     /// Whether this server can `Speak` in `voice`. Responds `Voice`, as the next three
-    /// (appended, v26).
+    /// (appended, v33).
     GetVoice {
         voice: String,
     },
@@ -2768,7 +2768,7 @@ pub enum Response {
     GoalWouldEnd(Vec<String>),
     /// `Request::SetPromptSuggestions` (appended, v32).
     PromptSuggestions(bool),
-    /// Appended, v26.
+    /// Appended, v33.
     Voice(VoiceState),
 }
 
@@ -3229,7 +3229,7 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         text: String,
     },
-    /// How the download of a voice goes on, or that it or a removal ended (appended, v26).
+    /// How the download of a voice goes on, or that it or a removal ended (appended, v33).
     VoiceProgress(VoiceState),
 }
 
