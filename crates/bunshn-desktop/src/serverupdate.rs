@@ -13,6 +13,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::env::{EnvId, LOCAL};
 use crate::theme::Palette;
+use crate::windows::UpdateAt as _;
 
 /// A server's updates, while the window knows of them.
 #[derive(Default)]
@@ -143,7 +144,7 @@ impl BunshnApp {
         let data_dir = self.data_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
             let fresh = crate::net::ask_update(&kind, &data_dir, UpdateAsk::Look).await;
-            let _ = this.update_in(cx, |app, window, cx| {
+            let _ = this.update_at(cx, |app, window, cx| {
                 match agreed(&shown, &fresh, "this app") {
                     Agreed::Go => app.ask_server_update(id, UpdateAsk::Now, cx),
                     Agreed::AskAgain(choice) => {

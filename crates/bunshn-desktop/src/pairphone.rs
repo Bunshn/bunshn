@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::theme::Palette;
+use crate::windows::UpdateAt as _;
 
 pub struct PairPhone {
     /// This machine's addresses, read when the settings page first shows them.
@@ -182,7 +183,7 @@ impl BunshnApp {
                 Some(rx) => rx.recv().await.ok(),
                 None => None,
             };
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 if let Some(Ok(Response::Clients(list))) = reply {
                     app.pair_phone.clients = list;
                     return cx.notify();

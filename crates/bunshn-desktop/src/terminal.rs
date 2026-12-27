@@ -480,17 +480,18 @@ const DRAWER_MIN: f32 = 120.;
 
 impl BunshnApp {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, front)) = self.term_at().filter(|_| self.draft.is_none()) else {
+        let Some((_, front)) = self.term_at().filter(|_| self.draft.is_none()) else {
             return;
         };
+        if !self.in_main_window(window) {
+            return self.show_in_main(window, cx, |app, window, cx| {
+                app.toggle_terminal(window, cx)
+            });
+        }
         if !self.term_open {
             return self.pick_terminal(front, window, cx);
         }
         self.term_open = false;
-        self.offers.term_by_agent = false;
-        if front != 0 {
-            self.offers.quiet.insert(id);
-        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -510,7 +511,6 @@ impl BunshnApp {
         };
         self.term_front.insert(id, front);
         self.term_open = true;
-        self.offers.term_by_agent = false;
         self.offers.run.take_if(|run| *run == front);
         let ix = self.runs_here().iter().position(|r| r.id == front);
         // The user's own is the first tab.
@@ -525,6 +525,11 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.in_main_window(window) {
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.pick_terminal(front, window, cx)
+            });
+        }
         self.show_terminal(front, cx);
         if let Some(id) = self.selected.clone().filter(|_| front == 0) {
             self.open_terminal(id, cx);
@@ -678,8 +683,7 @@ impl BunshnApp {
         let wait = TERM_FRAME.saturating_sub(self.term_drawn.elapsed());
         if wait.is_zero() {
             self.term_drawn = std::time::Instant::now();
-            // `hear` knows whether anything else came with it.
-            return cx.notify();
+            return self.draw_chat(cx);
         }
         self.term_redraw_pending = true;
         cx.spawn(async move |this, cx| {
@@ -687,8 +691,7 @@ impl BunshnApp {
             this.update(cx, |app, cx| {
                 app.term_redraw_pending = false;
                 app.term_drawn = std::time::Instant::now();
-                cx.notify();
-                app.is_only_chat(cx);
+                app.draw_chat(cx);
             })
             .ok();
         })
@@ -1098,7 +1101,6 @@ impl BunshnApp {
                 MouseButton::Left,
                 cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                     window.focus(&app.term_focus, cx);
-                    app.offers.term_by_agent = false;
                     if none && let Some(id) = app.selected.clone() {
                         app.open_terminal(id, cx);
                         return cx.notify();

@@ -24,6 +24,7 @@ use crate::net::Reply;
 use crate::sidebar::{icon, spinner};
 use crate::theme::{Palette, palette, text};
 use crate::timeline::{ApprovalItem, Item, TimelineState, now_ms};
+use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, View};
 
 #[derive(Default)]
@@ -608,7 +609,7 @@ impl BunshnApp {
         let says = format!("Or say what \u{201c}{name}\u{201d} should do instead");
         let say = cx.new(|cx| InputState::new(window, cx).placeholder(says));
         let id = id.clone();
-        cx.subscribe_in(&say, window, move |app, _, ev: &InputEvent, window, cx| {
+        cx.subscribe_at(&say, window, move |app, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 app.deny_below(id.clone(), window, cx);
             }

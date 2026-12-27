@@ -90,6 +90,7 @@ mod theme;
 mod timeline;
 mod tool_paste;
 mod tools;
+mod toolwin;
 #[cfg(windows)]
 mod tray;
 mod trust;
@@ -102,6 +103,7 @@ mod windows;
 mod workers;
 mod zoom;
 
+use crate::windows::{KeepWindow as _, UpdateAt as _};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -128,7 +130,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use keymap::Cmd as Key;
 use net::{NetEvent, Reply, Status};
-use settings::{Group, Settings, ThemeChoice};
+use settings::{Group, PanelTab, Settings, ThemeChoice};
 use sidebar::Filter;
 use timeline::TimelineState;
 
@@ -277,6 +279,7 @@ struct BunshnApp {
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
     chat_focus: FocusHandle,
     panel_focus: FocusHandle,
+    activity_scroll: ScrollHandle,
     renaming: bool,
     focus_rename: bool,
     rename_input: Entity<InputState>,
@@ -295,6 +298,10 @@ struct BunshnApp {
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
+    /// The main window: it holds the chat and all connections, and only hides while Bunshn runs.
+    main: AnyWindowHandle,
+    /// The window that a tool's text boxes were made in, if not the main one (`toolwin.rs`).
+    homes: HashMap<PanelTab, AnyWindowHandle>,
     turn_sel: Entity<Choice>,
     /// The branch that the changes are compared with.
     diff_base_sel: Entity<Choice>,
@@ -366,6 +373,8 @@ struct BunshnApp {
     term_drag: Option<(f32, f32)>,
     /// What the windows are told now is about the chat alone (`settings_window.rs`).
     only_chat: bool,
+    /// See `draw_chat`.
+    chat_text: Entity<()>,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -415,7 +424,7 @@ impl BunshnApp {
                 .placeholder(flow::PLACEHOLDER)
                 .submit_on_enter(true)
         });
-        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+        cx.subscribe_at(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
                 this.suggestion_typed_over(cx);
                 this.complete_typed(cx);
@@ -435,7 +444,7 @@ impl BunshnApp {
         })
         .detach();
         let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
-        cx.subscribe_in(
+        cx.subscribe_at(
             &host_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -447,7 +456,7 @@ impl BunshnApp {
         .detach();
         let project_sel = choice(opts([]), window, cx);
         let mode_sel = choice(opts(MODES.map(|(l, _)| l)), window, cx);
-        cx.subscribe_in(
+        cx.subscribe_at(
             &project_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -457,7 +466,7 @@ impl BunshnApp {
             },
         )
         .detach();
-        cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev
                 && let Some(m) = this.cview().and_then(|c| mode_named(c.provider, v))
             {
@@ -469,7 +478,7 @@ impl BunshnApp {
         group_sel.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(settings.group.label()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &group_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -482,26 +491,9 @@ impl BunshnApp {
             },
         )
         .detach();
-        let turn_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(&turn_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev {
-                this.pick_turn(v.as_ref(), cx);
-            }
-        })
-        .detach();
-        let diff_base_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(
-            &diff_base_sel,
-            window,
-            |this, _, ev: &SelectEvent<_>, _, cx| {
-                if let SelectEvent::Confirm(Some(v)) = ev {
-                    this.pick_diff_base(v.as_ref(), cx);
-                }
-            },
-        )
-        .detach();
+        let (turn_sel, diff_base_sel) = diff::selects(window, cx);
         let ws_sel = choice(opts([git::LOCAL]), window, cx);
-        cx.subscribe_in(
+        cx.subscribe_at(
             &ws_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -520,7 +512,7 @@ impl BunshnApp {
         )
         .detach();
         let base_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(&base_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&base_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.set_base(v.as_ref(), cx);
             }
@@ -529,7 +521,7 @@ impl BunshnApp {
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
         let keys = keys::KeysPage::new(window, cx);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
-        cx.subscribe_in(
+        cx.subscribe_at(
             &rename_input,
             window,
             |this, _, ev: &InputEvent, _, cx| match ev {
@@ -566,9 +558,9 @@ impl BunshnApp {
                     .timer(std::time::Duration::from_secs(1))
                     .await;
                 tick += 1;
-                let alive = this.update_in(cx, |app, window, cx| {
+                let alive = this.update_at(cx, |app, window, cx| {
                     app.save_unsent(cx);
-                    app.save_pads(window, cx);
+                    app.in_tool(PanelTab::Scratch, window, cx, Self::save_pads);
                     app.tend_edits(window, cx);
                     app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
@@ -605,6 +597,8 @@ impl BunshnApp {
         .detach();
         cx.on_app_quit(|app, cx| app.save_unsent_at_quit(cx))
             .detach();
+        // The windows of the tools follow what `Places` says.
+        cx.observe_self(Self::sync_windows).detach();
         cx.on_app_quit(|app, cx| app.save_settings_at_quit(cx))
             .detach();
         theme::set_reduce_motion(settings.reduce_motion);
@@ -639,6 +633,8 @@ impl BunshnApp {
             pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
+            main: window.window_handle(),
+            homes: HashMap::new(),
             turn_sel,
             diff_base_sel,
             latest: None,
@@ -677,10 +673,12 @@ impl BunshnApp {
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
+            activity_scroll: ScrollHandle::new(),
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
             only_chat: false,
+            chat_text: cx.new(|_| ()),
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -929,7 +927,7 @@ impl BunshnApp {
         };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Response::Harnesses(list))) = rx.recv().await {
-                this.update_in(cx, |app, window, cx| {
+                this.update_at(cx, |app, window, cx| {
                     if let Some(e) = app.env_mut(&env_id) {
                         e.harnesses = Some(list);
                         // Ask again after a reconnect: the server may have changed.
@@ -1070,18 +1068,15 @@ impl BunshnApp {
         let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
-        // Not `update_in`: that is always the main window. It is told when this one has closed.
-        let asked = window.window_handle();
+        let (asks, main) = (window.window_handle(), self.main);
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update(cx, |app, cx| {
-                let main =
-                    windows::find(windows::MAIN, cx).filter(|_| !cx.windows().contains(&asked));
-                app.in_window(main.unwrap_or(asked), cx, |app, window, cx| {
-                    done(app, reply, window, cx)
-                });
-            })
-            .ok();
+            // A tool's window can close meanwhile.
+            let open = cx.update(|cx| cx.windows().contains(&asks));
+            let window = if open { asks } else { main };
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| done(app, reply, window, cx))
+            });
         })
         .detach();
     }
@@ -1399,7 +1394,7 @@ impl BunshnApp {
                 Some(rx) => rx.recv().await.ok(),
                 None => None,
             };
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.unsent.saved.sent(&u.to);
                 match reply {
                     Some(Ok(Response::Thread(t))) => return app.started(&u, t, window, cx),
@@ -1464,6 +1459,12 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// The chat has more text, or a terminal more output. That is for the main window alone: it draws
+    /// again, while `cx.notify` would draw every window for each word.
+    pub(crate) fn draw_chat(&self, cx: &mut Context<Self>) {
+        self.chat_text.update(cx, |_, cx| cx.notify());
+    }
+
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
         if let EphemeralEvent::ReasoningDelta {
             thread_id, text, ..
@@ -1478,7 +1479,7 @@ impl BunshnApp {
                     .last()
                     .is_some_and(|t| t.open || t.text == *text)
                 {
-                    cx.notify();
+                    self.draw_chat(cx);
                 }
             }
             return;
@@ -1493,14 +1494,14 @@ impl BunshnApp {
         };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
-            cx.notify();
+            self.draw_chat(cx);
         } else if self.kids.panel.as_ref() == Some(&thread_id)
             && let Some(kid) = self.kids.tl.get_mut(&thread_id)
         {
             kid.delta(&message_id, &text);
             self.sync_kid_list();
             if self.kid_beside(&thread_id) {
-                cx.notify();
+                self.draw_chat(cx);
             }
         }
     }
@@ -1650,13 +1651,15 @@ impl BunshnApp {
                 return self.unsent_changed(u, false, window, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
-                return self.pad_page(&thread_id, page, false, window, cx);
+                return self.in_tool(PanelTab::Scratch, window, cx, move |app, window, cx| {
+                    app.pad_page(&thread_id, page, false, window, cx)
+                });
             }
             NetEvent::Ephemeral(EphemeralEvent::ScratchDeleted { thread_id, id }) => {
                 return self.pad_gone(&thread_id, id, window, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::Shown { thread_id, place }) => {
-                return self.agent_shows(&thread_id, place, window, cx);
+                return self.agent_shows(&thread_id, place, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
                 return self.run_changed(thread_id, run, cx);
@@ -1972,6 +1975,8 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn with it, this window draws again when it changes.
+        self.chat_text.read(cx);
         self.mark_read(window, cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
@@ -1982,7 +1987,7 @@ impl Render for BunshnApp {
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();
-            cx.defer_in(window, |_, window, cx| {
+            cx.defer_at(window, |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::info(
                         "Bunshn has a new look. Palette, sidebar grouping and density were reset \
@@ -1999,7 +2004,7 @@ impl Render for BunshnApp {
             .into_iter()
             .chain(self.unsent.note.take())
         {
-            cx.defer_in(window, move |_, window, cx| {
+            cx.defer_at(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),
                     cx,
@@ -2007,7 +2012,7 @@ impl Render for BunshnApp {
             });
         }
         if std::mem::take(&mut self.reply_lost) {
-            cx.defer_in(window, |_, window, cx| {
+            cx.defer_at(window, |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(
                         "Connection lost, this may not have been done",
@@ -2021,10 +2026,11 @@ impl Render for BunshnApp {
         // Only when nothing has focus: a select's open list lives in an overlay outside the root,
         // and pulling focus from it closed the select at once.
         if !self.renaming && window.focused(cx).is_none() {
-            cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
+            cx.defer_at(window, |app, window, cx| window.focus(&app.focus, cx));
         }
-        // Back from the Overview, with a tab that changed meanwhile.
-        self.reload_stale(window, cx);
+        if self.settings.places.dock_open() && self.view == View::Chat {
+            self.ready(place::Strip::Dock, window, cx);
+        }
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
@@ -2213,7 +2219,7 @@ impl Render for BunshnApp {
             // The title field exists now; focus it (focusing before it is rendered gets undone).
             self.focus_rename = false;
             let input = self.rename_input.clone();
-            cx.defer_in(window, move |_, window, cx| {
+            cx.defer_at(window, move |_, window, cx| {
                 input.update(cx, |i, cx| i.focus(window, cx))
             });
         }
@@ -2231,8 +2237,7 @@ impl Render for BunshnApp {
                 if ev.keystroke.key != "escape" {
                     return;
                 }
-                if app.viewer.is_some() {
-                    app.close_viewer(cx);
+                if app.close_viewer_in(app.main, cx) {
                 } else if app.find.open && app.view == View::Chat && app.palette.is_none() {
                     app.close_find(window, cx);
                 } else if app.renaming {
@@ -2263,7 +2268,7 @@ impl Render for BunshnApp {
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
             .children(viewer)
-            .children(self.render_open_in());
+            .children(self.render_open_in(window));
         keymap::handlers(root, cx)
     }
 }
@@ -2313,8 +2318,6 @@ impl BunshnApp {
         // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
         self.tl_list.remeasure();
         self.kids.list.remeasure();
-        #[cfg(windows)]
-        tray::set_close_to_tray(self.settings.close_to_tray);
         self.write_settings();
     }
 
@@ -2349,8 +2352,7 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
-        let main = windows::find(windows::MAIN, cx);
-        if !cmd.for_every_window() && main.is_some_and(|m| m != window.window_handle()) {
+        if !cmd.for_every_window() && !self.in_main_window(window) {
             return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
         }
         match cmd {
@@ -2384,14 +2386,16 @@ impl BunshnApp {
                 cx.notify();
             }
             Key::ToggleDetails => {
-                let new = self.offers.dots.first().map(|(t, _)| *t);
                 let places = &self.settings.places;
+                let docked = |t: &PanelTab| places.place(*t) == Some(place::Strip::Dock);
+                let new = self.offers.dots.iter().map(|(t, _)| *t).find(docked);
                 let last = !places.tabs(place::Strip::Dock).is_empty();
                 let last = last.then(|| places.front(place::Strip::Dock));
                 let tab = new.or(last).unwrap_or_default();
                 self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
+            Key::MoveTool => self.move_tool(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
             Key::Dictate => self.toggle_dictation(window, cx),
             Key::ReadAloud => self.read_last(cx),
@@ -2425,8 +2429,10 @@ impl BunshnApp {
 
     /// Show a thread in the chat view.
     fn open_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Chat;
-        self.select(id, window, cx);
+        self.show_in_main(window, cx, |app, window, cx| {
+            app.view = View::Chat;
+            app.select(id, window, cx);
+        });
     }
 
     /// Edit the selected thread's title in the header (double-click, or the palette).
@@ -2514,6 +2520,31 @@ fn valid_instance(name: &str) -> bool {
     (1..=20).contains(&name.len()) && name.chars().all(ok)
 }
 
+/// The main window's close button: the windows of tools stay when it only hides, and end with Bunshn
+/// when it quits. Never closes the window itself.
+#[cfg(windows)]
+fn main_closes(
+    app: WeakEntity<BunshnApp>,
+    hide: impl Fn() + 'static,
+    window: &Window,
+    cx: &mut App,
+) {
+    windows::on_close(window, cx, move |window, cx| {
+        let hidden = app.update(cx, |app, cx| {
+            let hides = app.settings.close_to_tray;
+            if hides {
+                hide();
+                app.window_hidden(window, cx);
+            }
+            hides
+        });
+        if !hidden.unwrap_or(false) {
+            settings_window::quit(cx, |_| true);
+        }
+        false
+    });
+}
+
 /// Close hides the window to the tray (or quits, per Settings > General > Close button); the
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
@@ -2523,16 +2554,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
-    let app = view.clone();
-    windows::on_close(window, cx, move |window, cx| {
-        if tray::close_to_tray() {
-            tray::hide(hwnd);
-            let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
-        } else {
-            settings_window::quit(cx, |_| true);
-        }
-        false
-    });
+    main_closes(view.clone(), move || tray::hide(hwnd), window, cx);
     window
         .spawn(cx, async move |cx| {
             while let Ok(ev) = rx.recv().await {
@@ -2542,7 +2564,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                     }
                     // A notification balloon was clicked: show its request, or its thread.
                     tray::TrayEvent::Open(id, ask) => {
-                        view.update_in(cx, |app, window, cx| match ask {
+                        view.update_at(cx, |app, window, cx| match ask {
                             Some(ask) => app.go_to_ask((id, Some(ask)), window, cx),
                             None => app.open_thread(id, window, cx),
                         })
@@ -2603,10 +2625,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     std::thread::spawn(browser::clear_old);
     let settings = Settings::load(&dir);
-    #[cfg(windows)]
-    tray::set_close_to_tray(settings.close_to_tray);
     net::set_listen_public(settings.listen_public);
-    application().with_assets(theme::Assets).run(move |cx| {
+    let program = application().with_assets(theme::Assets);
+    program.run(move |cx| {
         init(cx);
         theme::install(&settings, cx);
         zoom::apply(settings.zoom);
@@ -2628,9 +2649,13 @@ fn main() {
             let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]
             mac::keys(cx);
+            #[cfg(all(target_os = "macos", not(test)))]
+            mac::on_dock_click(cx);
             keymap::bind(&view.read(cx).settings.keys.clone(), cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            // Those of the last time, once this one is open.
+            view.update(cx, |app, cx| app.sync_windows(cx));
             #[cfg(not(windows))]
             notify::listen(weak.clone(), window, cx);
             #[cfg(target_os = "linux")]
@@ -2650,7 +2675,7 @@ fn main() {
                             }
                         }
                         let applied =
-                            weak.update_in(cx, |app, window, cx| app.hear(batch, window, cx));
+                            weak.update_at(cx, |app, window, cx| app.hear(batch, window, cx));
                         if applied.is_err() {
                             break;
                         }

@@ -21,6 +21,7 @@ use crate::search;
 use crate::settings::Group;
 use crate::sidebar::{icon, rel_time};
 use crate::theme::{Palette, palette};
+use crate::windows::KeepWindow as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -890,7 +891,7 @@ impl BunshnApp {
             if !p.focused {
                 p.focused = true;
                 let state = p.state.clone();
-                cx.defer_in(window, move |_, window, cx| {
+                cx.defer_at(window, move |_, window, cx| {
                     state.update(cx, |s, cx| s.focus(window, cx))
                 });
             }

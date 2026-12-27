@@ -1453,6 +1453,45 @@ mod tests {
         assert!(quits(cx));
     }
 
+    /// The close button of the main window, as the tray has it.
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn the_main_windows_close_hides_it_or_quits(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        let hidden = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hides = hidden.clone();
+        cx.update(|window, cx| {
+            let hide = move || hides.set(hides.get() + 1);
+            crate::main_closes(app.downgrade(), hide, window, cx)
+        });
+        app.update(cx, |app, cx| {
+            app.settings.places = crate::place::Places::docked(&[crate::settings::PanelTab::Diff]);
+            app.set_opens(crate::place::Opens::Windows, cx);
+            app.open_settings(Page::Memory, cx);
+        });
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let mut there = VisualTestContext::from_window(window, cx);
+        // It keeps Settings open, and Bunshn with it: a sign that Bunshn was to quit.
+        app.update_in(&mut there, |app, window, cx| {
+            app.prefs.memory.open = Some((1, 3));
+            let text = app.prefs.memory.text.clone();
+            text.update(cx, |s, cx| s.set_value("Half", window, cx));
+        });
+        let open = cx.windows().len();
+        assert_eq!(open, 3, "a tool's window too");
+        for (to_tray, asked) in [(true, false), (false, true)] {
+            app.update(cx, |app, _| {
+                app.settings.close_to_tray = to_tray;
+                app.page = Page::General;
+            });
+            assert!(!cx.update(crate::windows::may_close), "never closed");
+            cx.run_until_parked();
+            assert_eq!(app.read_with(cx, |app, _| app.page == Page::Memory), asked);
+            assert_eq!((hidden.get(), cx.windows().len()), (1, open));
+        }
+    }
+
     /// The system ends the session without asking: the note is saved as it is.
     #[gpui_kit::test]
     fn quitting_saves_a_half_written_note(cx: &mut TestAppContext) {

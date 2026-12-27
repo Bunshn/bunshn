@@ -259,6 +259,11 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if front && !self.in_main_window(window) {
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.fetch_handoff(thread_id, id, front, window, cx)
+            });
+        }
         let req = Request::GetHandoff {
             thread_id: thread_id.clone(),
             id,
@@ -272,7 +277,7 @@ impl BunshnApp {
                 Some(Ok(Response::Handoff(h))) => {
                     app.put_handoff(thread_id, Some(id), h, window, cx);
                     if front {
-                        app.set_panel_tab(PanelTab::Handoff, window, cx);
+                        app.show_tab(PanelTab::Handoff, window, cx);
                     }
                     cx.notify();
                 }
@@ -752,5 +757,16 @@ mod tests {
         );
         h.info.messages = 0;
         assert_eq!(line_words(&h.info).1, "and started empty");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_answer_takes_no_keyboard(cx: &mut TestAppContext) {
+        let mut b = crate::toolwin::tests::Bunshn::new(cx);
+        let front = b.late(
+            |app, window, cx| app.fetch_handoff(ThreadId("t1".into()), 3, true, window, cx),
+            |req| matches!(req, Request::GetHandoff { .. }).then(|| Response::Handoff(handoff())),
+        );
+        assert_eq!(front, Some(b.main), "its tab is always docked");
+        b.act(|app, _, _| assert!(app.takeover_shown()));
     }
 }

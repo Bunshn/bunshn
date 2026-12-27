@@ -22,6 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::windows::KeepWindow as _;
 use crate::{
     BunshnApp, View,
     env::EnvId,
@@ -822,7 +823,7 @@ impl BunshnApp {
                     let fields = says.map(|text| {
                         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
                         let env = env.clone();
-                        cx.subscribe_in(&input, window, move |app, _, ev: &InputEvent, _, cx| {
+                        cx.subscribe_at(&input, window, move |app, _, ev: &InputEvent, _, cx| {
                             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                                 app.save_goal_defaults(&env, cx);
                             }

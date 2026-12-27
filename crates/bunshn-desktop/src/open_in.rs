@@ -26,6 +26,7 @@ use crate::keymap::{Cmd, hint};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, monogram};
 use crate::theme::{self, palette};
+use crate::windows::UpdateAt as _;
 
 /// Line and column, from 1.
 type At = (u32, u32);
@@ -49,6 +50,7 @@ pub(crate) struct OpenIn {
 }
 
 struct Menu {
+    window: AnyWindowHandle,
     at: Point<Pixels>,
     view: Entity<PopupMenu>,
     line: Option<OnLine>,
@@ -670,7 +672,7 @@ impl BunshnApp {
             first.entries.push(Entry::new(
                 Lead::Icon("message-square-plus"),
                 "Comment",
-                move |app, window, cx| app.start_comment(c.clone(), window, cx),
+                move |app, window, cx| app.start_comment(PanelTab::Diff, c.clone(), window, cx),
             ));
         }
         if self.can_undo(i, j) {
@@ -856,7 +858,7 @@ impl BunshnApp {
                 (found, target(path.as_ref(), base.as_ref(), at))
             })
             .await;
-            let _ = app.update_in(cx, |app, window, cx| {
+            let _ = app.update_at(cx, |app, window, cx| {
                 if let Some(found) = found {
                     app.open_in.found = Some(Rc::new(found));
                 }
@@ -909,6 +911,7 @@ impl BunshnApp {
             cx.notify();
         });
         self.open_in.menu = Some(Menu {
+            window: window.window_handle(),
             at,
             view,
             line,
@@ -917,8 +920,9 @@ impl BunshnApp {
         cx.notify();
     }
 
-    pub(crate) fn render_open_in(&self) -> Option<AnyElement> {
-        let menu = self.open_in.menu.as_ref()?;
+    pub(crate) fn render_open_in(&self, window: &Window) -> Option<AnyElement> {
+        let here = window.window_handle();
+        let menu = self.open_in.menu.as_ref().filter(|m| m.window == here)?;
         let at = anchored()
             .position(menu.at)
             .snap_to_window_with_margin(px(8.))

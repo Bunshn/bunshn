@@ -161,12 +161,104 @@ pub fn find(name: Name, cx: &App) -> Option<AnyWindowHandle> {
     open.values().find(|w| w.name == name).map(|w| w.window)
 }
 
-/// To the front, with the keyboard.
+/// [`install`] was called.
+pub fn ready(cx: &App) -> bool {
+    cx.has_global::<Windows>()
+}
+
+/// To the front, with the keyboard, also from the tray.
 pub fn raise(window: AnyWindowHandle, cx: &mut App) {
     // It may be the one that asks: it is free again after that.
     cx.defer(move |cx| {
-        let _ = window.update(cx, |_, window, _| window.activate_window());
+        let _ = window.update(cx, |_, window, cx| {
+            unhide(window, cx);
+            window.activate_window();
+        });
     });
+}
+
+/// GPUI's own `update_in`, `defer_in` and `subscribe_in` take the window that drew the entity last.
+/// The windows of tools draw `BunshnApp` too, so for it these are used: they keep to one window.
+pub trait KeepWindow<T: 'static> {
+    /// `f` runs in `window` once this update is done.
+    fn defer_at(
+        &mut self,
+        window: &Window,
+        f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+    );
+
+    /// `f` runs in `window` for each event of `emitter`.
+    fn subscribe_at<E: EventEmitter<Ev>, Ev: 'static>(
+        &mut self,
+        emitter: &Entity<E>,
+        window: &Window,
+        f: impl FnMut(&mut T, &Entity<E>, &Ev, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription;
+}
+
+impl<T: 'static> KeepWindow<T> for Context<'_, T> {
+    fn defer_at(
+        &mut self,
+        window: &Window,
+        f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) {
+        let (this, window) = (self.weak_entity(), window.window_handle());
+        self.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| f(this, window, cx))
+            });
+        });
+    }
+
+    fn subscribe_at<E: EventEmitter<Ev>, Ev: 'static>(
+        &mut self,
+        emitter: &Entity<E>,
+        window: &Window,
+        mut f: impl FnMut(&mut T, &Entity<E>, &Ev, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let (this, window) = (self.weak_entity(), window.window_handle());
+        App::subscribe(self, emitter, move |emitter, ev, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| f(this, &emitter, ev, window, cx))
+            });
+        })
+    }
+}
+
+/// The same for a task: the window is the one it was started in.
+pub trait UpdateAt<T: 'static> {
+    fn update_at<R>(
+        &self,
+        cx: &mut AsyncWindowContext,
+        f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
+    ) -> anyhow::Result<R>;
+}
+
+impl<T: 'static> UpdateAt<T> for WeakEntity<T> {
+    fn update_at<R>(
+        &self,
+        cx: &mut AsyncWindowContext,
+        f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
+    ) -> anyhow::Result<R> {
+        cx.update(|window, cx| self.update(cx, |this, cx| f(this, window, cx)))?
+    }
+}
+
+/// GPUI brings back only a window that is minimised, not one that is hidden.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(unused_variables, reason = "for Linux only; a Mac shows it anyway")
+)]
+fn unhide(window: &mut Window, cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(hwnd) = crate::tray::hwnd(window) {
+        crate::tray::unhide(hwnd);
+    }
+    // Only the main window hides.
+    #[cfg(target_os = "linux")]
+    if this(window, cx).is_some_and(|w| w.name == MAIN) {
+        crate::linux::bring_back(window, cx);
+    }
 }
 
 /// Before the window closes by its close button, the system or [`close`]: `may` can keep it open, or
@@ -210,9 +302,10 @@ pub fn front(cx: &App) -> Option<AnyWindowHandle> {
     open.values().find(|w| w.active).map(|w| w.window)
 }
 
-/// The user looks at Bunshn: at `window` or another of its windows.
+/// The user looks at Bunshn, with `window` on the screen: at it or another of its windows. One in
+/// the tray, or minimised, is not seen.
 pub fn in_front(window: &Window, cx: &App) -> bool {
-    window.is_window_active() || front(cx).is_some()
+    window.is_visible() && (window.is_window_active() || front(cx).is_some())
 }
 
 /// Later, as the app itself may be at work now.
@@ -436,6 +529,43 @@ mod tests {
         assert!(moved(&told).is_empty());
     }
 
+    /// What an entity with two windows does stays in the window it is for, whichever drew it last.
+    #[gpui_kit::test]
+    fn work_for_a_window_runs_in_it(cx: &mut TestAppContext) {
+        struct Shared(Vec<AnyWindowHandle>);
+        struct Says;
+        impl EventEmitter<()> for Says {}
+        struct Page(Entity<Shared>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().child(self.0.read(cx).0.len().to_string())
+            }
+        }
+        let (shared, says) = cx.update(|cx| (cx.new(|_| Shared(Vec::new())), cx.new(|_| Says)));
+        let (one, two) = (shared.clone(), shared.clone());
+        let main: AnyWindowHandle = cx.add_window(|_, _| Page(one)).into();
+        let _tool = cx.add_window(|_, _| Page(two));
+        cx.run_until_parked();
+        let _kept = main
+            .update(cx, |_, window, cx| {
+                shared.update(cx, |_, cx| {
+                    let ran =
+                        |s: &mut Shared, window: &mut Window| s.0.push(window.window_handle());
+                    cx.defer_at(window, move |s, window, _| ran(s, window));
+                    cx.spawn_in(window, async move |this, cx| {
+                        this.update_at(cx, |s, window, _| ran(s, window)).unwrap();
+                    })
+                    .detach();
+                    cx.subscribe_at(&says, window, move |s, _, _: &(), window, _| ran(s, window))
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        says.update(cx, |_, cx| cx.emit(()));
+        cx.run_until_parked();
+        shared.read_with(cx, |s, _| assert_eq!(s.0, [main; 3]));
+    }
+
     #[gpui_kit::test]
     fn any_window_of_bunshn_counts_as_in_front(cx: &mut TestAppContext) {
         let told = start(Places::new(), cx);
@@ -449,6 +579,11 @@ mod tests {
         assert!(looks(cx));
         assert_eq!(told.borrow().last(), Some(&Event::Front(true)));
         assert_eq!(cx.update(|cx| front(cx)), Some(tool));
+        // The main window goes to the tray, and back.
+        cx.simulate_window_visibility_change(main, WindowVisibility::Hidden);
+        assert!(!looks(cx));
+        cx.simulate_window_visibility_change(main, WindowVisibility::Visible);
+        assert!(looks(cx));
         VisualTestContext::from_window(tool, cx).deactivate_window();
         assert!(!looks(cx));
         assert_eq!(told.borrow().last(), Some(&Event::Front(false)));

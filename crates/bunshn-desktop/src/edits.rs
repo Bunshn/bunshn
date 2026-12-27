@@ -29,6 +29,7 @@ use crate::net::Reply;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
+use crate::windows::KeepWindow as _;
 
 /// A file, by the thread that it was opened in and its path there.
 pub(crate) type Key = (ThreadId, String);
@@ -334,7 +335,7 @@ impl BunshnApp {
             e.set_spacer_provider(Some(Rc::new(Tint(marks))), cx);
         });
         let key = key.clone();
-        cx.subscribe_in(
+        cx.subscribe_at(
             editor,
             window,
             move |app, e, ev: &InputEvent, window, cx| {
@@ -446,7 +447,7 @@ impl BunshnApp {
             text,
         };
         let its = key.clone();
-        self.request_in(req, window, cx, move |app, reply, window, cx| {
+        self.request_in_files(req, window, cx, move |app, reply, window, cx| {
             app.file_saved(&its, reply, window, cx)
         });
     }
@@ -605,17 +606,26 @@ impl BunshnApp {
     pub(crate) fn tend_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = self.in_sight(PanelTab::Files);
         let here = self.shown_file().filter(|_| on);
+        let typing = here.filter(|key| {
+            let Some(e) = self.edit_box(key) else {
+                return false;
+            };
+            let focus = e.read(cx).focus_handle(cx);
+            if self.at_home(PanelTab::Files, window, cx) {
+                return focus.is_focused(window);
+            }
+            // The window that has the editor knows.
+            let home = self.window_of(PanelTab::Files, cx);
+            let its = home.and_then(|w| w.update(cx, |_, w, _| focus.is_focused(w)).ok());
+            its.unwrap_or(false)
+        });
         let mut left = Vec::new();
         for (key, o) in &self.edits.all {
             let quiet = o.restored || o.wanted || o.error.is_some() || o.edit.waiting();
             if !o.unsaved || quiet || !self.can_type(key) {
                 continue;
             }
-            let typing = here.as_ref() == Some(key)
-                && self
-                    .edit_box(key)
-                    .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
-            if !typing {
+            if typing.as_ref() != Some(key) {
                 left.push(key.clone());
             }
         }

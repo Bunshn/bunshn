@@ -26,6 +26,7 @@ use crate::settings::{
 use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
+use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, Choice, choice, opts, windows};
 
 /// First entry of the chat font list: follow the UI font.
@@ -167,7 +168,7 @@ impl PrefSelects {
             let ix = (app.inbox_mode == InboxMode::Every) as usize;
             s.set_selected_value(&SharedString::from(INBOX_LABELS[ix]), window, cx)
         });
-        cx.subscribe_in(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.inbox_mode = if v.as_ref() == INBOX_LABELS[1] {
                     InboxMode::Every
@@ -184,7 +185,7 @@ impl PrefSelects {
         group.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(app.group.label()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &group,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -207,7 +208,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.code_font = if v.as_ref() == theme::MONO {
                     String::new()
@@ -230,7 +231,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &syntax_theme,
             window,
             |this, _, ev: &SelectEvent<_>, _, cx| {
@@ -256,7 +257,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&ui_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&ui_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.ui_font = if v.as_ref() == theme::SANS {
                     String::new()
@@ -281,7 +282,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(&chat_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&chat_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.chat_font = if v.as_ref() == SAME_AS_UI {
                     String::new()
@@ -302,7 +303,7 @@ impl PrefSelects {
             };
             s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &reply_font,
             window,
             |this, _, ev: &SelectEvent<_>, _, cx| {
@@ -327,7 +328,7 @@ impl PrefSelects {
         dict_mode.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(d.mode.label()), window, cx)
         });
-        cx.subscribe_in(&dict_mode, window, |this, _, ev, _, cx| {
+        cx.subscribe_at(&dict_mode, window, |this, _, ev, _, cx| {
             if let Some(v) = confirmed(ev)
                 && let Some(m) = DictationMode::ALL.into_iter().find(|m| m.label() == v)
             {
@@ -344,7 +345,7 @@ impl PrefSelects {
             s.set_value(d.custom.clone(), window, cx);
             s
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &dict_custom,
             window,
             |this, s, ev: &gpui_kit::component::input::InputEvent, _, cx| {
@@ -359,7 +360,7 @@ impl PrefSelects {
         let git_dir = cx.new(|cx| InputState::new(window, cx));
         let git_prefix = cx.new(|cx| InputState::new(window, cx));
         for input in [&git_dir, &git_prefix] {
-            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
+            cx.subscribe_at(input, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.git_settings_save(window, cx);
                 }
@@ -1890,6 +1891,7 @@ impl BunshnApp {
                         density,
                     ),
                     row(pal, "Chat width", None, chat_width),
+                    row(pal, "Tools open in", None, self.render_opens(cx)),
                     row(pal, "Tool panel tabs", None, tab_labels),
                 ],
             ))

@@ -617,9 +617,9 @@ impl BunshnApp {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.accent))
-                    .on_click(
-                        cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)),
-                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_thread(id.clone(), window, cx)
+                    }))
                     .child(head(
                         &pal,
                         k.title.clone(),

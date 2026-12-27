@@ -15,7 +15,7 @@ use crate::panel::{dot, page_tab, page_tabs, tip};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, rel_time};
 use crate::theme::{self, Palette, palette};
-use crate::{BunshnApp, View, upsert};
+use crate::{BunshnApp, upsert};
 
 /// A command in one line, as its step in the chat names it.
 pub(crate) fn run_label(run: &Run, root: &str) -> String {
@@ -129,28 +129,14 @@ impl BunshnApp {
                 Some(n) => _ = self.term_front.insert(thread_id, n),
                 None => {
                     self.term_front.remove(&thread_id);
-                    if here && std::mem::take(&mut self.term_open) {
+                    let open = here && std::mem::take(&mut self.term_open);
+                    if open && self.term_focus.is_focused(window) {
                         window.focus(&self.focus, cx);
                     }
                 }
             }
         }
         if here {
-            cx.notify();
-        }
-    }
-
-    /// The open thread's agent shows one of its commands. The terminal opens if the user has none
-    /// open and did not close one in this thread; otherwise the tab gets a dot.
-    pub(crate) fn offer_run(&mut self, id: u64, cx: &mut Context<Self>) {
-        let quiet = |id| self.offers.quiet.contains(id);
-        let quiet = self.selected.as_ref().is_none_or(quiet);
-        let free = self.offers.term_by_agent || !self.term_open && !quiet;
-        if self.view == View::Chat && free {
-            self.show_terminal(id, cx);
-            self.offers.term_by_agent = true;
-        } else {
-            self.offers.run = Some(id);
             cx.notify();
         }
     }
@@ -391,9 +377,8 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_agents_terminal_opens_only_where_the_user_has_none(cx: &mut TestAppContext) {
-        let both = || vec![run(7, None), run(8, None)];
-        let (app, asked, cx) = window(both(), cx);
+    fn an_agents_terminal_gets_a_dot_and_does_not_open(cx: &mut TestAppContext) {
+        let (app, asked, cx) = window(vec![run(7, None), run(8, None)], cx);
         // Which terminal is in front, whether it has the keyboard, and the tab with a dot.
         let now = |cx: &mut VisualTestContext| {
             app.update_in(cx, |app, window, _| {
@@ -402,40 +387,27 @@ mod tests {
             })
         };
         let show = |id, cx: &mut VisualTestContext| {
-            app.update_in(cx, |app, window, cx| {
-                app.agent_shows(&here(), ShownPlace::Run(id), window, cx)
+            app.update(cx, |app, cx| {
+                app.agent_shows(&here(), ShownPlace::Run(id), cx)
             });
             now(cx)
-        };
-        let select = |id: ThreadId, cx: &mut VisualTestContext| {
-            app.update_in(cx, |app, window, cx| app.select(id, window, cx));
-            answer(&asked, both(), cx);
-            now(cx)
-        };
-        let toggle = |cx: &mut VisualTestContext| {
-            app.update_in(cx, |app, window, cx| app.toggle_terminal(window, cx));
         };
         let pick = |id, cx: &mut VisualTestContext| {
             app.update_in(cx, |app, window, cx| app.pick_terminal(id, window, cx));
             now(cx)
         };
-        assert_eq!(show(7, cx), (Some(7), false, None));
-        assert_eq!(show(8, cx), (Some(8), false, None));
-        // It goes with its thread, as nobody used it.
-        assert_eq!(select(ThreadId("t2".into()), cx).0, None);
-        select(here(), cx);
-        app.read_with(cx, |app, _| assert!(app.terms.is_empty()));
-
-        // Not over a terminal that the user opened.
-        app.update(cx, |app, _| app.term_front.clear());
-        toggle(cx);
-        assert_eq!(show(7, cx), (Some(0), true, Some(7)));
+        assert_eq!(show(7, cx), (None, false, Some(7)));
         assert_eq!(pick(8, cx), (Some(8), true, Some(7)));
         assert_eq!(pick(7, cx), (Some(7), true, None));
-
-        // Nor again after the user closed it.
-        toggle(cx);
-        assert_eq!(show(8, cx).0, None);
+        // It is there already.
+        assert_eq!(show(7, cx), (Some(7), true, None));
+        // The dot is the thread's own.
+        show(8, cx);
+        app.update_in(cx, |app, window, cx| {
+            app.select(ThreadId("t2".into()), window, cx)
+        });
+        answer(&asked, Vec::new(), cx);
+        assert_eq!(now(cx).2, None);
     }
 
     #[gpui_kit::test]
@@ -448,6 +420,20 @@ mod tests {
         answer(&asked, vec![run(7, None), run(9, None)], cx);
         app.read_with(cx, |app, _| {
             assert_eq!(app.runs_here(), [run(7, Some(0)), run(9, None)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_command_that_goes_leaves_the_message_box_alone(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        let (app, asked, cx) = window(vec![run(7, None)], cx);
+        app.update_in(cx, |app, window, cx| app.pick_terminal(7, window, cx));
+        answer(&asked, Vec::new(), cx);
+        app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            app.run_removed(here(), 7, window, cx);
+            assert!(!app.term_open);
+            assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
         });
     }
 }

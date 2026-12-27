@@ -10,6 +10,7 @@ use std::{
 use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
 use gpui_kit::*;
 
+use crate::windows::UpdateAt as _;
 use crate::{
     BunshnApp,
     timeline::{Item, Row, hash},
@@ -152,7 +153,7 @@ impl BunshnApp {
                 None => None,
             };
             if !matches!(reply, Some(Ok(_))) {
-                this.update_in(cx, |app, window, cx| {
+                this.update_at(cx, |app, window, cx| {
                     app.on_reply(reply, cx);
                     app.restore(u, window, cx);
                 })

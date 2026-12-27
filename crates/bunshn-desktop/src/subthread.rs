@@ -21,6 +21,7 @@ use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::palette;
 use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem};
+use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
@@ -270,6 +271,11 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.in_main_window(window) {
+            return self.show_in_main(window, cx, |app, window, cx| {
+                app.open_kid_panel(id, window, cx)
+            });
+        }
         if !self.kids.inputs.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
             let left = self.unsent.texts.remove(&to);
@@ -287,7 +293,7 @@ impl BunshnApp {
                     .submit_on_enter(true)
                     .default_value(typed)
             });
-            cx.subscribe_in(
+            cx.subscribe_at(
                 &input,
                 window,
                 move |app, _, ev: &InputEvent, window, cx| {

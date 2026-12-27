@@ -20,6 +20,7 @@ use gpui_kit::*;
 use crate::keymap::OTHER_ENTER;
 use crate::sidebar::icon;
 use crate::timeline::Item;
+use crate::windows::{KeepWindow as _, UpdateAt as _};
 use crate::{BunshnApp, View};
 
 pub(crate) const PLACEHOLDER: &str =
@@ -244,7 +245,7 @@ impl BunshnApp {
         }
         self.flow.placeholder.clone_from(&says);
         let input = self.input.clone();
-        cx.defer_in(window, move |app, window, cx| {
+        cx.defer_at(window, move |app, window, cx| {
             app.flow.blank = says.is_empty();
             input.update(cx, |i, cx| i.set_placeholder(says, window, cx));
             cx.notify();
@@ -325,7 +326,7 @@ impl BunshnApp {
                 Some(rx) => rx.recv().await.ok(),
                 None => None,
             };
-            this.update_in(cx, |app, window, cx| match reply {
+            this.update_at(cx, |app, window, cx| match reply {
                 Some(Ok(Response::Thread(side))) => {
                     let (id, parent) = (side.id.clone(), side.parent_id.clone());
                     if !app.threads.iter().any(|t| t.id == id) {
@@ -660,7 +661,7 @@ impl BunshnApp {
                 .submit_on_enter(true)
                 .default_value(text)
         });
-        cx.subscribe_in(&input, window, |app, _, ev: &InputEvent, window, cx| {
+        cx.subscribe_at(&input, window, |app, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = ev {
                 app.save_queued(window, cx);
             }

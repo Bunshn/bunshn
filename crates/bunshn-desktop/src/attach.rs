@@ -23,6 +23,7 @@ use gpui_kit::component::{WindowExt as _, input::Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon, theme::palette, timeline::Item};
 
 /// A thumbnail's longest edge, in pixels.
@@ -294,7 +295,7 @@ impl BunshnApp {
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     if let Ok(Ok(Some(paths))) = picked.await {
-                        this.update_in(cx, |app, window, cx| {
+                        this.update_at(cx, |app, window, cx| {
                             app.attach_paths(&to, &paths, window, cx)
                         })
                         .ok();
@@ -355,7 +356,7 @@ impl BunshnApp {
         });
         cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 let (name, thumb, bytes, disk) = match read {
                     Ok(read) => read,
                     Err(why) => return app.chip_state(key, State::Failed(why), cx),

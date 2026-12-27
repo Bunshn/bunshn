@@ -39,14 +39,32 @@ pub(crate) struct CodeState {
 }
 
 impl CodeState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find a symbol"));
+    fn query(
+        typed: SharedString,
+        window: &mut Window,
+        cx: &mut Context<BunshnApp>,
+    ) -> Entity<InputState> {
+        let query = cx.new(|cx| {
+            let input = InputState::new(window, cx).placeholder("Find a symbol");
+            input.default_value(typed)
+        });
         cx.subscribe(&query, |app, _, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
                 app.code_typed(cx);
             }
         })
         .detach();
+        query
+    }
+
+    /// The box is drawn in `window` from now on.
+    pub(crate) fn house(&mut self, window: &mut Window, cx: &mut Context<BunshnApp>) {
+        let typed = self.query.read(cx).value();
+        self.query = Self::query(typed, window, cx);
+    }
+
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
+        let query = Self::query(SharedString::default(), window, cx);
         Self {
             stale: false,
             thread: None,

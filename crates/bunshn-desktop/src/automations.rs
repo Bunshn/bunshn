@@ -129,6 +129,30 @@ fn trigger_text(t: &Trigger, title_of: impl Fn(&ThreadId) -> String) -> String {
     }
 }
 
+impl AutoForm {
+    fn new([name, prompt, when]: [SharedString; 3], window: &mut Window, cx: &mut App) -> Self {
+        let mut line = |hint: &'static str, typed| {
+            cx.new(|cx| {
+                let input = InputState::new(window, cx).placeholder(hint);
+                input.default_value(typed)
+            })
+        };
+        Self {
+            name: line("Name", name),
+            when: line("60", when),
+            prompt: cx.new(|cx| {
+                let input = TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
+                    "Prompt ({title}, {result}, {thread_id} come from the thread that fired it)",
+                );
+                input.default_value(prompt)
+            }),
+            kind: Kind::Every,
+            target: Target::This,
+            error: None,
+        }
+    }
+}
+
 impl BunshnApp {
     fn title_of(&self, id: &ThreadId) -> String {
         self.threads.iter().find(|t| &t.id == id).map_or_else(
@@ -236,20 +260,46 @@ impl BunshnApp {
     }
 
     fn open_auto_form(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let form = AutoForm {
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
-            prompt: cx.new(|cx| {
-                TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
-                    "Prompt ({title}, {result}, {thread_id} come from the thread that fired it)",
-                )
-            }),
-            when: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
-            kind: Kind::Every,
-            target: Target::This,
-            error: None,
-        };
+        let form = AutoForm::new(Default::default(), window, cx);
         self.auto_forms.insert(id, form);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_form_named(
+        &mut self,
+        name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = [name.into(), Default::default(), Default::default()];
+        let form = AutoForm::new(typed, window, cx);
+        self.auto_forms
+            .extend(self.selected.clone().map(|id| (id, form)));
+    }
+
+    /// The name typed in the open thread's form.
+    #[cfg(test)]
+    pub(crate) fn auto_name(&self, cx: &App) -> Option<SharedString> {
+        let form = self.auto_forms.get(self.selected.as_ref()?)?;
+        Some(form.name.read(cx).value())
+    }
+
+    /// The forms are drawn in `window` from now on.
+    pub(crate) fn auto_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for f in self.auto_forms.values_mut() {
+            let typed = [
+                f.name.read(cx).value(),
+                f.prompt.read(cx).value(),
+                f.when.read(cx).value(),
+            ];
+            *f = AutoForm {
+                kind: f.kind,
+                target: f.target,
+                error: f.error.take(),
+                ..AutoForm::new(typed, window, cx)
+            };
+        }
     }
 
     fn submit_auto_form(&mut self, t: &Thread, cx: &mut Context<Self>) {

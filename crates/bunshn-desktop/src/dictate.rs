@@ -17,6 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
+use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon};
 
 const UNLOAD_AFTER: Duration = Duration::from_secs(300);
@@ -194,6 +195,8 @@ impl BunshnApp {
                 return;
             }
         };
+        // Now, and not when the words come: the user may be typing elsewhere by then.
+        self.input.update(cx, |i, cx| i.focus(window, cx));
         self.dictation.phase = Phase::Recording {
             rec,
             since: Instant::now(),
@@ -207,7 +210,7 @@ impl BunshnApp {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let go = this.update_in(cx, |app, window, cx| {
+                let go = this.update_at(cx, |app, window, cx| {
                     cx.notify();
                     let Phase::Recording { since, rec } = &app.dictation.phase else {
                         return false;
@@ -248,7 +251,7 @@ impl BunshnApp {
             })
             .await
             .unwrap_or_else(|| Err("transcription failed".into()));
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 app.dictation.last_used = Some(Instant::now());
                 match out {
@@ -288,7 +291,7 @@ impl BunshnApp {
         let heard = text.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 match reply {
                     Some(Ok(Response::Text(t))) if !t.trim().is_empty() => {
@@ -318,7 +321,6 @@ impl BunshnApp {
             let c = i.cursor().min(v.len());
             let before = if v.is_char_boundary(c) { &v[..c] } else { "" };
             i.insert(joined(before, text), window, cx);
-            i.focus(window, cx);
         });
     }
 
@@ -463,6 +465,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::{Duration, clock, joined};
+    use gpui_kit::Focusable as _;
 
     #[test]
     fn spacing_and_clock() {
@@ -470,5 +473,17 @@ mod tests {
         assert_eq!(joined("fix ", "this"), "this");
         assert_eq!(joined("fix", "this"), " this");
         assert_eq!(clock(Duration::from_secs(65)), "1:05");
+    }
+
+    #[gpui_kit::test]
+    fn the_words_take_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, window, cx| {
+            window.focus(&app.focus, cx);
+            app.insert_dictation("Hi", window, cx);
+            assert_eq!(app.input.read(cx).value(), "Hi");
+            assert!(app.focus.is_focused(window));
+            assert!(!app.input.read(cx).focus_handle(cx).is_focused(window));
+        });
     }
 }

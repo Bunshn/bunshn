@@ -612,8 +612,8 @@ impl BunshnApp {
                         .ghost()
                         .xsmall()
                         .tooltip("Maximise")
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.open_viewer(kind, src.clone(), image.clone(), w, h, cx);
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_viewer(kind, src.clone(), image.clone(), w, h, window, cx);
                         })),
                 )
             })
@@ -658,8 +658,8 @@ impl BunshnApp {
                         div()
                             .id(ElementId::Name(format!("img-{id}").into()))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.open_viewer(kind, src.clone(), full.clone(), w, h, cx);
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_viewer(kind, src.clone(), full.clone(), w, h, window, cx);
                             }))
                             .child(
                                 img(ImageSource::Render(image))
@@ -706,8 +706,10 @@ impl BunshnApp {
     }
 }
 
-/// A diagram shown over the whole window, to zoom and pan (the card's Maximise).
+/// A diagram shown over a whole window, to zoom and pan (the card's Maximise).
 pub struct Viewer {
+    /// The one it is over.
+    window: AnyWindowHandle,
     kind: Kind,
     src: String,
     image: Arc<RenderImage>,
@@ -738,6 +740,7 @@ fn hi_scale(vb: (f32, f32)) -> Option<f32> {
 }
 
 impl BunshnApp {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn open_viewer(
         &mut self,
         kind: Kind,
@@ -745,9 +748,11 @@ impl BunshnApp {
         image: Arc<RenderImage>,
         w: f32,
         h: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.viewer = Some(Viewer {
+            window: window.window_handle(),
             kind,
             src: src.clone(),
             image,
@@ -797,6 +802,15 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// Close it if it is over this window. Whether it was.
+    pub(crate) fn close_viewer_in(&mut self, at: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
+        let its = self.viewer.as_ref().is_some_and(|v| v.window == at);
+        if its {
+            self.close_viewer(cx);
+        }
+        its
+    }
+
     /// The zoom that fits the diagram in the viewer's body.
     fn viewer_fit(&self, window: &Window) -> f32 {
         let Some(v) = &self.viewer else { return 1. };
@@ -820,7 +834,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let v = self.viewer.as_ref()?;
+        let here = window.window_handle();
+        let v = self.viewer.as_ref().filter(|v| v.window == here)?;
         let pal = theme::palette(cx);
         let zoom = v.zoom.unwrap_or_else(|| self.viewer_fit(window));
         let image = v.hi.clone().unwrap_or_else(|| v.image.clone());

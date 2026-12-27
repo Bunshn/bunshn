@@ -2,7 +2,7 @@
 //! running; the icon reopens the window, and its menu's Quit ends the app (and the server
 //! the desktop started). A second launch shows the running instance instead.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use async_channel::Sender;
 use windows_sys::Win32::{
@@ -84,17 +84,6 @@ pub fn start(main: HWND, events: Sender<TrayEvent>) {
         .ok();
 }
 
-/// What the window's close button does: hide to the tray (true) or quit.
-static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
-
-pub fn set_close_to_tray(on: bool) {
-    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
-}
-
-pub fn close_to_tray() -> bool {
-    CLOSE_TO_TRAY.load(Ordering::SeqCst)
-}
-
 /// A caption button press, posted to its window so it runs like the system's own (close goes
 /// through the window's should-close handler).
 pub fn caption(hwnd: HWND, area: gpui_kit::WindowControlArea) {
@@ -134,6 +123,17 @@ pub fn hide(main: HWND) {
 pub fn keep_above(main: HWND, window: HWND) {
     // SAFETY: both are live windows of this thread.
     unsafe { SetWindowLongPtrW(window, GWLP_HWNDPARENT, main as isize) };
+}
+
+/// On the screen again after [`hide`], with those above it. Any other window stays as it is.
+pub fn unhide(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window of this app.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowOwnedPopups(hwnd, 1);
+        }
+    }
 }
 
 /// Take the icon off the taskbar before the process exits (it lingers otherwise).

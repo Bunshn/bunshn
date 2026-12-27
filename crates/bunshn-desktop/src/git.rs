@@ -24,6 +24,7 @@ use crate::composer::Opt;
 use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
+use crate::windows::UpdateAt as _;
 
 pub use bunshn_client::choices::{LOCAL, NEW_WORKTREE};
 
@@ -147,7 +148,7 @@ pub(crate) fn wait_for_reply<V: 'static>(
 ) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let reply = rx.recv().await.ok();
-        this.update_in(cx, |v, window, cx| done(v, reply, window, cx))
+        this.update_at(cx, |v, window, cx| done(v, reply, window, cx))
             .ok();
     })
 }
@@ -394,8 +395,10 @@ impl BunshnApp {
             GitCmd::PullRequest => self.open_pr(thread, window, cx),
             GitCmd::NewWorktree => {
                 if self.can_new_worktree() {
-                    self.set_new_worktree(true, window, cx);
-                    self.input.update(cx, |i, cx| i.focus(window, cx));
+                    self.show_in_main(window, cx, |app, window, cx| {
+                        app.set_new_worktree(true, window, cx);
+                        app.input.update(cx, |i, cx| i.focus(window, cx));
+                    });
                 } else if self.can_move() && thread.workspace == Workspace::Main {
                     self.open_move(thread.id, window, cx);
                 } else {

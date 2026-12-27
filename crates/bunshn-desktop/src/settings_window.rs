@@ -128,7 +128,7 @@ fn show_main(cx: &mut App) {
     #[cfg(windows)]
     crate::tray::show_if_hidden();
     #[cfg(target_os = "macos")]
-    cx.activate(true);
+    crate::mac::reopen(cx);
     #[cfg(target_os = "linux")]
     if let Some(main) = windows::find(MAIN, cx) {
         let _ = main.update(cx, |_, window, cx| crate::linux::show_window(window, cx));
@@ -232,11 +232,11 @@ impl BunshnApp {
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let main = windows::find(MAIN, cx).unwrap_or(window.window_handle());
-        self.in_window(main, cx, |app, window, cx| {
-            window.activate_window();
-            run(app, window, cx);
-        });
+        if self.in_main_window(window) {
+            return run(self, window, cx);
+        }
+        windows::raise(self.main, cx);
+        self.in_window(self.main, cx, run);
     }
 
     /// The chat's text boxes and focus belong to the main window. Asked for in another one, `run`
@@ -247,11 +247,11 @@ impl BunshnApp {
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> bool {
-        let main = windows::find(MAIN, cx).filter(|m| *m != window.window_handle());
-        if let Some(main) = main {
-            self.in_window(main, cx, run);
+        let elsewhere = !self.in_main_window(window);
+        if elsewhere {
+            self.in_window(self.main, cx, run);
         }
-        main.is_some()
+        elsewhere
     }
 }
 

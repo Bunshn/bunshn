@@ -17,6 +17,7 @@ use crate::prefs::{Page, card, heading, row};
 use crate::settings::NewOpens;
 use crate::sidebar::{icon, project_tile};
 use crate::theme::{self, Palette};
+use crate::windows::KeepWindow as _;
 
 /// The steering field of the unfolded project.
 pub(crate) struct Steering {
@@ -31,7 +32,7 @@ pub(crate) struct Steering {
 impl Steering {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
-        cx.subscribe_in(&input, window, |app, _, ev: &InputEvent, _, cx| match ev {
+        cx.subscribe_at(&input, window, |app, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Blur => app.save_steering(cx),
             // The Save button comes and goes with what is typed.
             InputEvent::Change => cx.notify(),
