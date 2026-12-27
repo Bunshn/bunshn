@@ -281,6 +281,13 @@ impl BunshnApp {
         self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
             // Without a reply the connection dropped, and it is asked again at the next.
             let Some(Ok(Response::Scratch(pages))) = reply else {
+                if reply.is_some()
+                    && let Some(pad) = app.pads.all.get_mut(&top)
+                {
+                    // What is typed on them is saved again.
+                    let asked = pad.sheets.iter_mut().filter(|s| asked.contains(&s.id()));
+                    asked.for_each(|s| s.page.answered());
+                }
                 return reply.map_or((), |r| app.on_reply(Some(r), cx));
             };
             let there = |id: &i64| pages.iter().any(|p| p.id == *id);
@@ -895,6 +902,8 @@ mod tests {
         pages: Vec<ScratchPage>,
         /// The connection drops before an answer is back.
         lost: bool,
+        /// The next request for the pages fails.
+        fails: bool,
     }
 
     impl<'a> Pads<'a> {
@@ -922,6 +931,7 @@ mod tests {
                 asked,
                 pages: vec![page],
                 lost: false,
+                fails: false,
             };
             pads.serve();
             pads
@@ -933,6 +943,10 @@ mod tests {
             self.cx.run_until_parked();
             while let Ok(cmd) = self.asked.try_recv() {
                 let pages = match cmd.req {
+                    Request::GetScratch { .. } if std::mem::take(&mut self.fails) => {
+                        let _ = cmd.reply.try_send(Err("busy".into()));
+                        continue;
+                    }
                     Request::GetScratch { .. } => self.pages.clone(),
                     Request::SetScratch {
                         id: Some(id),
@@ -1072,6 +1086,38 @@ mod tests {
         assert!(pads.sheet(|s, _| s.news.is_none()));
         pads.save();
         assert_eq!(pads.pages[0].text, ticked);
+    }
+
+    #[gpui_kit::test]
+    fn both_versions_of_a_line_stay_and_a_tick_goes_to_the_new_words(cx: &mut TestAppContext) {
+        let mut pads = Pads::new(cx, "- [ ] one\n\nfour");
+        let editor = pads.write(ScratchView::Both);
+        editor.update_in(pads.cx, |e, window, cx| e.insert(", I say", window, cx));
+        pads.act(|app, window, cx| app.tick_scratch(true, 2..5, window, cx));
+        pads.agent(1, "- [ ] one, soon\n\nfour tries\nmore");
+        let both = "- [x] one, soon\n\nfour, I say\nfour tries\nmore";
+        let text = editor.read_with(pads.cx, |e, _| e.value().to_string());
+        assert_eq!(text, both);
+        assert!(pads.sheet(|s, _| s.news.is_some()));
+        pads.save();
+        assert_eq!(pads.pages[0].text, both);
+    }
+
+    #[gpui_kit::test]
+    fn pages_that_cannot_be_had_do_not_stop_the_saves(cx: &mut TestAppContext) {
+        let mut pads = Pads::new(cx, "# Plan\n");
+        let editor = pads.write(ScratchView::Source);
+        editor.update_in(pads.cx, |e, window, cx| e.insert("mine", window, cx));
+        pads.cx.run_until_parked();
+        pads.fails = true;
+        pads.act(|app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.pads_back(&env, window, cx);
+        });
+        pads.serve();
+        assert!(!pads.fails);
+        pads.save();
+        assert_eq!(pads.pages[0].text, "# Plan\nmine");
     }
 
     #[gpui_kit::test]

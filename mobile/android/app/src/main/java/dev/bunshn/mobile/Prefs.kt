@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -132,6 +133,9 @@ private fun brand(palette: String, dark: Boolean): (String) -> Color {
     val roles = brandPalette(palette, dark)
     return { Color(0xFF000000 or roles.getValue(it).toLong()) }
 }
+
+/** The colour of notifications, which are light or dark as Android is. */
+fun Prefs.accent(night: Boolean) = brand(palette, night)("primary").toArgb()
 
 @Composable
 fun paint(palette: String, dark: Boolean) = remember(palette, dark) { brand(palette, dark) }
