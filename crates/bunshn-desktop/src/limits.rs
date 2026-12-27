@@ -14,7 +14,9 @@ use std::{
 use bunshn_client::limits::{self, Level, Model, OLD, Reading, Ring};
 use bunshn_protocol::{AccountLimits, LimitState, LimitWindow, Provider, Request, Response};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, Size, button::Button, hover_card::HoverCard,
+    Disableable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    hover_card::HoverCard,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -38,7 +40,7 @@ type Seen = (EnvId, Provider, bool, Option<bunshn_protocol::ThreadId>);
 
 #[derive(Default)]
 pub struct Limits {
-    asking: Vec<(EnvId, Provider)>,
+    pub asking: Vec<(EnvId, Provider)>,
     seen: Option<Seen>,
     /// Wakes when the reading on screen gets old or its limit is reset.
     wake: Option<Task<()>>,
@@ -49,11 +51,11 @@ pub struct Limits {
     pub scroll: ScrollHandle,
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn colour(l: Level, pal: &Palette) -> Hsla {
+pub(crate) fn colour(l: Level, pal: &Palette) -> Hsla {
     match l {
         Level::Calm => pal.primary,
         Level::High => pal.warning_fg,
@@ -84,14 +86,35 @@ fn ago(ms: i64) -> String {
     }
 }
 
+/// The harness's name for the plan, "Max".
+pub(crate) fn plan(limits: &AccountLimits) -> Option<String> {
+    let mut c = limits.plan.as_deref()?.chars();
+    let first = c.next().map(char::to_uppercase).into_iter().flatten();
+    Some(first.chain(c).collect())
+}
+
 /// "Max plan", or the harness when it does not name one.
 fn plan_name(limits: Option<&AccountLimits>, p: Provider) -> String {
-    let Some(plan) = limits.and_then(|l| l.plan.as_deref()) else {
-        return providers::label(p).to_owned();
-    };
-    let mut c = plan.chars();
-    let first = c.next().map(char::to_uppercase).into_iter().flatten();
-    format!("{} plan", first.chain(c).collect::<String>())
+    match limits.and_then(plan) {
+        Some(plan) => format!("{plan} plan"),
+        None => providers::label(p).to_owned(),
+    }
+}
+
+/// A dashed ring with a question mark.
+pub(crate) fn unknown_mark(pal: &Palette) -> Div {
+    let dashed = ring(glyph::MD, None, pal.muted_fg, pal.muted_fg);
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(glyph::MD))
+        .text_size(px(text::XS * 0.8))
+        .text_color(pal.muted_fg)
+        .child(div().absolute().inset_0().child(dashed))
+        .child("?")
 }
 
 /// A ring of `size` with `part` of it (0 to 1) in `on`; `None`: a dashed one.
@@ -132,7 +155,7 @@ fn ring(size: f32, part: Option<f32>, on: Hsla, off: Hsla) -> impl IntoElement {
 }
 
 /// A bar with the part used and a tick at the part of the window that is over.
-fn bar(h: f32, used: Option<(f32, Hsla)>, over: Option<f32>, pal: &Palette) -> Div {
+pub(crate) fn bar(h: f32, used: Option<(f32, Hsla)>, over: Option<f32>, pal: &Palette) -> Div {
     div()
         .relative()
         .h(px(h))
@@ -210,9 +233,24 @@ impl BunshnApp {
         });
     }
 
+    /// The accounts whose limits are on screen and can be asked for.
+    pub(crate) fn limits_shown(&self) -> Vec<(EnvId, Provider)> {
+        if !self.limit_lens_open() {
+            let seen = self.limits.seen.clone().filter(|s| s.2);
+            return seen.map(|(env, p, ..)| (env, p)).into_iter().collect();
+        }
+        let envs = self.envs.iter().filter(|e| e.connected());
+        envs.flat_map(|e| {
+            let all = crate::overview::PROVIDERS.into_iter();
+            all.filter(|p| e.has(*p) == Some(true))
+                .map(|p| (e.cfg.id.clone(), p))
+        })
+        .collect()
+    }
+
     /// Ask for the limits on screen if the last reading is no longer new.
     pub(crate) fn limits_look(&mut self, cx: &mut Context<Self>) {
-        if let Some((env, provider, true, _)) = self.limits.seen.clone() {
+        for (env, provider) in self.limits_shown() {
             self.limits_ask(&env, provider, false, true, cx);
         }
         self.limits_wake(cx);
@@ -271,32 +309,39 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// Wait for the next moment at which the ring on screen would show something old.
-    fn limits_wake(&mut self, cx: &mut Context<Self>) {
-        self.limits.wake = None;
-        let Some((env_id, provider, true, _)) = self.limits.seen.clone() else {
-            return;
-        };
-        let Some(r) = self.env(&env_id).and_then(|e| e.reading(provider)) else {
-            return;
-        };
+    /// How long until `r` shows something old: it gets old itself, or one of its limits is reset.
+    fn limits_next(r: &Reading) -> Option<i64> {
         let (LimitState::Known(windows), Some(age)) = (&r.limits.state, r.age(now())) else {
-            return;
+            return None;
         };
         let resets = windows.iter().filter_map(|w| w.resets_at);
         // A little later, for the harness to know of the reset too.
-        let resets = resets.map(|at| (r.local(at) - now() + 5_000, true));
-        let next = [(SOON - age, false), (OLD - age, false)]
+        let resets = resets.map(|at| r.local(at) - now() + 5_000);
+        [SOON - age, OLD - age]
             .into_iter()
             .chain(resets)
-            .filter(|(left, _)| *left > 0 && *left <= OLD + 60_000)
-            .min();
-        let Some((left, reset)) = next else { return };
+            .filter(|left| *left > 0 && *left <= OLD + 60_000)
+            .min()
+    }
+
+    /// Wait for the next moment at which something old would be on screen.
+    fn limits_wake(&mut self, cx: &mut Context<Self>) {
+        self.limits.wake = None;
+        let shown = self.limits_shown();
+        let readings = shown.iter().filter_map(|(e, p)| self.env(e)?.reading(*p));
+        let Some(left) = readings.filter_map(Self::limits_next).min() else {
+            return;
+        };
         self.limits.wake = Some(cx.spawn(async move |this, cx| {
             let timer = cx.background_executor();
             timer.timer(Duration::from_millis(left as u64 + 50)).await;
             this.update(cx, |app, cx| {
-                app.limits_ask(&env_id, provider, false, reset, cx);
+                for (env, p) in app.limits_shown() {
+                    // Only a reset is worth starting a harness for.
+                    let r = app.env(&env).and_then(|e| e.reading(p));
+                    let reset = r.is_some_and(|r| r.reset_since(now()));
+                    app.limits_ask(&env, p, false, reset, cx);
+                }
                 cx.notify();
                 app.limits_wake(cx);
             })
@@ -440,23 +485,7 @@ impl BunshnApp {
                     pal.muted_fg,
                 )
             }
-            Ring::Unknown(_) => {
-                let mark = div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(glyph::MD))
-                    .text_size(px(text::XS * 0.8))
-                    .child(div().absolute().inset_0().child(ring(
-                        glyph::MD,
-                        None,
-                        pal.muted_fg,
-                        pal.muted_fg,
-                    )))
-                    .child("?");
-                (mark.into_any_element(), None, pal.muted_fg)
-            }
+            Ring::Unknown(_) => (unknown_mark(&pal).into_any_element(), None, pal.muted_fg),
         });
         let bold = tone != pal.muted_fg;
         let ring = spot("limit-ring")
@@ -585,7 +614,15 @@ impl BunshnApp {
             let notes =
                 (!notes.is_empty()).then(|| div().flex().flex_col().gap(px(4.)).children(notes));
             if card {
-                return body.children(notes).into_any_element();
+                let all = Button::new("limits-all")
+                    .link()
+                    .small()
+                    .label("All accounts")
+                    .on_click(cx.listener(|app, _, _, cx| app.open_limit_lens(cx)));
+                return body
+                    .children(notes)
+                    .child(div().flex().child(all))
+                    .into_any_element();
             }
             div()
                 .flex()
@@ -720,6 +757,7 @@ mod tests {
             state: LimitState::Known(vec![w]),
             read_at,
             now: now(),
+            account: None,
         }
     }
 

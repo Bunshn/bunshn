@@ -12,12 +12,14 @@
 //!   transaction). Nothing goes on by itself but after a usage limit, where the user planned that,
 //!   and after an edit, unless it was stopped, paused, settled or archived meanwhile.
 //! - A goal that a usage limit stopped goes on only with `IfRestarting::Resume` (the user's plan)
-//!   and `IfRestarting::GoOn` (the user's button). No text does that.
+//!   and `IfRestarting::GoOn` (the user's button). No text does that. `Limited` stands only as
+//!   long as that limit does: whatever ends the plan or moves the thread on pauses the goal
+//!   ([`pause_limited`]).
 
 use bunshn_client::goals::{Word, minutes, money, round_ms, rounds, stops_at, time, worked_ms};
 use bunshn_protocol::{
     Event, GOAL_NOTE, Goal, GoalCap, GoalRound, GoalStatus, PermissionMode, ProtoError, Provider,
-    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, Usage,
+    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, TurnId, Usage,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -366,6 +368,8 @@ pub fn turn_over(
         None if !ok => GoalStatus::Failed,
         None => GoalStatus::Ended,
     };
+    // Changed or not, it waits for the reset now.
+    h.again &= h.goal.status != GoalStatus::Limited;
     if let Some(r) = h.goal.rounds.last_mut() {
         r.ended_at.get_or_insert(now);
     }
@@ -453,6 +457,21 @@ pub fn stays(tx: &Transaction<'_>, thread: &ThreadId) -> Result<bool, ProtoError
     };
     h.again = false;
     write(tx, &h).map(|()| true)
+}
+
+/// What was planned after the usage limit that stopped the goal of `thread` is off, or the thread
+/// moved on without it: only the user has the goal go on now.
+pub fn pause_limited(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    thread: &ThreadId,
+) -> Result<(), ProtoError> {
+    let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Limited);
+    let Some(mut h) = h else {
+        return Ok(());
+    };
+    (h.goal.status, h.again) = (GoalStatus::Paused, false);
+    put(tx, events, &h)
 }
 
 /// The thread has no goal any more.
@@ -585,6 +604,12 @@ impl Store {
         })
     }
 
+    /// Whether the goal of `thread` waits for a usage limit with it.
+    pub(crate) fn goal_limited(&self, thread: &ThreadId) -> bool {
+        self.goal(thread)
+            .is_some_and(|g| g.status == GoalStatus::Limited)
+    }
+
     /// Whether the goal of `thread` goes on now that its turn ended: it was changed, and did not
     /// end for another reason meanwhile. Asked again under the lock the turn begins in.
     pub(crate) fn goal_again(&self, thread: &ThreadId) -> bool {
@@ -597,24 +622,23 @@ impl Store {
         self.mutate(|tx, _| stays(tx, thread)).unwrap_or(false)
     }
 
-    /// The user pauses a goal that waits for a usage limit.
-    fn pause_limited(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
-        self.mutate(|tx, events| {
-            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Limited);
-            let Some(mut h) = h else {
-                return Ok(());
-            };
-            h.goal.status = GoalStatus::Paused;
-            put(tx, events, &h)
-        })
-    }
-
-    /// What failed the turn that worked on the goal was a usage limit after all.
-    pub(crate) fn goal_limited(&mut self, thread: &ThreadId) {
+    /// What failed `turn` was a usage limit after all. Only where that turn worked on the goal:
+    /// one that failed before does not wait for a limit of the user's own turn.
+    pub(crate) fn goal_was_limited(&mut self, thread: &ThreadId, turn: &TurnId) {
         let done = self.mutate(|tx, events| {
             let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Failed);
             let Some(mut h) = h else { return Ok(()) };
-            h.goal.status = GoalStatus::Limited;
+            let began: i64 = tx
+                .query_row(
+                    "SELECT started_at FROM turns WHERE turn_id = ?1",
+                    [&turn.0],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if (h.goal.rounds.last()).is_none_or(|r| r.started_at < began) {
+                return Ok(());
+            }
+            (h.goal.status, h.again) = (GoalStatus::Limited, false);
             put(tx, events, &h)
         });
         if let Err(e) = done {
@@ -889,6 +913,15 @@ impl Core {
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
         }
+        // With what else waits for the thread's worktree (`setup.rs`).
+        {
+            let mut st = lock(&self.store);
+            if st.setup_waits(thread) {
+                st.user_wrote(thread)?;
+                st.queue_prompt(thread, &format!("/goal {text}"), true)?;
+                return Ok(Response::Ok);
+            }
+        }
         // The cap is given to Claude as it starts, so the one that runs has to end.
         let would_end = self.claude.background(thread);
         if !anyway && !would_end.is_empty() {
@@ -940,10 +973,7 @@ impl Core {
                 lock(&self.store).goal_ends(thread, GoalStatus::Paused);
                 self.stop_turn(thread).await?;
             }
-            Some(s) if s.open() => {
-                lock(&self.store).pause_limited(thread)?;
-                self.cancel_resume(thread);
-            }
+            Some(s) if s.open() => self.cancel_resume(thread),
             _ => return Err(bad("this thread has no goal")),
         }
         Ok(Response::Ok)
@@ -1050,7 +1080,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Request, TurnId};
+    use bunshn_protocol::Request;
 
     use super::*;
 
@@ -1084,6 +1114,23 @@ mod tests {
 
     /// The turn of `id` ends; `cost` is what its harness says of it.
     fn end(s: &mut Store, id: &ThreadId, error: Option<&str>, cost: f64) -> Goal {
+        end_after(s, id, error, cost, None)
+    }
+
+    /// A usage limit that resets in an hour ends it.
+    fn end_limited(s: &mut Store, id: &ThreadId) -> Goal {
+        let at = Some(now_ms() + 3_600_000);
+        let stop = crate::resume::stopped(id, "5-hour".into(), at, false);
+        end_after(s, id, Some("limit"), 0.1, Some(stop))
+    }
+
+    fn end_after(
+        s: &mut Store,
+        id: &ThreadId,
+        error: Option<&str>,
+        cost: f64,
+        before: Option<Event>,
+    ) -> Goal {
         let turn_id = s.open_turn(id).unwrap();
         let usage = Usage {
             input_tokens: 1,
@@ -1108,7 +1155,7 @@ mod tests {
             (0, 0, 0),
             usage,
             idle,
-            vec![over],
+            before.into_iter().chain([over]).collect(),
         )
         .unwrap();
         s.goal(id).unwrap()
@@ -1158,6 +1205,84 @@ mod tests {
         end(&mut s, &id, Some("interrupted"), 0.1);
         drop(s);
         let s = Store::open(&dir.join("t.db")).unwrap();
+        assert!(!s.goal_again(&id));
+    }
+
+    /// Whatever ends the plan pauses the goal that waited with it, so that no later limit of an
+    /// ordinary turn has it go on.
+    #[test]
+    fn a_limited_goal_waits_only_as_long_as_the_plan() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        s.set_auto_resume(true).unwrap();
+        let archive = Request::ArchiveThread {
+            thread_id: id.clone(),
+            archived: true,
+        };
+        let other = Request::SetThreadProvider {
+            thread_id: id.clone(),
+            provider: Provider::Codex,
+            model: None,
+        };
+        type Stop<'a> = (&'a str, &'a dyn Fn(&mut Store));
+        let stops: [Stop; 6] = [
+            ("cancel, stop", &|s| assert!(s.unplan_resume(&id).unwrap())),
+            ("settle", &|s| settle(s, &id)),
+            ("archive", &|s| drop(s.handle(archive.clone()).unwrap())),
+            ("write", &|s| s.user_wrote(&id).unwrap()),
+            ("turn", &|s| {
+                s.begin_turn(&id, "hi").unwrap();
+                end(s, &id, None, 0.1);
+            }),
+            ("switch", &|s| drop(s.handle(other.clone()).unwrap())),
+        ];
+        for (how, stop) in stops {
+            assert_eq!(end_limited(&mut s, &id).status, GoalStatus::Limited);
+            assert!(s.resume_planned(&id) && s.goal_limited(&id));
+            stop(&mut s);
+            assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Paused, "{how}");
+            s.begin_turn(&id, "hi").unwrap();
+            let g = end_limited(&mut s, &id);
+            assert!(s.resume_planned(&id), "{how}");
+            assert_eq!(g.status, GoalStatus::Paused, "{how}");
+            begin(&mut s, &id);
+        }
+        // Also where nothing was planned.
+        s.set_auto_resume(false).unwrap();
+        assert_eq!(end_limited(&mut s, &id).status, GoalStatus::Limited);
+        assert!(!s.unplan_resume(&id).unwrap());
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Paused);
+    }
+
+    /// Grok's limit is known only after the turn. It is the goal's if that turn was.
+    #[test]
+    fn a_failed_goal_does_not_wait_for_a_later_limit() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        let own = s.open_turn(&id).unwrap();
+        assert_eq!(
+            end(&mut s, &id, Some("limit"), 0.1).status,
+            GoalStatus::Failed
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (_, later) = s.begin_turn(&id, "hi").unwrap();
+        end(&mut s, &id, Some("limit"), 0.1);
+        s.goal_was_limited(&id, &later);
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Failed);
+        s.goal_was_limited(&id, &own);
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Limited);
+    }
+
+    /// The round that was to end for the change hit a limit: the change waits for the reset, and
+    /// a pause is one.
+    #[test]
+    fn a_changed_goal_at_its_limit_can_be_paused() {
+        let dir = crate::temp::temp_dir("goal");
+        let (mut s, id) = at_work(&dir);
+        assert!(s.edit_goal(&id, Some("other".into()), None).unwrap());
+        assert_eq!(end_limited(&mut s, &id).status, GoalStatus::Limited);
+        s.unplan_resume(&id).unwrap();
+        assert_eq!(s.goal(&id).unwrap().status, GoalStatus::Paused);
         assert!(!s.goal_again(&id));
     }
 

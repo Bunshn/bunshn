@@ -42,6 +42,10 @@ impl BunshnApp {
                 .child(text)
         };
         let path = match self.project(&t.project_id) {
+            // Also when the project got one later.
+            Some(_) if matches!(t.workspace, Workspace::Folder { .. }) => {
+                "A folder of its own".to_owned()
+            }
             Some(p) => ellipsize_middle(&crate::palette::short_path(&p.path), 30),
             None => "No project".to_owned(),
         };

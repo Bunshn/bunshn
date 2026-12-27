@@ -1,6 +1,6 @@
-//! Read-only file access for the desktop's Files tab: list a directory and read a file in a
+//! File access for the desktop's Files tab: list a directory and read a file in a
 //! thread's workspace. Paths are relative to the workspace; `..`, absolute paths, `.git` and
-//! symlinks that lead outside it are refused.
+//! symlinks that lead outside it are refused. Saving is in `write.rs`.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,14 @@ use bunshn_protocol::{DirEntry, FileText};
 
 /// Largest part of a file sent for viewing.
 pub const READ_MAX: u64 = 1 << 20;
+
+/// The byte-order mark, which stays in the file and is not shown.
+pub(crate) const BOM: char = '\u{feff}';
+
+/// Names this content of a file.
+pub(crate) fn version_of(bytes: &[u8]) -> String {
+    bunshn_client::fingerprint(bytes)
+}
 
 /// A folder's path as the clients get it: `/` between its parts and none at the end.
 pub(crate) fn slashed(folder: &str) -> String {
@@ -120,6 +128,7 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
         .take(READ_MAX)
         .read_to_end(&mut bytes)?;
     let truncated = size > bytes.len() as u64;
+    let version = (!truncated).then(|| version_of(&bytes));
     let head = &bytes[..bytes.len().min(8192)];
     let text = if head.contains(&0) {
         None
@@ -136,11 +145,16 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
             Err(_) => None,
         }
     };
+    // An editor would lose a NUL that is further down.
+    let editable = text.as_ref().is_some_and(|t| !t.contains('\0'));
+    let version = version.filter(|_| editable);
+    let text = text.map(|t| t.strip_prefix(BOM).map(str::to_owned).unwrap_or(t));
     Ok(FileText {
         path: rel.replace('\\', "/"),
         size,
         text,
         truncated,
+        version,
     })
 }
 

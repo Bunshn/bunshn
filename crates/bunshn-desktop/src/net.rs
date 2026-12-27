@@ -61,8 +61,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// Retry interval after the server refused this app's protocol version. A rejected token
 /// keeps the normal backoff, so a re-pair takes effect soon.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
-/// How long a handshake with the local server may take before it counts as not running.
-const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
+/// How long a local server that runs may take to answer before the user is told: a busy computer,
+/// or the first start after an update, can need a while.
+const LOCAL_ANSWER: Duration = Duration::from_secs(60);
 
 /// A look may have to ask GitHub first.
 const UPDATE_ANSWER: Duration = Duration::from_secs(60);
@@ -139,64 +140,11 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             stderr: None,
         })
     };
-    // Re-read each time: the local server may have been (re)started since. A live server on
-    // loopback answers in milliseconds; a `pairing.json` left by a server that has quit would
-    // otherwise hold the handshake until QUIC's 8 s idle timeout.
-    // `check` looks at the server lock first; not while our own server is starting, since
-    // holding the lock for that instant could make it fail.
-    let local = |check: bool| async move {
-        let p = load_pairing(data_dir)?;
-        if check && !bunshn_update::server_holds(data_dir) {
-            return Err(anyhow!("no local server is running"));
-        }
-        smol::future::or(quic(p), async {
-            smol::Timer::after(LOCAL_HANDSHAKE).await;
-            Err(anyhow!("no local server answered"))
-        })
-        .await
-    };
     match kind {
-        Kind::Local => match local(true).await {
-            Ok(o) => Ok(o),
-            Err(first) => {
-                // Nothing answers: start the bundled server, then wait for it to come up.
-                let started = std::time::SystemTime::now();
-                if !start_local_server(data_dir)? {
-                    // Often started from inside the zip, where Windows unpacks one file alone.
-                    return Err(anyhow!(
-                        "bunshn-server is missing. Unpack the whole download, then start \
-                         bunshn-desktop from that folder."
-                    ));
-                }
-                // The server rewrites `pairing.json` once it listens; dialling the old one
-                // before that would only wait out the handshake timeout. (A server we started
-                // earlier may still be coming up and not rewrite it, hence the 2 s limit.)
-                let fresh = || {
-                    std::fs::metadata(data_dir.join("pairing.json"))
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t >= started)
-                };
-                let mut last = first;
-                for _ in 0..200 {
-                    smol::Timer::after(Duration::from_millis(50)).await;
-                    if !fresh() && started.elapsed().unwrap_or_default() < Duration::from_secs(2) {
-                        continue;
-                    }
-                    match local(false).await {
-                        Ok(o) => return Ok(o),
-                        Err(e) => last = e,
-                    }
-                    if let Some(why) = server_gave_up(data_dir) {
-                        return Err(anyhow!("bunshn-server did not start. {why}"));
-                    }
-                }
-                let log = data_dir.join("server.log");
-                Err(last.context(format!(
-                    "bunshn-server did not start, see {}",
-                    log.display()
-                )))
-            }
-        },
+        Kind::Local => {
+            let dial = async |p: Pairing| open_quic(&p).await;
+            open_local(data_dir, dial, || start_local_server(data_dir)).await
+        }
         Kind::Quic {
             addr,
             cert_sha256,
@@ -252,6 +200,70 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             })
         }
     }
+}
+
+/// The local server, started if none runs. One that runs, or is still starting, is waited for
+/// however slow it is: a second one could not run beside it.
+async fn open_local(
+    data_dir: &Path,
+    dial: impl AsyncFn(Pairing) -> Result<(ClientTx, ClientRx)>,
+    start: impl FnOnce() -> Result<bool>,
+) -> Result<Open> {
+    const LOOK: Duration = Duration::from_millis(50);
+    // Our own first: to look at the lock is to hold it for an instant, and a server that is just
+    // starting could fail on that.
+    let runs = || owns_server() || bunshn_update::server_holds(data_dir);
+    let started = !runs();
+    if started && !start()? {
+        // Often started from inside the zip, where Windows unpacks one file alone.
+        return Err(anyhow!(
+            "bunshn-server is missing. Unpack the whole download, then start bunshn-desktop \
+             from that folder."
+        ));
+    }
+    let answer = async {
+        loop {
+            // A server writes `pairing.json` anew once it listens. Until then the old one may
+            // name a port where nothing answers, and a token that no longer counts.
+            if let Ok(p) = load_pairing(data_dir) {
+                let current = || load_pairing(data_dir).is_ok_and(|now| now == p);
+                let replaced = async {
+                    while current() {
+                        smol::Timer::after(LOOK).await;
+                    }
+                    None
+                };
+                let opened = async { dial(p.clone()).await.ok() };
+                if let Some((tx, rx)) = smol::future::or(opened, replaced).await
+                    && current()
+                {
+                    return Ok(Open {
+                        tx,
+                        rx,
+                        token: p.token,
+                        stderr: None,
+                    });
+                }
+            }
+            smol::Timer::after(LOOK).await;
+        }
+    };
+    let ended = async {
+        while runs() {
+            smol::Timer::after(Duration::from_millis(500)).await;
+        }
+        if !started {
+            return Err(anyhow!("the local server has ended"));
+        }
+        let why = server_gave_up(data_dir)
+            .unwrap_or_else(|| format!("See {}", data_dir.join("server.log").display()));
+        Err(anyhow!("bunshn-server did not start. {why}"))
+    };
+    let late = async {
+        smol::Timer::after(LOCAL_ANSWER).await;
+        Err(anyhow!("the local server is running but does not answer"))
+    };
+    smol::future::or(answer, smol::future::or(ended, late)).await
 }
 
 /// The server this desktop started, if any. It runs `--owned`: it holds our stdin pipe and
@@ -552,7 +564,89 @@ fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {
 mod tests {
     use std::time::Duration;
 
-    use super::{answered, server_addr, why_it_ended};
+    use bunshn_client::from_stream;
+    use bunshn_protocol::{Pairing, SERVER_LOCK};
+    use futures_lite::io::{empty, sink};
+
+    use super::{answered, open_local, server_addr, why_it_ended};
+
+    /// A data dir whose `pairing.json` has `token`, and what holds its lock.
+    fn data(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        impl Fn(&str),
+        impl Fn() -> std::fs::File,
+    ) {
+        let dir = std::env::temp_dir().join(format!("bunshn-net-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.clone(), dir.clone());
+        let pair = move |token: &str| {
+            let p = Pairing {
+                addr: "127.0.0.1:1".into(),
+                cert_sha256: String::new(),
+                token: token.into(),
+            };
+            let json = serde_json::to_vec(&p).unwrap();
+            std::fs::write(a.join("pairing.json"), json).unwrap();
+        };
+        let hold = move || {
+            let lock = std::fs::File::create(b.join(SERVER_LOCK)).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        };
+        (dir, pair, hold)
+    }
+
+    #[test]
+    fn a_slow_local_server_is_waited_for_and_no_second_one_started() {
+        let (dir, pair, hold) = data("slow");
+        pair("old");
+        let lock = hold();
+        // It is starting: the port it had last time is silent, then it says where it listens.
+        let dial = async |p: Pairing| {
+            if p.token == "old" {
+                std::future::pending::<()>().await;
+            }
+            smol::Timer::after(Duration::from_millis(1200)).await;
+            Ok(from_stream(empty(), sink(), ()))
+        };
+        let open = open_local(&dir, dial, || panic!("a server runs"));
+        let listens = async {
+            smol::Timer::after(Duration::from_millis(800)).await;
+            pair("new");
+        };
+        let (open, ()) = smol::block_on(smol::future::zip(open, listens));
+        assert_eq!(open.unwrap().token, "new");
+
+        // One that ends is no longer waited for.
+        let silent = async |_: Pairing| std::future::pending().await;
+        let open = open_local(&dir, silent, || panic!("a server ran"));
+        let ends = async {
+            smol::Timer::after(Duration::from_millis(200)).await;
+            drop(lock);
+        };
+        let (open, ()) = smol::block_on(smol::future::zip(open, ends));
+        let why = open.err().unwrap().to_string();
+        assert_eq!(why, "the local server has ended");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn without_a_local_server_one_is_started() {
+        let (dir, pair, hold) = data("none");
+        pair("old");
+        let mut lock = None;
+        let dial = async |_: Pairing| Ok(from_stream(empty(), sink(), ()));
+        let open = open_local(&dir, dial, || {
+            lock = Some(hold());
+            pair("new");
+            Ok(true)
+        });
+        assert_eq!(smol::block_on(open).unwrap().token, "new");
+        assert!(lock.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_the_usual_data_gets_the_usual_port() {

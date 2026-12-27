@@ -574,6 +574,7 @@ async fn main() {
         common::hang("fake-opencode.log");
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     println!("opencode server listening on http://127.0.0.1:{port}");
     let fake = Arc::new(Fake {
         auth: format!(

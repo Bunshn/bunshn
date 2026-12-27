@@ -238,6 +238,9 @@ pub fn store(dir: &Path, computer: &str) -> PathBuf {
 /// once and goes with `drop_old_texts`.
 const OLD_TEXTS: &str = "texts.json";
 
+/// What was written on scratchpads and the computer may not have (`kept`).
+pub const PADS: &str = "pads.json";
+
 /// Those texts, and whether all of them could be read. `None` if there are none, or not now.
 pub fn old_texts(store: &Path) -> Option<(Vec<Unsent>, bool)> {
     let json = fs::read(store.join(OLD_TEXTS)).ok()?;
@@ -276,6 +279,12 @@ pub fn load(store: &Path) -> Vec<Staged> {
     }
     all.sort_by_key(|s| s.id);
     all
+}
+
+/// Whether something waits there that no computer has.
+pub fn holds(store: &Path) -> bool {
+    [OLD_TEXTS, PADS].iter().any(|f| store.join(f).exists())
+        || load(store).iter().any(Staged::coming)
 }
 
 /// Goes up with each call, also over restarts.

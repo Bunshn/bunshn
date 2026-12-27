@@ -89,7 +89,7 @@ export default {
       {
         assets: mobile
           ? ["bunshn-mobile-*.apk"]
-          : ["bunshn-*.zip", "bunshn-*.tar.gz", "bunshn-*-setup.exe", "bunshn-*.deb", "bunshn-*-update.txt"],
+          : ["bunshn-*.zip", "bunshn-*.tar.gz", "bunshn-*-setup.exe", "bunshn-*.deb", "bunshn-*-update.txt", "bunshn-*-update.txt.sig"],
         successComment: false,
         failComment: false,
         failTitle: false,

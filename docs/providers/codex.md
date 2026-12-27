@@ -97,6 +97,7 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 
 `account/rateLimits/read` (0.180.0, tried live) answers `rateLimits` and `rateLimitsByLimitId`, each with `primary` and `secondary` `{usedPercent, windowDurationMins, resetsAt}` (seconds), `planType` and `rateLimitReachedType`. A bucket other than `codex` is a quota of one model (from the schema, not seen). Recorded in `tests/fixtures/codex/rate_limits.json`.
 
+- `accountId` is there too; Bunshn keeps a hash of it.
 - Without a plan it is an error; `account/read` then says `account: null` (signed out) or `type: "apiKey"`.
 - The shared app-server is asked if it runs, which does not count as use of it. Else one is started for the question, about a second.
 

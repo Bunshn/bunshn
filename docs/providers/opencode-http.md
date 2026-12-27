@@ -9,13 +9,13 @@ Why not ACP: `opencode acp` lists only `build`/`plan` (no plugin agents, no suba
 One private server per active thread:
 
 ```
-opencode serve --hostname 127.0.0.1 --port <free port>
+opencode serve --hostname 127.0.0.1 --port 0
   env OPENCODE_SERVER_PASSWORD=<random>      # Basic auth, user "opencode"; 401 without it
   env OPENCODE_CONFIG_CONTENT=<json>         # merged over the user's config
   cwd = the thread's workspace
 ```
 
-- Ready when stdout prints `… listening on http://127.0.0.1:<port>`. The whole start, session included, may take 120 s (`provider::start`).
+- It picks a free port itself and is ready when stdout prints `… listening on http://127.0.0.1:<port>`, where Bunshn reads it (checked on 2.6.7). The whole start, session included, may take 120 s (`provider::start`).
 - `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*"}, "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permissions follow the thread's mode (table below); `mcp` is left out when the thread's agent access is Off.
 - Plugins load after the server listens. `/api/agent` first returns the built-ins (`build, general, explore, plan`), and ~0.7 s later the plugin agents, which may replace `build`. Bunshn polls `GET /api/plugin` until it is non-empty and no plugin's `state.status` is loading, then lists agents.
 - **Restart triggers:** a change of model, permission mode, effort, picked agent or the project's other folders (`permission.external_directory`: `{"C:/dir/*": "allow"}`) kills the server at the next turn; the new one resumes the session.

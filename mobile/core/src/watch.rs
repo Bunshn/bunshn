@@ -20,6 +20,8 @@ use smol::channel::{Sender, bounded};
 
 use crate::chat::{Ask, one_line, replaces, unsaid};
 use crate::computers::id as id_of;
+use crate::kept;
+use crate::live::{Live, Mine};
 use crate::log;
 use crate::model::State;
 use crate::net::{Net, NetMsg};
@@ -132,7 +134,7 @@ fn turned(state: &State, t: &Thread) -> News {
 }
 
 /// The start of `text`, at most `most` characters.
-fn start(text: &str, most: usize) -> String {
+pub fn start(text: &str, most: usize) -> String {
     match text.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
@@ -392,7 +394,7 @@ impl State {
     /// Take a whole list in the place of the events of a long time away, and say what is worth an
     /// alert. What waits already in the first one is for `Core::review`.
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
-        let known = !self.threads.is_empty();
+        let known = self.listed && !self.threads.is_empty();
         let news = s.threads.iter().filter_map(|t| turned(self, t));
         let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
@@ -619,6 +621,8 @@ impl Tell {
 enum Asked {
     /// See `State::asked`.
     Asks(ThreadId),
+    /// See `Live::checked`.
+    Live(Box<Mine>),
     Reply(Sender<Reply>),
 }
 
@@ -628,6 +632,8 @@ pub struct Watch {
     /// Tells it from an earlier one to the same computer.
     no: u64,
     pub renewed: bool,
+    /// How often in a row the computer said that it does not know this phone.
+    refused: u32,
     pub state: State,
     pending: HashMap<u64, Asked>,
     /// What waits for a connection: dropped when there is one, which wakes it.
@@ -640,6 +646,7 @@ impl Watch {
             net,
             no,
             renewed: false,
+            refused: 0,
             state: State::default(),
             pending: HashMap::new(),
             until_online: Vec::new(),
@@ -655,7 +662,10 @@ impl Watch {
         self.pending.insert(id, what);
     }
 
-    fn hear(&mut self, msg: NetMsg) -> Vec<(ThreadId, bool)> {
+    fn hear(&mut self, msg: NetMsg, live: &mut Live) -> Vec<(ThreadId, bool)> {
+        if !matches!(msg, NetMsg::Offline(_)) {
+            live.hears();
+        }
         let lists = match &msg {
             NetMsg::Online(snapshot, _) => snapshot.is_some(),
             // The rest is about one thread, and none of it is kept but what it asks.
@@ -665,6 +675,7 @@ impl Watch {
         let news = match msg {
             NetMsg::Online(snapshot, _) => {
                 self.state.conn = Link::Online;
+                self.refused = 0;
                 // None of its chats is on screen.
                 self.net.send(Request::Follow {
                     threads: Vec::new(),
@@ -672,17 +683,43 @@ impl Watch {
                 });
                 self.until_online.clear();
                 self.state.ask_again();
-                snapshot.map_or_else(Vec::new, |s| self.state.take(s))
+                let news = match snapshot {
+                    Some(s) => {
+                        let news = self.state.take(s);
+                        live.listed(&self.state);
+                        news
+                    }
+                    None => Vec::new(),
+                };
+                for (page, mine) in live.unsure() {
+                    self.request(page, Asked::Live(Box::new(mine)));
+                }
+                news
             }
             NetMsg::Offline(link) => {
+                self.refused = match link {
+                    Link::Unknown => self.refused + 1,
+                    _ => 0,
+                };
                 self.state.conn = link;
                 self.pending.clear();
                 return Vec::new();
             }
-            NetMsg::Event(e) => self.state.hear(e).into_iter().collect(),
+            NetMsg::Event(e) => {
+                live.note(&e, &self.state);
+                self.state.hear(e).into_iter().collect()
+            }
             NetMsg::Response(id, result) => match (self.pending.remove(&id), result) {
                 (Some(Asked::Reply(tx)), result) => {
                     let _ = tx.try_send(result);
+                    Vec::new()
+                }
+                (Some(Asked::Live(mine)), result) => {
+                    let chat = match result {
+                        Ok(Response::TimelinePage { timeline, .. }) => Some(timeline),
+                        _ => None,
+                    };
+                    live.checked(*mine, chat, &self.state);
                     Vec::new()
                 }
                 (Some(Asked::Asks(id)), result) => {
@@ -778,7 +815,7 @@ impl Inner {
     }
 
     /// What is known of a computer, on screen or not.
-    fn state_of(&self, computer: &str) -> Option<&State> {
+    pub fn state_of(&self, computer: &str) -> Option<&State> {
         match self.computer == computer && self.net.is_some() {
             true => Some(&self.state),
             false => self.watches.get(computer).map(|w| &w.state),
@@ -828,7 +865,7 @@ pub fn watch_others(
         let token = saved_token(inner, &id);
         let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
         let computer = id.clone();
-        let net = Net::start(pairing, token, me.down.clone(), MOST, move |msg| {
+        let net = Net::start(pairing, token, me.down.clone(), MOST, 0, move |msg| {
             on_watch(&inner, &listener, &dir, no, &computer, msg)
         });
         me.watches.insert(id, Watch::new(net, no));
@@ -844,7 +881,7 @@ pub fn on_watch(
     computer: &str,
     msg: NetMsg,
 ) {
-    let (tell, moved) = {
+    let (tell, moved, glance) = {
         let mut me = lock(inner);
         let live = me.watches.get(computer).is_some_and(|w| w.no == no);
         if let NetMsg::Paired(p) = msg {
@@ -863,16 +900,24 @@ pub fn on_watch(
         };
         let (before, link) = (w.state.waiting(), w.state.conn.clone());
         let listed = matches!(msg, NetMsg::Online(Some(_), _));
-        let news = w.hear(msg);
+        let news = w.hear(msg, me.live.entry(computer.to_owned()).or_default());
         let moved = w.state.conn != link;
+        // Once may be a token that was swapped at this moment.
+        if w.refused == 2 {
+            kept::delete_chats(&mut me, dir, computer);
+        }
+        me.kept_sweep();
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
         me.telling(computer, &tell);
         me.watches.insert(computer.to_owned(), w);
-        (tell, moved)
+        (tell, moved, me.new_glance())
     };
     // The list of computers shows it.
     if moved {
         listener.changed();
+    }
+    if glance {
+        listener.glance();
     }
     tell.tell(listener, computer);
 }

@@ -125,6 +125,19 @@ impl Auto {
     pub fn stop(&self) {
         self.stop.send_replace(true);
     }
+
+    /// Says so for as long as someone needs to know, away from here.
+    pub fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    pub async fn until_stopped(&self) {
+        let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
+    }
 }
 
 /// The next time (Unix ms) after `after` that `trigger` fires; `None` for event triggers.

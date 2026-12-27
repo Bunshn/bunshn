@@ -124,6 +124,7 @@ pub struct PrefSelects {
     dict_mode: Entity<Choice>,
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
     pub(crate) steering: crate::projects::Steering,
+    pub(crate) offered: crate::actions::Offered,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
     own_editor: Entity<InputState>,
@@ -386,6 +387,7 @@ impl PrefSelects {
             dict_mode,
             dict_custom,
             steering,
+            offered: Default::default(),
             git_dir,
             git_prefix,
             own_editor,
@@ -758,7 +760,7 @@ impl BunshnApp {
                     // The green dot says connected; the version is on Advanced.
                     crate::net::Status::Connected => (pal.success, None),
                     crate::net::Status::Connecting => {
-                        (pal.warning_fg, Some("Connecting…".to_owned()))
+                        (pal.warning_fg, Some(e.cfg.kind.connecting().to_owned()))
                     }
                     crate::net::Status::Disconnected(r) => (pal.error, Some(r.clone())),
                 };
