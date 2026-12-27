@@ -16,7 +16,7 @@ use crate::BunshnApp;
 use crate::prefs::row;
 use crate::sidebar::icon;
 use crate::theme::Palette;
-use crate::update::{self, Folder, Got, Version};
+use crate::update::{self, Folder, Got, Hold, Version};
 
 /// After the start, so that it is not in the way of it.
 const FIRST: Duration = Duration::from_secs(15);
@@ -25,6 +25,8 @@ const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a restart that another device asked for waits for files that would be lost. That
 /// device gives up after a minute (`RESTART` in the server's `update.rs`).
 const FILES: Duration = Duration::from_secs(30);
+
+const MOVE: &str = "Move Bunshn to Applications in Finder, then open it again.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum State {
@@ -37,12 +39,28 @@ pub enum State {
     Newest,
     /// The next start installs it.
     Ready(Version),
+    /// macOS: downloaded, but it could not be installed, and why. Only the user has it tried again.
+    Stuck(Version, String),
     /// The user has to install it.
     Tell(Version),
+    /// macOS: once the app is in Applications it can update itself.
+    Move(Version),
     Failed(String),
 }
 
 impl State {
+    /// `v` is downloaded.
+    fn ready(here: &Folder, v: Version) -> Self {
+        Self::ready_unless(v, here.blocked())
+    }
+
+    fn ready_unless(v: Version, blocked: Option<(Version, String)>) -> Self {
+        match blocked {
+            Some((stuck, why)) if stuck == v => State::Stuck(v, why),
+            _ => State::Ready(v),
+        }
+    }
+
     fn words(&self) -> String {
         match self {
             State::Idle => String::new(),
@@ -50,13 +68,25 @@ impl State {
             State::Downloading(v) => format!("Downloading {v}…"),
             State::Newest => "Up to date".into(),
             State::Ready(v) => format!("{v} is ready. The next start of Bunshn installs it."),
+            State::Stuck(v, why) => format!("{v} could not be installed ({why})"),
             State::Tell(v) => format!("{v} is out. This copy cannot replace itself."),
+            State::Move(v) => format!("{v} is out. {MOVE}"),
             State::Failed(why) => format!("Could not update: {why}"),
         }
     }
 
     fn busy(&self) -> bool {
         matches!(self, State::Looking | State::Downloading(_))
+    }
+
+    /// macOS: what the install line may bring. `bad` did not work here.
+    fn by_hand(&self, bad: Option<Version>) -> Option<Version> {
+        match self {
+            State::Stuck(v, _) => Some(*v),
+            State::Tell(v) if cfg!(target_os = "macos") => Some(*v),
+            State::Failed(_) => bad,
+            _ => None,
+        }
     }
 }
 
@@ -67,6 +97,8 @@ pub struct Updates {
     task: Option<Task<()>>,
     /// Since when another device waits for this app to restart.
     pub(crate) asked: Option<Instant>,
+    /// macOS: a version that did not work here. The install line may bring it.
+    bad: Option<Version>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,15 +119,22 @@ fn failed(data: &Path, e: &anyhow::Error) -> State {
 impl BunshnApp {
     /// Look now and every few hours, while the setting is on.
     pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
+        // Said at the first start, before there is an update that it stops.
+        if Folder::here().is_some_and(|f| f.is_app() && f.hold() == Some(Hold::Move)) {
+            let first = self.settings_err.take();
+            let why = || format!("Bunshn cannot update itself here. {MOVE}");
+            self.settings_err.set(first.or_else(|| Some(why())));
+        }
         if update::current().is_none() {
             return;
         }
         if let Some(here) = Folder::here() {
             if let Some(v) = here.ready() {
                 here.claim();
-                self.updates.state = State::Ready(v);
+                self.updates.state = State::ready(&here, v);
             } else if let Some((v, why)) = here.bad() {
                 self.updates.state = State::Failed(format!("{v} did not work here ({why})"));
+                self.updates.bad = here.is_app().then_some(v);
             }
         }
         cx.spawn(async move |this, cx| {
@@ -137,8 +176,8 @@ impl BunshnApp {
                 .ok();
             };
             let state = match update::find(current).await {
-                Ok(None) => here.ready().map_or(State::Newest, State::Ready),
-                Ok(Some(v)) if here.ready() == Some(v) => State::Ready(v),
+                Ok(None) => (here.ready()).map_or(State::Newest, |v| State::ready(&here, v)),
+                Ok(Some(v)) if here.ready() == Some(v) => State::ready(&here, v),
                 Ok(Some(v)) if !asked && here.bad().is_some_and(|(bad, _)| bad == v) => before,
                 Ok(Some(v)) => {
                     set(State::Downloading(v), cx);
@@ -149,16 +188,17 @@ impl BunshnApp {
                     });
                     match got.await {
                         Ok(Got::Ready) => State::Ready(v),
+                        Ok(Got::Tell) if here.hold() == Some(Hold::Move) => State::Move(v),
                         Ok(Got::Tell) => State::Tell(v),
                         Err(e) => failed(&data, &e),
                     }
                 }
                 Err(e) => {
                     let state = failed(&data, &e);
-                    here.ready().map_or(state, State::Ready)
+                    here.ready().map_or(state, |v| State::ready(&here, v))
                 }
             };
-            if matches!(state, State::Ready(_)) {
+            if matches!(state, State::Ready(_) | State::Stuck(..)) {
                 here.claim();
             }
             set(state, cx);
@@ -205,7 +245,7 @@ impl BunshnApp {
         );
         let state = &self.updates.state;
         let button = match state {
-            State::Ready(_) => Button::new("update-restart")
+            State::Ready(_) | State::Stuck(..) => Button::new("update-restart")
                 .label("Restart to update")
                 .on_click(cx.listener(|app, _, window, cx| app.restart_to_update(window, cx))),
             State::Tell(v) => {
@@ -219,11 +259,25 @@ impl BunshnApp {
                 .disabled(state.busy())
                 .on_click(cx.listener(|app, _, _, cx| app.look_for_update(true, cx))),
         };
+        let copy = state.by_hand(self.updates.bad).map(|v| {
+            Button::new("update-line")
+                .label("Copy install line")
+                .small()
+                .tooltip("Quit Bunshn, then paste it in Terminal")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(update::install_line(v)));
+                })
+        });
+        let buttons = div()
+            .flex()
+            .gap(px(8.))
+            .children(copy)
+            .child(button.small());
         let words = state.words();
         let words = (!words.is_empty()).then_some(words.as_str());
         vec![
             row(pal, "Update automatically", Some(line), auto),
-            row(pal, &format!("Bunshn {current}"), words, button.small()),
+            row(pal, &format!("Bunshn {current}"), words, buttons),
         ]
     }
 
@@ -231,7 +285,8 @@ impl BunshnApp {
     pub(crate) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let tip = match &self.updates.state {
             State::Ready(v) => format!("Restart to update to {v}"),
-            State::Tell(v) => format!("Bunshn {v} is out"),
+            State::Stuck(v, _) => format!("Bunshn {v} could not be installed"),
+            State::Tell(v) | State::Move(v) => format!("Bunshn {v} is out"),
             _ => return None,
         };
         let open = |app: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -272,8 +327,8 @@ impl BunshnApp {
     /// Quit and start again. Asks first if that ends work on this computer.
     pub(crate) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::net::owns_server() {
-            let why = "The server on this computer was not started by this window. The update is \
-                       installed once that server has ended and Bunshn starts again.";
+            let why = "The server on this computer was not started by this window. The update can \
+                       be installed once that server has ended and Bunshn starts again.";
             window.open_alert_dialog(cx, move |alert, _, _| {
                 alert
                     .title("Bunshn cannot restart its server")
@@ -284,13 +339,14 @@ impl BunshnApp {
         let Some(work) = self.work_here() else {
             return restart(window, cx);
         };
+        let later = match self.updates.state {
+            State::Stuck(..) => "",
+            _ => " If you wait, the next start of Bunshn installs the update.",
+        };
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
                 .title("Restart Bunshn now?")
-                .description(format!(
-                    "{work}. A restart ends that. If you wait, the next start of Bunshn installs \
-                     the update."
-                ))
+                .description(format!("{work}. A restart ends that.{later}"))
                 .confirm()
                 .ok_text("Restart")
                 .cancel_text("Later")
@@ -332,7 +388,7 @@ impl BunshnApp {
 }
 
 pub(crate) fn restart(window: &mut Window, cx: &mut App) {
-    if let Err(e) = update::start_after_quit() {
+    if let Err(e) = update::start_after_quit(&crate::data_dir()) {
         let why = format!("Bunshn could not start again: {e:#}");
         window.push_notification(
             gpui_kit::component::notification::Notification::error(why),
@@ -347,6 +403,21 @@ pub(crate) fn restart(window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use super::{State, Version};
+
+    #[core::prelude::v1::test]
+    fn a_stuck_update_keeps_its_reason_and_the_install_line() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let stuck = || Some((v("0.6.0"), "no room".to_owned()));
+        let state = State::ready_unless(v("0.6.0"), stuck());
+        assert_eq!(state.words(), "0.6.0 could not be installed (no room)");
+        assert_eq!(state.by_hand(None), Some(v("0.6.0")));
+        // A newer download has not been tried yet.
+        let newer = State::ready_unless(v("0.7.0"), stuck());
+        assert_eq!(newer, State::Ready(v("0.7.0")));
+        assert_eq!(newer.by_hand(None), None);
+    }
+
     #[core::prelude::v1::test]
     fn why_an_update_failed_is_in_the_log() {
         let dir = std::env::temp_dir().join(format!("bunshn-updater-{}", std::process::id()));

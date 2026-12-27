@@ -14210,7 +14210,8 @@ fn update_feed() -> (
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let zip = cfg!(any(windows, target_os = "macos"));
+    let end = if zip { "zip" } else { "tar.gz" };
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
     let sum = bunshn_client::fingerprint(b"package");
@@ -14230,7 +14231,7 @@ fn update_feed() -> (
                 .is_some_and(|l| !l.is_empty())
             {}
             let answer = if first.contains("/releases?") {
-                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+                r#"[{"tag_name":"v0.6.0-dev.2","assets":[{"name":"bunshn-0.6.0-dev.2-macos-update.txt"}]}]"#
             } else if first.contains("-update.txt") {
                 &list
             } else {

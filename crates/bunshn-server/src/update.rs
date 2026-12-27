@@ -12,7 +12,7 @@ use bunshn_protocol::{
     EphemeralEvent, PROTOCOL_VERSION, ServerMsg, ThreadId, ThreadStatus, UpdateAsk, UpdateState,
     UpdateStep, write_frame,
 };
-use bunshn_update::{Folder, Got, Source, Version};
+use bunshn_update::{Folder, Got, Hold, Source, Version};
 
 use crate::{
     Core,
@@ -89,8 +89,10 @@ impl Setup {
         } else {
             match &folder {
                 None => Some("The Bunshn app is not beside this server"),
-                Some(f) if !f.own() => Some("This copy cannot replace its own files there"),
-                Some(_) => None,
+                Some(f) => f.hold().map(|hold| match hold {
+                    Hold::Move => "Bunshn has to be moved to Applications on that Mac first",
+                    Hold::Cannot => "This copy cannot replace its own files there",
+                }),
             }
         };
         Self {
