@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
 use crate::checkpoint::{Output, run_with, system_curl};
@@ -435,7 +435,7 @@ fn add_at(project: &Path, path: &Path, branch: &str, base: &str, timeout: Durati
     let dir = path.to_string_lossy();
     let added = run_git(
         project,
-        &["worktree", "add", "-b", branch, &dir, base],
+        &["worktree", "add", "--no-track", "-b", branch, &dir, base],
         timeout,
     );
     let err = match added {
@@ -471,8 +471,15 @@ pub fn has_branch(cwd: &Path, name: &str) -> bool {
     ok(cwd, &["rev-parse", "--verify", "-q", &full]).is_ok()
 }
 
-/// Like [`add_worktree`], on the new branch `branch` from the commit `base`.
-pub fn add_worktree_on(project: &Path, root: &Path, branch: &str, base: &str) -> Result<PathBuf> {
+/// Like [`add_worktree`], on the new branch `branch` from the commit `base`. `begin` hears of the
+/// folder before git writes anything.
+pub fn add_worktree_on(
+    project: &Path,
+    root: &Path,
+    branch: &str,
+    base: &str,
+    begin: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     if !is_repo_root(project) {
         bail!("project is not the root of a git repository");
     }
@@ -495,6 +502,10 @@ pub fn add_worktree_on(project: &Path, root: &Path, branch: &str, base: &str) ->
         match std::fs::create_dir(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             made => made?,
+        }
+        if let Err(e) = begin(&path) {
+            let _ = std::fs::remove_dir(&path);
+            return Err(e);
         }
         add_at(project, &path, branch, base, WORKTREE_ADD)?;
         return Ok(path);
@@ -529,8 +540,10 @@ pub fn remove_worktree(
         last = out.stderr.trim().to_owned();
         // On Windows an earlier attempt can delete the worktree's `.git` file and then stop at a
         // file still held open, leaving a folder git no longer calls a worktree: delete it here.
-        // Without `force` only after such an attempt: git began it because nothing would be lost.
-        if (force || attempt > 0) && last.contains("is not a working tree") {
+        if worktree.exists() && last.contains("is not a working tree") {
+            if !force && !holds_only(project, worktree, &format!("refs/heads/{branch}"))? {
+                bail!("{path} has files that are not on {branch}, and stays");
+            }
             let _ = std::fs::remove_dir_all(worktree);
         }
         // Already gone (e.g. deleted by hand): just forget it.
@@ -556,6 +569,41 @@ pub fn remove_worktree(
     } else {
         Ok(Some(out.stderr.trim().to_owned()))
     }
+}
+
+/// Whether all files in `folder`, which need not be a worktree any more, are as in the commit `rev`
+/// or ignored by git. Some may be missing.
+pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
+    let git_dir = common_dir(project).context("no repository")?;
+    let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
+    let quiet = Quiet::of(project)?;
+    let run = |args: &[&str]| -> Result<Output> {
+        let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
+        quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+        cmd.env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", folder)
+            .env("GIT_INDEX_FILE", &index);
+        let out = run_with(cmd, None, WORKTREE_ADD)?;
+        if !out.ok {
+            bail!("git {}: {}", args[0], out.stderr.trim());
+        }
+        Ok(out)
+    };
+    let look = run(&["read-tree", rev]).and_then(|_| {
+        run(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+    });
+    let _ = std::fs::remove_file(&index);
+    // What was staged is told from HEAD, which is the project's here: only the second column counts.
+    let lines = paths(&look?.stdout);
+    Ok(lines
+        .iter()
+        .all(|l| matches!(l.as_bytes().get(1), Some(b' ' | b'D'))))
 }
 
 /// Commit in `cwd` with the user's own identity. `paths: None` stages everything first.
@@ -1290,6 +1338,61 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let tree = dir.join("tree");
         assert!(add_at(&repo, &tree, "theirs", base.trim(), WORKTREE_ADD).is_err());
         assert!(has_branch(&repo, "theirs") && !tree.exists());
+    }
+
+    /// Its own commits have nothing to do with the branch it starts from.
+    #[test]
+    fn a_new_worktree_follows_no_remote_branch() {
+        let (dir, repo) = repo();
+        let me = repo.to_string_lossy();
+        ok(&repo, &["remote", "add", "origin", &me]).unwrap();
+        ok(&repo, &["fetch", "-q", "origin"]).unwrap();
+        let refs = ok(
+            &repo,
+            &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        );
+        let refs = refs.unwrap();
+        let base = refs
+            .lines()
+            .find(|r| r.contains('/') && !r.ends_with("HEAD"))
+            .unwrap();
+        let root = dir.join("trees");
+        let (tree, _) = add_worktree(&repo, &root, "bunshn/", "x", Some(base)).unwrap();
+        assert!(ok(&tree, &["rev-parse", "@{upstream}"]).is_err());
+    }
+
+    /// A folder that git no longer calls a worktree, as a removal stopped half way, can have been
+    /// worked in since.
+    #[test]
+    fn what_is_left_of_a_worktree_is_looked_at_before_it_goes() {
+        let (dir, repo) = repo();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        ok(&repo, &["add", "."]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "files"];
+        ok(&repo, &[&me[..], &commit].concat()).unwrap();
+        let tree = dir.join("tree");
+        let half_gone = || {
+            let add = ["worktree", "add", "-q", "-B", "b", &tree.to_string_lossy()];
+            ok(&repo, &add).unwrap();
+            std::fs::remove_file(tree.join(".git")).unwrap();
+            std::fs::remove_file(tree.join("b.txt")).unwrap();
+            ok(&repo, &["worktree", "prune"]).unwrap();
+            std::fs::write(tree.join("x.log"), "ignored").unwrap();
+        };
+        for (name, text) in [("a.txt", "work\n"), ("new.txt", "new\n")] {
+            half_gone();
+            std::fs::write(tree.join(name), text).unwrap();
+            let e = remove_worktree(&repo, &tree, "b", false, false).unwrap_err();
+            assert!(e.to_string().contains("stays"), "{e}");
+            assert_eq!(std::fs::read_to_string(tree.join(name)).unwrap(), text);
+            std::fs::remove_dir_all(&tree).unwrap();
+        }
+        half_gone();
+        remove_worktree(&repo, &tree, "b", false, false).unwrap();
+        assert!(!tree.exists());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to

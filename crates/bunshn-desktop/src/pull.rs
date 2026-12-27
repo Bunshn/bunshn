@@ -912,7 +912,9 @@ impl BunshnApp {
         let ahead = self.git.get(&t.id).map_or(0, |g| g.ahead);
         let up = glyph("arrow-up", theme::glyph::MD, pal.muted_fg).into_any_element();
         if let Some(p) = self.replacing(t) {
-            let line = row(up, crate::rebase::replaces(p)).child(self.push_button(t, p, cx));
+            let branch = t.branch.as_deref().unwrap_or_default();
+            let line =
+                row(up, crate::rebase::replaces(p, branch)).child(self.push_button(t, p, cx));
             body = body.child(line.debug_selector(|| "pull-force".into()));
         } else if ahead > 0 {
             let id = t.id.clone();

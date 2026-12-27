@@ -144,6 +144,8 @@ pub(crate) struct MoveView {
     merge: bool,
     /// Back: what is in the way is stashed first.
     stash: bool,
+    /// Back: each file that goes with the worktree is listed.
+    all_ignored: bool,
     busy: bool,
     error: Option<String>,
 }
@@ -170,6 +172,7 @@ impl MoveView {
             branch,
             merge: false,
             stash: false,
+            all_ignored: false,
             busy: false,
             error: None,
         }
@@ -477,8 +480,51 @@ impl MoveView {
         gone.last_mut().expect("one at least").1 += ". The branch stays.";
         all.extend(self.render_along(pal, cx));
         all.push(line("folder-minus", pal.muted_fg, gone, pal));
+        all.extend(self.render_ignored(pal, cx));
         all.extend(self.render_stops("", pal));
         all
+    }
+
+    /// All that goes with the worktree, where the line above it has room for some only.
+    fn render_ignored(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files = &self.found.ignored;
+        if files.len() <= 3 {
+            return None;
+        }
+        if !self.all_ignored {
+            let show = Button::new("move-ignored")
+                .small()
+                .ghost()
+                .label(format!("Show all {}", files.len()))
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.all_ignored = true;
+                    cx.notify();
+                }));
+            let show = div().debug_selector(|| "move-ignored".into()).child(show);
+            return Some(div().flex().child(show).into_any_element());
+        }
+        let list = files.clone();
+        let rows = uniform_list("move-ignored-list", list.len(), move |range, _, _| {
+            range
+                .map(|n| {
+                    div()
+                        .h(px(20.))
+                        .truncate()
+                        .debug_selector(|| format!("move-ignored-{n}"))
+                        .child(list[n].clone())
+                })
+                .collect::<Vec<_>>()
+        });
+        let height = px(20. * files.len().min(8) as f32);
+        Some(
+            div()
+                .pl(px(26.))
+                .font_family(theme::mono())
+                .text_size(px(text::SM))
+                .text_color(pal.muted_fg)
+                .child(rows.h(height))
+                .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -824,6 +870,32 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(next().is_none(), "nothing moves without a press");
+
+        // All that is deleted with a worktree can be looked at.
+        app.update_in(cx, |app, window, cx| {
+            window.close_all_dialogs(cx);
+            app.threads[0].workspace = Workspace::Worktree {
+                path: "w".into(),
+                branch: "bunshn/retry".into(),
+            };
+            app.open_move(id.clone(), window, cx);
+        });
+        let ignored = MovePreview {
+            ignored: (0..60).map(|n| format!("{n}.log")).collect(),
+            ..found.clone()
+        };
+        let reply = Response::MovePreview(ignored);
+        next().unwrap().reply.try_send(Ok(reply)).unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("move-ignored-0").is_none());
+        let show = cx.debug_bounds("move-ignored").unwrap();
+        cx.simulate_click(show.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("move-ignored-0").is_some());
+        app.update_in(cx, |app, window, cx| {
+            window.close_all_dialogs(cx);
+            app.threads[0].workspace = Workspace::Main;
+        });
 
         let mut view = |found: &MovePreview, back: bool| {
             let mut t = app.read_with(cx, |app, _| app.threads[0].clone());

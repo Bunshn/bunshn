@@ -41,8 +41,9 @@ use crate::{
 
 type Shared = Arc<Mutex<Store>>;
 
-/// Names of ignored files that are listed, and the largest new file whose lines are counted.
-const NAMED: usize = 50;
+/// Ignored files that are listed, so that all fits in an answer, and the largest new file whose
+/// lines are counted.
+const MAX_IGNORED: usize = 50_000;
 const MAX_COUNTED: u64 = 2 * 1024 * 1024;
 
 /// A move that is under way.
@@ -64,6 +65,8 @@ pub struct Moving {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Kind {
+    /// Git may be making the worktree, or was stopped at that.
+    Making,
     There,
     Switch,
     Merge,
@@ -295,7 +298,6 @@ fn preview(store: &Shared, id: &ThreadId) -> Result<(MovePreview, Vec<ThreadId>)
                     found.commits = count(&here.root, &["HEAD", "--not", "--remotes"])?;
                 }
                 (found.copies, found.listed) = setup::to_copy(store, id).map_err(plain)?;
-                found.copies.truncate(NAMED);
             }
             Workspace::Worktree { .. } => {
                 let to = local(store, &ctx, &there)?;
@@ -372,7 +374,7 @@ fn ignored(root: &Path) -> Result<Vec<String>> {
     ];
     let out = git::run_git(root, &args, LOCAL)?;
     let mut found = git::paths(&out.stdout);
-    found.truncate(NAMED);
+    found.truncate(MAX_IGNORED);
     Ok(found)
 }
 
@@ -556,26 +558,34 @@ fn to_worktree(
             .join(git::slugify(&name.unwrap_or_default()))
     };
     let stash = p.copy_away(Some(&here), Some(only))?;
-    let made = step("copied").and_then(|()| git::add_worktree_on(&project, &root, branch, &tip));
+    let mut m = Moving {
+        id: uuid::Uuid::now_v7().to_string(),
+        threads: threads.to_vec(),
+        project: p.ctx.project_path.clone(),
+        path: String::new(),
+        branch: branch.to_owned(),
+        tip: tip.clone(),
+        kind: Kind::Making,
+        stash: stash.clone(),
+    };
+    let made = step("copied").and_then(|()| {
+        git::add_worktree_on(&project, &root, branch, &tip, |path| {
+            m.path = path.to_string_lossy().into_owned();
+            lock(p.store).put_moving(&m, Some(&m)).map_err(plain)?;
+            step("making")
+        })
+    });
     let path = match made {
         Ok(path) => path,
         Err(e) => {
+            let _ = lock(p.store).put_moving(&m, None);
             if let Some(s) = &stash {
                 drop_stash(p.store, s).map_err(plain)?;
             }
             return Err(e);
         }
     };
-    let m = Moving {
-        id: uuid::Uuid::now_v7().to_string(),
-        threads: threads.to_vec(),
-        project: p.ctx.project_path.clone(),
-        path: path.to_string_lossy().into_owned(),
-        branch: branch.to_owned(),
-        tip: tip.clone(),
-        kind: Kind::There,
-        stash: stash.clone(),
-    };
+    m.kind = Kind::There;
     let mut cleared = false;
     let done = (|| {
         lock(p.store).put_moving(&m, Some(&m)).map_err(plain)?;
@@ -719,7 +729,7 @@ fn back(
 /// Whether the branch is in the local checkout.
 fn landed(m: &Moving, root: &Path) -> bool {
     match m.kind {
-        Kind::There => false,
+        Kind::Making | Kind::There => false,
         Kind::Merge => contains(root, "HEAD", &m.tip).unwrap_or(false),
         Kind::Switch | Kind::Leaving => {
             git::current_branch(root).as_deref() == Some(m.branch.as_str())
@@ -825,12 +835,42 @@ fn leave(store: &Shared, id: &ThreadId, followed: bool) {
     merge::sweep(store);
 }
 
+/// Commits that were made in the worktree on no branch, since it gave its own to the local
+/// checkout, get one: only its reflog knows them, and that goes with it.
+fn save_commits(store: &Shared, m: &Moving) -> Result<()> {
+    let root = Path::new(&m.path);
+    // What is left of a removal that stopped half way has no `.git`, and no HEAD of its own.
+    if !root.join(".git").exists() || git::current_branch(root).is_some() {
+        return Ok(());
+    }
+    let Some(head) = commit_of(root, "HEAD") else {
+        return Ok(());
+    };
+    let loose = [&head, "--not", "--branches", "--tags", "--remotes"];
+    if count(root, &loose)? == 0 {
+        return Ok(());
+    }
+    let mut names = (1..100).map(|n| match n {
+        1 => format!("{}-left", m.branch),
+        n => format!("{}-left-{n}", m.branch),
+    });
+    let name = names.find(|n| !git::has_branch(root, n));
+    let name = name.context("no name is free for the commits left there")?;
+    git::ok(root, &["branch", "--no-track", &name, &head])?;
+    if let Some(id) = m.threads.first() {
+        let line = format!("Commits made in the old worktree since are on {name}");
+        lock(store).note(id, line).map_err(plain)?;
+    }
+    Ok(())
+}
+
 /// Without force: git keeps a worktree that has changes. The branch stays.
 fn remove(store: &Shared, m: &Moving) -> Result<()> {
     let used =
         |t: &Thread| matches!(&t.workspace, Workspace::Worktree { path, .. } if *path == m.path);
     if !lock(store).threads().map_err(plain)?.iter().any(used) {
         let (project, path) = (Path::new(&m.project), Path::new(&m.path));
+        save_commits(store, m)?;
         git::remove_worktree(project, path, &m.branch, false, false)?;
     }
     lock(store).put_moving(m, None).map_err(plain)
@@ -846,6 +886,7 @@ pub fn recover(store: &Shared) {
     for m in all {
         let done = match m.kind {
             Kind::Leaving => remove(store, &m),
+            Kind::Making => clear_up(store, &m),
             Kind::There => unmake(store, &m),
             Kind::Switch | Kind::Merge => go_on(store, &m),
         };
@@ -853,6 +894,19 @@ pub fn recover(store: &Shared) {
             eprintln!("move: {e:#}");
         }
     }
+}
+
+/// Git was stopped while it made a worktree. The files that went there are still where they were.
+fn clear_up(store: &Shared, m: &Moving) -> Result<()> {
+    lock(store).put_moving(m, None).map_err(plain)?;
+    let (project, path) = (Path::new(&m.project), Path::new(&m.path));
+    if path.exists() && !git::holds_only(project, path, &m.tip)? {
+        bail!("{} was changed since, and stays", m.path);
+    }
+    // One that is being made is locked.
+    let _ = git::run_git(project, &["worktree", "unlock", &m.path], LOCAL);
+    let as_made = git::still_at(project, &m.branch, &m.tip);
+    git::remove_worktree(project, path, &m.branch, as_made, true).map(drop)
 }
 
 /// Take a worktree away that no thread got to. What is in it are copies; should somebody have
@@ -1025,7 +1079,7 @@ mod tests {
         let r = rig();
         let before = exactly(&r.repo);
         for kill in [false, true] {
-            for at in ["copied", "made", "filled", "cleared"] {
+            for at in ["copied", "making", "made", "filled", "cleared"] {
                 let e = r.go(&r.there(), false, &stop(at, kill)).unwrap_err();
                 r.restart();
                 assert_eq!(exactly(&r.repo), before, "{at} {kill}: {e}");
@@ -1049,6 +1103,74 @@ mod tests {
         let staged = ["diff", "--cached", "--name-only"];
         assert_eq!(git_in(Path::new(&path), &staged), "staged.txt");
         assert_eq!(git_in(&r.repo, &["status", "--porcelain"]), "?? notes.txt");
+    }
+
+    /// The server was killed while git made the worktree.
+    #[test]
+    fn a_half_made_worktree_goes_unless_somebody_worked_there() {
+        let r = rig();
+        let before = exactly(&r.repo);
+        for worked in [false, true] {
+            let go = r.go(&r.there(), false, &stop("making", true));
+            assert_eq!(go, Err("cut off".into()));
+            let m = lock(&r.store).moving().unwrap().remove(0);
+            // As git leaves it: registered, locked, and with some of the files.
+            std::fs::remove_dir(&m.path).unwrap();
+            let add = ["worktree", "add", "-q", "--lock", "-b", &m.branch, &m.path];
+            git_in(&r.repo, &add);
+            std::fs::remove_file(Path::new(&m.path).join("a.txt")).unwrap();
+            let new = Path::new(&m.path).join("new.txt");
+            if worked {
+                std::fs::write(&new, "work").unwrap();
+            }
+            r.restart();
+            r.nothing_left();
+            assert_eq!(exactly(&r.repo), before);
+            assert_eq!(new.exists(), worked);
+            assert_eq!(r.worktrees(), 1 + usize::from(worked));
+            assert_eq!(git::has_branch(&r.repo, &m.branch), worked);
+        }
+    }
+
+    /// Somebody committed in the old worktree, which is on no branch any more, before it went.
+    #[test]
+    fn commits_left_in_the_old_worktree_get_a_branch() {
+        for restart in [false, true] {
+            let r = rig();
+            r.go(&r.there(), false, &|_| Ok(())).unwrap();
+            let Workspace::Worktree { path, .. } = r.thread().workspace else {
+                panic!("not moved")
+            };
+            std::fs::remove_file(r.repo.join("notes.txt")).unwrap();
+            r.go(&MoveTo::Switch, false, &|_| Ok(())).unwrap();
+            let wt = Path::new(&path);
+            std::fs::write(wt.join("late.txt"), "late").unwrap();
+            git_in(wt, &["add", "late.txt"]);
+            git_in(wt, &["commit", "-q", "-m", "late"]);
+            let late = git_in(wt, &["rev-parse", "HEAD"]);
+            match restart {
+                true => r.restart(),
+                false => leave(&r.store, &r.id, true),
+            }
+            assert!(!wt.exists());
+            assert_eq!(git_in(&r.repo, &["rev-parse", "bunshn/retry-left"]), late);
+            r.nothing_left();
+        }
+    }
+
+    /// The question names all that goes with the worktree.
+    #[test]
+    fn all_ignored_files_are_listed() {
+        let r = rig();
+        r.go(&r.there(), false, &|_| Ok(())).unwrap();
+        let Workspace::Worktree { path, .. } = r.thread().workspace else {
+            panic!("not moved")
+        };
+        for n in 0..60 {
+            std::fs::write(Path::new(&path).join(format!("{n}.log")), "x").unwrap();
+        }
+        let (found, _) = preview(&r.store, &r.id).unwrap();
+        assert_eq!(found.ignored.len(), 60);
     }
 
     #[test]

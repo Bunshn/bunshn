@@ -2220,7 +2220,7 @@ pub struct MovePreview {
     pub stops: Vec<String>,
     /// A terminal of the user ends too.
     pub terminal: bool,
-    /// What git ignores in the worktree, which goes with it: files, and folders with a `/`.
+    /// All that git ignores in the worktree, which goes with it: files, and folders with a `/`.
     pub ignored: Vec<String>,
     /// The files that git ignores and the new worktree gets a copy of.
     pub copies: Vec<String>,

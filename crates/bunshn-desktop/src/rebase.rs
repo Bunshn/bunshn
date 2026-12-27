@@ -25,15 +25,16 @@ pub(crate) fn commits(n: u32) -> String {
     format!("{n} commit{}", if n == 1 { "" } else { "s" })
 }
 
-/// "3 commits replace 3 on origin".
-pub(crate) fn replaces(p: &Replaces) -> String {
+/// "3 commits replace 3 on origin/mine", for the branch `branch`: only one of the same name is
+/// replaced.
+pub(crate) fn replaces(p: &Replaces, branch: &str) -> String {
     let verb = if p.commits == 1 {
         "replaces"
     } else {
         "replace"
     };
     format!(
-        "{} {verb} {} on {}",
+        "{} {verb} {} on {}/{branch}",
         commits(p.commits),
         p.on_remote,
         p.remote
@@ -112,7 +113,7 @@ impl BunshnApp {
         let waits = r.push.as_ref();
         let says = match waits {
             Some(p) if p.moved => format!("Someone pushed to {} meanwhile", r.branch),
-            Some(p) => replaces(p),
+            Some(p) => replaces(p, &r.branch),
             None => format!("{} on {}", commits(r.commits), r.from),
         };
         div()
@@ -144,6 +145,11 @@ impl BunshnApp {
             false => button
                 .icon(icon("arrow-up"))
                 .label("Force-push")
+                .tooltip(format!(
+                    "Replaces {}/{} with this branch",
+                    p.remote,
+                    t.branch.as_deref().unwrap_or_default()
+                ))
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.force_push(id.clone(), expect.clone(), window, cx)
                 })),
@@ -392,7 +398,10 @@ mod tests {
         pr.state = PrState::Merged;
         assert_eq!(touched(Some(&pr)).len(), 1);
         let push = rebased(Some(("a", false))).push.unwrap();
-        assert_eq!(replaces(&push), "3 commits replace 2 on origin");
+        assert_eq!(
+            replaces(&push, "mine"),
+            "3 commits replace 2 on origin/mine"
+        );
     }
 
     /// The answer to the question goes out as a request of its own, and the push names the commit

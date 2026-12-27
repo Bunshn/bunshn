@@ -18366,6 +18366,51 @@ async fn a_pushed_branch_is_rebased_after_a_question_and_pushed_with_force() {
     let refused = rig.undo_rebase(&t, false).await.unwrap_err();
     assert!(refused.contains("cannot be undone"), "{refused}");
 
+    // Nothing else goes on in the checkout while it is pushed.
+    commit_file(&dir, "main1.txt", "main\n");
+    rig.bring(&t, rebase.0, rebase.1).await.unwrap();
+    let hooks = PathBuf::from(git_in(
+        &dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    ));
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    let (on, go) = (data.join("pushing"), data.join("go"));
+    let sh = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let wait = format!(
+        "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -e \"{}\" ]; do sleep 0.05; done\n",
+        sh(&on),
+        sh(&go)
+    );
+    std::fs::write(&hook, wait).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut second = Rig::new_existing(server.pairing(), &dir, t.clone()).await;
+    let expect = there();
+    let meanwhile = async {
+        wait_file(&on).await;
+        let to = SwitchTo::New("other".into());
+        let switch = Request::SwitchBranch {
+            thread_id: t.clone(),
+            to,
+            stash: false,
+        };
+        let mut switched = std::pin::pin!(second.sync(switch));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut switched).await;
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!(git_in(&wt, &["branch", "--show-current"]), branch);
+        std::fs::write(&go, "").unwrap();
+        switched.await.unwrap();
+    };
+    let (pushed, ()) = tokio::join!(rig.force_push(&t, &expect), meanwhile);
+    pushed.unwrap();
+    std::fs::remove_file(&hook).unwrap();
+    git_in(&wt, &["switch", "-q", &branch]);
+    assert_eq!(there(), head(&wt));
+
     // Someone pushes before the force-push: theirs stays, and comes in by a merge.
     commit_file(&dir, "main2.txt", "main\n");
     rig.bring(&t, rebase.0, rebase.1).await.unwrap();
@@ -18420,7 +18465,7 @@ async fn a_branch_that_others_build_on_is_merged_and_the_chat_says_why() {
     std::fs::write(wt.join("x.txt"), "x\n").unwrap();
     git_in(&wt, &["add", "."]);
     git_in(&wt, &[&theirs[..], &["commit", "-qm", "theirs"]].concat());
-    merged(&mut rig, "Ada has commits on the branch").await;
+    merged(&mut rig, "somebody else has commits on the branch").await;
 
     // A merge commit.
     git_in(&wt, &["switch", "-qc", "side", "HEAD~1"]);
