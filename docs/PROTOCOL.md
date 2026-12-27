@@ -365,7 +365,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 
 | Request | Response | Events |
 |---|---|---|
-| `SaveAutomation(Automation)` (empty `id`: new) | `Automation` | `AutomationSaved` |
+| `SaveAutomation(Automation)` (empty `id`: new; one the server does not have: new with that id, so that a client can save again after a lost answer) | `Automation` | `AutomationSaved` |
 | `DeleteAutomation{id}` | `Ok` | `AutomationDeleted` |
 | `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
 | `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |

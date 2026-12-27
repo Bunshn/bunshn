@@ -52,8 +52,9 @@ pub struct AutoInfo {
 /// What the form of an automation says.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct AutoForm {
-    /// "" for a new one.
+    /// Of a new one, the id it gets: saved again after a lost answer, it is still one.
     pub id: String,
+    pub is_new: bool,
     pub text: String,
     pub when: AutoWhen,
     pub target: AutoWhere,
@@ -330,7 +331,8 @@ impl State {
     /// A form with `text`, filled in as far as possible: for the project of the newest thread.
     fn new_form(&self, text: String) -> Option<AutoForm> {
         Some(AutoForm {
-            id: String::new(),
+            id: bunshn_client::random_hex(16).unwrap_or_default(),
+            is_new: true,
             text,
             when: AutoWhen::Daily {
                 minute: 8 * 60,
@@ -346,6 +348,7 @@ impl State {
         let a = self.automation(id)?;
         Some(AutoForm {
             id: a.id.clone(),
+            is_new: false,
             text: a.prompt.clone(),
             when: match a.trigger {
                 Trigger::Every { minutes } => AutoWhen::Every { minutes },
@@ -458,9 +461,10 @@ impl State {
             }
         };
         let project_id = project_id.ok_or_else(|| failed("Choose where it runs"))?;
-        if form.id.is_empty() {
+        let old = self.automation(&form.id);
+        if form.is_new && old.is_none() {
             return Ok(Automation {
-                id: String::new(),
+                id: form.id,
                 project_id,
                 name: named(&prompt),
                 prompt,
@@ -473,7 +477,6 @@ impl State {
                 last_error: None,
             });
         }
-        let old = self.automation(&form.id);
         let mut a = old.ok_or_else(|| failed("It was deleted"))?.clone();
         // A name of its own stays.
         if a.name == named(&a.prompt) {

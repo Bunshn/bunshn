@@ -8923,6 +8923,28 @@ fn automation(
     }))
 }
 
+/// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_saved_twice_with_its_own_id_is_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut req = automation(&rig, "go", every, rig.thread.clone());
+    if let Request::SaveAutomation(a) = &mut req {
+        a.id = "its-own".into();
+    }
+    for _ in 0..2 {
+        let Response::Automation(a) = rig.call(req.clone()).await else {
+            panic!("expected automation")
+        };
+        assert_eq!(a.id, "its-own");
+    }
+    let (_tx, _rx, w) = connect(&server.pairing(), None).await.unwrap();
+    assert_eq!(w.snapshot.unwrap().automations.len(), 1);
+    server.shutdown().await;
+}
+
 /// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
 /// ends; a `NeedsApproval` automation fires when a thread asks for approval.
 #[tokio::test(flavor = "multi_thread")]
