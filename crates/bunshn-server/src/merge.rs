@@ -1722,7 +1722,14 @@ mod tests {
         let (repo, data, store, ctx) = conflicting();
         let head = commit_of(&repo, "HEAD");
         let mut place = Place::of(&store, ctx).unwrap();
-        for name in ["b.txt", "sub/a.txt", "gone.txt", "new.txt"] {
+        // Git leaves this one as it is, so the merge starts all the same.
+        let at = repo.join("gone.txt");
+        place.meanwhile = Some(Box::new(move || std::fs::write(&at, "saved\n").unwrap()));
+        start(&place);
+        assert_eq!(text(&repo, "gone.txt"), "saved\n");
+        place.abort_merge().unwrap();
+
+        for name in ["b.txt", "sub/a.txt", "new.txt"] {
             let at = repo.join(name);
             place.meanwhile = Some(Box::new(move || std::fs::write(&at, "saved\n").unwrap()));
             find_conflicts(&place);
