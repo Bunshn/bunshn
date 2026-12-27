@@ -9,7 +9,7 @@
 //! Both [`Vault::clear`] and [`Vault::restore`] can be run again after they were cut off.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -55,6 +55,9 @@ struct Manifest {
     /// The commit it was taken on.
     commit: String,
     entries: Vec<Entry>,
+    /// Only some of the changed files were asked for.
+    #[serde(default)]
+    some: bool,
 }
 
 /// How [`Vault::restore`] ended.
@@ -507,14 +510,28 @@ impl Vault {
         Ok(serde_json::from_str(&out)?)
     }
 
-    /// Copy every uncommitted change of the checkout into the vault as `id`, and read it back.
-    /// Nothing is changed in the checkout. How many files, `None` if there are none.
+    #[cfg(test)]
     pub fn save(&self, id: &str, cwd: &Path) -> Result<Option<u32>> {
+        self.save_of(id, cwd, None)
+    }
+
+    /// Copy every uncommitted change of the checkout, or `only` these files, into the vault as
+    /// `id`, and read it back. Nothing is changed in the checkout. How many files, `None` if there
+    /// are none.
+    pub fn save_of(
+        &self,
+        id: &str,
+        cwd: &Path,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Option<u32>> {
         let _one = AT_WORK.lock().unwrap_or_else(|p| p.into_inner());
         let root = top(cwd)?;
         let commit = git::ok(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
             .context("there is no commit yet to stash on")?;
         let mut entries = changes(&root, true)?;
+        if let Some(only) = only {
+            entries.retain(|e| only.contains(&e.path));
+        }
         if entries.is_empty() {
             return Ok(None);
         }
@@ -602,7 +619,11 @@ impl Vault {
             e.index.clone().filter(|i| Some(i) != e.head.as_ref())
         })?;
         let files = entries.len() as u32;
-        let manifest = serde_json::to_vec(&Manifest { commit, entries })?;
+        let manifest = serde_json::to_vec(&Manifest {
+            commit,
+            entries,
+            some: only.is_some(),
+        })?;
         let store = ["hash-object", "-w", "--stdin"];
         let manifest = self.git(&store, None, Some(&manifest))?;
         let all = format!(
@@ -632,15 +653,12 @@ impl Vault {
     /// `meanwhile` is what goes on after the files were compared: something, in a test.
     fn clear_after(&self, id: &str, cwd: &Path, meanwhile: impl FnOnce()) -> Result<bool> {
         let root = top(cwd)?;
-        let kept = self.manifest(id)?.entries;
+        let manifest = self.manifest(id)?;
+        let kept = &manifest.entries;
         let paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
         // Before anything is read of them.
         let stamps = stamps(&root, &paths);
-        let now = changes(&root, true)?;
-        let ids = self.ids(&root, &paths, false)?;
-        let bare = |e: &Entry| (e.path.clone(), e.head.clone(), e.index.clone());
-        let same = now.iter().map(bare).eq(kept.iter().map(bare))
-            && (kept.iter().zip(&ids)).all(|(e, id)| e.work.as_ref().map(|w| &w.id) == id.as_ref());
+        let same = self.as_kept(&manifest, &root)?;
         meanwhile();
         let mine = |e: &Entry| untouched(&root, &e.path, stamps[e.path.as_str()]);
         if !same || !kept.iter().all(mine) {
@@ -651,6 +669,24 @@ impl Vault {
             bail!("{} changed meanwhile", left.join(", "));
         }
         Ok(true)
+    }
+
+    /// Whether the changes of the checkout are those of stash `id`, byte for byte.
+    pub fn is_in(&self, id: &str, cwd: &Path) -> Result<bool> {
+        self.as_kept(&self.manifest(id)?, &top(cwd)?)
+    }
+
+    fn as_kept(&self, manifest: &Manifest, root: &Path) -> Result<bool> {
+        let kept = &manifest.entries;
+        let paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
+        let mut now = changes(root, true)?;
+        if manifest.some {
+            now.retain(|e| paths.contains(&e.path.as_str()));
+        }
+        let ids = self.ids(root, &paths, false)?;
+        let bare = |e: &Entry| (e.path.clone(), e.head.clone(), e.index.clone());
+        Ok(now.iter().map(bare).eq(kept.iter().map(bare))
+            && (kept.iter().zip(&ids)).all(|(e, id)| e.work.as_ref().map(|w| &w.id) == id.as_ref()))
     }
 
     /// Put `entries` back to how the last commit has them, each if it is still `mine` just before.

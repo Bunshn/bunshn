@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -1959,6 +1959,71 @@ pub enum Request {
         thread_id: ThreadId,
         stash: bool,
     },
+    // Moving a thread (appended together, v28). For a person's press only: agents have no tool for
+    // it.
+    /// What `MoveThread` has to be asked about: to a worktree for a thread in the local checkout,
+    /// else back. Responds `MovePreview`.
+    PreviewMove {
+        thread_id: ThreadId,
+    },
+    /// Move an idle thread, and those of its sub-threads that work in the same folder, to a
+    /// worktree of its own, or all threads of a worktree back to the local checkout. Its session
+    /// goes along. Responds `Sync`: `Blocked` names the changed files of the local checkout, which
+    /// `stash` puts away; after `Conflicts` there is an [`OpenMerge`] in the worktree.
+    MoveThread {
+        thread_id: ThreadId,
+        to: MoveTo,
+        stash: bool,
+    },
+}
+
+/// Where `Request::MoveThread` goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveTo {
+    /// A new worktree on a new branch, from the commit the local checkout is on. These changed
+    /// files leave the local checkout with it.
+    Worktree { branch: String, files: Vec<String> },
+    /// The local checkout, which is switched to the worktree's branch.
+    Switch,
+    /// The local checkout as it is: the worktree's branch is merged into what is checked out.
+    Merge,
+}
+
+/// `Request::PreviewMove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovePreview {
+    /// The worktree's branch; a free name for one that is still to be made.
+    pub branch: String,
+    /// The branch the local checkout is on.
+    pub local: Option<String>,
+    /// The changed files where the thread works now.
+    pub files: Vec<MoveFile>,
+    /// The other threads that move along.
+    pub along: Vec<ThreadId>,
+    /// Those that are in the local checkout already, for the way back.
+    pub there: Vec<ThreadId>,
+    /// The changed files of the local checkout, for the way back.
+    pub in_the_way: Vec<InTheWay>,
+    /// The way back: the commits that a merge brings into `local`. Else those of `local` that are
+    /// on no remote, which the new branch has too.
+    pub commits: u32,
+    /// The commands that end.
+    pub stops: Vec<String>,
+    /// A terminal of the user ends too.
+    pub terminal: bool,
+    /// What git ignores in the worktree, which goes with it: files, and folders with a `/`.
+    pub ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveFile {
+    pub file: DirtyFile,
+    pub additions: u32,
+    pub deletions: u32,
+    /// A turn of the thread, or of one that moves along, changed it.
+    pub mine: bool,
+    /// The other threads whose turns changed it, the last one first.
+    pub others: Vec<ThreadId>,
 }
 
 /// A merge with conflicts in a checkout, from when they are found until it is finished or undone.
@@ -2470,6 +2535,8 @@ impl Request {
             | Request::UndoRebase { thread_id, .. }
             | Request::ForcePush { thread_id, .. }
             | Request::TakeRemote { thread_id, .. }
+            | Request::PreviewMove { thread_id }
+            | Request::MoveThread { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2661,6 +2728,8 @@ pub enum Response {
     },
     /// Appended, v26.
     Conflicted(ConflictFile),
+    /// Appended, v28.
+    MovePreview(MovePreview),
 }
 
 /// What `Request::Search` found.

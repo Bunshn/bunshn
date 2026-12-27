@@ -31,6 +31,7 @@ use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
 use crate::merge::{Merging, Phase};
+use crate::moving::{Arrived, Moving};
 use crate::rebase::Done;
 use crate::shared::clean_text;
 
@@ -309,6 +310,7 @@ CREATE TABLE IF NOT EXISTS merges(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rebases(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS moving(id TEXT PRIMARY KEY, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -1528,6 +1530,8 @@ impl Store {
             | Request::UndoRebase { .. }
             | Request::ForcePush { .. }
             | Request::TakeRemote { .. }
+            | Request::PreviewMove { .. }
+            | Request::MoveThread { .. }
             | Request::GetPullRequest { .. }
             | Request::GetCheckLog { .. }
             | Request::PrepareCheckFix { .. }
@@ -3562,6 +3566,107 @@ impl Store {
         })
     }
 
+    /// The end of a move, all at once: the threads work in the other folder from now on, and what
+    /// was kept for the case that it fails goes. Each keeps its provider session, which its
+    /// harness takes along at the next turn at the latest.
+    pub fn arrived(&mut self, m: &Moving, a: &Arrived<'_>) -> Result<(), ProtoError> {
+        let mut all = Vec::new();
+        for id in &m.threads {
+            let ctx = self.ctx(id)?;
+            let pending = match ctx.session_id {
+                None if self.turn_count(id)? > 0 => self.moved(&ctx)?,
+                _ => None,
+            };
+            all.push((ctx, pending));
+        }
+        let project = &all.first().ok_or_else(|| not_found("thread"))?.0;
+        let project_id = project.thread.project_id.clone();
+        self.mutate(|tx, events| {
+            for (ctx, pending) in &all {
+                let id = &ctx.thread.id;
+                if let Some(p) = pending {
+                    p.write(tx, id).map_err(internal)?;
+                }
+                let dir = ctx.session_id.is_some().then_some(&ctx.session_dir);
+                tx.execute(
+                    "UPDATE threads SET workspace_path = ?2,
+                            workspace_branch = iif(?2 IS NULL, NULL, ?3), branch = ?3,
+                            switched = 0, session_dir = ?4,
+                            base_branch = COALESCE(?5, base_branch),
+                            base_for = iif(?5 IS NULL, base_for, ?3)
+                     WHERE id = ?1",
+                    params![id.0, a.worktree, a.branch, dir, a.base],
+                )
+                .map_err(internal)?;
+                add_note(tx, id, &a.agents).map_err(internal)?;
+                // What is undone after a merge must be what was done after it.
+                if let Some((old, new)) = a.merged {
+                    tx.execute(
+                        "INSERT INTO moves(thread_id, old, new, turn, switched)
+                         SELECT ?1, ?2, ?3, MAX(rowid), 1 FROM turns WHERE thread_id = ?1
+                         HAVING MAX(rowid) IS NOT NULL",
+                        params![id.0, old, new],
+                    )
+                    .map_err(internal)?;
+                }
+                // Its stashes move with it, and a worktree that goes leaves none behind.
+                tx.execute(
+                    "UPDATE stashes SET worktree = ?2
+                     WHERE worktree IS ?3 AND (thread_id = ?1 OR ?2 IS NULL)",
+                    params![id.0, a.worktree, m.from()],
+                )
+                .map_err(internal)?;
+            }
+            if let Some(id) = a.stash {
+                tx.execute("DELETE FROM stashes WHERE id = ?1", [id])
+                    .map_err(internal)?;
+            }
+            put_moving(tx, m, a.leaves.as_ref()).map_err(internal)?;
+            let note = Event::MessageAppended {
+                thread_id: all[0].0.thread.id.clone(),
+                role: Role::System,
+                text: a.line.clone(),
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            for (ctx, _) in &all {
+                touch(tx, events, &ctx.thread.id)?;
+            }
+            Ok(())
+        })?;
+        self.tell_stashes(&project_id)
+    }
+
+    pub fn moving(&self) -> Result<Vec<Moving>, ProtoError> {
+        let all: Vec<String> = self
+            .db
+            .prepare("SELECT json FROM moving ORDER BY rowid")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(internal)?;
+        let read = |json: &String| {
+            let read = serde_json::from_str(json);
+            read.map_err(|e| eprintln!("a move cannot be read: {e}"))
+                .ok()
+        };
+        Ok(all.iter().filter_map(read).collect())
+    }
+
+    /// Record how far a move is, or with `None` that nothing is left to do about it.
+    pub fn put_moving(&self, m: &Moving, now: Option<&Moving>) -> Result<(), ProtoError> {
+        put_moving(&self.db, m, now).map_err(internal)
+    }
+
+    /// A stash that was taken in a worktree comes back in the local checkout, on `branch`.
+    pub fn rehome_stash(&self, id: &str, branch: &str) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE stashes SET worktree = NULL, branch = ?2, state = ?3 WHERE id = ?1",
+                params![id, branch, StashState::BringingBack as i64],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
     /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change. Not a
     /// change to the thread itself: this runs when it is opened, which must not move it up the
     /// list.
@@ -5314,6 +5419,18 @@ fn tell_merges(
     merges.retain(|m| m.project_id == *project_id);
     let project_id = project_id.clone();
     append(tx, events, Event::MergesChanged { project_id, merges })
+}
+
+fn put_moving(db: &Connection, m: &Moving, now: Option<&Moving>) -> rusqlite::Result<()> {
+    let Some(now) = now else {
+        let gone = db.execute("DELETE FROM moving WHERE id = ?1", [&m.id]);
+        return gone.map(drop);
+    };
+    let json = serde_json::to_string(now)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    let put = "INSERT INTO moving(id, json) VALUES (?1, ?2)
+               ON CONFLICT(id) DO UPDATE SET json = ?2";
+    db.execute(put, [&m.id, &json]).map(drop)
 }
 
 /// Add `note` to what the thread's agent is told in front of its next prompt.

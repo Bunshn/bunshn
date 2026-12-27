@@ -41,6 +41,7 @@ mod linked_image;
 mod mac;
 mod menus;
 mod modelpick;
+mod moving;
 mod net;
 mod notify;
 mod open_in;
@@ -283,6 +284,8 @@ struct BunshnApp {
     /// Every rebase with something left to do, of all environments.
     rebased: Vec<bunshn_protocol::Rebased>,
     ws_sel: Entity<Choice>,
+    /// What `ws_sel` offers.
+    ws_items: Vec<&'static str>,
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
     sidebar_shown: bool,
@@ -462,7 +465,15 @@ impl BunshnApp {
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
                 if let SelectEvent::Confirm(Some(v)) = ev {
-                    this.set_new_worktree(v.as_ref() == git::NEW_WORKTREE, window, cx);
+                    let to = v.as_ref();
+                    if this.can_move() && to != this.ws_label() {
+                        if let Some(id) = this.selected.clone() {
+                            this.open_move(id, window, cx);
+                        }
+                        // It shows where the thread is, not where it may go.
+                        return this.sync_selects(window, cx);
+                    }
+                    this.set_new_worktree(to == git::NEW_WORKTREE, window, cx);
                 }
             },
         )
@@ -596,6 +607,7 @@ impl BunshnApp {
             conflicts: conflict::Conflicts::new(),
             rebased: Vec::new(),
             ws_sel,
+            ws_items: Vec::new(),
             base_sel,
             shells: HashMap::new(),
             shell_key: String::new(),
@@ -1079,17 +1091,7 @@ impl BunshnApp {
             s.set_items(SearchableVec::new(hosts), window, cx);
             s.set_selected_value(&host, window, cx)
         });
-        let ws_label = self.ws_label();
-        let ws_cur = SharedString::from(ws_label);
-        let ws_items = if self.can_new_worktree() {
-            opts([git::LOCAL, git::NEW_WORKTREE])
-        } else {
-            opts([ws_label])
-        };
-        self.ws_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(ws_items), window, cx);
-            s.set_selected_value(&ws_cur, window, cx);
-        });
+        self.sync_places(window, cx);
         self.sync_diff_base(window, cx);
         let base = self.base_label();
         let items = git::branch_opts(&self.branches, base.as_deref());
@@ -1098,6 +1100,26 @@ impl BunshnApp {
             if let Some(b) = base {
                 s.set_selected_value(&SharedString::from(b), window, cx);
             }
+        });
+    }
+
+    /// What the picker of the workspace offers now.
+    fn ws_places(&self) -> Vec<&'static str> {
+        if self.can_new_worktree() {
+            vec![git::LOCAL, git::NEW_WORKTREE]
+        } else if self.can_move() {
+            vec![git::LOCAL, moving::OWN]
+        } else {
+            vec![self.ws_label()]
+        }
+    }
+
+    fn sync_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ws_items = self.ws_places();
+        let (items, now) = (opts(self.ws_items.iter().copied()), self.ws_label());
+        self.ws_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&SharedString::from(now), window, cx);
         });
     }
 
@@ -1779,6 +1801,10 @@ impl Render for BunshnApp {
         self.mark_read(window);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
+        // The git status, the messages and the agent's state come after the thread was opened.
+        if self.ws_places() != self.ws_items {
+            self.sync_places(window, cx);
+        }
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();

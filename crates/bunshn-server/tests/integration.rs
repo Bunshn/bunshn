@@ -5,10 +5,11 @@ use bunshn_protocol::{
     AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ClientInfo, ClientMsg,
     ConflictFile, ConflictPart, DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
     FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, Keep, LimitState, LimitStop,
-    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, OpenMerge, Pairing, PermissionMode,
-    PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role,
-    STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome,
-    Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace,
+    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
+    Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate,
+    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    UpdateMethod, Workspace,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -16740,11 +16741,281 @@ async fn agents_have_no_tool_for_an_open_merge() {
         ["merge", "conflict", "stash", "rebase", "push"]
             .iter()
             .any(|w| n.contains(w))
+            || n.starts_with("move")
     };
     let found: Vec<_> = names.iter().filter(about).collect();
     // It merges a sub-thread's branch, and stops at conflicts.
     assert_eq!(found, [&"merge_thread"]);
     server.shutdown().await;
+}
+
+impl Rig {
+    async fn preview(&mut self, t: &ThreadId) -> MovePreview {
+        let thread_id = t.clone();
+        match self.call(Request::PreviewMove { thread_id }).await {
+            Response::MovePreview(found) => found,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn go(&mut self, t: &ThreadId, to: MoveTo, stash: bool) -> Result<SyncOutcome, String> {
+        self.sync(Request::MoveThread {
+            thread_id: t.clone(),
+            to,
+            stash,
+        })
+        .await
+    }
+
+    /// To a worktree on `bunshn/budget`, with the files that the preview ticks.
+    async fn go_there(&mut self, t: &ThreadId) -> PathBuf {
+        let files = self.preview(t).await.files.into_iter();
+        let files = files.filter(|f| f.mine).map(|f| f.file.path).collect();
+        let branch = "bunshn/budget".to_owned();
+        let to = MoveTo::Worktree { branch, files };
+        assert_eq!(self.go(t, to, false).await, Ok(SyncOutcome::Done));
+        let Workspace::Worktree { path, .. } = self.snapshot_thread(t).await.workspace else {
+            panic!("not moved")
+        };
+        PathBuf::from(path)
+    }
+}
+
+/// There with its own files and its sub-thread, and back by switching the local checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_to_a_worktree_with_its_files_and_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "/out\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "ignore"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (t, other) = (
+        rig.new_thread("Budget").await,
+        rig.new_thread("Search").await,
+    );
+    let spawn = Request::SpawnThread {
+        parent_id: t.clone(),
+        title: "Tests".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    turn_in(
+        &mut rig,
+        &t,
+        &dir,
+        "[fs write a.txt=1; write new.txt=2] [text]",
+    )
+    .await;
+    turn_in(
+        &mut rig,
+        &other,
+        &dir,
+        "[fs write b.txt=3; write a.txt=4] [text]",
+    )
+    .await;
+    turn_in(&mut rig, &child.id, &dir, "[fs write child.txt=5] [text]").await;
+    std::fs::write(dir.join("notes.txt"), "my own\n").unwrap();
+    let main = head(&dir);
+
+    let found = rig.preview(&t).await;
+    assert_eq!(found.branch, "bunshn/budget");
+    assert_eq!(found.local.as_deref(), Some("main"));
+    assert_eq!(found.along, std::slice::from_ref(&child.id));
+    let whose: Vec<_> = (found.files.iter())
+        .filter(|f| !f.file.path.ends_with(".log"))
+        .map(|f| (f.file.path.as_str(), f.mine, f.others.contains(&other)))
+        .collect();
+    let want = [
+        ("a.txt", true, true),
+        ("b.txt", false, true),
+        ("child.txt", true, false),
+        ("new.txt", true, false),
+        ("notes.txt", false, false),
+    ];
+    assert_eq!(whose, want);
+
+    // Not while another thread works in the folder.
+    rig.thread = other.clone();
+    rig.prompt("[slow]").await;
+    while rig.status() != Some(ThreadStatus::Working) {
+        rig.next_msg().await;
+    }
+    let to = MoveTo::Worktree {
+        branch: "bunshn/budget".into(),
+        files: vec!["a.txt".into()],
+    };
+    let refused = rig.go(&t, to, false).await.unwrap_err();
+    assert!(refused.contains("\"Search\" is working"), "{refused}");
+    rig.call(Request::Interrupt {
+        thread_id: other.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+
+    let was = read(&dir, "a.txt");
+    let wt = rig.go_there(&t).await;
+    assert_eq!(read(&wt, "a.txt"), was);
+    assert_eq!(git_in(&wt, &["branch", "--show-current"]), "bunshn/budget");
+    assert!(wt.join("new.txt").exists() && wt.join("child.txt").exists());
+    assert!(!wt.join("notes.txt").exists() && !dir.join("new.txt").exists());
+    assert!(dir.join("notes.txt").exists() && dir.join("b.txt").exists());
+    assert_eq!(read(&dir, "a.txt"), "one\n");
+    let at = rig.snapshot_thread(&child.id).await.workspace;
+    assert_eq!(at, rig.snapshot_thread(&t).await.workspace);
+    assert_eq!(rig.snapshot_thread(&other).await.workspace, Workspace::Main);
+    assert_eq!(rig.stashes().await, []);
+
+    // It goes on there, and what it did before the move can still be undone.
+    turn_in(&mut rig, &t, &wt, "[fs write there.txt=6] [text]").await;
+    assert!(wt.join("there.txt").exists() && !dir.join("there.txt").exists());
+    git_in(&wt, &["add", "there.txt"]);
+    git_in(&wt, &["commit", "-qm", "there"]);
+    std::fs::create_dir(wt.join("out")).unwrap();
+    std::fs::write(wt.join("out/x"), "x").unwrap();
+
+    // Back: the files there have to go somewhere first.
+    let found = rig.preview(&child.id).await;
+    assert_eq!(found.along, std::slice::from_ref(&t));
+    assert!(found.there.contains(&other) && !found.there.contains(&t));
+    let ignored = found
+        .ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.ends_with(".log"));
+    assert_eq!(
+        (found.commits, ignored.collect::<Vec<_>>()),
+        (1, vec!["out/"])
+    );
+    let (there, local) = (exactly(&wt), exactly(&dir));
+    let files = blocked(rig.go(&child.id, MoveTo::Switch, false).await);
+    assert!(files.contains(&("notes.txt".into(), None)), "{files:?}");
+    assert!(files.contains(&("b.txt".into(), Some(other.clone()))));
+    assert_eq!((exactly(&wt), exactly(&dir)), (there, local));
+
+    let open = read(&wt, "a.txt");
+    let done = rig.go(&child.id, MoveTo::Switch, true).await;
+    assert_eq!(done, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "bunshn/budget");
+    assert_eq!(read(&dir, "a.txt"), open);
+    assert!(dir.join("there.txt").exists() && !dir.join("notes.txt").exists());
+    for id in [&t, &child.id, &other] {
+        let now = rig.snapshot_thread(id).await;
+        assert_eq!(now.workspace, Workspace::Main);
+        assert_eq!(now.branch.as_deref(), Some("bunshn/budget"));
+    }
+    let [s] = &rig.stashes().await[..] else {
+        panic!("one stash, of the local checkout")
+    };
+    assert_eq!(s.branch, "main");
+    assert_eq!(git_in(&dir, &["rev-parse", "main"]), main);
+    server.shutdown().await;
+}
+
+/// Back by merging: conflicts are found first and solved in the worktree. What was not committed
+/// comes along so, and the turns from before cannot be undone any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_moves_back_by_merging_its_branch() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    dirty_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Budget").await;
+    let wt = rig.go_there(&t).await;
+    let turn = turn_in(&mut rig, &t, &wt, "[fs write a.txt=1] [text]").await;
+    git_in(&wt, &["add", "a.txt"]);
+    git_in(&wt, &["commit", "-qm", "mine"]);
+    std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+    git_in(&dir, &["commit", "-qam", "main"]);
+    let before = (exactly(&wt), exactly(&dir));
+
+    let found = SyncOutcome::Conflicts(vec!["a.txt".into()]);
+    assert_eq!(rig.go(&t, MoveTo::Merge, false).await, Ok(found));
+    assert_eq!((exactly(&wt), exactly(&dir)), before);
+    let m = rig.merge_when(|_| true).await;
+    assert_eq!((m.from.as_str(), m.started), ("main", false));
+    assert_eq!(rig.start_merge(&t, false).await, Ok(SyncOutcome::Done));
+    let refused = rig.go(&t, MoveTo::Switch, false).await.unwrap_err();
+    assert!(refused.contains("being solved"), "{refused}");
+    std::fs::write(wt.join("a.txt"), "both\n").unwrap();
+    assert_eq!(rig.finish_merge(&t).await, Ok(SyncOutcome::Done));
+
+    std::fs::write(wt.join("open.txt"), "open\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine\n").unwrap();
+    assert_eq!(rig.go(&t, MoveTo::Merge, true).await, Ok(SyncOutcome::Done));
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--show-current"]), "main");
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    assert_eq!(
+        (read(&dir, "open.txt"), read(&dir, "notes.txt")),
+        ("open\n".into(), "mine\n".into())
+    );
+    assert_eq!(rig.stashes().await, []);
+    assert!(git_in(&dir, &["branch", "--list", "bunshn/budget"]).contains("budget"));
+    let now = rig.snapshot_thread(&t).await;
+    assert_eq!(
+        (now.workspace, now.branch.as_deref()),
+        (Workspace::Main, Some("main"))
+    );
+    let undo = Request::RewindToTurn {
+        thread_id: t.clone(),
+        turn_id: turn.turn_id,
+    };
+    rig.try_call(undo).await.unwrap_err();
+    assert_eq!(read(&dir, "a.txt"), "both\n");
+    server.shutdown().await;
+}
+
+/// Each harness goes on in the new folder with the session it has, there and back; one that cannot
+/// gets the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_along_both_ways() {
+    let one = async |(provider, flag): (Provider, Option<&str>)| {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        init_repo(&dir);
+        // The fakes keep there what the real ones have in the user's home.
+        std::fs::write(dir.join(".git/info/exclude"), "fake-*\n").unwrap();
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let t = rig.thread.clone();
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.prompt("zero means never retry [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let wt = rig.go_there(&t).await;
+        if let Some(flag) = flag {
+            std::fs::write(wt.join(flag), "").unwrap();
+        }
+        rig.prompt("go on there [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let n = usize::from(flag.is_some());
+        assert_eq!(handoffs(&mut rig).await.len(), n, "{provider:?}");
+        if flag.is_none() {
+            let done = rig.go(&t, MoveTo::Switch, false).await;
+            assert_eq!(done, Ok(SyncOutcome::Done), "{provider:?}");
+            assert!(!wt.exists(), "{provider:?}");
+            rig.prompt("and on here [text]").await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            assert_eq!(handoffs(&mut rig).await.len(), 0, "{provider:?}");
+        }
+        server.shutdown().await;
+    };
+    let cases = [
+        (Provider::ClaudeCode, None),
+        (Provider::Codex, None),
+        (Provider::OpenCode, None),
+        (Provider::Grok, None),
+        (Provider::OpenCode, Some("fake-stays")),
+        (Provider::Grok, Some("fake-forget")),
+    ];
+    let [a, b, c, d, e, f] = cases.map(one);
+    tokio::join!(a, b, c, d, e, f);
 }
 
 // ---- rebasing ----

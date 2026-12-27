@@ -27,6 +27,7 @@ mod lookup;
 mod lsp;
 pub mod mcp;
 mod merge;
+mod moving;
 mod oauth;
 mod opencode;
 mod opencode_http;
@@ -1107,6 +1108,12 @@ impl Core {
             | Request::UndoRebase { .. }
             | Request::ForcePush { .. }
             | Request::TakeRemote { .. }) => self.rebase_request(req).await,
+            Request::PreviewMove { thread_id } => self.preview_move(thread_id).await,
+            Request::MoveThread {
+                thread_id,
+                to,
+                stash,
+            } => self.move_thread(thread_id, to, stash).await,
             Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
             Request::MergePullRequest {
                 thread_id,
@@ -1502,6 +1509,11 @@ impl Core {
             return false;
         }
         ctx.cwd = ctx.project_path.clone();
+        self.follow(ctx).await
+    }
+
+    /// The same to the folder where the thread is in `ctx`.
+    async fn follow(&self, ctx: store::ThreadCtx) -> bool {
         let moved = match ctx.thread.provider {
             Provider::ClaudeCode => self.claude.move_session(&ctx).await,
             Provider::OpenCode => self.opencode.move_session(&ctx).await,
@@ -1613,6 +1625,7 @@ impl Server {
             let store = store.clone();
             tokio::task::spawn_blocking(move || {
                 merge::recover(&store);
+                moving::recover(&store);
                 branches::recover(&store);
                 rebase::sweep(&store);
             })
@@ -2267,6 +2280,7 @@ fn lane(req: &Request) -> Lane {
         | Request::BringIn { .. }
         | Request::UndoRebase { .. }
         | Request::TakeRemote { .. }
+        | Request::MoveThread { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }

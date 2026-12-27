@@ -195,7 +195,7 @@ impl BunshnApp {
         self.threads.iter().filter(same).collect()
     }
 
-    fn quoted(&self, id: &ThreadId) -> String {
+    pub(crate) fn quoted(&self, id: &ThreadId) -> String {
         let t = self.threads.iter().find(|t| &t.id == id);
         t.map_or_else(|| "another thread".to_owned(), |t| format!("“{}”", t.title))
     }

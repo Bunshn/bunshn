@@ -157,7 +157,7 @@ pub(crate) fn plain(e: ProtoError) -> anyhow::Error {
 }
 
 /// Record the git status for all threads of the checkout, read once.
-fn refresh_all(store: &Shared, id: &ThreadId) {
+pub(crate) fn refresh_all(store: &Shared, id: &ThreadId) {
     let Ok(ctx) = lock(store).ctx(id) else { return };
     let worktree = matches!(ctx.thread.workspace, Workspace::Worktree { .. });
     let mut status = match git::status(Path::new(&ctx.cwd), worktree) {
@@ -295,7 +295,7 @@ impl Place<'_> {
         }
     }
 
-    fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
+    pub fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
         let root = &self.root;
         let here = git::current_branch(root);
         let head = commit_of(root, "HEAD");
@@ -563,17 +563,24 @@ impl Place<'_> {
     }
 
     fn whose(&self, files: &[DirtyFile]) -> Result<HashMap<String, ThreadId>> {
+        let threads = lock(self.store).checkout_threads(self.id());
+        if threads.map_err(plain)?.len() < 2 {
+            return Ok(HashMap::new());
+        }
+        let last = self.authors(files)?.into_iter().filter_map(|(path, ids)| {
+            let last = ids.into_iter().next()?;
+            (last != *self.id()).then_some((path, last))
+        });
+        Ok(last.collect())
+    }
+
+    /// The threads of this checkout whose turns changed these files, the last one first.
+    pub fn authors(&self, files: &[DirtyFile]) -> Result<HashMap<String, Vec<ThreadId>>> {
         let mut whose = HashMap::new();
-        let (threads, cp) = {
-            let s = lock(self.store);
-            (
-                s.checkout_threads(self.id()).map_err(plain)?,
-                s.checkpoints(),
-            )
-        };
-        if files.is_empty() || threads.len() < 2 {
+        if files.is_empty() {
             return Ok(whose);
         }
+        let cp = lock(self.store).checkpoints();
         let turns = lock(self.store).turns_beside(self.id()).map_err(plain)?;
         let pairs: Vec<_> = (turns.iter())
             .map(|(_, before, after)| (before.as_str(), after.as_str()))
@@ -581,16 +588,19 @@ impl Place<'_> {
         let changed = cp.changed_between(&self.ctx.thread.project_id.0, &pairs)?;
         // Snapshots name files from the project's folder, git from the top of the checkout.
         let prefix = git::ok(Path::new(&self.ctx.cwd), &["rev-parse", "--show-prefix"])?;
-        let mut last: HashMap<&str, &ThreadId> = HashMap::new();
+        let mut by: HashMap<&str, Vec<ThreadId>> = HashMap::new();
         for ((thread, ..), names) in turns.iter().zip(&changed) {
             for name in names {
-                last.entry(name).or_insert(thread);
+                let ids = by.entry(name).or_default();
+                if !ids.contains(thread) {
+                    ids.push(thread.clone());
+                }
             }
         }
         for f in files {
             let name = f.path.strip_prefix(&prefix).unwrap_or(&f.path);
-            if let Some(id) = last.get(name).filter(|id| **id != self.id()) {
-                whose.insert(f.path.clone(), (*id).clone());
+            if let Some(ids) = by.get(name) {
+                whose.insert(f.path.clone(), ids.clone());
             }
         }
         Ok(whose)
@@ -599,13 +609,27 @@ impl Place<'_> {
     /// Put all changes of the checkout away. Until [`Self::keep`] or [`Self::undo`] a server that
     /// starts again takes it that the step was cut off.
     pub fn put_away(&self, branch: Option<&str>) -> Result<Option<Stash>> {
+        let Some(stash) = self.copy_away(branch, None)? else {
+            return Ok(None);
+        };
+        self.clear_away(&stash)?;
+        Ok(Some(stash))
+    }
+
+    /// The first half of [`Self::put_away`]: a copy of the changes, or of `only` these. Nothing is
+    /// changed in the checkout.
+    pub fn copy_away(
+        &self,
+        branch: Option<&str>,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Option<Stash>> {
         let branch = branch.context("check out a branch before you stash")?;
         let cp = lock(self.store).checkpoints();
         if let Err(e) = cp.keep(&self.ctx.target(), self.id()) {
             eprintln!("checkpoint: before a stash: {e:#}");
         }
         let id = uuid::Uuid::now_v7().to_string();
-        let Some(files) = self.vault.save(&id, &self.root)? else {
+        let Some(files) = self.vault.save_of(&id, &self.root, only)? else {
             return Ok(None);
         };
         let stash = Stash {
@@ -623,14 +647,20 @@ impl Place<'_> {
             self.vault.forget(&id)?;
             return Err(plain(e));
         }
-        match self.vault.clear(&id, &self.root) {
-            Ok(true) => Ok(Some(stash)),
+        Ok(Some(stash))
+    }
+
+    /// The second half: the changes leave the checkout. After an error all of them are there, and
+    /// the stash is gone or says why it is not.
+    pub fn clear_away(&self, stash: &Stash) -> Result<()> {
+        match self.vault.clear(&stash.id, &self.root) {
+            Ok(true) => Ok(()),
             Ok(false) => {
-                drop_stash(self.store, &stash).map_err(plain)?;
+                drop_stash(self.store, stash).map_err(plain)?;
                 bail!("a file changed meanwhile; try again")
             }
             Err(e) => {
-                self.undo(&stash)?;
+                self.undo(stash)?;
                 Err(e)
             }
         }
@@ -729,7 +759,7 @@ fn home(store: &Shared, stash: &Stash) -> Result<PathBuf> {
     }))
 }
 
-fn vault(store: &Shared, project_id: &str) -> Vault {
+pub(crate) fn vault(store: &Shared, project_id: &str) -> Vault {
     Vault::new(lock(store).data_dir(), project_id)
 }
 

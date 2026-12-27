@@ -427,21 +427,79 @@ fn add_within(
         }
         n += 1;
     };
+    add_at(project, &path, &branch, base, timeout)?;
+    Ok((path, branch))
+}
+
+fn add_at(project: &Path, path: &Path, branch: &str, base: &str, timeout: Duration) -> Result<()> {
     let dir = path.to_string_lossy();
     let added = run_git(
         project,
-        &["worktree", "add", "-b", &branch, &dir, base],
+        &["worktree", "add", "-b", branch, &dir, base],
         timeout,
     );
     let err = match added {
-        Ok(out) if out.ok => return Ok((path, branch)),
+        Ok(out) if out.ok => return Ok(()),
         Ok(out) => anyhow!("git worktree add: {}", out.stderr.trim()),
         Err(e) => e,
     };
     // One cut off by the time limit is left behind, and locked.
     let _ = run_git(project, &["worktree", "unlock", &dir], LOCAL);
-    let _ = remove_worktree(project, &path, &branch, true, true);
+    let _ = remove_worktree(project, path, branch, still_at(project, branch, base), true);
     Err(err)
+}
+
+/// Whether the branch is at the commit `base`, so that deleting it loses nothing.
+pub fn still_at(project: &Path, branch: &str, base: &str) -> bool {
+    let of = |rev: String| ok(project, &["rev-parse", "--verify", "-q", &rev]).ok();
+    let tip = of(format!("refs/heads/{branch}^{{commit}}"));
+    tip.is_some() && tip == of(format!("{base}^{{commit}}"))
+}
+
+/// A name for the branch of a new worktree that no branch has, from a thread's title.
+pub fn free_branch(project: &Path, prefix: &str, title: &str) -> String {
+    let slug = slugify(title);
+    let names = (2..).map(|n| format!("{prefix}{slug}-{n}"));
+    std::iter::once(format!("{prefix}{slug}"))
+        .chain(names.take(1000))
+        .find(|b| !has_branch(project, b))
+        .unwrap_or_default()
+}
+
+pub fn has_branch(cwd: &Path, name: &str) -> bool {
+    let full = format!("refs/heads/{name}");
+    ok(cwd, &["rev-parse", "--verify", "-q", &full]).is_ok()
+}
+
+/// Like [`add_worktree`], on the new branch `branch` from the commit `base`.
+pub fn add_worktree_on(project: &Path, root: &Path, branch: &str, base: &str) -> Result<PathBuf> {
+    if !is_repo_root(project) {
+        bail!("project is not the root of a git repository");
+    }
+    let full = format!("refs/heads/{branch}");
+    if branch.starts_with('-')
+        || branch == "HEAD"
+        || !run_git(project, &["check-ref-format", &full], LOCAL)?.ok
+    {
+        bail!("git does not allow a branch to be called {branch}");
+    }
+    // The clean-up after a failure deletes the branch: it must be the one made here.
+    if has_branch(project, branch) {
+        bail!("there is a branch {branch} already");
+    }
+    let slug = slugify(branch.rsplit('/').next().unwrap_or(branch));
+    std::fs::create_dir_all(root)?;
+    let names = (2..).map(|n| format!("{slug}-{n}"));
+    for name in std::iter::once(slug.clone()).chain(names.take(1000)) {
+        let path = root.join(name);
+        match std::fs::create_dir(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => made?,
+        }
+        add_at(project, &path, branch, base, WORKTREE_ADD)?;
+        return Ok(path);
+    }
+    bail!("no folder is free for {branch}")
 }
 
 /// Remove a worktree (retrying briefly: on Windows an agent that was just stopped may still hold
@@ -1211,6 +1269,27 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert_eq!(add().unwrap().1, "bunshn/fix-it");
         // The next thread of that title has one of its own.
         assert_eq!(add().unwrap().1, "bunshn/fix-it-2");
+    }
+
+    /// Somebody made a branch of that name a moment before: the clean-up must not take it.
+    #[test]
+    fn a_failed_worktree_leaves_the_branch_of_somebody_else() {
+        let (dir, repo) = repo();
+        let base = ok(&repo, &["rev-parse", "HEAD"]).unwrap();
+        ok(&repo, &["switch", "-q", "-c", "theirs"]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = [
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+        ];
+        ok(&repo, &[&me[..], &commit, &["-m", "work"]].concat()).unwrap();
+        ok(&repo, &["switch", "-q", "-"]).unwrap();
+        let tree = dir.join("tree");
+        assert!(add_at(&repo, &tree, "theirs", base.trim(), WORKTREE_ADD).is_err());
+        assert!(has_branch(&repo, "theirs") && !tree.exists());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to
