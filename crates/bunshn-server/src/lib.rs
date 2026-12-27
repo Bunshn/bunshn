@@ -1459,6 +1459,8 @@ impl Core {
                     }
                     let ctx = lock(&self.store).ctx(&id);
                     if let Ok(ctx) = ctx {
+                        // Codex's sub-agents keep their mode, also when the thread left Codex.
+                        self.codex.end_soon(&id);
                         match ctx.thread.provider {
                             Provider::ClaudeCode => self.claude.set_mode(&ctx),
                             Provider::Grok => self.grok.set_mode(&ctx),
@@ -2004,7 +2006,8 @@ impl Server {
         self.core.codex.shutdown().await;
         self.core.grok.shutdown().await;
         self.core.antigravity.shutdown().await;
-        self.core.terminals.close_all();
+        let terminals = self.core.terminals.clone();
+        let _ = tokio::task::spawn_blocking(move || terminals.close_all()).await;
         self.core.lsp.close_all().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;

@@ -279,6 +279,7 @@ private fun Now(line: WorkingLine, onOpen: (() -> Unit)?) {
                     line.what, Modifier.weight(1f), if (line.code) colours.onSurface else muted, style = if (line.code) small else body,
                     fontFamily = if (line.code) LocalCodeFont.current else null, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                if (line.allowed.isNotEmpty()) Icon(painterResource(R.drawable.shield_check), "You allowed ${line.allowed}", Modifier.size(16.dp), tint = muted)
                 if (line.time.isNotEmpty()) Text(line.time, color = muted, style = small, maxLines = 1)
             }
             if (line.below.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {

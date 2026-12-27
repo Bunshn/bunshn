@@ -2,7 +2,7 @@
 
 use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
-use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
+use bunshn_client::words::{is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, GOAL_NOTE, HANDOFF,
     HalfAnswer, HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
@@ -21,9 +21,9 @@ use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::keymap::{Cmd, hint};
-use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
+use crate::turns::lay;
 use crate::unsent::message;
 
 pub fn now_ms() -> i64 {
@@ -234,23 +234,30 @@ impl PartialEq for At {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Row {
     LoadEarlier,
-    /// Index into [`TimelineState::thinking`].
+    /// Index into [`TimelineState::thinking`]. On screen it is one of the steps of a line.
     Thinking(usize),
     Plan,
-    /// A run of tool calls: first and last.
-    Work(At, At, Run),
+    /// A tool call, or a permission that no call came of. On screen as [`Self::Thinking`].
+    Step(At),
+    /// What was done for the text above, in one line: where its steps are in `Laid::lines`, how
+    /// many, and whether they show below it.
+    Line(At, usize, bool),
     /// A user message and its turn number (index into the turns).
     User(At, usize),
     /// Any other message, or an approval.
     Item(At),
-    /// The header of a turn with agent work: its user message and turn number.
-    Turn(At, usize, Fold),
+    /// The line over a turn, which opens and folds it: its place in `Laid::heads` with the key of
+    /// the user message, and whether it is open.
+    Turn(At, bool),
+    /// Why the turn above failed (`turns.rs` `Laid::whys`).
+    Why(At),
     /// What a turn made or showed, to open: its first and last item, and the turn whose changed
     /// files go on the same line.
     Links(At, At, Option<usize>),
     /// "Changed N files" for the turn at this index.
     Changed(usize),
     Live,
+    /// What can be done about a turn that did not end well.
     Error,
     /// What works below this chat (`crate::workers::key`).
     Worker(u64, Edge),
@@ -275,23 +282,6 @@ pub enum Row {
 pub struct Edge {
     pub first: bool,
     pub last: bool,
-}
-
-/// How a run of steps is listed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Run {
-    /// One line that says what was done; it opens to the steps.
-    Summary,
-    /// Its steps, with no line over them: every run in full detail, else the only run of an
-    /// opened turn.
-    Only,
-}
-
-/// Whether an ended turn shows its work.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Fold {
-    Open,
-    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,38 +350,13 @@ pub fn with_workers(
     };
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let (a, b, run) = match r.row {
-            Row::Work(a, b, run) => (a, b, run),
+        let row = match r.row {
+            Row::Step(a) => of(a.ix).map_or(r.row, |key| Row::Worker(key, Edge::default())),
             // That it was allowed shows on its row.
             Row::Item(a) if tl.allowed(a.ix) && of(a.ix - 1).is_some() => continue,
-            _ => {
-                out.push(r);
-                continue;
-            }
+            row => row,
         };
-        let mut from = a;
-        for ix in a.ix..=b.ix {
-            let at = |ix: usize| At {
-                ix,
-                key: tl.items[ix].key(),
-            };
-            let Some(key) = of(ix) else { continue };
-            if from.ix < ix {
-                let row = Row::Work(from, at(ix - 1), run);
-                out.push(TlRow { row, ..r });
-            }
-            let row = Row::Worker(key, Edge::default());
-            out.push(TlRow { row, ..r });
-            if ix == b.ix {
-                from.ix = ix + 1;
-            } else {
-                from = at(ix + 1);
-            }
-        }
-        if from.ix <= b.ix {
-            let row = Row::Work(from, b, run);
-            out.push(TlRow { row, ..r });
-        }
+        out.push(TlRow { row, ..r });
     }
     out
 }
@@ -464,17 +429,20 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     };
     let mut out = Vec::with_capacity(rows.len() + kids.len());
     let mut next = 0;
+    let mut listed = vec![false; tl.items.len()];
+    let begins = (1..tl.items.len()).filter(|ix| tl.items[*ix].is_user());
     let mut turn = 0;
+    for end in begins.chain([tl.items.len()]) {
+        for (ix, _) in tl.steps(turn..end, turn, kids) {
+            listed[ix] = true;
+        }
+        turn = end;
+    }
     for r in rows {
         let m = msg(&r.row);
-        if let Row::User(a, _) = r.row {
-            turn = a.ix;
-        }
         let on_card = match r.row {
-            Row::Work(a, b, _) => tl.steps(a.ix..b.ix + 1, turn, kids).next().is_none(),
-            Row::Item(a) if tl.allowed(a.ix) => {
-                tl.steps(a.ix - 1..a.ix, turn, kids).next().is_none()
-            }
+            Row::Step(a) => !listed[a.ix],
+            Row::Item(a) if tl.allowed(a.ix) => !listed[a.ix - 1],
             _ => m.is_some_and(|(role, text, _)| role == Role::System && reports(text)),
         };
         if on_card {
@@ -485,13 +453,6 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
         while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].at)) {
             out.push(card(&kids[next]));
             next += 1;
-        }
-        // The steps on both sides of what went are one run.
-        if let (Some(Row::Work(_, end, _)), Row::Work(_, last, _)) =
-            (out.last_mut().map(|r| &mut r.row), r.row)
-        {
-            *end = last;
-            continue;
         }
         out.push(r);
     }
@@ -527,192 +488,6 @@ fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow>
     out
 }
 
-/// `rows` as `detail` shows them, turn by turn. Once a turn with agent work has ended, its work
-/// folds under a header below its user message. While it runs, the working line above the message
-/// box has the step going on. [`ChatDetail::ShowAll`] is complete: turns start open and every step is
-/// listed. What waits for the
-/// user, questions, the reply right before either, the final reply and all that is not the
-/// agent's work stay. [`ChatDetail::Minimal`] has no
-/// headers and no work. A turn whose items `leads` somewhere ends with a row of those places.
-fn pared(
-    rows: Vec<TlRow>,
-    tl: &TimelineState,
-    detail: ChatDetail,
-    working: bool,
-    kids: &[Kid],
-    turns: &[TurnInfo],
-    leads: impl Fn(Range<usize>) -> bool,
-) -> Vec<TlRow> {
-    let approval = |r: &TlRow| match r.row {
-        Row::Item(a) => match &tl.items[a.ix] {
-            Item::Approval(ask) => Some(ask),
-            _ => None,
-        },
-        _ => None,
-    };
-    let minimal = detail == ChatDetail::Minimal;
-    let rows = notes_last(rows, tl, working);
-    let mut out = Vec::with_capacity(rows.len() + 8);
-    let mut chunks = rows
-        .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
-        .peekable();
-    while let Some(chunk) = chunks.next() {
-        let user = match chunk[0].row {
-            Row::User(a, n) => Some((a, n)),
-            _ => None,
-        };
-        let turn = user.map_or(0, |(a, _)| a.ix);
-        let last = chunks.peek().is_none();
-        let asks = chunk
-            .iter()
-            .any(|r| approval(r).is_some_and(|a| a.resolved.is_none()));
-        let running = last && (working || asks);
-        // Which rows are agent work. From the end up: whether the next reply above is one to
-        // keep. It ends its turn, or comes right before a question or what waits for the user.
-        let mut reply = !running;
-        let mut body = vec![false; chunk.len()];
-        for (i, r) in chunk.iter().enumerate().rev() {
-            body[i] = match r.row {
-                Row::Work(..) | Row::Thinking(_) | Row::Plan => true,
-                Row::Item(a) => match &tl.items[a.ix] {
-                    Item::Approval(ask) => {
-                        let stays = ask.resolved.is_none() || !ask.questions.is_empty();
-                        reply |= stays;
-                        !stays
-                    }
-                    Item::Msg {
-                        role: Role::Assistant,
-                        ..
-                    } => !std::mem::take(&mut reply),
-                    _ => false,
-                },
-                _ => false,
-            };
-        }
-        // A turn that was stopped or failed stays open until the next one starts.
-        let fold = match user {
-            _ if running => Fold::Open,
-            Some((a, n)) => {
-                let stopped = last && turns.get(n).is_some_and(|t| t.ok == Some(false));
-                let open = stopped || detail == ChatDetail::ShowAll;
-                if tl.turn_open.get(&a.key).copied().unwrap_or(open) {
-                    Fold::Open
-                } else {
-                    Fold::Closed
-                }
-            }
-            None => Fold::Open,
-        };
-        // Whether the option lists this piece of work at all.
-        let lists = |r: &TlRow| match (r.row, approval(r)) {
-            _ if minimal => false,
-            (_, Some(ask)) => {
-                detail == ChatDetail::ShowAll
-                    || detail == ChatDetail::Summarised
-                        && ask.resolved == Some(ApprovalDecision::Deny)
-            }
-            _ => true,
-        };
-        let header = user.filter(|_| {
-            !minimal && !running && chunk.iter().zip(&body).any(|(r, &b)| b && lists(r))
-        });
-        let start = out.len();
-        for (i, r) in chunk.iter().enumerate() {
-            let r = *r;
-            let sought = matches!(r.row, Row::Item(a) if tl.shown == Some(a.key));
-            let keep = if sought {
-                true
-            } else if !body[i] {
-                // Minimal shows a reply only once its turn has ended.
-                !(r.row == Row::Live && minimal && running)
-            } else {
-                fold != Fold::Closed && lists(&r)
-            };
-            if keep {
-                out.push(r);
-            }
-            if i == 0
-                && let Some((a, n)) = header
-            {
-                out.push(TlRow {
-                    row: Row::Turn(a, n, fold),
-                    muted: r.muted,
-                });
-            }
-        }
-        let complete = detail == ChatDetail::ShowAll;
-        if complete {
-            for r in &mut out[start..] {
-                if let Row::Work(.., run) = &mut r.row {
-                    *run = Run::Only;
-                }
-            }
-        }
-        // Opening a turn with one run is asking for its steps.
-        let mut runs = out[start..].iter_mut().filter_map(|r| match &mut r.row {
-            Row::Work(.., run) => Some(run),
-            _ => None,
-        });
-        if fold == Fold::Open
-            && !running
-            && user.is_some()
-            && let (Some(run), None) = (runs.next(), runs.next())
-        {
-            *run = Run::Only;
-        }
-        // A folded run that nothing came after and that has finished no step yet: the working line
-        // is all of it.
-        let tail = out[start..].iter().rposition(|r| {
-            let ends = matches!(r.row, Row::Changed(_) | Row::Error);
-            !ends && !matches!(r.row, Row::Worker(..) | Row::Beside(_))
-        });
-        if running
-            && !asks
-            && !complete
-            && let Some(at) = tail.map(|i| start + i)
-            && let Row::Work(a, b, _) = out[at].row
-            && !tl.run_open(a.ix)
-            && tl
-                .steps(a.ix..b.ix + 1, turn, kids)
-                .all(|(_, t)| t.ok.is_none())
-        {
-            out.remove(at);
-        }
-        // On the line of the changed files, which end the turn.
-        let from = user.map_or(0, |(a, _)| a.ix + 1);
-        let after = tl.items.get(from..).unwrap_or_default();
-        let end = from + after.iter().position(Item::is_user).unwrap_or(after.len());
-        if from < end && leads(from..end) {
-            let at = |ix: usize| At {
-                ix,
-                key: tl.items[ix].key(),
-            };
-            let links = |changed| Row::Links(at(from), at(end - 1), changed);
-            let muted = chunk[0].muted;
-            let next = |a: At| matches!(tl.items[a.ix], Item::HandedOver { .. });
-            let tail = out[start..]
-                .iter()
-                .position(|r| match r.row {
-                    Row::Changed(_) | Row::Error => true,
-                    Row::Item(a) => next(a),
-                    _ => false,
-                })
-                .map(|i| start + i);
-            match tail.map(|i| (i, out[i].row)) {
-                Some((i, Row::Changed(t))) => out[i].row = links(Some(t)),
-                found => out.insert(
-                    found.map_or(out.len(), |(i, _)| i),
-                    TlRow {
-                        row: links(None),
-                        muted,
-                    },
-                ),
-            }
-        }
-    }
-    out
-}
-
 /// A streaming assistant message that its final `MessageAppended` will replace.
 pub struct Live {
     pub message_id: String,
@@ -742,16 +517,17 @@ pub struct TimelineState {
     /// Item index where the plan was first emitted (live, or from the server's record of the
     /// message it followed). `None` renders it at the end.
     pub plan_at: Option<usize>,
-    /// Runs of steps the user toggled, by first call id (default: closed).
+    /// Reports the user opened (`diff.rs` `render_report`).
     pub group_open: std::collections::HashMap<String, bool>,
-    /// Ended turns the user opened or closed, by the [`Item::key`] of their user message.
+    /// Lines the user opened or folded, by the `step_key` (`turns.rs`) of `Line::id`.
+    pub line_open: std::collections::HashMap<u64, bool>,
+    /// Turns the user opened or folded, by the [`Item::key`] of their user message. Forgotten when
+    /// the turn ends.
     pub turn_open: std::collections::HashMap<u64, bool>,
     /// Blocks of workers whose older rows the user opened, by the first one.
     pub older_open: std::collections::HashSet<u64>,
-    /// The message that a search went to, by its [`Item::key`]: listed whatever is folded.
+    /// The message that a search went to, by its [`Item::key`]: its turn is open.
     pub shown: Option<u64>,
-    /// The scroll place of each opened run of steps, by first call id.
-    pub run_scroll: std::cell::RefCell<std::collections::HashMap<String, ScrollHandle>>,
     /// Older messages exist on the server; `first_id` (the oldest loaded) is the cursor for them.
     pub more: bool,
     pub first_id: Option<i64>,
@@ -761,6 +537,10 @@ pub struct TimelineState {
     pub fetching: bool,
     /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
+    /// How the turns were last laid out, so that a draw does it only for those that changed.
+    pub(crate) layouts: std::cell::RefCell<crate::turns::Layouts>,
+    /// Lines with their words, so that a draw does not read the input of their steps again.
+    pub(crate) words: std::cell::RefCell<crate::turns::Words>,
     /// A card whose message is about to come.
     new_note: Option<NoteCard>,
 }
@@ -967,6 +747,13 @@ impl TimelineState {
         its.min_by(|a, b| a.id.0.cmp(&b.id.0))
     }
 
+    /// What the latest turn is known by: the [`Item::key`] of its prompt. 0 if that is on an
+    /// earlier page.
+    pub(crate) fn turn_key(&self) -> u64 {
+        let prompt = self.items.iter().rev().find(|i| i.is_user());
+        prompt.map_or(0, Item::key)
+    }
+
     pub fn reasoning(&mut self, text: &str) {
         match self.thinking.last_mut() {
             Some(t) if t.ended.is_none() => t.text.push_str(text),
@@ -1143,6 +930,8 @@ impl TimelineState {
                 for t in &mut self.thinking {
                     t.open = false;
                 }
+                // It folds, also when it was opened while it worked.
+                self.turn_open.remove(&self.turn_key());
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
             Event::PlanUpdated { entries, .. } => {
@@ -1192,18 +981,7 @@ impl TimelineState {
                 rows.push(Row::Plan);
             }
             match &items[ix] {
-                Item::Tool(_) => {
-                    let start = ix;
-                    ix += 1;
-                    while matches!(items.get(ix), Some(Item::Tool(_)))
-                        && self.plan_at != Some(ix)
-                        && self.thinking.get(th).is_none_or(|t| t.at > ix)
-                    {
-                        ix += 1;
-                    }
-                    rows.push(Row::Work(at(start), at(ix - 1), Run::Summary));
-                    continue;
-                }
+                Item::Tool(_) => rows.push(Row::Step(at(ix))),
                 item if item.is_user() => {
                     if let Some(t) = changed(cur) {
                         rows.push(Row::Changed(t));
@@ -1268,12 +1046,6 @@ impl TimelineState {
             .unwrap_or(0)
     }
 
-    /// The user opened the run of steps that starts at item `ix`.
-    pub(crate) fn run_open(&self, ix: usize) -> bool {
-        matches!(self.items.get(ix), Some(Item::Tool(t))
-            if self.group_open.get(&t.call_id) == Some(&true))
-    }
-
     /// The step at `ix` is on the card right below it: it waits for approval, or is a question.
     pub(crate) fn asked(&self, ix: usize) -> bool {
         matches!(
@@ -1284,16 +1056,22 @@ impl TimelineState {
         )
     }
 
-    /// The approval at `ix` only says that the step right above it was allowed.
-    pub(crate) fn allowed(&self, ix: usize) -> bool {
+    /// The approval at `ix` is the user's word on the step right above it.
+    pub(crate) fn told(&self, ix: usize) -> bool {
         let step = ix.checked_sub(1).and_then(|i| self.items.get(i));
         matches!(
             (step, self.items.get(ix)),
             (Some(Item::Tool(t)), Some(Item::Approval(a)))
                 if a.call_id.as_ref().is_none_or(|id| *id == t.call_id)
                     && a.questions.is_empty()
-                    && a.resolved.is_some_and(|d| d != ApprovalDecision::Deny)
+                    && a.resolved.is_some()
         )
+    }
+
+    /// The approval at `ix` only says that the step right above it was allowed.
+    pub(crate) fn allowed(&self, ix: usize) -> bool {
+        let no = |a: &ApprovalItem| a.resolved == Some(ApprovalDecision::Deny);
+        self.told(ix) && !matches!(&self.items[ix], Item::Approval(a) if no(a))
     }
 
     /// The steps the chat lists among these items of the turn starting at `turn`. Left out is what
@@ -1466,15 +1244,17 @@ impl BunshnApp {
         }
         let rows = with_workers(rows, &self.tl, |t| self.step_worker(t));
         let rows = with_cards(rows, &self.tl, &kids);
-        let detail = self.settings.chat_detail;
+        let detail = self.settings.chat_detail.into();
         let root = self.thread_root();
-        let rows = pared(
+        let rows = notes_last(rows, &self.tl, working);
+        let errors = &self.turn_errors;
+        let (mut rows, mut laid) = lay(
             rows,
             &self.tl,
             detail,
             working,
-            &kids,
             &self.turns,
+            errors,
             |range| {
                 // Only Bunshn's own tools lead anywhere: most turns are not looked into.
                 let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
@@ -1482,6 +1262,11 @@ impl BunshnApp {
                     && !self.places(&range, &root).is_empty()
             },
         );
+        // The card about it says why.
+        if self.stop_on_screen().is_some() {
+            let last = self.tl.turn_key();
+            rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
+        }
         let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
         let mut rows = self.setup_rows(rows);
         rows.extend(self.failed_actions().into_iter().map(|id| TlRow {
@@ -1518,6 +1303,8 @@ impl BunshnApp {
             }
         }
         self.tl_rows = rows;
+        laid.names = self.names();
+        self.tl_laid = laid;
     }
 
     /// The chat as a GPUI list: only rows on screen are built.
@@ -1578,18 +1365,18 @@ impl BunshnApp {
                         .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
                 )
                 .into_any_element(),
-            Row::Thinking(i) => match self.tl.thinking.get(i) {
-                Some(t) => self.render_thinking(i, t, cx),
-                None => div().into_any_element(),
-            },
+            Row::Step(_) | Row::Thinking(_) => self.render_step(row, cx),
+            Row::Line(a, _, open) => self.render_step_line(a, open, cx),
             Row::Plan => match self.tl.plan.as_deref() {
                 Some(p) => self.render_plan(p, working, cx),
                 None => div().into_any_element(),
             },
-            Row::Work(a, b, run) => {
-                self.render_work_group(a.ix..b.ix + 1, run, &self.thread_root(), working, cx)
-            }
-            Row::Turn(a, n, fold) => self.render_turn_header(a, n, fold, cx),
+            Row::Turn(a, _) => self.render_turn_head(a, cx),
+            Row::Why(a) => div()
+                .text_size(px(theme::text::MD))
+                .text_color(pal.error_fg)
+                .children(self.tl_laid.whys.get(a.ix).cloned())
+                .into_any_element(),
             Row::Links(a, b, changed) => {
                 let changed = changed.and_then(|t| self.turns.get(t));
                 self.render_links(a.ix..b.ix + 1, changed, &self.thread_root(), cx)
@@ -1699,20 +1486,34 @@ impl BunshnApp {
                         self.gallery_message(id, text, &message, visible_images, &pal, cx)
                     });
                     let speaker = self.render_speaker(a.key, cx);
-                    let stays = self.speaker_stays(a.key);
                     self.mark_message(&format!("msg{}", a.key), a.key, message.markdown(text), cx);
+                    // The line of what was done stands right below: there is no room between.
+                    let lined = matches!(
+                        self.tl_rows.get(ix + 1),
+                        Some(r) if matches!(r.row, Row::Line(..))
+                    );
+                    let stays = self.speaker_stays(a.key, lined);
                     div()
                         .group(group.clone())
+                        .relative()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(shown)
+                        // Grey when said along the way. Markdown has its own text colour.
+                        .child(
+                            div()
+                                .when(self.tl_laid.past.contains(&a.key), |d| d.opacity(0.65))
+                                .child(shown),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .ml(px(-5.))
+                                .map(|d| match lined {
+                                    true => d.absolute().right_0().bottom_0(),
+                                    false => d.ml(px(-5.)),
+                                })
                                 .child(
                                     div()
                                         .when(!stays, |d| {
@@ -1754,82 +1555,20 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
         };
-        // It goes on the frame above it.
-        let joins = matches!(row, Row::Worker(_, Edge { first: false, .. }));
+        let above = ix.checked_sub(1).and_then(|i| self.tl_rows.get(i));
+        let gap = match (above.map(|r| r.row), row) {
+            // It goes on the frame above it, or the line.
+            (None, _) | (_, Row::Worker(_, Edge { first: false, .. })) => 0.,
+            (_, Row::Step(_) | Row::Thinking(_)) => 0.,
+            // It belongs to that text or head.
+            (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why(_)) => 4.,
+            _ => 14.,
+        };
         self.chat_row()
-            .when(ix > 0 && !joins, |d| d.pt(px(14.)))
+            .pt(px(gap))
             .when(muted, |d| d.opacity(0.5))
             .child(el)
             .into_any_element()
-    }
-
-    /// The line over an ended turn's work: how long it took. A click opens or folds the work.
-    fn render_turn_header(
-        &self,
-        a: At,
-        n: usize,
-        fold: Fold,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let info = self.turns.get(n);
-        let stopped = info.is_some_and(|t| t.ok == Some(false));
-        let took = info.and_then(|t| {
-            let secs = (t.finished_at? - t.started_at) / 1000;
-            (t.started_at > 0 && secs > 0).then(|| fmt_secs(secs))
-        });
-        let label = match (stopped, took) {
-            (false, Some(t)) => format!("Worked for {t}"),
-            (false, None) => "Worked".into(),
-            (true, Some(t)) => format!("Stopped after {t}"),
-            (true, None) => "Stopped".into(),
-        };
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(24.))
-            .text_size(px(theme::text::MD))
-            .font_weight(FontWeight::MEDIUM);
-        let mark =
-            |name: &str, color: Hsla| icon(name).with_size(px(theme::glyph::MD)).text_color(color);
-        let open = fold == Fold::Open;
-        let mut failed = 0;
-        if !open {
-            let after = self.tl.items.get(a.ix + 1..).unwrap_or_default();
-            let end = a.ix + 1 + after.iter().position(Item::is_user).unwrap_or(after.len());
-            let kids = self.kid_cards();
-            let steps = self.tl.steps(a.ix + 1..end, a.ix, &kids);
-            failed = steps.filter(|(_, t)| t.ok == Some(false)).count();
-        }
-        let chevron = if open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        };
-        let lead = if stopped {
-            mark("circle-x", pal.error_fg)
-        } else {
-            mark("circle-check", pal.success_fg)
-        };
-        let line = row
-            .id(("turn", a.key as usize))
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.8))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.tl.turn_open.insert(a.key, !open);
-                cx.notify();
-            }))
-            .child(lead)
-            .child(label)
-            .when(failed > 0, |d| {
-                let failed = format!("{failed} failed");
-                d.child("\u{b7}")
-                    .child(div().text_color(pal.error_fg).child(failed))
-            })
-            .child(mark(chevron, pal.muted_fg));
-        // A block around the line, so a click lands only on what it says.
-        div().flex().child(line).into_any_element()
     }
 
     /// An empty chat row, in the font picked for chats.
@@ -1849,15 +1588,11 @@ impl BunshnApp {
         if let Some(s) = self.stop_on_screen() {
             return self.render_stop(s, cx);
         }
-        let pal = palette(cx);
-        let Some(err) = &self.tl.turn_error else {
-            return div().into_any_element();
-        };
         // Resend the turn's prompt as it was, or put it in the composer to change first.
         let actions = self
             .tl
             .last_prompt()
-            .filter(|_| self.idle() && self.connected())
+            .filter(|_| self.tl.turn_error.is_some() && self.idle() && self.connected())
             .map(|p| {
                 let (retry, edit) = (p.to_owned(), p.to_owned());
                 [
@@ -1888,10 +1623,8 @@ impl BunshnApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .text_size(px(crate::theme::text::MD))
-            .text_color(pal.error_fg)
-            .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
-            .child(error_text(err))
+            // The words of the first button are in line with the texts.
+            .ml(px(-8.))
             .children(actions.into_iter().flatten())
             .into_any_element()
     }
@@ -1999,6 +1732,8 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::ChatDetail;
+    use bunshn_client::turn::Detail;
     use bunshn_protocol::{Approval, Message, Provider, ThreadId, ToolCall};
 
     #[core::prelude::v1::test]
@@ -2190,7 +1925,8 @@ mod tests {
         });
         let order = |st: &TimelineState, working| -> Vec<bool> {
             let rows = st.rows(&[]);
-            let rows = pared(rows, st, ChatDetail::ShowAll, working, &[], &[], |_| false);
+            let rows = notes_last(rows, st, working);
+            let rows = lay(rows, st, Detail::ShowAll, working, &[], &NONE, |_| false).0;
             let its = rows.iter().filter_map(|r| match r.row {
                 Row::Item(a) => Some(matches!(st.items[a.ix], Item::Note { .. })),
                 _ => None,
@@ -2355,22 +2091,19 @@ mod tests {
 
     /// Rows with item positions instead of keys, for asserting.
     fn shape(rows: &[TlRow]) -> Vec<String> {
+        let arrow = |open| if open { "v" } else { ">" };
         rows.iter()
             .map(|r| {
                 let s = match r.row {
                     Row::LoadEarlier => "load".to_owned(),
                     Row::Thinking(i) => format!("think{i}"),
                     Row::Plan => "plan".to_owned(),
-                    Row::Work(a, b, run) => {
-                        let kind = match run {
-                            Run::Summary => "work",
-                            Run::Only => "only",
-                        };
-                        format!("{kind}{}-{}", a.ix, b.ix)
-                    }
+                    Row::Step(a) => format!("step{}", a.ix),
+                    Row::Line(_, n, open) => format!("line{n}{}", arrow(open)),
                     Row::User(a, n) => format!("user{}#{n}", a.ix),
                     Row::Item(a) => format!("item{}", a.ix),
-                    Row::Turn(a, n, fold) => format!("{fold:?}{}#{n}", a.ix),
+                    Row::Turn(_, open) => format!("turn{}", arrow(open)),
+                    Row::Why(_) => "why".to_owned(),
                     Row::Links(a, b, None) => format!("links{}-{}", a.ix, b.ix),
                     Row::Links(a, b, Some(t)) => format!("links{}-{}+changed{t}", a.ix, b.ix),
                     Row::Changed(t) => format!("changed{t}"),
@@ -2393,7 +2126,7 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn rows_group_work_place_the_plan_and_mark_turns() {
+    fn rows_place_the_plan_and_mark_turns() {
         let mut st = TimelineState::from_page(
             Timeline {
                 messages: vec![user(1), msg(2), user(3), msg(4)],
@@ -2410,7 +2143,7 @@ mod tests {
             true,
             0,
         );
-        // Items: u1 m2 a b u3 m4 c; a reasoning stretch before c splits nothing (c is alone).
+        // Items: u1 m2 a b u3 m4 c; a reasoning stretch before c.
         st.thinking.push(Thinking {
             at: 6,
             text: "t".into(),
@@ -2429,12 +2162,13 @@ mod tests {
                 "~user0#0",
                 "~item1",
                 "~plan",
-                "~work2-3",
+                "~step2",
+                "~step3",
                 "~changed0",
                 "user4#1",
                 "item5",
                 "think0",
-                "work6-6",
+                "step6",
                 "live",
                 "changed1",
                 "error"
@@ -2471,11 +2205,16 @@ mod tests {
         );
     }
 
+    static NONE: std::sync::LazyLock<crate::turns::Errors> =
+        std::sync::LazyLock::new(Default::default);
+
     /// The rows `detail` shows of `st`, with no changed files and no sub-threads.
     fn view(st: &TimelineState, detail: ChatDetail, working: bool) -> Vec<String> {
-        shape(&pared(st.rows(&[]), st, detail, working, &[], &[], |_| {
+        let rows = lay(st.rows(&[]), st, detail.into(), working, &[], &NONE, |_| {
             false
-        }))
+        })
+        .0;
+        shape(&rows)
     }
 
     /// Two turns. Items: u0 m1 a2(failed) m3 b4(ok) m5 | u6 m7 c8(ok) d9(running).
@@ -2509,14 +2248,16 @@ mod tests {
     fn ended_turns_fold_and_the_running_one_shows_its_work() {
         use ChatDetail::*;
         let st = two_turns();
-        let ended = ["user0#0", "Closed0#0", "item5"];
+        let folded = ["user0#0", "turn>", "item5"];
+        // The thought led to the words after it.
         let all = [
-            "user0#0", "Open0#0", "item1", "only2-2", "think0", "item3", "only4-4", "item5",
+            "user0#0", "turnv", "item1", "line1v", "step2", "item3", "line2v", "think0", "step4",
+            "item5",
         ];
         let cases: [(ChatDetail, &[&str], &[&str]); 3] = [
-            (ShowAll, &all, &["user6#1", "item7", "only8-9"]),
-            (Summarised, &ended, &["user6#1", "item7", "work8-9"]),
-            (Minimal, &["user0#0", "item5"], &["user6#1"]),
+            (ShowAll, &all, &["user6#1", "item7", "line1v", "step8"]),
+            (Summarised, &folded, &["user6#1", "item7", "line1>"]),
+            (Minimal, &folded, &["user6#1", "turn>"]),
         ];
         for (detail, first, second) in cases {
             assert_eq!(view(&st, detail, true), [first, second].concat());
@@ -2524,24 +2265,135 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn a_run_with_no_finished_step_is_only_on_the_working_line() {
+    fn a_line_has_only_steps_that_ended_and_stays_as_the_user_left_it() {
         let mut st = two_turns();
         let last = |st: &TimelineState| view(st, ChatDetail::Summarised, true).split_off(5);
-        assert_eq!(last(&st), ["work8-9"]);
+        assert_eq!(last(&st), ["line1>"]);
         st.delta("m", "and");
-        assert_eq!(last(&st), ["work8-9", "live"]);
+        assert_eq!(last(&st), ["line1>", "live"]);
         // Minimal shows that reply only once its turn has ended.
-        assert_eq!(view(&st, ChatDetail::Minimal, true)[2..], ["user6#1"]);
+        assert_eq!(
+            view(&st, ChatDetail::Minimal, true)[3..],
+            ["user6#1", "turn>"]
+        );
         st.live = None;
-        for ix in [8, 9] {
+        let end = |st: &mut TimelineState, ix: usize, ok| {
             if let Item::Tool(t) = &mut st.items[ix] {
-                t.ok = None;
+                t.ok = ok;
             }
-        }
+        };
+        end(&mut st, 8, None);
         assert!(last(&st).is_empty());
-        // Unless the user opened it.
-        st.group_open.insert("c".into(), true);
-        assert_eq!(last(&st), ["work8-9"]);
+        // The second of two ends first, and the user opens the line.
+        end(&mut st, 9, Some(true));
+        assert_eq!(last(&st), ["line1>"]);
+        let line = |st: &TimelineState| {
+            let rows = lay(
+                st.rows(&[]),
+                st,
+                Detail::Summarised,
+                true,
+                &[],
+                &NONE,
+                |_| false,
+            )
+            .0;
+            let key = |r: &TlRow| match r.row {
+                Row::Line(a, ..) => Some(a.key),
+                _ => None,
+            };
+            rows.iter().rev().find_map(key).expect("a line")
+        };
+        let key = line(&st);
+        st.line_open.insert(key, true);
+        assert_eq!(last(&st), ["line1v", "step9"]);
+        end(&mut st, 8, Some(true));
+        assert_eq!(line(&st), key);
+        assert_eq!(last(&st), ["line2v", "step8", "step9"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_turn_opened_while_it_worked_folds_when_it_ends() {
+        let mut st = two_turns();
+        for ix in [0, 6] {
+            st.turn_open.insert(st.items[ix].key(), true);
+        }
+        st.apply(Event::TurnCompleted {
+            thread_id: ThreadId("t".into()),
+            turn_id: bunshn_protocol::TurnId("u".into()),
+            ok: true,
+            error: None,
+            usage: None,
+        });
+        let rows = view(&st, ChatDetail::Minimal, false);
+        // The one before stays as the user left it.
+        assert_eq!(rows[..2], ["user0#0", "turnv"]);
+        assert_eq!(rows[rows.len() - 3..], ["user6#1", "turn>", "item7"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_search_opens_the_turn_of_what_it_found() {
+        let mut st = two_turns();
+        for detail in [ChatDetail::Summarised, ChatDetail::Minimal] {
+            st.shown = Some(st.items[3].key());
+            let opened = [
+                "user0#0", "turnv", "item1", "line1>", "item3", "line2>", "item5",
+            ];
+            assert_eq!(view(&st, detail, true)[..7], opened);
+            // Also one that the user folded.
+            st.turn_open.insert(st.items[0].key(), false);
+            assert_eq!(view(&st, detail, true)[..7], opened);
+            // The answer shows anyway.
+            st.shown = Some(st.items[5].key());
+            assert_eq!(view(&st, detail, true)[1..3], ["turn>", "item5"]);
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn the_head_says_how_the_turn_went() {
+        let mut st = two_turns();
+        let turns = |ok| {
+            let took = |ok| TurnInfo {
+                started_at: 1000,
+                finished_at: Some(373_000),
+                ok: Some(ok),
+                ..turn(0, false)
+            };
+            [took(true), took(ok)]
+        };
+        let heads = |st: &TimelineState, ok, working| -> Vec<(String, bool)> {
+            let turns = turns(ok);
+            let detail = Detail::Summarised;
+            let (_, laid) = lay(st.rows(&turns), st, detail, working, &turns, &NONE, |_| {
+                false
+            });
+            laid.heads.into_iter().map(|h| (h.text, h.bad)).collect()
+        };
+        let well = ("Worked for 6m 12s".to_owned(), false);
+        // One of its steps failed, but the turn did not.
+        assert_eq!(heads(&st, true, true), std::slice::from_ref(&well));
+        assert_eq!(heads(&st, true, false), [well.clone(), well.clone()]);
+        // The server does not keep why it ended.
+        let bad = |text: &str| [well.clone(), (text.to_owned(), true)];
+        assert_eq!(heads(&st, false, false), bad("Unfinished after 6m 12s"));
+        st.turn_error = Some("interrupted".into());
+        assert_eq!(heads(&st, false, false), bad("Stopped after 6m 12s"));
+        assert!(!view(&st, ChatDetail::Minimal, false).contains(&"why".to_owned()));
+        st.turn_error = Some("no credit".into());
+        assert_eq!(heads(&st, false, false), bad("Failed after 6m 12s"));
+        assert_eq!(
+            view(&st, ChatDetail::Minimal, false)[3..],
+            ["user6#1", "turn>", "why", "error"]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn what_was_said_along_the_way_is_grey() {
+        let st = two_turns();
+        let rows = st.rows(&[]);
+        let (_, laid) = lay(rows, &st, Detail::ShowAll, true, &[], &NONE, |_| false);
+        let past = |ix: usize| laid.past.contains(&st.items[ix].key());
+        assert_eq!([1, 3, 5, 7].map(past), [true, true, false, false]);
     }
 
     #[core::prelude::v1::test]
@@ -2555,7 +2407,7 @@ mod tests {
         let rows = |st: &TimelineState| with_workers(st.rows(&[]), st, begins);
         assert_eq!(
             shape(&rows(&st)),
-            ["user0#0", "work1-1", "kid-a", "kid-b", "work4-4", "item5"]
+            ["user0#0", "step1", "kid-a", "kid-b", "step4", "item5"]
         );
         // What waits for the user is on its card, and what was allowed on its row.
         let ask = ApprovalItem::new(
@@ -2566,11 +2418,11 @@ mod tests {
             String::new(),
         );
         st.add_approval(ask);
-        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "work3-3", "item4"]);
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "step3", "item4"]);
         if let Item::Approval(a) = &mut st.items[4] {
             a.resolved = Some(ApprovalDecision::AllowOnce);
         }
-        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "kid-b", "work5-5"]);
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "kid-b", "step5"]);
 
         // The older finished ones of a block fold.
         let row = |row| TlRow { row, muted: false };
@@ -2603,13 +2455,14 @@ mod tests {
         use ChatDetail::*;
         let mut st = two_turns();
         let opened = [
-            "user0#0", "Open0#0", "item1", "only2-2", "think0", "item3", "only4-4", "item5",
+            "user0#0", "turnv", "item1", "line1v", "step2", "item3", "line2v", "think0", "step4",
+            "item5",
         ];
         st.turn_open.insert(st.items[0].key(), true);
-        assert_eq!(view(&st, ShowAll, false)[..8], opened);
+        assert_eq!(view(&st, ShowAll, false)[..10], opened);
         assert_eq!(
             view(&st, Summarised, false)[..6],
-            ["user0#0", "Open0#0", "item1", "work2-2", "think0", "item3"]
+            ["user0#0", "turnv", "item1", "line1>", "item3", "line2>"]
         );
         // Stopped: open while it is the latest turn, unless the user folds it.
         let turns = [
@@ -2620,12 +2473,16 @@ mod tests {
             },
         ];
         let second = |st: &TimelineState| {
-            let rows = pared(st.rows(&turns), st, ShowAll, false, &[], &turns, |_| false);
-            shape(&rows)[8..].to_vec()
+            let rows = st.rows(&turns);
+            let rows = lay(rows, st, Detail::Summarised, false, &turns, &NONE, |_| {
+                false
+            })
+            .0;
+            shape(&rows)[7..].to_vec()
         };
-        assert_eq!(second(&st), ["user6#1", "Open6#1", "item7", "only8-9"]);
+        assert_eq!(second(&st), ["user6#1", "turnv", "item7", "line2>"]);
         st.turn_open.insert(st.items[6].key(), false);
-        assert_eq!(second(&st), ["user6#1", "Closed6#1", "item7"]);
+        assert_eq!(second(&st), ["user6#1", "turn>"]);
     }
 
     #[core::prelude::v1::test]
@@ -2635,7 +2492,10 @@ mod tests {
             let turns = [turn(1, false), turn(1, false)];
             let rows = st.rows(&turns);
             // The first turn led somewhere.
-            let rows = pared(rows, &st, detail, false, &[], &turns, |r| r.start == 1);
+            let rows = lay(rows, &st, detail.into(), false, &turns, &NONE, |r| {
+                r.start == 1
+            })
+            .0;
             let rows = shape(&rows);
             let at = rows.iter().position(|r| r == "links1-5+changed0").unwrap();
             assert_eq!(rows[at - 1], "item5");
@@ -2676,7 +2536,7 @@ mod tests {
             let rows = view(&st, detail, false);
             assert_eq!(rows[rows.len() - 4..], ["item3", "item4", "item5", "error"]);
         }
-        // A reply with no work has no header, and a rewound turn's header is muted with it.
+        // A reply with no work has no head, and a rewound turn's head is muted with it.
         let mut st = TimelineState::from_timeline(Timeline {
             messages: vec![user(1), msg(2)],
             tool_calls: Vec::new(),
@@ -2687,11 +2547,18 @@ mod tests {
             notes: Vec::new(),
         });
         assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
-        st.items
-            .insert(1, Item::message(Role::Assistant, "first".into(), 0));
+        place(
+            &mut st,
+            &Timeline {
+                tool_calls: vec![call("a", 2)],
+                ..Timeline::default()
+            },
+            &mut [false],
+            2,
+        );
         let rows = st.rows(&[turn(0, true)]);
-        let rows = pared(rows, &st, ChatDetail::ShowAll, false, &[], &[], |_| false);
-        assert_eq!(shape(&rows), ["~user0#0", "~Open0#0", "~item1", "~item2"]);
+        let rows = lay(rows, &st, Detail::Summarised, false, &[], &NONE, |_| false).0;
+        assert_eq!(shape(&rows), ["~user0#0", "~turn>", "~item1"]);
     }
 
     #[core::prelude::v1::test]
@@ -2736,13 +2603,13 @@ mod tests {
         // One started between the first prompt and the reply, one after every message.
         let kids = [kid("a", 15, "A"), kid("b", 99, "B")];
         let rows = with_cards(st.rows(&[]), &st, &kids);
-        // The three calls are one run. The last card stays above the reply being streamed, where
+        // The last card stays above the reply being streamed, where
         // it will be once that is a message.
         assert_eq!(
             shape(&rows),
             [
-                "user0#0", "kid-a", "item1", "work2-6", "item7", "item8", "user9#1", "kid-b",
-                "live"
+                "user0#0", "kid-a", "item1", "step2", "step4", "step6", "item7", "item8",
+                "user9#1", "kid-b", "live"
             ]
         );
     }
@@ -2825,7 +2692,7 @@ mod tests {
         assert_eq!(
             rows(&st),
             [
-                "user0#0", "plan", "work1-3", "kid-a", "item4", "user6#1", "work7-8"
+                "user0#0", "plan", "step2", "kid-a", "item4", "user6#1", "step7", "step8"
             ]
         );
         // A start that has not returned is not listed either; a wait that failed is.
@@ -2835,7 +2702,7 @@ mod tests {
             }
         }
         assert_eq!(steps(&st, 1..4, 0), ["read"]);
-        assert_eq!(rows(&st)[5], "work5-5");
+        assert_eq!(rows(&st)[5], "step5");
         // What waits for approval is on its card, and a step again once allowed.
         for call in ["read", "start"] {
             st.add_approval(ApprovalItem::new(
@@ -2858,7 +2725,7 @@ mod tests {
         assert_eq!(after[..2], ["item3", "kid-a"]);
         let (listed, after) = decide(3, ApprovalDecision::AllowOnce);
         assert_eq!(listed, ["read"]);
-        assert_eq!(after[..3], ["work1-2", "item3", "kid-a"]);
+        assert_eq!(after[..3], ["step2", "item3", "kid-a"]);
     }
 
     #[core::prelude::v1::test]
@@ -2916,7 +2783,7 @@ mod tests {
         );
         for i in 0..50 {
             st.thinking.push(Thinking {
-                at: i * 60,
+                at: i * 60 + 1,
                 text: String::new(),
                 started: 0,
                 ended: Some(0),
@@ -2927,9 +2794,45 @@ mod tests {
         let t = std::time::Instant::now();
         let rows = st.rows(&turns);
         let took = t.elapsed();
-        // One row per message and tool run, plus reasoning and "Changed" rows: no more.
+        // One row per message and step, plus reasoning and "Changed" rows: no more.
         assert_eq!(rows.len(), 3000 + 50 + 1000);
         assert_eq!(splice(&rows, &st.rows(&turns)), None);
         eprintln!("rows for {} items: {took:?}", st.items.len());
+        let t = std::time::Instant::now();
+        let (rows, _) = lay(rows, &st, Detail::Summarised, false, &turns, &NONE, |_| {
+            false
+        });
+        eprintln!("laid out: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let again = lay(
+            st.rows(&turns),
+            &st,
+            Detail::Summarised,
+            false,
+            &turns,
+            &NONE,
+            |_| false,
+        )
+        .0;
+        eprintln!("laid out again, with rows for it: {:?}", t.elapsed());
+        assert_eq!(splice(&rows, &again), None);
+        // What each draw costs while the last turn streams.
+        for (keep, name) in [(false, "without"), (true, "with")] {
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                st.delta("m", "word ");
+                if !keep {
+                    st.layouts.take();
+                }
+                let rows = st.rows(&turns);
+                lay(rows, &st, Detail::Summarised, true, &turns, &NONE, |_| {
+                    false
+                });
+            }
+            let each = t.elapsed() / 100;
+            eprintln!("TIME a draw of 1000 turns, {name} kept layouts: {each:?}");
+        }
+        // Of each turn: the prompt, the head and the answer, then its changed files.
+        assert_eq!(rows.len(), 4000);
     }
 }

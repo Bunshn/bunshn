@@ -1,6 +1,7 @@
 //! The pages of the Settings window (`settings_window.rs`). General, Appearance and Providers are
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
+use bunshn_client::turn::Detail;
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
@@ -1742,7 +1743,10 @@ impl BunshnApp {
                 cx.notify();
             }));
         let chat_detail = RadioGroup::horizontal("chat-detail")
-            .children(ChatDetail::ALL.map(|d| Radio::new(d.label()).label(d.label())))
+            .children(ChatDetail::ALL.map(|d| {
+                let label = Detail::from(d).label();
+                Radio::new(label).label(label)
+            }))
             .selected_index(
                 ChatDetail::ALL
                     .iter()
@@ -1898,7 +1902,7 @@ impl BunshnApp {
                     row(
                         pal,
                         "Agent's work",
-                        Some(self.settings.chat_detail.describe()),
+                        Some(Detail::from(self.settings.chat_detail).about()),
                         chat_detail,
                     ),
                     row(

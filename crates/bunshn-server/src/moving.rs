@@ -1173,56 +1173,80 @@ mod tests {
         assert_eq!(found.ignored.len(), 60);
     }
 
-    #[test]
-    fn a_way_back_that_stops_is_undone_or_finished() {
-        let steps = [
-            "copied", "put away", "detached", "landed", "rehomed", "restored",
-        ];
-        for merges in [false, true] {
-            for kill in [false, true] {
-                for at in steps {
-                    if merges && at == "detached" {
-                        continue;
-                    }
-                    let r = rig();
-                    r.go(&r.there(), false, &|_| Ok(())).unwrap();
-                    let Workspace::Worktree { path, .. } = r.thread().workspace else {
-                        panic!("not moved")
-                    };
-                    let wt = PathBuf::from(&path);
-                    std::fs::write(wt.join("done.txt"), "done").unwrap();
-                    git_in(&wt, &["add", "done.txt"]);
-                    git_in(&wt, &["commit", "-q", "-m", "done", "--", "done.txt"]);
-                    std::fs::remove_file(r.repo.join("notes.txt")).unwrap();
-                    let (there, local) = (exactly(&wt), exactly(&r.repo));
+    /// Undone, or finished if the files had landed.
+    fn a_way_back_that_stops(merges: bool, kill: bool, at: &str) {
+        let r = rig();
+        r.go(&r.there(), false, &|_| Ok(())).unwrap();
+        let Workspace::Worktree { path, .. } = r.thread().workspace else {
+            panic!("not moved")
+        };
+        let wt = PathBuf::from(&path);
+        std::fs::write(wt.join("done.txt"), "done").unwrap();
+        git_in(&wt, &["add", "done.txt"]);
+        git_in(&wt, &["commit", "-q", "-m", "done", "--", "done.txt"]);
+        std::fs::remove_file(r.repo.join("notes.txt")).unwrap();
+        let (there, local) = (exactly(&wt), exactly(&r.repo));
 
-                    let to = if merges {
-                        MoveTo::Merge
-                    } else {
-                        MoveTo::Switch
-                    };
-                    let e = r.go(&to, false, &stop(at, kill)).unwrap_err();
-                    let what = format!("{at}, merges {merges}, killed {kill}: {e}");
-                    r.restart();
-                    r.nothing_left();
-                    if ["copied", "put away", "detached"].contains(&at) {
-                        assert_eq!((exactly(&wt), exactly(&r.repo)), (there, local), "{what}");
-                        assert_ne!(r.thread().workspace, Workspace::Main, "{what}");
-                        continue;
-                    }
-                    assert_eq!(r.thread().workspace, Workspace::Main, "{what}");
-                    // Git writes a file without changes with the line endings of this computer.
-                    let but_ignore = |mut files: BTreeMap<String, Vec<u8>>| {
-                        files.remove(".gitignore");
-                        files
-                    };
-                    let now = but_ignore(exactly(&r.repo).0);
-                    assert_eq!(now, but_ignore(there.0), "{what}");
-                    let on = if merges { "main" } else { "bunshn/retry" };
-                    assert_eq!(git::current_branch(&r.repo).as_deref(), Some(on));
-                    assert!(git::has_branch(&r.repo, "bunshn/retry"), "{what}");
-                }
-            }
+        let to = if merges {
+            MoveTo::Merge
+        } else {
+            MoveTo::Switch
+        };
+        let e = r.go(&to, false, &stop(at, kill)).unwrap_err();
+        let what = format!("{at}, merges {merges}, killed {kill}: {e}");
+        r.restart();
+        r.nothing_left();
+        if ["copied", "put away", "detached"].contains(&at) {
+            assert_eq!((exactly(&wt), exactly(&r.repo)), (there, local), "{what}");
+            assert_ne!(r.thread().workspace, Workspace::Main, "{what}");
+            return;
         }
+        assert_eq!(r.thread().workspace, Workspace::Main, "{what}");
+        // Git writes a file without changes with the line endings of this computer.
+        let but_ignore = |mut files: BTreeMap<String, Vec<u8>>| {
+            files.remove(".gitignore");
+            files
+        };
+        let now = but_ignore(exactly(&r.repo).0);
+        assert_eq!(now, but_ignore(there.0), "{what}");
+        let on = if merges { "main" } else { "bunshn/retry" };
+        assert_eq!(git::current_branch(&r.repo).as_deref(), Some(on));
+        assert!(git::has_branch(&r.repo, "bunshn/retry"), "{what}");
+    }
+
+    /// A test for each case, as each takes long on Windows: so they run side by side.
+    macro_rules! ways_back_that_stop {
+        ($($name:ident: $merges:literal, $kill:literal, $at:literal;)*) => {$(
+            #[test]
+            fn $name() {
+                a_way_back_that_stops($merges, $kill, $at);
+            }
+        )*};
+    }
+
+    // A merge does not detach.
+    ways_back_that_stop! {
+        a_switch_back_fails_at_copied: false, false, "copied";
+        a_switch_back_fails_at_put_away: false, false, "put away";
+        a_switch_back_fails_at_detached: false, false, "detached";
+        a_switch_back_fails_at_landed: false, false, "landed";
+        a_switch_back_fails_at_rehomed: false, false, "rehomed";
+        a_switch_back_fails_at_restored: false, false, "restored";
+        a_switch_back_is_killed_at_copied: false, true, "copied";
+        a_switch_back_is_killed_at_put_away: false, true, "put away";
+        a_switch_back_is_killed_at_detached: false, true, "detached";
+        a_switch_back_is_killed_at_landed: false, true, "landed";
+        a_switch_back_is_killed_at_rehomed: false, true, "rehomed";
+        a_switch_back_is_killed_at_restored: false, true, "restored";
+        a_merge_back_fails_at_copied: true, false, "copied";
+        a_merge_back_fails_at_put_away: true, false, "put away";
+        a_merge_back_fails_at_landed: true, false, "landed";
+        a_merge_back_fails_at_rehomed: true, false, "rehomed";
+        a_merge_back_fails_at_restored: true, false, "restored";
+        a_merge_back_is_killed_at_copied: true, true, "copied";
+        a_merge_back_is_killed_at_put_away: true, true, "put away";
+        a_merge_back_is_killed_at_landed: true, true, "landed";
+        a_merge_back_is_killed_at_rehomed: true, true, "rehomed";
+        a_merge_back_is_killed_at_restored: true, true, "restored";
     }
 }

@@ -37,7 +37,7 @@ Logic goes in its Rust core with a test; Kotlin only draws and calls the platfor
   it decides the next version and shows up in the release notes ([RELEASING.md](docs/RELEASING.md)).
 - Keep each pull request to one concern, with a short description of what and why.
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
-  `cargo test --workspace` first; CI runs the same.
+  the tests of the crates you touched (`cargo test -p CRATE`) first; CI runs them all.
 - For UI changes, add a screenshot or a short recording.
 - Bunshn is maintained in spare time: expect a first response within about a week. A pull
   request may be declined if it does not fit the points above, even if it works.

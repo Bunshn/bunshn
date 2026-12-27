@@ -484,21 +484,29 @@ impl BunshnApp {
 
     /// Scroll the chat to a step picked in the Activity tab.
     fn reveal(&mut self, to: Target) {
-        // What the chat leaves out (a card shows it, or its turn is pared) is found at the row
+        let is_it = |row: &Row| match (row, to) {
+            (Row::User(a, _) | Row::Item(a) | Row::Step(a), Target::Item(ix)) => a.ix == ix,
+            (Row::Thinking(i), Target::Thinking(t)) => *i == t,
+            _ => false,
+        };
+        let its_line = |row: &Row| match row {
+            Row::Line(a, ..) => (self.tl_laid.lines.get(a.ix)).is_some_and(|l| l.iter().any(is_it)),
+            _ => false,
+        };
+        // What the chat leaves out (a card shows it, or its turn is folded) is found at the row
         // before it, which is in the same turn: its user message always shows.
-        let shown = |t| self.tl_rows.iter().any(|r| r.row == Row::Thinking(t));
-        let to = match to {
-            Target::Thinking(t) if !shown(t) => match self.tl.thinking.get(t) {
-                Some(t) => Target::Item(t.at.saturating_sub(1)),
+        let ix = match to {
+            Target::Item(ix) => ix,
+            Target::Thinking(t) => match self.tl.thinking.get(t) {
+                Some(t) => t.at.saturating_sub(1),
                 None => return,
             },
-            to => to,
         };
-        let row = self.tl_rows.iter().rposition(|r| match (r.row, to) {
-            (Row::User(a, _) | Row::Item(a) | Row::Work(a, ..), Target::Item(ix)) => a.ix <= ix,
-            (Row::Thinking(i), Target::Thinking(t)) => i == t,
-            _ => false,
-        });
+        let before = |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) if a.ix <= ix);
+        let rows = || self.tl_rows.iter().map(|r| &r.row);
+        let row = (rows().position(is_it))
+            .or_else(|| rows().position(its_line))
+            .or_else(|| rows().rposition(before));
         if let Some(item_ix) = row {
             self.tl_list.scroll_to(ListOffset {
                 item_ix,

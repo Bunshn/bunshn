@@ -16,6 +16,7 @@ use crate::BunshnApp;
 use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::place::{Left, Places, Strip};
+use crate::preview::Preview;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -451,6 +452,12 @@ impl BunshnApp {
     /// Make `tab` the front one of its strip, opening it if it is closed, and load what it needs.
     pub(crate) fn show_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
         self.offers.dots.retain(|(t, _)| *t != tab);
+        // The picture lives on behind another tab, and shortcuts need a focus that is drawn.
+        if tab != PanelTab::Preview
+            && matches!(&self.preview, Some(Preview::Image(view)) if view.read(cx).is_focused(window))
+        {
+            window.focus(&self.panel_focus, cx);
+        }
         self.settings.places.open(tab);
         match tab {
             PanelTab::Diff => {

@@ -1,7 +1,8 @@
 name: Install scripts
 # The lines that people paste to install Bunshn, against a web server on the runner, with stand-ins for
 # the programs and a throwaway key (scripts/install.test.mjs). It publishes nothing and needs no secret.
-# ci.yml calls it for Windows and Linux, macos.yml for macOS, which may not hold up a release.
+# ci.yml calls it for Windows and Linux. On macOS, which may not hold up a release, macos.yml runs the
+# same tests in a job it has anyway.
 on:
   push:
     branches: ['parity/install-*']

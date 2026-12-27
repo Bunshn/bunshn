@@ -174,6 +174,15 @@ impl BunshnApp {
         Some((sheet.now.clone(), sheet.page.kept().web))
     }
 
+    /// The pages of the open thread's scratchpad and their titles.
+    pub(crate) fn scratch_titles(&self) -> Vec<(i64, String)> {
+        let sheets = self.pad().map_or(&[][..], |p| &p.sheets);
+        sheets
+            .iter()
+            .map(|s| (s.id(), page_title(&s.now)))
+            .collect()
+    }
+
     /// The title of a page of the open thread's scratchpad, while it is there.
     pub(crate) fn scratch_title(&self, id: i64) -> Option<String> {
         let sheet = self.pad()?.sheets.iter().find(|s| s.id() == id)?;

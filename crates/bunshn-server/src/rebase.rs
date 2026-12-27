@@ -545,9 +545,12 @@ impl Place<'_> {
             self.keep_commit(&head)?;
         }
         if under_way(root, m)?.is_some() {
-            let out = self.git_rebase(&["--abort"])?;
-            if !out.ok {
-                bail!("git rebase --abort: {}", out.stderr.trim());
+            self.meanwhile();
+            let out = self.git_rebase(&["--abort"]);
+            // Git ends the rebase last: once it has, all of it is done, whatever git said.
+            let over = under_way(root, m)?.is_none();
+            if !over || commit_of(root, "HEAD").as_ref() != Some(&m.ours) {
+                bail!("git rebase --abort: {}", out?.stderr.trim());
             }
         }
         if git::current_branch(root).as_ref() != Some(&m.open.into) {
@@ -684,10 +687,11 @@ impl Place<'_> {
             self.meanwhile();
             // Git goes by size and time, and would refuse over a file that was only touched.
             let _ = git::run_git(root, &["update-index", "-q", "--refresh"], self.limit);
-            let out = git::run_git(root, &["reset", "-q", "--keep", to], self.limit)?;
+            let out = git::run_git(root, &["reset", "-q", "--keep", to], self.limit);
+            // Git moves the branch last: once there, all of it is done, whatever git said.
             match commit_of(root, "HEAD").as_deref() == Some(to) {
                 true => Ok(()),
-                false => bail!("git reset: {}", out.stderr.trim()),
+                false => bail!("git reset: {}", out?.stderr.trim()),
             }
         });
         if let Err(e) = moved {
@@ -1339,7 +1343,47 @@ mod tests {
         assert_eq!(left, kept_ref(&new));
     }
 
-    /// Git is killed at its time limit, or does not start: branch and files are as before.
+    /// Git is killed at its time limit, but had put the branch there: that is not called undone.
+    #[test]
+    fn a_branch_that_moved_before_the_time_limit_has_moved() {
+        let rig = Rig::new();
+        let (old, to) = (
+            rig.git(&["rev-parse", "HEAD"]),
+            rig.git(&["rev-parse", "main"]),
+        );
+        rig.write("open.txt", "open");
+        let mut place = rig.place();
+        place.limit = Duration::ZERO;
+        let (repo, there) = (rig.repo.clone(), to.clone());
+        place.meanwhile = Some(Box::new(move || {
+            git::ok(&repo, &["reset", "-q", "--keep", &there]).unwrap();
+        }));
+        assert_eq!(place.go_to(&to, false, || Ok(())).unwrap(), None);
+        assert_ne!(to, old);
+        assert_eq!(rig.git(&["rev-parse", "mine"]), to);
+        assert_eq!(rig.text("a.txt"), "main\n");
+        assert_eq!(rig.git(&["status", "--porcelain"]), "?? open.txt");
+    }
+
+    /// The same for a rebase that git had taken back.
+    #[test]
+    fn a_rebase_taken_back_before_the_time_limit_is_undone() {
+        let rig = Rig::new();
+        let old = rig.git(&["rev-parse", "HEAD"]);
+        rig.stop();
+        let mut place = rig.place();
+        let repo = rig.repo.clone();
+        place.limit = Duration::ZERO;
+        place.meanwhile = Some(Box::new(move || {
+            git::ok(&repo, &["rebase", "--abort"]).unwrap();
+        }));
+        place.abort_merge().unwrap();
+        assert_eq!(rig.git(&["rev-parse", "mine"]), old);
+        assert_eq!(rig.git(&["status", "--porcelain"]), "");
+        assert!(rig.open().is_none());
+    }
+
+    /// Git has no time left, and so does not start: branch and files are as before.
     #[test]
     fn a_rebase_that_takes_too_long_changes_nothing() {
         let repo = temp_dir("rebase-repo");

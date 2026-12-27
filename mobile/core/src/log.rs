@@ -2,16 +2,21 @@
 //! thread and each of its sub-threads have one. By the rules of the desktop's chat
 //! (`bunshn-desktop` `timeline.rs` and `subthread.rs`): keep the two the same.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use bunshn_client::find::{self, Term};
+use bunshn_client::turn::Did;
 use bunshn_client::words::{
-    UNFINISHED, describe, error_text, fmt_secs, is_report, looked_up, one_line, own_tool,
+    Described, UNFINISHED, describe, error_text, exit_code, is_report, looked_up, one_line,
+    own_tool,
 };
 use bunshn_protocol::{
-    Approval, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard, PlanEntry, PlanStatus,
-    Project, Role, STEERED, Thread, ThreadId, Timeline, TurnInfo, Usage, Workspace,
+    Approval, ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard,
+    PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId, Timeline, ToolCall, TurnId,
+    TurnInfo, Usage, Workspace,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::model::{DiagramKind, blocks, diagram};
 use crate::now_ms;
@@ -38,6 +43,59 @@ pub enum Row {
     /// A stretch of reasoning. The server does not store it: it is gone when the chat is loaded
     /// again.
     Thought(Thought),
+    /// The user's word on what the agent asked. The server does not store it either.
+    Answered(Answered),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answered {
+    /// The step it is about, if the harness said.
+    pub call_id: Option<String>,
+    /// What a permission is for.
+    pub words: Words,
+    /// The first of the agent's questions, "" for a permission.
+    pub question: String,
+    pub yes: bool,
+}
+
+/// What a step does, as [`describe`] has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Words {
+    /// The name of the icon for its kind, as the desktop has it.
+    pub icon: &'static str,
+    /// "Ran", and "Running" while it runs.
+    verbs: [&'static str; 2],
+    pub target: String,
+    /// Where it searched.
+    scope: Option<String>,
+    added: usize,
+    removed: usize,
+}
+
+impl From<Described> for Words {
+    fn from(d: Described) -> Self {
+        Self {
+            icon: d.icon,
+            verbs: [d.verb, d.verb_run],
+            target: d.target,
+            scope: d.scope,
+            added: d.added,
+            removed: d.removed,
+        }
+    }
+}
+
+impl Words {
+    pub fn did(&self) -> Did<'_> {
+        Did {
+            icon: self.icon,
+            verb: self.verbs[0],
+            target: &self.target,
+            scope: self.scope.as_deref(),
+            added: self.added,
+            removed: self.removed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,12 +107,9 @@ pub struct Thought {
 }
 
 impl Thought {
-    /// "Thinking\u{2026}", then "Thought for 12s".
-    pub fn heading(&self) -> String {
-        match self.ended.map(|end| (end - self.started).max(0) / 1000) {
-            None => "Thinking\u{2026}".to_owned(),
-            Some(secs) => format!("Thought for {}", fmt_secs(secs)),
-        }
+    /// How long it took, `None` while it goes on.
+    pub fn ms(&self) -> Option<i64> {
+        self.ended.map(|end| (end - self.started).max(0))
     }
 }
 
@@ -71,13 +126,11 @@ pub struct Step {
     /// Unix milliseconds; 0 if not known.
     pub started_at: i64,
     pub finished_at: Option<i64>,
-    /// "Ran", and "Running" while it runs.
-    verbs: [&'static str; 2],
-    pub target: String,
-    /// The name of the icon for its kind, as the desktop has it.
-    pub icon: &'static str,
+    pub words: Words,
     /// `None` while running.
     pub ok: Option<bool>,
+    /// What a command that failed ended with.
+    pub exit: Option<i32>,
     /// A sub-thread's card or the plan shows what it does.
     pub on_card: bool,
     /// Where it leads, once it has ended well.
@@ -102,10 +155,9 @@ impl Step {
             output: String::new(),
             started_at,
             finished_at: None,
-            verbs: [d.verb, d.verb_run],
-            target: d.target,
-            icon: d.icon,
+            words: d.into(),
             ok: None,
+            exit: None,
             on_card: match own_tool(name) {
                 // About to be a card.
                 Some("spawn_thread") => true,
@@ -121,14 +173,15 @@ impl Step {
         let agent = |_: &str| String::new();
         let looked = looked_up(&self.name, &self.input, Some(output), &look, &agent);
         if let Some(looked) = looked.filter(|_| ok) {
-            self.target = looked.target;
+            self.words.target = looked.target;
             if looked.other.is_some() {
-                self.target += " (other thread)";
+                self.words.target += " (other thread)";
             }
         }
         let lead = Lead::new(&self.name, &self.input, output, at.root());
         self.lead = lead.filter(|_| ok).map(Box::new);
         self.ok = Some(ok);
+        self.exit = (!ok).then(|| exit_code(output)).flatten();
         self.output = output.to_owned();
         self.finished_at = Some(finished_at);
         // Starting a sub-thread returns its id.
@@ -137,11 +190,39 @@ impl Step {
     }
 
     pub fn verb(&self) -> &'static str {
-        self.verbs[usize::from(self.ok.is_none())]
+        self.words.verbs[usize::from(self.ok.is_none())]
     }
 
     fn words(&self) -> String {
-        format!("{} {}", self.verb(), self.target)
+        format!("{} {}", self.verb(), self.words.target)
+    }
+
+    /// How long it took, if that is known.
+    pub fn ms(&self) -> Option<i64> {
+        let began = Some(self.started_at).filter(|at| *at > 0)?;
+        self.finished_at.map(|end| (end - began).max(0))
+    }
+}
+
+/// What the line of a step takes from its changes and its output.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Numbers {
+    added: usize,
+    removed: usize,
+    exit: Option<i32>,
+}
+
+impl Numbers {
+    /// `None` if it has none.
+    pub fn of(c: &ToolCall) -> Option<Self> {
+        let d = describe(&c.name, &c.input_summary, &c.input_json, "", &str::to_owned);
+        let output = c.output_excerpt.as_deref().filter(|_| c.ok == Some(false));
+        let its = Self {
+            added: d.added,
+            removed: d.removed,
+            exit: output.and_then(exit_code),
+        };
+        (its != Self::default()).then_some(its)
     }
 }
 
@@ -214,12 +295,19 @@ pub struct Log {
     pub live: Option<(String, String)>,
     /// What the agent waits for, the newest last.
     pub asks: Vec<Approval>,
+    /// What was answered here, until the computer says so too.
+    answered: Vec<Approval>,
+    /// What the user opened (`true`) and folded, by its key on the screen.
+    /// A turn is forgotten when it ends: it folds then.
+    pub folds: HashMap<String, bool>,
     /// The cards about notes that `rows` name.
     pub memos: Vec<NoteCard>,
     /// The tasks the agent tracks.
     plan: Vec<PlanEntry>,
     /// Why the last turn did not end well.
     pub failed: Option<String>,
+    /// Why each turn that was seen to fail did: the server keeps only that it did.
+    errors: HashMap<TurnId, String>,
     /// The last reply of the latest turn.
     reply: String,
     /// When the user last wrote, Unix milliseconds; 0 if that is not known.
@@ -253,6 +341,7 @@ impl Log {
         let reply = turn.find(|m| m.role == Role::Assistant);
         let kids: Vec<_> = at.kids().into_iter().map(|k| (k.created_at, k)).collect();
         let (times, rows) = rows(&t, &kids, at).into_iter().unzip();
+        let folds = crate::turns::reloaded(self);
         *self = Log {
             rows,
             times,
@@ -264,6 +353,8 @@ impl Log {
             plan: t.plan.unwrap_or_default(),
             users_before: users_before as usize,
             failed: self.failed.take(),
+            errors: std::mem::take(&mut self.errors),
+            folds,
             turns: std::mem::take(&mut self.turns),
             current: true,
             ..Default::default()
@@ -348,6 +439,11 @@ impl Log {
     /// What a page does not say of the turns: how the last one ended, which were rewound, and what
     /// each changed.
     pub fn turns(&mut self, turns: &[TurnInfo]) {
+        for (i, (old, new)) in self.turns.iter().zip(turns).enumerate() {
+            if old.finished_at.is_none() && new.finished_at.is_some() {
+                self.folds.remove(&turn_key(i + 1));
+            }
+        }
         self.turns = turns.to_vec();
         if self.turns.last().is_none_or(|t| t.ok != Some(false)) {
             self.failed = None;
@@ -366,6 +462,19 @@ impl Log {
                 | Event::TurnCompleted { .. }
         ) {
             self.end_thought();
+        }
+        if let Event::ApprovalResolved {
+            approval_id,
+            decision,
+            ..
+        } = &e
+        {
+            let its = |a: &&Approval| a.approval_id == *approval_id;
+            if let Some(a) = self.asks.iter().chain(&self.answered).find(its) {
+                let row = answered(a, *decision != ApprovalDecision::Deny, at);
+                self.rows.push(Row::Answered(row));
+            }
+            self.answered.retain(|a| a.approval_id != *approval_id);
         }
         note_ask(&mut self.asks, &e);
         match e {
@@ -429,23 +538,72 @@ impl Log {
                 self.failed = None;
                 self.reply.clear();
             }
-            Event::TurnCompleted { ok, error, .. } => {
+            Event::TurnCompleted {
+                turn_id, ok, error, ..
+            } => {
                 self.live = None;
+                let its = |t: &TurnInfo| t.turn_id == turn_id && t.finished_at.is_none();
+                if let Some(i) = self.turns.iter().rposition(its) {
+                    // Until the computer says more of it.
+                    (self.turns[i].ok, self.turns[i].finished_at) = (Some(ok), Some(now_ms()));
+                    self.folds.remove(&turn_key(i + 1));
+                }
                 self.failed = (!ok).then(|| error.unwrap_or_else(|| UNFINISHED.to_owned()));
+                if let Some(e) = &self.failed {
+                    self.errors.insert(turn_id, e.clone());
+                }
             }
             _ => {}
         }
     }
 
-    /// For each of `rows`, whether its turn was rewound: what it did to the files is undone.
-    pub fn undone(&self) -> Vec<bool> {
-        let mut turn = self.users_before;
-        let one = |r: &Row| {
-            turn += usize::from(matches!(r, Row::User(_)));
-            let its = turn.checked_sub(1).and_then(|n| self.turns.get(n));
-            its.is_some_and(|t| t.reverted)
-        };
-        self.rows.iter().map(one).collect()
+    /// The steps have no changes and output of their own: these are their numbers, by call.
+    pub fn number(&mut self, all: &HashMap<String, Numbers>) {
+        for row in &mut self.rows {
+            if let Row::Step(s) = row
+                && let Some(n) = all.get(&s.call_id)
+            {
+                (s.words.added, s.words.removed, s.exit) = (n.added, n.removed, n.exit);
+            }
+        }
+    }
+
+    /// The user answers `id`: it is not asked for here any more.
+    pub fn take_ask(&mut self, id: &ApprovalId) -> Option<Approval> {
+        let at = self.asks.iter().position(|a| a.approval_id == *id)?;
+        let a = self.asks.remove(at);
+        self.answered.push(a.clone());
+        Some(a)
+    }
+
+    /// The turns that `rows` are of, the last one also if it has no rows yet.
+    pub fn stretches(&self) -> Vec<Stretch> {
+        let begins = |(i, r): (usize, &Row)| matches!(r, Row::User(_)).then_some(i);
+        let mut starts: Vec<usize> = self.rows.iter().enumerate().filter_map(begins).collect();
+        let mut n = self.users_before + 1;
+        // Of the turn that the page cuts, or of none.
+        if starts.first() != Some(&0) {
+            starts.insert(0, 0);
+            n -= 1;
+        }
+        let ends = starts.iter().skip(1).copied().chain([self.rows.len()]);
+        let all = starts.iter().zip(ends).enumerate();
+        all.map(|(i, (start, end))| Stretch {
+            n: n + i,
+            rows: *start..end,
+        })
+        .collect()
+    }
+
+    /// The `n`-th turn, from 1.
+    pub fn turn(&self, n: usize) -> Option<&TurnInfo> {
+        self.turns.get(n.checked_sub(1)?)
+    }
+
+    /// Why a turn that is over did not end well.
+    pub fn error_of(&self, t: &TurnInfo) -> Option<&str> {
+        let known = self.errors.get(&t.turn_id).map(String::as_str);
+        (t.ok == Some(false)).then(|| known.unwrap_or(UNFINISHED))
     }
 
     /// More of the agent's reasoning.
@@ -648,6 +806,38 @@ fn split_question(reply: &str) -> (String, String) {
     (lines.join(" "), question)
 }
 
+/// The key of the `n`-th turn, on the screen and in [`Log::folds`].
+pub fn turn_key(n: usize) -> String {
+    format!("turn {n}")
+}
+
+/// The rows of one turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stretch {
+    /// Counted from the thread's first, which is 1; 0 for what came before it.
+    pub n: usize,
+    pub rows: Range<usize>,
+}
+
+/// The row of what the user said to `a`.
+fn answered(a: &Approval, yes: bool, at: &Place) -> Answered {
+    let label = |id: &str| at.label(id);
+    let question = a.questions.first();
+    Answered {
+        call_id: a.call_id.clone(),
+        words: describe(
+            &a.tool_name,
+            &a.input_summary,
+            &a.input_json,
+            at.root(),
+            &label,
+        )
+        .into(),
+        question: question.map_or(String::new(), |q| one_line(&q.question)),
+        yes,
+    }
+}
+
 pub fn step(row: &Row) -> Option<&Step> {
     match row {
         Row::Step(s) => Some(s),
@@ -819,6 +1009,15 @@ pub mod tests {
             self.with(|log, at| events.into_iter().for_each(|e| log.apply(e, at)))
         }
 
+        /// For each of its rows, whether its turn was rewound.
+        fn undone(&self) -> Vec<bool> {
+            let of = |s: Stretch| {
+                let undone = self.log.turn(s.n).is_some_and(|t| t.reverted);
+                s.rows.map(move |_| undone)
+            };
+            self.log.stretches().into_iter().flat_map(of).collect()
+        }
+
         /// Its rows, one word or sentence for each.
         fn shows(&self) -> Vec<String> {
             let words = |r: &Row| match r {
@@ -830,6 +1029,7 @@ pub mod tests {
                 Row::Step(s) => s.words(),
                 Row::Kid(id) => format!("[{}]", id.0),
                 Row::Thought(t) => format!("thought: {}", t.text),
+                Row::Answered(a) => format!("{}: {}", a.yes, a.words.target),
             };
             self.log.rows.iter().map(words).collect()
         }
@@ -854,7 +1054,7 @@ pub mod tests {
         chat.with(|log, at| log.load(page, false, 0, at));
         chat.log.rows.retain(|r| !matches!(r, Row::Kid(_)));
         chat.log.turns(&[false, true].map(|r| turn(Some(true), r)));
-        assert_eq!(chat.log.undone(), [false, false, true]);
+        assert_eq!(chat.undone(), [false, false, true]);
         assert_eq!(chat.log.last_said(), Some("two"));
         chat.hear(vec![Event::MessageAppended {
             thread_id: tid("t"),
@@ -862,7 +1062,7 @@ pub mod tests {
             text: "now".into(),
             message_id: Some(STEERED.into()),
         }]);
-        assert_eq!(chat.log.undone().last(), Some(&true));
+        assert_eq!(chat.undone().last(), Some(&true));
         assert_eq!(chat.log.last_said(), Some("two"));
     }
 
@@ -980,7 +1180,7 @@ pub mod tests {
         chat.log.turns(&turns[..3]);
         chat.with(|log, at| log.load(newest, true, 2, at));
         let undone = |chat: &Chat| {
-            let rows = chat.shows().into_iter().zip(chat.log.undone());
+            let rows = chat.shows().into_iter().zip(chat.undone());
             let its: Vec<_> = rows.filter(|(_, u)| *u).map(|(row, _)| row).collect();
             its.join(", ")
         };
@@ -1165,7 +1365,7 @@ pub mod tests {
         }]);
         assert!(chat.log.live.is_none());
         chat.hear(vec![start("c", "Bash", ""), finish("c", false, "")]);
-        assert_eq!(chat.shows()[4..], ["Hello", "Ran c"]);
+        assert_eq!(chat.shows()[4..], ["true: f.txt", "Hello", "Ran c"]);
     }
 
     #[test]

@@ -4089,6 +4089,14 @@ impl Store {
         serde_json::from_str(&json?).ok()
     }
 
+    /// Whether `session_id` is a thread's own conversation, also one it left for another harness
+    /// (`handoff::Old`) and finds again when it goes back.
+    pub fn is_session(&self, session_id: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM threads
+                                 WHERE session_id = ?1 OR instr(handoff, ?1) > 0)";
+        Ok(self.db.query_row(sql, [session_id], |r| r.get(0))?)
+    }
+
     /// The thread's session is `session_id`, open in the folder `dir`.
     pub fn set_session_id(
         &mut self,

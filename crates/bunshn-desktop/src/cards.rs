@@ -4,8 +4,7 @@
 use bunshn_client::unsent;
 use bunshn_client::words::{
     Described, LookedUp, Permit, Quoted, Text, TextKind, bunshn_call, describe, ended_verb,
-    fmt_secs, looked_up, own_tool, permit, run_summary, scratch_page, shorten, shown_place,
-    step_run, visible,
+    looked_up, own_tool, permit, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
@@ -27,11 +26,10 @@ use std::{ops::Range, rc::Rc};
 
 use crate::BunshnApp;
 use crate::runs::{run_label, run_mark, run_time};
-use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
-use crate::timeline::{ApprovalItem, Item, Run, TimelineState, ToolItem, now_ms};
+use crate::timeline::{ApprovalItem, Item, TimelineState, ToolItem};
 use crate::windows::KeepWindow as _;
 
 /// A request that waits, in parts: the chat puts a border around them, the strip its own frame.
@@ -78,21 +76,6 @@ pub fn fmt_ms(ms: i64) -> String {
     }
 }
 
-/// `Process exited with code 101`, `Exit code 1`.
-fn exit_code(output: &str) -> Option<i32> {
-    let l = output.to_ascii_lowercase();
-    for key in ["exit code ", "exited with code ", "exit status "] {
-        if let Some(p) = l.find(key) {
-            let tail = &l[p + key.len()..];
-            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(n) = digits.parse() {
-                return Some(n);
-            }
-        }
-    }
-    None
-}
-
 impl BunshnApp {
     /// The folder the open thread's agent works in: its own, else the project's.
     pub(crate) fn thread_root(&self) -> String {
@@ -110,64 +93,6 @@ impl BunshnApp {
                 .map(|p| p.path.clone())
                 .unwrap_or_default(),
         }
-    }
-
-    /// A "Thinking… Ns" row (`i` in `tl.thinking`) that opens to the streamed reasoning.
-    /// No animation: the elapsed time moves with the one-second working tick.
-    pub(crate) fn render_thinking(
-        &self,
-        i: usize,
-        t: &crate::timeline::Thinking,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let secs = fmt_secs((t.ended.unwrap_or_else(now_ms) - t.started).max(0) / 1000);
-        let title = match t.ended {
-            None => format!("Thinking… {secs}"),
-            Some(_) => format!("Thought for {secs}"),
-        };
-        let open = t.open;
-        let header = div()
-            .id(("thinking", i))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .cursor_pointer()
-            .text_size(px(theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some(t) = app.tl.thinking.get_mut(i) {
-                    t.open = !open;
-                }
-                cx.notify();
-            }))
-            .child(glyph(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                theme::glyph::MD,
-                pal.muted_fg,
-            ))
-            .child(div().font_weight(FontWeight::MEDIUM).child(title));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(header)
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .pl(px(20.))
-                        .text_size(px(theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .whitespace_normal()
-                        .child(t.text.clone()),
-                )
-            })
-            .into_any_element()
     }
 
     /// The places that the steps at `range` of the chat lead to, with their names: the pages they
@@ -319,124 +244,8 @@ impl BunshnApp {
             .is_some_and(|t| crate::activity::writes(&t.name))
     }
 
-    /// The run of tool calls at `range` of the item list: a line that opens to its steps, or
-    /// only the failed ones.
-    pub(crate) fn render_work_group(
-        &self,
-        range: Range<usize>,
-        run: Run,
-        root: &str,
-        working: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let kids = self.kid_cards();
-        let turn = self.tl.turn_start(range.start);
-        let detail = self.settings.chat_detail;
-        let tools: Vec<(usize, &ToolItem)> = self.tl.steps(range.clone(), turn, &kids).collect();
-        // A step that a stopped turn left open is not running.
-        let working = working && turn == self.tl.turn_start(self.tl.items.len());
-        // The first call of the run, listed or not, so the key stays as steps come and go.
-        let key = match self.tl.items.get(range.start) {
-            Some(Item::Tool(t)) => t.call_id.clone(),
-            _ => String::new(),
-        };
-        let only = run == Run::Only;
-        let open = only || self.tl.group_open.get(&key).copied().unwrap_or(false);
-        let toggle = key.clone();
-        let header = div()
-            .id(("group", range.start))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .cursor_pointer()
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.tl.group_open.insert(toggle.clone(), !open);
-                cx.notify();
-            }))
-            .child(glyph(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                theme::glyph::MD,
-                pal.muted_fg,
-            ));
-        let header = {
-            // A step is counted once it finished; a run with none yet counts what it has.
-            let done = tools.iter().any(|(_, t)| t.ok.is_some());
-            let words: Vec<_> = tools
-                .iter()
-                .filter(|(_, t)| !done || t.ok.is_some())
-                .map(|(_, t)| self.step_words(t, root))
-                .collect();
-            let steps: Vec<_> = words.iter().map(|d| (d.icon, d.target.as_str())).collect();
-            header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(run_summary(&steps)),
-            )
-        };
-        // Folded, a run still names what failed.
-        let failed: Vec<_> = tools
-            .iter()
-            .filter(|(_, t)| !open && t.ok == Some(false))
-            .map(|(ix, t)| self.render_tool(*ix, t, root, working, &pal, cx))
-            .collect();
-        // A long run scrolls in itself, except in full detail.
-        let steps = open.then(|| {
-            let rows = tools
-                .iter()
-                .map(|(ix, t)| self.render_tool(*ix, t, root, working, &pal, cx));
-            if detail == ChatDetail::ShowAll {
-                return div().children(rows).into_any_element();
-            }
-            let scroll = self.tl.run_scroll.borrow_mut();
-            let scroll = { scroll }.entry(key.clone()).or_default().clone();
-            let id = |part: &str| SharedString::from(format!("run-{part}-{key}"));
-            let body = div()
-                .id(id("steps"))
-                .max_h(px(288.))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .children(rows);
-            div()
-                .relative()
-                .child(body)
-                .child(ScrollableMask::new(Axis::Vertical, &scroll).id(id("wheel")))
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::vertical(&scroll)
-                            .id(id("bar"))
-                            .viewport_from_layout(),
-                    ),
-                )
-                .into_any_element()
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(8.))
-            .py(px(6.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(pal.border)
-            .bg(pal.card)
-            .when(!only, |d| d.child(header))
-            .children(failed)
-            .children(steps)
-            .into_any_element()
-    }
-
     /// What a step looked up in threads.
-    fn step_look(&self, t: &ToolItem) -> Option<LookedUp> {
+    pub(crate) fn step_look(&self, t: &ToolItem) -> Option<LookedUp> {
         let agent = |id: &str| {
             let of = self.threads.iter().find(|t| t.id.0 == id);
             of.map_or("Agent", |t| t.provider.agent()).to_owned()
@@ -452,7 +261,13 @@ impl BunshnApp {
     }
 
     /// What another thread wrote, as the agent got it: set off from this one's own words.
-    fn render_quoted(&self, ix: usize, q: Quoted, pal: &Palette, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_quoted(
+        &self,
+        ix: usize,
+        q: Quoted,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let id = bunshn_protocol::ThreadId(q.thread);
         let agent = self
             .selected_thread()
@@ -546,159 +361,6 @@ impl BunshnApp {
             d.target = look.target;
         }
         d
-    }
-
-    fn render_tool(
-        &self,
-        ix: usize,
-        t: &ToolItem,
-        root: &str,
-        working: bool,
-        pal: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let d = self.step_words(t, root);
-        let look = self.step_look(t);
-        let failed = t.ok == Some(false);
-        let dur = t
-            .finished_at
-            .or((t.ok.is_none() && working).then(now_ms))
-            .map(|e| e - t.started_at)
-            .filter(|ms| *ms >= 1000)
-            .map(fmt_ms);
-        let code = failed
-            .then(|| t.output.as_deref().and_then(exit_code))
-            .flatten();
-        let changes = matches!(d.icon, "file-pen" | "terminal");
-        let kind = match d.icon {
-            "file-pen" => pal.success_fg,
-            "terminal" => pal.primary,
-            _ => pal.muted_fg,
-        };
-        // No result and no turn running (interrupted, server restarted): stopped, not spinning.
-        let lead = if t.ok.is_none() && working {
-            spinner(pal, 13.)
-        } else {
-            glyph(
-                if failed { "circle-x" } else { d.icon },
-                theme::glyph::MD,
-                if failed { pal.error_fg } else { kind },
-            )
-            .into_any_element()
-        };
-        let verb = if t.ok.is_none() {
-            d.verb_run
-        } else if failed && d.icon == "terminal" {
-            "Failed"
-        } else {
-            ended_verb(d.verb, !failed)
-        };
-        let row = div()
-            .id(("tool", ix))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .px(px(4.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(pal.accent.opacity(0.4)))
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some(Item::Tool(t)) = app.tl.items.get_mut(ix) {
-                    t.expanded = !t.expanded;
-                }
-                cx.notify();
-            }))
-            .child(lead)
-            .child(
-                div()
-                    .flex_none()
-                    .when(failed, |d| d.text_color(pal.error_fg))
-                    .child(verb),
-            )
-            .child(
-                match look {
-                    Some(_) => div().child(d.target.clone()),
-                    None => mono(d.target.clone(), 12.),
-                }
-                .min_w_0()
-                .truncate()
-                .text_color(if changes {
-                    pal.foreground
-                } else {
-                    pal.muted_fg
-                }),
-            )
-            .when_some(d.scope.clone(), |r, s| {
-                r.child(div().flex_none().child("in"))
-                    .child(mono(s, 12.).min_w_0().truncate().text_color(pal.foreground))
-            })
-            .when_some(look.as_ref(), |r, look| {
-                let found = Some(&look.found).filter(|f| !f.is_empty());
-                let found = found.map(|f| div().flex_none().ml(px(6.)).child(f.clone()));
-                r.children(found).when(look.other.is_some(), |r| {
-                    r.child(
-                        div()
-                            .flex_none()
-                            .px(px(7.))
-                            .rounded_full()
-                            .bg(pal.warning_fg.opacity(0.16))
-                            .text_color(pal.warning_fg)
-                            .text_size(px(crate::theme::text::XS))
-                            .child("other thread"),
-                    )
-                })
-            })
-            .when(d.added + d.removed > 0, |r| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .gap(px(4.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .text_color(pal.success_fg)
-                                .child(format!("+{}", d.added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(pal.error_fg)
-                                .child(format!("\u{2212}{}", d.removed)),
-                        ),
-                )
-            })
-            .when_some(code, |r, c| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .px(px(6.))
-                        .rounded(px(4.))
-                        .bg(pal.error_fg.opacity(0.16))
-                        .text_color(pal.error_fg)
-                        .text_size(px(crate::theme::text::XS))
-                        .child(format!("exit {c}")),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(dur, |r, s| r.child(div().flex_none().child(s)));
-        if !t.expanded {
-            return row.into_any_element();
-        }
-        if let Some(quoted) = look.and_then(|l| l.other) {
-            let quoted = self.render_quoted(ix, quoted, pal, cx);
-            let card = div().flex().flex_col().gap(px(4.));
-            return card.child(row).child(quoted).into_any_element();
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(row)
-            .child(self.step_body(t, pal))
-            .into_any_element()
     }
 
     /// All that went into a step of the open chat and came back.
@@ -1667,12 +1329,10 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
-    fn formats_durations_and_exit_codes() {
+    fn formats_durations() {
         assert_eq!(fmt_ms(4200), "4.2s");
         assert_eq!(fmt_ms(38_400), "38s");
         assert_eq!(fmt_ms(125_000), "2m 5s");
-        assert_eq!(exit_code("Process exited with code 101"), Some(101));
-        assert_eq!(exit_code("ok"), None);
     }
 
     #[core::prelude::v1::test]

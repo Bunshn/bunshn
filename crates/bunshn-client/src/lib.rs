@@ -15,6 +15,7 @@ pub mod notes;
 pub mod review;
 pub mod scratch;
 pub mod server_update;
+pub mod turn;
 pub mod unsent;
 pub mod words;
 pub mod workers;

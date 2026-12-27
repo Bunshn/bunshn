@@ -37,6 +37,9 @@ const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
+const AGENTS_DELETED: &str = "Sub-agents with more access than the permission mode allows were \
+    ended, and their conversations deleted.";
+
 /// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
 pub fn resolve(bin: Option<OsString>) -> OsString {
     bin.unwrap_or_else(|| resolve_program("BUNSHN_CODEX_BIN", "codex"))
@@ -64,15 +67,18 @@ fn policy(m: PermissionMode) -> Policy {
     }
 }
 
-/// The thread's policy. Without `edit` and `shell` (`Thread.tools`) nothing leaves a sandbox that
-/// only reads, whatever the mode.
-fn policy_of(t: &Thread) -> Policy {
-    let limited = !crate::limits::permits(t.tools.as_deref(), "edit");
-    policy(if limited {
-        PermissionMode::Plan
-    } else {
+/// The mode whose policy the thread has. Without `edit` and `shell` (`Thread.tools`) nothing
+/// leaves a sandbox that only reads, whatever its own mode.
+fn mode_of(t: &Thread) -> PermissionMode {
+    if crate::limits::permits(t.tools.as_deref(), "edit") {
         t.permission_mode
-    })
+    } else {
+        PermissionMode::Plan
+    }
+}
+
+fn policy_of(t: &Thread) -> Policy {
+    policy(mode_of(t))
 }
 
 /// The permission mode that `thread/settings/updated` tells of, if it is one of Bunshn's.
@@ -109,8 +115,26 @@ struct Tool {
     input: Value,
 }
 
+/// An agent that a Codex thread started, at any depth: a Codex thread of its own.
+struct Agent {
+    /// The Bunshn thread above it.
+    thread: ThreadId,
+    /// `PermissionMode::rank` of the widest mode it can have: it keeps the one it was started in.
+    rank: u8,
+    /// The turn that used it was given up: nobody is asked for it.
+    quiet: bool,
+    /// The process it runs in, and ends with.
+    generation: u64,
+    /// Archived, and not named since: it is not at work.
+    archived: bool,
+}
+
 #[derive(Default)]
 struct Run {
+    /// `PermissionMode::rank` of what the current or last turn runs with.
+    rank: u8,
+    /// Held while its agents are ended, so that one is not ended twice.
+    ending: Arc<tokio::sync::Mutex<()>>,
     /// The permission mode Codex runs the thread in; `None` until a turn says so, and for one
     /// with limits, whose policy is not that of its mode.
     mode: Option<PermissionMode>,
@@ -126,6 +150,9 @@ struct Run {
     /// The assistant message being streamed: `(item id, text so far)`.
     msg: Option<(String, String)>,
     tools: HashMap<String, Tool>,
+    /// File changes of the agents below it, for the card that asks about one. They have no card
+    /// of their own. By Codex thread and item: two agents can have the same item id.
+    below: HashMap<(String, String), Tool>,
     /// Open approvals and the JSON-RPC id of the request to answer.
     pending: HashMap<ApprovalId, Value>,
     /// The `pending` entries that are `requestUserInput` questions, with their question ids.
@@ -140,8 +167,9 @@ struct Run {
     limited: bool,
     /// The turn compacts the conversation; Codex names it only in `turn/started`.
     compacting: bool,
-    /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
-    abandoned: HashSet<String>,
+    /// Codex turns that ignored their interrupt and were given up, with their `rank`; their late
+    /// events are dropped.
+    abandoned: HashMap<String, u8>,
     /// Turns given up before Codex named them.
     unnamed: HashSet<TurnId>,
     /// Commands that went on when their turn ended, such as a development server.
@@ -174,6 +202,13 @@ struct Inner {
     runs: Mutex<HashMap<ThreadId, Run>>,
     /// Codex thread id -> Bunshn thread.
     by_codex: Mutex<HashMap<String, ThreadId>>,
+    /// Codex thread id -> agent. Only what it asks is for the user; its text and its turns are not
+    /// the thread's. It stays here until Bunshn has ended it, Codex has deleted it or the process
+    /// ends: it goes on when the turn or the thread above it is closed.
+    agents: Mutex<HashMap<String, Agent>>,
+    /// Every Codex thread that is a Bunshn thread's own. An agent that writes to the thread above
+    /// it names that one too, and it must never be ended as an agent.
+    own: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
 }
 
@@ -189,6 +224,8 @@ impl CodexAdapter {
             next_generation: 1.into(),
             runs: Mutex::default(),
             by_codex: Mutex::default(),
+            agents: Mutex::default(),
+            own: Mutex::default(),
             approvals: Mutex::default(),
         }))
     }
@@ -422,6 +459,7 @@ impl CodexAdapter {
 
     fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str) {
         lock(&proc.loaded).insert(id.to_owned());
+        lock(&self.0.own).insert(id.to_owned());
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, id, &ctx.cwd) {
             eprintln!("codex: failed to store thread id: {e}");
         }
@@ -435,6 +473,8 @@ impl CodexAdapter {
             if lock(&self.0.store).goal_armed(&thread_id) {
                 self.disarm(&proc, &ctx).await?;
             }
+            self.end_wider(&proc.rpc, &thread_id, mode_of(&ctx.thread))
+                .await?;
             let id = self.open_thread(&proc, &ctx).await?;
             anyhow::Ok((proc, id))
         };
@@ -492,8 +532,10 @@ impl CodexAdapter {
         }
         let (approval, reviewer, _, sandbox) = policy_of(&ctx.thread);
         let mode = ctx.thread.permission_mode;
+        let rank = mode_of(&ctx.thread).rank();
         self.run(&thread_id, |r| {
             r.mode = ctx.thread.tools.is_none().then_some(mode);
+            r.rank = rank;
         });
         let input = self.input(&ctx, &text).await;
         let mut p = json!({
@@ -523,7 +565,7 @@ impl CodexAdapter {
                 let late = self.run(&thread_id, |r| {
                     if r.unnamed.remove(&turn_id) {
                         // Drop what it still sends.
-                        r.abandoned.extend(id.clone());
+                        r.abandoned.extend(id.clone().map(|id| (id, rank)));
                     }
                     // Given up, or over already: a quick turn may end before this runs.
                     if r.turn.as_ref() != Some(&turn_id) {
@@ -848,6 +890,21 @@ impl CodexAdapter {
                 });
             }
         }
+        r.below.clear();
+        // Codex waits for these: an agent below can ask while the turn above it ends.
+        let open: Vec<(Value, Value)> = r
+            .pending
+            .iter()
+            .map(|(a, id)| {
+                let no = if r.questions.contains_key(a) {
+                    json!({"answers": {}})
+                } else {
+                    json!({"decision": "decline"})
+                };
+                (id.clone(), no)
+            })
+            .collect();
+        let generation = r.generation;
         events.extend(self.deny_all_pending(r, thread_id));
         let (ok, error) = match status {
             "completed" => (true, None),
@@ -888,6 +945,17 @@ impl CodexAdapter {
             status = ThreadStatus::NeedsYou;
         }
         drop(runs);
+        if !open.is_empty() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let proc = this.0.proc.lock().await.clone();
+                if let Some(p) = proc.filter(|p| p.generation == generation) {
+                    for (id, no) in open {
+                        p.rpc.respond(&id, no);
+                    }
+                }
+            });
+        }
         if goal {
             self.end_goal(thread_id, false);
         }
@@ -897,6 +965,7 @@ impl CodexAdapter {
     /// The app-server exited: every turn it was running fails, and the next turn starts a
     /// new process (which resumes the Codex threads).
     fn on_exit(&self, generation: u64, rpc_tail: String) {
+        lock(&self.0.agents).retain(|_, a| a.generation != generation);
         let threads: Vec<ThreadId> = lock(&self.0.runs)
             .iter()
             .filter(|(_, r)| r.generation == generation && r.turn.is_some())
@@ -918,46 +987,264 @@ impl CodexAdapter {
         lock(&self.0.by_codex).get(codex).cloned()
     }
 
-    /// The message belongs to a turn given up after an ignored interrupt.
-    fn is_abandoned(&self, thread_id: &ThreadId, params: &Value) -> bool {
-        let turn = params["turnId"].as_str().or(params["turn"]["id"].as_str());
-        turn.is_some_and(|t| {
-            lock(&self.0.runs)
-                .get(thread_id)
-                .is_some_and(|r| r.abandoned.contains(t))
-        })
+    /// Of the agent that `params` is about: the thread above it, its `rank` and `quiet`.
+    fn above(&self, params: &Value) -> Option<(ThreadId, u8, bool)> {
+        let codex = params["threadId"].as_str()?;
+        let agents = lock(&self.0.agents);
+        let a = agents.get(codex)?;
+        Some((a.thread.clone(), a.rank, a.quiet))
     }
 
-    /// The interrupt of `turn_id` went unanswered: end that turn as interrupted, decline its
-    /// open approvals and ignore what it still sends. The shared process keeps running.
+    /// Remember the agents that `item` names as below the thread, used by what has `rank`. One
+    /// that is known stays below its thread: the model chooses whom it names.
+    fn adopt(&self, thread_id: &ThreadId, item: &Value, rank: u8, quiet: bool) {
+        let generation = self.run(thread_id, |r| r.generation);
+        let many = item["receiverThreadIds"].as_array().into_iter().flatten();
+        let ids = many.chain([&item["agentThreadId"]]);
+        let mut widened = false;
+        let own = lock(&self.0.own);
+        let mut agents = lock(&self.0.agents);
+        for id in ids
+            .filter_map(Value::as_str)
+            .filter(|id| !own.contains(*id))
+        {
+            let a = agents.entry(id.to_owned()).or_insert_with(|| {
+                widened = true;
+                Agent {
+                    thread: thread_id.clone(),
+                    rank,
+                    quiet,
+                    generation,
+                    archived: false,
+                }
+            });
+            if a.thread == *thread_id {
+                widened |= rank > a.rank;
+                a.rank = a.rank.max(rank);
+                a.quiet &= quiet;
+                a.archived = false;
+            }
+        }
+        drop((agents, own));
+        // A turn goes on in its mode after the user picked a narrower one.
+        if widened && rank > self.mode_now(thread_id).rank() {
+            self.end_soon(thread_id);
+        }
+    }
+
+    /// The mode the thread is to have now; the narrowest when that is not known.
+    fn mode_now(&self, thread_id: &ThreadId) -> PermissionMode {
+        let ctx = lock(&self.0.store).ctx(thread_id);
+        ctx.map_or(PermissionMode::Plan, |c| mode_of(&c.thread))
+    }
+
+    /// End the thread's agents that may do more than `mode` lets it.
+    async fn end_wider(
+        &self,
+        rpc: &Arc<AcpProcess>,
+        thread_id: &ThreadId,
+        mode: PermissionMode,
+    ) -> anyhow::Result<()> {
+        let ending = self.run(thread_id, |r| r.ending.clone());
+        let _one = ending.lock().await;
+        let mut wider: Vec<String> = lock(&self.0.agents)
+            .iter_mut()
+            .filter(|(_, a)| a.thread == *thread_id && a.rank > mode.rank())
+            .map(|(id, a)| {
+                a.archived = false;
+                id.clone()
+            })
+            .collect();
+        if wider.is_empty() {
+            return Ok(());
+        }
+        // Codex's ids are in the order of time: those above come first, and take those below along.
+        wider.sort();
+        let (mut failed, mut deleted) = (None, false);
+        let list = tokio::time::timeout(ASK_TIMEOUT, loaded(rpc)).await;
+        // Not known: none is archived.
+        let were_loaded = list.ok().and_then(Result::ok).unwrap_or_default();
+        for id in wider {
+            // A conversation of the user's is no agent, whoever named it.
+            let own = lock(&self.0.own).contains(&id);
+            let stored = lock(&self.0.store).is_session(&id);
+            let ended = match stored {
+                Ok(stored) if own || stored => {
+                    lock(&self.0.agents).remove(&id);
+                    continue;
+                }
+                Ok(_) => tokio::time::timeout(
+                    ASK_TIMEOUT,
+                    self.end_agent(rpc, thread_id, &id, were_loaded.contains(&id)),
+                )
+                .await
+                .unwrap_or_else(|_| Err("no answer".to_owned())),
+                Err(e) => Err(e.to_string()),
+            };
+            match ended {
+                Ok(d) => deleted |= d,
+                Err(e) => failed = Some(e),
+            }
+        }
+        if deleted {
+            let _ = lock(&self.0.store).note(thread_id, AGENTS_DELETED.to_owned());
+        }
+        match failed {
+            // They end with their process.
+            Some(e) if !rpc.is_closed() => anyhow::bail!(
+                "a sub-agent still has the access of an earlier permission mode and could not be stopped: {e}"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// End one agent, and those below it, so that it cannot come back with the access it has.
+    /// True when that cost its conversation.
+    ///
+    /// Archiving keeps it, and an archived agent that is used again gets the thread's policy of
+    /// then. But that holds only for one that is loaded (Codex saves the access of one it unloads,
+    /// and brings it back with that), works only once, and does not last while a turn of the
+    /// earlier mode can use the agent again. Deleting always works. `was_loaded`: before any agent
+    /// of the thread was archived, which unloads those below it too.
+    async fn end_agent(
+        &self,
+        rpc: &Arc<AcpProcess>,
+        thread_id: &ThreadId,
+        id: &str,
+        was_loaded: bool,
+    ) -> Result<bool, String> {
+        let archived = || lock(&self.0.agents).get(id).is_some_and(|a| a.archived);
+        let p = json!({"threadId": id});
+        if was_loaded && !self.run(thread_id, |r| r.turn.is_some()) {
+            if !archived() {
+                // When it fails the agent is deleted.
+                let _ = rpc.request("thread/archive", p.clone()).await;
+            }
+            // The notice of it comes before the answer to this.
+            if !loaded(rpc).await?.contains(id) {
+                let mut agents = lock(&self.0.agents);
+                if agents.get(id).is_some_and(|a| a.archived) {
+                    agents.remove(id);
+                    return Ok(false);
+                }
+            }
+        }
+        let deleted = match rpc.request("thread/delete", p).await {
+            Ok(_) => true,
+            // Deleted before, and named once more since.
+            Err(e)
+                if e.message.contains("no rollout found") && !loaded(rpc).await?.contains(id) =>
+            {
+                false
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        lock(&self.0.agents).remove(id);
+        Ok(deleted)
+    }
+
+    /// [`Self::end_wider`] for the mode the thread has now, without waiting for its next turn.
+    pub fn end_soon(&self, thread_id: &ThreadId) {
+        if !lock(&self.0.agents)
+            .values()
+            .any(|a| a.thread == *thread_id)
+        {
+            return;
+        }
+        let (this, id) = (self.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            let Some(p) = this.0.proc.lock().await.clone() else {
+                return;
+            };
+            let mode = this.mode_now(&id);
+            if let Err(e) = this.end_wider(&p.rpc, &id, mode).await {
+                let _ = lock(&this.0.store).note(&id, format!("Permission mode: {e}"));
+            }
+        });
+    }
+
+    /// Of an agent below the thread, only what its requests need.
+    fn heard_below(
+        &self,
+        thread_id: &ThreadId,
+        (rank, quiet): (u8, bool),
+        method: &str,
+        p: &Value,
+    ) {
+        let item = &p["item"];
+        let id = item["id"].as_str().unwrap_or_default();
+        let at = p["threadId"].as_str().unwrap_or_default();
+        let key = (at.to_owned(), id.to_owned());
+        match method {
+            "item/started" | "item/completed" if is_agent_item(item) => {
+                self.adopt(thread_id, item, rank, quiet);
+            }
+            "item/started" if item["type"] == "fileChange" => {
+                let Some(t) = describe(item) else {
+                    return;
+                };
+                self.run(thread_id, |r| {
+                    if r.turn.is_some() {
+                        let tool = Tool {
+                            finished: false,
+                            summary: t.summary,
+                            input: t.input,
+                        };
+                        r.below.insert(key, tool);
+                    }
+                });
+            }
+            "item/completed" => {
+                self.run(thread_id, |r| r.below.remove(&key));
+            }
+            "serverRequest/resolved" => self.handle_notification(thread_id, method, p),
+            _ => {}
+        }
+    }
+
+    /// The thread may only read now. An agent started in an earlier mode can still ask.
+    fn only_reads(&self, thread_id: &ThreadId) -> bool {
+        self.mode_now(thread_id) == PermissionMode::Plan
+    }
+
+    /// The message belongs to a turn given up after an ignored interrupt: the turn's `rank`.
+    fn abandoned(&self, thread_id: &ThreadId, params: &Value) -> Option<u8> {
+        let turn = params["turnId"]
+            .as_str()
+            .or(params["turn"]["id"].as_str())?;
+        let runs = lock(&self.0.runs);
+        runs.get(thread_id)?.abandoned.get(turn).copied()
+    }
+
+    /// The interrupt of `turn_id` went unanswered: end that turn as interrupted (which declines
+    /// its open approvals) and ignore what it still sends. The shared process keeps running.
     async fn abandon(&self, thread_id: &ThreadId, turn_id: &TurnId) {
         let found = self.run(thread_id, |r| {
             if r.turn.as_ref() != Some(turn_id) || !r.interrupting {
                 return None;
             }
             match r.codex_turn.clone() {
-                Some(t) => r.abandoned.insert(t),
-                None => r.unnamed.insert(turn_id.clone()),
-            };
+                Some(t) => drop(r.abandoned.insert(t, r.rank)),
+                None => drop(r.unnamed.insert(turn_id.clone())),
+            }
             Some((
                 r.generation,
-                r.pending.values().cloned().collect::<Vec<_>>(),
                 r.codex_thread.clone().zip(r.codex_turn.clone()),
             ))
         });
-        let Some((generation, pending, known)) = found else {
+        let Some((generation, known)) = found else {
             return;
         };
+        // Its agents ask nobody either, until a later turn uses them again.
+        for a in lock(&self.0.agents).values_mut() {
+            a.quiet |= a.thread == *thread_id;
+        }
+        // Best effort: ask once more, so Codex stops working on a turn nobody watches.
         if let Some(p) = self.0.proc.lock().await.clone()
             && p.generation == generation
+            && let Some((thread, turn)) = known
         {
-            // Best effort: ask once more, so Codex stops working on a turn nobody watches.
-            if let Some((thread, turn)) = known {
-                self.send_interrupt(&p, &thread, &turn);
-            }
-            for id in pending {
-                p.rpc.respond(&id, json!({"decision": "decline"}));
-            }
+            self.send_interrupt(&p, &thread, &turn);
         }
         self.finish_turn(thread_id, Some(turn_id), "interrupted", None);
     }
@@ -969,21 +1256,46 @@ impl CodexAdapter {
                 self.on_exit(generation, tail);
             }
             Incoming::Notification { method, params } => {
-                if let Some(t) = self.thread_of(&params)
-                    && !self.is_abandoned(&t, &params)
-                {
+                if method == "thread/archived" {
+                    let id = params["threadId"].as_str().unwrap_or_default();
+                    // It stays: Codex can bring it back with its old access.
+                    if let Some(a) = lock(&self.0.agents).get_mut(id) {
+                        a.archived = true;
+                    }
+                }
+                if method == "thread/deleted" {
+                    let id = params["threadId"].as_str().unwrap_or_default();
+                    lock(&self.0.agents).remove(id);
+                }
+                if let Some(t) = self.thread_of(&params) {
+                    if let Some(rank) = self.abandoned(&t, &params) {
+                        // It can still start agents.
+                        if is_agent_item(&params["item"]) {
+                            self.adopt(&t, &params["item"], rank, true);
+                        }
+                        return;
+                    }
                     if method == "turn/started"
                         && let Some(rpc) = rpc.get()
                     {
                         self.turn_started(rpc, &t, &params);
                     }
                     self.handle_notification(&t, &method, &params);
+                } else if let Some((t, rank, quiet)) = self.above(&params) {
+                    self.heard_below(&t, (rank, quiet), &method, &params);
                 }
             }
             Incoming::Request { id, method, params } => {
-                let thread = self.thread_of(&params);
+                let own = self.thread_of(&params);
+                let below = own.is_none();
+                let mut quiet = false;
+                let thread = own.or_else(|| {
+                    let (t, _, q) = self.above(&params)?;
+                    quiet = q;
+                    Some(t)
+                });
                 if let Some(t) = &thread
-                    && self.is_abandoned(t, &params)
+                    && (quiet || self.abandoned(t, &params).is_some())
                 {
                     if let Some(r) = rpc.get() {
                         r.respond(&id, json!({"decision": "decline"}));
@@ -996,7 +1308,8 @@ impl CodexAdapter {
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
                         Some(t),
                     ) => {
-                        if !self.handle_approval(&t, id.clone(), &method, &params)
+                        if ((below && self.only_reads(&t))
+                            || !self.handle_approval(&t, below, id.clone(), &method, &params))
                             && let Some(r) = rpc.get()
                         {
                             r.respond(&id, json!({"decision": "decline"}));
@@ -1022,10 +1335,9 @@ impl CodexAdapter {
 
     fn handle_notification(&self, thread_id: &ThreadId, method: &str, p: &Value) {
         // What an agent below it does is told of a Codex thread that is not ours.
-        if matches!(
-            p["item"]["type"].as_str(),
-            Some("collabAgentToolCall" | "subAgentActivity")
-        ) {
+        if is_agent_item(&p["item"]) {
+            let rank = self.run(thread_id, |r| r.rank);
+            self.adopt(thread_id, &p["item"], rank, false);
             lock(&self.0.store).web_below(thread_id);
         }
         if method == "thread/settings/updated" {
@@ -1033,6 +1345,7 @@ impl CodexAdapter {
                 return;
             };
             let was = self.run(thread_id, |r| {
+                r.rank = r.rank.max(mode.rank());
                 r.mode.as_mut().map(|m| std::mem::replace(m, mode))
             });
             if let Some(was) = was
@@ -1080,6 +1393,8 @@ impl CodexAdapter {
         };
         let mut events = Vec::new();
         let mut delta = None;
+        // A request was withdrawn and none is left, while the turn goes on.
+        let mut goes_on = false;
         // The tokens that the goal's round used, and whether it used a tool.
         let mut used = (0, false);
         match method {
@@ -1228,6 +1543,7 @@ impl CodexAdapter {
                     r.pending.remove(&a);
                     r.questions.remove(&a);
                     lock(&self.0.approvals).remove(&a);
+                    goes_on = r.pending.is_empty();
                     events.push(Event::ApprovalResolved {
                         approval_id: a,
                         decision: ApprovalDecision::Deny,
@@ -1244,13 +1560,18 @@ impl CodexAdapter {
         if let Some(d) = delta {
             lock(&self.0.store).ephemeral(d);
         }
-        self.emit(thread_id, None, events);
+        if goes_on {
+            lock(&self.0.store).emit_answer(thread_id, ThreadStatus::Working, events);
+        } else {
+            self.emit(thread_id, None, events);
+        }
     }
 
-    /// False when no turn is open to ask in.
+    /// False when no turn is open to ask in. `below`: an agent of the thread asks.
     fn handle_approval(
         &self,
         thread_id: &ThreadId,
+        below: bool,
         rpc_id: Value,
         method: &str,
         p: &Value,
@@ -1264,7 +1585,13 @@ impl CodexAdapter {
         // A file change's approval names only the item; its paths and diff came with
         // `item/started`.
         let (tool_name, summary, mut input) = if method == "item/fileChange/requestApproval" {
-            let (summary, input) = r.tools.get(&call_id).map_or_else(
+            let change = if below {
+                let at = p["threadId"].as_str().unwrap_or_default();
+                r.below.get(&(at.to_owned(), call_id.clone()))
+            } else {
+                r.tools.get(&call_id)
+            };
+            let (summary, input) = change.map_or_else(
                 || (String::new(), json!({})),
                 |t| (t.summary.clone(), t.input.clone()),
             );
@@ -1280,6 +1607,9 @@ impl CodexAdapter {
             if !p[k].is_null() && p[k] != "command" {
                 input[k] = p[k].clone();
             }
+        }
+        if below {
+            input["from"] = json!("sub-agent");
         }
         let events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
@@ -1621,6 +1951,26 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         }
     })
     .collect()
+}
+
+/// The Codex threads that the process has loaded.
+async fn loaded(rpc: &AcpProcess) -> Result<HashSet<String>, String> {
+    let list = rpc.request("thread/loaded/list", json!({})).await;
+    let list = list.map_err(|e| e.to_string())?;
+    let list = list["data"].as_array().ok_or("no list of threads")?;
+    Ok(list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The item tells of an agent that the thread started or uses.
+fn is_agent_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("collabAgentToolCall" | "subAgentActivity")
+    )
 }
 
 /// A tool card for a Codex item, or `None` for items that are not tool calls.
