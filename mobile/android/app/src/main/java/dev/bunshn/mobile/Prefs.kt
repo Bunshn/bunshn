@@ -98,6 +98,9 @@ class Prefs(context: Context) {
     /** How much of the agent's work the chat shows: "all", "summarised" or "minimal". */
     var detail by Saved("detail", "minimal")
 
+    /** Open at once what the agent of the open chat shows, not only say so. */
+    var openShown by Saved("openShown", false)
+
     /** The switch that `detail` took the place of. */
     private var showWork by Saved("showWork", false)
 
