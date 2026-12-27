@@ -6,7 +6,7 @@ use gpui_kit::*;
 use crate::keymap;
 use crate::net::NetEvent;
 use crate::prefs::Page;
-use crate::windows::{self, MAIN};
+use crate::windows;
 use crate::{BunshnApp, chrome, theme};
 
 pub const SETTINGS: windows::Name = "settings";
@@ -130,7 +130,7 @@ fn show_main(cx: &mut App) {
     #[cfg(target_os = "macos")]
     crate::mac::reopen(cx);
     #[cfg(target_os = "linux")]
-    if let Some(main) = windows::find(MAIN, cx) {
+    if let Some(main) = windows::find(windows::MAIN, cx) {
         let _ = main.update(cx, |_, window, cx| crate::linux::show_window(window, cx));
     }
     #[cfg(windows)]
@@ -175,7 +175,7 @@ fn open(app: &Entity<BunshnApp>, cx: &mut App) -> anyhow::Result<AnyWindowHandle
 
 #[cfg(windows)]
 fn above_main(window: &Window, cx: &mut App) {
-    let main = windows::find(MAIN, cx);
+    let main = windows::find(windows::MAIN, cx);
     let main = main.and_then(|m| m.update(cx, |_, m, _| crate::tray::hwnd(m)).ok()?);
     if let (Some(main), Some(this)) = (main, crate::tray::hwnd(window)) {
         crate::tray::keep_above(main, this);
