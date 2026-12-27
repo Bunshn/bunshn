@@ -19,6 +19,7 @@ mod model;
 mod net;
 mod pads;
 mod places;
+mod quick;
 mod review;
 mod runs;
 mod scan;
@@ -57,6 +58,7 @@ use list::{ListRow, Menu};
 use log::Row;
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
+use quick::QuickEnd;
 use review::StepView;
 use setup::{Completing, Learn, Offers, Part, Pick};
 use watch::{Alert, Room, Tell, Told, Watch, watch_others};
@@ -303,6 +305,8 @@ enum Pending {
     Keep(ThreadId, u64),
     KeepTurns(ThreadId, u64, kept::Page),
     Sent(Unsent),
+    /// What was dictated on the home screen, and who waits to hear what came of it.
+    Quick(Unsent, smol::channel::Sender<QuickEnd>),
     /// An answer to an agent, until the server has it.
     Answer,
     /// A no that says what to do instead: that goes into the message box if the no does not arrive.
@@ -724,11 +728,14 @@ impl Inner {
     /// Send a message as it is; its box is left alone.
     fn post(&mut self, u: Unsent) {
         self.error.clear();
-        let to = &u.to.clone();
-        self.state.saved.sending(to);
-        let req = message_request(&u, self.busy(to));
-        self.live().wrote(to, &u.text);
-        self.request(req, Pending::Sent(u));
+        self.state.saved.sending(&u.to);
+        self.post_as(u, Pending::Sent);
+    }
+
+    fn post_as(&mut self, u: Unsent, then: impl FnOnce(Unsent) -> Pending) {
+        let req = message_request(&u, self.busy(&u.to));
+        self.live().wrote(&u.to, &u.text);
+        self.request(req, then(u));
     }
 
     fn live(&mut self) -> &mut live::Live {
@@ -737,7 +744,8 @@ impl Inner {
 
     /// A thread is on a message, or one is on its way to it.
     fn busy(&self, to: &MessageTo) -> bool {
-        let sent = |p: &Pending| matches!(p, Pending::Sent(u) if u.to == *to);
+        let sent =
+            |p: &Pending| matches!(p, Pending::Sent(u) | Pending::Quick(u, _) if u.to == *to);
         let works = |t: &Thread| t.status != ThreadStatus::Idle;
         let thread = to.thread().and_then(|id| self.state.thread(id));
         thread.is_some_and(works) || self.pending.values().any(sent)
@@ -799,6 +807,10 @@ impl Inner {
         for (_, p) in lost {
             match p {
                 Pending::Sent(u) => self.sent(u, None),
+                Pending::Quick(u, tx) => {
+                    let end = self.quick_sent(u, None);
+                    let _ = tx.try_send(end);
+                }
                 // Twice is better than lost.
                 Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
                 Pending::Below(asked, said) => {
@@ -995,7 +1007,7 @@ impl Core {
     /// the thread's harness).
     async fn transcribe(
         &self,
-        to: &MessageTo,
+        provider: Option<Provider>,
         on: &str,
         pcm: Vec<u8>,
         polish: Polish,
@@ -1013,7 +1025,6 @@ impl Core {
         let Some(instruction) = polish.instruction(custom).filter(|_| !text.is_empty()) else {
             return Ok(text);
         };
-        let provider = lock(&self.inner).state.provider(to);
         let req = Request::PolishText {
             provider: provider.unwrap_or(Provider::ClaudeCode),
             model: None,
@@ -1293,6 +1304,9 @@ fn on_net(
                         let _ = tx.try_send(result);
                     }
                     (Pending::Sent(u), result) => me.sent(u, Some(result)),
+                    (Pending::Quick(u, tx), result) => {
+                        let _ = tx.try_send(me.quick_sent(u, Some(result)));
+                    }
                     (Pending::Unqueued(u), Ok(_)) => {
                         me.live().refused(&u.to, &u.text);
                         me.state.restore(u);
@@ -2128,6 +2142,7 @@ impl Core {
             matches!(
                 p,
                 Pending::Sent(_)
+                    | Pending::Quick(..)
                     | Pending::Answer
                     | Pending::Below(..)
                     | Pending::Unqueued(_)
@@ -2423,7 +2438,8 @@ impl Core {
             (me.state.open.clone(), me.computer.clone(), attach::tick())
         };
         let to = to.ok_or_else(|| failed("No thread is open"))?;
-        let said = self.transcribe(&to, &on, pcm, polish, &custom).await?;
+        let provider = lock(&self.inner).state.provider(&to);
+        let said = self.transcribe(provider, &on, pcm, polish, &custom).await?;
         {
             let mut me = lock(&self.inner);
             // Its thread is not in the message boxes of another computer.
@@ -2573,12 +2589,13 @@ mod tests {
     use super::*;
     use crate::chat::{Ask, Card, Detail, Item};
     use crate::computers::tests::{folder, pairing};
+    use crate::live::Seen;
     use crate::model::tests::{msg, project, thread, tid};
     use crate::strip::{Reach, Sheet};
     use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
-        DiffScope, ErrorCode, Message, PermissionMode, PlanEntry, PlanStatus, ProjectId, Role,
-        STEERED, Snapshot, ThreadOrigin, ThreadSetup, Timeline, TurnId,
+        DiffScope, ErrorCode, Message, ORCHESTRATOR_PROJECT, PermissionMode, PlanEntry, PlanStatus,
+        ProjectId, Role, STEERED, Snapshot, ThreadOrigin, ThreadSetup, Timeline, TurnId,
     };
     use std::time::Instant;
 
@@ -3043,6 +3060,280 @@ mod tests {
         // Forgotten, it shows nothing.
         core.forget(a);
         assert_eq!(phone.glance().3, 0);
+    }
+
+    #[test]
+    fn the_widget_names_first_what_needs_the_user() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        let phone = Phone::start(folder());
+        let core = &phone.core;
+        assert!(!core.glance().known);
+        let of = |id: &str, status, at| Thread {
+            status,
+            ..thread(id, "p", at)
+        };
+        let below = |t: Thread| Thread {
+            parent_id: Some(tid("old")),
+            ..t
+        };
+        let side = |t| Thread {
+            origin: Some(ThreadOrigin::Side),
+            ..below(t)
+        };
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: vec![
+                of("old", Working, 1),
+                of("new", Working, 9),
+                of("asks", NeedsYou, 2),
+                below(of("kid asks", NeedsYou, 3)),
+                // Part of the work of another, and one that only answers questions.
+                below(of("kid", Working, 8)),
+                side(of("side", NeedsYou, 8)),
+                of("idle", Idle, 10),
+            ],
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(snapshot), vec![]));
+        let rows = || {
+            let g = core.glance();
+            let row = |r: Seen| (r.title, r.text);
+            let rows: Vec<_> = g.rows.into_iter().map(row).collect();
+            (g.needs_you, g.at_work, rows)
+        };
+        let row = |title: &str, text: &str| (title.to_owned(), text.to_owned());
+        let now = |asks: &str| {
+            let first = [row("kid asks", asks), row("asks", "Needs you")];
+            (2, 2, [&first[..], &[row("new", "Working")]].concat())
+        };
+        assert_eq!(rows(), now("Needs you"));
+        // In words that name no command.
+        phone.hear(NetMsg::Event(Event::ApprovalRequested {
+            thread_id: tid("kid asks"),
+            approval_id: ApprovalId("x".into()),
+            call_id: None,
+            tool_name: "Bash".into(),
+            input_summary: "cat secret".into(),
+            input_json: r#"{"command":"cat secret"}"#.into(),
+        }));
+        assert_eq!(rows(), now("Asks to run a command"));
+        // The tasks of a thread that the desktop wrote to show too, until the turn ends.
+        phone.hear(turns("asks", Idle));
+        phone.hear(turns("kid asks", Idle));
+        phone.hear(plans("new", 2, 5));
+        assert_eq!(rows().2[0], row("new", "Task 3 of 5"));
+        assert_eq!(core.glance().lead, None);
+        phone.hear(ended("new"));
+        assert_eq!(rows().2[0], row("new", "Working"));
+        // It never claims to be current.
+        assert_eq!(core.glance().heard, None);
+        phone.hear(gone());
+        assert!(core.glance().heard.is_some());
+        // Nor that nothing goes on, and nothing at all once it turns the phone away.
+        phone.hear(NetMsg::Online(Some(Snapshot::default()), vec![]));
+        let quiet = core.glance();
+        assert_eq!((quiet.rows, quiet.heard, quiet.known), (vec![], None, true));
+        phone.hear(gone());
+        let quiet = core.glance();
+        assert!(quiet.known && quiet.heard.is_some());
+        phone.hear(NetMsg::Offline(Link::Unknown));
+        assert!(!core.glance().known);
+    }
+
+    /// A computer with an orchestrator and the project "Shop", with a thread by Codex.
+    fn with_orchestrator() -> Phone {
+        let phone = Phone::start(folder());
+        let mut orchestrator = thread("o", ORCHESTRATOR_PROJECT, 1);
+        orchestrator.title = "Orchestrator".into();
+        let mut kid = thread("kid", ORCHESTRATOR_PROJECT, 9);
+        kid.parent_id = Some(tid("o"));
+        let mut a = thread("a", "p", 2);
+        a.provider = Provider::Codex;
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: vec![kid, a, orchestrator],
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(snapshot), vec![]));
+        phone.asked();
+        phone
+    }
+
+    #[test]
+    fn quick_dictation_goes_to_the_orchestrator_or_a_new_thread() {
+        let phone = with_orchestrator();
+        let core = &phone.core;
+        core.quick_open();
+        let quick = core.quick().unwrap();
+        assert_eq!(
+            (&*quick.orchestrator, quick.reaches_all),
+            ("Orchestrator", true)
+        );
+        assert_eq!(
+            (&*quick.computer_name, &*quick.mode),
+            ("aa.local", "Default")
+        );
+        let places: Vec<_> = core
+            .quick_places()
+            .into_iter()
+            .map(|p| (p.id, p.on))
+            .collect();
+        assert_eq!(places, [(String::new(), true), ("p".to_owned(), false)]);
+
+        // This one time it is a new thread, with another mode. No message box changes.
+        core.quick_place("p".into());
+        core.pick(
+            Part::Mode,
+            serde_json::to_string(&PermissionMode::Plan).unwrap(),
+        );
+        let quick = core.quick().unwrap();
+        assert_eq!((&*quick.orchestrator, &*quick.project), ("", "Shop"));
+        assert_eq!((&*quick.harness, &*quick.mode), ("codex", "Plan"));
+        assert!(lock(&core.inner).state.unsent.is_empty());
+        assert!(core.chat(Detail::ShowAll).is_none());
+        // It never asks for the orchestrator: that would make one.
+        let (asked, _) = phone.asked();
+        assert!(!asked.iter().any(|r| matches!(r, Request::Orchestrator)));
+
+        core.quick_open();
+        assert_eq!(core.quick().unwrap().orchestrator, "Orchestrator");
+        core.quick_close();
+        // Without one.
+        phone.hear(NetMsg::Event(Event::ThreadDeleted {
+            thread_id: tid("o"),
+        }));
+        core.quick_open();
+        assert_eq!(core.quick().unwrap().project, "Shop");
+    }
+
+    impl Phone {
+        /// Send words to where the sheet points. `answer`: what the computer says to each request
+        /// that sends; `None` hangs up.
+        fn quick(&self, text: &str, answer: impl Fn(&Request) -> Option<Reply>) -> QuickEnd {
+            self.core.quick_open();
+            let to = self.core.quick_fix().unwrap();
+            self.core.quick_close();
+            self.quick_to(to, text, answer)
+        }
+
+        fn quick_to(
+            &self,
+            to: quick::Fixed,
+            text: &str,
+            answer: impl Fn(&Request) -> Option<Reply>,
+        ) -> QuickEnd {
+            let server = async {
+                loop {
+                    let (id, req) = self.requests.recv().await.unwrap();
+                    match req {
+                        Request::SendPrompt { .. }
+                        | Request::QueuePrompt { .. }
+                        | Request::StartThread(_) => match answer(&req) {
+                            Some(reply) => self.hear(NetMsg::Response(id, reply)),
+                            None => self.hear(gone()),
+                        },
+                        _ => {}
+                    }
+                }
+            };
+            let sent = self.core.quick_send(to, text.into());
+            smol::block_on(smol::future::or(sent, server))
+        }
+    }
+
+    #[test]
+    fn quick_dictation_leaves_the_message_boxes_alone() {
+        let phone = with_orchestrator();
+        let core = &phone.core;
+        core.open("o".into());
+        core.typed("half written".into());
+        let end = phone.quick("do it", |req| {
+            let to = |t: &ThreadId, text: &str| (t.0.as_str(), text) == ("o", "do it");
+            assert!(matches!(req, Request::SendPrompt { thread_id, text } if to(thread_id, text)));
+            Some(Ok(Response::Ok))
+        });
+        assert_eq!((end, &*core.text()), (QuickEnd::Sent, "half written"));
+        // It counts as written on this phone.
+        phone.hear(said("o", "do it", None));
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(Thread {
+            status: ThreadStatus::NeedsYou,
+            ..thread("o", ORCHESTRATOR_PROJECT, 5)
+        })));
+        // It asks something: the words answer nothing, they wait for the end of the turn.
+        let end = phone.quick("and this", |req| {
+            assert!(matches!(req, Request::QueuePrompt { .. }), "{req:?}");
+            Some(Ok(Response::Ok))
+        });
+        assert_eq!(end, QuickEnd::Sent);
+    }
+
+    #[test]
+    fn quick_dictation_that_is_not_sent_stays_as_a_draft() {
+        let phone = with_orchestrator();
+        let core = &phone.core;
+        core.quick_open();
+        let to = core.quick_fix().unwrap();
+        core.quick_close();
+        let key = |to: &MessageTo| key(to);
+        // Gone when it is to be sent: it does not go anywhere else by itself.
+        phone.hear(NetMsg::Event(Event::ThreadDeleted {
+            thread_id: tid("o"),
+        }));
+        let end = phone.quick_to(to, "do it", |req| panic!("{req:?}"));
+        let new = MessageTo::New(ProjectId("p".into()));
+        let draft = QuickEnd::Draft {
+            why: "What it was for is gone".into(),
+            key: key(&new),
+        };
+        assert_eq!(end, draft);
+        core.open_unsent(key(&new));
+        assert_eq!(core.text(), "do it");
+
+        // Refused, or without an answer.
+        let phone = with_orchestrator();
+        let end = phone.quick("one", |_| {
+            Some(Err(ProtoError {
+                code: ErrorCode::BadRequest,
+                message: "No".into(),
+            }))
+        });
+        let there = key(&MessageTo::Thread(tid("o")));
+        assert!(matches!(end, QuickEnd::Draft { why, key } if why == "No" && key == there));
+        let end = phone.quick("two", |_| None);
+        assert!(matches!(end, QuickEnd::Draft { key, .. } if key == there));
+        phone.core.open("o".into());
+        assert_eq!(phone.core.text(), "two\none");
+    }
+
+    #[test]
+    fn quick_dictation_waits_for_its_computer() {
+        let phone = with_orchestrator();
+        let core = &phone.core;
+        core.quick_open();
+        let to = core.quick_fix().unwrap();
+        phone.hear(gone());
+        phone.asked();
+        let sent = core.quick_send(to.clone(), "do it".into());
+        let server = async {
+            smol::Timer::after(Duration::from_millis(50)).await;
+            assert!(phone.requests.try_recv().is_err());
+            phone.hear(NetMsg::Online(None, vec![]));
+            loop {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                if matches!(req, Request::SendPrompt { .. }) {
+                    phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+                }
+            }
+        };
+        assert_eq!(
+            smol::block_on(smol::future::or(sent, server)),
+            QuickEnd::Sent
+        );
+        // Another computer never gets it.
+        lock(&core.inner).computer = "other".into();
+        let end = smol::block_on(core.quick_send(to, "do it".into()));
+        assert!(matches!(end, QuickEnd::Draft { key, .. } if key.is_empty()));
+        assert!(phone.asked().0.is_empty());
     }
 
     #[test]
