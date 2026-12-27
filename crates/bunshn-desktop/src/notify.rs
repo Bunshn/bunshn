@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bunshn_client::words::{permit, visible};
-use bunshn_protocol::{ApprovalId, Event, LimitStop, ThreadId};
+use bunshn_protocol::{ApprovalId, Event, GoalStatus, LimitStop, ThreadId};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -29,8 +29,7 @@ pub struct Notify {
     pub needs_you: bool,
     pub finished: bool,
     pub failed: bool,
-    /// shortcut: nothing asks for it before there are goals; kept so that the setting carried over
-    /// from an older version is right then.
+    /// A goal is met, or stops before that.
     pub goal: bool,
     pub limit: bool,
     /// Also while the window is in front, for threads other than the open one.
@@ -76,6 +75,7 @@ impl Notify {
             Kind::Finished => self.finished,
             Kind::Failed => self.failed,
             Kind::Limit | Kind::GoesOn => self.limit,
+            Kind::GoalMet | Kind::GoalStops => self.goal,
         }
     }
 }
@@ -89,6 +89,9 @@ pub enum Kind {
     Limit,
     /// The limit is over and the thread goes on by itself.
     GoesOn,
+    GoalMet,
+    /// Not met: at its cap, stuck, or its turn failed.
+    GoalStops,
 }
 
 #[derive(Debug, Clone)]
@@ -151,12 +154,16 @@ impl Coalescer {
             (1, Kind::Failed) => "Turn failed".to_owned(),
             (1, Kind::Limit) => "Limit reached".to_owned(),
             (1, Kind::GoesOn) => "Goes on again".to_owned(),
+            (1, Kind::GoalMet) => "Goal met".to_owned(),
+            (1, Kind::GoalStops) => "Goal stopped".to_owned(),
             _ if all(&|k| k == Kind::NeedsYou) => format!("{n} agents need you"),
             _ if all(&|k| matches!(k, Kind::Finished | Kind::Failed)) => {
                 format!("{n} turns ended")
             }
             _ if all(&|k| k == Kind::Limit) => format!("A limit stopped {n} threads"),
             _ if all(&|k| k == Kind::GoesOn) => format!("{n} threads go on again"),
+            _ if all(&|k| k == Kind::GoalMet) => format!("{n} goals met"),
+            _ if all(&|k| k == Kind::GoalStops) => format!("{n} goals stopped"),
             _ => format!("{n} updates"),
         };
         let mut titles: Vec<&str> = Vec::new();
@@ -282,6 +289,37 @@ impl BunshnApp {
         }
     }
 
+    /// The goal of a thread stands differently now; `was` is how it stood before.
+    pub(crate) fn notify_goal(
+        &mut self,
+        id: &ThreadId,
+        was: Option<GoalStatus>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(g) = self
+            .goal_of(id)
+            .filter(|_| was == Some(GoalStatus::Working))
+        else {
+            return;
+        };
+        let its = self.threads.iter().find(|t| &t.id == id);
+        let now = chrono::Local::now().timestamp_millis();
+        let Some(what) = its.and_then(|t| bunshn_client::goals::outcome(g, t.provider, now)) else {
+            return;
+        };
+        let kind = match g.status {
+            GoalStatus::Met => Kind::GoalMet,
+            _ => Kind::GoalStops,
+        };
+        // Its turn is not news of its own.
+        if self.settings.notify.goal {
+            self.notes.forget(id, Kind::Finished);
+            self.notes.forget(id, Kind::Failed);
+        }
+        self.note(id, kind, what, None, window, cx);
+    }
+
     fn note(
         &mut self,
         id: &ThreadId,
@@ -336,8 +374,7 @@ impl BunshnApp {
                 *set(&mut app.settings.notify) = v;
             })
         };
-        // shortcut: "A goal is met, or stops" comes with the goals.
-        let kinds: [(&str, Hsla, &str, &'static str, Set); 4] = [
+        let kinds: [(&str, Hsla, &str, &'static str, Set); 5] = [
             (
                 "circle-question-mark",
                 pal.warning_fg,
@@ -358,6 +395,13 @@ impl BunshnApp {
                 "A turn failed",
                 "notify-failed",
                 |n| &mut n.failed,
+            ),
+            (
+                "target",
+                pal.primary,
+                "A goal is met, or stops",
+                "notify-goal",
+                |n| &mut n.goal,
             ),
             (
                 "hourglass",
@@ -678,6 +722,36 @@ mod tests {
 
     fn one(title: &str, body: &str) -> Vec<(String, String)> {
         vec![(title.into(), body.into())]
+    }
+
+    #[gpui_kit::test]
+    fn a_goal_is_met_or_stops(cx: &mut TestAppContext) {
+        use bunshn_protocol::GoalStatus as Is;
+        let (app, cx) = app(cx);
+        let goal = |status| {
+            let mut goal = crate::goal::tests::goal(status, 9, 1000);
+            goal.thread_id = ThreadId("t2".into());
+            Event::GoalChanged {
+                thread_id: goal.thread_id.clone(),
+                goal: Some(goal),
+            }
+        };
+        // The turn that ended with it is the same news.
+        let over = |s, error| vec![goal(Is::Working), ended("t2", error), goal(s)];
+        let met = one("Goal met", "Thread 2\nMet after 9 rounds and 54m, $10");
+        assert_eq!(hear(&app, cx, over(Is::Met, None)), met);
+        let at = one("Goal stopped", "Thread 2\nAt $10, after 9 rounds and 54m");
+        assert_eq!(hear(&app, cx, over(Is::Capped, Some("cap"))), at);
+        assert_eq!(hear(&app, cx, over(Is::Failed, Some("boom"))).len(), 1);
+        // The user did that.
+        assert_eq!(
+            hear(&app, cx, vec![goal(Is::Working), goal(Is::Paused)]),
+            []
+        );
+        // Its cap was raised, no more.
+        assert_eq!(hear(&app, cx, vec![goal(Is::Capped)]), []);
+        set(&app, cx, |n| n.goal = false);
+        assert_eq!(hear(&app, cx, over(Is::Met, None)), []);
     }
 
     #[gpui_kit::test]

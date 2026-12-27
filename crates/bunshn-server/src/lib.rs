@@ -17,6 +17,7 @@ mod files;
 mod folders;
 mod forge;
 mod git;
+mod goal;
 mod grok;
 mod handoff;
 mod harness;
@@ -46,6 +47,7 @@ mod speak;
 mod stash;
 pub mod stdio;
 mod store;
+mod suggest;
 #[cfg(test)]
 #[path = "../tests/support/temp.rs"]
 mod temp;
@@ -96,6 +98,8 @@ pub struct Config {
     pub addr: SocketAddr,
     /// The `claude` executable; defaults to `BUNSHN_CLAUDE_BIN`, then a lookup on `PATH`.
     pub claude_bin: Option<PathBuf>,
+    /// Where Claude keeps its sessions; defaults to `CLAUDE_CONFIG_DIR`, then `~/.claude`.
+    pub claude_home: Option<PathBuf>,
     /// The `opencode` executable; defaults to `BUNSHN_OPENCODE_BIN`, then a lookup on `PATH`.
     pub opencode_bin: Option<PathBuf>,
     /// Speak to OpenCode through `opencode acp` instead of its HTTP API
@@ -157,6 +161,12 @@ enum IfRestarting {
     /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
     /// stands.
     Resume,
+    /// The user has a thread that a usage limit stopped go on now, in Bunshn's words. `goal`: the
+    /// limit stopped its goal too, which goes on with it.
+    GoOn { goal: bool },
+    /// It works on the thread's goal, because a user said so (`goal.rs`). `again`: by itself,
+    /// since the user changed the goal, unless it was stopped meanwhile.
+    Goal { again: bool },
 }
 
 pub struct Server {
@@ -189,6 +199,7 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     plans: plan::Plans,
+    voices: Arc<speak::Voices>,
     commands: Arc<commands::Commands>,
     updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
@@ -305,8 +316,31 @@ impl Core {
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
-            IfRestarting::Resume => false,
+            IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
+            IfRestarting::Goal { .. } => true,
         };
+        let mut text = text;
+        if !matches!(keep, IfRestarting::Goal { .. })
+            && let Some(word) = bunshn_client::goals::command(&text)
+        {
+            // Only what a user wrote as a message of their own is a command. From anybody else, and
+            // in the answer to an agent's question, Claude would take it for one, without a cap.
+            if user && !matches!(keep, IfRestarting::PutBack(_, true)) {
+                if lock(&self.store).ctx(&thread_id)?.thread.status != ThreadStatus::Idle {
+                    return Err(bad("a turn is already in progress"));
+                }
+                let queued = matches!(keep, IfRestarting::PutBack(..));
+                return match Box::pin(self.goal_word(&thread_id, word, &text)).await {
+                    // Nobody waits for the answer, and it would block the queue.
+                    Err(e) if queued => {
+                        let why = format!("The goal did not start: {}", e.message);
+                        lock(&self.store).note(&thread_id, why)
+                    }
+                    done => done.map(drop),
+                };
+            }
+            text = format!("[Bunshn] Not a command:\n{text}");
+        }
         if user {
             self.codex.dismiss_question(&thread_id);
         } else if self.codex.asks(&thread_id) {
@@ -324,19 +358,59 @@ impl Core {
                 }
                 store.may_resume(&thread_id)?;
             }
+            // A goal that a usage limit held up goes on with its thread, if it is the user or the
+            // user's plan that has it go on. Not by the text: anybody can write that.
+            let by_user = matches!(keep, IfRestarting::Resume | IfRestarting::GoOn { .. });
+            let held = match keep {
+                IfRestarting::Resume => store.goal_limited(&thread_id),
+                IfRestarting::GoOn { goal } => goal,
+                _ => false,
+            };
             // The same for one that waits for its worktree (`setup.rs`).
             if store.restarting || store.setup_waits(&thread_id) {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
                     IfRestarting::Resume => Ok(()),
+                    // From the queue it would go on without its goal.
+                    IfRestarting::GoOn { goal: false } => {
+                        store.queue_prompt(&thread_id, &text, false)
+                    }
+                    IfRestarting::GoOn { .. } | IfRestarting::Goal { .. } => {
+                        Err(bad(match store.restarting {
+                            true => "Bunshn is restarting to update",
+                            false => "the thread waits for its worktree",
+                        }))
+                    }
                 };
             }
+            let run = match keep {
+                IfRestarting::Goal { again } => {
+                    if again && !store.goal_again(&thread_id) {
+                        return Err(bad("the goal was stopped"));
+                    }
+                    Some(store.goal_run(&thread_id)?)
+                }
+                _ if held => store.goal_run(&thread_id).ok(),
+                _ => None,
+            };
             let begun = if compact {
                 store.begin_own_turn(&thread_id, &text)?
+            } else if by_user {
+                store.begin_resumed(&thread_id, &text)?
             } else {
                 store.begin_turn(&thread_id, &text)?
             };
+            let mut begun: (store::ThreadCtx, _) = begun;
+            if run.is_some() {
+                if let Err(e) = store.goal_begins(&thread_id) {
+                    let (ctx, turn_id) = begun;
+                    drop(store);
+                    self.end_before_start(&ctx, turn_id);
+                    return Err(e);
+                }
+                begun.0.goal = run;
+            }
             // Under the store lock: whoever sees the thread working finds it here.
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
@@ -347,6 +421,10 @@ impl Core {
             self.end_before_start(&ctx, turn_id);
             return Ok(());
         }
+        let text = match &ctx.goal {
+            Some(run) => run.prompt(ctx.thread.provider),
+            None => text,
+        };
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
         ctx.asked = text.clone();
@@ -423,6 +501,7 @@ impl Core {
     /// Stop the thread's running turn, also one whose agent does not have its prompt yet.
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         self.cancel_resume(thread_id);
+        lock(&self.store).goal_stays(thread_id);
         let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
         if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
             *stopped = true;
@@ -507,7 +586,9 @@ impl Core {
         if files.is_empty() && named.is_empty() {
             return Ok((text.to_owned(), Vec::new()));
         }
-        if commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp" {
+        let goal = bunshn_client::goals::command(&rest).is_some();
+        if goal || commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp"
+        {
             return Err(bad(format!("{} takes no files", rest.trim())));
         }
         let data_dir = {
@@ -606,6 +687,21 @@ impl Core {
             Request::ListToolServers { thread_id, start } => {
                 self.tool_servers(&thread_id, start).await
             }
+            Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
+                if bunshn_client::goals::command(&text).is_some() =>
+            {
+                let word = bunshn_client::goals::command(&text).expect("asked above");
+                self.goal_word(&thread_id, word, &text).await
+            }
+            Request::SetGoal {
+                thread_id,
+                text,
+                cap,
+                anyway,
+            } => self.set_goal(&thread_id, &text, cap, anyway).await,
+            Request::PauseGoal { thread_id } => self.pause_goal(&thread_id).await,
+            Request::ResumeGoal { thread_id, cap } => self.resume_goal(&thread_id, cap).await,
+            Request::ClearGoal { thread_id } => self.clear_goal(&thread_id).await,
             Request::SendPrompt { thread_id, text } => {
                 if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
                     eprintln!("automation: resetting the budget: {}", e.message);
@@ -736,6 +832,8 @@ impl Core {
                 thread_id,
                 provider,
             } => {
+                // Asked first: what follows takes the limit away, and pauses the goal.
+                let goal = lock(&self.store).goal_limited(&thread_id);
                 if let Some(provider) = provider {
                     let switch = Request::SetThreadProvider {
                         thread_id: thread_id.clone(),
@@ -746,8 +844,8 @@ impl Core {
                 }
                 // The words are Bunshn's: the threads below keep their count.
                 lock(&self.store).user_sent_on(&thread_id)?;
-                let keep = IfRestarting::Queue { user: false };
-                self.start_prompt(thread_id, resume::GO_ON.to_owned(), keep)
+                let go = resume::GO_ON.to_owned();
+                self.start_prompt(thread_id, go, IfRestarting::GoOn { goal })
                     .await?;
                 Ok(Response::Ok)
             }
@@ -1012,10 +1110,33 @@ impl Core {
                 self.client_list()
             }
             Request::Speak { text, voice } => {
-                let data = lock(&self.store).data_dir().to_path_buf();
-                tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
+                let voices = self.voices.clone();
+                tokio::task::spawn_blocking(move || voices.speak(&text, &voice))
                     .await
                     .map_err(|e| internal_err(e.into()))?
+            }
+            Request::GetVoice { voice } => {
+                speak::check(&voice)?;
+                Ok(Response::Voice(self.voices.state(&voice)))
+            }
+            Request::DownloadVoice { voice } => {
+                speak::check(&voice)?;
+                let store = self.store.clone();
+                Ok(Response::Voice(self.voices.download(&voice, move |s| {
+                    lock(&store).ephemeral(EphemeralEvent::VoiceProgress(s))
+                })))
+            }
+            Request::CancelVoiceDownload | Request::RemoveVoice => {
+                let voices = self.voices.clone();
+                let remove = matches!(req, Request::RemoveVoice);
+                let state = tokio::task::spawn_blocking(move || match remove {
+                    true => voices.remove(),
+                    false => voices.cancel(),
+                })
+                .await
+                .map_err(|e| internal_err(e.into()))?;
+                lock(&self.store).ephemeral(EphemeralEvent::VoiceProgress(state.clone()));
+                Ok(Response::Voice(state))
             }
             Request::OpenTerminal {
                 thread_id,
@@ -1693,6 +1814,7 @@ impl Server {
             (Provider::Codex, codex_bin.clone()),
             (Provider::Grok, grok_spec.bin.clone()),
         ];
+        let voices = Arc::new(speak::Voices::new(&config.data_dir));
         let core = Arc::new(Core {
             pr: workspace::PrTools {
                 hosts: workspace::Hosts {
@@ -1711,7 +1833,7 @@ impl Server {
                 },
                 pending: Mutex::default(),
             },
-            claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
+            claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone()), config.claude_home),
             opencode: if config.opencode_acp {
                 opencode::OpenCode::Acp(AcpAdapter::new(store.clone(), opencode_spec))
             } else {
@@ -1737,6 +1859,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             plans: Default::default(),
+            voices,
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
@@ -1816,6 +1939,8 @@ impl Server {
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
         self.core.auto.stop();
+        let voices = self.core.voices.clone();
+        let _ = tokio::task::spawn_blocking(move || voices.cancel()).await;
         self.core.claude.shutdown().await;
         self.core.opencode.shutdown().await;
         self.core.codex.shutdown().await;
@@ -2119,7 +2244,14 @@ async fn serve_connection(
             ev = ephemeral.recv() => {
                 match ev {
                     Ok(event) if !wants(&follows, &event) => {}
-                    Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
+                    Ok(event) => {
+                        // It is about a reply that has ended: the client hears of that first.
+                        let after = matches!(event, EphemeralEvent::PromptSuggested { .. });
+                        if after && !catch_up(&mut live, &mut last_sent, &mut send, &conn).await? {
+                            return Ok(());
+                        }
+                        write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
+                    }
                     // Deltas are best-effort; the final message covers anything dropped.
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return Ok(()),
@@ -2161,22 +2293,34 @@ async fn serve_connection(
         // Anything the response reflects was broadcast before the store lock was released, so
         // flush those events first: a client can then treat events that arrive before a response
         // as already covered by it.
-        loop {
-            match live.try_recv() {
-                Ok((seq, event)) if seq > last_sent => {
-                    last_sent = seq;
-                    write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
-                }
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Lagged(_)) => {
-                    conn.close(close::LAGGED.into(), b"lagged");
-                    return Ok(());
-                }
-                Err(TryRecvError::Closed) => return Ok(()),
-            }
+        if !catch_up(&mut live, &mut last_sent, &mut send, &conn).await? {
+            return Ok(());
         }
         send.write_all(&response_frame(id, result)?).await?;
+    }
+}
+
+/// Send the events that were broadcast so far; false when the connection is over.
+async fn catch_up(
+    live: &mut tokio::sync::broadcast::Receiver<store::SeqEvent>,
+    last_sent: &mut u64,
+    send: &mut quinn::SendStream,
+    conn: &quinn::Connection,
+) -> anyhow::Result<bool> {
+    loop {
+        match live.try_recv() {
+            Ok((seq, event)) if seq > *last_sent => {
+                *last_sent = seq;
+                write_frame(send, &ServerMsg::Event { seq, event }).await?;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return Ok(true),
+            Err(TryRecvError::Lagged(_)) => {
+                conn.close(close::LAGGED.into(), b"lagged");
+                return Ok(false);
+            }
+            Err(TryRecvError::Closed) => return Ok(false),
+        }
     }
 }
 
@@ -2208,7 +2352,9 @@ impl Follows {
             | EphemeralEvent::Shown { .. }
             | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::RestartToUpdate
-            | EphemeralEvent::PlanLimitsChanged(_) => true,
+            | EphemeralEvent::PromptSuggested { .. }
+            | EphemeralEvent::PlanLimitsChanged(_)
+            | EphemeralEvent::VoiceProgress(_) => true,
         }
     }
 }
@@ -2250,6 +2396,8 @@ fn lane(req: &Request) -> Lane {
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }
+        | Request::CancelVoiceDownload
+        | Request::RemoveVoice
         | Request::ListModels { .. }
         | Request::ListAgents { .. }
         | Request::ListToolServers { .. }
@@ -2400,6 +2548,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2532,6 +2681,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2576,6 +2726,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2631,6 +2782,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bunshn_dictate::{
     Error as DictateError, MODEL_BYTES, MODEL_FILE, Model, download,
-    mic::{MAX_SECONDS, Recorder},
+    mic::{self, MAX_SECONDS, Recorder},
 };
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -55,6 +55,8 @@ pub struct Dictation {
     last_used: Option<Instant>,
     /// The weights are on disk, once looked up: the composer asks on every redraw.
     have_model: std::cell::Cell<Option<bool>>,
+    /// Why this computer cannot record, once looked up.
+    no_recorder: std::cell::OnceCell<Option<String>>,
 }
 
 #[cfg(test)]
@@ -148,6 +150,7 @@ impl BunshnApp {
         if matches!(self.dictation.phase, Phase::Recording { .. }) {
             self.toggle_dictation(window, cx);
         }
+        self.stop_reading(cx);
         if matches!(self.preview, Some(crate::preview::Preview::Html)) {
             self.close_preview(window, cx);
         }
@@ -170,6 +173,13 @@ impl BunshnApp {
             // No thread is open, so there is no box for the words.
             return;
         }
+        // Before the download, and again each time: it may be installed by now.
+        let missing = mic::missing().map(|e| format!("Dictation: {e}"));
+        self.dictation.no_recorder = missing.clone().into();
+        if missing.is_some() {
+            self.error = missing;
+            return;
+        }
         let path = model_path(&self.data_dir);
         let have = path.exists();
         self.dictation.have_model.set(Some(have));
@@ -177,6 +187,7 @@ impl BunshnApp {
             self.download_model(path, cx);
             return;
         }
+        self.hush();
         let rec = match Recorder::start() {
             Ok(r) => r,
             Err(e) => {
@@ -199,9 +210,14 @@ impl BunshnApp {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let go = this.update_in(cx, |app, window, cx| {
                     cx.notify();
-                    let Phase::Recording { since, .. } = &app.dictation.phase else {
+                    let Phase::Recording { since, rec } = &app.dictation.phase else {
                         return false;
                     };
+                    // What was said before that is kept.
+                    if rec.failed().is_some() {
+                        app.toggle_dictation(window, cx);
+                        return false;
+                    }
                     // Forgotten: the words up to here are kept.
                     let over = since.elapsed().as_secs() >= MAX_SECONDS as u64;
                     if over {
@@ -218,11 +234,17 @@ impl BunshnApp {
     }
 
     fn finish_dictation(&mut self, rec: Recorder, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(why) = rec.failed() {
+            self.error = Some(format!("Dictation: {why}"));
+        }
         let cache = self.dictation.cache.clone();
         let path = model_path(&self.data_dir);
         let task = cx.spawn_in(window, async move |this, cx| {
             let out = off_thread(move || {
                 let audio = rec.stop();
+                if audio.is_empty() {
+                    return Ok(String::new());
+                }
                 get(&cache, &path).map(|m| m.transcribe(&audio))
             })
             .await
@@ -384,7 +406,11 @@ impl BunshnApp {
                 let have = self.dictation.have_model.get();
                 let have = have.unwrap_or_else(|| model_ready(&self.data_dir));
                 self.dictation.have_model.set(Some(have));
-                let tip = if have {
+                let missing = || mic::missing().map(|e| format!("Dictation: {e}"));
+                let missing = self.dictation.no_recorder.get_or_init(missing);
+                let tip = if let Some(missing) = missing {
+                    missing.clone()
+                } else if have {
                     format!("Dictate ({key})")
                 } else {
                     format!(

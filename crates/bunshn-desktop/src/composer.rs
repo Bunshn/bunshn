@@ -557,10 +557,15 @@ impl BunshnApp {
             .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
             .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
-                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
-                    .appearance(false)
-                    .bordered(false)
-                    .disabled(!live),
+                div()
+                    .relative()
+                    .child(
+                        self.paste_area(to.clone(), Textarea::new(&self.input), cx)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(!live),
+                    )
+                    .children(self.render_suggestion(&pal, cx)),
             )
             .child(footer);
         let card = self.drop_area(to, card, cx);
@@ -575,7 +580,9 @@ impl BunshnApp {
                     .filter(|_| !view.draft)
                     .and_then(|id| self.render_queued(id, cx)),
             )
+            .children(self.render_goal(cx))
             .children((!view.draft).then(|| self.render_takeover(cx)).flatten())
+            .children(self.render_aloud(cx))
             .child(self.complete_keys(card, cx))
             // Without a project there is no checkout to choose.
             .children(self.project(&view.project_id).map(|_| ws_row))

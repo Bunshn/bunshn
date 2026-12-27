@@ -75,6 +75,7 @@ async fn run() -> Result<()> {
         data_dir: data_dir.clone(),
         addr: bunshn_server::port::choose(addr, &data_dir),
         claude_bin: None,
+        claude_home: None,
         opencode_bin: None,
         opencode_acp: std::env::var("BUNSHN_OPENCODE_TRANSPORT").is_ok_and(|t| t == "acp"),
         codex_bin: None,

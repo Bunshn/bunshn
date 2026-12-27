@@ -84,6 +84,10 @@ pub struct Store {
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
+    /// The last reading of each harness's plan.
+    pub(crate) limits_read: Vec<bunshn_protocol::AccountLimits>,
+    /// Suggested prompts that came before the end of their turn was recorded.
+    pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -117,6 +121,8 @@ pub struct ThreadCtx {
     pub asked: String,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
     pub rewind_note: Option<String>,
+    /// The turn works on the thread's goal.
+    pub goal: Option<crate::goal::GoalRun>,
 }
 
 impl ThreadCtx {
@@ -515,7 +521,7 @@ fn access_from_i(i: i64) -> AgentAccess {
     }
 }
 
-fn origin_to_i(o: ThreadOrigin) -> i64 {
+pub(crate) fn origin_to_i(o: ThreadOrigin) -> i64 {
     match o {
         ThreadOrigin::Fork => 0,
         ThreadOrigin::Spawn => 1,
@@ -584,7 +590,7 @@ fn provider_to_i(p: Provider) -> i64 {
     }
 }
 
-fn provider_from_i(i: i64) -> Provider {
+pub(crate) fn provider_from_i(i: i64) -> Provider {
     match i {
         1 => Provider::OpenCode,
         2 => Provider::Codex,
@@ -703,6 +709,7 @@ impl Store {
         db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::devices::SCHEMA)?;
+        db.execute_batch(crate::goal::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -760,6 +767,8 @@ impl Store {
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
+            limits_read: Vec::new(),
+            suggested_early: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -825,7 +834,7 @@ impl Store {
             for id in busy {
                 set_status(tx, events, &ThreadId(id), ThreadStatus::Idle)?;
             }
-            Ok(())
+            crate::goal::recover(tx, events)
         })
         .map_err(|e| anyhow::anyhow!(e.message))
     }
@@ -867,6 +876,8 @@ impl Store {
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
             setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
+            goals: self.goals().map_err(|e| anyhow::anyhow!(e.message))?,
+            goal_cap: self.goal_cap(),
         })
     }
 
@@ -1453,6 +1464,13 @@ impl Store {
                 self.set_auto_resume(on)?;
                 Ok(Response::Ok)
             }
+            Request::SetGoalDefaults(cap) => self.set_goal_cap(cap).map(|()| Response::Ok),
+            Request::SetPromptSuggestions { provider, on } => {
+                self.set_suggests(provider, on).map(|()| Response::Ok)
+            }
+            Request::GetPromptSuggestions { provider } => {
+                Ok(Response::PromptSuggestions(self.suggests(provider)))
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1524,10 +1542,18 @@ impl Store {
             | Request::PlanLimits { .. }
             | Request::CancelResume { .. }
             | Request::GoOn { .. }
+            | Request::SetGoal { .. }
+            | Request::PauseGoal { .. }
+            | Request::ResumeGoal { .. }
+            | Request::ClearGoal { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::PairToken
             | Request::ListClients
             | Request::RemoveDevice { .. }
@@ -2358,6 +2384,7 @@ impl Store {
         }
         self.mutate(|tx, events| {
             crate::resume::clear(tx, events, thread_id)?;
+            crate::goal::clear(tx, events, thread_id)?;
             tx.execute(
                 "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
                                     handoff = NULL
@@ -2445,6 +2472,7 @@ impl Store {
                         session_id: r.get("session_id")?,
                         asked: String::new(),
                         rewind_note: r.get("rewind_note")?,
+                        goal: None,
                     })
                 },
             )
@@ -2478,6 +2506,24 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, false)
+    }
+
+    /// As [`Self::begin_turn`], for a thread that goes on after a usage limit.
+    pub fn begin_resumed(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, true)
+    }
+
+    fn begin(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+        resumed: bool,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
         let mut ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
@@ -2503,7 +2549,7 @@ impl Store {
         let turn_id = TurnId(new_id());
         let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
-            crate::resume::began(tx, events, thread_id, text)?;
+            crate::resume::began(tx, events, thread_id, resumed)?;
             crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
@@ -2702,6 +2748,8 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
+        let early = self.suggested_early.remove(thread_id);
+        let early = early.filter(|_| ok && status == Some(ThreadStatus::Idle));
         self.mutate(|tx, events| {
             let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
             if !tail.iter().any(limited) {
@@ -2756,14 +2804,23 @@ impl Store {
                     },
                 );
             }
+            let end = tail.clone();
             for ev in tail {
                 record(tx, events, ev)?;
+            }
+            // After them: a client hears of the limit first.
+            if changed > 0 {
+                crate::goal::turn_over(tx, events, thread_id, &end, usage)?;
             }
             match status {
                 Some(s) => set_status(tx, events, thread_id, s),
                 None => Ok(()),
             }
-        })
+        })?;
+        if let Some(text) = early {
+            self.suggest(thread_id, &text);
+        }
+        Ok(())
     }
 
     pub(crate) fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
@@ -3900,6 +3957,7 @@ impl Store {
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 if archived {
+                    crate::goal::stays(tx, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }
@@ -4061,6 +4119,8 @@ impl Store {
                     "queue_hold",
                     "limit_stops",
                     "setups",
+                    "goals",
+                    "goal_armed",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -4526,6 +4586,7 @@ impl Store {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 }
                 if settled {
+                    crate::goal::settled(tx, events, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }
@@ -4545,7 +4606,7 @@ impl Store {
         Ok(Response::Ok)
     }
 
-    fn config(&self, key: &str) -> Option<String> {
+    pub(crate) fn config(&self, key: &str) -> Option<String> {
         self.db
             .query_row("SELECT value FROM config WHERE key = ?1", [key], |r| {
                 r.get(0)
