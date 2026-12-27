@@ -1920,7 +1920,7 @@ pub struct OpenMerge {
     pub project_id: ProjectId,
     /// Who asked. The other threads of the checkout have to do with it too.
     pub thread_id: ThreadId,
-    /// The worktree it is in; `None` for the project's own checkout.
+    /// The worktree, or the own folder of a thread, it is in; `None` for the project's checkout.
     pub worktree: Option<String>,
     pub what: MergeOf,
     /// The branch that comes in, or the one the stash was taken on.
@@ -1951,7 +1951,9 @@ impl OpenMerge {
         self.project_id == t.project_id
             && match (&self.worktree, &t.workspace) {
                 (None, Workspace::Main) => true,
-                (Some(at), Workspace::Worktree { path, .. }) => at == path,
+                (Some(at), Workspace::Worktree { path, .. } | Workspace::Folder { path }) => {
+                    at == path
+                }
                 _ => false,
             }
     }
