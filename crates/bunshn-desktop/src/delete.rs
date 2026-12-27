@@ -27,7 +27,10 @@ impl BunshnApp {
             return;
         };
         let title = t.title.clone();
-        let description = deleted_with(&self.threads, &id);
+        let mut description = deleted_with(&self.threads, &id);
+        if let Some(stops) = self.stops_actions(&id) {
+            description = format!("{stops} {description}");
+        }
         let fate = FateView::new(&self.doomed_stashes(Ok(&id)), cx);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -159,6 +162,7 @@ impl BunshnApp {
         self.models.retain(|id, _| live(id));
         self.queued.retain(|id, _| live(id));
         self.stops.retain(live);
+        self.setups.retain(|id, _| live(id));
         self.activity_subs.retain(|id, _| live(id));
         self.auto_forms.retain(|id, _| live(id));
         self.files.kept.retain(|id, _| live(id));

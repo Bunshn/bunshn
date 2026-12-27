@@ -5,21 +5,22 @@
 //! in seq order with no gaps.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Result;
+use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
     MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
     MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState,
-    Project, ProjectId, ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role,
-    STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage,
-    Wait, Workspace,
+    Project, ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt, Rebased,
+    Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile,
+    UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -74,6 +75,10 @@ pub struct Store {
     held: std::collections::HashSet<ThreadId>,
     /// An update is about to restart this server: prompts are queued, not sent.
     pub(crate) restarting: bool,
+    /// A worktree is to be made ready (`setup.rs`).
+    pub(crate) setup_news: Arc<tokio::sync::Notify>,
+    /// The threads into whose new worktree files are being copied (`setup.rs`).
+    pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
@@ -382,6 +387,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
+    // `Project.actions` as a JSON list.
+    ("projects", "actions", "TEXT NOT NULL DEFAULT '[]'"),
+    // `Project.setup` as JSON.
+    ("projects", "setup", "TEXT NOT NULL DEFAULT ''"),
     // 1 when updates rebase (`Project.update_method`).
     ("projects", "rebase", "INTEGER NOT NULL DEFAULT 0"),
     // The pull request's title, for the search.
@@ -603,7 +612,9 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         single_thread: r.get::<_, i64>(4)? != 0,
         folders: folder_list(&r.get::<_, String>(5)?),
         steering: r.get(6)?,
-        update_method: match r.get::<_, i64>(7)? {
+        actions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        setup: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        update_method: match r.get::<_, i64>(9)? {
             0 => UpdateMethod::Merge,
             _ => UpdateMethod::Rebase,
         },
@@ -670,7 +681,7 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
 
 /// A project without a folder has its id for a path in the table, where each must be another.
 const PROJECT_COLS: &str = "id, CASE WHEN path = id THEN '' ELSE path END, name, \
-     default_thread_id, single_thread, folders, steering, rebase";
+     default_thread_id, single_thread, folders, steering, actions, setup, rebase";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -721,6 +732,8 @@ impl Store {
         )?;
         crate::search::set_up(&db)?;
         crate::resume::set_up(&db)?;
+        crate::setup::set_up(&db)?;
+        db.execute_batch(crate::repo_actions::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -753,6 +766,8 @@ impl Store {
             mcp: None,
             held: Default::default(),
             restarting: false,
+            setup_news: Default::default(),
+            copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
@@ -861,6 +876,7 @@ impl Store {
             limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
+            setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
             merges: open_merges(&self.db)?,
             rebased: live_rebases(&self.db)?,
         })
@@ -1410,6 +1426,11 @@ impl Store {
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
+            Request::SetProjectActions {
+                project_id,
+                actions,
+            } => self.set_actions(&project_id, actions),
+            Request::SetProjectSetup { project_id, setup } => self.set_setup(&project_id, setup),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
@@ -1468,6 +1489,7 @@ impl Store {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
             | Request::ListAgents { .. }
             | Request::ListModels { .. }
             | Request::OpenTerminal { .. }
@@ -1538,6 +1560,14 @@ impl Store {
             | Request::MergePullRequest { .. }
             | Request::SetAutoMerge { .. }
             | Request::MarkPullRequestReady { .. }
+            | Request::SuggestActions { .. }
+            | Request::RunAction { .. }
+            | Request::PrepareRunFix { .. }
+            | Request::SkipSetup { .. }
+            | Request::RetrySetup { .. }
+            | Request::GetSharedActions { .. }
+            | Request::TrustActions { .. }
+            | Request::ForgetActionsTrust { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -1640,6 +1670,8 @@ impl Store {
                 single_thread: false,
                 folders: Vec::new(),
                 steering: String::new(),
+                actions: Vec::new(),
+                setup: Default::default(),
                 update_method: UpdateMethod::Merge,
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
@@ -2462,8 +2494,10 @@ impl Store {
             ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
         }
         let turn_id = TurnId(new_id());
+        let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
             crate::resume::began(tx, events, thread_id, text)?;
+            crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -3075,6 +3109,33 @@ impl Store {
         Ok(())
     }
 
+    /// The user saved `path`. The agents of the checkout are told once, however often that was.
+    pub fn tell_edited(&mut self, thread_id: &ThreadId, path: &str) -> Result<(), ProtoError> {
+        let hidden = |c: &char| c.is_control() || bunshn_client::words::hides(*c);
+        let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
+        let note = format!("Note: the user edited the file `{path}` since your last turn.");
+        for t in self.checkout_threads(thread_id)? {
+            let get = "SELECT rewind_note FROM threads WHERE id = ?1";
+            let told: Option<String> = self
+                .db
+                .query_row(get, [&t.id.0], |r| r.get(0))
+                .map_err(internal)?;
+            if !told.is_some_and(|told| told.lines().any(|l| l == note)) {
+                add_note(&self.db, &t.id, &note).map_err(internal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refused while the thread's checkout is being removed or changed.
+    pub fn checkout_free(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let mut its = self.checkout_threads(thread_id)?.into_iter();
+        match its.any(|t| self.held.contains(&t.id)) {
+            true => Err(bad("the checkout is being changed")),
+            false => Ok(()),
+        }
+    }
+
     /// What `branch`, checked out where this thread works, was started from or goes to.
     pub fn base_of(&self, thread_id: &ThreadId, branch: &str) -> Option<String> {
         self.db
@@ -3512,6 +3573,9 @@ impl Store {
                 ));
             }
         }
+        if worktree.is_none() {
+            self.take_back_waiting(thread_id)?;
+        }
         let keep = worktree.is_none() && ctx.session_id.is_some();
         let pending = match worktree {
             None if !keep => self.moved(&ctx)?,
@@ -3549,6 +3613,7 @@ impl Store {
                 .map_err(internal)?;
             }
             if worktree.is_none() {
+                crate::setup::clear(tx, events, thread_id)?;
                 let mut text = "Worktree removed; continuing in the main checkout".to_owned();
                 if whole && followed {
                     text += &format!(". {} keeps its whole session", ctx.thread.provider.agent());
@@ -4191,6 +4256,7 @@ impl Store {
                     "auto_turns",
                     "queue_hold",
                     "limit_stops",
+                    "setups",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -4229,6 +4295,8 @@ impl Store {
                 tx.execute("DELETE FROM automations WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
@@ -4394,6 +4462,104 @@ impl Store {
             append(tx, events, Event::ProjectUpdated(updated))?;
             Ok(Response::Ok)
         })
+    }
+
+    fn set_actions(
+        &mut self,
+        project_id: &ProjectId,
+        actions: Vec<ProjectAction>,
+    ) -> Result<Response, ProtoError> {
+        let actions = crate::actions::checked(actions).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&actions).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET actions = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { actions, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_setup(
+        &mut self,
+        project_id: &ProjectId,
+        setup: ProjectSetup,
+    ) -> Result<Response, ProtoError> {
+        let setup = crate::setup::checked(setup).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&setup).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET setup = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { setup, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    /// The actions of the thread's project.
+    pub fn actions(&self, thread_id: &ThreadId) -> Vec<ProjectAction> {
+        let json: Option<String> = self
+            .db
+            .query_row(
+                "SELECT p.actions FROM projects p JOIN threads t ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| r.get(0),
+            )
+            .ok();
+        json.and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+    }
+
+    /// The action `name` that can run in the thread's folder now: the user's own, else the
+    /// repository's from this one `reading` of its file, if the user trusts exactly that.
+    pub fn action(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        reading: Option<&(ProjectId, PathBuf, crate::repo_actions::Reading)>,
+    ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.archived {
+            return Err(bad("this thread is archived"));
+        }
+        let same = |id: &ThreadId| id == thread_id || self.ctx(id).is_ok_and(|c| c.cwd == ctx.cwd);
+        if self.held.iter().any(same) {
+            return Err(bad("the checkout is being changed"));
+        }
+        let its = |a: &ProjectAction| crate::actions::same_name(&a.name, name);
+        if let Some(own) = self.actions(thread_id).into_iter().find(its) {
+            return Ok((ctx, own));
+        }
+        let found = reading.and_then(|r| Some((r, r.2.actions().iter().find(|a| its(a))?)));
+        let ((project, folder, reading), action) =
+            found.ok_or_else(|| bad(format!("this project has no action {name}")))?;
+        if *project != ctx.thread.project_id || *folder != Path::new(&ctx.cwd) {
+            return Err(bad("the thread has just moved to another folder"));
+        }
+        if !self.trusts(project, &reading.hash) {
+            return Err(bad(format!(
+                "{} is not trusted as it is now",
+                bunshn_protocol::SHARED_ACTIONS_FILE
+            )));
+        }
+        Ok((ctx, action.clone()))
     }
 
     fn set_update_method(
@@ -5032,8 +5198,8 @@ impl Store {
         thread: &ThreadId,
         users: bool,
     ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
-        // After a usage limit the thread goes on first.
-        if self.resume_planned(thread) {
+        // After a usage limit the thread goes on first, and a new worktree is made ready.
+        if self.resume_planned(thread) || self.setup_waits(thread) {
             return Ok(None);
         }
         let held = self.queue_held(thread);
@@ -5055,6 +5221,42 @@ impl Store {
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
             Ok(Some((p, answer)))
+        })
+    }
+
+    /// What waits for the thread's new worktree goes back into its message box, before anything
+    /// typed there: without that worktree it would be sent into the main checkout.
+    pub fn take_back_waiting(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        if !self.setup_waits(thread) {
+            return Ok(());
+        }
+        let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let to = MessageTo::Thread(thread.clone());
+        let typed = self.unsent().map_err(internal)?;
+        let typed = typed.into_iter().find(|u| u.to == to);
+        let typed = typed.unwrap_or_else(|| Unsent::nothing(to));
+        let (mut text, mut files) = (String::new(), Vec::new());
+        for p in &queue {
+            let (words, its) = unattached(&p.text);
+            text = both(&text, &words);
+            files.extend(its);
+        }
+        files.extend(typed.files.iter().cloned());
+        let mut seen = HashSet::new();
+        files.retain(|f: &UnsentFile| seen.insert(f.at.clone()));
+        // Refused if it is too much for the box: then the worktree stays too.
+        self.set_unsent(Unsent {
+            text: both(&text, &typed.text),
+            files,
+            ..typed
+        })?;
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM prompt_queue WHERE thread_id = ?1", [&thread.0])
+                .map_err(internal)?;
+            queue_changed(tx, events, thread)
         })
     }
 
@@ -5789,6 +5991,28 @@ mod tests {
         let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
         let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
         assert_eq!(pr.checks, Some(checks));
+    }
+
+    #[test]
+    fn a_checkout_that_is_being_changed_takes_no_edits() {
+        let dir = crate::temp::temp_dir("held");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let beside = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(beside) = beside else {
+            panic!("thread")
+        };
+        s.checkout_free(&t).unwrap();
+        s.hold_checkout(&beside.id).unwrap();
+        assert!(s.checkout_free(&t).is_err());
+        s.release(&beside.id);
+        s.checkout_free(&t).unwrap();
     }
 
     #[test]

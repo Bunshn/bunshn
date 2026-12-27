@@ -1,15 +1,17 @@
 //! Files tab: the thread's workspace as a lazy tree (one `ListDir` per opened folder), with
-//! uncommitted files marked from git status, and a read-only viewer (gpui-kit `Editor`) with a
-//! tab for each open file. Supported languages get the server's language diagnostics (squiggles
+//! uncommitted files marked from git status, and a viewer (gpui-kit `Editor`) with a tab for each
+//! open file, which can be edited there (`edits.rs`). Supported languages get the server's language diagnostics (squiggles
 //! plus a problems strip) and hover. Markdown opens as a page, and Mermaid, SVG and HTML files
 //! as a picture; a toggle shows their source.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use bunshn_client::edit::plain;
 use bunshn_client::review::Comment;
 use bunshn_protocol::{
-    CodeSymbol, DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId,
+    CodeSymbol, DirEntry, DirtyStatus, FileText, LspDiagnostic, Request, Response, Severity,
+    ThreadId,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
@@ -111,6 +113,7 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
 
 use crate::BunshnApp;
 use crate::diagram::Kind;
+use crate::edits::put_text;
 use crate::image_gallery::label_pictures;
 use crate::linked_image;
 use crate::open_in::Place;
@@ -407,6 +410,7 @@ impl BunshnApp {
             return;
         }
         if self.files.thread != self.selected {
+            self.put_files_away(window, cx);
             let old = std::mem::take(&mut self.files);
             let mut kept = old.kept;
             if let Some(id) = old.thread.filter(|_| !old.views.is_empty()) {
@@ -416,6 +420,14 @@ impl BunshnApp {
             let back = self.selected.as_ref().and_then(|id| kept.remove(id));
             self.files.kept = kept;
             self.files.thread = self.selected.clone();
+            // With those that are not saved, also from the last run of the app.
+            let mut back = back;
+            for path in self.selected.iter().flat_map(|id| self.unsaved_of(id)) {
+                let (paths, _) = back.get_or_insert_default();
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
             if let Some((paths, shown)) = back {
                 let path = paths[shown].clone();
                 self.files.views = paths.into_iter().map(|p| self.new_view(p)).collect();
@@ -441,6 +453,20 @@ impl BunshnApp {
         }
         if self.code.stale {
             self.code_sync(cx);
+        }
+    }
+
+    /// Another thread's files take the place of these: what is typed in them stays, and is saved.
+    fn put_files_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.files.thread.clone() else {
+            return;
+        };
+        for ix in 0..self.files.views.len() {
+            let v = &mut self.files.views[ix];
+            let Some(e) = v.editor.take() else { continue };
+            let key = (id.clone(), v.path.clone());
+            self.edit_put_away(&key, plain(&e.read(cx).value()));
+            self.save_file(&key, false, window, cx);
         }
     }
 
@@ -515,13 +541,28 @@ impl BunshnApp {
         }
     }
 
+    /// The file that is shown, by its thread and path.
+    pub(crate) fn shown_file(&self) -> Option<(ThreadId, String)> {
+        let v = self.files.view()?;
+        Some((self.files.thread.clone()?, v.path.clone()))
+    }
+
+    /// The editor of an open file.
+    pub(crate) fn file_editor(&self, id: &ThreadId, path: &str) -> Option<Entity<EditorState>> {
+        let same = self.files.thread.as_ref() == Some(id);
+        let v = self.files.views.iter().find(|v| same && v.path == path)?;
+        v.editor.clone()
+    }
+
     /// Show `path` in its tab, or in a new one, and read it. A file read before keeps what it
     /// shows until the answer is in, and its scroll after that.
     pub(crate) fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.files.thread.clone() else {
             return;
         };
-        let markup = Markup::of(&path);
+        if let Some(left) = self.shown_file().filter(|(_, p)| *p != path) {
+            self.save_file(&left, false, window, cx);
+        }
         let ix = self.files.views.iter().position(|v| v.path == path);
         let ix = ix.unwrap_or_else(|| {
             let view = self.new_view(path.clone());
@@ -537,104 +578,189 @@ impl BunshnApp {
         if self.places_left(&path) > 0 {
             self.solve_sync(window, cx);
         }
-        self.request_in(
-            Request::ReadFile {
-                thread_id: id.clone(),
-                path: path.clone(),
-            },
-            window,
-            cx,
-            move |app, reply, window, cx| {
-                let cmds = app
-                    .route(&Request::LspHover {
-                        thread_id: id.clone(),
-                        path: path.clone(),
-                        line: 0,
-                        column: 0,
-                    })
-                    .cmds
-                    .clone();
-                let wrap = app.settings.wrap_code;
-                let mut changed = None;
-                // The user may be typing while an agent shows a file, or a comment on this one.
-                let focus = !app.offers.by_agent && !app.review.writing();
-                let Some(v) = app.viewing(&id, &path) else {
-                    return;
-                };
-                match reply {
-                    Some(Ok(Response::File(f))) => {
-                        let fresh = v.editor.is_none();
-                        v.size = f.size;
-                        v.truncated = f.truncated;
-                        v.binary = f.text.is_none();
-                        if let Some(text) = f.text {
-                            if markup == Some(Markup::Page) {
-                                if v.page_from.as_ref().is_none_or(|old| old.as_ref() != text) {
-                                    let source = SharedString::from(text.clone());
-                                    v.page_from = Some(source.clone());
-                                    changed = Some(source);
-                                }
-                            } else if let Some(Markup::Picture(kind)) = markup {
-                                v.text = text.clone().into();
-                                // A drawn page runs no scripts, so one that needs them may be empty.
-                                v.source |= fresh && kind == Kind::Html && text.contains("<script");
+        self.read_file(&(id, path), window, cx);
+    }
+
+    /// Read the file again. Its tab shows what it is now, with what is typed and not saved.
+    pub(crate) fn read_file(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.clone();
+        let req = Request::ReadFile {
+            thread_id: key.0.clone(),
+            path: key.1.clone(),
+        };
+        self.request_in(req, window, cx, move |app, reply, window, cx| {
+            match reply {
+                Some(Ok(Response::File(f))) => app.file_read(&key, f, window, cx),
+                Some(Err(e)) => {
+                    let kept = app.edit_unread(&key, &e);
+                    // Text from the last run, with no editor yet.
+                    let text = app.unsaved_text(&key).filter(|_| kept);
+                    if let Some(v) = app.viewing(&key.0, &key.1) {
+                        match text {
+                            Some(text) if v.editor.is_none() => {
+                                app.file_text(&key, text, window, cx)
                             }
-                            let lang = language(&path);
-                            // An editor puts its cursor in the middle when it is first laid out;
-                            // later it only brings it into view.
-                            v.editor = v.editor.take().filter(|_| v.goto.is_none());
-                            match &v.editor {
-                                Some(e) => e.update(cx, |s, cx| {
-                                    s.set_highlighter(lang, cx);
-                                    let (at, scroll) = (s.cursor_position(), s.scroll_offset());
-                                    s.set_value(text, window, cx);
-                                    let at = s.text().position_to_offset(&at);
-                                    s.set_selected_range(at..at, cx);
-                                    s.set_scroll_offset(scroll, cx);
-                                }),
-                                None => {
-                                    v.editor = Some(cx.new(|cx| {
-                                        EditorState::new(window, cx)
-                                            .language(lang)
-                                            .line_number(true)
-                                            .searchable(true)
-                                            .soft_wrap(wrap)
-                                            // As many as half the view has.
-                                            .cursor_surrounding_lines(Some(1000))
-                                            .active_line_only_when_focused(true)
-                                            .default_value(text)
-                                    }));
-                                }
-                            }
-                            if let Some(e) = &v.editor {
-                                let hover = Rc::new(ServerHover {
-                                    cmds,
-                                    thread: id.clone(),
-                                    path: path.clone(),
-                                    diags: v.hover_diags.clone(),
-                                });
-                                e.update(cx, |s, cx| {
-                                    s.lsp_mut().hover_provider = Some(hover);
-                                    s.refresh(cx);
-                                });
-                            }
-                            // Kept for the next answer, if the place was asked for twice.
-                            if let (Some(e), Some(at)) = (&v.editor, v.goto) {
-                                put_cursor(e, at, focus, window, cx);
-                            }
-                            if let Some(source) = changed {
-                                app.page_make(id.clone(), path.clone(), source, cx);
-                            }
-                            app.outline_fetch(id.clone(), path.clone(), cx);
-                            app.check_file(id, path, window, cx);
+                            Some(_) => {}
+                            None => v.error = Some(e),
                         }
                     }
-                    Some(Err(e)) => v.error = Some(e),
-                    _ => {}
                 }
-                cx.notify();
-            },
-        );
+                _ => {}
+            }
+            cx.notify();
+        });
+    }
+
+    /// The server's answer to `read_file`.
+    fn file_read(
+        &mut self,
+        key: &(ThreadId, String),
+        f: FileText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        if self.viewing(id, path).is_none() {
+            // Its tab is not here, but there may be text that is not saved.
+            if self.unsaved(id, path) {
+                self.edit_arrived(key, &f, window, cx);
+                self.edit_go_on(key, window, cx);
+            }
+            return;
+        }
+        let known = self.editing(key);
+        let text = f.text.is_some().then(|| self.edit_read(key, &f, cx));
+        let new = self.editing(key) && !known;
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        if new {
+            // One made only for reading does not tell what is typed.
+            v.editor = None;
+        }
+        let fresh = v.editor.is_none();
+        v.size = f.size;
+        v.truncated = f.truncated;
+        v.binary = text.is_none();
+        let Some(text) = text else {
+            if self.edit_unread(key, "it is no longer text") {
+                self.viewing(id, path)
+                    .into_iter()
+                    .for_each(|v| v.binary = false);
+            }
+            return;
+        };
+        // A drawn page runs no scripts, so one that needs them may be empty.
+        let html = Markup::of(path) == Some(Markup::Picture(Kind::Html));
+        v.source |= fresh && html && text.contains("<script");
+        self.file_text(key, text, window, cx);
+        self.file_drawn_again(key, window, cx);
+        self.edit_marks(key, cx);
+        self.edit_go_on(key, window, cx);
+    }
+
+    /// Put the text in the file's editor, at the place that was asked for.
+    fn file_text(
+        &mut self,
+        key: &(ThreadId, String),
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        let cmds = self
+            .route(&Request::LspHover {
+                thread_id: id.clone(),
+                path: path.clone(),
+                line: 0,
+                column: 0,
+            })
+            .cmds
+            .clone();
+        let wrap = self.settings.wrap_code;
+        // The user may be typing while an agent shows a file, or a comment on this one.
+        let focus = !self.offers.by_agent && !self.review.writing();
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        let lang = language(path);
+        // An editor puts its cursor in the middle when it is first laid out; later it only
+        // brings it into view.
+        v.editor = v.editor.take().filter(|_| v.goto.is_none());
+        let fresh = v.editor.is_none();
+        let e = match v.editor.take() {
+            Some(e) => {
+                put_text(&e, &text, window, cx);
+                e
+            }
+            None => cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language(lang)
+                    .line_number(true)
+                    .searchable(true)
+                    .soft_wrap(wrap)
+                    // As many as half the view has.
+                    .cursor_surrounding_lines(Some(1000))
+                    .active_line_only_when_focused(true)
+                    .default_value(text)
+            }),
+        };
+        v.editor = Some(e.clone());
+        let hover = Rc::new(ServerHover {
+            cmds,
+            thread: id.clone(),
+            path: path.clone(),
+            diags: v.hover_diags.clone(),
+        });
+        e.update(cx, |s, cx| {
+            s.lsp_mut().hover_provider = Some(hover);
+            s.refresh(cx);
+        });
+        // Kept for the next answer, if the place was asked for twice.
+        if let Some(at) = v.goto {
+            put_cursor(&e, at, focus, window, cx);
+        }
+        if fresh {
+            self.edit_shown(key, &e, window, cx);
+        }
+    }
+
+    /// The file has another text on the server, which the editor has too: draw its page or
+    /// picture, and look for problems and definitions.
+    pub(crate) fn file_drawn_again(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        let Some(text) = v.editor.as_ref().map(|e| e.read(cx).value()) else {
+            return;
+        };
+        let mut changed = None;
+        match Markup::of(path) {
+            Some(Markup::Page) => {
+                if v.page_from.as_ref() != Some(&text) {
+                    v.page_from = Some(text.clone());
+                    changed = Some(text);
+                }
+            }
+            Some(Markup::Picture(_)) => v.text = text,
+            None => {}
+        }
+        if let Some(source) = changed {
+            self.page_make(id.clone(), path.clone(), source, cx);
+        }
+        self.outline_fetch(id.clone(), path.clone(), cx);
+        self.check_file(id.clone(), path.clone(), window, cx);
     }
 
     /// Make a Markdown file's page. Finding the pictures parses the whole text (0.8 s for 1 MB),
@@ -756,10 +882,19 @@ impl BunshnApp {
 
     /// Close the file in tab `ix`. When it was the one shown, the one before it takes its place.
     fn close_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let files = &mut self.files;
-        if ix >= files.views.len() {
+        let Some(path) = self.files.views.get(ix).map(|v| v.path.clone()) else {
+            return;
+        };
+        if let Some(id) = self.files.thread.clone()
+            && !self.edit_close(&(id, path.clone()), window, cx)
+        {
+            // It goes once it is saved. Until then, and if it cannot be, the user sees why.
+            if ix != self.files.shown {
+                self.open_file(path, window, cx);
+            }
             return;
         }
+        let files = &mut self.files;
         files.views.remove(ix);
         let was_shown = ix == files.shown;
         if ix < files.shown || was_shown {
@@ -769,6 +904,24 @@ impl BunshnApp {
         match next {
             Some(path) => self.open_file(path, window, cx),
             None => cx.notify(),
+        }
+    }
+
+    /// Close the file's tab, wherever it is now.
+    pub(crate) fn close_path(
+        &mut self,
+        (id, path): &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.files.thread.as_ref() == Some(id);
+        let ix = self
+            .files
+            .views
+            .iter()
+            .position(|v| same && v.path == *path);
+        if let Some(ix) = ix {
+            self.close_file(ix, window, cx);
         }
     }
 
@@ -818,7 +971,13 @@ impl BunshnApp {
     }
 
     /// Put the viewed file's cursor at `line`, `column` (scrolling to it).
-    fn files_goto(&mut self, line: u32, column: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn files_goto(
+        &mut self,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(v) = self.files.view_mut() else {
             return;
         };
@@ -1210,6 +1369,8 @@ impl BunshnApp {
             // Two files of the same name also say where they are.
             let twin = views.iter().filter(|o| file_name(&o.path) == name).count() > 1;
             let place = Some(folder(&v.path)).filter(|f| twin && !f.is_empty());
+            let unsaved = self.files.thread.as_ref();
+            let unsaved = unsaved.is_some_and(|id| self.unsaved(id, &v.path));
             let label = div()
                 .flex()
                 .items_baseline()
@@ -1224,6 +1385,10 @@ impl BunshnApp {
                             .text_color(pal.muted_fg)
                             .child(crate::shell::ellipsize_middle(place, 20)),
                     )
+                })
+                .when(unsaved, |d| {
+                    let dot = div().flex_none().size(px(7.)).rounded_full();
+                    d.items_center().child(dot.bg(pal.warning_fg))
                 });
             let tip = match v.size {
                 0 => v.path.clone(),
@@ -1349,7 +1514,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The viewed file in a read-only editor, or a hint.
+    /// The viewed file in its editor, or a hint.
     fn render_file_view(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: String| {
             div()
@@ -1359,7 +1524,7 @@ impl BunshnApp {
                 .child(text)
                 .into_any_element()
         };
-        let Some(v) = self.files.view() else {
+        let (Some(v), Some(key)) = (self.files.view(), self.shown_file()) else {
             return note("No file open".into());
         };
         if let Some(solving) = self.render_solving(cx) {
@@ -1372,11 +1537,19 @@ impl BunshnApp {
             // A page still being made: not its source in the meantime.
             _ if v.page_from.is_some() && v.page.is_none() && !v.source => note("Loading…".into()),
             (Some(ed), None) => div()
+                .relative()
+                .overflow_hidden()
                 .flex_1()
                 .min_h_0()
                 .font_family(crate::theme::mono())
                 .text_size(px(crate::theme::text::SM))
-                .child(Editor::new(ed).readonly(true).bordered(false).h_full())
+                .child(
+                    Editor::new(ed)
+                        .readonly(self.read_only(&key))
+                        .bordered(false)
+                        .h_full(),
+                )
+                .children(self.render_clash(&key, ed, pal, cx))
                 .into_any_element(),
             (None, None) => note("Loading…".into()),
         };
@@ -1392,10 +1565,14 @@ impl BunshnApp {
                         .text_size(px(crate::theme::text::SM))
                         .bg(pal.muted)
                         .text_color(pal.warning_fg)
-                        .child("Large file: showing the first 1 MB."),
+                        .child(format!(
+                            "{}, read only. Only the start is shown",
+                            size_label(v.size)
+                        )),
                 )
             })
             .child(body)
+            .children(self.render_edit_note(&key, pal, cx))
             .when(!v.diags.is_empty(), |d| {
                 d.child(problems_list(pal, &v.diags, cx))
             })
@@ -1557,6 +1734,7 @@ mod tests {
                         size,
                         text,
                         truncated,
+                        version: None,
                     };
                     let _ = cmd.reply.try_send(Ok(Response::File(file)));
                 }
@@ -1608,6 +1786,7 @@ mod tests {
                         size: 4,
                         text: Some("# Hi".into()),
                         truncated: false,
+                        version: None,
                     })));
                 }
             }
@@ -1687,6 +1866,7 @@ mod tests {
                         size: 4,
                         text: Some("one\n".repeat(lines)),
                         truncated: false,
+                        version: None,
                     }),
                     _ => continue,
                 };

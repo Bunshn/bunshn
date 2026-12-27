@@ -9,7 +9,7 @@ use bunshn_protocol::{
     Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
     Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate,
     SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
-    UpdateMethod, Workspace,
+    UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -634,6 +634,8 @@ impl Rig {
                 default_thread_id: ThreadId(String::new()),
                 single_thread: false,
                 steering: String::new(),
+                actions: Vec::new(),
+                setup: Default::default(),
                 update_method: Default::default(),
                 folders: Vec::new(),
             },
@@ -10152,6 +10154,143 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
     server.shutdown().await;
 }
 
+/// An action runs by a press of the user, without a question, once at a time and in the thread's
+/// folder. The agent sees it and learns of the saved commands, but has no tool to start, add or
+/// change one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_runs_only_by_the_users_press() {
+    use bunshn_protocol::{ProjectAction, RunOp};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let action = |name: &str, run: &str| ProjectAction {
+        name: name.into(),
+        run: run.into(),
+        new_worktree: false,
+    };
+    let dirs = match cfg!(windows) {
+        true => "\"$env:BUNSHN_PROJECT_DIR|$env:BUNSHN_WORKSPACE_DIR\" > dirs.txt; exit 3",
+        false => "echo \"$BUNSHN_PROJECT_DIR|$BUNSHN_WORKSPACE_DIR\" > dirs.txt; exit 3",
+    };
+    let set = |actions| Request::SetProjectActions {
+        project_id: rig.project.id.clone(),
+        actions,
+    };
+    let saved = vec![action("Dev", "sleep 60"), action("Dirs", dirs)];
+    let twice = set(vec![action("a", "x"), action("A", "y")]);
+    let set = set(saved.clone());
+    assert!(rig.try_call(twice).await.is_err());
+    rig.call(set).await;
+    let press = |name: &str| Request::RunAction {
+        thread_id: me.clone(),
+        name: name.into(),
+    };
+    let one = |r: Response| match r {
+        Response::Runs(mut runs) if runs.len() == 1 => runs.remove(0),
+        other => panic!("{other:?}"),
+    };
+    let none = rig.try_call(press("sleep 60")).await.unwrap_err();
+    assert!(none.message.contains("no action"), "{}", none.message);
+
+    // A second press gives the same run. A name counts whatever its case.
+    let dev = one(rig.call(press("Dev")).await);
+    assert_eq!(
+        (dev.action.as_deref(), &*dev.command),
+        (Some("Dev"), "sleep 60")
+    );
+    assert_eq!(one(rig.call(press("dev")).await).id, dev.id);
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let first = one(rig.call(press("Dirs")).await);
+    let said = mcp
+        .say("read_command", json!({"id": first.id, "wait_seconds": 20}))
+        .await;
+    assert!(said.contains("the user's action Dirs"), "{said}");
+    assert!(said.contains("exit code 3"), "{said}");
+    let wrote = std::fs::read(dir.join("dirs.txt")).unwrap();
+    let wrote = String::from_utf8_lossy(&wrote).replace('\0', "");
+    let here = dir.to_string_lossy();
+    assert!(wrote.contains(&format!("{here}|{here}")), "{wrote}");
+
+    // A message about it names the command, and has its output only if there is some.
+    let fix = |id| Request::PrepareRunFix {
+        thread_id: me.clone(),
+        id,
+    };
+    let Response::CheckFix { text, files } = rig.call(fix(first.id)).await else {
+        panic!("expected a message")
+    };
+    assert!(
+        text.contains("\"Dirs\"") && text.contains("exit code 3"),
+        "{text}"
+    );
+    assert!(files.is_empty(), "{files:?}");
+    assert!(rig.try_call(fix(dev.id)).await.is_err());
+
+    // Run again takes the place of the last run.
+    let again = one(rig.call(press("Dirs")).await);
+    assert!(again.id > first.id);
+    let get = || Request::GetRuns {
+        thread_id: me.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get()).await else {
+        panic!("expected runs")
+    };
+    let ids: Vec<_> = runs.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [dev.id, again.id]);
+
+    // The agent is told of the commands, and its own way to run one still asks.
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    let run = tools.iter().find(|t| t["name"] == "run_command").unwrap();
+    let about = run["description"].as_str().unwrap();
+    assert!(about.contains("\n- Dev: sleep 60"), "{about}");
+    for tool in &tools {
+        let takes = tool["inputSchema"].to_string();
+        let changes = tool["annotations"]["readOnlyHint"] != true;
+        assert!(!(changes && takes.contains("\"actions\"")), "{tool}");
+        assert!(!tool["name"].as_str().unwrap().contains("action"), "{tool}");
+    }
+    let asked = mcp.say(
+        "run_command",
+        json!({"command": "echo x", "wait_seconds": 0}),
+    );
+    let (said, ()) = tokio::join!(asked, async {
+        let ask = approval_id(&rig.wait_event(asks_to_run).await);
+        rig.answer(&ask, ApprovalDecision::Deny, None).await;
+    });
+    assert!(said.contains("did not run"), "{said}");
+
+    // Archiving the thread ends it, and nothing starts there any more.
+    rig.call(Request::Run {
+        thread_id: me.clone(),
+        id: dev.id,
+        op: RunOp::Stop,
+    })
+    .await;
+    let child = rig.new_thread("Put away").await;
+    let there = |name: &str| Request::RunAction {
+        thread_id: child.clone(),
+        name: name.into(),
+    };
+    rig.call(there("Dev")).await;
+    rig.call(Request::ArchiveThread {
+        thread_id: child.clone(),
+        archived: true,
+    })
+    .await;
+    assert!(rig.try_call(there("Dev")).await.is_err());
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects[0].actions, saved);
+    server.shutdown().await;
+}
+
 /// A command that does not mind Ctrl+C is stopped all the same, with what it started, and so are
 /// all of a thread that is put away. Windows keeps a file that a program has open.
 #[tokio::test(flavor = "multi_thread")]
@@ -11554,6 +11693,119 @@ async fn files_and_rewind_cover_every_folder_of_a_project() {
     })
     .await;
     assert!(!more.join("css/b.css").exists() && more.join("css/a.css").exists());
+    server.shutdown().await;
+}
+
+async fn written(rig: &mut Rig, path: &str, base: Option<&str>, text: &str) -> Written {
+    let write = Request::WriteFile {
+        thread_id: rig.thread.clone(),
+        path: path.into(),
+        base: base.map(str::to_owned),
+        text: text.into(),
+    };
+    match rig.call(write).await {
+        Response::Written(w) => w,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn version_there(rig: &mut Rig, path: &str) -> String {
+    let read = Request::ReadFile {
+        thread_id: rig.thread.clone(),
+        path: path.into(),
+    };
+    match rig.call(read).await {
+        Response::File(f) => f.version.unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A file that the user edits: saved on the version they saw only, every client and thread of
+/// the checkout hears of it, and the agents are told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_saved_only_on_what_the_user_saw() {
+    let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+    init_repo(&dir);
+    std::fs::write(dir.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+    std::fs::write(more.join("b.txt"), "b\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let beside = rig.new_thread("beside").await;
+    let mut other = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+
+    let seen = version_there(&mut rig, "a.txt").await;
+    let saved = written(&mut rig, "a.txt", Some(&seen), "one\n2\n").await;
+    let Written::Saved { version } = saved else {
+        panic!("{saved:?}");
+    };
+    let on_disk = || std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert_eq!(on_disk(), "one\r\n2\r\n");
+    for thread in [&me, &beside] {
+        terminal_until(&mut other.rx, 0, &mut Vec::new(), |e, _| {
+            matches!(e, EphemeralEvent::FileChanged { thread_id, path, version: v }
+                if thread_id == thread && path == "a.txt" && *v == version)
+        })
+        .await;
+    }
+    // The other client still has the old one: it gets the new text, and nothing is written.
+    let late = written(&mut other, "a.txt", Some(&seen), "late\n").await;
+    let Written::Changed(now) = late else {
+        panic!("{late:?}");
+    };
+    assert_eq!(now.version.as_deref(), Some(version.as_str()));
+    assert_eq!(on_disk(), "one\r\n2\r\n");
+    let again = written(&mut other, "a.txt", now.version.as_deref(), "one\n3\n").await;
+    assert!(matches!(again, Written::Saved { .. }));
+
+    // The agent hears of it with the next prompt, once, and not of what was refused.
+    turn_in(&mut rig, &me, &dir, "next [text]").await;
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let note = "the user edited the file `a.txt` since your last turn";
+    assert_eq!(rig.fake_log().matches(note).count(), 1);
+
+    // Deleted meanwhile: only made again when that is asked for.
+    let seen = version_there(&mut rig, "a.txt").await;
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    let gone = written(&mut rig, "a.txt", Some(&seen), "x\n").await;
+    assert!(gone == Written::Gone && !dir.join("a.txt").exists());
+    let made = written(&mut rig, "a.txt", None, "x\n").await;
+    assert!(matches!(made, Written::Saved { .. }) && on_disk() == "x\n");
+
+    // The project's other folders, and nothing beside them.
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![more.to_string_lossy().into_owned()],
+    })
+    .await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("expected projects")
+    };
+    let folder = projects[0].folders[0].replace('\\', "/");
+    let b = format!("{folder}/b.txt");
+    let seen = version_there(&mut rig, &b).await;
+    let saved = written(&mut rig, &b, Some(&seen), "c\n").await;
+    assert!(matches!(saved, Written::Saved { .. }));
+    assert_eq!(std::fs::read(more.join("b.txt")).unwrap(), b"c\n");
+    for path in [
+        format!("{folder}/../x"),
+        format!("{folder}-2/x"),
+        "../x".into(),
+        ".git/config".into(),
+        ".git/hooks/pre-commit".into(),
+    ] {
+        for base in [None, Some(seen.clone())] {
+            let write = Request::WriteFile {
+                thread_id: me.clone(),
+                path: path.clone(),
+                base,
+                text: "x".into(),
+            };
+            assert!(rig.try_call(write).await.is_err(), "{path}");
+        }
+    }
+    drop((rig, other));
     server.shutdown().await;
 }
 
@@ -16167,6 +16419,837 @@ async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
     assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
     assert!(m.on_remote() && m.worktree.exists());
     m.server.shutdown().await;
+}
+
+// ---- a new worktree is made ready (`setup.rs`) ----
+
+/// Lines for the shell that actions run in: write `word` in the worktree, or in the project.
+fn write_line(word: &str, in_project: bool) -> String {
+    match (cfg!(windows), in_project) {
+        (true, true) => format!("Add-Content \"$env:BUNSHN_PROJECT_DIR/lines.log\" {word}"),
+        (true, false) => format!("Add-Content lines.log {word}"),
+        (false, true) => format!("echo {word} >> \"$BUNSHN_PROJECT_DIR/lines.log\""),
+        (false, false) => format!("echo {word} >> lines.log"),
+    }
+}
+
+fn lines_of(dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(dir.join("lines.log")).unwrap_or_default();
+    text.lines().map(|l| l.trim().to_owned()).collect()
+}
+
+/// Goes on once the project has a file `go`.
+fn until_go() -> &'static str {
+    match cfg!(windows) {
+        true => "while (!(Test-Path \"$env:BUNSHN_PROJECT_DIR/go\")) { sleep -m 50 }",
+        false => "while [ ! -e \"$BUNSHN_PROJECT_DIR/go\" ]; do sleep 0.05; done",
+    }
+}
+
+/// Fails as long as the project has no file `go`.
+fn needs_go() -> &'static str {
+    match cfg!(windows) {
+        true => "if (!(Test-Path \"$env:BUNSHN_PROJECT_DIR/go\")) { exit 3 }",
+        false => "test -e \"$BUNSHN_PROJECT_DIR/go\" || exit 3",
+    }
+}
+
+/// A project with files that git ignores, whose new worktrees get `.env` and run `marked`.
+async fn setup_rig(server: &Server, dir: &Path, marked: &[(&str, String)]) -> Rig {
+    init_repo(dir);
+    std::fs::write(dir.join(".gitignore"), ".env*\n*.log\ngo\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "ignore"]);
+    std::fs::write(dir.join(".env"), "A=1").unwrap();
+    let mut rig = Rig::new(server.pairing(), dir).await;
+    let project_id = rig.project.id.clone();
+    let action = |name: &str, run: &str, new_worktree| bunshn_protocol::ProjectAction {
+        name: name.into(),
+        run: run.into(),
+        new_worktree,
+    };
+    let marked = marked.iter().map(|(name, run)| action(name, run, true));
+    let other = action("Other", &write_line("other", false), false);
+    let actions = std::iter::once(other).chain(marked).collect();
+    rig.call(Request::SetProjectActions {
+        project_id: project_id.clone(),
+        actions,
+    })
+    .await;
+    let copy = vec![".env".to_owned()];
+    rig.call(Request::SetProjectSetup {
+        project_id,
+        setup: bunshn_protocol::ProjectSetup { copy },
+    })
+    .await;
+    rig
+}
+
+/// Start a thread in a worktree of its own: it, and its folder.
+async fn start_in_worktree(rig: &mut Rig, text: &str) -> PathBuf {
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::New(rig.project.id.clone()),
+        text: text.into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: true,
+            base: None,
+        }),
+        files: Vec::new(),
+    });
+    let Response::Thread(t) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    rig.thread = t.id.clone();
+    worktree_of(&t)
+}
+
+fn worktree_of(t: &bunshn_protocol::Thread) -> PathBuf {
+    match &t.workspace {
+        bunshn_protocol::Workspace::Worktree { path, .. } => path.into(),
+        main => panic!("not in a worktree: {main:?}"),
+    }
+}
+
+/// Wait for the thread's setup to be as `want` says, from now on.
+async fn wait_setup(
+    rig: &mut Rig,
+    want: impl Fn(&bunshn_protocol::SetupState) -> bool,
+) -> bunshn_protocol::SetupState {
+    let id = rig.thread.clone();
+    let e = rig
+        .wait_event(|e| {
+            matches!(e, Event::SetupChanged { thread_id, setup: Some(s) }
+                     if *thread_id == id && want(s))
+        })
+        .await;
+    let Event::SetupChanged { setup: Some(s), .. } = e else {
+        unreachable!()
+    };
+    s
+}
+
+fn failed(s: &bunshn_protocol::SetupState) -> Option<String> {
+    s.steps.iter().find_map(|s| match &s.state {
+        bunshn_protocol::StepState::Failed(why) => Some(why.clone()),
+        _ => None,
+    })
+}
+
+/// The files come first, then each marked action after the one before it, and the message last.
+/// A sub-thread that an agent starts gets the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_is_ready_before_the_first_message() {
+    use bunshn_protocol::{SetupWork, StepState};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let has_env = match cfg!(windows) {
+        true => "if (!(Test-Path .env)) { exit 9 }",
+        false => "test -e .env || exit 9",
+    };
+    let one = format!("{has_env}; {}; {}", until_go(), write_line("one", false));
+    let marked = [("One", one), ("Two", write_line("two", false))];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let s = wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    let copied = SetupWork::Copy {
+        files: vec![".env".into()],
+        count: 1,
+    };
+    assert_eq!(
+        (&s.steps[0].work, &s.steps[0].state),
+        (&copied, &StepState::Done)
+    );
+    assert_eq!((s.steps.len(), s.waits, s.ended_at), (3, true, None));
+    assert_eq!(s.steps[2].state, StepState::Waits);
+    // A message after it waits too, and behind it.
+    rig.call(Request::SendPrompt {
+        thread_id: rig.thread.clone(),
+        text: "second [text]".into(),
+    })
+    .await;
+    let get = Request::GetRuns {
+        thread_id: rig.thread.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get).await else {
+        panic!("expected runs")
+    };
+    assert_eq!((runs.len(), runs[0].setup), (1, true));
+    assert!(user_texts(&mut rig).await.is_empty());
+    assert!(lines_of(&tree).is_empty());
+
+    std::fs::write(dir.join("go"), "").unwrap();
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert!(s.ok() && !s.waits, "{s:?}");
+    assert_eq!(lines_of(&tree), ["one", "two"]);
+    wait_users(&mut rig, &["first [text]", "second [text]"]).await;
+    // The second turn needs to know nothing of it.
+    let id = rig.thread.clone();
+    rig.wait_event(
+        |e| matches!(e, Event::SetupChanged { thread_id, setup: None } if *thread_id == id),
+    )
+    .await;
+
+    // An agent's own sub-thread.
+    std::fs::remove_file(dir.join("go")).unwrap();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let made = mcp
+        .say(
+            "spawn_thread",
+            json!({"prompt": "child [text]", "worktree": true}),
+        )
+        .await;
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    rig.thread = ThreadId(made["thread_id"].as_str().unwrap().into());
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    wait_users(&mut rig, &["child [text]"]).await;
+    server.shutdown().await;
+}
+
+/// After a step that failed nothing runs and nothing is sent, also over a restart, until the
+/// user says "Run again" or "Start anyway".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_fails_leaves_it_to_the_user() {
+    use bunshn_protocol::{RunOp, StepState};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [
+        ("Needs", needs_go().to_owned()),
+        ("After", write_line("after", false)),
+        ("Slow", format!("{}; exit 0", until_go())),
+    ];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let main = rig.thread.clone();
+    turn_in(&mut rig, &main, &dir, "[text]").await;
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert_eq!(failed(&s).as_deref(), Some("exit code 3"));
+    assert!(s.waits && s.steps[2].state == StepState::Waits, "{s:?}");
+    // An agent that waits for the thread is told, or it would wait for ever.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let said = mcp.say("wait_thread", json!({"thread_id": thread.0})).await;
+    assert!(said.contains("setup"), "{said}");
+    drop((mcp, rig));
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(failed(&w.snapshot.unwrap().setups[0]), failed(&s));
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(user_texts(&mut rig).await.is_empty() && lines_of(&tree).is_empty());
+    let retry = || Request::RetrySetup {
+        thread_id: thread.clone(),
+    };
+
+    // Again: from the step that failed. A step the user stops failed too.
+    std::fs::write(dir.join("go"), "").unwrap();
+    rig.call(retry()).await;
+    wait_setup(&mut rig, |s| s.steps[2].state == StepState::Done).await;
+    assert!(rig.try_call(retry()).await.is_err());
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert!(s.ok(), "{s:?}");
+    assert_eq!(lines_of(&tree), ["after"]);
+    wait_users(&mut rig, &["first [text]"]).await;
+
+    std::fs::remove_file(dir.join("go")).unwrap();
+    let slow = format!("{}; exit 0", until_go());
+    rig.call(Request::SetProjectActions {
+        project_id: rig.project.id.clone(),
+        actions: vec![bunshn_protocol::ProjectAction {
+            name: "Slow".into(),
+            run: slow,
+            new_worktree: true,
+        }],
+    })
+    .await;
+    start_in_worktree(&mut rig, "other [text]").await;
+    let thread = rig.thread.clone();
+    let s = wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    rig.call(Request::Run {
+        thread_id: thread.clone(),
+        id: s.steps[1].run.unwrap(),
+        op: RunOp::Stop,
+    })
+    .await;
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert_eq!(failed(&s).as_deref(), Some("stopped"));
+    assert!(user_texts(&mut rig).await.is_empty());
+
+    // Start anyway, while it runs again: the setup goes on, and the message goes once.
+    rig.events.clear();
+    rig.call(Request::RetrySetup {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_setup(&mut rig, |s| s.steps[1].state == StepState::Runs).await;
+    for _ in 0..2 {
+        rig.call(Request::SkipSetup {
+            thread_id: thread.clone(),
+        })
+        .await;
+    }
+    wait_users(&mut rig, &["other [text]"]).await;
+    rig.wait_idle_after_turn().await;
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(user_texts(&mut rig).await, ["other [text]"]);
+    server.shutdown().await;
+}
+
+/// Wait for a file that something else makes.
+async fn wait_file(path: &Path) {
+    let made = async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), made)
+        .await
+        .expect("no such file");
+}
+
+async fn in_box(server: &Server, thread: &ThreadId) -> Option<String> {
+    let w = welcome(server.pairing(), None).await.2;
+    let to = MessageTo::Thread(thread.clone());
+    let mut kept = w.unsent.into_iter();
+    kept.find(|u| u.to == to).map(|u| u.text)
+}
+
+/// A worktree that goes before its thread's first message went gives that back: it is never sent
+/// into the project's own checkout, also not by the next start of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_that_goes_gives_its_message_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Needs", needs_go().to_owned())];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    rig.call(Request::SendPrompt {
+        thread_id: thread.clone(),
+        text: "second [text]".into(),
+    })
+    .await;
+    let typed = Unsent {
+        text: "typed".into(),
+        ..Unsent::nothing(MessageTo::Thread(thread.clone()))
+    };
+    rig.call(Request::SetUnsent(typed)).await;
+    rig.call(Request::RemoveWorktree {
+        thread_id: thread.clone(),
+        delete_branch: true,
+        force: true,
+    })
+    .await;
+    assert!(!tree.exists());
+    let all = "first [text]\nsecond [text]\ntyped";
+    assert_eq!(in_box(&server, &thread).await.as_deref(), Some(all));
+    let w = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert!(w.queued.is_empty() && w.setups.is_empty());
+    drop(rig);
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    assert_eq!(in_box(&server, &thread).await.as_deref(), Some(all));
+    server.shutdown().await;
+}
+
+/// "Start anyway" and the end of the worktree stop a copy that takes long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_copy_can_be_stopped() {
+    use bunshn_protocol::StepState;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = setup_rig(&server, &dir, &[]).await;
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    let big = std::fs::File::create(dir.join(".env.big")).unwrap();
+    big.set_len(400_000_000).unwrap();
+    rig.call(Request::SetProjectSetup {
+        project_id: rig.project.id.clone(),
+        setup: bunshn_protocol::ProjectSetup {
+            copy: vec![".env*".into()],
+        },
+    })
+    .await;
+
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let there = tree.join(".env.big");
+    wait_setup(&mut rig, |s| s.steps[0].state == StepState::Runs).await;
+    wait_file(&there).await;
+    rig.call(Request::SkipSetup {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert_eq!(failed(&s).as_deref(), Some("stopped"));
+    assert!(!there.exists(), "nothing half copied stays");
+    wait_users(&mut rig, &["first [text]"]).await;
+
+    let tree = start_in_worktree(&mut rig, "other [text]").await;
+    wait_file(&tree.join(".env.big")).await;
+    let thread = rig.thread.clone();
+    rig.call(Request::RemoveWorktree {
+        thread_id: thread.clone(),
+        delete_branch: true,
+        force: true,
+    })
+    .await;
+    assert!(!tree.exists());
+    let back = in_box(&server, &thread).await;
+    assert_eq!(back.as_deref(), Some("other [text]"));
+
+    // More than goes into a worktree says so.
+    big.set_len(600_000_000).unwrap();
+    start_in_worktree(&mut rig, "third [text]").await;
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    let why = failed(&s).unwrap();
+    assert!(why.contains("600 MB") && why.contains("500 MB"), "{why}");
+    drop(big);
+    server.shutdown().await;
+}
+
+/// The setup runs the command it was asked to, not what still runs under its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_takes_no_older_command_for_its_own() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Needs", needs_go().to_owned())];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    let set = |run: String| Request::SetProjectActions {
+        project_id: rig.project.id.clone(),
+        actions: vec![bunshn_protocol::ProjectAction {
+            name: "Slow".into(),
+            run,
+            new_worktree: true,
+        }],
+    };
+    let (old, new) = (set(until_go().to_owned()), set(write_line("new", false)));
+    rig.call(old).await;
+    rig.call(Request::RunAction {
+        thread_id: thread.clone(),
+        name: "Slow".into(),
+    })
+    .await;
+    rig.call(new).await;
+    // Of the first try.
+    rig.events.clear();
+    let retry = || Request::RetrySetup {
+        thread_id: thread.clone(),
+    };
+    rig.call(retry()).await;
+    let s = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    let why = failed(&s).unwrap();
+    assert!(why.contains("older command"), "{why}");
+    assert!(user_texts(&mut rig).await.is_empty() && lines_of(&tree).is_empty());
+
+    std::fs::write(dir.join("go"), "").unwrap();
+    let get = || Request::GetRuns {
+        thread_id: thread.clone(),
+    };
+    loop {
+        let Response::Runs(runs) = rig.call(get()).await else {
+            panic!("expected runs")
+        };
+        if runs.iter().all(|r| r.ended_at.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(retry()).await;
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&tree), ["new"]);
+    wait_users(&mut rig, &["first [text]"]).await;
+    server.shutdown().await;
+}
+
+/// An agent, also one with access to everything, can neither change what a new worktree gets nor
+/// answer for the user when that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_tool_reaches_the_setup() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Needs", needs_go().to_owned())];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let (main, project) = (rig.thread.clone(), rig.project.id.clone());
+    rig.call(Request::SetAgentAccess {
+        thread_id: main.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    turn_in(&mut rig, &main, &dir, "[text]").await;
+    start_in_worktree(&mut rig, "first [text]").await;
+    let failed_so = wait_setup(&mut rig, |s| s.ended_at.is_some()).await;
+    assert!(failed_so.waits, "{failed_so:?}");
+    let before = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().any(|t| t["name"] == "update_project"));
+    let about = |s: &str| {
+        ["setup", "action", "copy", "trust"]
+            .iter()
+            .any(|w| s.contains(w))
+    };
+    let fields = ["\"setup\"", "\"actions\"", "\"copy\"", "\"new_worktree\""];
+    for tool in &tools {
+        assert!(!about(tool["name"].as_str().unwrap()), "{tool}");
+        let takes = tool["inputSchema"].to_string();
+        assert!(!fields.iter().any(|f| takes.contains(f)), "{tool}");
+        let takes = tool["inputSchema"]["properties"].as_object();
+        for name in takes.into_iter().flat_map(|p| p.keys()) {
+            assert!(!about(name), "{tool}");
+        }
+    }
+    let thread = rig.thread.0.clone();
+    for name in [
+        "set_project_setup",
+        "set_project_actions",
+        "run_action",
+        "skip_setup",
+        "retry_setup",
+        "SkipSetup",
+        "get_shared_actions",
+        "trust_actions",
+        "TrustActions",
+        "forget_actions_trust",
+        "write_file",
+        "WriteFile",
+    ] {
+        let args = json!({"thread_id": thread, "project": project.0, "name": "Needs"});
+        let said = mcp.tool(name, args).await;
+        assert!(said.is_err_and(|e| e.contains("unknown tool")), "{name}");
+    }
+    // What a tool does not take changes nothing, and a message from an agent waits as the
+    // user's does.
+    let more = json!({
+        "project": project.0,
+        "actions": [],
+        "setup": {"copy": ["*"]},
+        "copy": ["*"],
+    });
+    let _ = mcp.tool("update_project", more).await;
+    let more = json!({"thread_id": thread, "text": "go on [text]"});
+    mcp.tool("send_message", more).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = welcome(server.pairing(), None).await.2.snapshot.unwrap();
+    assert_eq!(after.projects, before.projects);
+    assert_eq!(after.setups, before.setups);
+    assert!(user_texts(&mut rig).await.is_empty());
+    server.shutdown().await;
+}
+
+/// Write the actions that the repository in `dir` brings: name, command, in new worktrees.
+fn write_repo_actions(dir: &Path, actions: &[(&str, &str, bool)]) {
+    let actions = actions.iter().map(|(name, run, new)| {
+        let (name, run) = (name.to_string(), run.to_string());
+        serde_json::json!({"name": name, "run": run, "newWorktree": new})
+    });
+    let file = serde_json::json!({"version": 1, "actions": actions.collect::<Vec<_>>()});
+    std::fs::create_dir_all(dir.join(".bunshn")).unwrap();
+    std::fs::write(dir.join(".bunshn/actions.json"), file.to_string()).unwrap();
+}
+
+async fn look(rig: &mut Rig, thread: &ThreadId) -> bunshn_protocol::SharedActions {
+    let thread_id = thread.clone();
+    match rig.call(Request::GetSharedActions { thread_id }).await {
+        Response::SharedActions(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Run the action, and wait for its end. The error is what the server refused it with.
+async fn press(rig: &mut Rig, thread: &ThreadId, name: &str) -> Result<(), String> {
+    let run = Request::RunAction {
+        thread_id: thread.clone(),
+        name: name.into(),
+    };
+    let run = match rig.try_call(run).await {
+        Ok(Response::Runs(mut runs)) => runs.remove(0),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => return Err(e.message),
+    };
+    for _ in 0..600 {
+        let thread_id = thread.clone();
+        let Response::Runs(runs) = rig.call(Request::GetRuns { thread_id }).await else {
+            panic!("expected runs")
+        };
+        if runs.iter().all(|r| r.id != run.id || r.ended_at.is_some()) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{name} does not end");
+}
+
+/// A repository's commands run only while its file is, byte for byte, one that the user trusted,
+/// and only a client on this machine can trust: no paired device, and no agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repositorys_commands_run_only_as_they_were_trusted() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let none = look(&mut rig, &me).await;
+    assert!(none.version.is_empty() && none.actions.is_empty() && !none.trusted);
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+
+    let (one, evil) = (write_line("one", false), write_line("evil", false));
+    write_repo_actions(&dir, &[("One", &one, false)]);
+    let good = std::fs::read(dir.join(".bunshn/actions.json")).unwrap();
+    let file = dir.join(".bunshn/actions.json");
+    let s = look(&mut rig, &me).await;
+    assert_eq!(s.actions[0].run, one);
+    assert!(!s.trusted && s.last.is_none() && s.may_trust, "{s:?}");
+    let trust = |version: &str| Request::TrustActions {
+        thread_id: me.clone(),
+        version: version.into(),
+    };
+    let project_id = rig.project.id.clone();
+    let forget = || Request::ForgetActionsTrust {
+        project_id: project_id.clone(),
+    };
+    assert!(press(&mut rig, &me, "One").await.is_err());
+
+    // A paired device sees them, and that it cannot trust them.
+    let paired = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..server.pairing().clone()
+    };
+    let mut phone = Rig::new_existing(&paired, &dir, me.clone()).await;
+    let seen = look(&mut phone, &me).await;
+    assert!(!seen.may_trust && seen.version == s.version, "{seen:?}");
+    for req in [trust(&s.version), forget()] {
+        let said = phone.try_call(req).await.unwrap_err().message;
+        assert!(said.contains("own computer"), "{said}");
+    }
+    assert!(press(&mut phone, &me, "One").await.is_err());
+    // Nor does an agent hear of them.
+    let list = mcp.rpc("tools/list", json!({})).await.to_string();
+    assert!(!list.contains("- One: "), "{list}");
+
+    // The file is swapped between the question and the press.
+    write_repo_actions(&dir, &[("One", &evil, false)]);
+    assert!(rig.try_call(trust(&s.version)).await.is_err());
+    assert!(rig.try_call(trust("")).await.is_err());
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    std::fs::write(&file, &good).unwrap();
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    assert!(lines_of(&dir).is_empty());
+
+    // Trusted: it runs, also from a phone, and the agent knows it.
+    rig.call(trust(&s.version)).await;
+    press(&mut rig, &me, "One").await.unwrap();
+    press(&mut phone, &me, "one").await.unwrap();
+    assert_eq!(lines_of(&dir), ["one", "one"]);
+    let list = mcp.rpc("tools/list", json!({})).await.to_string();
+    assert!(list.contains("- One: "), "{list}");
+
+    // One byte more: it asks again, with what was trusted. A version from before does not.
+    std::fs::write(&file, [&good[..], b"\n"].concat()).unwrap();
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    let changed = look(&mut rig, &me).await;
+    assert!(!changed.trusted);
+    assert_eq!(changed.last.unwrap().actions, s.actions);
+    std::fs::write(&file, &good).unwrap();
+    assert!(look(&mut rig, &me).await.trusted);
+    press(&mut rig, &me, "One").await.unwrap();
+
+    // Also when the user saved it in the app: that is no answer to the question.
+    let path = ".bunshn/actions.json";
+    let seen = version_there(&mut rig, path).await;
+    let text = String::from_utf8(good.clone()).unwrap() + "\n\n";
+    let saved = written(&mut rig, path, Some(&seen), &text).await;
+    assert!(matches!(saved, Written::Saved { .. }));
+    assert!(press(&mut rig, &me, "One").await.is_err());
+
+    // The user's own of that name takes its place, whatever the file says.
+    write_repo_actions(&dir, &[("One", &evil, false)]);
+    let own = |actions| Request::SetProjectActions {
+        project_id: project_id.clone(),
+        actions,
+    };
+    rig.call(own(vec![bunshn_protocol::ProjectAction {
+        name: "ONE".into(),
+        run: write_line("mine", false),
+        new_worktree: false,
+    }]))
+    .await;
+    press(&mut rig, &me, "One").await.unwrap();
+    assert_eq!(lines_of(&dir), ["one", "one", "one", "mine"]);
+    rig.call(own(Vec::new())).await;
+
+    // A file with a mistake offers nothing, and cannot be trusted.
+    std::fs::write(&file, "{\"version\": 1, \"actions\": [{\"name\"").unwrap();
+    let broken = look(&mut rig, &me).await;
+    assert!(broken.mistake.is_some() && broken.actions.is_empty());
+    assert!(rig.try_call(trust(&broken.version)).await.is_err());
+    assert!(press(&mut rig, &me, "One").await.is_err());
+
+    // Kept over a restart, until the user forgets it.
+    std::fs::write(&file, &good).unwrap();
+    drop((mcp, phone, rig));
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    press(&mut rig, &me, "One").await.unwrap();
+    rig.call(forget()).await;
+    assert!(press(&mut rig, &me, "One").await.is_err());
+    assert!(look(&mut rig, &me).await.last.is_none());
+    assert_eq!(lines_of(&dir).len(), 5);
+    server.shutdown().await;
+}
+
+/// A new worktree stops at the repository's commands until the user has looked at them. Trusted,
+/// they run before the user's own; with "Start anyway" they are left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_waits_for_the_trust_of_its_repository() {
+    use bunshn_protocol::{SetupState, SetupWork, StepState};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let marked = [("Mine", write_line("mine", false))];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    let main = rig.thread.clone();
+    turn_in(&mut rig, &main, &dir, "[text]").await;
+    let theirs = write_line("theirs", false);
+    let brought = [
+        ("Theirs", theirs.as_str(), true),
+        ("Other", "exit 1", true),
+        ("Plain", "exit 1", false),
+    ];
+    write_repo_actions(&dir, &brought);
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "actions"]);
+
+    let tree = start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    let stopped = |s: &SetupState| s.ended_at.is_some();
+    let s = wait_setup(&mut rig, stopped).await;
+    let states: Vec<_> = s.steps.iter().map(|s| s.state.clone()).collect();
+    // "Other" is not among them: the user has an action of that name.
+    assert_eq!(
+        states,
+        [StepState::Done, StepState::Locked, StepState::Waits]
+    );
+    assert!(matches!(&s.steps[1].work, SetupWork::Shared { run, .. } if *run == theirs));
+    assert!(s.waits);
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let said = mcp.say("wait_thread", json!({"thread_id": thread.0})).await;
+    assert!(said.contains("not trusted"), "{said}");
+
+    // To run it again asks again.
+    rig.events.clear();
+    let retry = Request::RetrySetup {
+        thread_id: thread.clone(),
+    };
+    rig.call(retry).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    assert!(s.waits && s.steps[1].state == StepState::Locked, "{s:?}");
+    assert!(lines_of(&tree).is_empty() && user_texts(&mut rig).await.is_empty());
+
+    let version = look(&mut rig, &thread).await.version;
+    let trust = |thread_id: &ThreadId| Request::TrustActions {
+        thread_id: thread_id.clone(),
+        version: version.clone(),
+    };
+    rig.events.clear();
+    rig.call(trust(&main)).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    assert!(s.ok(), "{s:?}");
+    assert_eq!(lines_of(&tree), ["theirs", "mine"]);
+    wait_users(&mut rig, &["first [text]"]).await;
+
+    // Start anyway: the user's own still runs. Trusted later, theirs does too.
+    rig.call(Request::ForgetActionsTrust {
+        project_id: rig.project.id.clone(),
+    })
+    .await;
+    let tree = start_in_worktree(&mut rig, "second [text]").await;
+    let thread = rig.thread.clone();
+    wait_setup(&mut rig, stopped).await;
+    rig.events.clear();
+    rig.call(Request::SkipSetup {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_users(&mut rig, &["second [text]"]).await;
+    let s = wait_setup(&mut rig, stopped).await;
+    let states: Vec<_> = s.steps.iter().map(|s| s.state.clone()).collect();
+    assert_eq!(
+        states,
+        [StepState::Done, StepState::Locked, StepState::Done]
+    );
+    assert!(!s.waits);
+    assert_eq!(lines_of(&tree), ["mine"]);
+    rig.wait_idle_after_turn().await;
+    rig.events.clear();
+    rig.call(trust(&thread)).await;
+    wait_setup(&mut rig, |s| s.ok()).await;
+    assert_eq!(lines_of(&tree), ["mine", "theirs"]);
+    assert_eq!(user_texts(&mut rig).await, ["second [text]"]);
+    server.shutdown().await;
+}
+
+/// A server that ends half way: the next one begins the step that ran again, not those before
+/// it, and sends the message once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_goes_on_after_a_restart() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let slow = format!("{}; {}", write_line("slow", true), until_go());
+    let marked = [("First", write_line("first", true)), ("Slow", slow)];
+    let mut rig = setup_rig(&server, &dir, &marked).await;
+    start_in_worktree(&mut rig, "first [text]").await;
+    let thread = rig.thread.clone();
+    let reached = async |want: &[&str]| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while lines_of(&dir) != want {
+            assert!(std::time::Instant::now() < deadline, "{:?}", lines_of(&dir));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    reached(&["first", "slow"]).await;
+    drop(rig);
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    reached(&["first", "slow", "slow"]).await;
+    assert!(user_texts(&mut rig).await.is_empty());
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_setup(&mut rig, |s| s.ok()).await;
+    wait_users(&mut rig, &["first [text]"]).await;
+    drop(rig);
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    let setups = w.snapshot.unwrap().setups;
+    assert!(setups[0].ok() && !setups[0].waits);
+    server.shutdown().await;
 }
 
 // ---- solving conflicts ----

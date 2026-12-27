@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -106,7 +106,11 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
-    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v27).
+    /// The commands the user saved, in their order (appended, v26).
+    pub actions: Vec<ProjectAction>,
+    /// What each new worktree gets before its thread starts (appended, v27).
+    pub setup: ProjectSetup,
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v31).
     pub update_method: UpdateMethod,
 }
 
@@ -119,6 +123,67 @@ pub enum UpdateMethod {
     /// (`BranchList::merges_why`).
     Rebase,
 }
+
+/// How a new worktree of a project gets ready, beside the actions that run in each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSetup {
+    /// The files that git ignores to copy from the project's folder, as lines of a `.gitignore`:
+    /// ".env*". A `.worktreeinclude` in the repository counts instead.
+    pub copy: Vec<String>,
+}
+
+/// The most entries of `ProjectSetup.copy`, and the most characters of one.
+pub const MAX_COPY_PATTERNS: usize = 50;
+pub const MAX_COPY_PATTERN: usize = 200;
+
+/// A command of a project that the user saved under a name, and runs with a press. No agent can
+/// add, change or run one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAction {
+    /// Used once in its project, whatever the case.
+    pub name: String,
+    /// One line for the shell that `Request::Run` commands have too.
+    pub run: String,
+    /// It also runs by itself in every new worktree, before the thread's first message goes to
+    /// the agent (appended, v27).
+    #[serde(default)]
+    pub new_worktree: bool,
+}
+
+/// Where a repository keeps the actions it brings, from the top of the thread's folder:
+/// `{"version": 1, "actions": [{"name": "Test", "run": "cargo test", "newWorktree": false}]}`.
+pub const SHARED_ACTIONS_FILE: &str = ".bunshn/actions.json";
+
+/// What the file `SHARED_ACTIONS_FILE` of a thread's folder holds now. None of it runs until the
+/// user trusts exactly this content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedActions {
+    /// The SHA-256 of the file, for `Request::TrustActions`. Empty without a file.
+    pub version: String,
+    /// All its commands, exactly as they would run. One with the name of an action of the user's
+    /// own never does.
+    pub actions: Vec<ProjectAction>,
+    /// Why the file offers nothing: what is wrong with it.
+    pub mistake: Option<String>,
+    pub trusted: bool,
+    /// Unless `trusted`: the version that was trusted last, to show what changed since.
+    pub last: Option<TrustedActions>,
+    /// Whether this client may trust them: only one on the server's own machine.
+    pub may_trust: bool,
+}
+
+/// A version of the file that the user trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedActions {
+    pub actions: Vec<ProjectAction>,
+    /// Unix ms.
+    pub at: i64,
+}
+
+/// The most actions of a project, and the most characters of a name and of a command.
+pub const MAX_ACTIONS: usize = 50;
+pub const MAX_ACTION_NAME: usize = 40;
+pub const MAX_ACTION_RUN: usize = 2000;
 
 impl Project {
     /// The project's default thread. Only "No project" has none: the last entry of every server's
@@ -460,6 +525,21 @@ pub struct FileText {
     pub text: Option<String>,
     /// Only the first `text.len()` bytes were read (large file).
     pub truncated: bool,
+    /// What `Request::WriteFile` calls this content. `None`: the file cannot be edited here, as
+    /// it is cut off, binary or not UTF-8 (appended, v29). `text` has no byte-order mark.
+    pub version: Option<String>,
+}
+
+/// What became of a `Request::WriteFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Written {
+    Saved {
+        version: String,
+    },
+    /// Nothing was written: the file is this now.
+    Changed(FileText),
+    /// Nothing was written: the file is gone.
+    Gone,
 }
 
 /// A client of the server (see `Request::ListClients`).
@@ -668,10 +748,67 @@ pub struct Snapshot {
     pub auto_resume: bool,
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
-    /// Every merge with conflicts that is found or under way (appended, v26).
+    /// The worktrees that are being made ready, or were for their thread's last turn (appended,
+    /// v27).
+    pub setups: Vec<SetupState>,
+    /// Every merge with conflicts that is found or under way (appended, v30).
     pub merges: Vec<OpenMerge>,
-    /// Every rebase that can be undone or waits for a force-push (appended, v27).
+    /// Every rebase that can be undone or waits for a force-push (appended, v31).
     pub rebased: Vec<Rebased>,
+}
+
+/// How the worktree of a thread is made ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupState {
+    pub thread_id: ThreadId,
+    /// In the order they run, one after the other.
+    pub steps: Vec<SetupStep>,
+    /// Unix ms.
+    pub started_at: i64,
+    /// When the last step was done, or one failed.
+    pub ended_at: Option<i64>,
+    /// What is sent to the thread waits in its queue until all is done, or the user says so
+    /// (`Request::SkipSetup`).
+    pub waits: bool,
+}
+
+impl SetupState {
+    /// Every step is done.
+    pub fn ok(&self) -> bool {
+        self.steps.iter().all(|s| s.state == StepState::Done)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStep {
+    pub work: SetupWork,
+    pub state: StepState,
+    /// The `Run` of an action, while the server knows it.
+    pub run: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SetupWork {
+    /// Copy the files that git ignores. Once done: the names of the first few, and how many.
+    Copy { files: Vec<String>, count: u32 },
+    /// Run an action of the project, as it was when the setup began.
+    Action { name: String, run: String },
+    /// Run an action of the repository's own file (`SharedActions`), as the file had it when the
+    /// setup began (appended, v28).
+    Shared { name: String, run: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepState {
+    Waits,
+    Runs,
+    Done,
+    /// Why, such as "exit code 1". The steps after it do not run.
+    Failed(String),
+    /// A `SetupWork::Shared` that the user has not trusted as the file is now. While
+    /// `SetupState.waits` the setup ends here, until `Request::TrustActions`; else it goes on
+    /// without it (appended, v28).
+    Locked,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -853,6 +990,12 @@ pub struct Run {
     pub code: Option<i32>,
     /// The last line it has written that is not blank.
     pub last_line: String,
+    /// The name of the project's action that the user started with it; `None`: a command of the
+    /// agent (appended, v26).
+    pub action: Option<String>,
+    /// It gets a new worktree ready (`SetupState`), which nobody pressed a button for (appended,
+    /// v27).
+    pub setup: bool,
 }
 
 /// What a user does with a `Run`.
@@ -1883,7 +2026,73 @@ pub enum Request {
     NewProject {
         name: String,
     },
-    // Solving conflicts (appended together, v26). For a person's press only: agents have no tool
+    /// Replace the actions of a project. Responds `Ok` (appended, v26, as the next three).
+    SetProjectActions {
+        project_id: ProjectId,
+        actions: Vec<ProjectAction>,
+    },
+    /// What the project's own files offer as actions and it has not yet. Nothing is added or run.
+    /// Responds `ActionSuggestions`.
+    SuggestActions {
+        project_id: ProjectId,
+    },
+    /// Run the project's action `name` in the thread's folder. For a person's press only: agents
+    /// have no tool for it. Responds `Runs` with the one run, which is the one that goes on
+    /// already if there is one.
+    RunAction {
+        thread_id: ThreadId,
+        name: String,
+    },
+    /// Get a message for the agent ready about an action's run that failed, with its output kept
+    /// as an upload. Sends nothing. Responds `CheckFix`.
+    PrepareRunFix {
+        thread_id: ThreadId,
+        id: u64,
+    },
+    /// Replace what each new worktree of a project gets. Responds `Ok` (appended, v27, as the
+    /// next two).
+    SetProjectSetup {
+        project_id: ProjectId,
+        setup: ProjectSetup,
+    },
+    /// Send the agent what waits for the thread's worktree now. The setup goes on, unless files are
+    /// being copied: that stops, and the setup ends. Responds `Ok`.
+    SkipSetup {
+        thread_id: ThreadId,
+    },
+    /// Go on with a setup that failed, from the step that did. Responds `Ok`.
+    RetrySetup {
+        thread_id: ThreadId,
+    },
+    /// What the repository in the thread's folder brings as actions. Responds `SharedActions`
+    /// (appended, v28, as the next two).
+    GetSharedActions {
+        thread_id: ThreadId,
+    },
+    /// The user has seen every command of this `SharedActions.version` and trusts it, for the
+    /// thread's project. Refused if the file is another one now, and from any client that is not
+    /// on the server's own machine; agents have no tool for it. Setups that waited for it go on.
+    /// Responds `Ok`.
+    TrustActions {
+        thread_id: ThreadId,
+        version: String,
+    },
+    /// Trust no version of the project's file any more. From the server's own machine only.
+    /// Responds `Ok`.
+    ForgetActionsTrust {
+        project_id: ProjectId,
+    },
+    /// Save a file that the user edited: `path` as in `ReadFile`, `text` with lines that end in
+    /// `\n` (each keeps the line end that it has in the file). Written only if the file still is
+    /// the version `base`; without a `base` only if there is none. Replies `Response::Written`
+    /// (appended, v29).
+    WriteFile {
+        thread_id: ThreadId,
+        path: String,
+        base: Option<String>,
+        text: String,
+    },
+    // Solving conflicts (appended together, v30). For a person's press only: agents have no tool
     // for any of them.
     /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
     /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
@@ -1926,7 +2135,7 @@ pub enum Request {
     AbortMerge {
         thread_id: ThreadId,
     },
-    // Rebasing (appended together, v27). For a person's press only: agents have no tool for any
+    // Rebasing (appended together, v31). For a person's press only: agents have no tool for any
     // of them.
     /// Set `Project::update_method`. Responds `Ok`.
     SetUpdateMethod {
@@ -1959,7 +2168,7 @@ pub enum Request {
         thread_id: ThreadId,
         stash: bool,
     },
-    // Moving a thread (appended together, v28). For a person's press only: agents have no tool for
+    // Moving a thread (appended together, v32). For a person's press only: agents have no tool for
     // it.
     /// What `MoveThread` has to be asked about: to a worktree for a thread in the local checkout,
     /// else back. Responds `MovePreview`.
@@ -2050,7 +2259,7 @@ pub struct OpenMerge {
     /// It was cut off half way: `AbortMerge` is all that is left to do.
     pub stuck: bool,
     /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
-    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v27).
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v31).
     #[serde(default)]
     pub step: Option<RebaseStep>,
 }
@@ -2252,9 +2461,9 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
-    /// `UpdateFromBase` rebases the branch (appended, v27).
+    /// `UpdateFromBase` rebases the branch (appended, v31).
     pub rebases: bool,
-    /// Why it merges although the project is set to rebase (appended, v27).
+    /// Why it merges although the project is set to rebase (appended, v31).
     pub merges_why: Option<String>,
 }
 
@@ -2289,10 +2498,10 @@ pub enum SyncOutcome {
     /// now.
     Conflicts(Vec<String>),
     /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
-    /// (appended, v27).
+    /// (appended, v31).
     OnRemote(RebaseAsk),
     /// The remote's branch was replaced from elsewhere, and this many commits are only here;
-    /// nothing was done. `TakeRemote` goes on (appended, v27).
+    /// nothing was done. `TakeRemote` goes on (appended, v31).
     Replaced(u32),
 }
 
@@ -2484,6 +2693,7 @@ impl Request {
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
+            | Request::WriteFile { thread_id, .. }
             | Request::ReadImage { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
@@ -2524,6 +2734,12 @@ impl Request {
             | Request::MergePullRequest { thread_id, .. }
             | Request::SetAutoMerge { thread_id, .. }
             | Request::MarkPullRequestReady { thread_id }
+            | Request::RunAction { thread_id, .. }
+            | Request::PrepareRunFix { thread_id, .. }
+            | Request::SkipSetup { thread_id }
+            | Request::RetrySetup { thread_id }
+            | Request::GetSharedActions { thread_id }
+            | Request::TrustActions { thread_id, .. }
             | Request::StartMerge { thread_id, .. }
             | Request::SolveStash { thread_id, .. }
             | Request::PrepareMergeFix { thread_id }
@@ -2569,6 +2785,10 @@ impl Request {
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
             | Request::SetProjectSteering { .. }
+            | Request::SetProjectActions { .. }
+            | Request::SuggestActions { .. }
+            | Request::SetProjectSetup { .. }
+            | Request::ForgetActionsTrust { .. }
             | Request::SetUpdateMethod { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
@@ -2726,10 +2946,24 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
-    /// Appended, v26.
-    Conflicted(ConflictFile),
+    /// The files that offer something, each with what it offers (appended, v26).
+    ActionSuggestions(Vec<SuggestedActions>),
     /// Appended, v28.
+    SharedActions(SharedActions),
+    /// Appended, v29.
+    Written(Written),
+    /// Appended, v30.
+    Conflicted(ConflictFile),
+    /// Appended, v32.
     MovePreview(MovePreview),
+}
+
+/// What one file of a project offers as actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedActions {
+    /// "package.json".
+    pub file: String,
+    pub actions: Vec<ProjectAction>,
 }
 
 /// What `Request::Search` found.
@@ -3057,12 +3291,22 @@ pub enum Event {
         project_id: ProjectId,
         stashes: Vec<Stash>,
     },
-    /// All merges with conflicts of a project now (appended, v26).
+    /// How the thread's worktree is being made ready now; `None`: nothing to say about it any
+    /// more (appended, v27).
+    SetupChanged {
+        thread_id: ThreadId,
+        setup: Option<SetupState>,
+    },
+    /// What of the project's `SHARED_ACTIONS_FILE` is trusted has changed (appended, v28).
+    SharedActionsChanged {
+        project_id: ProjectId,
+    },
+    /// All merges with conflicts of a project now (appended, v30).
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
     },
-    /// All of a project's [`Rebased`] now (appended, v27).
+    /// All of a project's [`Rebased`] now (appended, v31).
     RebasedChanged {
         project_id: ProjectId,
         rebased: Vec<Rebased>,
@@ -3153,6 +3397,13 @@ pub enum EphemeralEvent {
     RestartToUpdate,
     /// A harness was asked how much of its plan is used (appended, v19).
     PlanLimitsChanged(AccountLimits),
+    /// A client saved this file, whose content is `version` now (`Request::WriteFile`). The one
+    /// that saved it gets this too. What agents write is not told (appended, v29).
+    FileChanged {
+        thread_id: ThreadId,
+        path: String,
+        version: String,
+    },
 }
 
 /// How much of its plan the account that a harness is signed in to has used.
