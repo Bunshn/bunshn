@@ -7,8 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-# `cdylib` is what Android loads; `staticlib` is for iOS.
-crate-type = ["lib", "cdylib", "staticlib"]
+# `cdylib` is what Android loads. iOS needs a `staticlib`: ask for it in that build only
+# (`cargo rustc --crate-type staticlib`), as each copy takes most of a gigabyte.
+crate-type = ["lib", "cdylib"]
 
 [dependencies]
 # Reads what a command writes to its terminal, as the desktop and server do.

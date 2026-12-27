@@ -63,13 +63,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # Windows is slow, so its tests are in two jobs: together they run what the one on Linux does.
   test:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04]
+        include:
+          - { os: windows-latest, part: unit, args: --lib --bins --examples }
+          - { os: windows-latest, part: integration, args: --test "*" }
+          - { os: ubuntu-22.04, part: all }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -78,10 +82,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          # Both jobs on Windows have the same crates and share one cache, which one of them saves.
+          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.part != 'integration' }}
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --workspace --locked --no-fail-fast ${{ matrix.args }}
+      # Cargo runs these only without the arguments above, or alone.
+      - if: ${{ !cancelled() && matrix.part == 'unit' }}
+        run: cargo test --workspace --locked --no-fail-fast --doc
 
   install:
     needs: changes

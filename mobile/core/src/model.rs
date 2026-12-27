@@ -604,31 +604,6 @@ pub fn relative(path: &str, root: &str) -> String {
     }
 }
 
-/// For each row, whether it is the agent's work rather than its answer: a tool call, reasoning, or
-/// what the agent wrote before the last tool call of the turn.
-pub fn work(rows: &[Row]) -> Vec<bool> {
-    let mut tool_follows = false;
-    let mut out: Vec<bool> = rows
-        .iter()
-        .rev()
-        .map(|row| match row {
-            Row::User(_) | Row::Steer(_) => {
-                tool_follows = false;
-                false
-            }
-            Row::Step(_) => {
-                tool_follows = true;
-                true
-            }
-            Row::Thought(_) => true,
-            Row::Assistant(_) | Row::Diagram { .. } => tool_follows,
-            Row::Note(_) | Row::Memo(_) | Row::Kid(_) => false,
-        })
-        .collect();
-    out.reverse();
-    out
-}
-
 /// What to read aloud for the last turn: the paragraphs of its answer (what follows the last
 /// tool call) as plain text, one entry per
 /// request to the server. Code blocks and diagrams are named, not read.
@@ -709,7 +684,6 @@ pub mod tests {
             say("Found it."),
             say("It is fine."),
         ];
-        assert_eq!(work(&rows), [false, false, false, true, true, false, false]);
         assert_eq!(speakable(&rows), ["Found it.", "It is fine."]);
     }
     use bunshn_protocol::{Message, PermissionMode, Role, ThreadStatus, Workspace};

@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::{BunshnApp, keymap::Settings};
+use crate::{BunshnApp, keymap::Settings, settings_window, windows};
 
 actions!(
     bunshn,
@@ -71,17 +71,51 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     menus(cx);
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    on::<Minimize>(&app, window, cx, |_, window, _| window.minimize_window());
-    on::<ZoomWindow>(&app, window, cx, |_, window, _| window.zoom_window());
+    on_front::<Minimize>(window, cx, |window, _| window.minimize_window());
+    on_front::<ZoomWindow>(window, cx, |window, _| window.zoom_window());
+    on_front::<CloseWindow>(window, cx, windows::close);
     on::<HideApp>(&app, window, cx, hide);
-    on::<CloseWindow>(&app, window, cx, hide);
     on::<Quit>(&app, window, cx, |app, window, cx| {
         app.ask_to_quit(crate::net::owns_server(), window, cx)
     });
-    window.on_window_should_close(cx, move |window, cx| {
+    windows::on_close(window, cx, move |window, cx| {
         let _ = app.update(cx, |app, cx| hide(app, window, cx));
         false
     });
+}
+
+/// Windows of the panel kind (Settings) stay when another app is in front: AppKit hides them then,
+/// and GPUI has no option for it.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn panels_stay() {
+    use std::ffi::{CStr, c_char, c_void};
+    type Id = *mut c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+    let send = objc_msgSend as unsafe extern "C" fn();
+    let sel = |name: &CStr| unsafe { sel_registerName(name.as_ptr()) };
+    // SAFETY: on the main thread, where GPUI runs. Each call has the signature of its AppKit method,
+    // and the array holds its windows while they are looked at.
+    unsafe {
+        let get: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(send);
+        let count: unsafe extern "C" fn(Id, Id) -> usize = std::mem::transmute(send);
+        let at: unsafe extern "C" fn(Id, Id, usize) -> Id = std::mem::transmute(send);
+        let is: unsafe extern "C" fn(Id, Id, Id) -> i8 = std::mem::transmute(send);
+        let set: unsafe extern "C" fn(Id, Id, i8) = std::mem::transmute(send);
+        let class = |name: &CStr| objc_getClass(name.as_ptr());
+        let app = get(class(c"NSApplication"), sel(c"sharedApplication"));
+        let windows = get(app, sel(c"windows"));
+        for i in 0..count(windows, sel(c"count")) {
+            let window = at(windows, sel(c"objectAtIndex:"), i);
+            if is(window, sel(c"isKindOfClass:"), class(c"NSPanel")) != 0 {
+                set(window, sel(c"setHidesOnDeactivate:"), 0);
+            }
+        }
+    }
 }
 
 /// The Dock shows it again.
@@ -109,6 +143,18 @@ fn on<A: Action>(
     });
 }
 
+/// Do `run` for the action `A` in the window in front, or in the main one, `window`.
+fn on_front<A: Action>(window: &Window, cx: &mut App, run: fn(&mut Window, &mut App)) {
+    let main = window.window_handle();
+    cx.on_action(move |_: &A, cx| {
+        // As above.
+        cx.defer(move |cx| {
+            let window = windows::front(cx).unwrap_or(main);
+            let _ = window.update(cx, |_, window, cx| run(window, cx));
+        });
+    });
+}
+
 impl BunshnApp {
     /// Quit, but ask first if that ends work. `ends_server`: the server goes with this app.
     fn ask_to_quit(&mut self, ends_server: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -116,7 +162,7 @@ impl BunshnApp {
             return;
         }
         let Some(work) = self.work_here().filter(|_| ends_server) else {
-            return cx.quit();
+            return settings_window::quit(cx, |_| true);
         };
         self.quit_asked.set(true);
         // It may be minimised.
@@ -132,7 +178,7 @@ impl BunshnApp {
                 .cancel_text("Cancel")
                 .on_close(move |_, _, _| asked.set(false))
                 .on_ok(|_, _, cx| {
-                    cx.quit();
+                    settings_window::quit(cx, |_| true);
                     true
                 })
         });
@@ -142,7 +188,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_kit::{App, AppContext as _, TestAppContext, VisualTestContext, Window};
 
     use crate::BunshnApp;
 
@@ -184,5 +230,24 @@ mod tests {
         cx.update(|window, cx| window.close_dialog(cx));
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Hiding the app, which is what it does to the main window, would panic here.
+    #[gpui_kit::test]
+    fn close_window_closes_the_one_in_front(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let tool = cx.update(|window, cx| {
+            crate::windows::install(Default::default(), |_, _| {}, cx);
+            super::install(app.downgrade(), window, cx);
+            let options = crate::chrome::window_options();
+            let empty = |_: &mut Window, cx: &mut App| cx.new(|_| gpui_kit::EmptyView);
+            crate::windows::open("tool", None, options, cx, empty).unwrap()
+        });
+        let _ = tool.update(cx, |_, window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.dispatch_action(&super::CloseWindow));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| crate::windows::find("tool", cx).is_none()));
+        assert_eq!(cx.windows().len(), 1);
     }
 }

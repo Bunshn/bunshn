@@ -17,18 +17,30 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::theme::Palette;
 
-#[derive(Default)]
 pub struct PairPhone {
     /// This machine's addresses, read when the settings page first shows them.
     addrs: Option<Vec<HostAddr>>,
     pick: usize,
     /// The link on show and its QR code. Hidden by default: it holds the token.
     shown: Option<(String, Arc<RenderImage>)>,
-    /// "Allow other devices" was turned on in this run; the running server predates it.
-    pub(crate) restart: bool,
+    /// "Allow other devices" as it was when Bunshn, and with it the server, started.
+    began: bool,
     /// The local server's clients and paired devices, and when it was last asked.
     clients: Vec<bunshn_protocol::ClientInfo>,
     asked: Option<std::time::Instant>,
+}
+
+impl PairPhone {
+    pub(crate) fn new(began: bool) -> Self {
+        Self {
+            addrs: None,
+            pick: 0,
+            shown: None,
+            began,
+            clients: Vec::new(),
+            asked: None,
+        }
+    }
 }
 
 /// How often the list of paired devices is read while it is on screen.
@@ -59,6 +71,11 @@ fn qr_image(link: &str) -> Option<Arc<RenderImage>> {
 }
 
 impl BunshnApp {
+    /// "Allow other devices" was changed, and the running server predates that.
+    pub(crate) fn pair_restart(&self) -> bool {
+        self.settings.listen_public != self.pair_phone.began
+    }
+
     /// Take the QR code off the screen and out of the GPU.
     pub(crate) fn hide_pair_code(&mut self, cx: &mut Context<Self>) {
         if let Some((_, image)) = self.pair_phone.shown.take() {
@@ -222,7 +239,7 @@ impl BunshnApp {
         // Only a server that listens beyond this computer can be reached by a phone.
         // The server takes that setting when it starts.
         self.fetch_clients(cx);
-        let (allowed, restart) = (self.settings.listen_public, self.pair_phone.restart);
+        let (allowed, restart) = (self.settings.listen_public, self.pair_restart());
         let reachable = allowed && !restart;
         let addrs = self
             .pair_phone

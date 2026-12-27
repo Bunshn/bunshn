@@ -468,12 +468,13 @@ impl BunshnApp {
         Some(line.debug_selector(|| "pull-takes".into()))
     }
 
-    /// The button for what comes next with the pull request of `t`.
+    /// The button for what comes next with the pull request of `t`, in a panel of `width` px.
     fn pull_button(
         &self,
         key: u64,
         t: &Thread,
         d: &PullRequestDetails,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let ahead = self.git.get(&t.id).map_or(0, |g| g.ahead);
@@ -570,7 +571,7 @@ impl BunshnApp {
                 let sure = sure.is_some_and(|(of, at, was, _)| (of, at, was) == (&id, &head, &how));
                 let label = match (mine, sure) {
                     (true, _) => "Merging\u{2026}".into(),
-                    (_, true) => asks(d.number, &how, self.panel_w),
+                    (_, true) => asks(d.number, &how, width),
                     _ => "Merge".to_owned(),
                 };
                 let act = cx.listener(move |app, _, window, cx| {
@@ -765,7 +766,12 @@ impl BunshnApp {
     }
 
     /// The Session tab's card of the pull request.
-    pub(crate) fn render_pull(&self, t: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_pull(
+        &self,
+        t: &Thread,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let pr = t.pr.as_ref()?;
         let pal = palette(cx);
         let d = self.pull.details(&t.id).filter(|d| d.url == pr.url);
@@ -804,7 +810,7 @@ impl BunshnApp {
                         open_web(&url, cx);
                     }),
             );
-        let body = self.render_pull_body(t, pr, d, cx);
+        let body = self.render_pull_body(t, pr, d, width, cx);
         let summary = says(pr).unwrap_or_default();
         let card = self.card("pull", head, summary, true, body, cx);
         let card = div().debug_selector(|| "pull".into()).child(card);
@@ -816,6 +822,7 @@ impl BunshnApp {
         t: &Thread,
         pr: &PrInfo,
         d: Option<&PullRequestDetails>,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
@@ -951,7 +958,7 @@ impl BunshnApp {
             let fix = self.fix_button(0, &t.id, failed, cx);
             div().debug_selector(|| "pull-fix".into()).child(fix)
         });
-        let next = d.and_then(|d| self.pull_button(0, t, d, cx));
+        let next = d.and_then(|d| self.pull_button(0, t, d, width, cx));
         if fix.is_some() || next.is_some() {
             let bar = div().flex().flex_wrap().gap(px(8.)).pt(px(8.));
             body = body.child(bar.text_size(px(text::MD)).children(fix).children(next));
@@ -1013,7 +1020,7 @@ impl BunshnApp {
         let d = self.pull.details(&t.id).filter(|d| d.url == pr.url);
         let d = d.filter(|_| pr.state == PrState::Open);
         let blocked = d.and_then(|d| d.merge.as_ref()?.blocked.clone());
-        let next = d.and_then(|d| self.pull_button(key, t, d, cx));
+        let next = d.and_then(|d| self.pull_button(key, t, d, self.panel_w, cx));
         let line = div()
             .flex()
             .items_center()
@@ -1263,7 +1270,7 @@ mod tests {
                 let mut t = working(1);
                 t.pr = Some(info(&d));
                 app.selected = Some(t.id.clone());
-                app.settings.details_open = true;
+                app.settings.places.show_dock(true);
                 let status = bunshn_protocol::GitStatus {
                     branch: None,
                     upstream: None,

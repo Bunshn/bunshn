@@ -201,4 +201,4 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 - [ ] Fake binary, fixtures, integration tests, ignored `real_foo_smoke` and `real_foo_agent_tools`
 - [ ] `real_defaults` and `real_commands` cases
 - [ ] `docs/providers/foo.md`, a `docs/STATUS.md` line, and `.github/ISSUE_TEMPLATE/bug.yml` option
-- [ ] `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`
+- [ ] `cargo build --workspace`, the tests of the crates you touched, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`

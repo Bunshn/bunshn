@@ -108,16 +108,13 @@ pub fn caption_buttons(pal: &Palette, window: &Window) -> Option<AnyElement> {
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 #[cfg(windows)]
-                if crate::tray::caption(area) {
-                    return;
+                if let Some(hwnd) = crate::tray::hwnd(window) {
+                    return crate::tray::caption(hwnd, area);
                 }
                 match area {
                     WindowControlArea::Min => window.minimize_window(),
                     WindowControlArea::Max => window.zoom_window(),
-                    #[cfg(target_os = "linux")]
-                    _ => crate::linux::close(window, cx),
-                    #[cfg(not(target_os = "linux"))]
-                    _ => window.remove_window(),
+                    _ => crate::windows::close(window, cx),
                 }
             })
             .child(

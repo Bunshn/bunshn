@@ -39,8 +39,9 @@ ui() {
 sealed() { codesign --verify --deep --strict "$app" || fail 'the signature of the app is broken'; }
 
 sealed
-# The few variables that an app opened from the Dock gets.
+# The few variables that an app opened from the Dock gets, and no updates: nothing listens on port 1.
 env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL=/bin/zsh TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    BUNSHN_UPDATE_FEED=http://127.0.0.1:1 \
     open -n --stdout "$out/app.log" --stderr "$out/app.log" "$app" --args --data-dir "$out/data"
 connected() { grep -qs '^client connected' "$out/data/server.log"; }
 within 60 connected || fail 'the app did not reach its server'

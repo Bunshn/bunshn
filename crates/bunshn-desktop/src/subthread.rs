@@ -226,8 +226,10 @@ impl BunshnApp {
             if let Some(Ok(Response::Turns(turns))) = reply
                 && let Some(tl) = app.kids.tl.get_mut(&id)
             {
-                if tl.turn_error.is_none() && turns.last().is_some_and(|t| t.ok == Some(false)) {
-                    tl.turn_error = Some(UNFINISHED.into());
+                let bad = turns.last().filter(|t| t.ok == Some(false));
+                if let Some(t) = bad.filter(|_| tl.turn_error.is_none()) {
+                    let known = app.turn_errors.get(&t.turn_id).cloned();
+                    tl.turn_error = Some(known.unwrap_or_else(|| UNFINISHED.into()));
                 }
                 app.kids.turns.insert(id, turns);
                 app.sync_kid_list();
@@ -244,9 +246,7 @@ impl BunshnApp {
 
     /// The side panel is open on this sub-thread's chat.
     pub(crate) fn kid_beside(&self, id: &ThreadId) -> bool {
-        self.settings.details_open
-            && self.settings.panel_tab == PanelTab::Thread
-            && self.kids.panel.as_ref() == Some(id)
+        self.settings.places.on_show(PanelTab::Thread) && self.kids.panel.as_ref() == Some(id)
     }
 
     /// Bring the panel's list in line with its sub-thread's rows.

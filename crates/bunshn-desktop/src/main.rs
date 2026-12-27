@@ -37,6 +37,8 @@ mod git;
 mod goal;
 mod html;
 mod image_gallery;
+mod image_view;
+mod image_zoom;
 mod keymap;
 mod keys;
 mod layout;
@@ -61,6 +63,7 @@ mod pairphone;
 mod palette;
 mod panel;
 mod picker;
+mod place;
 mod prefs;
 mod preview;
 mod projects;
@@ -75,6 +78,7 @@ mod search;
 mod serverupdate;
 mod session;
 mod settings;
+mod settings_window;
 mod setup;
 mod shell;
 mod sidebar;
@@ -89,9 +93,12 @@ mod tools;
 #[cfg(windows)]
 mod tray;
 mod trust;
+mod turns;
 mod unsent;
 mod update;
 mod updater;
+mod window_place;
+mod windows;
 mod workers;
 mod zoom;
 
@@ -135,11 +142,10 @@ const TIMELINE_PAGE: u32 = 200;
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
-/// What fills the window: the thread view, the settings screen or the Overview.
+/// What fills the main window: the thread view or the Overview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Chat,
-    Settings,
     Overview,
 }
 
@@ -253,6 +259,10 @@ struct BunshnApp {
     tl_list: ListState,
     side_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
+    tl_laid: turns::Laid,
+    /// Why turns did not end well, of those that ended while the app ran: the server does not
+    /// keep it.
+    turn_errors: turns::Errors,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
@@ -322,6 +332,10 @@ struct BunshnApp {
     chat_w: f32,
     /// Width of the tool panel in the last render.
     panel_w: f32,
+    /// Width of the file viewer, and of the Scratchpad's drawn page, from their last render: their
+    /// diagrams are drawn after it.
+    file_room: std::cell::Cell<f32>,
+    scratch_room: std::cell::Cell<f32>,
     /// How the Files tab reads Markdown pages (`files::page_extensions`), and the Scratchpad.
     page_ext: gpui_kit::component::text::MarkdownExtensions,
     scratch_ext: gpui_kit::component::text::MarkdownExtensions,
@@ -350,6 +364,8 @@ struct BunshnApp {
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Dragging the drawer's top edge: (pointer y, height) at the start.
     term_drag: Option<(f32, f32)>,
+    /// What the windows are told now is about the chat alone (`settings_window.rs`).
+    only_chat: bool,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -535,10 +551,6 @@ impl BunshnApp {
         })
         .detach();
         let find = find::Find::new(window, cx);
-        cx.observe_window_activation(window, |app, window, cx| {
-            app.limits_front(window.is_window_active(), cx)
-        })
-        .detach();
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -582,6 +594,7 @@ impl BunshnApp {
                             })
                     {
                         cx.notify();
+                        app.is_only_chat(cx);
                     }
                 });
                 if alive.is_err() {
@@ -592,6 +605,8 @@ impl BunshnApp {
         .detach();
         cx.on_app_quit(|app, cx| app.save_unsent_at_quit(cx))
             .detach();
+        cx.on_app_quit(|app, cx| app.save_settings_at_quit(cx))
+            .detach();
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
             .chain(settings.environments.iter().cloned())
@@ -600,6 +615,7 @@ impl BunshnApp {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let unsent_dir = data_dir.clone();
+        let pair_phone = pairphone::PairPhone::new(settings.listen_public);
         let mut app = Self {
             view: View::Chat,
             overview: Default::default(),
@@ -643,8 +659,10 @@ impl BunshnApp {
             sidebar_shown: true,
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
-            page_ext: files::page_extensions(cx.weak_entity(), Self::file_room),
-            scratch_ext: files::page_extensions(cx.weak_entity(), Self::scratch_room),
+            file_room: Default::default(),
+            scratch_room: Default::default(),
+            page_ext: files::page_extensions(cx.weak_entity(), |app| app.file_room.get()),
+            scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
             html: Default::default(),
@@ -662,6 +680,7 @@ impl BunshnApp {
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
+            only_chat: false,
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -680,7 +699,7 @@ impl BunshnApp {
             settings,
             data_dir,
             notes: Default::default(),
-            pair_phone: Default::default(),
+            pair_phone,
             collapsed: HashSet::new(),
             no_path_tip: false,
             filter: Filter::All,
@@ -756,6 +775,8 @@ impl BunshnApp {
                 list
             },
             tl_rows: Vec::new(),
+            tl_laid: Default::default(),
+            turn_errors: Default::default(),
             asked: Default::default(),
         };
         // Tests have folders of their own.
@@ -1049,15 +1070,27 @@ impl BunshnApp {
         let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
-        cx.spawn_in(window, async move |this, cx| {
+        // Not `update_in`: that is always the main window. It is told when this one has closed.
+        let asked = window.window_handle();
+        cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| done(app, reply, window, cx))
-                .ok();
+            this.update(cx, |app, cx| {
+                let main =
+                    windows::find(windows::MAIN, cx).filter(|_| !cx.windows().contains(&asked));
+                app.in_window(main.unwrap_or(asked), cx, |app, window, cx| {
+                    done(app, reply, window, cx)
+                });
+            })
+            .ok();
         })
         .detach();
     }
 
     pub(crate) fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let there = id.clone();
+        if self.to_main(window, cx, |app, window, cx| app.select(there, window, cx)) {
+            return;
+        }
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
         };
@@ -1091,6 +1124,9 @@ impl BunshnApp {
 
     /// Show the composer's host, project, harness, model and permission mode in its selects.
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.to_main(window, cx, Self::sync_selects) {
+            return;
+        }
         let Some(v) = self.cview() else {
             return;
         };
@@ -1469,6 +1505,22 @@ impl BunshnApp {
         }
     }
 
+    /// What the servers said since the last time.
+    fn hear(
+        &mut self,
+        batch: Vec<(env::EnvId, NetEvent)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let only_chat = batch.iter().all(|(_, ev)| settings_window::only_chat(ev));
+        for (env, ev) in batch {
+            self.apply(env, ev, window, cx);
+        }
+        if only_chat {
+            self.is_only_chat(cx);
+        }
+    }
+
     fn apply(
         &mut self,
         env_id: env::EnvId,
@@ -1780,6 +1832,11 @@ impl BunshnApp {
                 if let Event::HandedOver { handoff, .. } = &ev {
                     self.handed_over(&thread_id, handoff.id, window, cx);
                 }
+                if let Event::TurnCompleted { turn_id, error, .. } = &ev
+                    && let Some(error) = error
+                {
+                    self.turn_errors.insert(turn_id.clone(), error.clone());
+                }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
                     let sum = self.usage_sum.entry(thread_id.clone()).or_insert((
@@ -1915,8 +1972,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.mark_read(window);
-        self.steering_left(cx);
+        self.mark_read(window, cx);
         self.sync_placeholder(window, cx);
         self.goal_sync(window, cx);
         // The git status, the messages and the agent's state come after the thread was opened.
@@ -1967,7 +2023,7 @@ impl Render for BunshnApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
-        // Back from Settings or the Overview, with a tab that changed meanwhile.
+        // Back from the Overview, with a tab that changed meanwhile.
         self.reload_stale(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
@@ -1979,7 +2035,7 @@ impl Render for BunshnApp {
         let sidebar_w = self.sidebar_width(cx);
         let in_overview = self.view == View::Overview;
         // The Overview has its own inspector instead of the tool panel.
-        let open = self.settings.details_open && !in_overview;
+        let open = self.settings.places.dock_open() && !in_overview;
         let max = open && self.settings.panel_max;
         let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
@@ -2029,11 +2085,10 @@ impl Render for BunshnApp {
             self.follow_read();
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
-        // Hidden views are not built: the chat behind Settings or a maximised panel, the
-        // closed panel and the hidden sidebar.
-        let settings = self.view == View::Settings;
+        // Hidden views are not built: the chat behind a maximised panel, the closed panel
+        // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
-            _ if settings || max => Empty.into_any_element(),
+            _ if max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
@@ -2086,72 +2141,71 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = (open && !settings)
-            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
+        let panel = open.then(|| {
+            let compact = !max && dock_w < PANEL_LABELS;
+            self.render_panel(selected.as_ref(), compact, self.panel_w, cx)
+        });
         let status_bar = self.render_status_bar(usage, cx);
-        let content: AnyElement = match self.view {
-            View::Settings => self.render_settings(window, cx),
-            View::Chat | View::Overview => {
-                let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
-                let range = |min: f32, max: f32| {
-                    let top = plan.dock_max.min(max);
-                    px(min.min(top))..px(top)
-                };
-                let dock = match (open, max) {
-                    (false, _) => "none",
-                    (true, true) => "max",
-                    (true, false) => "dock",
-                };
-                let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
-                let state = self
-                    .shells
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        let s = cx.new(|_| ResizableState::default());
-                        // Save the dragged width once, when the drag ends.
-                        cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
-                            this.save_settings()
-                        })
-                        .detach();
-                        s
+        let content: AnyElement = {
+            let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
+            let range = |min: f32, max: f32| {
+                let top = plan.dock_max.min(max);
+                px(min.min(top))..px(top)
+            };
+            let dock = match (open, max) {
+                (false, _) => "none",
+                (true, true) => "max",
+                (true, false) => "dock",
+            };
+            let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
+            let state = self
+                .shells
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let s = cx.new(|_| ResizableState::default());
+                    // Save the dragged width once, when the drag ends.
+                    cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
+                        this.save_settings()
                     })
-                    .clone();
-                self.shell_key = key.clone();
-                let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if let Some(sidebar) = sidebar {
-                    group = group.child(
-                        resizable_panel()
-                            .size(px(theme::layout::SIDEBAR))
-                            .size_range(px(200.)..px(420.))
-                            .fixed()
-                            .child(sidebar),
-                    );
-                }
-                if !max {
-                    group = group.child(
-                        resizable_panel()
-                            // The smallest window is narrower than both beside each other.
-                            .size_range(
-                                px(layout::MIN_CHAT
-                                    .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
-                                    ..px(f32::MAX / 4.),
-                            )
-                            .child(main),
-                    );
-                }
-                match panel {
-                    Some(panel) if max => group.child(resizable_panel().child(panel)),
-                    Some(panel) => group.child(
-                        resizable_panel()
-                            .size(px(dock_w))
-                            .size_range(range(PANEL_MIN, PANEL_MAX))
-                            .fixed()
-                            .child(panel),
-                    ),
-                    None => group,
-                }
-                .into_any_element()
+                    .detach();
+                    s
+                })
+                .clone();
+            self.shell_key = key.clone();
+            let mut group = h_resizable(SharedString::from(key)).with_state(&state);
+            if let Some(sidebar) = sidebar {
+                group = group.child(
+                    resizable_panel()
+                        .size(px(theme::layout::SIDEBAR))
+                        .size_range(px(200.)..px(420.))
+                        .fixed()
+                        .child(sidebar),
+                );
             }
+            if !max {
+                group = group.child(
+                    resizable_panel()
+                        // The smallest window is narrower than both beside each other.
+                        .size_range(
+                            px(layout::MIN_CHAT
+                                .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
+                                ..px(f32::MAX / 4.),
+                        )
+                        .child(main),
+                );
+            }
+            match panel {
+                Some(panel) if max => group.child(resizable_panel().child(panel)),
+                Some(panel) => group.child(
+                    resizable_panel()
+                        .size(px(dock_w))
+                        .size_range(range(PANEL_MIN, PANEL_MAX))
+                        .fixed()
+                        .child(panel),
+                ),
+                None => group,
+            }
+            .into_any_element()
         };
         let palette = self.render_palette(window, cx);
         let viewer = self.render_viewer(window, cx);
@@ -2191,7 +2245,7 @@ impl Render for BunshnApp {
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
-                } else if matches!(app.view, View::Settings | View::Overview) {
+                } else if app.view == View::Overview {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
@@ -2219,10 +2273,12 @@ impl BunshnApp {
     /// takes the chat's place instead, and the Overview has none.
     fn dock_kind(&self) -> Option<layout::Dock> {
         let s = &self.settings;
-        (s.details_open && !s.panel_max && self.view != View::Overview).then_some(layout::Dock {
-            min: PANEL_MIN,
-            max: PANEL_MAX,
-        })
+        (s.places.dock_open() && !s.panel_max && self.view != View::Overview).then_some(
+            layout::Dock {
+                min: PANEL_MIN,
+                max: PANEL_MAX,
+            },
+        )
     }
 
     /// Current sidebar width (the user can drag it); the default until it has been measured.
@@ -2259,6 +2315,11 @@ impl BunshnApp {
         self.kids.list.remeasure();
         #[cfg(windows)]
         tray::set_close_to_tray(self.settings.close_to_tray);
+        self.write_settings();
+    }
+
+    /// For what changes nothing in the chat.
+    fn write_settings(&self) {
         match self.settings.save(&self.data_dir) {
             Ok(()) => self.settings_err_shown.set(false),
             // Shown once per run of failures (next render), not on every save.
@@ -2269,8 +2330,29 @@ impl BunshnApp {
         }
     }
 
+    fn window_event(&mut self, event: windows::Event, cx: &mut Context<Self>) {
+        match event {
+            windows::Event::Front(front) => {
+                self.limits_front(front, cx);
+                self.keys_front(cx);
+                if front {
+                    // The chat beside the window in front is read now.
+                    cx.notify();
+                }
+            }
+            windows::Event::Moved(name, place) => {
+                self.settings.windows.insert(name.to_owned(), place);
+                self.write_settings();
+            }
+        }
+    }
+
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let main = windows::find(windows::MAIN, cx);
+        if !cmd.for_every_window() && main.is_some_and(|m| m != window.window_handle()) {
+            return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
+        }
         match cmd {
             Key::NewThread => self.new_draft_here(window, cx),
             Key::Palette => {
@@ -2296,15 +2378,17 @@ impl BunshnApp {
                 self.save_settings();
                 cx.notify();
             }
-            Key::ToggleDetails if self.settings.details_open => {
+            Key::ToggleDetails if self.settings.places.dock_open() => {
                 self.hide_panel();
                 self.save_settings();
                 cx.notify();
             }
             Key::ToggleDetails => {
-                let (s, new) = (&self.settings, self.offers.dots.first().map(|(t, _)| t));
-                let last = (!s.panel_tabs.is_empty()).then_some(&s.panel_tab);
-                let tab = new.or(last).copied().unwrap_or_default();
+                let new = self.offers.dots.first().map(|(t, _)| *t);
+                let places = &self.settings.places;
+                let last = !places.tabs(place::Strip::Dock).is_empty();
+                let last = last.then(|| places.front(place::Strip::Dock));
+                let tab = new.or(last).unwrap_or_default();
                 self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
@@ -2434,23 +2518,18 @@ fn valid_instance(name: &str) -> bool {
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let Some(hwnd) = window.window_handle().ok().and_then(|h| match h.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
-        _ => None,
-    }) else {
+    let Some(hwnd) = tray::hwnd(window) else {
         return;
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
     let app = view.clone();
-    window.on_window_should_close(cx, move |window, cx| {
+    windows::on_close(window, cx, move |window, cx| {
         if tray::close_to_tray() {
             tray::hide(hwnd);
             let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
         } else {
-            tray::remove();
-            cx.quit();
+            settings_window::quit(cx, |_| true);
         }
         false
     });
@@ -2459,8 +2538,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     tray::TrayEvent::Quit => {
-                        tray::remove();
-                        cx.update(|_, cx| cx.quit()).ok();
+                        cx.update(|_, cx| settings_window::quit(cx, |_| true)).ok();
                     }
                     // A notification balloon was clicked: show its request, or its thread.
                     tray::TrayEvent::Open(id, ask) => {
@@ -2534,10 +2612,20 @@ fn main() {
         zoom::apply(settings.zoom);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
-        open_window(chrome::window_options(), cx, |window, cx| {
+        let app = std::rc::Rc::new(std::cell::OnceCell::<WeakEntity<BunshnApp>>::new());
+        let hears = app.clone();
+        let tell = move |event, cx: &mut App| {
+            if let Some(app) = hears.get() {
+                let _ = app.update(cx, |app, cx| app.window_event(event, cx));
+            }
+        };
+        windows::install(settings.windows.clone(), tell, cx);
+        let options = chrome::window_options();
+        windows::open(windows::MAIN, None, options, cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
             view.update(cx, |app, cx| app.start_updates(cx));
             let weak = view.downgrade();
+            let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]
             mac::keys(cx);
             keymap::bind(&view.read(cx).settings.keys.clone(), cx);
@@ -2561,11 +2649,8 @@ fn main() {
                                 Err(_) => break,
                             }
                         }
-                        let applied = weak.update_in(cx, |app, window, cx| {
-                            for (env, ev) in batch {
-                                app.apply(env, ev, window, cx);
-                            }
-                        });
+                        let applied =
+                            weak.update_in(cx, |app, window, cx| app.hear(batch, window, cx));
                         if applied.is_err() {
                             break;
                         }

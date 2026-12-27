@@ -202,6 +202,9 @@ impl Inner {
 
     fn arrive(&mut self, goal: Goal) {
         self.state.around.goal = None;
+        // A turn that was folded opens for it.
+        self.state
+            .on_log(&goal.thread, |log, _| log.folds.retain(|_, open| *open));
         self.state.around.at = Some(goal);
         self.state.around.went += 1;
     }

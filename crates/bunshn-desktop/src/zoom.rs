@@ -28,6 +28,23 @@ pub fn apply(zoom: f32) {
     gpui_linux::set_zoom(_zoom);
 }
 
+/// The zoom in every size and place GPUI gives of a window. Without it they are as the system has
+/// them.
+pub fn now() -> f32 {
+    #[cfg(windows)]
+    return gpui_windows::zoom();
+    #[cfg(target_os = "linux")]
+    return gpui_linux::zoom();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    1.
+}
+
+/// The zoom in the size of a screen, and in the place a new window is given: Linux counts it in
+/// there too, Windows does not.
+pub fn of_screens() -> f32 {
+    if cfg!(target_os = "linux") { now() } else { 1. }
+}
+
 impl BunshnApp {
     pub(crate) fn zoom_step(&mut self, dir: i32, cx: &mut Context<Self>) {
         self.set_zoom(step(self.settings.zoom, dir), cx);
