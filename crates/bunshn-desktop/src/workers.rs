@@ -344,6 +344,7 @@ impl BunshnApp {
                     .child(l.lead.clone()),
             )
             .child(what.flex_1().min_w_0().truncate())
+            .children(self.allowed_now(&pal))
             .children(l.below.iter().map(count))
             .children((!time.is_empty()).then(|| small(time, &pal)))
             .into_any_element()

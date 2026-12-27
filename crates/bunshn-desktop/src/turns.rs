@@ -33,6 +33,8 @@ pub(crate) struct Laid {
     pub lines: Vec<Vec<Row>>,
     /// Texts from along the way of a turn that is over, by [`Item::key`].
     pub past: HashSet<u64>,
+    /// The permissions given for steps that still run, by their place in the items.
+    pub allowed: Vec<usize>,
 }
 
 /// What a step or thought is known by.
@@ -206,6 +208,11 @@ pub(crate) fn lay(
             Row::Item(a) => Row::Step(a),
             row => row,
         };
+        laid.allowed
+            .extend(layout.allowed.iter().filter_map(|&i| match body[i].row {
+                Row::Item(a) => Some(a.ix),
+                _ => None,
+            }));
         for item in layout.shown() {
             match &item.is {
                 &Is::Text { event, past } => {
@@ -469,6 +476,29 @@ impl BunshnApp {
         }
     }
 
+    /// The mark on the working line that the user allowed what runs.
+    pub(crate) fn allowed_now(&self, pal: &Palette) -> Option<Stateful<Div>> {
+        let root = self.thread_root();
+        let its = self.tl_laid.allowed.iter();
+        let names: Vec<String> = its
+            .filter_map(|ix| match self.tl.items.get(*ix)? {
+                Item::Approval(a) => Some(self.asked_words(a, &root).target),
+                _ => None,
+            })
+            .collect();
+        (!names.is_empty()).then(|| {
+            shield(format!("You allowed {}", names.join(", ")), pal)
+                .debug_selector(|| "allowed-now".into())
+        })
+    }
+
+    /// What a permission is for, in words.
+    fn asked_words(&self, a: &ApprovalItem, root: &str) -> Described {
+        describe(&a.tool_name, &a.summary, &a.input_json, root, &|id| {
+            self.thread_label(id)
+        })
+    }
+
     /// The line of these steps and thoughts, all of which are over, with its words.
     pub(crate) fn line_words(&self, steps: &[Row]) -> Option<Line> {
         let root = self.thread_root();
@@ -487,13 +517,7 @@ impl BunshnApp {
             .map(|row| match row {
                 Row::Step(a) => match &self.tl.items[a.ix] {
                     Item::Tool(t) => Some(self.step_words(t, &root)),
-                    Item::Approval(a) => Some(describe(
-                        &a.tool_name,
-                        &a.summary,
-                        &a.input_json,
-                        &root,
-                        &|id| self.thread_label(id),
-                    )),
+                    Item::Approval(a) => Some(self.asked_words(a, &root)),
                     _ => None,
                 },
                 _ => None,
@@ -564,17 +588,20 @@ fn step_row(step: &Step, look: Option<&LookedUp>, pal: &Palette) -> Div {
         })
         .child(div().flex_1())
         .when(step.allowed, |d| {
-            d.child(
-                div()
-                    .id("allowed")
-                    .flex_none()
-                    .tooltip(crate::panel::tip("You allowed it".to_owned()))
-                    .child(glyph("shield-check", theme::glyph::MD, pal.muted_fg)),
-            )
+            d.child(shield("You allowed it".to_owned(), pal))
         })
         .children(counts(step.lines, pal))
         .children(small(&step.exit))
         .children(small(&step.time))
+}
+
+/// The user allowed it; `tip` says what.
+fn shield(tip: String, pal: &Palette) -> Stateful<Div> {
+    div()
+        .id("allowed")
+        .flex_none()
+        .tooltip(crate::panel::tip(tip))
+        .child(glyph("shield-check", theme::glyph::MD, pal.muted_fg))
 }
 
 #[cfg(test)]
@@ -708,6 +735,22 @@ mod tests {
             let (_, rows) = line(app);
             assert!(rows[3].allowed && rows[3].name == "make");
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_step_that_runs_shows_that_it_was_allowed(cx: &mut TestAppContext) {
+        let mut events = step("m", "Bash", r#"{"command":"make"}"#, None);
+        events.extend(asks("m", "make", ApprovalDecision::AllowOnce));
+        let (app, cx) = chat(events, cx);
+        assert!(cx.debug_bounds("allowed-now").is_some());
+        app.update(cx, |app, cx| {
+            app.tl
+                .apply(step("m", "Bash", "", Some((true, ""))).remove(1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Now its own row says so.
+        assert!(cx.debug_bounds("allowed-now").is_none());
     }
 
     #[gpui_kit::test]
