@@ -30,4 +30,8 @@ jobs:
       # As in release.yml: the runner image has no NSIS.
       - if: runner.os == 'Windows'
         run: choco install nsis --version=3.13.0 --yes --no-progress
+      # Beside the install lines because both are quick: when the test of a published update restarts.
+      - if: runner.os == 'Windows'
+        run: ./scripts/update-test.test.ps1
+        shell: pwsh
       - run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs

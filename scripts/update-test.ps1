@@ -80,6 +80,7 @@ try {
     $first = Start-Bunshn
     $update = Join-Path $dir '.update'
     $ready = Join-Path $update 'ready'
+    $why = $null
     $again = [DateTime]::UtcNow.AddSeconds(60)
     Wait-Until 300 "$old has not downloaded $Version" {
         if ($first.HasExited) { throw "$old ended by itself ($($first.ExitCode)): no window here?" }
@@ -89,7 +90,10 @@ try {
         if ($script:again -and [DateTime]::UtcNow -gt $script:again -and
             -not (Test-Path (Join-Path $update 'part')) -and -not (Test-Path (Join-Path $update 'package'))) {
             $script:again = $null
-            Write-Host "::warning::$old had downloaded nothing after 60 s: starting it again, once"
+            # Older versions do not write it down.
+            $script:why = Get-Content $log -ErrorAction Ignore | Where-Object { $_ -like 'could not update: *' } | Select-Object -Last 1
+            if (-not $script:why) { $script:why = 'it wrote no reason into desktop.log' }
+            Write-Host "::warning title=Restart needed::$old had downloaded nothing after 60 s, so it is started again, once. This may be a fault in its updater. Its reason: $script:why"
             Stop-Process -Id $first.Id -Force
             Wait-Until 60 "the server of $old still runs" { -not (Get-Ours) }
             $script:first = Start-Bunshn
@@ -112,7 +116,7 @@ try {
         if ((Get-Said $p) -ne $Version) { throw "$p is not $Version" }
     }
     Wait-Until 30 "$Version does not run" { (Get-Ours).Name -contains 'bunshn-desktop' -and (Get-Ours).Name -contains 'bunshn-server' }
-    Write-Host "Updated from $old to $Version; the new version reached its server"
+    Write-Host "Updated from $old to $Version; the new version reached its server$(if ($why) { ', but ONLY AFTER A RESTART of the old one' })"
 } catch {
     foreach ($f in $log, (Join-Path $data 'server.log')) {
         if (Test-Path $f) { Write-Host "--- $f"; Get-Content $f -Tail 60 | Write-Host }

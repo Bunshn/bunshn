@@ -260,8 +260,9 @@ fails the run is red, and nothing is deleted: take the build back. It does not t
 "Restart to update", the undo of a version that does not work, or the phone app.
 
 It asks GitHub without a token, as installs do, so GitHub's limit per address can fail it on a shared
-runner; the log then says so. If nothing is downloaded after a minute it starts the old version again,
-once, and warns. A run that only passes when run again is marked with a warning.
+runner. If nothing is downloaded after a minute, the test starts the old version again, once, and warns
+"Restart needed" with the reason from its `desktop.log` (`could not update: ...`; versions before that
+line give none). Read it even if the run is green: it may be a fault in the updater. A run that only passes when run again is marked with a warning.
 
 ## Taking back a test build
 
