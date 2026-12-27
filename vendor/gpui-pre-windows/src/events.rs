@@ -887,6 +887,12 @@ impl WindowsWindowInner {
             DevicePixels((rect.right - rect.left).max(1)),
             DevicePixels((rect.bottom - rect.top).max(1)),
         );
+        // It has not moved, but its place counts in the new pixels too.
+        let mut corner = POINT::default();
+        if unsafe { ClientToScreen(handle, &mut corner) }.as_bool() {
+            let origin = logical_point(corner.x as f32, corner.y as f32, scale_factor);
+            self.state.origin.set(origin);
+        }
         self.handle_size_change(device_size, scale_factor, false);
         unsafe { InvalidateRect(Some(handle), None, false) }.ok().log_err();
         Some(0)

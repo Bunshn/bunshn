@@ -379,9 +379,6 @@ impl BunshnApp {
 
     /// Make the fields that are about to be drawn.
     pub(crate) fn goal_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view == View::Settings {
-            self.goal_defaults_sync(window, cx);
-        }
         let Some((id, p)) = self.selected_thread().map(|t| (t.id.clone(), t.provider)) else {
             return;
         };
@@ -803,7 +800,8 @@ impl BunshnApp {
         )
     }
 
-    fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Make the fields in Settings > General.
+    pub(crate) fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let caps: Vec<_> = self
             .envs
             .iter()
@@ -844,18 +842,43 @@ impl BunshnApp {
         }
     }
 
-    fn save_goal_defaults(&mut self, env: &EnvId, cx: &mut Context<Self>) {
-        let (Some(d), Some(was)) = (
-            self.goals.defaults.get(env),
-            self.env(env).map(|e| e.goal_cap),
-        ) else {
-            return;
-        };
+    /// Their window is another one now.
+    pub(crate) fn drop_goal_defaults(&mut self) {
+        self.goals.defaults.clear();
+    }
+
+    pub(crate) fn save_all_goal_defaults(&mut self, cx: &mut Context<Self>) {
+        let machines: Vec<_> = self.goals.defaults.keys().cloned().collect();
+        for env in machines {
+            self.save_goal_defaults(&env, cx);
+        }
+    }
+
+    /// The limits a computer has, and those typed for it.
+    fn goal_defaults_typed(&self, env: &EnvId, cx: &App) -> Option<(GoalCap, GoalCap)> {
+        let d = self.goals.defaults.get(env)?;
+        let was = self.env(env)?.goal_cap;
         let typed = d.fields.each_ref().map(|i| i.read(cx).value().to_string());
         let cap = GoalCap {
             rounds: typed[0].trim().parse().unwrap_or(was.rounds),
             cents: parse_money(&typed[1]).unwrap_or(was.cents),
             tokens: parse_tokens(&typed[2]).unwrap_or(was.tokens),
+        };
+        Some((was, cap))
+    }
+
+    /// The limits that were typed and are not saved, for each computer.
+    pub(crate) fn unsaved_goal_defaults(&self, cx: &App) -> Vec<(EnvId, Request)> {
+        let one = |env: &EnvId| {
+            let (was, cap) = self.goal_defaults_typed(env, cx)?;
+            (cap != was).then(|| (env.clone(), Request::SetGoalDefaults(cap)))
+        };
+        self.goals.defaults.keys().filter_map(one).collect()
+    }
+
+    fn save_goal_defaults(&mut self, env: &EnvId, cx: &mut Context<Self>) {
+        let Some((was, cap)) = self.goal_defaults_typed(env, cx) else {
+            return;
         };
         // The fields say again what holds.
         if let Some(d) = self.goals.defaults.get_mut(env) {

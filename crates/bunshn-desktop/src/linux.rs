@@ -24,7 +24,8 @@ use x11rb::{
 };
 use zbus::fdo::RequestNameFlags;
 
-use crate::BunshnApp;
+use crate::settings_window::{self, SETTINGS};
+use crate::{BunshnApp, windows};
 
 const PATH: &str = "/dev/bunshn/Desktop";
 const INTERFACE: &str = "dev.bunshn.Desktop";
@@ -254,15 +255,15 @@ struct Closing {
     x11: Option<X11>,
     /// It is hidden, and was maximised: a hidden window forgets that.
     hidden: Option<bool>,
+    /// The Settings window, hidden with it.
+    settings: Option<X11>,
 }
 
 impl Global for Closing {}
 
-/// The window's close button, whoever draws it.
-pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(app) = cx.try_global::<Closing>().map(|c| c.app.clone()) else {
-        return window.remove_window();
-    };
+/// The main window's close button, whoever draws it.
+fn close(window: &mut Window, cx: &mut App) {
+    let app = cx.global::<Closing>().app.clone();
     let stays = app.update(cx, |app, cx| {
         // A desktop that cannot minimise would leave a button that does nothing.
         let stays = app.settings.close_to_tray && window.window_controls().minimize;
@@ -272,12 +273,15 @@ pub fn close(window: &mut Window, cx: &mut App) {
         stays
     });
     if !stays.unwrap_or(false) {
-        return cx.quit();
+        return settings_window::quit(cx, |_| true);
     }
     let maximised = window.is_maximized();
+    let settings = windows::find(SETTINGS, cx);
+    let settings = settings.and_then(|w| w.update(cx, |_, w, _| X11::of(w)).ok()?);
     let closing = cx.global_mut::<Closing>();
     if closing.hidden.is_none() && in_tray() && closing.x11.as_ref().is_some_and(X11::hide) {
         closing.hidden = Some(maximised);
+        closing.settings = settings.filter(X11::hide);
     } else {
         window.minimize_window();
     }
@@ -296,6 +300,7 @@ fn bring_back(window: &mut Window, cx: &mut App) {
     let closing = cx.global_mut::<Closing>();
     if let Some(maximised) = closing.hidden.take() {
         closing.x11.iter().for_each(X11::show);
+        closing.settings.take().iter().for_each(X11::show);
         if maximised && !window.is_maximized() {
             window.zoom_window();
         }
@@ -311,8 +316,9 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
         app,
         x11,
         hidden: None,
+        settings: None,
     });
-    window.on_window_should_close(cx, |window, cx| {
+    windows::on_close(window, cx, |window, cx| {
         close(window, cx);
         false
     });
@@ -323,7 +329,7 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
                     Event::Show => show_window(window, cx),
                     // Not in front of what the user does now.
                     Event::NoTray => bring_back(window, cx),
-                    Event::Quit => cx.quit(),
+                    Event::Quit => settings_window::quit(cx, |_| true),
                 });
                 if done.is_err() {
                     break;

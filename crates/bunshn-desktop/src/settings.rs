@@ -508,6 +508,8 @@ pub struct Settings {
     pub last_editor: String,
     /// The user was told that agents share notes.
     pub memory_told: bool,
+    /// Where each window was, by its name (`windows.rs`).
+    pub windows: crate::window_place::Places,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -584,6 +586,7 @@ impl Default for Settings {
             own_editor: String::new(),
             last_editor: String::new(),
             memory_told: false,
+            windows: Default::default(),
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,
@@ -825,6 +828,38 @@ mod tests {
         assert_eq!(Settings::load(&dir), kept);
         let whole = std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap();
         assert_eq!(whole, newer.to_string());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[core::prelude::v1::test]
+    fn places_of_windows_are_kept_and_files_without_them_load() {
+        use crate::window_place::Place;
+        let dir = std::env::temp_dir().join(format!("bunshn-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |file: &str| {
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            Settings::load(&dir)
+        };
+        let old = load(r#"{"version":1,"zoom":1.5}"#);
+        assert!(old.windows.is_empty() && old.zoom == 1.5);
+        // Without a monitor's name, as on some systems.
+        let main = r#"{"x":10,"y":20,"width":900,"height":600}"#;
+        let s = load(&format!(r#"{{"version":1,"windows":{{"main":{main}}}}}"#));
+        let want = Place {
+            monitor: None,
+            x: 10.,
+            y: 20.,
+            width: 900.,
+            height: 600.,
+            maximized: false,
+        };
+        assert_eq!(s.windows.get("main"), Some(&want));
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        // A place that cannot be read costs only the places.
+        let s = load(r#"{"version":1,"zoom":1.5,"windows":{"main":{"x":"left"}}}"#);
+        assert!(s.windows.is_empty() && s.zoom == 1.5);
         std::fs::remove_dir_all(&dir).ok();
     }
 

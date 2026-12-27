@@ -12,7 +12,7 @@ use crate::keymap::{self, Cmd, for_shell, give, keys_of, label};
 use crate::prefs::{self, Page, card, heading, row};
 use crate::sidebar::icon;
 use crate::theme::{Palette, glyph, text};
-use crate::{BunshnApp, View};
+use crate::{BunshnApp, settings_window::SETTINGS, windows};
 
 /// So long without a press, and the system may be keeping the keys for itself.
 const SLOW: Duration = Duration::from_secs(5);
@@ -92,10 +92,14 @@ fn refused(ks: &Keystroke) -> Option<&'static str> {
     (main && !m.alt && edits).then_some("Copy, paste, cut, undo and select all keep their keys.")
 }
 
+fn search(window: &mut Window, cx: &mut Context<BunshnApp>) -> Entity<InputState> {
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+    cx.observe(&search, |_, _, cx| cx.notify()).detach();
+    search
+}
+
 impl KeysPage {
     pub fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         // Before any shortcut or text box sees the press.
         let app = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
@@ -107,11 +111,17 @@ impl KeysPage {
         })
         .detach();
         Self {
-            search,
+            search: search(window, cx),
             edit: None,
             turn: 0,
             shell: None,
         }
+    }
+
+    /// For another window.
+    pub fn new_fields(&mut self, window: &mut Window, cx: &mut Context<BunshnApp>) {
+        self.search = search(window, cx);
+        (self.edit, self.shell) = (None, None);
     }
 }
 
@@ -142,12 +152,21 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// Another window came to the front: what is pressed there is not for the page.
+    pub(crate) fn keys_front(&mut self, cx: &mut Context<Self>) {
+        let waits = matches!(self.keys.edit, Some((_, Step::Press(_))));
+        if waits && windows::front(cx) != windows::find(SETTINGS, cx) {
+            self.drop_edit(cx);
+        }
+    }
+
     /// A key while the page waits for one. Whether it was meant for the page.
     fn key_pressed(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((what, step)) = &mut self.keys.edit else {
             return false;
         };
-        if self.view != View::Settings || self.page != Page::Keybindings {
+        let here = Some(window.window_handle()) == windows::find(SETTINGS, cx);
+        if !here || self.page != Page::Keybindings {
             self.keys.edit = None;
             return false;
         }
@@ -487,12 +506,12 @@ fn warning(text: String, pal: &Palette) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Focusable as _, Keystroke, TestAppContext};
+    use gpui_kit::{Focusable as _, Keystroke, TestAppContext, VisualTestContext};
 
     use super::{For, Step, refused};
     use crate::keymap::{self, Cmd, here, keys_of};
     use crate::prefs::Page;
-    use crate::{View, drawn};
+    use crate::{drawn, settings_window::SETTINGS};
 
     #[core::prelude::v1::test]
     fn some_keys_are_refused() {
@@ -538,11 +557,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn pressing_keys_changes_a_shortcut_everywhere(cx: &mut TestAppContext) {
-        let (app, cx) = drawn::app(cx);
-        cx.update(|_, cx| keymap::bind(&Default::default(), cx));
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::Keybindings, cx));
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
+        let cx = &mut VisualTestContext::from_window(window, cx);
         app.update_in(cx, |app, window, cx| {
-            app.view = View::Settings;
-            app.page = Page::Keybindings;
             let typing = app.keys.search.read(cx).focus_handle(cx);
             window.focus(&typing, cx);
             app.ask_keys(For::Cmd(Cmd::ToggleSidebar, Some(0)), cx);
@@ -576,7 +596,7 @@ mod tests {
         });
         cx.simulate_keystrokes("escape");
         assert_eq!(sidebar(cx).0, ["f8"]);
-        app.read_with(cx, |app, _| assert!(app.view == View::Settings));
+        assert!(cx.update(|_, cx| crate::windows::find(SETTINGS, cx).is_some()));
         app.update(cx, |app, cx| {
             app.use_keys(Cmd::SideChat, None, "f8".into(), cx);
             assert_eq!(
@@ -602,5 +622,38 @@ mod tests {
             );
             assert!(app.draft.is_none() && app.keys.edit.is_none());
         });
+    }
+
+    /// Settings is a window of its own: the user may type in the other one meanwhile.
+    #[gpui_kit::test]
+    fn keys_are_recorded_only_while_settings_is_in_front(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, cx| app.open_settings(Page::Keybindings, cx));
+        cx.run_until_parked();
+        let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx));
+        let window = window.expect("a window of its own");
+        let ask = |cx: &mut VisualTestContext| {
+            app.update(cx, |app, cx| {
+                app.ask_keys(For::Cmd(Cmd::ToggleSidebar, Some(0)), cx)
+            });
+            cx.run_until_parked();
+        };
+        let keys = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| keys_of(Cmd::ToggleSidebar, cx).to_vec())
+        };
+        ask(cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.keys.edit.is_none()));
+        ask(cx);
+        cx.simulate_keystrokes("f8");
+        assert_eq!(keys(cx), [here("ctrl-b")], "pressed in the main window");
+
+        let mut there = VisualTestContext::from_window(window, cx);
+        there.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        ask(cx);
+        there.simulate_keystrokes("f8");
+        assert_eq!(keys(cx), ["f8"]);
     }
 }

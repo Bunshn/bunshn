@@ -10,9 +10,10 @@ Changes (search for "Bunshn patch"):
 
 - `src/gpui_windows.rs`: `zoom()` / `set_zoom()`; `set_zoom` sends `WM_BUNSHN_ZOOM_CHANGED` to every
   window of the calling thread.
-- `src/window.rs`: the initial scale factor is multiplied by `zoom()`.
+- `src/window.rs`: the initial scale factor is multiplied by `zoom()`; a window that opens on a
+  monitor with another scale is placed again, as `WM_DPICHANGED` resizes it.
 - `src/events.rs`: `WM_DPICHANGED` multiplies by `zoom()`; `WM_BUNSHN_ZOOM_CHANGED` re-scales the
-  window at its current size.
+  window at its current size and place.
 - `src/platform.rs`: `open_url` opens only http and https. GPUI hands any link to Windows, which
   would run a script a link names; gpui-kit's own popups (editor hover) go through it too.
 

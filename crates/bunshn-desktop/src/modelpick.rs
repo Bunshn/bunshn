@@ -69,14 +69,19 @@ fn step(rows: &[PickRow], cursor: Option<usize>, down: bool) -> Option<usize> {
     })
 }
 
+/// The search box of a picker, for this window.
+pub fn search(window: &mut Window, cx: &mut Context<BunshnApp>) -> Entity<InputState> {
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+    cx.observe(&search, |_, _, cx| cx.notify()).detach();
+    search
+}
+
 impl PickState {
     pub fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
             open: None,
             browse: None,
-            search,
+            search: search(window, cx),
             cursor: None,
             query: String::new(),
             rows: Vec::new(),
@@ -291,6 +296,14 @@ impl BunshnApp {
         }
     }
 
+    /// The search box in the window of this picker.
+    fn pick_search(&self, target: PickTarget) -> &Entity<InputState> {
+        match target {
+            PickTarget::View => &self.pick.search,
+            PickTarget::Dictation | PickTarget::Default(_) => &self.prefs.pick,
+        }
+    }
+
     fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.pick.open = Some(target);
         // Which of them have no room.
@@ -302,9 +315,8 @@ impl BunshnApp {
         }
         self.pick.browse = None;
         self.pick.cursor = None;
-        self.pick
-            .search
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let search = self.pick_search(target).clone();
+        search.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     /// Open the composer's picker from the keyboard.
@@ -399,7 +411,7 @@ impl BunshnApp {
             .trigger_style(StyleRefinement::default().max_w(px(width)))
             .trigger(trigger)
             // Typing goes straight to the search.
-            .track_focus(&self.pick.search.read(cx).focus_handle(cx))
+            .track_focus(&self.pick_search(target).read(cx).focus_handle(cx))
             .content(move |_, window, cx| {
                 app.update(cx, |a, cx| a.render_pick_body(target, window, cx))
             })
@@ -455,7 +467,7 @@ impl BunshnApp {
                 .as_ref()
                 .is_some_and(|v| v.status == ThreadStatus::Working);
         let browse = self.pick.browse.unwrap_or(own);
-        let query = self.pick.search.read(cx).value().to_string();
+        let query = self.pick_search(target).read(cx).value().to_string();
         if query != self.pick.query {
             self.pick.query = query.clone();
             self.pick.cursor = None;
@@ -650,7 +662,7 @@ impl BunshnApp {
                 a.pick.open = None;
                 cx.notify();
             }))
-            .child(Input::new(&self.pick.search).small().cleanable(true))
+            .child(Input::new(self.pick_search(target)).small().cleanable(true))
             .child(
                 div()
                     .flex()

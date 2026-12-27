@@ -332,7 +332,7 @@ impl BunshnApp {
         let on = self.settings.notify;
         let open = self.view == View::Chat
             && [&self.selected, &self.kids.panel].contains(&&Some(id.clone()));
-        if !on.wants(kind) || window.is_window_active() && (open || !on.in_front) {
+        if !on.wants(kind) || crate::windows::in_front(window, cx) && (open || !on.in_front) {
             return;
         }
         let Some(t) = self.threads.iter().find(|t| &t.id == id) else {
@@ -831,7 +831,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(hear(&app, cx, vec![asks("t1")]), []);
         assert_eq!(hear(&app, cx, vec![asks("t2")]).len(), 1);
-        app.update(cx, |app, _| app.view = View::Settings);
+        app.update(cx, |app, _| app.view = View::Overview);
         assert_eq!(hear(&app, cx, vec![asks("t1")]).len(), 1, "not in sight");
         set(&app, cx, |n| n.in_front = false);
         assert_eq!(hear(&app, cx, vec![asks("t2")]), []);
