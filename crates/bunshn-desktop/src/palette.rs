@@ -63,6 +63,7 @@ enum Act {
     Archive(ThreadId, bool),
     Settle(ThreadId, bool),
     Compact(ThreadId),
+    Goal,
     Clear(ThreadId),
     RefreshTools(ThreadId),
     ShowArchived,
@@ -173,7 +174,7 @@ fn all_words(query: &str, text: &str) -> Option<Vec<usize>> {
     (!hits.is_empty()).then_some(hits)
 }
 
-fn kbd_box(pal: &Palette, text: &str) -> Div {
+pub(crate) fn kbd_box(pal: &Palette, text: &str) -> Div {
     div()
         .flex_none()
         .flex()
@@ -486,6 +487,9 @@ impl BunshnApp {
                     key(Cmd::NextNeeding),
                     Act::Run(Cmd::NextNeeding),
                 );
+                if self.can_have_goal() {
+                    cmd("Set a goal…", "target", Right::None, Act::Goal);
+                }
                 if view.as_ref().is_some_and(|v| !v.draft) {
                     for a in self.actions_here().iter().chain(self.repo_actions()) {
                         let label = format!("Run {}", a.name);
@@ -632,6 +636,12 @@ impl BunshnApp {
                 }
                 if view.is_some() {
                     cmd("Dictate", "mic", key(Cmd::Dictate), Act::Run(Cmd::Dictate));
+                    cmd(
+                        "Read the last reply aloud",
+                        "volume-2",
+                        key(Cmd::ReadAloud),
+                        Act::Run(Cmd::ReadAloud),
+                    );
                 }
                 cmd(
                     "Overview",
@@ -1070,6 +1080,7 @@ impl BunshnApp {
             Act::Archive(id, on) => self.archive(id, on, cx),
             Act::Settle(id, on) => self.settle(id, on, cx),
             Act::Compact(id) => self.compact(id, cx),
+            Act::Goal => self.begin_goal(window, cx),
             Act::Clear(id) => self.clear_context(id, cx),
             Act::RefreshTools(id) => self.refresh_tools(id, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,

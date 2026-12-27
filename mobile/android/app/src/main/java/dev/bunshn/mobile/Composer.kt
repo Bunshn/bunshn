@@ -160,7 +160,7 @@ private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolea
 
 /** The mic is on: what it hears, and the two ways to end. */
 @Composable
-fun Recording(dictation: Dictation, onDone: () -> Unit) {
+fun Recording(dictation: Dictation, onDrop: () -> Unit = { dictation.stop() }, onDone: () -> Unit) {
     val colours = MaterialTheme.colorScheme
     Canvas(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp).height(34.dp)) {
         val (step, bar) = 8.dp.toPx() to 4.dp.toPx()
@@ -179,7 +179,7 @@ fun Recording(dictation: Dictation, onDone: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(BIG), contentAlignment = Alignment.Center) {
-            IconButton({ dictation.stop() }) {
+            IconButton(onDrop) {
                 Icon(painterResource(R.drawable.x), "Throw the recording away", tint = colours.onSurfaceVariant)
             }
         }
@@ -246,13 +246,13 @@ private fun Completions(app: App, draft: String, cursor: Int, onPick: (String, I
 
 /** What was said is on its way to text, or waits for something. */
 @Composable
-fun ColumnScope.WritingDown(dictation: Dictation, hold: Hold?) {
+fun ColumnScope.WritingDown(dictation: Dictation, hold: Hold?, onDrop: () -> Unit = dictation::forget) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     if (dictation.writing && hold != null) {
         val why = if (hold is Hold.Failed) hold.why.trimEnd('.')
         else "Your computer is downloading the speech model, once (680 MB)"
         Note(if (hold is Hold.Failed) R.drawable.circle_alert else R.drawable.download, "$why. Your words are kept.") {
-            IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+            IconButton(onDrop, Modifier.size(32.dp)) {
                 Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
             }
         }
@@ -264,7 +264,7 @@ fun ColumnScope.WritingDown(dictation: Dictation, hold: Hold?) {
             Spinner()
             Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
             // Without a connection this waits, and no computer can be switched to meanwhile.
-            IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+            IconButton(onDrop, Modifier.size(32.dp)) {
                 Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
             }
         }

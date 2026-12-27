@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -30,6 +30,9 @@ pub const STEERED: &str = "steer";
 /// Before the number of a handoff (`HandedOver::id`) in the `message_id` of the system message that
 /// says an agent got the conversation. Its text says the same in plain words (appended, v16).
 pub const HANDOFF: &str = "handoff:";
+/// The `message_id` of a system message about the thread's goal: how a round ended, or the goal
+/// (appended, v31).
+pub const GOAL_NOTE: &str = "goal";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -110,7 +113,7 @@ pub struct Project {
     pub actions: Vec<ProjectAction>,
     /// What each new worktree gets before its thread starts (appended, v27).
     pub setup: ProjectSetup,
-    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v32).
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v36).
     pub update_method: UpdateMethod,
 }
 
@@ -213,6 +216,7 @@ pub enum Provider {
     OpenCode,
     Codex,
     Grok,
+    Antigravity,
 }
 
 impl Provider {
@@ -229,6 +233,7 @@ impl Provider {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -751,9 +756,13 @@ pub struct Snapshot {
     /// The worktrees that are being made ready, or were for their thread's last turn (appended,
     /// v27).
     pub setups: Vec<SetupState>,
-    /// Every merge with conflicts that is found or under way (appended, v31).
+    /// The last goal of each thread that had one (appended, v31).
+    pub goals: Vec<Goal>,
+    /// What a new goal starts with (appended, v31).
+    pub goal_cap: GoalCap,
+    /// Every merge with conflicts that is found or under way (appended, v35).
     pub merges: Vec<OpenMerge>,
-    /// Every rebase that can be undone or waits for a force-push (appended, v32).
+    /// Every rebase that can be undone or waits for a force-push (appended, v36).
     pub rebased: Vec<Rebased>,
 }
 
@@ -809,6 +818,83 @@ pub enum StepState {
     /// `SetupState.waits` the setup ends here, until `Request::TrustActions`; else it goes on
     /// without it (appended, v28).
     Locked,
+}
+
+/// What a thread works towards, round after round, until a check of its harness says that it is
+/// so. Only a user starts one or raises its cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub thread_id: ThreadId,
+    /// What must be true at the end.
+    pub text: String,
+    pub status: GoalStatus,
+    pub cap: GoalCap,
+    /// Oldest first; the last one runs while the goal is `Working`.
+    pub rounds: Vec<GoalRound>,
+    /// Spent so far, with the sub-threads: what has a price, in US cents,
+    pub cents: u32,
+    /// and the tokens of what has none.
+    pub tokens: u64,
+}
+
+/// Where a goal stops, whichever comes first. Totals for the whole goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCap {
+    pub rounds: u32,
+    /// US cents.
+    pub cents: u32,
+    /// Of work that has no price (Codex).
+    pub tokens: u64,
+}
+
+impl Default for GoalCap {
+    fn default() -> Self {
+        Self {
+            rounds: 25,
+            cents: 1000,
+            tokens: 10_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalStatus {
+    Working,
+    /// The user paused it, or stopped its turn.
+    Paused,
+    /// A usage limit stops the thread (`LimitStop`); it goes on with the thread.
+    Limited,
+    /// At its rounds, money or tokens.
+    Capped,
+    /// Rounds that got nowhere.
+    Stuck,
+    /// Its turn failed, or the server ended meanwhile.
+    Failed,
+    // From here on it is over.
+    Met,
+    /// The harness says that it cannot be met.
+    Unmet,
+    /// Over, and the harness did not say how.
+    Ended,
+}
+
+impl GoalStatus {
+    /// It can still go on.
+    pub fn open(self) -> bool {
+        !matches!(self, Self::Met | Self::Unmet | Self::Ended)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRound {
+    /// From 1.
+    pub number: u32,
+    /// Unix ms.
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub tokens: u64,
+    /// Why it was not enough; empty when the harness did not say.
+    pub reason: String,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1556,7 +1642,8 @@ pub enum Request {
         pcm: Vec<i16>,
     },
     /// Text to speech on the server's machine: at most `MAX_SPEAK_CHARS` of plain English,
-    /// in a Kokoro voice ("bf_emma"). Responds `Audio`.
+    /// in a Kokoro voice ("bf_emma"). Responds `Audio`. Refused while the voice is not there
+    /// (`GetVoice`).
     Speak {
         text: String,
         voice: String,
@@ -2100,7 +2187,58 @@ pub enum Request {
         name: String,
         resets_at: Option<i64>,
     },
-    // Solving conflicts (appended together, v31). For a person's press only: agents have no tool
+    // Goals (appended together, v31).
+    /// Without `cap`: give the idle thread a new goal, with the machine's cap, which starts at
+    /// once. With `cap`: change the one it has; its counts go on, and a round that runs starts
+    /// again. Responds `Ok`, or `GoalWouldEnd` unless `anyway`.
+    SetGoal {
+        thread_id: ThreadId,
+        text: String,
+        cap: Option<GoalCap>,
+        anyway: bool,
+    },
+    /// End the running turn and keep the goal. Responds `Ok`.
+    PauseGoal {
+        thread_id: ThreadId,
+    },
+    /// Go on with a goal that is not working, with `cap` as its new one. Responds `Ok`.
+    ResumeGoal {
+        thread_id: ThreadId,
+        cap: Option<GoalCap>,
+    },
+    /// Forget the goal; a turn that works on it ends. Responds `Ok`.
+    ClearGoal {
+        thread_id: ThreadId,
+    },
+    /// The cap of new goals on this machine. Responds `Ok`.
+    SetGoalDefaults(GoalCap),
+    // Suggested prompts (appended together, v32).
+    /// Whether the harness suggests the next prompt after a reply, on this machine. Off at first:
+    /// each one is a request more from the user's plan. Responds `Ok`; an error for a harness that
+    /// has none.
+    SetPromptSuggestions {
+        provider: Provider,
+        on: bool,
+    },
+    /// Responds `PromptSuggestions`.
+    GetPromptSuggestions {
+        provider: Provider,
+    },
+    /// Whether this server can `Speak` in `voice`. Responds `Voice`, as the next three
+    /// (appended, v33).
+    GetVoice {
+        voice: String,
+    },
+    /// Fetch what `voice` still needs, for which the user was asked: nothing else starts it.
+    /// `VoiceProgress` tells how it goes on.
+    DownloadVoice {
+        voice: String,
+    },
+    /// End the download and delete what had arrived.
+    CancelVoiceDownload,
+    /// Delete every voice and the model from the disk and the memory.
+    RemoveVoice,
+    // Solving conflicts (appended together, v35). For a person's press only: agents have no tool
     // for any of them.
     /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
     /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
@@ -2143,7 +2281,7 @@ pub enum Request {
     AbortMerge {
         thread_id: ThreadId,
     },
-    // Rebasing (appended together, v32). For a person's press only: agents have no tool for any
+    // Rebasing (appended together, v36). For a person's press only: agents have no tool for any
     // of them.
     /// Set `Project::update_method`. Responds `Ok`.
     SetUpdateMethod {
@@ -2176,7 +2314,7 @@ pub enum Request {
         thread_id: ThreadId,
         stash: bool,
     },
-    // Moving a thread (appended together, v33). For a person's press only: agents have no tool for
+    // Moving a thread (appended together, v37). For a person's press only: agents have no tool for
     // it.
     /// What `MoveThread` has to be asked about: to a worktree for a thread in the local checkout,
     /// else back. Responds `MovePreview`.
@@ -2271,7 +2409,7 @@ pub struct OpenMerge {
     /// It was cut off half way: `AbortMerge` is all that is left to do.
     pub stuck: bool,
     /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
-    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v32).
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v36).
     #[serde(default)]
     pub step: Option<RebaseStep>,
 }
@@ -2473,9 +2611,9 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
-    /// `UpdateFromBase` rebases the branch (appended, v32).
+    /// `UpdateFromBase` rebases the branch (appended, v36).
     pub rebases: bool,
-    /// Why it merges although the project is set to rebase (appended, v32).
+    /// Why it merges although the project is set to rebase (appended, v36).
     pub merges_why: Option<String>,
 }
 
@@ -2510,10 +2648,10 @@ pub enum SyncOutcome {
     /// now.
     Conflicts(Vec<String>),
     /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
-    /// (appended, v32).
+    /// (appended, v36).
     OnRemote(RebaseAsk),
     /// The remote's branch was replaced from elsewhere, and this many commits are only here;
-    /// nothing was done. `TakeRemote` goes on (appended, v32).
+    /// nothing was done. `TakeRemote` goes on (appended, v36).
     Replaced(u32),
 }
 
@@ -2724,6 +2862,10 @@ impl Request {
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
             | Request::MarkRead { thread_id }
+            | Request::SetGoal { thread_id, .. }
+            | Request::PauseGoal { thread_id }
+            | Request::ResumeGoal { thread_id, .. }
+            | Request::ClearGoal { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }
@@ -2790,6 +2932,13 @@ impl Request {
             | Request::PlanLimits { .. }
             | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
+            | Request::SetGoalDefaults(_)
+            | Request::SetPromptSuggestions { .. }
+            | Request::GetPromptSuggestions { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2967,9 +3116,15 @@ pub enum Response {
     Written(Written),
     /// Oldest first (appended, v30).
     LimitHistory(Vec<LimitReading>),
-    /// Appended, v31.
-    Conflicted(ConflictFile),
+    /// What runs in the thread's background and would end if the goal started (appended, v31).
+    GoalWouldEnd(Vec<String>),
+    /// `Request::SetPromptSuggestions` (appended, v32).
+    PromptSuggestions(bool),
     /// Appended, v33.
+    Voice(VoiceState),
+    /// Appended, v35.
+    Conflicted(ConflictFile),
+    /// Appended, v37.
     MovePreview(MovePreview),
 }
 
@@ -3316,12 +3471,27 @@ pub enum Event {
     SharedActionsChanged {
         project_id: ProjectId,
     },
-    /// All merges with conflicts of a project now (appended, v31).
+    /// The thread's goal as it is now; `None`: it was cleared (appended, v31).
+    GoalChanged {
+        thread_id: ThreadId,
+        goal: Option<Goal>,
+    },
+    /// A round of the goal began, went on or ended; `cents` and `tokens` are the goal's
+    /// (appended, v31).
+    GoalRound {
+        thread_id: ThreadId,
+        round: GoalRound,
+        cents: u32,
+        tokens: u64,
+    },
+    /// `Request::SetGoalDefaults` (appended, v31).
+    GoalDefaultsChanged(GoalCap),
+    /// All merges with conflicts of a project now (appended, v35).
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
     },
-    /// All of a project's [`Rebased`] now (appended, v32).
+    /// All of a project's [`Rebased`] now (appended, v36).
     RebasedChanged {
         project_id: ProjectId,
         rebased: Vec<Rebased>,
@@ -3419,6 +3589,29 @@ pub enum EphemeralEvent {
         path: String,
         version: String,
     },
+    /// What the harness thinks the user will ask next, after the thread's last reply. One line, at
+    /// most 200 characters. Only the user may send it (appended, v32).
+    PromptSuggested {
+        thread_id: ThreadId,
+        text: String,
+    },
+    /// How the download of a voice goes on, or that it or a removal ended (appended, v33).
+    VoiceProgress(VoiceState),
+}
+
+/// The files that `Request::Speak` needs for one voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceState {
+    /// `bytes` are to be fetched. `why`: how the last download failed, in words for the user.
+    Missing {
+        bytes: u64,
+        why: Option<String>,
+    },
+    Downloading {
+        got: u64,
+        bytes: u64,
+    },
+    Ready,
 }
 
 /// How much of its plan the account that a harness is signed in to has used.

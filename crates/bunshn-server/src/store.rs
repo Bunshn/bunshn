@@ -87,6 +87,10 @@ pub struct Store {
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
+    /// The last reading of each harness's plan.
+    pub(crate) limits_read: Vec<bunshn_protocol::AccountLimits>,
+    /// Suggested prompts that came before the end of their turn was recorded.
+    pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -120,6 +124,8 @@ pub struct ThreadCtx {
     pub asked: String,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
     pub rewind_note: Option<String>,
+    /// The turn works on the thread's goal.
+    pub goal: Option<crate::goal::GoalRun>,
 }
 
 impl ThreadCtx {
@@ -471,14 +477,20 @@ fn only_reads(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "read"
+            | "read_file"
             | "view"
             | "grep"
+            | "grep_search"
             | "glob"
             | "search"
+            | "search_web"
             | "find"
+            | "find_by_name"
             | "list"
+            | "list_dir"
             | "ls"
             | "fetch"
+            | "read_url_content"
             | "think"
             | "webfetch"
             | "websearch"
@@ -525,7 +537,7 @@ fn access_from_i(i: i64) -> AgentAccess {
     }
 }
 
-fn origin_to_i(o: ThreadOrigin) -> i64 {
+pub(crate) fn origin_to_i(o: ThreadOrigin) -> i64 {
     match o {
         ThreadOrigin::Fork => 0,
         ThreadOrigin::Spawn => 1,
@@ -582,6 +594,7 @@ pub fn provider_name(p: Provider) -> &'static str {
         Provider::OpenCode => "OpenCode",
         Provider::Codex => "Codex",
         Provider::Grok => "Grok Build",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
@@ -591,14 +604,16 @@ fn provider_to_i(p: Provider) -> i64 {
         Provider::OpenCode => 1,
         Provider::Codex => 2,
         Provider::Grok => 3,
+        Provider::Antigravity => 4,
     }
 }
 
-fn provider_from_i(i: i64) -> Provider {
+pub(crate) fn provider_from_i(i: i64) -> Provider {
     match i {
         1 => Provider::OpenCode,
         2 => Provider::Codex,
         3 => Provider::Grok,
+        4 => Provider::Antigravity,
         _ => Provider::ClaudeCode,
     }
 }
@@ -717,6 +732,7 @@ impl Store {
         db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::devices::SCHEMA)?;
+        db.execute_batch(crate::goal::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -774,6 +790,8 @@ impl Store {
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
+            limits_read: Vec::new(),
+            suggested_early: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -839,7 +857,7 @@ impl Store {
             for id in busy {
                 set_status(tx, events, &ThreadId(id), ThreadStatus::Idle)?;
             }
-            Ok(())
+            crate::goal::recover(tx, events)
         })
         .map_err(|e| anyhow::anyhow!(e.message))
     }
@@ -881,6 +899,8 @@ impl Store {
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
             setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
+            goals: self.goals().map_err(|e| anyhow::anyhow!(e.message))?,
+            goal_cap: self.goal_cap(),
             merges: open_merges(&self.db)?,
             rebased: live_rebases(&self.db)?,
         })
@@ -1472,6 +1492,13 @@ impl Store {
                 self.set_auto_resume(on)?;
                 Ok(Response::Ok)
             }
+            Request::SetGoalDefaults(cap) => self.set_goal_cap(cap).map(|()| Response::Ok),
+            Request::SetPromptSuggestions { provider, on } => {
+                self.set_suggests(provider, on).map(|()| Response::Ok)
+            }
+            Request::GetPromptSuggestions { provider } => {
+                Ok(Response::PromptSuggestions(self.suggests(provider)))
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1543,10 +1570,18 @@ impl Store {
             | Request::PlanLimits { .. }
             | Request::CancelResume { .. }
             | Request::GoOn { .. }
+            | Request::SetGoal { .. }
+            | Request::PauseGoal { .. }
+            | Request::ResumeGoal { .. }
+            | Request::ClearGoal { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
+            | Request::GetVoice { .. }
+            | Request::DownloadVoice { .. }
+            | Request::CancelVoiceDownload
+            | Request::RemoveVoice
             | Request::PairToken
             | Request::ListClients
             | Request::RemoveDevice { .. }
@@ -2391,6 +2426,7 @@ impl Store {
         }
         self.mutate(|tx, events| {
             crate::resume::clear(tx, events, thread_id)?;
+            crate::goal::clear(tx, events, thread_id)?;
             tx.execute(
                 "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
                                     handoff = NULL
@@ -2478,6 +2514,7 @@ impl Store {
                         session_id: r.get("session_id")?,
                         asked: String::new(),
                         rewind_note: r.get("rewind_note")?,
+                        goal: None,
                     })
                 },
             )
@@ -2511,6 +2548,24 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, false)
+    }
+
+    /// As [`Self::begin_turn`], for a thread that goes on after a usage limit.
+    pub fn begin_resumed(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        self.begin(thread_id, text, true)
+    }
+
+    fn begin(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+        resumed: bool,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
         let mut ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
@@ -2536,7 +2591,7 @@ impl Store {
         let turn_id = TurnId(new_id());
         let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
-            crate::resume::began(tx, events, thread_id, text)?;
+            crate::resume::began(tx, events, thread_id, resumed)?;
             crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
@@ -2735,6 +2790,8 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
+        let early = self.suggested_early.remove(thread_id);
+        let early = early.filter(|_| ok && status == Some(ThreadStatus::Idle));
         self.mutate(|tx, events| {
             let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
             if !tail.iter().any(limited) {
@@ -2789,14 +2846,23 @@ impl Store {
                     },
                 );
             }
+            let end = tail.clone();
             for ev in tail {
                 record(tx, events, ev)?;
+            }
+            // After them: a client hears of the limit first.
+            if changed > 0 {
+                crate::goal::turn_over(tx, events, thread_id, &end, usage)?;
             }
             match status {
                 Some(s) => set_status(tx, events, thread_id, s),
                 None => Ok(()),
             }
-        })
+        })?;
+        if let Some(text) = early {
+            self.suggest(thread_id, &text);
+        }
+        Ok(())
     }
 
     pub(crate) fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
@@ -3149,28 +3215,54 @@ impl Store {
         Ok(())
     }
 
-    /// The user saved `path`. The agents of the checkout are told once, however often that was.
-    pub fn tell_edited(&mut self, thread_id: &ThreadId, path: &str) -> Result<(), ProtoError> {
+    /// The threads of the project that work in the folder `root`, be it as their checkout or as
+    /// one of the project's other folders, which worktrees share. With each, how its clients
+    /// name the file `rel` in it.
+    pub fn threads_at(
+        &self,
+        project_id: &ProjectId,
+        root: &Path,
+        rel: &str,
+    ) -> Result<Vec<(ThreadId, String)>, ProtoError> {
+        let rel = rel.replace('\\', "/");
+        let mut found = Vec::new();
+        for t in self.threads()? {
+            if t.project_id != *project_id {
+                continue;
+            }
+            // One without a folder works nowhere.
+            let Ok(ctx) = self.ctx(&t.id) else { continue };
+            if Path::new(&ctx.cwd) == root {
+                found.push((t.id, rel.clone()));
+            } else if let Some(f) = ctx.folders.iter().find(|f| Path::new(f) == root) {
+                found.push((t.id, format!("{}/{rel}", f.replace('\\', "/"))));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The user saved the file that these threads name so. Their agents are told once, however
+    /// often that was.
+    pub fn tell_edited(&mut self, threads: &[(ThreadId, String)]) -> Result<(), ProtoError> {
         let hidden = |c: &char| c.is_control() || bunshn_client::words::hides(*c);
-        let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
-        let note = format!("Note: the user edited the file `{path}` since your last turn.");
-        for t in self.checkout_threads(thread_id)? {
+        for (id, path) in threads {
+            let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
+            let note = format!("Note: the user edited the file `{path}` since your last turn.");
             let get = "SELECT rewind_note FROM threads WHERE id = ?1";
             let told: Option<String> = self
                 .db
-                .query_row(get, [&t.id.0], |r| r.get(0))
+                .query_row(get, [&id.0], |r| r.get(0))
                 .map_err(internal)?;
             if !told.is_some_and(|told| told.lines().any(|l| l == note)) {
-                add_note(&self.db, &t.id, &note).map_err(internal)?;
+                add_note(&self.db, id, &note).map_err(internal)?;
             }
         }
         Ok(())
     }
 
-    /// Refused while the thread's checkout is being removed or changed.
-    pub fn checkout_free(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let mut its = self.checkout_threads(thread_id)?.into_iter();
-        match its.any(|t| self.held.contains(&t.id)) {
+    /// Refused while one of these threads' files are being removed or changed.
+    pub fn none_held(&self, threads: &[(ThreadId, String)]) -> Result<(), ProtoError> {
+        match threads.iter().any(|(id, _)| self.held.contains(id)) {
             true => Err(bad("the checkout is being changed")),
             false => Ok(()),
         }
@@ -3994,6 +4086,12 @@ impl Store {
         Some(launch.spec(&self.data_dir, token))
     }
 
+    /// The MCP servers whose tools come with Bunshn's.
+    pub fn shared_servers(&self) -> Vec<String> {
+        let mcp = self.mcp.as_ref();
+        mcp.map_or_else(Vec::new, |m| crate::shared::names(&m.defs))
+    }
+
     /// The keys of shared tools, which no agent may see.
     pub fn shared_secrets(&self) -> Vec<String> {
         let mcp = self.mcp.as_ref();
@@ -4140,6 +4238,7 @@ impl Store {
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 if archived {
+                    crate::goal::stays(tx, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }
@@ -4301,6 +4400,8 @@ impl Store {
                     "queue_hold",
                     "limit_stops",
                     "setups",
+                    "goals",
+                    "goal_armed",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -4800,6 +4901,7 @@ impl Store {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
                 }
                 if settled {
+                    crate::goal::settled(tx, events, &id)?;
                     crate::resume::clear(tx, events, &id)?;
                 }
             }
@@ -4819,7 +4921,7 @@ impl Store {
         Ok(Response::Ok)
     }
 
-    fn config(&self, key: &str) -> Option<String> {
+    pub(crate) fn config(&self, key: &str) -> Option<String> {
         self.db
             .query_row("SELECT value FROM config WHERE key = ?1", [key], |r| {
                 r.get(0)
@@ -6052,11 +6154,32 @@ mod tests {
         let Response::Thread(beside) = beside else {
             panic!("thread")
         };
-        s.checkout_free(&t).unwrap();
+        let free = |s: &Store, root: &Path| {
+            let at = s.threads_at(&p.id, root, "a").unwrap();
+            s.none_held(&at).is_ok()
+        };
+        let own = PathBuf::from(s.ctx(&t).unwrap().cwd);
+        assert!(free(&s, &own));
         s.hold_checkout(&beside.id).unwrap();
-        assert!(s.checkout_free(&t).is_err());
+        assert!(!free(&s, &own));
         s.release(&beside.id);
-        s.checkout_free(&t).unwrap();
+        assert!(free(&s, &own));
+
+        // A thread in a worktree of its own shares the project's other folders, and only those.
+        let more = crate::temp::temp_dir("held-more");
+        let more = crate::folders::canonical(&more).unwrap();
+        s.set_folders(&p.id, vec![more.to_string_lossy().into_owned()])
+            .unwrap();
+        s.db.execute(
+            "UPDATE threads SET workspace_path = '/tree', workspace_branch = 'b' WHERE id = ?1",
+            [&beside.id.0],
+        )
+        .unwrap();
+        assert_eq!(s.ctx(&beside.id).unwrap().cwd, "/tree");
+        s.hold(&beside.id).unwrap();
+        assert!(free(&s, &own) && !free(&s, &more));
+        s.release(&beside.id);
+        assert!(free(&s, &more));
     }
 
     #[test]

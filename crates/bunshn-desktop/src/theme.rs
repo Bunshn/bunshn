@@ -460,6 +460,9 @@ impl AssetSource for Assets {
             "icons/harness-opencode.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/harness/opencode.svg"
             )))),
+            "icons/harness-antigravity.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/antigravity.svg"
+            )))),
             _ => match TOOL_MARKS.iter().find(|(p, _)| *p == path) {
                 Some((_, svg)) => Ok(Some(Cow::Borrowed(*svg))),
                 None => assets::AllAssets.load(path),

@@ -69,10 +69,11 @@ fun Greeting(project: String, modifier: Modifier) = BoxWithConstraints(modifier.
     }
 }
 
-private fun mark(harness: String) = when (harness) {
+fun mark(harness: String) = when (harness) {
     "claude" -> R.drawable.claude
     "opencode" -> R.drawable.opencode
     "codex" -> R.drawable.codex
+    "antigravity" -> R.drawable.antigravity
     else -> R.drawable.grok
 }
 
@@ -151,12 +152,12 @@ fun AgentButton(app: App, runs: Runs, online: Boolean) {
 }
 
 @Composable
-private fun Chip(icon: Int, what: String, text: String, onClick: () -> Unit) {
+fun Chip(icon: Int, what: String, text: String, enabled: Boolean = true, onClick: () -> Unit) {
     val colours = MaterialTheme.colorScheme
     Row(
         Modifier.clip(CircleShape).background(colours.surfaceContainer)
             .border(1.dp, colours.outlineVariant, CircleShape)
-            .clickable(onClickLabel = "Change", role = Role.Button, onClick = onClick)
+            .clickable(enabled, "Change", Role.Button, onClick)
             .heightIn(min = 36.dp).padding(start = 11.dp, end = 10.dp),
         Arrangement.spacedBy(7.dp), Alignment.CenterVertically,
     ) {
@@ -164,7 +165,9 @@ private fun Chip(icon: Int, what: String, text: String, onClick: () -> Unit) {
         Text(
             text, Modifier.weight(1f, fill = false), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
-        Icon(painterResource(R.drawable.chevron_down), null, Modifier.size(13.dp), tint = colours.onSurfaceVariant)
+        if (enabled) Icon(
+            painterResource(R.drawable.chevron_down), null, Modifier.size(13.dp), tint = colours.onSurfaceVariant,
+        )
     }
 }
 
@@ -200,7 +203,7 @@ private fun ColumnScope.Picks(
 /** The harness, its model and how hard it thinks, and with `runs` what a thread that is made may
  * do: all can be changed before it is closed. */
 @Composable
-private fun ColumnScope.Agent(app: App, runs: Runs? = null) {
+fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     val colours = MaterialTheme.colorScheme
     val harnesses = picks(app, Part.HARNESS)
     Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {

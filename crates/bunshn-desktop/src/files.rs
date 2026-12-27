@@ -634,7 +634,10 @@ impl BunshnApp {
             return;
         }
         let known = self.editing(key);
-        let text = f.text.is_some().then(|| self.edit_read(key, &f, cx));
+        let text = f
+            .text
+            .is_some()
+            .then(|| self.edit_read(key, &f, window, cx));
         let new = self.editing(key) && !known;
         let Some(v) = self.viewing(id, path) else {
             return;

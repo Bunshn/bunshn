@@ -1261,11 +1261,11 @@ impl BunshnApp {
         });
         // A request, its own or below it, comes first: it waits for the user.
         let free = t.status != ThreadStatus::NeedsYou && t.asks == 0;
+        let limited = || self.stop_mark(&t.id, pal);
+        let merge = || self.merge_mark(&t.id, t.status, pal);
+        let goal = || self.goal_mark(&t.id, pal);
         let stopped = free
-            .then(|| {
-                self.stop_mark(&t.id, pal)
-                    .or_else(|| self.merge_mark(&t.id, t.status, pal))
-            })
+            .then(|| limited().or_else(merge).or_else(goal))
             .flatten();
         let setup = free.then(|| self.setup_mark(&t.id, pal)).flatten();
         // What stands at the end of the first line, with the space around it.
@@ -1358,6 +1358,12 @@ impl BunshnApp {
                     .into_any_element(),
             ),
             // One line has room for the pull request or the age.
+            ThreadStatus::Idle if self.reading_of() == Some(&t.id) => Some(
+                icon("volume-2")
+                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                    .text_color(pal.primary)
+                    .into_any_element(),
+            ),
             ThreadStatus::Idle if !two_lines && t.pr.is_some() => {
                 t.pr.as_ref()
                     .map(|pr| pr_badge(ix, pr, true, pal).into_any_element())

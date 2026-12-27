@@ -151,7 +151,11 @@ pub fn to_copy(
 /// `Request::RetrySetup`: what is done stays done; the rest is as the project has it now.
 pub fn retry(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
     // The worktree may be about to go.
-    lock(store).checkout_free(id)?;
+    {
+        let s = lock(store);
+        let beside = s.checkout_threads(id)?.into_iter();
+        s.none_held(&beside.map(|t| (t.id, String::new())).collect::<Vec<_>>())?;
+    }
     let mut steps = steps_of(store, id)?;
     let mut st = lock(store);
     let old = st.setup(id).filter(|s| s.ended_at.is_some() && !s.ok());

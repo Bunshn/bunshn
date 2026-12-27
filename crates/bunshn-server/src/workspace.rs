@@ -140,10 +140,13 @@ fn write_file(
     base: Option<String>,
     text: &str,
 ) -> Result<Written, ProtoError> {
-    let (root, rel) = {
+    let (root, rel, project) = {
         let s = lock(store);
-        s.checkout_free(thread_id)?;
-        s.ctx(thread_id)?.place(path)
+        let ctx = s.ctx(thread_id)?;
+        let (root, rel) = ctx.place(path);
+        let project = ctx.thread.project_id;
+        s.none_held(&s.threads_at(&project, &root, &rel)?)?;
+        (root, rel, project)
     };
     let path = path.replace('\\', "/");
     let written = crate::write::write_file(&root, &rel, base.as_deref(), text);
@@ -156,13 +159,14 @@ fn write_file(
     if base.as_ref() != Some(&version) {
         {
             let mut s = lock(store);
-            if let Err(e) = s.tell_edited(thread_id, &path) {
+            let threads = s.threads_at(&project, &root, &rel)?;
+            if let Err(e) = s.tell_edited(&threads) {
                 eprintln!("files: failed to store a note: {}", e.message);
             }
-            for t in s.checkout_threads(thread_id)? {
+            for (thread_id, path) in threads {
                 s.ephemeral(EphemeralEvent::FileChanged {
-                    thread_id: t.id,
-                    path: path.clone(),
+                    thread_id,
+                    path,
                     version: version.clone(),
                 });
             }
@@ -223,6 +227,7 @@ impl Core {
             Request::ReadFile { thread_id, path } => {
                 self.blocking_ok(move |store| {
                     let (root, rel) = ctx(store, &thread_id)?.place(&path);
+                    crate::write::opened(&root, &rel);
                     crate::files::read_file(&root, &rel)
                         .map(|f| {
                             Response::File(FileText {
@@ -546,10 +551,11 @@ impl Core {
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
         let mut setup = setup;
         if let MessageTo::Child(ChildOf::Side(_)) = &u.to {
-            // It reads where its parent works. Grok has no list of tools to hold it to that.
+            // It reads where its parent works. Grok and Antigravity have no list of tools to hold
+            // them to that.
             setup.worktree = false;
             setup.permission_mode = match setup.provider {
-                Provider::Grok => PermissionMode::Plan,
+                Provider::Grok | Provider::Antigravity => PermissionMode::Plan,
                 _ => PermissionMode::Default,
             };
         }

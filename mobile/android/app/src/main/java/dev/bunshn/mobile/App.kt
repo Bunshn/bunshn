@@ -46,6 +46,7 @@ import uniffi.bunshn_mobile_core.Listener
 import uniffi.bunshn_mobile_core.Picked
 import uniffi.bunshn_mobile_core.Place
 import uniffi.bunshn_mobile_core.Reach
+import uniffi.bunshn_mobile_core.Voice
 
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
 class App : Application(), Listener {
@@ -53,9 +54,25 @@ class App : Application(), Listener {
     lateinit var prefs: Prefs
     lateinit var update: AppUpdate
     lateinit var live: Live
+    lateinit var widgets: Widgets
 
     /** Replies being read aloud. */
     var speaking = 0
+
+    /** The question before the computer downloads its voice is up, or how that goes on. */
+    var voiceAsk by mutableStateOf(false)
+
+    /** Read finished replies aloud. Without a voice on the computer the user is asked first. */
+    fun readAloud(on: Boolean, failed: (String) -> Unit) {
+        prefs.readAloud = false
+        if (on) scope.launch {
+            try {
+                if (core.voice() is Voice.Missing) voiceAsk = true else prefs.readAloud = true
+            } catch (e: CoreException) {
+                failed(why(e))
+            }
+        }
+    }
 
     /** Cards with an answer typed or picked and not sent. */
     val answering = mutableSetOf<String>()
@@ -93,6 +110,7 @@ class App : Application(), Listener {
         }
 
     val dictation = Dictation(this)
+    val quick = QuickDictation(this)
 
     private val scope = MainScope()
 
@@ -248,6 +266,7 @@ class App : Application(), Listener {
         if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
         core = Core(noBackupFilesDir.path, this)
         live = Live(this)
+        widgets = Widgets(this)
         onConfigurationChanged(resources.configuration)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
@@ -267,7 +286,9 @@ class App : Application(), Listener {
     /** Run the service that keeps the connection while the app is closed, when paired. */
     fun keepLink() {
         val service = Intent(this, LinkService::class.java)
-        if (core.link() == Link.Unpaired) stopService(service) else startForegroundService(service)
+        if (core.link() == Link.Unpaired) stopService(service)
+        // Android refuses it to a process that was only started to draw a widget: the app starts it.
+        else runCatching { startForegroundService(service) }
     }
 
     fun openApp(computer: String? = null, thread: String? = null, ask: String? = null): PendingIntent {
@@ -287,7 +308,10 @@ class App : Application(), Listener {
 
     override fun glance() {
         // The core may already say so while it is made.
-        Handler(Looper.getMainLooper()).post { live.changed() }
+        Handler(Looper.getMainLooper()).post {
+            live.changed()
+            widgets.changed()
+        }
     }
 
     @Synchronized
@@ -404,6 +428,8 @@ class App : Application(), Listener {
     override fun onConfigurationChanged(now: Configuration) {
         super.onConfigurationChanged(now)
         if (!::core.isInitialized) return
+        // It may be dark now, or have larger text.
+        widgets.redraw()
         val size = measure(now)
         if (size == prefs.noteSize) return
         prefs.noteSize = size
@@ -435,6 +461,14 @@ class App : Application(), Listener {
         // the answer at once, and `answerAlert` refuses it.
         if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true)
         return action.build()
+    }
+
+    /** What was dictated from the home screen was not sent, and why. */
+    fun notSent(why: String) {
+        val note = Notification.Builder(this, ATTENTION).setSmallIcon(R.drawable.mark).setContentTitle("Not sent")
+            .setContentText(why).setStyle(Notification.BigTextStyle().bigText(why))
+            .setContentIntent(openApp()).setAutoCancel(true)
+        getSystemService(NotificationManager::class.java).notify(NOT_SENT, note.build())
     }
 
     /** Says that the user has swiped a notification away. */
@@ -511,6 +545,9 @@ class App : Application(), Listener {
         const val COMPUTER = "computer"
         const val ASK = "ask"
 
+        /** The mic is needed, and only an open app can ask for it. */
+        const val MIC = "mic"
+
         /** The scheme of what a notification opens. */
         const val OPEN = "open"
         private const val SWIPED = "swiped"
@@ -524,5 +561,6 @@ class App : Application(), Listener {
         private const val NEEDS_YOU = 2
         private const val FINISHED = 3
         private const val MORE = 4
+        private const val NOT_SENT = 5
     }
 }

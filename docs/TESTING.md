@@ -223,7 +223,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
 
-### 14. Dictation (Windows)
+### 14. Dictation (Windows and Linux)
 
 - [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.
 - [ ] Press again: the text is inserted at the cursor (7 s of speech in about 1–2 s).
@@ -351,3 +351,11 @@ characters of prose in `bf_emma` (2,108 sounds, the cap is 3,000): peak working 
 **1,012 MB**, peak private 1,020 MB, 29 s for 112 s of speech (2.68 M samples, a 4.6 MB
 frame). The model is dropped after 5 min idle. 2,000 digits (9,999 sounds) are refused in
 under 1 ms, before any model work.
+
+### 2026-12-27: reading a reply aloud in the app
+
+Release build, a reply of four short paragraphs, the output muted. First sound **2.3 s** after the
+press, loading the model included. While the next part is made the server uses about two cores;
+in between, and paused, nothing (app and server 0.00 s in 5 s; 0.00 and 0.00 s in 5 s when idle).
+Playing: app 0.03 s of CPU in 5 s. Working set: server 15 MB before, 363 MB after the first parts;
+app 102 → 107 MB. An unoptimised build takes 8.6 s to the first sound.
