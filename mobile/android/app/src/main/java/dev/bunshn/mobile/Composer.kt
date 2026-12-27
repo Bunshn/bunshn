@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -159,7 +160,7 @@ private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolea
 
 /** The mic is on: what it hears, and the two ways to end. */
 @Composable
-private fun Recording(dictation: Dictation, onDone: () -> Unit) {
+fun Recording(dictation: Dictation, onDone: () -> Unit) {
     val colours = MaterialTheme.colorScheme
     Canvas(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp).height(34.dp)) {
         val (step, bar) = 8.dp.toPx() to 4.dp.toPx()
@@ -243,6 +244,33 @@ private fun Completions(app: App, draft: String, cursor: Int, onPick: (String, I
     }
 }
 
+/** What was said is on its way to text, or waits for something. */
+@Composable
+fun ColumnScope.WritingDown(dictation: Dictation, hold: Hold?) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    if (dictation.writing && hold != null) {
+        val why = if (hold is Hold.Failed) hold.why.trimEnd('.')
+        else "Your computer is downloading the speech model, once (680 MB)"
+        Note(if (hold is Hold.Failed) R.drawable.circle_alert else R.drawable.download, "$why. Your words are kept.") {
+            IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+                Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
+            }
+        }
+    } else if (dictation.writing) {
+        Row(
+            Modifier.align(Alignment.CenterHorizontally).height(34.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spinner()
+            Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
+            // Without a connection this waits, and no computer can be switched to meanwhile.
+            IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+                Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
+            }
+        }
+    }
+}
+
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 fun Composer(
@@ -300,28 +328,7 @@ fun Composer(
         Progress(chat.agents, chat.tasks)
         LinkNote(app, link)
         ErrorNote(error)
-        val hold = chat.hold
-        if (dictation.writing && hold != null) {
-            val why = if (hold is Hold.Failed) hold.why.trimEnd('.')
-            else "Your computer is downloading the speech model, once (680 MB)"
-            Note(if (hold is Hold.Failed) R.drawable.circle_alert else R.drawable.download, "$why. Your words are kept.") {
-                IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
-                    Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
-                }
-            }
-        } else if (dictation.writing) {
-            Row(
-                Modifier.align(Alignment.CenterHorizontally).height(34.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Spinner()
-                Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
-                // Without a connection this waits, and no computer can be switched to meanwhile.
-                IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
-                    Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
-                }
-            }
-        }
+        WritingDown(dictation, chat.hold)
         // While the mic is on, a text that the words will follow stays in sight.
         val box = typing && (!recording || draft.isNotBlank())
         if (waits) Note(R.drawable.list_end, if (box) chat.waits else "“${draft.trim()}”\n${chat.waits}") {

@@ -33,6 +33,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,16 +58,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Change
+import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.DiffKind
 import uniffi.bunshn_mobile_core.DiffRow
 import uniffi.bunshn_mobile_core.FileChange
 import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.Scope
 import uniffi.bunshn_mobile_core.StepKind
 import uniffi.bunshn_mobile_core.StepLine
 import uniffi.bunshn_mobile_core.StepView
@@ -73,7 +80,7 @@ import uniffi.bunshn_mobile_core.paintCode
 
 /** "+12 −3". */
 @Composable
-private fun Counts(additions: UInt, deletions: UInt) {
+fun Counts(additions: UInt, deletions: UInt) {
     val style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         if (additions > 0u) Text("+$additions", color = MaterialTheme.colorScheme.secondary, style = style, maxLines = 1)
@@ -81,11 +88,11 @@ private fun Counts(additions: UInt, deletions: UInt) {
     }
 }
 
-/** What a turn did to the files, under its reply. */
+/** What a turn did to the files, under its reply. `away`: the computer that has them, if it cannot be asked. */
 @Composable
-fun ChangedRow(item: Item.Changed, onOpen: () -> Unit) = Frame(Modifier.fillMaxWidth(), onOpen) {
+fun ChangedRow(item: Item.Changed, away: String, onOpen: () -> Unit) = Column {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
+    Frame(Modifier.fillMaxWidth(), onOpen.takeIf { away.isEmpty() }) { Row(
         Modifier.heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
     ) {
@@ -95,76 +102,199 @@ fun ChangedRow(item: Item.Changed, onOpen: () -> Unit) = Frame(Modifier.fillMaxW
             style = MaterialTheme.typography.bodyMedium,
         )
         Counts(item.additions, item.deletions)
-        Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
-    }
+        if (away.isEmpty()) Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
+    } }
+    if (away.isNotEmpty()) Text(
+        "Opens when $away is back", Modifier.padding(start = 38.dp, top = 6.dp), color = muted,
+        style = MaterialTheme.typography.bodySmall,
+    )
 }
 
 /**
- * The files that a turn changed, or the whole thread (`turn` is ""). Each opens to its lines, which
- * wrap: a phone shows about 45 characters, so with a sideways scroll most lines would have to be
- * dragged to be read, and the list already scrolls the other way.
+ * The files that a turn changed, or, with `turn` "", those of the thread and its repository, and what
+ * git can do with them. Each opens to its lines, which wrap: a phone shows about 45 characters, so
+ * with a sideways scroll most lines would have to be dragged to be read, and the list already scrolls
+ * the other way. It begins at `file`, if there is one. `onLost` says what no longer happens as this was closed.
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Changes(app: App, turn: String, title: String, online: Boolean, changes: UInt, onClose: () -> Unit) =
+fun Changes(
+    app: App, chat: Chat, turn: String, title: String, file: String?, online: Boolean, version: Int, onLost: (String) -> Unit, onClose: () -> Unit,
+) =
     Full(title, onClose) {
-        var files by remember(turn) { mutableStateOf<List<FileChange>?>(null) }
-        var error by remember(turn) { mutableStateOf("") }
-        var open by rememberSaveable(turn) { mutableStateOf(listOf<String>()) }
-        // Another turn that ends adds to those of the thread; a turn that has ended stays as it is.
-        LaunchedEffect(turn, online, if (turn.isEmpty()) changes else 0u) {
-            if (!online && files != null) return@LaunchedEffect
+        if (turn.isNotEmpty()) {
+            FileList(app, Scope.Turn(turn), online, 0, file)
+            return@Full
+        }
+        val id = chat.threadId
+        val scope = rememberCoroutineScope()
+        val work = remember { Work(scope) }
+        val repo = remember(version) { app.core.repo() }
+        // The computer has said if there is a repository.
+        var asked by remember { mutableStateOf(false) }
+        var error by remember { mutableStateOf("") }
+        var seen by rememberSaveable { mutableStateOf(if (chat.changes > 0u) Seen.THREAD else Seen.UNCOMMITTED) }
+        var sheet by rememberSaveable { mutableStateOf("") }
+        val read = suspend {
             try {
-                // It can be megabytes: not read on the UI thread.
-                val got = withContext(Dispatchers.Default) { app.core.changes(turn.ifEmpty { null }) }
-                if (files == null && got.size == 1) open = listOf(got[0].path)
-                files = got
+                if (!app.core.readGit(id)) seen = Seen.THREAD
                 error = ""
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 error = why(e)
             }
+            asked = true
         }
-        val list = rememberLazyListState()
-        val scope = rememberCoroutineScope()
-        val shown = files
-        if (shown == null) {
-            if (error.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner(24.dp) }
-            else Box(Modifier.padding(14.dp)) { ErrorNote(error) }
-            return@Full
-        }
-        val style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
-        LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(bottom = 24.dp)) {
-            if (shown.isEmpty()) item { FrameNote("No changes") }
-            else if (shown.size > 1) item {
-                Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "${shown.size} files", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Counts(shown.sumOf { it.additions }, shown.sumOf { it.deletions })
+        // After a time without connection it says what became of a commit or a push.
+        LaunchedEffect(online) { if (online) read() }
+        // What was changed by hand is only known once it is asked for again.
+        LaunchedEffect(sheet) { if (online && sheet == "commit") read() }
+        // Its checks, only while this is on screen.
+        var pushes by remember { mutableIntStateOf(0) }
+        val life = LocalLifecycleOwner.current
+        val pr = repo?.pr?.url
+        LaunchedEffect(online, pr, pushes) {
+            if (!online || pr == null) return@LaunchedEffect
+            var pushed = pushes > 0
+            life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val next = app.core.readPull(id, pushed)
+                    pushed = false
+                    if (next == 0u) break
+                    delay(next.toLong() * 1000)
                 }
             }
-            var at = if (shown.size > 1) 1 else 0
-            for (file in shown) {
-                val its = file.path in open
-                val head = at
-                stickyHeader(file.path) {
-                    FileHead(file, its) {
-                        open = if (its) open - file.path else open + file.path
-                        // Folded from deep inside, its head is where the next file would be.
-                        if (its && list.firstVisibleItemIndex > head) scope.launch { list.scrollToItem(head) }
+        }
+        val push = suspend {
+            app.core.push(id)
+            pushes++
+        }
+        val message = rememberSaveable { mutableStateOf("") }
+        val sheets = { which: String ->
+            work.clear()
+            sheet = which
+        }
+        Column(Modifier.fillMaxSize()) {
+            if (repo != null) SeenChips(seen) { seen = it }
+            if (online && error.isNotEmpty()) Box(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) { ErrorNote(error) }
+            Box(Modifier.weight(1f)) {
+                // Another turn that ends adds to those of the thread.
+                val stamp = listOf(chat.changes.toInt(), if (seen == Seen.THREAD) 0 else repo?.version?.toInt()).hashCode()
+                if (asked || !online) key(seen) {
+                    FileList(app, seen.scope, online, stamp) { 
+                        repo?.pr?.let {
+                            PrCard(it, online && work.doing.isEmpty()) {
+                                work.start("Reading the logs…") {
+                                    app.core.fixChecks(id)
+                                    onClose()
+                                }
+                            }
+                        }
                     }
-                }
-                at += 1
-                if (!its) continue
-                items(file.rows, contentType = { it.kind == DiffKind.GAP }) { DiffLine(it, style) }
-                item { if (file.note.isEmpty()) Spacer(Modifier.size(10.dp)) else FrameNote(file.note) }
-                at += file.rows.size + 1
+                } else Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner(24.dp) }
             }
+            if (repo != null) GitBar(app, repo, online, work, { sheets("commit") }, { work.start("Pushing…") { push() } }, { sheets("pr") }) {
+                app.core.askToCatchUp(id)
+                onClose()
+            }
+        }
+        if (repo != null && sheet == "commit") CommitSheet(app, chat, repo, online, message, work, { paths, on ->
+            work.start("Committing…") {
+                try {
+                    app.core.commit(id, message.value, paths)
+                } catch (e: CancellationException) {
+                    if (on) onLost("Changes was closed before the commit was done, so nothing was pushed. Push from there.")
+                    throw e
+                }
+                message.value = ""
+                sheet = ""
+                if (on) {
+                    work.next("Pushing…", "Committed, but not pushed. ")
+                    push()
+                }
+            }
+        }) { sheets("") }
+        if (sheet == "pr") PrSheet(app, chat, online, work) { sheets("") }
+    }
+
+/** What is over the files in their list. */
+private const val HEADS = 2
+
+/** The changed files of `scope`, read again when `stamp` changes, with `top` over them, at `start` first. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, start: String? = null, top: @Composable () -> Unit = {}) {
+    var files by remember { mutableStateOf<List<FileChange>?>(null) }
+    var error by remember { mutableStateOf("") }
+    var open by rememberSaveable { mutableStateOf(listOf<String>()) }
+    // Where `start` is among them.
+    var begin by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(online, stamp) {
+        if (!online) return@LaunchedEffect
+        try {
+            // It can be megabytes: not read on the UI thread.
+            val got = withContext(Dispatchers.Default) { app.core.changes(scope) }
+            if (files == null && got.size == 1) open = listOf(got[0].path)
+            if (files == null) begin = got.indexOfFirst { it.path == start }
+            files = got
+            error = ""
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = why(e)
         }
     }
+    val list = rememberLazyListState()
+    // Only once: after that the user is somewhere else.
+    var begun by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(begin) {
+        val at = begin.takeIf { it >= 0 && !begun } ?: return@LaunchedEffect
+        begun = true
+        open = listOf(start.orEmpty())
+        list.scrollToItem(HEADS + at)
+    }
+    val coroutines = rememberCoroutineScope()
+    val shown = files
+    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
+    LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(bottom = 24.dp)) {
+        item { top() }
+        item {
+            if (shown == null && !online) Box(Modifier.padding(14.dp)) {
+                Note(R.drawable.cloud_off, "Opens when ${app.computerName()} is back")
+            }
+            else if (shown == null && error.isEmpty()) Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) { Spinner(24.dp) }
+            else if (shown == null) Box(Modifier.padding(14.dp)) { ErrorNote(error) }
+            else if (shown.isEmpty()) FrameNote("No changes")
+            else if (start != null && shown.none { it.path == start }) FrameNote("${start} is not among these changes")
+            else if (shown.size > 1) Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "${shown.size} files", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Counts(shown.sumOf { it.additions }, shown.sumOf { it.deletions })
+            }
+        }
+        var at = HEADS
+        for (file in shown.orEmpty()) {
+            val its = file.path in open
+            val head = at
+            stickyHeader(file.path) {
+                FileHead(file, its) {
+                    open = if (its) open - file.path else open + file.path
+                    // Folded from deep inside, its head is where the next file would be.
+                    if (its && list.firstVisibleItemIndex > head) coroutines.launch { list.scrollToItem(head) }
+                }
+            }
+            at += 1
+            if (!its) continue
+            items(file.rows, contentType = { it.kind == DiffKind.GAP }) { DiffLine(it, style) }
+            item { if (file.note.isEmpty()) Spacer(Modifier.size(10.dp)) else FrameNote(file.note) }
+            at += file.rows.size + 1
+        }
+    }
+}
 
 @Composable
 private fun FileHead(file: FileChange, open: Boolean, onClick: () -> Unit) {
@@ -262,11 +392,11 @@ private const val FEW = 12
 
 /** What went into a step and what came back. */
 @Composable
-fun StepSheet(app: App, id: String, version: Int, onClose: () -> Unit) {
+fun StepSheet(app: App, id: String, version: Int, online: Boolean, onClose: () -> Unit) {
     var step by remember(id) { mutableStateOf<StepView?>(null) }
     var gone by remember(id) { mutableStateOf(false) }
-    // Read again only while it runs.
-    LaunchedEffect(id, if (step?.running != false) version else 0) {
+    // Read again only while it runs, or the rest of it is still to come.
+    LaunchedEffect(id, online, if (step?.running != false || step?.away == true) version else 0) {
         val got = withContext(Dispatchers.Default) { app.core.step(id) }
         if (got == null) gone = true else step = got
     }
@@ -300,7 +430,9 @@ fun StepSheet(app: App, id: String, version: Int, onClose: () -> Unit) {
                 )
             }
             if (its.output.isEmpty() && !its.running) item {
-                Text("No output", Modifier.padding(top = 10.dp), color = colours.onSurfaceVariant, style = small)
+                val none = if (!its.away) "No output" else if (online) "Getting the output…"
+                else "The output is on ${app.computerName()}"
+                Text(none, Modifier.padding(top = 10.dp), color = colours.onSurfaceVariant, style = small)
             }
         }
     }
