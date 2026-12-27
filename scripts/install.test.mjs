@@ -66,9 +66,7 @@ function newKey(name) {
 const folderOf = (v) => join(releases, `v${v}`);
 
 function signList(v, key) {
-  node([at("packaging/release/sign.mjs"), v], { cwd: folderOf(v), env: { ...process.env, ...key.env } });
-  // macOS has a list of its own.
-  if (mac) for (const end of ["", ".sig"]) fs.renameSync(join(folderOf(v), `bunshn-${v}-update.txt${end}`), join(folderOf(v), listOf(v) + end));
+  node([at("packaging/release/sign.mjs"), v, ...(mac ? ["macos"] : [])], { cwd: folderOf(v), env: { ...process.env, ...key.env } });
 }
 
 function compile(out, says, more = []) {
@@ -315,6 +313,16 @@ for (const shell of shells) {
       assert.match(out, /signed by Bunshn[\s\S]*the signed one[\s\S]*1\.0\.0 is installed/);
       installed("1.0.0");
       if (linux) assert.equal(fs.readlinkSync(join(home, ".local/bin/bunshn-desktop")), exe("bunshn-desktop"));
+    });
+
+    test("on macOS a release without files for it leads to the test builds", { skip: !mac }, async () => {
+      fs.mkdirSync(folderOf("2.3.0"));
+      latest = release("2.3.0");
+      try {
+        await refuses(shell, {}, /only test builds for macOS yet.*--dev/);
+      } finally {
+        latest = release("1.0.0");
+      }
     });
 
     const refused = {
