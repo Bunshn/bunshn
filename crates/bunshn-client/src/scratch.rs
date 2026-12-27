@@ -1,6 +1,7 @@
 //! A scratchpad page that the user and agents write at the same time: what a client still has to
 //! save, and what a change made elsewhere does to the text in its editor.
 
+use std::borrow::Cow;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -28,8 +29,22 @@ impl Page {
         }
     }
 
+    /// The page as it was with `kept` and `sent` before the app ended. Whether its server took
+    /// what was sent is only known once that is asked.
+    pub fn again(kept: ScratchPage, sent: Option<(u64, String)>) -> Self {
+        Page {
+            sent,
+            ..Page::new(kept)
+        }
+    }
+
     pub fn kept(&self) -> &ScratchPage {
         &self.kept
+    }
+
+    /// The text of the last save and its mark, until it is known whether its server took it.
+    pub fn sent(&self) -> Option<&(u64, String)> {
+        self.sent.as_ref()
     }
 
     /// The request that saves `now`, the text in the editor. `None` when its server has it, or
@@ -62,7 +77,7 @@ impl Page {
         self.waiting = true;
     }
 
-    /// The answer is here; give the page in it to `arrived`.
+    /// The answer is here; give the page in it to `arrived`, or save again if it is an error.
     pub fn answered(&mut self) {
         self.waiting = false;
     }
@@ -96,19 +111,72 @@ fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
         .collect()
 }
 
+/// The same, line by line where as many came as went: then each stands for its own.
+fn lines(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut out = Vec::new();
+    for (from, to) in hunks(old, new) {
+        if from.len() == to.len() {
+            out.extend(from.zip(to).map(|(from, to)| (from..from + 1, to..to + 1)));
+        } else {
+            out.push((from, to));
+        }
+    }
+    out
+}
+
+/// Where a line is a task: the byte of its mark, whether it is done, and where its words begin.
+pub fn task(line: &str) -> Option<(usize, bool, usize)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let bullet = match digits {
+        0 => rest.starts_with(['-', '*', '+']).then_some(1),
+        1..=9 => rest[digits..].starts_with(['.', ')']).then_some(digits + 1),
+        _ => None,
+    }?;
+    let after = &rest[bullet..];
+    let gap = after.len() - after.trim_start().len();
+    let at = indent + bullet + gap;
+    let done = match line.get(at..at + 3)? {
+        "[ ]" => false,
+        "[x]" | "[X]" => true,
+        _ => return None,
+    };
+    let words = &line[at + 3..];
+    let fits = gap > 0 && (words.is_empty() || words.starts_with([' ', '\t']));
+    fits.then(|| (at + 1, done, line.len() - words.trim_start().len()))
+}
+
+/// A task that one side only ticked and the other put in new words: those, with that tick.
+fn ticked(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let [was, mine, other] = [task(base)?, task(ours)?, task(theirs)?];
+    let only = |new: &str, (at, done, _): (usize, bool, usize)| {
+        let rest = |l: &str| (l[..at].to_owned(), l[at + 1..].to_owned());
+        at == was.0 && done != was.1 && rest(new) == rest(base)
+    };
+    let (words, at, done) = if only(ours, mine) {
+        (theirs, other.0, mine.1)
+    } else if only(theirs, other) {
+        (ours, mine.0, other.1)
+    } else {
+        return None;
+    };
+    let mark = if done { "x" } else { " " };
+    Some(format!("{}{mark}{}", &words[..at], &words[at + 1..]))
+}
+
 /// Put two changes of `base` into one text. Where both touch the same lines, both versions stay:
 /// `ours` and then `theirs`.
 fn merge(base: &str, ours: &str, theirs: &str) -> String {
     let [base, ours, theirs] = [base, ours, theirs].map(|t| t.split('\n').collect::<Vec<_>>());
-    // Where as many lines came as went, each stands for its own: only those that both changed
-    // are there twice.
+    // Each line that was taken out is gone on its own too: one that the other side wrote on stays.
     let lines = |new: &[&str]| {
         let mut out = Vec::new();
-        for (from, to) in hunks(&base, new) {
-            if from.len() == to.len() {
-                out.extend(from.zip(to).map(|(from, to)| (from..from + 1, to..to + 1)));
+        for (old, new) in lines(&base, new) {
+            if new.is_empty() {
+                out.extend(old.map(|at| (at..at + 1, new.clone())));
             } else {
-                out.push((from, to));
+                out.push((old, new));
             }
         }
         out
@@ -119,7 +187,7 @@ fn merge(base: &str, ours: &str, theirs: &str) -> String {
         let before = mine.iter().filter(|(old, _)| old.end <= at);
         before.fold(at, |at, (old, new)| at + new.len() - old.len())
     };
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<Cow<str>> = Vec::new();
     let mut next = 0;
     for (old, new) in lines(&theirs) {
         let touching = mine
@@ -128,17 +196,31 @@ fn merge(base: &str, ours: &str, theirs: &str) -> String {
         let same = |(m, to): &(Range<usize>, Range<usize>)| {
             *m == old && ours[to.clone()] == theirs[new.clone()]
         };
+        // Each of the two put one line in the place of this one.
+        let one = touching
+            .clone()
+            .find(|(m, to)| *m == old && [old.len(), to.len(), new.len()] == [1; 3]);
+        let tick = one.and_then(|(_, to)| {
+            let line = ticked(base[old.start], ours[to.start], theirs[new.start])?;
+            Some((to.start, line))
+        });
+        if let Some((at, line)) = tick {
+            out.extend(ours[next..at].iter().map(|l| Cow::from(*l)));
+            out.push(line.into());
+            next = at + 1;
+            continue;
+        }
         let (at, replaced) = match touching.clone().map(|(m, _)| m.end).max() {
             None => (place(old.start), old.len()),
             // Both did the same.
             Some(_) if touching.clone().any(same) => continue,
             Some(end) => (place(end.max(old.end)), 0),
         };
-        out.extend(&ours[next..at]);
-        out.extend(&theirs[new]);
+        out.extend(ours[next..at].iter().map(|l| Cow::from(*l)));
+        out.extend(theirs[new].iter().map(|l| Cow::from(*l)));
         next = at + replaced;
     }
-    out.extend(&ours[next..]);
+    out.extend(ours[next..].iter().map(|l| Cow::from(*l)));
     out.join("\n")
 }
 
@@ -151,7 +233,7 @@ fn changes(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
         let before = usize::from(lines.start > 0);
         start(lines.start) - before..(start(lines.end) - before).min(text.len())
     };
-    let hunks = hunks(&olds, &news).into_iter().map(|(from, to)| {
+    let lines = lines(&olds, &news).into_iter().map(|(from, to)| {
         let (from, to) = (bytes(old, &olds, from), bytes(new, &news, to));
         let (was, is) = (&old[from.clone()], &new[to.clone()]);
         let head = same(was.chars(), is.chars());
@@ -161,7 +243,7 @@ fn changes(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
             to.start + head..to.end - tail,
         )
     });
-    hunks.collect()
+    lines.collect()
 }
 
 /// How many bytes two texts have in common before they differ.
@@ -240,14 +322,54 @@ mod tests {
             ),
             "# Plan\n\none!|\nONE\n\ntwo\nthree\n"
         );
-        // Of several lines in a row only the one that both changed is there twice.
+        // Several lines in a row, each on its own.
         assert_eq!(
             case(
                 "- [ ] a\n- [ ] b\n- [ ] c",
                 "- [ ] a\n- [x] b|\n- [ ] c",
                 "- [x] a\n- [ ] b2\n- [x] c"
             ),
-            "- [x] a\n- [x] b|\n- [ ] b2\n- [x] c"
+            "- [x] a\n- [x] b|2\n- [x] c"
+        );
+        // Whole lines written anew, of which the user has changed one: none is lost.
+        assert_eq!(
+            case("a\nb\nc\nd", "a\nb!|\nc\nd", "A\nB\nC\nD"),
+            "A\nb!|\nB\nC\nD"
+        );
+        // As many do not come as went: the whole of both, the user's first.
+        assert_eq!(
+            case(
+                "# P\na\nb\nc\nend",
+                "# P\na\nb!|\nc\nend",
+                "# P\nv\nw\nx\ny\nend"
+            ),
+            "# P\na\nb!|\nc\nv\nw\nx\ny\nend"
+        );
+        // The agent took out lines around the user's own.
+        assert_eq!(case("a\nb\nc\nd", "a\nb!|\nc\nd", "d"), "b!|\nd");
+        // A tick, and new words for the task: both are one change, whoever did which.
+        let task = "# P\n\n- [ ] try\n- [ ] ship";
+        assert_eq!(
+            case(
+                task,
+                "# P\n\n- [x] try|\n- [ ] ship",
+                "# P\n\n- [ ] try twice\n- [ ] ship"
+            ),
+            "# P\n\n- [x] try| twice\n- [ ] ship"
+        );
+        assert_eq!(
+            case(
+                task,
+                "# P\n\n- [ ] try more|\n- [ ] ship",
+                "# P\n\n- [x] try\n- [x] ship"
+            ),
+            "# P\n\n- [x] try more|\n- [x] ship"
+        );
+        assert_eq!(case("- [x] a", "- [ ] a|", "1. [x] a b"), "1. [ ] a b|");
+        // New words on both sides are no tick.
+        assert_eq!(
+            case("- [ ] a", "- [x] a1|", "- [ ] a2"),
+            "- [x] a1|\n- [ ] a2"
         );
         // Both did the same, or one of them took the line out.
         assert_eq!(case("a\nb", "a\nB|", "a\nB"), "a\nB|");
@@ -265,6 +387,57 @@ mod tests {
         assert_eq!(case("a b", "a b|", "a b c"), "a b| c");
         assert_eq!(case("a\nb\nc", "a\nb|\nc", "a\nc"), "a|\nc");
         assert_eq!(case("a\nbé", "a\nbé|", "a\nb"), "a\nb|");
+    }
+
+    /// Nothing that an agent wrote goes without being in the editor, where it is pointed out, and
+    /// in what is saved next.
+    #[test]
+    fn what_an_agent_wrote_on_a_line_typed_on_is_new() {
+        let page = |text: &str, version| ScratchPage {
+            id: 1,
+            text: text.into(),
+            version,
+            by: Some(ThreadId("t".into())),
+            mark: 0,
+        };
+        let mut here = Page::new(page("a\nb\nc", 1));
+        let theirs = "one\ntwo\nthree\nfour";
+        let both = here.arrived("a\nb!\nc", page(theirs, 2)).unwrap();
+        assert_eq!(both, format!("a\nb!\nc\n{theirs}"));
+        let new: String = added("a\nb!\nc", &both)
+            .into_iter()
+            .map(|r| &both[r])
+            .collect();
+        assert_eq!(new, theirs);
+        let save = here.save(&ThreadId("t".into()), &both);
+        assert!(matches!(
+            save,
+            Some(Request::SetScratch { base: 2, text, .. }) if text == both
+        ));
+    }
+
+    /// The app ends while a save is on its way, and it is not known whether that arrived.
+    #[test]
+    fn a_page_that_is_taken_up_again_does_not_double_what_was_sent() {
+        let kept = ScratchPage {
+            id: 1,
+            text: "a".into(),
+            version: 1,
+            by: None,
+            mark: 0,
+        };
+        let mut before = Page::new(kept.clone());
+        before.save(&ThreadId("t".into()), "a one");
+        let sent = before.sent().cloned();
+        let taken = ScratchPage {
+            text: "a one\nnew".into(),
+            version: 3,
+            mark: sent.as_ref().unwrap().0,
+            ..kept.clone()
+        };
+        let mut again = Page::again(kept, sent);
+        let both = again.arrived("a one two", taken).unwrap();
+        assert_eq!(both, "a one two\nnew");
     }
 
     #[test]

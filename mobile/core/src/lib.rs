@@ -553,6 +553,7 @@ impl Inner {
         self.saving = false;
         self.keep_here();
         self.save_pads();
+        self.keep_pads(false);
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
@@ -1202,6 +1203,7 @@ fn on_net(
                 }
                 me.hang_up();
                 me.keep_here();
+                me.keep_pads(true);
             }
             NetMsg::Paired(pairing) => {
                 me.computers.put(pairing);
@@ -1687,6 +1689,7 @@ impl Core {
         {
             let mut me = lock(&self.inner);
             me.save();
+            me.keep_pads(true);
             me.write_list();
             me.pair_error.clear();
             if !code {
@@ -1774,6 +1777,7 @@ impl Core {
                 return;
             };
             me.save();
+            me.keep_pads(true);
             me.write_list();
             me.pair_error.clear();
             me.computers.current = Some(id);
@@ -2101,6 +2105,7 @@ impl Core {
     pub fn save(&self) {
         let mut me = lock(&self.inner);
         me.save();
+        me.keep_pads(true);
         me.write_list();
     }
 
