@@ -400,13 +400,13 @@ impl BunshnApp {
                         app.input.update(cx, |i, cx| i.focus(window, cx));
                     });
                 } else if self.can_move() && thread.workspace == Workspace::Main {
-                    self.open_move(thread.id, window, cx);
+                    self.press_move(thread.id, window, cx);
                 } else {
                     notify_err(window, cx, "This thread cannot move to a worktree now.");
                 }
             }
             GitCmd::MergeIntoParent => self.merge_into_parent(thread.id, window, cx),
-            GitCmd::Move => self.open_move(thread.id, window, cx),
+            GitCmd::Move => self.press_move(thread.id, window, cx),
             GitCmd::RemoveWorktree => {
                 if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);
@@ -540,7 +540,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
-            Self::show_commit(view, window, cx);
+            Self::show_commit(view, true, window, cx);
         }
     }
 
@@ -554,7 +554,7 @@ impl BunshnApp {
     ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
             view.update(cx, |v, _| v.then = Some(Then::Act(act)));
-            Self::show_commit(view, window, cx);
+            Self::show_commit(view, true, window, cx);
         }
     }
 
@@ -568,12 +568,17 @@ impl BunshnApp {
     ) {
         if let Some(view) = self.commit_view(local, window, cx) {
             view.update(cx, |v, _| v.then = Some(Then::Move(moves)));
-            Self::show_commit(view, window, cx);
+            // An answer opens it: the user may be writing by now.
+            let takes = !self.writes(window, cx);
+            self.open_beside(window, cx, |window, cx| {
+                Self::show_commit(view, takes, window, cx)
+            });
         }
     }
 
-    fn show_commit(view: Entity<CommitView>, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = std::cell::Cell::new(true);
+    /// `takes`: its message gets the keyboard.
+    fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
+        let focus = std::cell::Cell::new(takes);
         let msg = view.read(cx).msg.clone();
         window.open_dialog(cx, move |d, window, cx| {
             if focus.replace(false) {

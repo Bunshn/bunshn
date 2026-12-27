@@ -77,6 +77,57 @@ pub(crate) fn main_window(
     (app, VisualTestContext::from_window(window, cx).into_mut())
 }
 
+/// The user presses something about the thread "t1", and `answer` to what it asks opens a dialog.
+/// That takes the keyboard, unless they write in the message box by then: after going back to it,
+/// or as `sends`, when the press was in that box.
+pub(crate) fn asks_beside(
+    cx: &mut TestAppContext,
+    sends: bool,
+    press: impl Fn(&mut BunshnApp, &mut gpui_kit::Window, &mut gpui_kit::Context<BunshnApp>),
+    answer: impl Fn(&bunshn_protocol::Request) -> Option<bunshn_protocol::Response>,
+) {
+    use gpui_kit::Focusable as _;
+    use gpui_kit::component::WindowExt as _;
+    let (app, cx) = main_window(cx);
+    let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = cmds;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1)];
+        app.threads[0].status = ThreadStatus::Idle;
+        app.selected = Some(ThreadId("t1".into()));
+        cx.notify();
+    });
+    let write = |app: &mut BunshnApp, window: &mut gpui_kit::Window, cx: &mut App| {
+        app.input.update(cx, |i, cx| i.focus(window, cx));
+    };
+    for writes in [sends, true] {
+        app.update_in(cx, |app, window, cx| write(app, window, cx));
+        cx.run_until_parked();
+        app.update_in(cx, |app, window, cx| press(app, window, cx));
+        cx.run_until_parked();
+        if writes && !sends {
+            app.update_in(cx, |app, window, cx| write(app, window, cx));
+            cx.run_until_parked();
+        }
+        while let Ok(cmd) = asked.try_recv() {
+            match answer(&cmd.req) {
+                Some(answer) => _ = cmd.reply.try_send(Ok(answer)),
+                None => std::mem::forget(cmd.reply),
+            }
+            cx.run_until_parked();
+        }
+        app.update_in(cx, |app, window, cx| {
+            assert!(window.has_active_dialog(cx), "it is seen");
+            let writing = app.input.read(cx).focus_handle(cx).is_focused(window);
+            assert_eq!(writing, writes);
+            window.close_all_dialogs(cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
 pub(crate) fn working(n: i64) -> Thread {
     Thread {
         id: ThreadId(format!("t{n}")),

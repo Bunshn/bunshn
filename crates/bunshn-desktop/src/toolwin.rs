@@ -311,6 +311,10 @@ impl BunshnApp {
         let width = window.viewport_size().width.as_f32();
         let thread = self.selected_thread().cloned();
         let tab = self.front_tool(strip);
+        if matches!(tab, PanelTab::Context | PanelTab::Activity) {
+            // Drawn with it, this window draws again each second.
+            self.clock.read(cx);
+        }
         let title = match (&thread, &self.draft) {
             (Some(t), _) => t.title.clone(),
             (None, Some(d)) => self.draft_title(d),
@@ -1124,5 +1128,29 @@ pub(crate) mod tests {
             input_json: "{}".into(),
         };
         assert!(hear(&mut b, NetEvent::Event(ev)) >= 3, "what an agent does");
+    }
+
+    #[gpui_kit::test]
+    fn only_tools_with_a_clock_are_drawn_each_second(cx: &mut TestAppContext) {
+        let others = [Files, Diff, Scratch, Code, Automations];
+        let mut b = Bunshn::with(Places::docked(&others), cx);
+        b.opens(Opens::Windows);
+        b.act(|app, _, _| app.threads[0].status = ThreadStatus::Working);
+        for _ in 0..4 {
+            b.serve();
+            b.second();
+        }
+        let five = |b: &mut Bunshn| {
+            let was = DRAWN.get();
+            (0..5).for_each(|_| b.second());
+            DRAWN.get() - was
+        };
+        assert_eq!(five(&mut b), 0);
+        for tool in [Session, Activity] {
+            b.act(|app, window, cx| app.pick_tab(tool, window, cx));
+        }
+        b.serve();
+        b.second();
+        assert_eq!(five(&mut b), 10, "their clocks run");
     }
 }

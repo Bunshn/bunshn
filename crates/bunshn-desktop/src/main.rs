@@ -375,6 +375,8 @@ struct BunshnApp {
     only_chat: bool,
     /// See `draw_chat`.
     chat_text: Entity<()>,
+    /// Each second while something runs: for the tools that count its time, in their windows.
+    clock: Entity<()>,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
@@ -501,7 +503,7 @@ impl BunshnApp {
                     let to = v.as_ref();
                     if this.can_move() && to != this.ws_label() {
                         if let Some(id) = this.selected.clone() {
-                            this.open_move(id, window, cx);
+                            this.press_move(id, window, cx);
                         }
                         // It shows where the thread is, not where it may go.
                         return this.sync_selects(window, cx);
@@ -585,8 +587,8 @@ impl BunshnApp {
                                 }
                             })
                     {
-                        cx.notify();
-                        app.is_only_chat(cx);
+                        app.draw_chat(cx);
+                        app.clock.update(cx, |_, cx| cx.notify());
                     }
                 });
                 if alive.is_err() {
@@ -679,6 +681,7 @@ impl BunshnApp {
             term_drawn: std::time::Instant::now(),
             only_chat: false,
             chat_text: cx.new(|_| ()),
+            clock: cx.new(|_| ()),
             term_redraw_pending: false,
             dictation: Default::default(),
             aloud: Default::default(),
@@ -1959,6 +1962,40 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     }
 }
 
+impl BunshnApp {
+    /// For a dialog that an answer opens: the user may be writing in a text box or the terminal by
+    /// now, and then that keeps the keyboard.
+    pub(crate) fn open_beside(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        match self.writes(window, cx) {
+            true => self.open_quietly(window, cx, open),
+            false => open(window, cx),
+        }
+    }
+
+    /// For a dialog that nobody here asked for: it never takes the keyboard. Only who writes keeps
+    /// it, as the next key would press a button that has it.
+    pub(crate) fn open_quietly(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let at = window.focused(cx).filter(|_| self.writes(window, cx));
+        open(window, cx);
+        window.focus(at.as_ref().unwrap_or(&self.focus), cx);
+    }
+
+    /// The user is in a text box or the terminal.
+    pub(crate) fn writes(&self, window: &mut Window, cx: &mut App) -> bool {
+        window.has_focused_input(cx) || self.term_focus.is_focused(window)
+    }
+}
+
 /// A mouse-down listener that focuses `handle` unless something inside it already took focus
 /// (children see the event first, so an editor keeps the focus it just took).
 fn click_focus(
@@ -2258,7 +2295,7 @@ impl Render for BunshnApp {
                     && (app.chat_focus.contains_focused(window, cx)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                     && !ev.is_held
-                    && app.ask_seen()
+                    && app.ask_seen(window, cx)
                 {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
                 }

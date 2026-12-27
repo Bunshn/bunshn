@@ -102,13 +102,26 @@ impl BunshnApp {
                     true => "Move back to the local checkout",
                     false => "Move to its own worktree",
                 };
-                window.open_dialog(cx, move |d, _, _| {
-                    d.title(title).w(px(725.)).child(view.clone())
+                app.open_beside(window, cx, move |window, cx| {
+                    window.open_dialog(cx, move |d, _, _| {
+                        d.title(title).w(px(725.)).child(view.clone())
+                    })
                 });
             }
             Some(Err(e)) => notify_err(window, cx, e),
             _ => {}
         });
+    }
+
+    /// The user picks the move: the question gets the keyboard, unless they write by then.
+    pub(crate) fn press_move(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.blur(cx);
+        self.open_move(thread_id, window, cx);
     }
 
     /// Commit the files of the local checkout that are in the way, then ask about the move again.
@@ -119,6 +132,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.blur(cx);
         let req = Request::GetGitStatus {
             thread_id: local.clone(),
         };
@@ -994,5 +1008,41 @@ mod tests {
             default_branch: None,
         };
         assert_eq!(offers(Some(status)), [LOCAL, OWN]);
+    }
+
+    #[gpui_kit::test]
+    fn the_question_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        drawn::asks_beside(
+            cx,
+            false,
+            |app, window, cx| app.press_move(ThreadId("t1".into()), window, cx),
+            |req| {
+                let found = Response::MovePreview(MovePreview::default());
+                matches!(req, Request::PreviewMove { .. }).then_some(found)
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_commit_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        let t1 = || ThreadId("t1".into());
+        drawn::asks_beside(
+            cx,
+            false,
+            |app, window, cx| app.commit_and_move(t1(), t1(), window, cx),
+            |req| {
+                let status = GitStatus {
+                    branch: Some("main".into()),
+                    upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                    dirty_files: vec![dirty("a.txt")],
+                    is_worktree: false,
+                    remote_url: None,
+                    default_branch: None,
+                };
+                matches!(req, Request::GetGitStatus { .. }).then(|| Response::GitStatus(status))
+            },
+        );
     }
 }

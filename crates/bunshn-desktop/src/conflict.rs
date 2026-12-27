@@ -543,7 +543,7 @@ impl BunshnApp {
                 .label("Merge instead")
                 .disabled(off.is_some() || self.branch_menu.running())
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.sync_branch(id.clone(), act.clone(), false, window, cx)
+                    app.press_sync(id.clone(), act.clone(), window, cx)
                 }))
         });
         acts.extend(instead);

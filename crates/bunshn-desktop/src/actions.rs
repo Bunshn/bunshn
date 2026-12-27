@@ -100,6 +100,12 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
+        if !self.in_main_window(window) {
+            let name = name.to_owned();
+            return self.show_in_main(window, cx, move |app, window, cx| {
+                app.run_action(&name, window, cx)
+            });
+        }
         let going = self.run_of(name).filter(|r| r.ended_at.is_none());
         if let Some(id) = going.map(|r| r.id) {
             return self.pick_terminal(id, window, cx);
@@ -107,10 +113,12 @@ impl BunshnApp {
         if self.untrusted(name) {
             return self.ask_trust(thread_id, Then::Run(name.to_owned()), window, cx);
         }
+        // Its terminal gets the keyboard once it is there, and no other one before that.
+        window.blur(cx);
         self.start_action(name, window, cx);
     }
 
-    /// Start an action that has nothing to ask, as far as is known here.
+    /// Start an action that has nothing to ask, as far as is known here, and show its terminal.
     pub(crate) fn start_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.selected.clone() else {
             return;
@@ -119,27 +127,42 @@ impl BunshnApp {
             thread_id: thread_id.clone(),
             name: name.to_owned(),
         };
-        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(Response::Runs(runs))) => {
-                for run in runs {
-                    let id = run.id;
-                    // It may have ended before this came.
-                    let known = app.runs.get(&thread_id).into_iter().flatten();
-                    if !known.into_iter().any(|r| r.id == id) {
-                        app.run_changed(thread_id.clone(), run, cx);
-                    }
-                    if app.selected.as_ref() == Some(&thread_id) && app.draft.is_none() {
-                        app.pick_terminal(id, window, cx);
+        self.request_in(req, window, cx, move |app, reply, window, cx| {
+            match reply {
+                Some(Ok(Response::Runs(runs))) => {
+                    for run in runs {
+                        let id = run.id;
+                        // It may have ended before this came.
+                        let known = app.runs.get(&thread_id).into_iter().flatten();
+                        if !known.into_iter().any(|r| r.id == id) {
+                            app.run_changed(thread_id.clone(), run, cx);
+                        }
+                        if app.selected.as_ref() == Some(&thread_id) && app.draft.is_none() {
+                            app.show_started(id, window, cx);
+                        }
                     }
                 }
+                Some(Err(e)) => {
+                    window.push_notification(Notification::error(e), cx);
+                    // The repository's file may be another one than was last seen here.
+                    app.look_at_brought(&thread_id, cx);
+                }
+                other => app.on_reply(other, cx),
             }
-            Some(Err(e)) => {
-                window.push_notification(Notification::error(e), cx);
-                // The repository's file may be another one than was last seen here.
-                app.look_at_brought(&thread_id, cx);
-            }
-            other => app.on_reply(other, cx),
         });
+    }
+
+    /// The terminal of an action that has started. It takes the keyboard unless the user went
+    /// elsewhere, and does not come in front of one that they type in.
+    fn show_started(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_focus.is_focused(window) && self.term_at().is_none_or(|(_, at)| at != id) {
+            self.offers.run = Some(id);
+            return cx.notify();
+        }
+        self.show_terminal(id, cx);
+        if window.focused(cx).is_none_or(|at| at == self.focus) {
+            window.focus(&self.term_focus, cx);
+        }
     }
 
     /// Beside the tabs of the terminal drawer: a button for each action that has no tab, and one
@@ -842,5 +865,72 @@ mod tests {
         );
         assert_eq!(front, Some(b.main), "the press shows the message box");
         b.act(|app, _, cx| assert_eq!(app.input.read(cx).value(), "It failed."));
+    }
+
+    #[gpui_kit::test]
+    fn a_started_action_takes_no_keyboard_from_a_text_box(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        let (app, asked, cx) = crate::goal::tests::app(cx);
+        let mut id = 6;
+        // A terminal is open or not, and where the user goes meanwhile: nowhere, to the message
+        // box, or to that terminal.
+        let cases = [false, true]
+            .into_iter()
+            .flat_map(|open| [0, 1, 2].map(|goes| (open, goes)))
+            .filter(|(open, goes)| *open || *goes != 2);
+        for ((open, goes), fails) in cases.flat_map(|c| [(c, false), (c, true)]) {
+            let what = format!("open {open}, goes {goes}, fails {fails}");
+            id += 1;
+            app.update_in(cx, |app, window, cx| {
+                app.runs.clear();
+                app.term_front.clear();
+                app.offers.run = None;
+                if open {
+                    app.runs
+                        .insert(ThreadId("t1".into()), vec![run(1, "Dev", None)]);
+                    app.show_terminal(1, cx);
+                }
+                app.term_open = open;
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                app.run_action("Test", window, cx);
+            });
+            cx.run_until_parked();
+            app.update_in(cx, |app, window, cx| {
+                assert!(!app.term_focus.is_focused(window), "waiting: {what}");
+                match goes {
+                    1 => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                    2 => window.focus(&app.term_focus, cx),
+                    _ => {}
+                }
+            });
+            while let Ok(cmd) = asked.try_recv() {
+                if matches!(cmd.req, Request::RunAction { .. }) {
+                    let runs = if fails {
+                        Vec::new()
+                    } else {
+                        vec![run(id, "Test", None)]
+                    };
+                    cmd.reply.try_send(Ok(Response::Runs(runs))).unwrap();
+                }
+            }
+            cx.run_until_parked();
+            app.update_in(cx, |app, window, cx| {
+                assert_eq!(app.term_open, open || !fails, "{what}");
+                let writing = app.input.read(cx).focus_handle(cx).is_focused(window);
+                assert_eq!(writing, goes == 1, "{what}");
+                let typing = app.term_focus.is_focused(window);
+                assert_eq!(typing, goes == 2 || goes == 0 && !fails, "{what}");
+                assert_eq!(app.focus.is_focused(window), goes == 0 && fails, "{what}");
+                // What the user types into keeps its place; the new one gets a dot.
+                let front = app.term_at().map_or(0, |(_, run)| run);
+                let new = !fails && goes != 2;
+                assert_eq!(front, if new { id } else { u64::from(open) }, "{what}");
+                assert_eq!(
+                    app.offers.run,
+                    (!fails && goes == 2).then_some(id),
+                    "{what}"
+                );
+            });
+        }
     }
 }

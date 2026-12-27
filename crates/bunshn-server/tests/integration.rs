@@ -14900,6 +14900,33 @@ async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_restart_says_why_at_once() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (temp_dir("no-data"), temp_dir("no-work"), temp_dir("no-app"));
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(bunshn_server::update::Setup {
+        restart: Duration::from_secs(60),
+        ..update_setup(&app, source)
+    });
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let folder = bunshn_update::Folder::at_dir(app.clone());
+    // One of long ago says nothing about this time.
+    std::fs::create_dir_all(folder.at("")).unwrap();
+    folder.refuse("an old reason");
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Restarting);
+    folder.refuse("a note is not saved");
+    // `wait_step` gives up long before the 60 s.
+    let state = wait_step(&p, UpdateStep::Failed).await;
+    assert_eq!(state.words, "a note is not saved");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn update_now_does_not_wait_and_cancel_forgets_the_download() {
     use bunshn_protocol::{UpdateAsk, UpdateStep};
     let (data, dir, app) = (
