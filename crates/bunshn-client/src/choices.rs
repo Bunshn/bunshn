@@ -90,7 +90,7 @@ pub fn mode_label(mode: PermissionMode) -> &'static str {
 /// `name` of [`MODES`] as the pickers show it, which says where a harness does more in that mode.
 pub fn mode_name(p: Provider, mode: PermissionMode) -> &'static str {
     match mode_note(p, mode) {
-        Some(_) => "Default (edits workspace files)",
+        Some(_) => "Default (edits files)",
         None => mode_label(mode),
     }
 }
@@ -257,7 +257,7 @@ mod tests {
         assert!(mode_note(Provider::Antigravity, PermissionMode::Plan).is_none());
         assert!(mode_note(Provider::ClaudeCode, PermissionMode::Default).is_none());
         let name = |p| mode_name(p, PermissionMode::Default);
-        assert!(name(Provider::Antigravity).contains("edits workspace files"));
+        assert!(name(Provider::Antigravity).contains("edits files"));
         assert_eq!(name(Provider::ClaudeCode), "Default");
         for p in [Provider::Antigravity, Provider::ClaudeCode] {
             for (_, m) in MODES {
