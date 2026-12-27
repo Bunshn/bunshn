@@ -315,13 +315,22 @@ for (const shell of shells) {
       if (linux) assert.equal(fs.readlinkSync(join(home, ".local/bin/bunshn-desktop")), exe("bunshn-desktop"));
     });
 
-    test("on macOS a release without files for it leads to the test builds", { skip: !mac }, async () => {
-      fs.mkdirSync(folderOf("2.3.0"));
-      latest = release("2.3.0");
+    // Of releases that the server does not have: the message says which one it chose.
+    test("on macOS it takes the newest test build that has all its files", { skip: windows }, async () => {
+      const env = shim("uname", 'case $1 in -s) echo Darwin ;; *) echo arm64 ;; esac');
+      const dir = env.PATH.split(delimiter)[0];
+      fs.writeFileSync(join(dir, "sysctl"), "#!/bin/sh\necho 1\n", { mode: 0o755 });
+      fs.writeFileSync(join(dir, "sw_vers"), "#!/bin/sh\necho 26.0\n", { mode: 0o755 });
+      const files = (v, ...ends) => release(v, ends.map((end) => `bunshn-${v}-${end}`));
+      const [zip, list] = ["macos-aarch64.zip", "macos-update.txt"];
+      const was = [latest, all];
+      latest = files("9.0.0", "linux-x86_64.tar.gz", "update.txt");
+      all = [files("9.1.0-dev.4", "linux-x86_64.tar.gz", "update.txt"), files("9.1.0-dev.3", zip), files("9.1.0-dev.1", zip, list), files("9.1.0-dev.2", zip, list), latest];
       try {
-        await refuses(shell, {}, /only test builds for macOS yet.*--dev/);
+        await refuses(shell, { dev: true, env }, /There is no bunshn-9\.1\.0-dev\.2-macos-update\.txt/);
+        await refuses(shell, { env }, /only test builds for macOS yet.*--dev/);
       } finally {
-        latest = release("1.0.0");
+        [latest, all] = was;
       }
     });
 

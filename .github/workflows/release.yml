@@ -430,6 +430,7 @@ jobs:
   # On the side: `sign` and `publish` do not wait for these jobs and do not know of them, so nothing here
   # can hold up or change what Windows, Linux and the phone get. If the build, its proof or its list
   # fails, the release has no files for macOS, and `add-macos` warns.
+  # They can hold up the next release: that waits for the end of this whole run (`concurrency` above).
 
   # Started by hand it builds too, as `build` does.
   build-macos:
@@ -437,7 +438,8 @@ jobs:
     if: ${{ !cancelled() && ((github.ref == 'refs/heads/dev' && needs.version.outputs.desktop) || github.event_name == 'workflow_dispatch') }}
     continue-on-error: true
     runs-on: macos-26
-    timeout-minutes: 60
+    # It takes about 13. Kept short for the next release, which waits for it.
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:

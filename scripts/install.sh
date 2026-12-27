@@ -181,7 +181,9 @@ main() {
         tr ',{}' '\n\n\n' <"$temp/releases" >"$temp/fields"
         if [ -n "$dev" ]; then
             # The highest test build that has a file for this system. A release's tag comes before its files.
-            version=$(awk -F'"' -v end="$end" '
+            # On macOS the files are added to a release that is out, the list last: only with it are all there.
+            if [ "$system" = macos ]; then last=macos-update.txt; else last=$end; fi
+            version=$(awk -F'"' -v end="$last" '
                 /^[ \t]*"tag_name"[ \t]*:/ { v = $4 ~ /^v[0-9.]+-dev\.[0-9]+$/ ? substr($4, 2) : "" }
                 v != "" && /^[ \t]*"name"[ \t]*:/ && $4 == "bunshn-" v "-" end { print v }' "$temp/fields" |
                 awk -F'[.-]' '

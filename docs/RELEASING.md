@@ -192,9 +192,13 @@ reads as "Up to date" there.
   `gh run rerun RUN --job JOB`, with the ID of the failed job, runs that and what comes after it. If the
   protocol changed, Macs cannot talk to phones and other computers until they have a build with it.
 - **`add-macos` fails:** the run is red, and the release may have the zip without its list. Re-run the job:
-  it adds what is missing, and never replaces a file.
+  it adds what is missing, and never replaces a file. After a damaged upload it refuses, and names the
+  file: delete that by hand first, `gh release delete-asset TAG FILE`, then re-run.
 - **The release is not out,** as the branch moved on: `add-macos` does nothing.
 - **`update-test-macos` fails:** see "The update test".
+
+A slow Mac can hold up the *next* test build, never the current one: a push waits until the whole run
+before it has ended, with these jobs. So `build-macos` is stopped after 30 minutes.
 
 The update key is used in one more job for this, `sign-macos`, which like `sign` runs no build and no npm
 packages. The token of `add-macos` can write to every release, as GitHub knows no narrower one; the script
