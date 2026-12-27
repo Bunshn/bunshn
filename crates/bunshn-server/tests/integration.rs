@@ -4428,7 +4428,7 @@ async fn antigravity_steer_failure_and_turn_end() {
         tokio::time::sleep(Duration::from_millis(round)).await;
         let steer = Request::SteerPrompt {
             thread_id: rig.thread.clone(),
-            text: "[text] more".into(),
+            text: "[later] more".into(),
             files: Vec::new(),
         };
         assert_eq!(rig.call(steer).await, Response::Ok);

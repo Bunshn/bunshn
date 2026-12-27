@@ -4,7 +4,7 @@
 //! Replays the transcripts in `tests/fixtures/opencode` (or `tests/fixtures/grok` when started
 //! as `agent ... stdio`, or `tests/fixtures/antigravity` when started with `--stdio`), picking the
 //! scenario from a tag in the prompt: `[tool]`, `[allow]`, `[deny]`, `[cancel]`,
-//! `[cancel_pending]`, `[plan]`, `[steer]`, `[crash]` or `[hang]` (never answers,
+//! `[cancel_pending]`, `[plan]`, `[steer]`, `[later]` (a text turn after a moment), `[crash]` or `[hang]` (never answers,
 //! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
@@ -360,6 +360,10 @@ fn main() {
                         while let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("ignored: {m}"));
                         }
+                    }
+                    t if t.contains("[later]") => {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        fake.play("text_turn", &id);
                     }
                     _ => fake.play("text_turn", &id),
                 }
