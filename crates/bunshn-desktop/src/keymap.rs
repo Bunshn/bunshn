@@ -66,6 +66,7 @@ commands! {
     NextNeeding "next-needing" "Next thread that needs you" ["ctrl-shift-n"] ["cmd-shift-n"]
     SideChat "side-chat" "Side chat about this thread" ["ctrl-shift-b"] ["cmd-shift-b"]
     OpenEditor "open-editor" "Open in the last used editor" ["ctrl-shift-e"] ["cmd-shift-e"]
+    SaveFile "save-file" "Save the file" ["ctrl-s"] ["cmd-s"]
     Find "find" "Find in thread" ["ctrl-f"] ["cmd-f"]
     Stop "stop" "Stop the running turn" ["ctrl-."] ["cmd-."]
     PickModel "pick-model" "Pick harness and model" ["ctrl-shift-m"] ["cmd-shift-m"]
