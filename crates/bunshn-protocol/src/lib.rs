@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -110,7 +110,7 @@ pub struct Project {
     pub actions: Vec<ProjectAction>,
     /// What each new worktree gets before its thread starts (appended, v27).
     pub setup: ProjectSetup,
-    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v31).
+    /// How `UpdateFromBase` and `Pull` bring commits in (appended, v32).
     pub update_method: UpdateMethod,
 }
 
@@ -751,9 +751,9 @@ pub struct Snapshot {
     /// The worktrees that are being made ready, or were for their thread's last turn (appended,
     /// v27).
     pub setups: Vec<SetupState>,
-    /// Every merge with conflicts that is found or under way (appended, v30).
+    /// Every merge with conflicts that is found or under way (appended, v31).
     pub merges: Vec<OpenMerge>,
-    /// Every rebase that can be undone or waits for a force-push (appended, v31).
+    /// Every rebase that can be undone or waits for a force-push (appended, v32).
     pub rebased: Vec<Rebased>,
 }
 
@@ -2092,7 +2092,15 @@ pub enum Request {
         base: Option<String>,
         text: String,
     },
-    // Solving conflicts (appended together, v30). For a person's press only: agents have no tool
+    /// How the limit `LimitWindow::short` of this harness's account filled up until the reset at
+    /// `resets_at`, from the readings of the last eight days. The harness is not asked. Responds
+    /// `LimitHistory` (appended, v30).
+    LimitHistory {
+        provider: Provider,
+        name: String,
+        resets_at: Option<i64>,
+    },
+    // Solving conflicts (appended together, v31). For a person's press only: agents have no tool
     // for any of them.
     /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
     /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
@@ -2135,7 +2143,7 @@ pub enum Request {
     AbortMerge {
         thread_id: ThreadId,
     },
-    // Rebasing (appended together, v31). For a person's press only: agents have no tool for any
+    // Rebasing (appended together, v32). For a person's press only: agents have no tool for any
     // of them.
     /// Set `Project::update_method`. Responds `Ok`.
     SetUpdateMethod {
@@ -2168,7 +2176,7 @@ pub enum Request {
         thread_id: ThreadId,
         stash: bool,
     },
-    // Moving a thread (appended together, v32). For a person's press only: agents have no tool for
+    // Moving a thread (appended together, v33). For a person's press only: agents have no tool for
     // it.
     /// What `MoveThread` has to be asked about: to a worktree for a thread in the local checkout,
     /// else back. Responds `MovePreview`.
@@ -2263,7 +2271,7 @@ pub struct OpenMerge {
     /// It was cut off half way: `AbortMerge` is all that is left to do.
     pub stuck: bool,
     /// The branch is rebased, one commit at a time: `FinishMerge` goes on to the next that
-    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v31).
+    /// conflicts, if there is one. `Keep::Ours` is still the branch's side (appended, v32).
     #[serde(default)]
     pub step: Option<RebaseStep>,
 }
@@ -2465,9 +2473,9 @@ pub struct BranchList {
     pub base_behind: u32,
     /// Why the remote could not be reached.
     pub fetch_error: Option<String>,
-    /// `UpdateFromBase` rebases the branch (appended, v31).
+    /// `UpdateFromBase` rebases the branch (appended, v32).
     pub rebases: bool,
-    /// Why it merges although the project is set to rebase (appended, v31).
+    /// Why it merges although the project is set to rebase (appended, v32).
     pub merges_why: Option<String>,
 }
 
@@ -2502,10 +2510,10 @@ pub enum SyncOutcome {
     /// now.
     Conflicts(Vec<String>),
     /// Commits that are on the remote would get new ids; nothing was done. `BringIn` is the answer
-    /// (appended, v31).
+    /// (appended, v32).
     OnRemote(RebaseAsk),
     /// The remote's branch was replaced from elsewhere, and this many commits are only here;
-    /// nothing was done. `TakeRemote` goes on (appended, v31).
+    /// nothing was done. `TakeRemote` goes on (appended, v32).
     Replaced(u32),
 }
 
@@ -2780,6 +2788,7 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
+            | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
@@ -2956,9 +2965,11 @@ pub enum Response {
     SharedActions(SharedActions),
     /// Appended, v29.
     Written(Written),
-    /// Appended, v30.
+    /// Oldest first (appended, v30).
+    LimitHistory(Vec<LimitReading>),
+    /// Appended, v31.
     Conflicted(ConflictFile),
-    /// Appended, v32.
+    /// Appended, v33.
     MovePreview(MovePreview),
 }
 
@@ -3305,12 +3316,12 @@ pub enum Event {
     SharedActionsChanged {
         project_id: ProjectId,
     },
-    /// All merges with conflicts of a project now (appended, v30).
+    /// All merges with conflicts of a project now (appended, v31).
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
     },
-    /// All of a project's [`Rebased`] now (appended, v31).
+    /// All of a project's [`Rebased`] now (appended, v32).
     RebasedChanged {
         project_id: ProjectId,
         rebased: Vec<Rebased>,
@@ -3421,6 +3432,18 @@ pub struct AccountLimits {
     pub read_at: i64,
     /// The server's clock when it sent this, for a client whose clock differs.
     pub now: i64,
+    /// A hash of the account, the same on every machine that is signed in to it, to show it once;
+    /// `None` when the harness does not say which it is (appended, v30).
+    pub account: Option<String>,
+}
+
+/// What was used of a limit at one time (`Response::LimitHistory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitReading {
+    /// Unix ms of the server's clock.
+    pub at: i64,
+    /// As `LimitWindow::used`.
+    pub used: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

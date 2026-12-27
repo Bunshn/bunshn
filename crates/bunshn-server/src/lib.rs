@@ -894,7 +894,7 @@ impl Core {
                 again,
                 start,
             } => Ok(Response::PlanLimits(
-                self.plan_limits(provider, again, start).await,
+                self.plan_limits(provider, again, start, true).await,
             )),
             Request::ListCommands {
                 project_id,
