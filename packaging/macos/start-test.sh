@@ -57,12 +57,16 @@ echo "menus: $menus"
 hidden() { [ "$(ui 'count windows')" = 0 ]; }
 shown() { [ "$(ui 'count windows')" = 1 ]; }
 shown || fail 'there is not one window'
+pids() { pgrep -x bunshn-desktop && pgrep -x bunshn-server; }
+before=$(pids)
 ui 'click (first button of window 1 whose subrole is "AXCloseButton")'
 within 10 hidden || fail 'the red button did not hide the window'
-runs bunshn-desktop && runs bunshn-server || fail 'the red button ended the app'
+[ "$(ui 'get visible')" = true ] || fail 'the red button hid the whole app'
+[ "$(pids)" = "$before" ] || fail 'the red button ended the app or its server'
 picture hidden
 open "$app"
 within 10 shown || fail 'the window did not come back'
+[ "$(pids)" = "$before" ] || fail 'the window came back in another app'
 sleep 1
 picture again
 # Nothing is at work, so it does not ask.
