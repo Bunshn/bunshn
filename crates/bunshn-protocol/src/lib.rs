@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
