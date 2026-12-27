@@ -3984,6 +3984,26 @@ async fn codex_agents_below_ask_the_user() {
     server.shutdown().await;
 }
 
+async fn mode(rig: &mut Rig, permission_mode: PermissionMode) {
+    let req = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: Some("gpt-6-luna".into()),
+        permission_mode,
+    };
+    assert_eq!(rig.call(req).await, Response::Ok);
+}
+
+/// Wait until the fake Codex has logged `what` `n` times.
+async fn codex_logs(rig: &Rig, what: &str, n: usize) {
+    let there = async {
+        while rig.codex_log().matches(what).count() < n {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let there = tokio::time::timeout(Duration::from_secs(10), there).await;
+    assert!(there.is_ok(), "{what}: {}", rig.codex_log());
+}
+
 /// An agent of Codex's keeps the mode it was started in, so it ends when its thread gets a
 /// narrower one: whatever became of the turn that started it, and before a turn in that mode.
 #[tokio::test(flavor = "multi_thread")]
@@ -3991,37 +4011,17 @@ async fn codex_agents_end_when_the_mode_gets_narrower() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start(&data).await;
     let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
-    async fn mode(rig: &mut Rig, permission_mode: PermissionMode) {
-        let req = Request::SetThreadOptions {
-            thread_id: rig.thread.clone(),
-            model: Some("gpt-6-luna".into()),
-            permission_mode,
-        };
-        assert_eq!(rig.call(req).await, Response::Ok);
-    }
-    async fn archived(rig: &Rig, n: usize) {
-        let there = async {
-            while rig.codex_log().matches("\narchive ").count() < n {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        let there = tokio::time::timeout(Duration::from_secs(10), there).await;
-        assert!(there.is_ok(), "{}", rig.codex_log());
-    }
-
     // The turn was given up, and its agent goes on.
     mode(&mut rig, PermissionMode::BypassPermissions).await;
     rig.prompt("[agent hangs]").await;
-    while !rig.codex_log().contains("[agent hangs]") {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    codex_logs(&rig, "[agent hangs]", 1).await;
     rig.call(Request::Interrupt {
         thread_id: rig.thread.clone(),
     })
     .await;
     rig.wait_idle_after_turn().await;
     mode(&mut rig, PermissionMode::Auto).await;
-    archived(&rig, 1).await;
+    codex_logs(&rig, "\narchive ", 1).await;
 
     // At any depth, at once, and never the thread itself, which an agent named too.
     rig.prompt("[agent asks]").await;
@@ -4061,9 +4061,77 @@ async fn codex_agents_end_when_the_mode_gets_narrower() {
     std::fs::remove_file(dir.join("keep-agents")).unwrap();
     rig.prompt("[text]").await;
     assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
-    archived(&rig, 3).await;
+    codex_logs(&rig, "\narchive ", 3).await;
     let log = rig.codex_log();
     assert!(!log.contains("archive thr_"), "{log}");
+    assert!(!log.contains("\ndelete "), "{log}");
+    server.shutdown().await;
+}
+
+/// Archiving an agent does not take its access for good: Codex brings one that it had unloaded
+/// back as it was, archives none twice, and a turn that runs can use it again. Such are deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_agents_that_archiving_does_not_end_are_deleted() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let ended = |rig: &Rig| {
+        let log = rig.codex_log();
+        ["\narchive ", "\ndelete "].map(|w| log.matches(w).count())
+    };
+    let told = |e: &Event| {
+        matches!(e, Event::MessageAppended { role: Role::System, text, .. }
+            if text.contains("conversations deleted"))
+    };
+
+    // Unloaded: never archived.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.turn("[agent unloads]").await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    rig.wait_event(told).await;
+    assert_eq!(ended(&rig), [0, 1]);
+
+    // Archived, used again, and to be ended once more.
+    mode(&mut rig, PermissionMode::Default).await;
+    rig.turn("[agent done]").await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    codex_logs(&rig, "\narchive ", 1).await;
+    mode(&mut rig, PermissionMode::Default).await;
+    rig.turn("[agent reused]").await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    codex_logs(&rig, "\ndelete ", 2).await;
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert_eq!(ended(&rig), [1, 2]);
+
+    // Started by a turn that runs on in its wide mode: without waiting for another turn.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.prompt("[agent late]").await;
+    codex_logs(&rig, "[agent late]", 1).await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    rig.wait_idle_after_turn().await;
+    let late = async {
+        while ended(&rig).iter().sum::<usize>() < 4 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let late = tokio::time::timeout(Duration::from_secs(10), late).await;
+    assert!(late.is_ok(), "{}", rig.codex_log());
+
+    // While the turn runs its agent is deleted at once.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    let [archived, deleted] = ended(&rig);
+    rig.prompt("[agent hangs]").await;
+    codex_logs(&rig, "[agent hangs]", 1).await;
+    mode(&mut rig, PermissionMode::Plan).await;
+    codex_logs(&rig, "\ndelete ", deleted + 1).await;
+    assert_eq!(ended(&rig), [archived, deleted + 1]);
+    let log = rig.codex_log();
+    assert!(
+        !log.contains("archive thr_") && !log.contains("delete thr_"),
+        "{log}"
+    );
     server.shutdown().await;
 }
 

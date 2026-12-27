@@ -37,6 +37,9 @@ const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
+const AGENTS_DELETED: &str = "Sub-agents with more access than the permission mode allows were \
+    ended, and their conversations deleted.";
+
 /// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
 pub fn resolve(bin: Option<OsString>) -> OsString {
     bin.unwrap_or_else(|| resolve_program("BUNSHN_CODEX_BIN", "codex"))
@@ -122,12 +125,16 @@ struct Agent {
     quiet: bool,
     /// The process it runs in, and ends with.
     generation: u64,
+    /// How often it was named: it may be at work again when this has grown.
+    named: u32,
 }
 
 #[derive(Default)]
 struct Run {
     /// `PermissionMode::rank` of what the current or last turn runs with.
     rank: u8,
+    /// Held while its agents are ended, so that one is not ended twice.
+    ending: Arc<tokio::sync::Mutex<()>>,
     /// The permission mode Codex runs the thread in; `None` until a turn says so, and for one
     /// with limits, whose policy is not that of its mode.
     mode: Option<PermissionMode>,
@@ -196,8 +203,8 @@ struct Inner {
     /// Codex thread id -> Bunshn thread.
     by_codex: Mutex<HashMap<String, ThreadId>>,
     /// Codex thread id -> agent. Only what it asks is for the user; its text and its turns are not
-    /// the thread's. It stays here until Codex archives it or the process ends: it goes on when
-    /// the turn or the thread above it is closed.
+    /// the thread's. It stays here until Bunshn has ended it, Codex has deleted it or the process
+    /// ends: it goes on when the turn or the thread above it is closed.
     agents: Mutex<HashMap<String, Agent>>,
     /// Every Codex thread that is a Bunshn thread's own. An agent that writes to the thread above
     /// it names that one too, and it must never be ended as an agent.
@@ -994,57 +1001,79 @@ impl CodexAdapter {
         let generation = self.run(thread_id, |r| r.generation);
         let many = item["receiverThreadIds"].as_array().into_iter().flatten();
         let ids = many.chain([&item["agentThreadId"]]);
+        let mut widened = false;
         let own = lock(&self.0.own);
         let mut agents = lock(&self.0.agents);
         for id in ids
             .filter_map(Value::as_str)
             .filter(|id| !own.contains(*id))
         {
-            let a = agents.entry(id.to_owned()).or_insert_with(|| Agent {
-                thread: thread_id.clone(),
-                rank,
-                quiet,
-                generation,
+            let a = agents.entry(id.to_owned()).or_insert_with(|| {
+                widened = true;
+                Agent {
+                    thread: thread_id.clone(),
+                    rank,
+                    quiet,
+                    generation,
+                    named: 0,
+                }
             });
             if a.thread == *thread_id {
+                widened |= rank > a.rank;
                 a.rank = a.rank.max(rank);
                 a.quiet &= quiet;
+                a.named += 1;
             }
+        }
+        drop((agents, own));
+        // A turn goes on in its mode after the user picked a narrower one.
+        if widened && rank > self.mode_now(thread_id).rank() {
+            self.end_soon(thread_id);
         }
     }
 
-    /// End the thread's agents that may do more than `mode` lets it. One that the thread uses
-    /// again comes back with the thread's policy of then.
+    /// The mode the thread is to have now; the narrowest when that is not known.
+    fn mode_now(&self, thread_id: &ThreadId) -> PermissionMode {
+        let ctx = lock(&self.0.store).ctx(thread_id);
+        ctx.map_or(PermissionMode::Plan, |c| mode_of(&c.thread))
+    }
+
+    /// End the thread's agents that may do more than `mode` lets it.
     async fn end_wider(
         &self,
         rpc: &Arc<AcpProcess>,
         thread_id: &ThreadId,
         mode: PermissionMode,
     ) -> anyhow::Result<()> {
+        let ending = self.run(thread_id, |r| r.ending.clone());
+        let _one = ending.lock().await;
         let wider: Vec<String> = lock(&self.0.agents)
             .iter()
             .filter(|(_, a)| a.thread == *thread_id && a.rank > mode.rank())
             .map(|(id, _)| id.clone())
             .collect();
-        let mut failed = None;
+        let (mut failed, mut deleted) = (None, false);
         for id in wider {
-            // It ends the agents below it too. `thread/archived` takes them off the list.
-            let ended = async {
-                let Err(e) = rpc.request("thread/archive", json!({"threadId": id})).await else {
-                    return Ok(());
-                };
-                // Also the answer for one that is gone already.
-                let list = rpc.request("thread/loaded/list", json!({})).await;
-                let list = list.map_err(|e| e.to_string())?;
-                match list["data"].as_array() {
-                    Some(l) if !l.iter().any(|v| *v == *id) => Ok(()),
-                    _ => Err(e.to_string()),
+            // A conversation of the user's is no agent, whoever named it.
+            let own = lock(&self.0.own).contains(&id);
+            let stored = lock(&self.0.store).is_session(&id);
+            let ended = match stored {
+                Ok(stored) if own || stored => {
+                    lock(&self.0.agents).remove(&id);
+                    continue;
                 }
+                Ok(_) => tokio::time::timeout(ASK_TIMEOUT, self.end_agent(rpc, thread_id, &id))
+                    .await
+                    .unwrap_or_else(|_| Err("no answer".to_owned())),
+                Err(e) => Err(e.to_string()),
             };
-            let ended = tokio::time::timeout(ASK_TIMEOUT, ended).await;
-            if let Err(e) = ended.unwrap_or_else(|_| Err("no answer".to_owned())) {
-                failed = Some(e);
+            match ended {
+                Ok(d) => deleted |= d,
+                Err(e) => failed = Some(e),
             }
+        }
+        if deleted {
+            let _ = lock(&self.0.store).note(thread_id, AGENTS_DELETED.to_owned());
         }
         match failed {
             // They end with their process.
@@ -1055,13 +1084,63 @@ impl CodexAdapter {
         }
     }
 
-    /// The user picked the thread's mode: agents that may do more stop now, not at its next turn.
-    pub fn set_mode(&self, ctx: &ThreadCtx) {
-        let (this, id, mode) = (self.clone(), ctx.thread.id.clone(), mode_of(&ctx.thread));
+    /// End one agent, and those below it, so that it cannot come back with the access it has.
+    /// True when that cost its conversation.
+    ///
+    /// Archiving keeps it, and an archived agent that is used again gets the thread's policy of
+    /// then. But that holds only for one that is loaded (Codex saves the access of one it unloads,
+    /// and brings it back with that), works only once, and does not last while a turn of the
+    /// earlier mode can use the agent again. Deleting always works.
+    async fn end_agent(
+        &self,
+        rpc: &Arc<AcpProcess>,
+        thread_id: &ThreadId,
+        id: &str,
+    ) -> Result<bool, String> {
+        let loaded = async || {
+            let list = rpc.request("thread/loaded/list", json!({})).await;
+            let list = list.map_err(|e| e.to_string())?;
+            let list = list["data"].as_array().ok_or("no list of threads")?;
+            Ok::<_, String>(list.iter().any(|v| *v == *id))
+        };
+        let named = || lock(&self.0.agents).get(id).map(|a| a.named);
+        let before = named();
+        let p = json!({"threadId": id});
+        if !self.run(thread_id, |r| r.turn.is_some())
+            && loaded().await?
+            && rpc.request("thread/archive", p.clone()).await.is_ok()
+            && !loaded().await?
+        {
+            let mut agents = lock(&self.0.agents);
+            if agents.get(id).map(|a| a.named) == before {
+                agents.remove(id);
+                return Ok(false);
+            }
+        }
+        let deleted = match rpc.request("thread/delete", p).await {
+            Ok(_) => true,
+            // Deleted before, and named once more since.
+            Err(e) if e.message.contains("no rollout found") && !loaded().await? => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        lock(&self.0.agents).remove(id);
+        Ok(deleted)
+    }
+
+    /// [`Self::end_wider`] for the mode the thread has now, without waiting for its next turn.
+    pub fn end_soon(&self, thread_id: &ThreadId) {
+        if !lock(&self.0.agents)
+            .values()
+            .any(|a| a.thread == *thread_id)
+        {
+            return;
+        }
+        let (this, id) = (self.clone(), thread_id.clone());
         tokio::spawn(async move {
             let Some(p) = this.0.proc.lock().await.clone() else {
                 return;
             };
+            let mode = this.mode_now(&id);
             if let Err(e) = this.end_wider(&p.rpc, &id, mode).await {
                 let _ = lock(&this.0.store).note(&id, format!("Permission mode: {e}"));
             }
@@ -1109,8 +1188,7 @@ impl CodexAdapter {
 
     /// The thread may only read now. An agent started in an earlier mode can still ask.
     fn only_reads(&self, thread_id: &ThreadId) -> bool {
-        let ctx = lock(&self.0.store).ctx(thread_id);
-        !ctx.is_ok_and(|c| mode_of(&c.thread) != PermissionMode::Plan)
+        self.mode_now(thread_id) == PermissionMode::Plan
     }
 
     /// The message belongs to a turn given up after an ignored interrupt: the turn's `rank`.
@@ -1162,7 +1240,8 @@ impl CodexAdapter {
                 self.on_exit(generation, tail);
             }
             Incoming::Notification { method, params } => {
-                if method == "thread/archived" {
+                // Not `thread/archived`: Codex can bring such an agent back with its old access.
+                if method == "thread/deleted" {
                     let id = params["threadId"].as_str().unwrap_or_default();
                     lock(&self.0.agents).remove(id);
                 }

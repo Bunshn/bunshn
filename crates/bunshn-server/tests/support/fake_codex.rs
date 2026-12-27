@@ -9,7 +9,10 @@
 //! `[left_ends]` ends it. `[agent asks]` has an agent below ask for a command and one below that
 //! for a file change, `[agent left]` ends the turn with the agent's request open, `[agent withdraws]` takes the
 //! request back, `[agent hangs]` is `[hang]` with an agent, and `[stranger]` has a thread ask that
-//! nobody named. With a file `keep-agents` agents cannot be archived. In a transcript, `< ` lines are sent to the client and `> ` lines are
+//! nobody named. `[agent done]` has an
+//! agent that stays loaded, `[agent unloads]` one that Codex unloads, `[agent reused]` uses the first
+//! one again, and `[agent late]` starts one once there is a file `go-on`. With a file `keep-agents`
+//! agents cannot be ended. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
@@ -30,6 +33,14 @@ fn log(cwd: &str, line: &str) {
     common::append(PathBuf::from(cwd).join("fake-codex.log"), line);
 }
 
+/// An agent below a thread, as Codex 0.180 has it.
+struct Agent {
+    cwd: String,
+    loaded: bool,
+    /// It cannot be archived again, also when it was used since.
+    archived: bool,
+}
+
 struct Fake {
     stdin: std::sync::mpsc::Receiver<Value>,
     /// Codex thread id -> cwd.
@@ -39,8 +50,8 @@ struct Fake {
     hung: HashMap<String, String>,
     /// Codex thread -> its goal.
     goals: HashMap<String, Value>,
-    /// Codex thread id of an agent -> cwd.
-    agents: HashMap<String, String>,
+    /// Codex thread id -> agent.
+    agents: std::collections::BTreeMap<String, Agent>,
     /// Our request id -> cwd, so the client's answer is logged with its thread.
     asked: HashMap<String, String>,
 }
@@ -211,8 +222,32 @@ impl Fake {
             );
         };
         let (child, grandchild) = (format!("child_{turn}"), format!("grandchild_{turn}"));
+        let done = || {
+            send(
+                &json!({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": turn, "status": "completed", "error": null}}}),
+            );
+        };
+        if text.contains("[agent reused]") {
+            let (id, a) = self.agents.iter_mut().next().expect("an agent");
+            a.loaded = true;
+            started(thread, id);
+            return done();
+        }
+        while text.contains("[agent late]") && !PathBuf::from(cwd).join("go-on").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let agent = |loaded| Agent {
+            cwd: cwd.to_owned(),
+            loaded,
+            archived: false,
+        };
+        let unloads = text.contains("[agent unloads]");
+        self.agents.insert(child.clone(), agent(!unloads));
         started(thread, &child);
-        self.agents.insert(child.clone(), cwd.to_owned());
+        if unloads || text.contains("[agent done]") || text.contains("[agent late]") {
+            return done();
+        }
         if text.contains("[agent hangs]") {
             self.hung.insert(thread.to_owned(), turn.to_owned());
             return;
@@ -227,7 +262,7 @@ impl Fake {
         if text.contains("[agent asks]") {
             self.answered(&ask);
             started(&child, &grandchild);
-            self.agents.insert(grandchild.clone(), cwd.to_owned());
+            self.agents.insert(grandchild.clone(), agent(true));
             // It writes to the thread above it.
             started(&child, thread);
             // Others have an item with the same id.
@@ -249,10 +284,7 @@ impl Fake {
                 "turn": {"id": "turn_child", "status": "failed", "error": null}}}),
             );
         }
-        send(
-            &json!({"method": "turn/completed", "params": {"threadId": thread,
-            "turn": {"id": turn, "status": "completed", "error": null}}}),
-        );
+        done();
     }
 
     /// Wait for the client's answer to our request `ask`.
@@ -267,24 +299,40 @@ impl Fake {
         }
     }
 
-    /// `thread/archive` and `thread/loaded/list`, as Codex 0.180 answers them.
+    /// `thread/archive`, `thread/delete` and `thread/loaded/list`, as Codex 0.180 answers them.
     fn agent_request(&mut self, m: &Value) -> bool {
         let id = m["params"]["threadId"].as_str().unwrap_or_default();
-        match m["method"].as_str().unwrap_or_default() {
-            "thread/archive" => {
-                let cwd = self.agents.get(id).cloned().unwrap_or_default();
-                if cwd.is_empty() || PathBuf::from(&cwd).join("keep-agents").exists() {
+        let method = m["method"].as_str().unwrap_or_default();
+        match method {
+            "thread/archive" | "thread/delete" => {
+                let archive = method == "thread/archive";
+                let found = self.agents.get_mut(id).filter(|a| {
+                    !(archive && a.archived || PathBuf::from(&a.cwd).join("keep-agents").exists())
+                });
+                let Some(a) = found else {
                     send(&json!({"id": m["id"], "error": {"code": -32600,
                         "message": format!("no rollout found for thread id {id}")}}));
                     return true;
+                };
+                let (word, news) = if archive {
+                    ("archive", "thread/archived")
+                } else {
+                    ("delete", "thread/deleted")
+                };
+                log(&a.cwd, &format!("{word} {id}"));
+                (a.loaded, a.archived) = (false, true);
+                if !archive {
+                    self.agents.remove(id);
                 }
-                log(&cwd, &format!("archive {id}"));
-                self.agents.remove(id);
                 self.reply(&m["id"], json!({}));
-                send(&json!({"method": "thread/archived", "params": {"threadId": id}}));
+                send(&json!({"method": news, "params": {"threadId": id}}));
             }
             "thread/loaded/list" => {
-                let all: Vec<_> = self.agents.keys().chain(self.threads.keys()).collect();
+                let agents = self.agents.iter().filter(|(_, a)| a.loaded);
+                let all: Vec<_> = agents
+                    .map(|(id, _)| id)
+                    .chain(self.threads.keys())
+                    .collect();
                 self.reply(&m["id"], json!({"data": all, "nextCursor": null}));
             }
             _ => return false,
@@ -350,7 +398,7 @@ fn main() {
         hung: HashMap::new(),
         goals: HashMap::new(),
         asked: HashMap::new(),
-        agents: HashMap::new(),
+        agents: std::collections::BTreeMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
