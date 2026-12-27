@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -505,6 +505,21 @@ pub struct FileText {
     pub text: Option<String>,
     /// Only the first `text.len()` bytes were read (large file).
     pub truncated: bool,
+    /// What `Request::WriteFile` calls this content. `None`: the file cannot be edited here, as
+    /// it is cut off, binary or not UTF-8 (appended, v28). `text` has no byte-order mark.
+    pub version: Option<String>,
+}
+
+/// What became of a `Request::WriteFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Written {
+    Saved {
+        version: String,
+    },
+    /// Nothing was written: the file is this now.
+    Changed(FileText),
+    /// Nothing was written: the file is gone.
+    Gone,
 }
 
 /// A client of the server (see `Request::ListClients`).
@@ -2038,6 +2053,16 @@ pub enum Request {
     ForgetActionsTrust {
         project_id: ProjectId,
     },
+    /// Save a file that the user edited: `path` as in `ReadFile`, `text` with lines that end in
+    /// `\n` (each keeps the line end that it has in the file). Written only if the file still is
+    /// the version `base`; without a `base` only if there is none. Replies `Response::Written`
+    /// (appended, v28).
+    WriteFile {
+        thread_id: ThreadId,
+        path: String,
+        base: Option<String>,
+        text: String,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2323,6 +2348,7 @@ impl Request {
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
+            | Request::WriteFile { thread_id, .. }
             | Request::ReadImage { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
@@ -2564,6 +2590,8 @@ pub enum Response {
     ActionSuggestions(Vec<SuggestedActions>),
     /// Appended, v27.
     SharedActions(SharedActions),
+    /// Appended, v28.
+    Written(Written),
 }
 
 /// What one file of a project offers as actions.
@@ -2995,6 +3023,13 @@ pub enum EphemeralEvent {
     RestartToUpdate,
     /// A harness was asked how much of its plan is used (appended, v19).
     PlanLimitsChanged(AccountLimits),
+    /// A client saved this file, whose content is `version` now (`Request::WriteFile`). The one
+    /// that saved it gets this too. What agents write is not told (appended, v28).
+    FileChanged {
+        thread_id: ThreadId,
+        path: String,
+        version: String,
+    },
 }
 
 /// How much of its plan the account that a harness is signed in to has used.

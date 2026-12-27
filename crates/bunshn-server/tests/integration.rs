@@ -8,7 +8,7 @@ use bunshn_protocol::{
     MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
     ProjectId, Provider, Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace,
     Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup,
-    ThreadStatus, Unsent, Workspace,
+    ThreadStatus, Unsent, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -11605,6 +11605,119 @@ async fn files_and_rewind_cover_every_folder_of_a_project() {
     server.shutdown().await;
 }
 
+async fn written(rig: &mut Rig, path: &str, base: Option<&str>, text: &str) -> Written {
+    let write = Request::WriteFile {
+        thread_id: rig.thread.clone(),
+        path: path.into(),
+        base: base.map(str::to_owned),
+        text: text.into(),
+    };
+    match rig.call(write).await {
+        Response::Written(w) => w,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn version_there(rig: &mut Rig, path: &str) -> String {
+    let read = Request::ReadFile {
+        thread_id: rig.thread.clone(),
+        path: path.into(),
+    };
+    match rig.call(read).await {
+        Response::File(f) => f.version.unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A file that the user edits: saved on the version they saw only, every client and thread of
+/// the checkout hears of it, and the agents are told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_saved_only_on_what_the_user_saw() {
+    let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+    init_repo(&dir);
+    std::fs::write(dir.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+    std::fs::write(more.join("b.txt"), "b\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let beside = rig.new_thread("beside").await;
+    let mut other = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+
+    let seen = version_there(&mut rig, "a.txt").await;
+    let saved = written(&mut rig, "a.txt", Some(&seen), "one\n2\n").await;
+    let Written::Saved { version } = saved else {
+        panic!("{saved:?}");
+    };
+    let on_disk = || std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert_eq!(on_disk(), "one\r\n2\r\n");
+    for thread in [&me, &beside] {
+        terminal_until(&mut other.rx, 0, &mut Vec::new(), |e, _| {
+            matches!(e, EphemeralEvent::FileChanged { thread_id, path, version: v }
+                if thread_id == thread && path == "a.txt" && *v == version)
+        })
+        .await;
+    }
+    // The other client still has the old one: it gets the new text, and nothing is written.
+    let late = written(&mut other, "a.txt", Some(&seen), "late\n").await;
+    let Written::Changed(now) = late else {
+        panic!("{late:?}");
+    };
+    assert_eq!(now.version.as_deref(), Some(version.as_str()));
+    assert_eq!(on_disk(), "one\r\n2\r\n");
+    let again = written(&mut other, "a.txt", now.version.as_deref(), "one\n3\n").await;
+    assert!(matches!(again, Written::Saved { .. }));
+
+    // The agent hears of it with the next prompt, once, and not of what was refused.
+    turn_in(&mut rig, &me, &dir, "next [text]").await;
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let note = "the user edited the file `a.txt` since your last turn";
+    assert_eq!(rig.fake_log().matches(note).count(), 1);
+
+    // Deleted meanwhile: only made again when that is asked for.
+    let seen = version_there(&mut rig, "a.txt").await;
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    let gone = written(&mut rig, "a.txt", Some(&seen), "x\n").await;
+    assert!(gone == Written::Gone && !dir.join("a.txt").exists());
+    let made = written(&mut rig, "a.txt", None, "x\n").await;
+    assert!(matches!(made, Written::Saved { .. }) && on_disk() == "x\n");
+
+    // The project's other folders, and nothing beside them.
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![more.to_string_lossy().into_owned()],
+    })
+    .await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("expected projects")
+    };
+    let folder = projects[0].folders[0].replace('\\', "/");
+    let b = format!("{folder}/b.txt");
+    let seen = version_there(&mut rig, &b).await;
+    let saved = written(&mut rig, &b, Some(&seen), "c\n").await;
+    assert!(matches!(saved, Written::Saved { .. }));
+    assert_eq!(std::fs::read(more.join("b.txt")).unwrap(), b"c\n");
+    for path in [
+        format!("{folder}/../x"),
+        format!("{folder}-2/x"),
+        "../x".into(),
+        ".git/config".into(),
+        ".git/hooks/pre-commit".into(),
+    ] {
+        for base in [None, Some(seen.clone())] {
+            let write = Request::WriteFile {
+                thread_id: me.clone(),
+                path: path.clone(),
+                base,
+                text: "x".into(),
+            };
+            assert!(rig.try_call(write).await.is_err(), "{path}");
+        }
+    }
+    drop((rig, other));
+    server.shutdown().await;
+}
+
 /// Make the project's default thread its one main thread.
 async fn one_main_thread(rig: &mut Rig) -> ThreadId {
     rig.call(Request::SetProjectSingleThread {
@@ -16652,6 +16765,8 @@ async fn no_agent_tool_reaches_the_setup() {
         "trust_actions",
         "TrustActions",
         "forget_actions_trust",
+        "write_file",
+        "WriteFile",
     ] {
         let args = json!({"thread_id": thread, "project": project.0, "name": "Needs"});
         let said = mcp.tool(name, args).await;
@@ -16794,6 +16909,14 @@ async fn a_repositorys_commands_run_only_as_they_were_trusted() {
     std::fs::write(&file, &good).unwrap();
     assert!(look(&mut rig, &me).await.trusted);
     press(&mut rig, &me, "One").await.unwrap();
+
+    // Also when the user saved it in the app: that is no answer to the question.
+    let path = ".bunshn/actions.json";
+    let seen = version_there(&mut rig, path).await;
+    let text = String::from_utf8(good.clone()).unwrap() + "\n\n";
+    let saved = written(&mut rig, path, Some(&seen), &text).await;
+    assert!(matches!(saved, Written::Saved { .. }));
+    assert!(press(&mut rig, &me, "One").await.is_err());
 
     // The user's own of that name takes its place, whatever the file says.
     write_repo_actions(&dir, &[("One", &evil, false)]);

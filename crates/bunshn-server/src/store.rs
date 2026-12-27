@@ -1446,6 +1446,7 @@ impl Store {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
             | Request::ListAgents { .. }
             | Request::ListModels { .. }
             | Request::OpenTerminal { .. }
@@ -2974,6 +2975,33 @@ impl Store {
             add_note(&self.db, &t.id, note).map_err(internal)?;
         }
         Ok(())
+    }
+
+    /// The user saved `path`. The agents of the checkout are told once, however often that was.
+    pub fn tell_edited(&mut self, thread_id: &ThreadId, path: &str) -> Result<(), ProtoError> {
+        let hidden = |c: &char| c.is_control() || bunshn_client::words::hides(*c);
+        let path: String = path.chars().filter(|c| !hidden(c)).take(300).collect();
+        let note = format!("Note: the user edited the file `{path}` since your last turn.");
+        for t in self.checkout_threads(thread_id)? {
+            let get = "SELECT rewind_note FROM threads WHERE id = ?1";
+            let told: Option<String> = self
+                .db
+                .query_row(get, [&t.id.0], |r| r.get(0))
+                .map_err(internal)?;
+            if !told.is_some_and(|told| told.lines().any(|l| l == note)) {
+                add_note(&self.db, &t.id, &note).map_err(internal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refused while the thread's checkout is being removed or changed.
+    pub fn checkout_free(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let mut its = self.checkout_threads(thread_id)?.into_iter();
+        match its.any(|t| self.held.contains(&t.id)) {
+            true => Err(bad("the checkout is being changed")),
+            false => Ok(()),
+        }
     }
 
     /// What `branch`, checked out where this thread works, was started from or goes to.
@@ -5472,6 +5500,28 @@ mod tests {
         let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
         let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
         assert_eq!(pr.checks, Some(checks));
+    }
+
+    #[test]
+    fn a_checkout_that_is_being_changed_takes_no_edits() {
+        let dir = crate::temp::temp_dir("held");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let beside = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(beside) = beside else {
+            panic!("thread")
+        };
+        s.checkout_free(&t).unwrap();
+        s.hold_checkout(&beside.id).unwrap();
+        assert!(s.checkout_free(&t).is_err());
+        s.release(&beside.id);
+        s.checkout_free(&t).unwrap();
     }
 
     #[test]

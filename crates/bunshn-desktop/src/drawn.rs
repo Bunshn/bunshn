@@ -469,6 +469,7 @@ fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
                 size: text.len() as u64,
                 text: Some(text.clone()),
                 truncated: false,
+                version: None,
             };
             cmd.reply.try_send(Ok(Response::File(file))).unwrap();
         }

@@ -54,6 +54,7 @@ mod transcribe;
 pub mod update;
 pub mod vault;
 mod workspace;
+mod write;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1214,6 +1215,7 @@ impl Core {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
             | Request::ReadImage { .. }
             | Request::GetGitSettings
             | Request::SetGitSettings { .. }
@@ -2196,6 +2198,7 @@ impl Follows {
             | EphemeralEvent::ScratchChanged { .. }
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
+            | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::PlanLimitsChanged(_) => true,
         }
@@ -2234,6 +2237,8 @@ fn lane(req: &Request) -> Lane {
         | Request::Search { .. }
         | Request::FindInThread { .. }
         | Request::FindFiles { .. }
+        // Its own lock and the version it names keep the order.
+        | Request::WriteFile { .. }
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }

@@ -23,6 +23,7 @@ mod dictate;
 mod diff;
 #[cfg(test)]
 mod drawn;
+mod edits;
 mod env;
 mod files;
 mod find;
@@ -184,6 +185,7 @@ struct BunshnApp {
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    edits: edits::Edits,
     /// Files attached to message boxes, and thumbnails of sent ones.
     attached: attach::Attachments,
     host_sel: Entity<Choice>,
@@ -523,6 +525,7 @@ impl BunshnApp {
                 let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
+                    app.tend_edits(window, cx);
                     app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
@@ -675,6 +678,7 @@ impl BunshnApp {
             error: None,
             input,
             unsent: Default::default(),
+            edits: Default::default(),
             review: Default::default(),
             host_sel,
             project_sel,
@@ -1518,6 +1522,7 @@ impl BunshnApp {
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
+                self.edits_live(&env_id, window, cx);
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
@@ -1548,6 +1553,13 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
                 return self.run_removed(thread_id, id, window, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::FileChanged {
+                thread_id,
+                path,
+                version,
+            }) => {
+                return self.file_changed((thread_id, path), version, window, cx);
+            }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
                 if !remote::shown(&env_id, &p.id) => {}
@@ -1575,6 +1587,7 @@ impl BunshnApp {
                 self.automations.retain(|a| a.id != id);
             }
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
+                self.edits_of_gone(&thread_id);
                 self.thread_deleted(&thread_id, window, cx);
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
@@ -1644,6 +1657,7 @@ impl BunshnApp {
                     self.look_at_brought(thread_id, cx);
                     // A turn, revert or rewind changed files on disk.
                     self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.agent_acted(thread_id, window, cx);
                     self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
                     self.reload_stale(window, cx);
                 }
@@ -1662,6 +1676,9 @@ impl BunshnApp {
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                if let Event::ToolCallFinished { .. } = &ev {
+                    self.agent_acted(&thread_id, window, cx);
+                }
                 if let Event::HandedOver { handoff, .. } = &ev {
                     self.handed_over(&thread_id, handoff.id, window, cx);
                 }
@@ -2203,6 +2220,7 @@ impl BunshnApp {
             Key::NextNeeding => self.next_needing(window, cx),
             Key::SideChat => self.ask_aside(window, cx),
             Key::OpenEditor => self.open_editor(window, cx),
+            Key::SaveFile => self.save_shown(window, cx),
         }
     }
 
