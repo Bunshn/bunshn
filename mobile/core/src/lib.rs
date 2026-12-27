@@ -4743,7 +4743,7 @@ mod tests {
         let missing = |p: Pick| p.missing;
         let harnesses = core.picks(Part::Harness, "".into()).into_iter();
         let harnesses = harnesses.map(missing);
-        assert!(harnesses.eq([false, true, true, true]));
+        assert!(harnesses.eq([false, true, true, true, true]));
         // A list that does not come is no error to show: there is the built-in one.
         let (code, message) = (ErrorCode::Internal, "broken".to_owned());
         answer(id, Err(ProtoError { code, message }));

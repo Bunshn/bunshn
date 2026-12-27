@@ -18,10 +18,16 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_GROK_BIN", "grok")),
         // A local agent per thread, never a shared leader process.
         args: vec!["agent".into(), "--no-leader".into(), "stdio".into()],
+        extra_args: |_| Vec::new(),
         folder_arg: Some("--add-dir"),
         fork: Some("_x.ai/session/fork"),
         env: |_| Vec::new(),
         mode,
+        modes_are_agents: true,
+        steers: false,
+        command_key: "command",
+        // Its `run_terminal_command`: over ACP a call has no name, only its kind.
+        command_tool: Some("execute"),
         after_open,
     }
 }
