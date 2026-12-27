@@ -1,7 +1,8 @@
 //! Overview: what every thread did over a period, through three lenses over the same data
 //! (`Request::Overview`): Timeline (each thread a line over time, with its spawns, forks and
 //! reports), Breakdown (where cost, tokens or time went, by project and thread) and Workload
-//! (agents working at once, and time blocked on you). The selected thread is inspected on the
+//! (agents working at once, and time blocked on you). The fourth, Limits, is in `limitlens.rs`.
+//! The selected thread is inspected on the
 //! right; the sidebar selection and the Overview's are the same.
 //!
 //! The lanes are built once per change of data or threads (`Model`, cached). The Timeline's
@@ -35,7 +36,7 @@ const SLIM: f32 = 22.;
 const BAND: f32 = 28.;
 /// Width of the thread names left of the lanes.
 const LABELS: f32 = 230.;
-const INSPECTOR: f32 = 320.;
+pub(crate) const INSPECTOR: f32 = 320.;
 /// Beads closer than this merge into one.
 const MERGE: f32 = 9.;
 const MIN: i64 = 60_000;
@@ -49,6 +50,7 @@ pub(crate) enum Lens {
     Timeline,
     Breakdown,
     Workload,
+    Limits,
 }
 
 /// How far back the Overview looks.
@@ -71,7 +73,7 @@ impl Span {
         }
     }
 
-    fn since(self, now: i64) -> i64 {
+    pub(crate) fn since(self, now: i64) -> i64 {
         match self {
             Span::Today => {
                 use chrono::TimeZone as _;
@@ -123,6 +125,7 @@ pub(crate) struct OverviewState {
     pub lens: Lens,
     pub span: Span,
     pub measure: Measure,
+    pub limits: crate::limitlens::LimitLens,
     /// Per environment, from `Request::Overview`.
     pub data: HashMap<crate::env::EnvId, Vec<ThreadActivity>>,
     /// Bumped whenever `data` changes, to rebuild the model.
@@ -160,7 +163,7 @@ fn tone(pal: &Palette, p: Provider) -> Hsla {
     rgb(hex).into()
 }
 
-const PROVIDERS: [Provider; 4] = [
+pub(crate) const PROVIDERS: [Provider; 4] = [
     Provider::ClaudeCode,
     Provider::Codex,
     Provider::OpenCode,
@@ -199,7 +202,7 @@ fn sums(a: &ThreadActivity, now: i64) -> Sums {
     s
 }
 
-fn money(v: f64) -> String {
+pub(crate) fn money(v: f64) -> String {
     if v >= 100. {
         format!("${v:.0}")
     } else {
@@ -427,6 +430,7 @@ impl BunshnApp {
     pub(crate) fn open_overview(&mut self, cx: &mut Context<Self>) {
         self.view = crate::View::Overview;
         self.overview_fetch(cx);
+        self.limits_look(cx);
         cx.notify();
     }
 
@@ -570,7 +574,9 @@ impl BunshnApp {
         let frac = move |t: i64| ((t - t0) as f32 / (t1 - t0) as f32).clamp(0., 1.);
 
         let header = self.overview_header(&pal, cx);
-        let body: AnyElement = if model.first.is_none() {
+        let body: AnyElement = if self.limit_lens_open() {
+            self.limit_lens(&pal, cx)
+        } else if model.first.is_none() {
             div()
                 .flex()
                 .flex_1()
@@ -591,7 +597,7 @@ impl BunshnApp {
             let lens = match self.overview.lens {
                 Lens::Timeline => self.timeline_lens(&pal, &model, (t0, t1), fit, now, cx),
                 Lens::Breakdown => self.breakdown_lens(&pal, &model, now, cx),
-                Lens::Workload => workload_lens(&pal, &acts, frac, t0, t1, now),
+                Lens::Workload | Lens::Limits => workload_lens(&pal, &acts, frac, t0, t1, now),
             };
             let notes = self.overview_notes(&pal, &model, now, cx);
             div()
@@ -652,16 +658,23 @@ impl BunshnApp {
                     .label("Workload")
                     .selected(lens == Lens::Workload),
             )
+            .child(
+                Button::new("ov-limits")
+                    .label("Limits")
+                    .selected(lens == Lens::Limits),
+            )
             .on_click({
                 let app = app.clone();
                 move |ix, _, cx| {
                     let l = match ix.first() {
                         Some(1) => Lens::Breakdown,
                         Some(2) => Lens::Workload,
+                        Some(3) => Lens::Limits,
                         _ => Lens::Timeline,
                     };
                     app.update(cx, |a, cx| {
                         a.overview.lens = l;
+                        a.limits_look(cx);
                         cx.notify();
                     });
                 }
@@ -715,6 +728,36 @@ impl BunshnApp {
                     cx.notify();
                 });
             });
+        let period = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .when(self.overview.window.is_some(), |d| {
+                d.child(
+                    Button::new("ov-fit")
+                        .icon(icon("maximize-2"))
+                        .label("Fit")
+                        .small()
+                        .ghost()
+                        .tooltip("Show the whole period (double-click the strip)")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.overview.window = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(spans)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(crate::theme::text::XS))
+                    .text_color(pal.muted_fg)
+                    .child("Size by")
+                    .child(measures),
+            );
         div()
             .flex()
             .flex_none()
@@ -745,31 +788,8 @@ impl BunshnApp {
             )
             .child(lenses)
             .child(crate::chrome::drag_region(div().flex_1().h_full()))
-            .when(self.overview.window.is_some(), |d| {
-                d.child(
-                    Button::new("ov-fit")
-                        .icon(icon("maximize-2"))
-                        .label("Fit")
-                        .small()
-                        .ghost()
-                        .tooltip("Show the whole period (double-click the strip)")
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.overview.window = None;
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(spans)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child("Size by")
-                    .child(measures),
-            )
+            // The limits have their own times.
+            .when(lens != Lens::Limits, |d| d.child(period))
     }
 
     fn overview_tiles(&self, pal: &Palette, acts: &[(Provider, &ThreadActivity)], now: i64) -> Div {

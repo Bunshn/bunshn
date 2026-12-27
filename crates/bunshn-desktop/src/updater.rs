@@ -1,6 +1,7 @@
 //! Updates in the window: when to look for one, what Settings > General says about it, and
 //! "Restart to update". What an update does to the files is in `update.rs`.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bunshn_protocol::ThreadStatus;
@@ -75,6 +76,14 @@ pub(crate) enum Restart {
     Ask,
 }
 
+/// Also in `<data>/desktop.log`, as the window is soon closed (scripts/update-test.ps1 reads it).
+fn failed(data: &Path, e: &anyhow::Error) -> State {
+    let why = format!("{e:#}");
+    let line = format!("could not update: {why}\n");
+    let _ = crate::append_log(&data.join("desktop.log"), &line, 1 << 20);
+    State::Failed(why)
+}
+
 impl BunshnApp {
     /// Look now and every few hours, while the setting is on.
     pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
@@ -118,6 +127,7 @@ impl BunshnApp {
         }
         let before = std::mem::replace(&mut self.updates.state, State::Looking);
         cx.notify();
+        let data = self.data_dir.clone();
         self.updates.task = Some(cx.spawn(async move |this, cx| {
             let set = |state: State, cx: &mut AsyncApp| {
                 this.update(cx, |app, cx| {
@@ -140,12 +150,13 @@ impl BunshnApp {
                     match got.await {
                         Ok(Got::Ready) => State::Ready(v),
                         Ok(Got::Tell) => State::Tell(v),
-                        Err(e) => State::Failed(format!("{e:#}")),
+                        Err(e) => failed(&data, &e),
                     }
                 }
-                Err(e) => here
-                    .ready()
-                    .map_or_else(|| State::Failed(format!("{e:#}")), State::Ready),
+                Err(e) => {
+                    let state = failed(&data, &e);
+                    here.ready().map_or(state, State::Ready)
+                }
             };
             if matches!(state, State::Ready(_)) {
                 here.claim();
@@ -332,4 +343,18 @@ pub(crate) fn restart(window: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     crate::tray::remove();
     cx.quit();
+}
+
+#[cfg(test)]
+mod tests {
+    #[core::prelude::v1::test]
+    fn why_an_update_failed_is_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("bunshn-updater-{}", std::process::id()));
+        let e = anyhow::anyhow!("error 403").context("no answer");
+        let state = super::failed(&dir, &e);
+        let log = std::fs::read_to_string(dir.join("desktop.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state, super::State::Failed("no answer: error 403".into()));
+        assert_eq!(log.unwrap(), "could not update: no answer: error 403\n");
+    }
 }
