@@ -52,6 +52,7 @@ class App : Application(), Listener {
     lateinit var core: Core
     lateinit var prefs: Prefs
     lateinit var update: AppUpdate
+    lateinit var live: Live
 
     /** Replies being read aloud. */
     var speaking = 0
@@ -237,11 +238,16 @@ class App : Application(), Listener {
         notes.createNotificationChannel(
             NotificationChannel(LINK, "Connection", NotificationManager.IMPORTANCE_MIN)
         )
+        // Android makes no Live Update of what is on the one above.
+        notes.createNotificationChannel(
+            NotificationChannel(WORK, "Live progress", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
+        )
         prefs = Prefs(this)
         // The pairing opens the user's computer: Android must not copy it to their next phone.
         val old = File(filesDir, "pairing.json")
         if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
         core = Core(noBackupFilesDir.path, this)
+        live = Live(this)
         onConfigurationChanged(resources.configuration)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
@@ -277,6 +283,11 @@ class App : Application(), Listener {
         version.value += 1
         // An install may have waited for what has just ended. Called from the core's threads.
         if (!visible) Handler(Looper.getMainLooper()).post { if (::update.isInitialized) update.later() }
+    }
+
+    override fun glance() {
+        // The core may already say so while it is made.
+        Handler(Looper.getMainLooper()).post { live.changed() }
     }
 
     @Synchronized
@@ -495,6 +506,7 @@ class App : Application(), Listener {
     companion object {
         const val ATTENTION = "attention"
         const val LINK = "link"
+        const val WORK = "work"
         const val THREAD = "thread"
         const val COMPUTER = "computer"
         const val ASK = "ask"

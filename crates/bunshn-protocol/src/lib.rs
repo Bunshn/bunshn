@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -2076,6 +2076,14 @@ pub enum Request {
         base: Option<String>,
         text: String,
     },
+    /// How the limit `LimitWindow::short` of this harness's account filled up until the reset at
+    /// `resets_at`, from the readings of the last eight days. The harness is not asked. Responds
+    /// `LimitHistory` (appended, v30).
+    LimitHistory {
+        provider: Provider,
+        name: String,
+        resets_at: Option<i64>,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2431,6 +2439,7 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
+            | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
@@ -2606,6 +2615,8 @@ pub enum Response {
     SharedActions(SharedActions),
     /// Appended, v29.
     Written(Written),
+    /// Oldest first (appended, v30).
+    LimitHistory(Vec<LimitReading>),
 }
 
 /// What one file of a project offers as actions.
@@ -3057,6 +3068,18 @@ pub struct AccountLimits {
     pub read_at: i64,
     /// The server's clock when it sent this, for a client whose clock differs.
     pub now: i64,
+    /// A hash of the account, the same on every machine that is signed in to it, to show it once;
+    /// `None` when the harness does not say which it is (appended, v30).
+    pub account: Option<String>,
+}
+
+/// What was used of a limit at one time (`Response::LimitHistory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitReading {
+    /// Unix ms of the server's clock.
+    pub at: i64,
+    /// As `LimitWindow::used`.
+    pub used: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
