@@ -8,8 +8,8 @@ use std::time::Instant;
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
-    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
+    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo,
+    Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
 };
 
 use crate::Link;
@@ -48,6 +48,7 @@ pub struct State {
     pub threads: Vec<Thread>,
     /// The messages that wait for the end of their thread's turn, oldest first.
     pub queued: Vec<QueuedPrompt>,
+    pub automations: Vec<Automation>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     /// Where what is dictated on the home screen goes, while its sheet is up.
@@ -184,6 +185,7 @@ impl State {
         self.projects = s.projects;
         self.threads = s.threads;
         self.queued = s.queued;
+        self.automations = s.automations;
         if let Some(to) = &self.open
             && self.project_of(to).is_none()
         {
@@ -260,8 +262,11 @@ impl State {
                     None => self.projects.push(p),
                 }
             }
+            Event::AutomationSaved(a) => self.automation_saved(a),
+            Event::AutomationDeleted { id } => self.automations.retain(|a| a.id != id),
             Event::ProjectRemoved { project_id } => {
                 self.projects.retain(|p| p.id != project_id);
+                self.automations.retain(|a| a.project_id != project_id);
                 self.forget(|to| *to == MessageTo::New(project_id.clone()));
             }
             Event::ThreadCreated(t) | Event::ThreadUpdated(t) => {

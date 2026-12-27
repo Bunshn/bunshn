@@ -67,7 +67,7 @@ import uniffi.bunshn_mobile_core.Status
 
 /** Every thread in one list, as in the desktop's sidebar. */
 @Composable
-fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onSettings: () -> Unit) {
+fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onAutomations: () -> Unit, onSettings: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val grouped = app.prefs.group == "projects"
     // Ages go up without news from the computer.
@@ -86,6 +86,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onSe
     val scope = rememberCoroutineScope()
     val canStart = remember(version) { app.core.canStart() }
     val error = remember(version) { app.core.error() }
+    val automations = remember(version) { app.core.hasAutomations() }
     var held by remember { mutableStateOf<ListItem.Thread?>(null) }
     var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
     // With what goes with it.
@@ -194,6 +195,13 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSearch: () -> Unit, onSe
                             app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
                         )
                     }
+                }
+            }
+            if (automations) item {
+                Line(0, onAutomations) {
+                    Icon(painterResource(R.drawable.clock), null, Modifier.size(18.dp), tint = muted)
+                    Text("Automations", Modifier.weight(1f), muted)
+                    Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
                 }
             }
         }

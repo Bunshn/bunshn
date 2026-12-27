@@ -12,8 +12,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage, Thread,
-    ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
+    Automation, Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage,
+    Thread, ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +24,7 @@ use crate::places::kept_output;
 use crate::{Core, Inner, Link, Listener, PAGE, Pending, attach, draw_new_diagrams, lock, now_ms};
 
 /// Goes up when these files change their shape. A new protocol may change it too.
-const FORMAT: (u32, u32) = (1, PROTOCOL_VERSION);
+const FORMAT: (u32, u32) = (2, PROTOCOL_VERSION);
 const LIST: &str = "list.json";
 /// Its presence says that no chats are to be kept.
 const OFF: &str = "no-chats";
@@ -135,6 +135,7 @@ struct List {
     projects: Vec<Project>,
     threads: Vec<Thread>,
     queued: Vec<QueuedPrompt>,
+    automations: Vec<Automation>,
     /// The texts in the message boxes that the computer has too.
     unsent: Vec<Unsent>,
     chats: HashMap<ThreadId, Entry>,
@@ -531,6 +532,7 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     let state = &mut me.state;
     (state.projects, state.threads) = (list.projects, list.threads);
     state.queued = list.queued;
+    state.automations = list.automations;
     for u in list.unsent {
         state.unsent_changed(u, true);
     }
@@ -618,6 +620,7 @@ impl Inner {
             projects: self.state.projects.clone(),
             threads,
             queued: self.state.queued.clone(),
+            automations: self.state.automations.clone(),
             unsent: texts.filter(theirs).collect(),
             chats: kept.chats.clone(),
             pads: kept.pads.clone(),
@@ -902,6 +905,7 @@ impl Inner {
                 projects: self.state.projects.clone(),
                 threads: self.state.threads.clone(),
                 queued: self.state.queued.clone(),
+                automations: self.state.automations.clone(),
                 ..Default::default()
             };
             self.state.take(same);

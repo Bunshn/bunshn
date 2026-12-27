@@ -482,6 +482,7 @@ impl State {
     /// stays before what works, and that before what is over.
     fn trim(&mut self) {
         self.queued.clear();
+        self.automations = Vec::new();
         self.threads.retain(|t| {
             let ids = [
                 Some(&t.id.0),

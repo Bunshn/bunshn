@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import java.io.File
+import java.util.TimeZone
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -296,6 +297,8 @@ class App : Application(), Listener {
         // An install may have waited for what has just ended. Called from the core's threads.
         if (!visible) Handler(Looper.getMainLooper()).post { if (::update.isInitialized) update.later() }
     }
+
+    override fun offset(at: Long) = TimeZone.getDefault().getOffset(at) / 60_000
 
     override fun glance() {
         // The core may already say so while it is made.

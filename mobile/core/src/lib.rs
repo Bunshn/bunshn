@@ -6,6 +6,7 @@ uniffi::setup_scaffolding!();
 
 mod around;
 mod attach;
+mod automations;
 mod chat;
 mod code;
 mod computers;
@@ -87,6 +88,9 @@ pub trait Listener: Send + Sync {
     fn waiting(&self, computer: String);
     /// `Core::glance` has changed.
     fn glance(&self);
+    /// By how many minutes the phone's clock is ahead of UTC at `at`, Unix milliseconds. Asked
+    /// while the core is locked.
+    fn offset(&self, at: i64) -> i32;
 }
 
 /// A computer the phone is paired with.
@@ -2621,6 +2625,7 @@ mod tests {
     };
     use std::time::Instant;
 
+    mod automations;
     mod git;
     mod kept;
     mod pads;
@@ -2682,6 +2687,9 @@ mod tests {
         }
         fn glance(&self) {
             *self.5.lock().unwrap() += 1;
+        }
+        fn offset(&self, _: i64) -> i32 {
+            120
         }
     }
 
