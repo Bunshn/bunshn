@@ -18472,6 +18472,27 @@ async fn bunshns_loop_waits_for_a_usage_limit() {
     server.shutdown().await;
 }
 
+/// Grok's account takes its time to say that a limit failed the goal's turn. The user paused the
+/// goal meanwhile: after the reset the thread goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_paused_before_its_limit_is_known_stays_paused() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::Grok).await;
+    let hold = dir.join("hold-billing");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.join("limited"), "").unwrap();
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Failed);
+    let thread_id = rig.thread.clone();
+    rig.events.clear();
+    rig.prompt("/goal pause").await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(next_stop(&mut rig, &thread_id).await.is_some());
+    let g = goal_of(&rig, &thread_id).await.unwrap();
+    assert_eq!(g.status, GoalStatus::Paused);
+    server.shutdown().await;
+}
+
 async fn codex_goals(data: &Path, dir: &Path) -> (Server, Rig) {
     let (server, mut rig) = goal_rig(data, dir).await;
     let provider = Request::SetThreadProvider {

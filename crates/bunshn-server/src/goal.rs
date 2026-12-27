@@ -622,6 +622,17 @@ impl Store {
         self.mutate(|tx, _| stays(tx, thread)).unwrap_or(false)
     }
 
+    /// The user pauses a goal whose turn failed: a limit found to be why ([`Self::goal_was_limited`])
+    /// does not have it go on any more.
+    fn pause_failed(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let h = find(tx, thread)?.filter(|h| h.goal.status == GoalStatus::Failed);
+            let Some(mut h) = h else { return Ok(()) };
+            (h.goal.status, h.again) = (GoalStatus::Paused, false);
+            put(tx, events, &h)
+        })
+    }
+
     /// What failed `turn` was a usage limit after all. Only where that turn worked on the goal:
     /// one that failed before does not wait for a limit of the user's own turn.
     pub(crate) fn goal_was_limited(&mut self, thread: &ThreadId, turn: &TurnId) {
@@ -973,7 +984,10 @@ impl Core {
                 lock(&self.store).goal_ends(thread, GoalStatus::Paused);
                 self.stop_turn(thread).await?;
             }
-            Some(s) if s.open() => self.cancel_resume(thread),
+            Some(s) if s.open() => {
+                lock(&self.store).pause_failed(thread)?;
+                self.cancel_resume(thread);
+            }
             _ => return Err(bad("this thread has no goal")),
         }
         Ok(Response::Ok)
