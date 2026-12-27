@@ -19,7 +19,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -739,7 +739,7 @@ pub struct Snapshot {
     /// The worktrees that are being made ready, or were for their thread's last turn (appended,
     /// v27).
     pub setups: Vec<SetupState>,
-    /// Every merge with conflicts that is found or under way (appended, v30).
+    /// Every merge with conflicts that is found or under way (appended, v31).
     pub merges: Vec<OpenMerge>,
 }
 
@@ -2078,7 +2078,15 @@ pub enum Request {
         base: Option<String>,
         text: String,
     },
-    // Solving conflicts (appended together, v30). For a person's press only: agents have no tool
+    /// How the limit `LimitWindow::short` of this harness's account filled up until the reset at
+    /// `resets_at`, from the readings of the last eight days. The harness is not asked. Responds
+    /// `LimitHistory` (appended, v30).
+    LimitHistory {
+        provider: Provider,
+        name: String,
+        resets_at: Option<i64>,
+    },
+    // Solving conflicts (appended together, v31). For a person's press only: agents have no tool
     // for any of them.
     /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
     /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
@@ -2589,6 +2597,7 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
+            | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
@@ -2764,7 +2773,9 @@ pub enum Response {
     SharedActions(SharedActions),
     /// Appended, v29.
     Written(Written),
-    /// Appended, v30.
+    /// Oldest first (appended, v30).
+    LimitHistory(Vec<LimitReading>),
+    /// Appended, v31.
     Conflicted(ConflictFile),
 }
 
@@ -3111,7 +3122,7 @@ pub enum Event {
     SharedActionsChanged {
         project_id: ProjectId,
     },
-    /// All merges with conflicts of a project now (appended, v30).
+    /// All merges with conflicts of a project now (appended, v31).
     MergesChanged {
         project_id: ProjectId,
         merges: Vec<OpenMerge>,
@@ -3222,6 +3233,18 @@ pub struct AccountLimits {
     pub read_at: i64,
     /// The server's clock when it sent this, for a client whose clock differs.
     pub now: i64,
+    /// A hash of the account, the same on every machine that is signed in to it, to show it once;
+    /// `None` when the harness does not say which it is (appended, v30).
+    pub account: Option<String>,
+}
+
+/// What was used of a limit at one time (`Response::LimitHistory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitReading {
+    /// Unix ms of the server's clock.
+    pub at: i64,
+    /// As `LimitWindow::used`.
+    pub used: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
