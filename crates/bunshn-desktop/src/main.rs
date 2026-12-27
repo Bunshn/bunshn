@@ -37,6 +37,8 @@ mod git;
 mod goal;
 mod html;
 mod image_gallery;
+mod image_view;
+mod image_zoom;
 mod keymap;
 mod keys;
 mod layout;
