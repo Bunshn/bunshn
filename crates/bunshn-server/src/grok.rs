@@ -26,7 +26,8 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         modes_are_agents: true,
         steers: false,
         command_key: "command",
-        command_tool: None,
+        // Its `run_terminal_command`: over ACP a call has no name, only its kind.
+        command_tool: Some("execute"),
         after_open,
     }
 }

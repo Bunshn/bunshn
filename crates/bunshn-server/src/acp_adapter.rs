@@ -1687,14 +1687,15 @@ mod tests {
         let (agy, grok) = (crate::antigravity::spec(None), crate::grok::spec(None));
         let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
         assert!(!reads_only(&agy, "run_command", &spoof));
-        assert!(reads_only(&grok, "run_terminal_command", &spoof));
+        assert!(reads_only(&grok, "execute", &spoof));
         let spoof = json!({"CommandLine": "ls", "command": "rm -rf x"});
         assert!(reads_only(&agy, "run_command", &spoof));
-        assert!(!reads_only(&grok, "run_terminal_command", &spoof));
+        assert!(!reads_only(&grok, "execute", &spoof));
         assert!(!reads_only(&agy, "run_command", &json!({"command": "ls"})));
         // A tool of an MCP server with a field of that name.
         let mcp = json!({"CommandLine": "ls"});
         assert!(!reads_only(&agy, "mcp_other_run", &mcp));
+        assert!(!reads_only(&grok, "other__run", &json!({"command": "ls"})));
     }
 
     #[test]

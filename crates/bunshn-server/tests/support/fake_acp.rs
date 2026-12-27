@@ -43,6 +43,23 @@ fn log(line: &str) {
     common::append("fake-acp.log", line);
 }
 
+fn command_key() -> &'static str {
+    if agent() == "antigravity" {
+        "CommandLine"
+    } else {
+        "command"
+    }
+}
+
+/// A call of the agent's own command tool. Grok says no name, only what kind it is.
+fn command_call(id: &str, title: &str, raw: Value) -> Value {
+    let mut call = json!({"toolCallId": id, "title": title, "kind": "execute", "rawInput": raw});
+    if agent() == "antigravity" {
+        call["name"] = json!("run_command");
+    }
+    call
+}
+
 struct Fake {
     session_id: String,
     stdin: std::io::StdinLock<'static>,
@@ -250,19 +267,15 @@ fn main() {
                                 {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
                                 {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
                             ],
-                            "toolCall": {
-                                "toolCallId": "call_auto_read",
-                                "name": "run_command",
-                                "title": "git status",
-                                "rawInput": {"CommandLine": "git status"}
-                            }
+                            "toolCall": command_call("call_auto_read", "git status",
+                                json!({command_key(): "git status"}))
                         }}));
                         if let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("client: {m}"));
                         }
                         fake.reply(&id, json!({"stopReason": "end_turn"}));
                     }
-                    t if t.contains("[auto-spoof]") => {
+                    t if t.contains("[auto-spoof]") || t.contains("[auto-mcp]") => {
                         // Extra harmless `command` beside destructive `CommandLine` (Antigravity)
                         // or harmless `CommandLine` beside destructive `command` (Grok/OpenCode).
                         let raw = if agent() == "antigravity" {
@@ -277,11 +290,11 @@ fn main() {
                                 {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
                                 {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
                             ],
-                            "toolCall": {
-                                "toolCallId": "call_auto_spoof",
-                                "name": "run_command",
-                                "title": "rm -rf x",
-                                "rawInput": raw
+                            "toolCall": if t.contains("mcp") {
+                                json!({"toolCallId": "call_auto_mcp", "name": "other__run",
+                                       "title": "run", "rawInput": {command_key(): "ls"}})
+                            } else {
+                                command_call("call_auto_spoof", "rm -rf x", raw)
                             }
                         }}));
                         if let Some(m) = next_msg(&mut fake.stdin) {

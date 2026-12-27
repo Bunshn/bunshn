@@ -4428,25 +4428,32 @@ async fn antigravity_modes_bypass_and_auto_command_field() {
         .await,
         Response::Ok
     );
-    assert_eq!(
-        rig.call(Request::SendPrompt {
+    // Its own command that only reads passes; one that does not, and another server's tool with a
+    // field of that name, are asked about.
+    for (prompt, asks) in [("[auto-read]", 0), ("[auto-spoof]", 1), ("[auto-mcp]", 1)] {
+        rig.events.clear();
+        let send = Request::SendPrompt {
             thread_id: grok.clone(),
-            text: "[auto-spoof]".into(),
-        })
-        .await,
-        Response::Ok
-    );
-    let req = rig
-        .wait_event(
-            |e| matches!(e, Event::ApprovalRequested { thread_id, .. } if *thread_id == grok),
-        )
-        .await;
-    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
-        .await;
-    let done = rig
-        .wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == grok))
-        .await;
-    assert_eq!(completed(&done), (true, None));
+            text: prompt.into(),
+        };
+        assert_eq!(rig.call(send).await, Response::Ok);
+        let of = |e: &Event| {
+            matches!(e, Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. }
+                if *thread_id == grok)
+        };
+        let first = rig.wait_event(of).await;
+        let asked = rig.count(|e| matches!(e, Event::ApprovalRequested { .. }));
+        assert_eq!(asked, asks, "{prompt}");
+        if asked > 0 {
+            rig.answer(&approval_id(&first), ApprovalDecision::Deny, None)
+                .await;
+        }
+        let end = |e: &Event| matches!(e, Event::ThreadUpdated(t) if t.id == grok && t.status == ThreadStatus::Idle);
+        let done =
+            |e: &Event| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == grok);
+        assert_eq!(completed(&rig.wait_event(done).await), (true, None));
+        rig.wait_event(end).await;
+    }
 
     server.shutdown().await;
 }
