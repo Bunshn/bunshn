@@ -588,7 +588,7 @@ impl BunshnApp {
                 .xsmall()
                 .icon(icon("external-link"))
                 .label("Open in browser")
-                .tooltip("With scripts on")
+                .tooltip("Runs its scripts. It may contact hosts it names.")
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.open_in_browser(src.clone(), window, cx);
                 }))

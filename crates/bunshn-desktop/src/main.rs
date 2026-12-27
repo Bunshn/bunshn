@@ -2463,6 +2463,8 @@ fn main() {
     if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(browser::clear_old);
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
