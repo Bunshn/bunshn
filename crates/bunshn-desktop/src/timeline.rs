@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HalfAnswer,
-    HandedOver, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, GOAL_NOTE, HANDOFF,
+    HalfAnswer, HandedOver, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -147,6 +147,8 @@ pub enum Item {
         key: u64,
         /// The user's, for a turn that ran already: it starts none.
         steered: bool,
+        /// Bunshn's, about the thread's goal.
+        goal: bool,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
@@ -171,14 +173,16 @@ impl Item {
             id: None,
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             steered: false,
+            goal: false,
         }
     }
 
     /// [`Self::message`] as the server names it.
     fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
         let mut item = Self::message(role, text, at);
-        if let Self::Msg { steered, .. } = &mut item {
+        if let Self::Msg { steered, goal, .. } = &mut item {
             *steered = message_id == Some(STEERED);
+            *goal = message_id == Some(GOAL_NOTE);
         }
         item
     }
@@ -1498,6 +1502,9 @@ impl BunshnApp {
                         .child(line())
                         .into_any_element()
                 }
+                Some(Item::Msg {
+                    goal: true, text, ..
+                }) => crate::goal::render_note(text, &pal),
                 Some(Item::Msg {
                     role: Role::System,
                     text,

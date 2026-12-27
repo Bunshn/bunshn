@@ -147,12 +147,14 @@ pub fn reported(
     put(tx, events, stop)
 }
 
-/// The thread is no longer stopped, and nothing is planned for it.
+/// The thread is no longer stopped, and nothing is planned for it, nor for a goal that waited
+/// with it: what goes on with both asked for the goal before.
 pub fn clear(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     thread: &ThreadId,
 ) -> Result<(), ProtoError> {
+    crate::goal::pause_limited(tx, events, thread)?;
     let open = find(tx, thread, true)?.is_some();
     tx.execute("DELETE FROM limit_stops WHERE thread_id = ?1", [&thread.0])
         .map_err(internal)?;
@@ -170,16 +172,17 @@ pub fn clear(
     )
 }
 
-/// A turn begins with `text`. One that Bunshn planned counts as a try until it gets somewhere.
+/// A turn begins. One that goes on after a limit as planned (`resumed`) counts as a try until it
+/// gets somewhere.
 pub fn began(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     thread: &ThreadId,
-    text: &str,
+    resumed: bool,
 ) -> Result<(), ProtoError> {
     let stop = find(tx, thread, true)?;
     clear(tx, events, thread)?;
-    let Some(s) = stop.filter(|s| text == GO_ON && s.resume_at.is_some()) else {
+    let Some(s) = stop.filter(|s| resumed && s.resume_at.is_some()) else {
         return Ok(());
     };
     tx.execute(
@@ -276,9 +279,11 @@ impl Store {
         })
     }
 
-    /// Take back the plan of `thread`; it stays stopped. False when there was none.
+    /// Take back the plan of `thread`; it stays stopped, and so does its goal. False when there
+    /// was none.
     pub fn unplan_resume(&mut self, thread: &ThreadId) -> Result<bool, ProtoError> {
         self.mutate(|tx, events| {
+            crate::goal::pause_limited(tx, events, thread)?;
             let Some(mut s) = find(tx, thread, true)?.filter(|s| s.resume_at.is_some()) else {
                 return Ok(false);
             };

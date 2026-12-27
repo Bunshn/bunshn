@@ -1795,7 +1795,7 @@ fn suggest(def: &Def) -> String {
     }
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| ".".into())
 }
 

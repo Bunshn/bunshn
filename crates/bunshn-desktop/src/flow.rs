@@ -436,7 +436,10 @@ impl BunshnApp {
         let unread: Vec<ThreadId> = unread.into_iter().map(|t| t.id.clone()).collect();
         let mut needs: Vec<&Thread> = threads
             .iter()
-            .filter(|t| t.status == ThreadStatus::NeedsYou && !below.contains(&t.id))
+            .filter(|t| {
+                t.status == ThreadStatus::NeedsYou && !below.contains(&t.id)
+                    || !t.archived && self.goal_asks(&t.id)
+            })
             .collect();
         needs.sort_by_key(|t| t.updated_at);
         let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
@@ -483,7 +486,25 @@ impl BunshnApp {
                 },
             );
         }
-        (!chips.is_empty()).then(|| div().flex().flex_wrap().gap(px(4.)).children(chips))
+        if chips.is_empty() {
+            return None;
+        }
+        // All its rounds are one turn, so they wait for its end.
+        let after = self.goal_works(id).then(|| {
+            div()
+                .text_size(px(crate::theme::text::SM))
+                .text_color(crate::theme::palette(cx).muted_fg)
+                .child("After the goal")
+        });
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(after)
+                .children(chips),
+        )
     }
 
     fn render_queue_chip(

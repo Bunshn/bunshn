@@ -310,12 +310,12 @@ impl BunshnApp {
             .h(px(24.))
             .text_size(px(theme::text::MD))
             .child(spinner(&pal, 14.))
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Working for {}", fmt_secs(secs))),
-            );
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(
+                match self.goal_round_now() {
+                    Some(round) => round,
+                    None => format!("Working for {}", fmt_secs(secs)),
+                },
+            ));
         let kids = self.kid_cards();
         let detail = self.settings.chat_detail;
         let step = run.and_then(|range| {
@@ -354,6 +354,26 @@ impl BunshnApp {
             .child(mono(d.target, theme::text::SM).min_w_0().truncate())
             .child(glyph(chevron, theme::glyph::MD, pal.muted_fg));
         div().flex().child(line).into_any_element()
+    }
+
+    /// The step the open thread's agent is at, in words.
+    pub(crate) fn step_now(&self) -> Option<String> {
+        let t = self.running_step()?;
+        let d = self.step_words(t, &self.thread_root());
+        Some(format!("{} {}", d.verb_run, d.target))
+    }
+
+    fn running_step(&self) -> Option<&ToolItem> {
+        self.tl.items.iter().rev().find_map(|i| match i {
+            Item::Tool(t) if t.ok.is_none() => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The step that runs may be changing files.
+    pub(crate) fn writes_now(&self) -> bool {
+        self.running_step()
+            .is_some_and(|t| crate::activity::writes(&t.name))
     }
 
     /// The run of tool calls at `range` of the item list: a line that opens to its steps, or
