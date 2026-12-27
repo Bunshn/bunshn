@@ -297,6 +297,14 @@ fn main() {
                 for part in p["prompt"].as_array().into_iter().flatten().skip(1) {
                     log(&format!("part: {} {}", part["type"], part["mimeType"]));
                 }
+                // An agent below it, in a session of its own.
+                if text.contains("[below]") {
+                    send(
+                        &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "ses_below", "update": {"sessionUpdate": "tool_call",
+                        "toolCallId": "call_below", "title": "web_fetch", "status": "pending"}}}),
+                    );
+                }
                 match text {
                     t if common::goal_in(t).is_some() => fake.round(t, &id),
                     t if t.contains("[crash]") => {

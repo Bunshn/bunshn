@@ -602,6 +602,36 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 numbered("page", "page"),
             )
         }
+        "memory_read" => (
+            "notebook-pen",
+            "Read the notes?",
+            "Read notes",
+            "Reading notes",
+            match s("query") {
+                q if q.is_empty() => numbered("note", "note"),
+                q => q,
+            },
+        ),
+        "memory_write" => {
+            fields.push(("Text".into(), s("text")));
+            (
+                "notebook-pen",
+                "Save a note?",
+                "Wrote note",
+                "Writing note",
+                match s("title") {
+                    t if t.is_empty() => numbered("note", "note"),
+                    t => t,
+                },
+            )
+        }
+        "memory_delete" => (
+            "trash",
+            "Delete a note?",
+            "Deleted note",
+            "Deleting note",
+            numbered("note", "note"),
+        ),
         "run_command" => ("terminal", "Run command?", "Ran", "Running", s("command")),
         "read_command" if number_arg(v, "id").is_none() => (
             "list-tree",

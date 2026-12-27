@@ -12,8 +12,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage, Thread,
-    ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
+    Automation, Event, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response, ScratchPage,
+    Thread, ThreadId, ThreadStatus, Timeline, TurnInfo, Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +24,7 @@ use crate::places::kept_output;
 use crate::{Core, Inner, Link, Listener, PAGE, Pending, attach, draw_new_diagrams, lock, now_ms};
 
 /// Goes up when these files change their shape. A new protocol may change it too.
-const FORMAT: (u32, u32) = (1, PROTOCOL_VERSION);
+const FORMAT: (u32, u32) = (2, PROTOCOL_VERSION);
 const LIST: &str = "list.json";
 /// Its presence says that no chats are to be kept.
 const OFF: &str = "no-chats";
@@ -135,6 +135,7 @@ struct List {
     projects: Vec<Project>,
     threads: Vec<Thread>,
     queued: Vec<QueuedPrompt>,
+    automations: Vec<Automation>,
     /// The texts in the message boxes that the computer has too.
     unsent: Vec<Unsent>,
     chats: HashMap<ThreadId, Entry>,
@@ -161,6 +162,17 @@ impl List {
             _ => {}
         }
     }
+}
+
+/// The projects and threads that are kept of a computer, to find their titles.
+pub fn titles(dir: &Path, computer: &str) -> Option<(Vec<Project>, Vec<Thread>)> {
+    if dir.join(OFF).exists() {
+        return None;
+    }
+    let list = fs::read(home(dir, computer).join(LIST)).ok()?;
+    let list = serde_json::from_slice::<List>(&list).ok()?;
+    let fresh = list.format == FORMAT && now_ms() - list.at <= AGE;
+    fresh.then_some((list.projects, list.threads))
 }
 
 /// Without its file a chat is not kept, which costs no more than loading it again.
@@ -520,6 +532,7 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     let state = &mut me.state;
     (state.projects, state.threads) = (list.projects, list.threads);
     state.queued = list.queued;
+    state.automations = list.automations;
     for u in list.unsent {
         state.unsent_changed(u, true);
     }
@@ -607,6 +620,7 @@ impl Inner {
             projects: self.state.projects.clone(),
             threads,
             queued: self.state.queued.clone(),
+            automations: self.state.automations.clone(),
             unsent: texts.filter(theirs).collect(),
             chats: kept.chats.clone(),
             pads: kept.pads.clone(),
@@ -891,6 +905,7 @@ impl Inner {
                 projects: self.state.projects.clone(),
                 threads: self.state.threads.clone(),
                 queued: self.state.queued.clone(),
+                automations: self.state.automations.clone(),
                 ..Default::default()
             };
             self.state.take(same);
@@ -919,6 +934,8 @@ impl Inner {
     /// and said here stays until the user unpairs.
     fn wipe(&mut self) {
         self.kept.clear(false);
+        self.search.forget(&self.computer);
+        self.day.forget(&self.computer);
         let was = std::mem::take(&mut self.state);
         let now = &mut self.state;
         (now.store, now.off) = (was.store, was.off);
@@ -993,6 +1010,8 @@ pub fn delete(me: &mut Inner, dir: &Path, computer: &str) {
 
 /// Delete what was read from a computer, not what is only here.
 pub fn delete_chats(me: &mut Inner, dir: &Path, computer: &str) {
+    me.search.forget(computer);
+    me.day.forget(computer);
     let chats = home(dir, computer);
     me.kept.disk.run(move || _ = fs::remove_dir_all(chats));
 }

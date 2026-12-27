@@ -693,6 +693,7 @@ fn merged(base: &str, ours: &str, theirs: &str) -> String {
         version,
         by: None,
         mark: 0,
+        web: false,
     };
     let both = scratch::Page::new(page(base, 0)).arrived(ours, page(theirs, 1));
     both.unwrap_or_else(|| ours.to_owned())

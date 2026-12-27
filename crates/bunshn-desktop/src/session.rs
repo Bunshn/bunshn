@@ -63,6 +63,8 @@ impl BunshnApp {
     /// Ask for the open thread's MCP servers. Starts no agent.
     pub(crate) fn tools_sync(&mut self, cx: &mut Context<Self>) {
         self.tools.list.clear();
+        self.prefs.memory.of_thread.clear();
+        self.fetch_thread_notes(cx);
         if let Some(id) = self.selected.clone() {
             self.fetch_tools(id, false, cx);
         }

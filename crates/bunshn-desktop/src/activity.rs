@@ -140,7 +140,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 };
                 out.push(turn(n, *at, ix, text.lines().next().unwrap_or_default()));
             }
-            Item::HandedOver { .. } => {}
+            Item::HandedOver { .. } | Item::Note { .. } => {}
             Item::Msg { at, .. } => {
                 if let Some(t) = out.last_mut() {
                     t.end = t.end.max(*at);

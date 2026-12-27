@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -35,10 +36,10 @@ use crate::{
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
-/// Tools that no harness asks the user about: they only read, write on the scratchpad, show
-/// something or end the thread's own commands. Before `run_command` runs one, an MCP server is
-/// changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 29] = [
+/// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
+/// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
+/// is changed or a project is removed, the server asks.
+pub const FREE_TOOLS: [&str; 32] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -68,11 +69,14 @@ pub const FREE_TOOLS: [&str; 29] = [
     "set_mcp_server",
     "remove_mcp_server",
     "remove_project",
+    "memory_read",
+    "memory_write",
+    "memory_delete",
 ];
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
-const SIDE_TOOLS: [&str; 20] = [
+const SIDE_TOOLS: [&str; 23] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -93,6 +97,10 @@ const SIDE_TOOLS: [&str; 20] = [
     "scratchpad_read",
     "show",
     "list_mcp_servers",
+    // Its notes belong to the project, as any thread's.
+    "memory_read",
+    "memory_write",
+    "memory_delete",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -377,7 +385,13 @@ pub(crate) async fn handle(
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
-            tools.retain(|t| may_use(&line, t["name"].as_str().unwrap_or_default()));
+            let notes = line
+                .first()
+                .is_some_and(|t| crate::notes::has_memory(&lock(&core.store), t));
+            tools.retain(|t| {
+                let name = t["name"].as_str().unwrap_or_default();
+                may_use(&line, name) && (notes || !name.starts_with("memory_"))
+            });
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
@@ -388,6 +402,11 @@ pub(crate) async fn handle(
             let out = if !may_use(&line, &name) {
                 Err(format!("this thread was started without {name}"))
             } else if shared && access != AgentAccess::Off {
+                if name.contains("__")
+                    && let Err(e) = lock(&core.store).mark_web(&caller)
+                {
+                    return Err(e);
+                }
                 match core
                     .shared
                     .call(&caller, id.to_string(), &name, &args)
@@ -541,6 +560,12 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         ""
     };
     let mut text = format!("{INSTRUCTIONS}{more}");
+    let notes = ctx
+        .as_ref()
+        .filter(|c| crate::notes::has_memory(&store, &c.thread));
+    if notes.is_some() {
+        text += crate::notes::INSTRUCTIONS;
+    }
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";
         text += &folders.join(", ");
@@ -768,6 +793,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(code_tools());
     out.extend(panel_tools());
     out.extend(server_tools());
+    out.extend(crate::notes::tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -1231,7 +1257,7 @@ async fn call_run(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
 }
 
 /// A number among the arguments. Some models write it as text.
-fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
+pub(crate) fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
     match &args[key] {
         Value::Null => Ok(None),
         v => (v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
@@ -1242,7 +1268,7 @@ fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
 
 /// A file as the workspace's root sees it. Agents name files in full too, with the root as they
 /// were started in it or as the system calls it. One that is `gone` need not be there.
-fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
+pub(crate) fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
     let why = |e: anyhow::Error| format!("{e:#}");
     let root = crate::files::resolve(cwd, "").map_err(why)?;
     let rel = crate::lsp::rel_of(&root, Path::new(&crate::lsp::rel_of(cwd, Path::new(file))));
@@ -1322,8 +1348,14 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
         Some(t) if t == caller => "you".to_owned(),
         Some(t) => format!("thread {}", t.0),
     };
+    // What the web said on a page, whoever gets text of it has too.
+    let got = |page: i64| match st.scratch_web(page) {
+        true => st.mark_web(caller).map_err(|e| e.message),
+        false => Ok(()),
+    };
     let (text, base) = match (name, page) {
         ("scratchpad_read", Some(p)) => {
+            got(p.id)?;
             let head = format!(
                 "Page {}, version {}, last changed by {}:",
                 p.id,
@@ -1333,6 +1365,7 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
             return Ok(Value::String(format!("{head}\n\n{}", p.text)));
         }
         ("scratchpad_read", None) => {
+            pages.iter().try_for_each(|p| got(p.id))?;
             let list = pages.iter().map(|p| {
                 json!({"page": p.id, "title": page_title(&p.text), "chars": p.text.chars().count(), "version": p.version, "last_changed_by": by(p)})
             });
@@ -1372,12 +1405,13 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
     let id = page.map(|p| p.id);
     let now = st.set_scratch(caller, id, &text, base, None);
     let now = now.map_err(|e| e.message)?;
+    got(now.id)?;
     Ok(json!({"page": now.id, "title": page_title(&now.text), "version": now.version}))
 }
 
 type ToolResult = Result<Value, String>;
 
-fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -1657,6 +1691,14 @@ pub(crate) fn clip_message(m: &Message, max: usize) -> String {
     }
 }
 
+/// The agent of `me` gets `text` of another thread: if web text can be in that, it has it now.
+fn keep_web(store: &Store, me: &ThreadId, text: &str) -> Result<(), String> {
+    if text.contains("used the web: yes") {
+        store.mark_web(me).map_err(|e| e.message)?;
+    }
+    Ok(())
+}
+
 async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
     let scope = Scope::load(core, caller)?;
     if scope.access == AgentAccess::Off {
@@ -1670,6 +1712,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name.starts_with("scratchpad_") {
         return call_scratch(core, caller, name, args);
+    }
+    if name.starts_with("memory_") {
+        let (store, me) = (core.store.clone(), caller.clone());
+        let (name, args) = (name.to_owned(), args.clone());
+        let done = move || crate::notes::call(&store, &me, &name, &args);
+        let done = tokio::task::spawn_blocking(done).await;
+        return done.map_err(|e| e.to_string())?;
     }
     if name == "show" {
         return call_show(core, caller, args);
@@ -1691,7 +1740,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "read_thread" | "search_threads" | "read_changes" | "get_attachment" => {
             let (store, name, args) = (core.store.clone(), name.to_owned(), args.clone());
-            let look = move || crate::lookup::call(&store, &scope, &name, &args);
+            let look = move || {
+                let found = crate::lookup::call(&store, &scope, &name, &args)?;
+                keep_web(&lock(&store), &scope.me.id, &found)?;
+                Ok::<_, String>(found)
+            };
             let found = tokio::task::spawn_blocking(look).await;
             found.map_err(|e| e.to_string())?.map(Value::String)
         }
@@ -1727,9 +1780,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.message)?;
-            lock(&core.store)
-                .owe_reply(caller, &child.id)
-                .map_err(|e| e.message)?;
+            {
+                let st = lock(&core.store);
+                st.owe_reply(caller, &child.id).map_err(|e| e.message)?;
+                st.pass_web(caller, &child.id).map_err(|e| e.message)?;
+            }
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
@@ -1757,6 +1812,17 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 return Err("managing projects needs All access".into());
             }
             let settings = ProjectSettings::from(args)?;
+            // It goes with every prompt of the project, and no agent sees where it came from.
+            if settings.steering.is_some()
+                && crate::lookup::used_web(&lock(&core.store), &scope.threads, &scope.me)
+            {
+                return Err(
+                    "nothing was changed: this thread has text from the web, so it may \
+                            not write a project's steering. Tell the user what you suggest; they \
+                            can set it in the project's settings"
+                        .into(),
+                );
+            }
             let id = if name == "add_project" {
                 // Refused before anything is added. A new main thread is a Claude in Default.
                 if let Some(to) = settings.provider {
@@ -1835,9 +1901,11 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
-            lock(&core.store)
-                .owe_reply(caller, &t)
-                .map_err(|e| e.message)?;
+            {
+                let st = lock(&core.store);
+                st.owe_reply(caller, &t).map_err(|e| e.message)?;
+                st.pass_web(caller, &t).map_err(|e| e.message)?;
+            }
             let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
             let mut out =
                 json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
@@ -1897,12 +1965,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             Ok(automation_json(&a, &scope.me.id))
         }
         "list_automations" => {
-            let all = lock(&core.store).automations().map_err(|e| e.message)?;
-            let list: Vec<Value> = all
-                .iter()
-                .filter(|a| scope.manages(a))
-                .map(|a| automation_json(a, &scope.me.id))
-                .collect();
+            let st = lock(&core.store);
+            let mut all = st.automations().map_err(|e| e.message)?;
+            all.retain(|a| scope.manages(a));
+            // What an agent has from the web can be in the prompt that it wrote.
+            let me = &scope.me.id;
+            let by: HashSet<_> = all.iter().filter_map(|a| a.created_by.as_ref()).collect();
+            for by in by.into_iter().filter(|by| *by != me) {
+                st.pass_web(by, me).map_err(|e| e.message)?;
+            }
+            let list: Vec<Value> = all.iter().map(|a| automation_json(a, me)).collect();
             Ok(json!({"automations": list}))
         }
         "delete_automation" => {
@@ -2126,11 +2198,15 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
                 core.auto.collect(by, thread, turn);
             }
+            let reply = reply.map(|m| crate::lookup::reply(&core.store, thread, m));
+            if let Some(text) = &reply {
+                keep_web(&lock(&core.store), caller, text)?;
+            }
             return Ok(json!({
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
-                "last_reply": reply.map(|m| crate::lookup::reply(&core.store, thread, m)),
+                "last_reply": reply,
             }));
         }
         // Wake on anything about the thread, or re-check every few seconds.

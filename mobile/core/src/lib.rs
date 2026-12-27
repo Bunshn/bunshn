@@ -4,7 +4,10 @@
 
 uniffi::setup_scaffolding!();
 
+mod around;
+mod ask;
 mod attach;
+mod automations;
 mod chat;
 mod code;
 mod computers;
@@ -15,6 +18,7 @@ mod kept;
 mod list;
 mod live;
 mod log;
+mod memory;
 mod model;
 mod net;
 mod pads;
@@ -23,8 +27,10 @@ mod quick;
 mod review;
 mod runs;
 mod scan;
+mod search;
 mod setup;
 mod strip;
+mod today;
 mod unsent;
 mod update;
 mod usage;
@@ -85,6 +91,9 @@ pub trait Listener: Send + Sync {
     fn waiting(&self, computer: String);
     /// `Core::glance` has changed.
     fn glance(&self);
+    /// By how many minutes the phone's clock is ahead of UTC at `at`, Unix milliseconds. Asked
+    /// while the core is locked.
+    fn offset(&self, at: i64) -> i32;
 }
 
 /// A computer the phone is paired with.
@@ -327,6 +336,11 @@ enum Pending {
     Unqueued(Unsent),
     /// What there is to choose from. If it fails, there is less.
     Offer(Learn),
+    /// The messages around one of a thread, and those behind one.
+    Around(ThreadId, i64),
+    Later(ThreadId, i64),
+    /// The messages of a thread that have this text.
+    Found(ThreadId, String),
     /// The commands of a thread, and what one of them (0: the desktop's terminal) has written.
     Runs(ThreadId),
     Output(ThreadId, u64),
@@ -395,7 +409,11 @@ struct Inner {
     look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<smol::channel::Sender<()>>,
+    /// The same for what is only asked, such as a search: nothing is lost with it.
+    asks_wait: Vec<smol::channel::Sender<()>>,
     kept: kept::Kept,
+    search: search::Search,
+    day: today::Day,
 }
 
 impl Inner {
@@ -414,6 +432,7 @@ impl Inner {
         self.error.clear();
         self.hold = None;
         self.until_online.clear();
+        self.asks_wait.clear();
         self.update = None;
         self.ask_again = None;
     }
@@ -1182,6 +1201,7 @@ fn on_net(
                 me.state.conn = Link::Online;
                 me.followed = None;
                 me.until_online.clear();
+                me.asks_wait.clear();
                 me.state.ask_again();
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
@@ -1340,11 +1360,10 @@ fn on_net(
                             more,
                             users_before,
                         }),
-                    ) => me.state.on_log(&thread, |log, at| {
-                        if log.earlier == Some(before) {
-                            log.prepend(&timeline, more, users_before, at);
-                        }
-                    }),
+                    ) => me.came_earlier(thread, before, timeline, more, users_before),
+                    (Pending::Around(thread, at), reply) => me.came_around(thread, at, reply),
+                    (Pending::Later(thread, at), reply) => me.came_later(thread, at, reply),
+                    (Pending::Found(thread, text), reply) => me.came_found(thread, text, reply),
                     (Pending::Upload(id, original), Ok(Response::Uploaded(at))) => {
                         me.state.uploaded(id, original, at);
                         me.save();
@@ -1371,6 +1390,7 @@ fn on_net(
                     }
                     (Pending::Page(top, id), reply) => me.page_saved(top, id, reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
+                        me.state.part_turns(&thread, &turns);
                         me.state.on_log(&thread, |log, _| log.turns(&turns));
                     }
                     (Pending::Asks(id), Ok(Response::TimelinePage { timeline, .. })) => {
@@ -1426,6 +1446,7 @@ fn on_net(
         me.settle();
         upload(inner, me);
         me.read();
+        me.seek();
         me.see_places();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
@@ -1557,7 +1578,7 @@ fn look(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, me: &mut Inner)
 
 /// Start a render thread for each diagram in the timeline that has no image yet.
 fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>) {
-    let rows = me.state.log().map_or(&[][..], |log| &log.rows);
+    let rows = me.state.shown_log().map_or(&[][..], |log| &log.rows);
     let new = rows.iter().filter_map(|row| match row {
         Row::Diagram { kind, src } if !me.state.diagrams.contains_key(src) => {
             Some((*kind, src.clone()))
@@ -2164,7 +2185,7 @@ impl Core {
         let asked = |p: &Pending| matches!(p, Pending::Earlier(..));
         if let (Some(MessageTo::Thread(id)), Some(before)) = (
             me.state.open.clone(),
-            me.state.log().and_then(|log| log.earlier),
+            me.state.shown_log().and_then(|log| log.earlier),
         ) && !me.pending.values().any(asked)
         {
             let req = Request::GetTimelinePage {
@@ -2185,10 +2206,16 @@ impl Core {
     pub fn step(&self, id: String) -> Option<StepView> {
         let mut me = lock(&self.inner);
         me.whole_chat();
-        let steps = me.state.log()?.rows.iter().rev().filter_map(log::step);
+        let steps = me
+            .state
+            .shown_log()?
+            .rows
+            .iter()
+            .rev()
+            .filter_map(log::step);
         let step = steps.into_iter().find(|s| s.call_id == id)?;
         let at = me.state.place(&me.state.open_thread()?.id);
-        let kept = me.state.log().is_some_and(|log| log.kept);
+        let kept = me.state.shown_log().is_some_and(|log| log.kept);
         Some(StepView {
             away: kept && step.ok.is_some(),
             ..StepView::new(step, &at)
@@ -2230,6 +2257,8 @@ impl Core {
     pub fn send(&self) {
         let mut me = lock(&self.inner);
         if let Some(to) = me.state.open.clone() {
+            // What is sent comes in at the end.
+            me.state.leave_part();
             me.send(&to, attach::tick());
         }
         drop(me);
@@ -2318,7 +2347,7 @@ impl Core {
         let Some(id) = me.state.open_thread().map(|t| t.id.clone()) else {
             return;
         };
-        let said = me.state.log().and_then(|log| log.said(nth as usize));
+        let said = me.state.shown_log().and_then(|log| log.said(nth as usize));
         let Some((text, files)) = said.map(|(text, _)| unattached(text)) else {
             return;
         };
@@ -2664,10 +2693,13 @@ mod tests {
     };
     use std::time::Instant;
 
+    mod automations;
     mod git;
     mod kept;
     mod pads;
     mod runs;
+    mod search;
+    mod today;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
@@ -2724,6 +2756,9 @@ mod tests {
         }
         fn glance(&self) {
             *self.5.lock().unwrap() += 1;
+        }
+        fn offset(&self, _: i64) -> i32 {
+            120
         }
     }
 
@@ -5628,6 +5663,7 @@ mod tests {
                             plan: None,
                             plan_after_message_id: None,
                             handoffs: vec![],
+                            notes: Vec::new(),
                         },
                         more: true,
                         users_before: 1,
@@ -5876,6 +5912,7 @@ mod tests {
                 plan: None,
                 plan_after_message_id: None,
                 handoffs: vec![],
+                notes: Vec::new(),
             },
             more: false,
             users_before: 0,

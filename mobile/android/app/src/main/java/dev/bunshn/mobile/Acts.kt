@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -115,7 +116,8 @@ fun Fullness(context: Context, style: TextStyle) = Row(
  * from it. */
 @Composable
 fun ThreadSheet(
-    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onClose: () -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onFind: () -> Unit,
+    onClose: () -> Unit,
 ) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
@@ -162,6 +164,10 @@ fun ThreadSheet(
         onPad()
         close()
     }
+    SheetLine(R.drawable.search, "Find in this chat", online, opens = true) {
+        if (!app.held()) onFind()
+        close()
+    }
     HorizontalDivider(color = colours.outlineVariant)
     val act = @Composable { icon: Int, text: String, go: () -> Unit ->
         SheetLine(icon, text, online) {
@@ -178,7 +184,8 @@ fun ThreadSheet(
 fun SheetLine(
     icon: Int, text: String, enabled: Boolean = true, opens: Boolean = false, note: String = "", onClick: () -> Unit,
 ) = Row(
-    Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp),
+    Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp)
+        .alpha(if (enabled) 1f else .38f),
     Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
 ) {
     Icon(painterResource(icon), null, Modifier.size(20.dp))

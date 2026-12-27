@@ -295,7 +295,7 @@ impl Inner {
         };
         self.state.pointed.take_if(|p| p.thread != id);
         let shown = self.state.pointed.as_ref().map(|p| &p.place);
-        let log = self.state.log();
+        let log = self.state.shown_log();
         let any = |its: fn(&Lead) -> bool| log.is_some_and(|log| leads(log).any(its));
         let pages = matches!(shown, Some(ShownPlace::Page(_))) || any(|l| l.page().is_some());
         let runs = matches!(shown, Some(ShownPlace::Run(_))) || any(|l| l.run().is_some());

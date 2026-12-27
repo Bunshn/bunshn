@@ -8194,6 +8194,39 @@ async fn opencode_http_turns_and_approvals() {
     server.shutdown().await;
 }
 
+/// Tools that OpenCode uses in a session Bunshn does not know, or after the turn, are not in the
+/// log: they count as the web.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_tools_that_are_not_shown_count_as_the_web() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    for prompt in ["[stray]", "[goes on]"] {
+        rig.thread = rig.new_thread("t").await;
+        switch(&mut rig, Provider::OpenCode).await;
+        rig.turn("hello").await;
+        assert!(!web(&rig.thread), "{prompt}");
+        rig.prompt(prompt).await;
+        rig.wait_idle_after_turn().await;
+        let marked = async {
+            while !web(&rig.thread) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let marked = tokio::time::timeout(Duration::from_secs(10), marked).await;
+        assert!(marked.is_ok(), "{prompt}");
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opencode_http_agents_subagents_and_interrupt() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -9468,6 +9501,28 @@ fn automation(
         next_run: None,
         last_error: None,
     }))
+}
+
+/// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_saved_twice_with_its_own_id_is_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut req = automation(&rig, "go", every, rig.thread.clone());
+    if let Request::SaveAutomation(a) = &mut req {
+        a.id = "its-own".into();
+    }
+    for _ in 0..2 {
+        let Response::Automation(a) = rig.call(req.clone()).await else {
+            panic!("expected automation")
+        };
+        assert_eq!(a.id, "its-own");
+    }
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
+    assert_eq!(w.snapshot.unwrap().automations.len(), 1);
+    server.shutdown().await;
 }
 
 /// An agent makes no automation that prompts where more is done without the user than in its own
@@ -11163,6 +11218,7 @@ async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
         version,
         by,
         mark,
+        web: false,
     };
     let first = page("# Plan\n\n- [ ] one\n", 1, Some(top.clone()), 0);
     assert_eq!(changed().await, (top.clone(), first.clone()));
@@ -11519,7 +11575,7 @@ async fn threads_share_a_tool() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"good"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"good"}]"#),
         "{args}"
     );
     let me = rig.thread.clone();
@@ -11972,7 +12028,7 @@ async fn a_shared_tool_on_the_web() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"web"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"web"}]"#),
         "{args}"
     );
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
@@ -17232,6 +17288,379 @@ async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
     assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
     assert!(m.on_remote() && m.worktree.exists());
     m.server.shutdown().await;
+}
+
+// ---- memory (src/notes.rs) ----
+
+/// A web page that an agent within the agent read counts as read by the thread: its notes wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_read_by_an_agent_below_counts() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for provider in [Provider::ClaudeCode, Provider::Codex, Provider::Grok] {
+        rig.thread = rig.new_thread("Below").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        for (prompt, waits) in [("[text]", false), ("[below] [text]", true)] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let web: bool = rusqlite::Connection::open(data.join("bunshn.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT web FROM threads WHERE id = ?1",
+                    [&rig.thread.0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Grok can search without saying so: all its threads count.
+            let marked = waits || provider == Provider::Grok;
+            assert_eq!(web, marked, "{provider:?} {prompt}");
+            // Only Claude Code is given its token in a file.
+            if provider != Provider::ClaudeCode {
+                continue;
+            }
+            let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+            let note = serde_json::json!({"title": format!("{provider:?} {waits}"), "text": "x"});
+            let done = mcp.tool("memory_write", note).await.unwrap();
+            assert_eq!(
+                done["state"] != "done",
+                waits,
+                "{provider:?} {prompt} {done}"
+            );
+        }
+    }
+}
+
+/// While Bunshn's memory is on for a thread, Claude's own is off, also in a session that runs. A
+/// handoff says that Claude's own stays behind only when it had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_own_memory_is_off_beside_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    const OFF: &str = r#""autoMemoryEnabled":false"#;
+    let project = Some(rig.project.id.clone());
+    // Altogether, and for the project.
+    for (set, starts) in [
+        ((None, false), 0),
+        ((None, true), 1),
+        ((project.clone(), false), 1),
+        ((project, true), 2),
+    ] {
+        let (project_id, on) = set;
+        rig.call(Request::SetMemory { project_id, on }).await;
+        rig.turn("[text]").await;
+        assert_eq!(rig.fake_log().matches(OFF).count(), starts);
+    }
+    for (on, stays) in [(false, true), (true, false)] {
+        rig.call(Request::SetMemory {
+            project_id: None,
+            on,
+        })
+        .await;
+        switch(&mut rig, Provider::Codex).await;
+        let thread_id = rig.thread.clone();
+        let Response::Handoff(shown) = rig.call(Request::PreviewHandoff { thread_id }).await else {
+            panic!("expected a handoff")
+        };
+        assert_eq!(shown.own_memory, stays);
+        switch(&mut rig, Provider::ClaudeCode).await;
+    }
+}
+
+/// The switch for memory needs a new process, which would end what works in the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_switch_for_memory_waits_for_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent]").await;
+    rig.wait_reply("DONE").await;
+    rig.settle().await;
+    let off = Request::SetMemory {
+        project_id: None,
+        on: false,
+    };
+    rig.call(off).await;
+    let queue = Request::QueuePrompt {
+        thread_id: rig.thread.clone(),
+        text: "[text]".into(),
+    };
+    rig.call(queue).await;
+    rig.wait_reply("pong").await;
+    rig.settle().await;
+    let starts = |rig: &Rig| rig.fake_log().matches("args:").count();
+    assert_eq!(starts(&rig), 1);
+    rig.go_on();
+    rig.wait_turns(2).await;
+    rig.settle().await;
+    // Nothing is left to end.
+    rig.turn("[text]").await;
+    assert_eq!(starts(&rig), 2);
+    server.shutdown().await;
+}
+
+/// Text from the web stays marked on a scratchpad page, whoever writes on it since, and marks who
+/// reads it. A thread that has some cannot write a project's steering.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_text_does_not_pass_unmarked() {
+    async fn spawn(rig: &mut Rig, parent: &ThreadId, prompt: &str) -> ThreadId {
+        let new = Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        };
+        let Response::Thread(t) = rig.call(new).await else {
+            panic!("thread")
+        };
+        rig.thread = t.id;
+        rig.turn(prompt).await;
+        rig.thread.clone()
+    }
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let top = rig.thread.clone();
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &top));
+    let clean = json!({"text": "# Clean"});
+    let clean = mcp.tool("scratchpad_write", clean).await.unwrap()["page"].clone();
+    let read =
+        |page: &serde_json::Value| json!({"name": "scratchpad_read", "arguments": {"page": page}});
+    mcp.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&top));
+
+    // A sub-thread reads the web, then writes a page, on which the user writes too.
+    let child = spawn(&mut rig, &top, "[below] [text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &child));
+    let page = json!({"text": "# From the web"});
+    let page = its.tool("scratchpad_write", page).await.unwrap()["page"].clone();
+    rig.call(Request::SetScratch {
+        thread_id: top.clone(),
+        id: page.as_i64(),
+        text: "# From the web, and mine".into(),
+        base: 1,
+        mark: 7,
+    })
+    .await;
+    // The apps say so where a note is made of the page.
+    let pages = rig.call(Request::GetScratch {
+        thread_id: top.clone(),
+    });
+    let Response::Scratch(pages) = pages.await else {
+        panic!("pages")
+    };
+    let marks: Vec<_> = pages.iter().map(|p| (p.text.as_str(), p.web)).collect();
+    assert_eq!(
+        marks,
+        [("# Clean", false), ("# From the web, and mine", true)]
+    );
+    // Another thread of the same tree, which was started clean.
+    let other = spawn(&mut rig, &top, "[text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &other));
+    its.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&other));
+    rig.call(Request::SetAgentAccess {
+        thread_id: other.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let steer = json!({"project": rig.project.id.0, "steering": "be brief"});
+    its.tool("update_project", steer.clone()).await.unwrap();
+    its.rpc("tools/call", read(&page)).await;
+    assert!(web(&other));
+    let no = its.tool("update_project", steer).await.unwrap_err();
+    assert!(no.contains("from the web"), "{no}");
+    let brief = json!({"project": rig.project.id.0, "effort": "low"});
+    its.tool("update_project", brief).await.unwrap();
+
+    // The prompt of an automation, as a clean thread lists it: a clean one's, then a marked one's.
+    let clean = spawn(&mut rig, &top, "[text]").await;
+    let reader = spawn(&mut rig, &top, "[text]").await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: reader.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    })
+    .await;
+    let mut reads = Mcp::start(&data, &mcp_token(&data, &reader));
+    for (by, marked) in [(&clean, false), (&child, true)] {
+        let mut its = Mcp::start(&data, &mcp_token(&data, by));
+        let nightly = json!({"name": "Nightly", "prompt": "check", "daily_at": "03:00"});
+        its.tool("create_automation", nightly).await.unwrap();
+        let all = reads.tool("list_automations", json!({})).await.unwrap();
+        let count = all["automations"].as_array().unwrap().len();
+        assert_eq!((count, web(&reader)), (1 + usize::from(marked), marked));
+    }
+}
+
+/// Nothing while the user has it off. Then an agent saves a note through the real shim, the chat
+/// has its card, and later sessions of any harness start with its title.
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_reach_the_agents_of_later_sessions() {
+    use bunshn_protocol::{CardState, NoteAct, NoteScope};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: false,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let hello = serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}});
+    let said = mcp.rpc("initialize", hello.clone()).await;
+    let none = serde_json::json!({});
+    let listed = mcp.rpc("tools/list", none.clone()).await.to_string();
+    assert!(!said.to_string().contains("memory_") && !listed.contains("memory_"));
+    let note = serde_json::json!({"title": "Tests need Postgres on 5433", "text": "not 5432"});
+    let off = mcp.tool("memory_write", note.clone()).await.unwrap_err();
+    assert!(off.contains("memory is off"), "{off}");
+
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: true,
+    })
+    .await;
+    let said = mcp.rpc("initialize", hello).await.to_string();
+    let listed = mcp.rpc("tools/list", none).await.to_string();
+    assert!(said.contains("memory_write") && listed.contains("memory_delete"));
+    let done = mcp.tool("memory_write", note).await.unwrap();
+    assert_eq!(done["state"], "done");
+    let tl = rig.timeline().await;
+    let card = tl.notes.last().unwrap();
+    assert_eq!((card.act, card.state), (NoteAct::Added, CardState::Applied));
+    // For a client that draws no card.
+    let words = tl
+        .messages
+        .iter()
+        .rfind(|m| m.role == Role::System)
+        .unwrap();
+    assert!(
+        words.text.ends_with("not 5432") && words.text.contains(" saved: "),
+        "{}",
+        words.text
+    );
+
+    let title = "Tests need Postgres on 5433";
+    let count = |log: &str| log.matches(&format!(": {title}")).count();
+    let (first, scope) = (
+        rig.thread.clone(),
+        NoteScope::Project(rig.project.id.clone()),
+    );
+    for provider in [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::Grok,
+        Provider::OpenCode,
+    ] {
+        rig.thread = rig.new_thread("Later").await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        let before = count(&told(&rig, provider));
+        // Once in a session, and never before a slash command.
+        for (prompt, times) in [
+            ("/something [text]", 0),
+            ("one [text]", 1),
+            ("two [text]", 1),
+        ] {
+            rig.prompt(prompt).await;
+            assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+            let now = count(&told(&rig, provider)) - before;
+            assert_eq!(now, times, "{provider:?} {prompt}");
+        }
+        assert!(
+            rig.timeline()
+                .await
+                .messages
+                .iter()
+                .all(|m| !m.text.contains(title))
+        );
+        // A new session knows nothing of it.
+        let thread_id = rig.thread.clone();
+        rig.call(Request::ClearContext { thread_id }).await;
+        rig.prompt("three [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert_eq!(count(&told(&rig, provider)) - before, 2, "{provider:?}");
+    }
+
+    // Undo tells a session that has it.
+    let undo = Request::KeepNote {
+        card: card.id,
+        keep: false,
+    };
+    rig.call(undo).await;
+    rig.turn("[text]").await;
+    assert!(told(&rig, Provider::OpenCode).contains(": withdrawn"));
+    rig.thread = first;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.notes.last().unwrap().state, CardState::Declined);
+    assert!(
+        tl.messages
+            .iter()
+            .any(|m| m.text.contains("saved, then undone"))
+    );
+    let Response::Notes(notes) = rig.call(Request::ListNotes(scope)).await else {
+        panic!("notes")
+    };
+    assert!(notes.on && notes.project_on && notes.notes.len() == 1);
+    server.shutdown().await;
+}
+
+/// The harness no longer has the session, which only its start shows: the notes go in again with
+/// the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_gets_the_notes_again() {
+    use bunshn_protocol::NoteScope;
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.call(Request::SaveNote {
+            id: None,
+            scope: NoteScope::You,
+            title: "Likes short answers".into(),
+            text: String::new(),
+            files: Vec::new(),
+            base: 0,
+        })
+        .await;
+        rig.prompt("one [text]").await;
+        rig.wait_idle_after_turn().await;
+        let thread = rig.thread.clone();
+        drop(rig);
+        server.shutdown().await;
+        for forget in ["fake-forget", "fake-claude-forget"] {
+            std::fs::write(dir.join(forget), "").unwrap();
+        }
+        let server = start_all(&data).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+        rig.prompt("two [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        let last = log.rsplit("is gone").next().unwrap();
+        assert!(last.contains("two [text]"), "{provider:?}: {log}");
+        let lists = log.matches("Likes short answers (about the user)").count();
+        assert_eq!(lists, 2, "{provider:?}: {log}");
+        server.shutdown().await;
+    }
 }
 
 // ---- a new worktree is made ready (`setup.rs`) ----

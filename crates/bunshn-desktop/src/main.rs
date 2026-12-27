@@ -46,10 +46,12 @@ mod linked_image;
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
+mod memory;
 mod menus;
 mod modelpick;
 mod moving;
 mod net;
+mod notes;
 mod notify;
 mod open_in;
 mod overview;
@@ -1499,6 +1501,8 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
+                    self.memory_changed(cx);
+                    self.tell_of_memory(&env_id, window, cx);
                     self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
@@ -1752,9 +1756,11 @@ impl BunshnApp {
                     | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
                     | Event::HandedOver { thread_id, .. }
+                    | Event::NoteChanged { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                self.memory_event(&ev, cx);
                 if let Event::ToolCallFinished { .. } = &ev {
                     self.agent_acted(&thread_id, window, cx);
                 }
@@ -1824,6 +1830,9 @@ impl BunshnApp {
                         // A new turn brings the view down; otherwise the list follows the end
                         // unless the user scrolled up.
                         self.stick_bottom();
+                    }
+                    if matches!(ev, Event::TurnCompleted { .. }) {
+                        self.fetch_thread_notes(cx);
                     }
                     let ended = matches!(ev, Event::TurnCompleted { ok: true, .. });
                     self.tl.apply(ev);

@@ -52,6 +52,8 @@ const MAX_REPLAY: u64 = 5_000;
 pub const SAME_RESET: i64 = 5 * 60_000;
 /// The most readings of one limit that a client gets: one every five minutes for eight days fit.
 const MAX_HISTORY: i64 = 2_400;
+/// Messages on each side of the one that `GetTimelineAround` is about.
+const MAX_AROUND: u32 = 200;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
 const KEEP_EVENTS: u64 = 20_000;
 
@@ -330,6 +332,8 @@ CREATE TABLE IF NOT EXISTS moving(id TEXT PRIMARY KEY, json TEXT NOT NULL);
 
 /// Columns added after M0, for databases created before them.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    // Text from the web can be on the page. Not known of the pages from before.
+    ("scratch", "web", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "default_thread_id", "TEXT"),
     ("threads", "provider", "INTEGER NOT NULL DEFAULT 0"),
     ("threads", "model", "TEXT"),
@@ -412,6 +416,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 once text from the web can be in the thread (`lookup::used_web`).
+    ("threads", "web", "INTEGER NOT NULL DEFAULT 0"),
+    // `notes::Told` as JSON; NULL while the agent's session knows no notes.
+    ("threads", "notes_told", "TEXT"),
+    // 0 when the user switched memory off for the project.
+    ("projects", "memory", "INTEGER NOT NULL DEFAULT 1"),
 ];
 
 /// A message box's key in `unsent`.
@@ -598,7 +608,7 @@ pub fn provider_name(p: Provider) -> &'static str {
     }
 }
 
-fn provider_to_i(p: Provider) -> i64 {
+pub(crate) fn provider_to_i(p: Provider) -> i64 {
     match p {
         Provider::ClaudeCode => 0,
         Provider::OpenCode => 1,
@@ -732,6 +742,7 @@ impl Store {
         db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::devices::SCHEMA)?;
+        db.execute_batch(crate::notes::SCHEMA)?;
         db.execute_batch(crate::goal::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
@@ -1111,7 +1122,7 @@ impl Store {
         let top = self.top(thread)?;
         self.db
             .prepare(
-                "SELECT id, text, version, by_thread, mark FROM scratch
+                "SELECT id, text, version, by_thread, mark, web FROM scratch
                  WHERE thread_id = ?1 ORDER BY id",
             )
             .and_then(|mut s| {
@@ -1122,11 +1133,19 @@ impl Store {
                         version: r.get::<_, i64>(2)? as u64,
                         by: r.get::<_, Option<String>>(3)?.map(ThreadId),
                         mark: r.get::<_, i64>(4)? as u64,
+                        web: r.get(5)?,
                     })
                 })?
                 .collect()
             })
             .map_err(internal)
+    }
+
+    /// Whether text from the web can be on a page, whoever wrote on it since.
+    pub fn scratch_web(&self, page: i64) -> bool {
+        let sql = "SELECT web FROM scratch WHERE id = ?1";
+        // Not known is not a no.
+        self.db.query_row(sql, [page], |r| r.get(0)).unwrap_or(true)
     }
 
     /// Write a page of the scratchpad `thread` shares, or a new one, and tell every connection.
@@ -1160,6 +1179,7 @@ impl Store {
                 version: base,
                 by: None,
                 mark: 0,
+                web: false,
             },
         };
         if page.version != base {
@@ -1169,20 +1189,27 @@ impl Store {
         page.version += 1;
         page.by = mark.is_none().then(|| thread.clone());
         page.mark = mark.unwrap_or(page.mark);
+        page.web = page.web
+            || page.by.is_some() && {
+                let threads = self.threads()?;
+                let me = threads.iter().find(|t| t.id == *thread);
+                me.is_none_or(|t| crate::lookup::used_web(self, &threads, t))
+            };
         let top = self.top(thread)?;
         self.db
             .execute(
-                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark, web)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET text = excluded.text, version = excluded.version,
-                     by_thread = excluded.by_thread, mark = excluded.mark",
+                     by_thread = excluded.by_thread, mark = excluded.mark, web = excluded.web",
                 params![
                     id,
                     top.0,
                     page.text,
                     page.version as i64,
                     page.by.as_ref().map(|t| &t.0),
-                    page.mark as i64
+                    page.mark as i64,
+                    page.web
                 ],
             )
             .map_err(internal)?;
@@ -1420,6 +1447,12 @@ impl Store {
                 before,
                 limit,
             } => self.get_timeline_page(thread_id, before, limit),
+            Request::GetTimelineAround {
+                thread_id,
+                at,
+                before,
+                after,
+            } => self.get_timeline_around(thread_id, at, before, after),
             Request::SetHandoff { thread_id, empty } => self.set_handoff(&thread_id, empty),
             Request::GetHandoff { thread_id, id } => self.get_handoff(&thread_id, id),
             Request::SetThreadOptions {
@@ -1478,6 +1511,21 @@ impl Store {
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
+            Request::ListNotes(scope) => self.list_notes(&scope),
+            Request::ListThreadNotes { thread_id } => self.thread_notes(&thread_id),
+            Request::SaveNote {
+                id,
+                scope,
+                title,
+                text,
+                files,
+                base,
+            } => self.save_note(id, scope, (title, text, files), base),
+            Request::DeleteNote { id } => self.delete_note(id),
+            Request::RestoreNote { id, version } => self.restore_note(id, version),
+            Request::KeepNote { card, keep } => self.keep_note(card, keep),
+            Request::PinNote { id, pinned } => self.pin_note(id, pinned),
+            Request::SetMemory { project_id, on } => self.set_memory(project_id, on),
             Request::SetProjectActions {
                 project_id,
                 actions,
@@ -2133,6 +2181,33 @@ impl Store {
         })
     }
 
+    fn get_timeline_around(
+        &self,
+        thread_id: ThreadId,
+        at: i64,
+        before: u32,
+        after: u32,
+    ) -> Result<Response, ProtoError> {
+        let (before, after) = (before.min(MAX_AROUND), after.min(MAX_AROUND));
+        // The message and those behind it, with one more: the page ends before that.
+        let ids: Vec<i64> = self
+            .db
+            .prepare(
+                "SELECT id FROM messages WHERE thread_id = ?1 AND id >= ?2 ORDER BY id LIMIT ?3",
+            )
+            .map_err(internal)?
+            .query_map(params![thread_id.0, at, i64::from(after) + 2], |r| r.get(0))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        if ids.first() != Some(&at) {
+            return Err(not_found("message"));
+        }
+        let end = ids.get(after as usize + 1).copied();
+        let behind = ids.len() as u32 - u32::from(end.is_some());
+        self.get_timeline_page(thread_id, end, before + behind)
+    }
+
     /// The whole timeline, or with `page = (before, limit)` the latest `limit` messages before
     /// `before` and the tool calls placed after them. Also returns whether older messages exist
     /// and how many of them are user messages.
@@ -2257,6 +2332,7 @@ impl Store {
         Ok((
             Timeline {
                 handoffs: self.handoffs_of(&messages)?,
+                notes: self.note_cards_of(&messages)?,
                 messages,
                 tool_calls,
                 approvals,
@@ -2582,11 +2658,13 @@ impl Store {
             return Err(bad("the checkout is being rewound, removed or merged"));
         }
         if ctx.session_id.is_none() {
+            crate::notes::forget(&self.db, thread_id).map_err(internal)?;
             self.no_session(&ctx)?;
         } else if ctx.thread.handoff.is_none() && self.compacted(&ctx)? {
             let notes = ctx.rewind_note.take().into_iter();
             let notes = notes.chain([READ_BACK.to_owned()]);
             ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
+            crate::notes::forget(&self.db, thread_id).map_err(internal)?;
         }
         let turn_id = TurnId(new_id());
         let first = self.turn_count(thread_id)? == 0;
@@ -2615,6 +2693,11 @@ impl Store {
                 [&thread_id.0],
             )
             .map_err(internal)?;
+            // It may search the web and not say so (`lookup::used_web`).
+            if ctx.thread.provider == Provider::Grok {
+                tx.execute("UPDATE threads SET web = 1 WHERE id = ?1", [&thread_id.0])
+                    .map_err(internal)?;
+            }
             // New work reopens a settled thread, and restores an archived one: its agent would be
             // stopped when the next thread is archived (`set_status` broadcasts the change).
             tx.execute(
@@ -3042,6 +3125,14 @@ impl Store {
             |r| r.get(0),
         );
         first.ok()
+    }
+
+    /// When the thread called its first tool since `start`.
+    pub fn first_tool(&self, id: &ThreadId, start: i64) -> Option<i64> {
+        let sql =
+            "SELECT MIN(started_at) FROM tool_calls WHERE thread_id = ?1 AND started_at >= ?2";
+        let first = self.db.query_row(sql, params![id.0, start], |r| r.get(0));
+        first.ok().flatten()
     }
 
     /// Keep turns out of a thread's checkout until [`Self::release`]. Refused while this thread
@@ -4386,7 +4477,18 @@ impl Store {
             })
             .map(|a| a.id)
             .collect();
+        // What a sub-thread brought in from the web stays with the thread that it reported to.
+        let threads = self.threads()?;
+        for t in threads.iter().filter(|t| !doomed.ids.contains(&t.id)) {
+            let above =
+                |d: &&Thread| doomed.ids.contains(&d.id) && d.parent_id.as_ref() == Some(&t.id);
+            if threads.iter().any(|d| above(&d)) && crate::lookup::used_web(self, &threads, t) {
+                self.mark_web(&t.id)?;
+            }
+        }
         let res = self.mutate(|tx, events| {
+            crate::notes::deleted(tx, &doomed.ids, doomed.project.as_ref().map(|p| &p.id))
+                .map_err(internal)?;
             for id in &doomed.ids {
                 for table in [
                     "messages",
@@ -5993,6 +6095,9 @@ pub(crate) fn record(
         } => {
             crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
                 .map_err(internal)?;
+            if !ok {
+                crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
+            }
             tx.execute(
                 "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
                 params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
@@ -6829,6 +6934,42 @@ mod tests {
                 false,
                 0
             )
+        );
+        let ids: Vec<i64> = s.messages(&t).unwrap().iter().map(|m| m.id).collect();
+        let mut around = |at, before, after| {
+            let get = Request::GetTimelineAround {
+                thread_id: t.clone(),
+                at,
+                before,
+                after,
+            };
+            s.handle(get).map(|r| match r {
+                Response::TimelinePage {
+                    timeline,
+                    more,
+                    users_before,
+                } => {
+                    let texts = timeline.messages.into_iter().map(|m| m.text);
+                    let calls = timeline.tool_calls.into_iter().map(|c| c.call_id);
+                    (
+                        texts.chain(calls).collect::<Vec<_>>().join(" "),
+                        more,
+                        users_before,
+                    )
+                }
+                _ => panic!("page"),
+            })
+        };
+        assert_eq!(around(ids[1], 0, 1), Ok(("a1 u2 c2".into(), true, 1)));
+        assert_eq!(around(ids[1], 9, 0), Ok(("u1 a1 c0 c1".into(), false, 0)));
+        // At the end there is less behind it, and not more before it.
+        assert_eq!(
+            around(ids[3], 1, u32::MAX),
+            Ok(("u2 a2 c2".into(), true, 1))
+        );
+        assert_eq!(
+            around(ids[3] + 1, 1, 1).unwrap_err().code,
+            ErrorCode::NotFound
         );
     }
 

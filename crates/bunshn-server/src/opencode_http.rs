@@ -1134,11 +1134,13 @@ impl OpenCodeHttp {
             return;
         }
         let is_root = sid == root;
-        if !is_root && !st.children.contains(sid) {
-            return;
-        }
         // Only a running turn's events are shown (a resumed session may still be finishing).
-        if st.turn.is_none() {
+        if !is_root && !st.children.contains(sid) || st.turn.is_none() {
+            drop(st);
+            // What it does there is not in the log, so it can be the web.
+            if ty == "session.tool.called" {
+                lock(&self.0.store).web_below(thread_id);
+            }
             return;
         }
         let mut events = Vec::new();

@@ -155,6 +155,8 @@ struct Session {
     effort: Option<bunshn_protocol::Effort>,
     agent: Option<String>,
     folders: Vec<String>,
+    /// Bunshn's memory is on, and Claude's own off.
+    memory: bool,
     cwd: String,
     /// Started with `--resume`.
     resumed: bool,
@@ -282,7 +284,10 @@ impl ClaudeAdapter {
         allowed.extend(ctx.parent_attachments.as_deref().map(read_rule));
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Some of them run without asking; the rest follow the permission mode.
-        if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
+        let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
+        let spec = lock(&self.0.store).mcp_server(&ctx.thread);
+        let mut settings = json!({});
+        if let Some(spec) = spec {
             let file = mcp_file(&spec.data_dir, &ctx.thread.id);
             let written = std::fs::create_dir_all(file.parent().expect("has parent"))
                 .and_then(|()| std::fs::write(&file, spec.claude_config().to_string()));
@@ -292,8 +297,7 @@ impl ClaudeAdapter {
                     if !spec.shared.is_empty() {
                         // Claude then does not start its own copy.
                         let own = spec.shared.iter().map(|s| json!({"serverName": s}));
-                        let own = json!({"deniedMcpServers": own.collect::<Vec<_>>()});
-                        cmd.arg("--settings").arg(own.to_string());
+                        settings["deniedMcpServers"] = own.collect();
                     }
                     allowed.extend(
                         crate::mcp::FREE_TOOLS.map(|t| format!("mcp__{}__{t}", crate::mcp::NAME)),
@@ -301,6 +305,12 @@ impl ClaudeAdapter {
                 }
                 Err(e) => eprintln!("claude: writing the MCP config: {e}"),
             }
+        }
+        if memory {
+            settings["autoMemoryEnabled"] = json!(false);
+        }
+        if settings != json!({}) {
+            cmd.arg("--settings").arg(settings.to_string());
         }
         cmd.arg("--allowedTools").arg(allowed.join(","));
         // Only the user gives a thread a goal.
@@ -354,6 +364,7 @@ impl ClaudeAdapter {
             effort: ctx.thread.effort,
             agent: ctx.thread.agent.clone(),
             folders,
+            memory,
             cwd: ctx.cwd.clone(),
             resumed: ctx.session_id.is_some(),
             goal: ctx.goal.is_some(),
@@ -638,6 +649,15 @@ impl ClaudeAdapter {
             .is_some_and(|s| !s.state().background.is_empty())
     }
 
+    /// Whether something that Claude started still runs in the background, also what it left.
+    fn works_on(&self, thread_id: &ThreadId, s: &Session) -> bool {
+        if !s.state().background.is_empty() {
+            return true;
+        }
+        let first = lock(&self.0.store).first_tool(thread_id, s.tree.since);
+        first.is_some_and(|at| s.tree.left_running(at, true))
+    }
+
     /// Whether Claude is at work or has something in the background that it replies to later.
     pub fn busy(&self, thread_id: &ThreadId) -> bool {
         lock(&self.0.threads)
@@ -797,6 +817,13 @@ impl ClaudeAdapter {
         let thread_id = &s.thread_id;
         // Output of the model's own subagents is shown through their Task tool call only.
         let nested = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
+        if nested && v["type"] == "assistant" {
+            let blocks = v["message"]["content"].as_array().into_iter().flatten();
+            let mut tools = blocks.filter(|b| b["type"] == "tool_use");
+            if tools.any(crate::lookup::block_is_web) {
+                lock(&self.0.store).web_below(thread_id);
+            }
+        }
         if s.state().clearing.is_some()
             && matches!(
                 v["type"].as_str(),
@@ -1509,6 +1536,7 @@ impl ProviderAdapter for ClaudeAdapter {
             Some(_) => text,
             None => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
         };
+        let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
@@ -1523,6 +1551,8 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.effort == ctx.thread.effort
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders()
+                    // A new process would end what runs in the background: the switch can wait.
+                    && (s.memory == memory || self.works_on(&thread_id, &s))
                     && s.cwd == ctx.cwd
                     // Not worth what it runs in the background, which would end with it.
                     && (s.suggests == self.wants_suggestions(&ctx)

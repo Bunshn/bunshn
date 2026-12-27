@@ -312,6 +312,15 @@ fn main() {
                         );
                     }
                 }
+                // An agent below it, whose own items belong to another thread.
+                if text.contains("[below]") {
+                    send(
+                        &json!({"method": "item/completed", "params": {"threadId": thread,
+                        "turnId": turn, "item": {"type": "collabAgentToolCall", "id": "collab_1",
+                            "tool": "spawnAgent", "status": "completed",
+                            "senderThreadId": thread, "receiverThreadIds": ["below"]}}}),
+                    );
+                }
                 if text.contains("[own goal]") {
                     // The model's tool, while the turn runs; another turn follows it.
                     let own = json!({"objective": "mine", "status": "active", "tokensUsed": 0});
