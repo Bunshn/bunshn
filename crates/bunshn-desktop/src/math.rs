@@ -101,9 +101,27 @@ fn reads_as_math(before: &str, raw: &str, after: &str) -> bool {
     if fence == 1 && !(touches(inner.chars().next()) && touches(inner.chars().next_back())) {
         return false;
     }
-    // TeX in it: no price, no variable. "CO$_2$", "90$^\circ$", "$2 \pi r dr$".
     let tex = inner.trim();
-    if fence > 1 || tex.contains(['\\', '^']) || tex.starts_with('_') {
+    let glued = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let word = |w: &str| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic());
+    // "$$HOME/$$USER", "pid $$ and $$".
+    if fence > 1 {
+        return !glued(after) && !word(tex);
+    }
+    // "^a$|^b$": a regular expression has `^` in the word before the dollar sign.
+    if before
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|w| w.contains('^'))
+    {
+        return false;
+    }
+    // TeX in it: no price, no variable. "CO$_2$", "90$^\circ$", "$2 \pi r dr$". But
+    // "$HOME\to$x" is a path: a name, and a command at its end.
+    let command = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphabetic());
+    let path = tex.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tex.rsplit_once('\\').is_some_and(|(_, end)| command(end));
+    if (tex.contains(['\\', '^']) || tex.starts_with('_')) && !path {
         return true;
     }
     // The neighbours, ASCII only: "设$x$为实数" is math.
@@ -112,7 +130,6 @@ fn reads_as_math(before: &str, raw: &str, after: &str) -> bool {
         return false;
     }
     // "$5 and $10", "$HOME/$USER", "$foo=$bar", "${a}$(b)"; but "the $n$th term", "$x$s".
-    let glued = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
     let ending = ["th", "st", "nd", "rd", "s"]
         .iter()
         .any(|e| after.strip_prefix(e).is_some_and(|rest| !glued(rest)));
@@ -121,7 +138,6 @@ fn reads_as_math(before: &str, raw: &str, after: &str) -> bool {
         return false;
     }
     // "$1,000 vs 900$": a number, then plain words.
-    let word = |w: &str| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic());
     !(tex.starts_with(|c: char| c.is_ascii_digit()) && tex.split_whitespace().any(word))
 }
 
@@ -615,6 +631,13 @@ fn draw_queue(cx: &mut App) {
                     kept.peak = kept.peak.max(kept.cache.bytes + flight);
                 }
                 let (mut freed, mut back, mut wants) = (Vec::new(), Vec::new(), None);
+                let stored = done.iter().any(|d| matches!(d.1, Outcome::Drawn(..)));
+                // The first time without room: a frame has to see it, to wake up for it.
+                let first = |d: &(Key, Outcome<Picture>)| {
+                    matches!(d.1, Outcome::Wait)
+                        && kept.cache.map.get(&d.0).is_some_and(|e| e.tries == 0)
+                };
+                let first = swept && done.iter().any(first);
                 let mut sweep = !swept && kept.cache.map.len() > MAX_ENTRIES;
                 for (key, outcome) in done {
                     match outcome {
@@ -643,8 +666,12 @@ fn draw_queue(cx: &mut App) {
                 for p in freed {
                     free(p.image, cx);
                 }
-                // Shows the new pictures; for a sweep, each window marks what it shows.
-                cx.refresh_windows();
+                // Shows the new pictures; for a sweep, each window marks what it shows. Not
+                // for any other chunk that drew nothing: the draw would ask for those due again,
+                // and with very many formulas there is always one.
+                if stored || first || sweep.is_some() {
+                    cx.refresh_windows();
+                }
                 sweep
             });
             if let Some((late, draws)) = sweep {
