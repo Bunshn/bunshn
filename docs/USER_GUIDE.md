@@ -335,7 +335,11 @@ answers it.
 | Load once | loads it in this thread and its sub-threads, until the server restarts |
 | Go on without | sends your prompt without the project's settings, tool servers, skills, commands and agents |
 
-When the files change you are asked again. The card does not cover the scripts that a hook starts.
+When the files change you are asked again, also in a worktree or on a branch where they differ. The
+card covers plugins in `.claude/skills`, agents with hooks or tool servers, and plugins that an
+additional folder turns on. It does not cover the scripts that a hook starts: a changed script does
+not ask again. To take back what you trusted, press "Ask again" in Settings > Projects, on the
+computer Bunshn runs on.
 Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
 alone.
 

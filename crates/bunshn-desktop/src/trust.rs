@@ -352,6 +352,46 @@ impl BunshnApp {
     }
 }
 
+impl BunshnApp {
+    /// Takes back every yes to what this project brings. Always there, as only the server knows
+    /// whether there is one; not where the user may not trust either.
+    pub(crate) fn trust_settings(
+        &self,
+        pal: &Palette,
+        p: &Project,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let s = self.brought.of.get(p.main_thread()?)?;
+        if !s.may_trust {
+            return None;
+        }
+        let project_id = p.id.clone();
+        let button = Button::new("project-forget-trust")
+            .label("Ask again")
+            .small()
+            .debug_selector(|| "project-forget-trust".into())
+            .disabled(!self.env_of_project(&p.id).connected())
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let project_id = project_id.clone();
+                let req = Request::ForgetActionsTrust { project_id };
+                app.request_in(req, window, cx, |app, reply, window, cx| match reply {
+                    Some(Ok(_)) => {
+                        let done = "Nothing of this project is trusted any more";
+                        window.push_notification(Notification::success(done), cx)
+                    }
+                    Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                    other => app.on_reply(other, cx),
+                });
+            }));
+        Some(crate::prefs::row(
+            pal,
+            "What you trusted here",
+            Some("Takes back your yes to the project's Claude settings, skills and shared actions"),
+            button,
+        ))
+    }
+}
+
 /// The question. It keeps what the server read, and trusts that and nothing newer. Only a press on
 /// its button trusts: the dialog itself has no action for Enter.
 struct TrustView {
@@ -691,6 +731,45 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("trust").is_some());
         assert!(cx.debug_bounds("trust-ok").is_none());
+    }
+
+    /// Also in a project without shared actions: its Claude settings and skills are trusted too.
+    #[gpui_kit::test]
+    fn trust_is_taken_back_in_settings(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let here = ThreadId("t1".into());
+        let (cmds, asked) = async_channel::unbounded();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.selected = Some(here.clone());
+            app.loading = false;
+            app.open_project_settings(bunshn_protocol::ProjectId("p".into()), cx);
+        });
+        cx.run_until_parked();
+        for may_trust in [false, true] {
+            let s = SharedActions {
+                may_trust,
+                ..Default::default()
+            };
+            app.update(cx, |app, cx| app.keep_brought(here.clone(), s, cx));
+            cx.run_until_parked();
+            let window =
+                cx.update(|_, cx| crate::windows::find(crate::settings_window::SETTINGS, cx));
+            let mut settings = gpui_kit::VisualTestContext::from_window(window.unwrap(), cx);
+            settings.update(|window, cx| window.draw(cx).clear(cx));
+            let button = settings.debug_bounds("project-forget-trust");
+            assert_eq!(button.is_some(), may_trust);
+            if let Some(button) = button {
+                settings.simulate_click(button.center(), Modifiers::default());
+            }
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+        let forgot = |r: &Request| matches!(r, Request::ForgetActionsTrust { project_id } if project_id.0 == "p");
+        assert_eq!(sent.iter().filter(|c| forgot(&c.req)).count(), 1);
     }
 
     #[gpui_kit::test]

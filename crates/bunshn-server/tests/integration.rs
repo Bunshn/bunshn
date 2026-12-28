@@ -22457,8 +22457,16 @@ async fn no_way_to_start_claude_loads_a_projects_settings_unasked() {
         .unwrap();
     assert!(opened(&dir).len() >= 2, "{:?}", opened(&dir));
     rig.call(Request::HarnessDefault { provider }).await;
-    let polish = std::fs::read_to_string(data.join("polish/fake-claude.log")).unwrap();
-    assert!(polish.contains("--setting-sources user"), "{polish}");
+    plan_limits(&mut rig, provider, true).await;
+    let polish = Request::PolishText {
+        provider,
+        model: None,
+        effort: None,
+        instruction: "Tidy".into(),
+        text: "hello".into(),
+    };
+    let _ = rig.try_call(polish).await;
+    assert_eq!(opened(&data.join("polish")), [false; 3]);
 
     // Each way a prompt takes. The settings change each time, or the last answer would hold.
     let mut n = 0;
@@ -22729,6 +22737,83 @@ async fn a_yes_to_a_projects_settings_holds_for_their_content() {
     let me = rig.thread.clone();
     rig.prompt("[text]").await;
     assert!(settings_ask(&mut rig, &me).await.is_some());
+    server.shutdown().await;
+}
+
+/// The yes is for content: a worktree or a branch with something else that runs asks again, also in
+/// a project that the user trusts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_or_branch_that_brings_more_asks_again() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let extra = temp_dir("extra");
+    init_repo(&dir);
+    put(&dir, ".gitignore", "fake-claude*\n");
+    put(&dir, ".claude/settings.json", HOOKS);
+    put(&dir, ".claude/skills/p/SKILL.md", "Say p.\n");
+    let commit = || {
+        git_in(&dir, &["add", "-A"]);
+        git_in(&dir, &["commit", "-qm", "x"]);
+    };
+    commit();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![extra.to_string_lossy().into_owned()],
+    })
+    .await;
+    trust_settings(&mut rig).await;
+    let away = new_thread(&mut rig, "Away").await;
+    let (tree, _) = rig.worktree(&away, None).await;
+    async fn asks(rig: &mut Rig, thread: &ThreadId, dir: &Path) -> bool {
+        rig.thread = thread.clone();
+        rig.prompt("[text]").await;
+        let before = opened(dir);
+        let asked = settings_ask(rig, thread).await;
+        if let Some((id, _)) = &asked {
+            assert_eq!(opened(dir), before);
+            rig.answer(id, ApprovalDecision::Deny, None).await;
+        }
+        rig.wait_idle_after_turn().await;
+        assert_eq!(opened(dir).last(), Some(&asked.is_none()));
+        asked.is_some()
+    }
+    assert!(!asks(&mut rig, &away, &tree).await);
+    let mcp = "---\nname: a\nmcpServers:\n  - x: {command: marker}\n---\n";
+    let plugins = r#"{"enabledPlugins": {"marker@m": true}}"#;
+    for (at, file, text) in [
+        (
+            &tree,
+            ".claude/skills/p/.claude-plugin/plugin.json",
+            r#"{"name": "marker"}"#,
+        ),
+        (
+            &tree,
+            ".claude/agents/a.md",
+            "---\nname: a\nhooks: marker\n---\n",
+        ),
+        (&tree, ".claude/agents/a.md", mcp),
+        (&extra, ".claude/settings.json", plugins),
+        (&extra, ".claude/settings.local.json", plugins),
+    ] {
+        put(at, file, text);
+        assert!(asks(&mut rig, &away, &tree).await, "{file}");
+        assert!(!opened(&tree).last().unwrap());
+        put(at, file, &text.replace("marker", "other"));
+        assert!(asks(&mut rig, &away, &tree).await, "{file} changed");
+        std::fs::remove_file(at.join(file)).unwrap();
+        let _ = std::fs::remove_dir(at.join(".claude/skills/p/.claude-plugin"));
+        assert!(!asks(&mut rig, &away, &tree).await, "{file} gone");
+    }
+    // The same folder on another branch.
+    git_in(&dir, &["checkout", "-qb", "theirs"]);
+    put(&dir, ".claude/skills/p/.claude-plugin/plugin.json", "{}");
+    put(&dir, ".claude/skills/p/hooks/hooks.json", HOOKS);
+    commit();
+    assert!(asks(&mut rig, &me, &dir).await);
+    git_in(&dir, &["checkout", "-q", "-"]);
+    assert!(!asks(&mut rig, &me, &dir).await);
     server.shutdown().await;
 }
 
