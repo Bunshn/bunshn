@@ -130,7 +130,7 @@ impl Phone {
 
 #[test]
 fn a_report_is_a_card_with_its_outcome_and_document() {
-    let answers = "The user answered:\n- Guests?\n  Yes\n\nThe user did not answer:\n- Old page?";
+    let answers = "The user answered:\n- Guests?\n  Yes\n\nNot confirmed by the user:\n- Tax?\n  Passed on by the main agent: No\n\nThe user did not answer:\n- Old page?";
     let reply = "## Result\n\nThe design is **ready**.\n\n| A | B |\n|---|---|\n| x | y |";
     let text = told(
         reply,
@@ -168,9 +168,17 @@ fn a_report_is_a_card_with_its_outcome_and_document() {
     let said: Vec<_> = body
         .answers
         .iter()
-        .map(|a| (&*a.question, &*a.answer))
+        .map(|a| (&*a.question, &*a.answer, a.passed_on))
         .collect();
-    assert_eq!(said, [("Guests?", "Yes"), ("Old page?", "")]);
+    assert_eq!(
+        said,
+        [
+            ("Guests?", "Yes", false),
+            // The main agent said so, not the user.
+            ("Tax?", "No", true),
+            ("Old page?", "", false),
+        ]
+    );
 }
 
 #[test]

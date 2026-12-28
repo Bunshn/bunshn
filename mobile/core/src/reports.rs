@@ -10,8 +10,8 @@ use bunshn_client::questions::page;
 use bunshn_client::reports::{Stands, age, outcome, stands};
 use bunshn_client::workers::{self as shared, State as Goes};
 use bunshn_protocol::{
-    Approval, ChildReport, Document, HalfAnswer, MessageTo, Request, Response, ShownPlace, Thread,
-    ThreadId, ThreadStatus, answers_in,
+    Approval, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request, Response,
+    ShownPlace, Thread, ThreadId, ThreadStatus, answers_in,
 };
 
 use crate::chat::{Item, Question, Shown};
@@ -66,6 +66,8 @@ pub struct Given {
     pub question: String,
     /// "": the user did not answer.
     pub answer: String,
+    /// The main agent passed it on, and the user did not confirm it.
+    pub passed_on: bool,
 }
 
 /// A document that a sub-thread showed.
@@ -207,9 +209,14 @@ impl State {
             };
             docs.retain(|d| doc.as_ref().is_none_or(|doc| doc.spot != d.spot));
             let given = r.answers.and_then(answers_in).unwrap_or_default();
-            let given = given.into_iter().map(|(question, answer)| Given {
-                question: question.to_owned(),
-                answer: answer.unwrap_or_default().to_owned(),
+            let given = given.into_iter().map(|(question, answer)| {
+                let answer = answer.unwrap_or_default();
+                let passed = answer.strip_prefix(PASSED_ON);
+                Given {
+                    question: question.to_owned(),
+                    answer: passed.unwrap_or(answer).to_owned(),
+                    passed_on: passed.is_some(),
+                }
             });
             let body = WholeReport {
                 text: refs.text,

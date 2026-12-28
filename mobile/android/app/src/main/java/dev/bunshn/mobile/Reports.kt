@@ -183,11 +183,13 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
                 Attached(app, body.images, body.files)
                 for (doc in body.docs) DocLine(doc, away, Modifier, onDoc)
                 if (body.answers.isNotEmpty()) Text(
-                    "Your answers", Modifier.padding(top = 4.dp).semantics { heading() }, fontWeight = FontWeight.SemiBold,
+                    // What the main agent passed on is not the user's word.
+                    if (body.answers.any { it.passedOn }) "Answers" else "Your answers", Modifier.padding(top = 4.dp).semantics { heading() }, fontWeight = FontWeight.SemiBold,
                 )
                 for (given in body.answers) Column(Modifier.semantics(true) {}, Arrangement.spacedBy(2.dp)) {
                     Text(given.question)
                     if (given.answer.isEmpty()) Text("You did not answer", color = muted) else Text(given.answer, fontWeight = FontWeight.SemiBold)
+                    if (given.passedOn) Text("Passed on by the main agent, not confirmed by you", color = muted, style = MaterialTheme.typography.bodySmall)
                 }
             }
             HorizontalDivider(color = colours.outlineVariant)
