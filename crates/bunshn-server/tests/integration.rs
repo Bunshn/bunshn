@@ -7356,7 +7356,9 @@ async fn an_agent_finds_the_skills_of_its_own_folder() {
     mcp.rpc("initialize", json!({})).await;
     let found = mcp.say("find_skill", json!({"query": "deploy"})).await;
     assert!(
-        found.contains("- deploy: from this project. In: Claude Code. Usable in this thread: yes."),
+        found.contains(
+            "- \"deploy\": from this project. In: Claude Code. Usable in this thread: yes."
+        ),
         "{found}"
     );
     for _ in 0..2 {

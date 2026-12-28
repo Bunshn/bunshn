@@ -783,8 +783,8 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true},
         }),
-        // Not free: it starts harnesses in the caller's folder, and those run what is there (hooks
-        // of Claude, plugins of OpenCode), which the caller may have written.
+        // Not free: it starts harnesses in the caller's folder, and those run what is there (such as
+        // plugins of OpenCode), which the caller may have written.
         json!({
             "name": "find_skill",
             "description": "Find out whether a skill exists for your project, in any harness (Claude Code, Codex, OpenCode, Grok, Antigravity): where it is from, what it is for, and whether you can use it. Use it when the user names a skill that you do not have. It asks the harnesses themselves, says which did not answer, and can take some seconds.",

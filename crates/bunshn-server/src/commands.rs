@@ -21,6 +21,8 @@ use crate::skills::{self, Origin, Skill};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP: Duration = Duration::from_secs(300);
+/// A list this old is of a folder nobody uses, such as a removed worktree.
+const FORGET: Duration = Duration::from_secs(24 * 3600);
 
 type Key = (&'static str, String);
 type Cache = HashMap<Key, (Instant, Listing)>;
@@ -90,20 +92,17 @@ pub struct Commands(
 );
 
 impl Commands {
-    /// The last list, and whether it is due a refresh (older than `KEEP`). A stale entry is
-    /// marked fresh here so only one caller refreshes it.
+    /// The last list, and whether it is due a refresh (older than `KEEP`). It stays so until the
+    /// harness has answered; `gate` keeps it to one refresh at a time.
     pub fn cached(&self, p: Provider, dir: &str) -> Option<(Listing, bool)> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (at, c) = map.get_mut(&(crate::defaults::key(p), dir.to_owned()))?;
-        let stale = at.elapsed() >= KEEP;
-        if stale {
-            *at = Instant::now();
-        }
-        Some((c.clone(), stale))
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, c) = map.get(&(crate::defaults::key(p), dir.to_owned()))?;
+        Some((c.clone(), at.elapsed() >= KEEP))
     }
 
     pub fn store(&self, p: Provider, dir: &str, c: Listing) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (at, _)| at.elapsed() < FORGET);
         map.insert(
             (crate::defaults::key(p), dir.to_owned()),
             (Instant::now(), c),
@@ -113,6 +112,7 @@ impl Commands {
     /// It did not answer: what it listed before stays for the message box, but not the skills.
     pub fn store_failed(&self, p: Provider, dir: &str, why: String) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (at, _)| at.elapsed() < FORGET);
         let entry = map.entry((crate::defaults::key(p), dir.to_owned()));
         let (at, list) = entry.or_insert_with(|| (Instant::now(), Listing::default()));
         *at = Instant::now();
@@ -124,6 +124,8 @@ impl Commands {
     /// together start one harness, not one each.
     pub fn gate(&self, p: Provider, dir: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        // Those that nobody holds or waits for.
+        map.retain(|_, gate| Arc::strong_count(gate) > 1);
         map.entry((crate::defaults::key(p), dir.to_owned()))
             .or_default()
             .clone()
@@ -222,6 +224,7 @@ pub fn mentions(text: &str, sigil: char) -> Vec<(usize, usize, String)> {
 }
 
 /// Claude Code: `initialize`'s `commands` (slash commands and skills), `agents` and `models`.
+/// Without the folder's hooks and MCP servers: nobody has asked for those to run.
 pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args([
@@ -231,6 +234,9 @@ pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
     ])
     .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -554,6 +560,41 @@ mod tests {
             (c[1].text.as_str(), c[1].kind),
             ("@agent-explore", CommandKind::Agent)
         );
+    }
+
+    fn age(kept: &Commands, dir: &str, by: Duration) {
+        let mut map = kept.0.lock().unwrap();
+        let (at, _) = map.get_mut(&("grok", dir.to_owned())).unwrap();
+        *at = at.checked_sub(by).unwrap();
+    }
+
+    #[test]
+    fn an_old_list_stays_old_until_a_new_one_is_there() {
+        let (kept, p) = (Commands::default(), Provider::Grok);
+        kept.store(p, "d", Listing::default());
+        assert!(!kept.cached(p, "d").unwrap().1);
+        age(&kept, "d", KEEP);
+        // Asked twice: the first may still be waiting for the harness, or was cancelled.
+        assert!(kept.cached(p, "d").unwrap().1);
+        assert!(kept.cached(p, "d").unwrap().1);
+        kept.store(p, "d", Listing::default());
+        assert!(!kept.cached(p, "d").unwrap().1);
+    }
+
+    #[test]
+    fn folders_nobody_asks_about_are_forgotten() {
+        let (kept, p) = (Commands::default(), Provider::Grok);
+        for dir in ["gone", "used"] {
+            kept.store(p, dir, Listing::default());
+        }
+        age(&kept, "gone", FORGET);
+        age(&kept, "used", KEEP);
+        kept.store(p, "new", Listing::default());
+        assert!(kept.cached(p, "gone").is_none() && kept.cached(p, "used").is_some());
+        let held = kept.gate(p, "held");
+        drop(kept.gate(p, "free"));
+        assert!(Arc::ptr_eq(&held, &kept.gate(p, "held")));
+        assert_eq!(kept.1.lock().unwrap().len(), 1);
     }
 
     #[test]

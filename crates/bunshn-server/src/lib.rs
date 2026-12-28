@@ -1484,9 +1484,12 @@ impl Core {
     ) -> Result<commands::Listing, ProtoError> {
         let bin = self.bin(provider)?;
         if let Some((c, stale)) = self.commands.cached(provider, &dir) {
-            if stale {
+            // Taken: someone is asking already.
+            let gate = self.commands.gate(provider, &dir);
+            if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 tokio::spawn(async move {
+                    let _probing = probing;
                     match commands::probe(provider, &bin, &dir, &codex).await {
                         Ok(c) => cache.store(provider, &dir, c),
                         Err(e) => cache.store_failed(provider, &dir, commands::why(&e)),
