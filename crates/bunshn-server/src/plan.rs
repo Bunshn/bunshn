@@ -296,6 +296,7 @@ async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
         "--settings",
         r#"{"disableAllHooks":true}"#,
     ])
+    .args(crate::project_trust::CLOSED)
     .stdin(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| NOT_STARTED)?;
     let _tree = crate::job::contain(&child);

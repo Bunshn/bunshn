@@ -39,6 +39,7 @@ mod opencode_http;
 mod plan;
 mod polish;
 pub mod port;
+mod project_trust;
 mod provider;
 mod pull;
 mod rebase;
@@ -208,7 +209,7 @@ struct Core {
     timeouts: Timeouts,
     /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
-    /// Turns whose prompt waits for the user's yes to a skill.
+    /// Turns whose prompt waits for the user's word on a skill or on the project's settings.
     skill_asks: skill_ask::Asks,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
@@ -449,6 +450,12 @@ impl Core {
         };
         self.snapshot_before(&ctx, &turn_id).await;
         // After the snapshot, which can take long: a file could change meanwhile.
+        if self
+            .asks_about_project(&mut ctx, &turn_id, &text, &once)
+            .await
+        {
+            return Ok(());
+        }
         if self.asks_about_skill(&ctx, &turn_id, &text, &once).await {
             return Ok(());
         }
@@ -984,9 +991,13 @@ impl Core {
                         .map_err(internal_err)?,
                     Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
-                            .await?
-                            .agents,
+                        self.listing(
+                            Provider::ClaudeCode,
+                            &ctx.thread.project_id,
+                            ctx.listing_dir(),
+                        )
+                        .await?
+                        .agents,
                         None,
                     ),
                     Provider::Codex | Provider::Antigravity => (Vec::new(), None),
@@ -1011,9 +1022,13 @@ impl Core {
                         (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
-                            .await?
-                            .models,
+                        self.listing(
+                            Provider::ClaudeCode,
+                            &ctx.thread.project_id,
+                            ctx.listing_dir(),
+                        )
+                        .await?
+                        .models,
                         None,
                     ),
                 };
@@ -1063,10 +1078,13 @@ impl Core {
                         false => p.path,
                     }
                 };
-                let listed = self.listing(provider, dir).await.unwrap_or_else(|e| {
-                    eprintln!("commands: {}", e.message);
-                    Default::default()
-                });
+                let listed = self
+                    .listing(provider, &project_id, dir)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("commands: {}", e.message);
+                        Default::default()
+                    });
                 let mut list = listed.commands;
                 commands::add_own(provider, &mut list);
                 Ok(Response::Commands(list))
@@ -1285,8 +1303,11 @@ impl Core {
                 .await
             }
             Request::ForgetActionsTrust { project_id } => {
-                self.blocking_ok(move |store| lock(store).forget_trust(&project_id))
-                    .await
+                let done = self
+                    .blocking_ok(move |store| lock(store).forget_trust(&project_id))
+                    .await;
+                self.commands.forget(Provider::ClaudeCode);
+                done
             }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
@@ -1512,6 +1533,7 @@ impl Core {
     async fn listing(
         &self,
         provider: Provider,
+        project: &bunshn_protocol::ProjectId,
         dir: String,
     ) -> Result<commands::Listing, ProtoError> {
         let bin = self.bin(provider)?;
@@ -1520,9 +1542,10 @@ impl Core {
             let gate = self.commands.gate(provider, &dir);
             if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
+                let open = self.lists_project(project, &dir).await;
                 tokio::spawn(async move {
                     let _probing = probing;
-                    match commands::probe(provider, &bin, &dir, &codex).await {
+                    match commands::probe(provider, &bin, &dir, open, &codex).await {
                         Ok(c) => cache.store(provider, &dir, c),
                         Err(e) => cache.store_failed(provider, &dir, commands::why(&e)),
                     }
@@ -1530,7 +1553,7 @@ impl Core {
             }
             return Ok(c);
         }
-        let list = self.fresh_listing(provider, &bin, &dir).await;
+        let list = self.fresh_listing(provider, &bin, project, &dir).await;
         list.map_err(internal_err)
     }
 
@@ -1539,6 +1562,7 @@ impl Core {
         &self,
         provider: Provider,
         bin: &std::ffi::OsString,
+        project: &bunshn_protocol::ProjectId,
         dir: &str,
     ) -> anyhow::Result<commands::Listing> {
         let gate = self.commands.gate(provider, dir);
@@ -1546,7 +1570,8 @@ impl Core {
         if let Some((c, false)) = self.commands.cached(provider, dir) {
             return Ok(c);
         }
-        let res = commands::probe(provider, bin, dir, &self.codex).await;
+        let open = self.lists_project(project, dir).await;
+        let res = commands::probe(provider, bin, dir, open, &self.codex).await;
         match &res {
             Ok(c) => self.commands.store(provider, dir, c.clone()),
             // Kept too, so waiters and repeat asks don't probe again until it is old.
@@ -1556,10 +1581,14 @@ impl Core {
     }
 
     /// The skills of every harness in `dir`, or why it does not say.
-    async fn skills(&self, dir: &str) -> [(Provider, skills::Answer); 5] {
+    async fn skills(
+        &self,
+        project: &bunshn_protocol::ProjectId,
+        dir: &str,
+    ) -> [(Provider, skills::Answer); 5] {
         let ask = async |p: Provider| {
             let list = match self.bin(p) {
-                Ok(bin) => self.fresh_listing(p, &bin, dir).await,
+                Ok(bin) => self.fresh_listing(p, &bin, project, dir).await,
                 Err(e) => Err(anyhow::anyhow!(e.message)),
             };
             let answer = match list {
@@ -1647,6 +1676,7 @@ impl Core {
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
                 let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
+                let _ = std::fs::remove_file(claude::instructions_file(&data_dir, id));
             }
             let forgot = match &doomed.project {
                 Some(p) => {
@@ -2335,7 +2365,7 @@ async fn serve_connection(
                 } else if trusts(&req) {
                     Some("only Bunshn on the server's own computer can trust commands")
                 } else if core.trusts_a_skill(&req) {
-                    Some("only Bunshn on the server's own computer can always allow a skill; here you can allow it once")
+                    Some("only Bunshn on the server's own computer can always allow this; here you can allow it once")
                 } else {
                     None
                 };

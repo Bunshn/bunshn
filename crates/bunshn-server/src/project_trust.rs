@@ -1,0 +1,1165 @@
+//! Whether Claude may load a project's own settings. With `-p` it never asks if a folder is to be
+//! trusted: hooks, tool servers, `env` and `apiKeyHelper` in it take effect at once, in every
+//! permission mode. So it starts [`CLOSED`] unless the user has said yes to exactly what is there
+//! now. The lock is where Claude is started (`claude.rs`, `commands.rs`); the question is asked in
+//! `Core::run_turn`, on the card of `skill_ask.rs`.
+//!
+//! In doubt it stays closed: what cannot be read or understood is asked about, and only for once.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use bunshn_client::words::PROJECT_ASK;
+use bunshn_protocol::{ProjectId, ProtoError, Provider, Thread, ThreadId, TurnId};
+use rusqlite::params;
+use serde_json::{Map, Value, json};
+
+use crate::{
+    Core,
+    acp_adapter::APPROVAL_JSON_MAX,
+    skill_ask::{Asked, CARD_REST},
+    skill_check::{
+        Places, all_text, gone, hash_of, head, main_checkout, read_file, rest_of, roots, shown,
+    },
+    store::{Store, ThreadCtx, internal, lock, now_ms},
+};
+
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS project_trust(
+    project_id TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY(project_id, hash));
+";
+
+/// Claude with the user's own settings alone: no settings files, `.mcp.json`, skills, commands or
+/// agents of the project. Its `CLAUDE.md` goes too; [`WITH_CLAUDE_MD`] brings that back.
+pub const CLOSED: [&str; 2] = ["--setting-sources", "user"];
+
+/// With it Claude reads `CLAUDE.md` and `.claude/rules` in the folders of `--add-dir`, and nothing
+/// there that runs.
+pub const WITH_CLAUDE_MD: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
+
+/// The most bytes read of one file. A longer one can only be loaded once.
+const FILE_MAX: u64 = 256 * 1024;
+/// The most characters shown of one setting beside the whole file.
+const LINE_MAX: usize = 500;
+/// The most files of a folder whose size and time are looked at, and how deep.
+const STAMP_MAX: usize = 50_000;
+const STAMP_DEPTH: usize = 16;
+/// What stands before the name of a file of the main checkout of a worktree.
+const MAIN: &str = "main checkout: ";
+/// What stands before that of an additional folder.
+const EXTRA: &str = "additional folder: ";
+
+/// Settings of an agent that make nothing run and allow nothing.
+const AGENT_HARMLESS: [&str; 9] = [
+    "name",
+    "description",
+    "model",
+    "color",
+    "effort",
+    "tools",
+    "disallowedTools",
+    "maxTurns",
+    "background",
+];
+
+/// What a project would have Claude load.
+#[derive(Debug, Clone)]
+pub struct Found {
+    files: Vec<File>,
+    /// Names exactly this content: the SHA-256 of all that a yes covers.
+    pub id: String,
+    /// All of it was read and understood, so a yes can be for good.
+    lasts: bool,
+}
+
+#[derive(Debug, Clone)]
+struct File {
+    name: String,
+    text: String,
+    /// What Claude would do for it, in words.
+    does: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Settings,
+    /// `settings.local.json`. Claude adds to its permissions with each "allow" in a terminal, so a
+    /// yes does not cover those.
+    Local,
+    Mcp,
+    /// The settings of an additional folder: Claude takes only [`PLUGINS`] from them.
+    Extra,
+}
+
+const PLUGINS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
+
+/// What Claude would load in `places`. `None`: nothing, so there is nothing to ask.
+pub fn read(places: &Places) -> Option<Found> {
+    let mut reading = Reading::default();
+    let claude = places.cwd.join(".claude");
+    let same = |a: &Path, b: &Path| {
+        a.canonicalize()
+            .is_ok_and(|a| b.canonicalize().ok() == Some(a))
+    };
+    // In the user's home it is the user's own, which always loads.
+    let own = |claude: &Path| places.own.iter().any(|own| same(own, claude));
+    if !own(&claude) {
+        reading.file(&claude.join("settings.json"), "", Kind::Settings);
+    }
+    reading.file(&claude.join("settings.local.json"), "", Kind::Local);
+    let real = places.cwd.canonicalize().ok();
+    // Elsewhere a worktree has that of its main checkout too.
+    if cfg!(not(windows)) {
+        for dir in places.cwd.ancestors() {
+            let Some(main) = main_checkout(dir) else {
+                continue;
+            };
+            let below = places.cwd.strip_prefix(dir).unwrap_or(Path::new(""));
+            for at in [main.clone(), main.join(below)] {
+                let file = at.join(".claude/settings.local.json");
+                reading.file(&file, MAIN, Kind::Local);
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    for cwd in [Some(places.cwd.clone()), real].into_iter().flatten() {
+        for dir in cwd.ancestors() {
+            let id = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            if !seen.contains(&id) {
+                let above = if seen.is_empty() {
+                    ""
+                } else {
+                    "folder above: "
+                };
+                seen.push(id);
+                reading.file(&dir.join(".mcp.json"), above, Kind::Mcp);
+            }
+        }
+    }
+    for folder in &places.folders {
+        let claude = Path::new(folder).join(".claude");
+        for name in ["settings.json", "settings.local.json"] {
+            if name != "settings.json" || !own(&claude) {
+                reading.file(&claude.join(name), EXTRA, Kind::Extra);
+            }
+        }
+    }
+    reading.plugins_and_agents(places);
+    let more = || {
+        let kinds = ["skills", "commands", "agents"];
+        let all = roots("", places).into_iter();
+        all.flat_map(|r| kinds.map(|k| r.join(".claude").join(k)))
+            .any(|dir| match fs::read_dir(dir) {
+                Ok(mut list) => list.next().is_some(),
+                Err(e) => !gone(&e),
+            })
+    };
+    if reading.files.is_empty() && !more() {
+        return None;
+    }
+    Some(Found {
+        id: hash_of(b"", &reading.covered),
+        files: reading.files,
+        lasts: !reading.unclear,
+    })
+}
+
+#[derive(Default)]
+struct Reading {
+    files: Vec<File>,
+    /// What the yes is for: each file's place and content.
+    covered: Vec<(String, Vec<u8>)>,
+    unclear: bool,
+}
+
+impl Reading {
+    fn file(&mut self, path: &Path, place: &str, kind: Kind) {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if gone(&e) => return,
+            meta => meta,
+        };
+        let last = path.file_name().unwrap_or_default().to_string_lossy();
+        let role = format!("{place}{last}");
+        let mut unclear = Vec::new();
+        let folder = path.parent().filter(|_| kind != Kind::Mcp);
+        let folder = folder.and_then(|dir| fs::symlink_metadata(dir).ok());
+        if [meta.as_ref().ok(), folder.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|m| m.file_type().is_symlink())
+        {
+            unclear.push("It is a link to a file elsewhere".to_owned());
+        }
+        let bytes = read_file(path, FILE_MAX + 1).unwrap_or_else(|e: io::Error| {
+            unclear.push(format!("It cannot be read: {e}"));
+            Vec::new()
+        });
+        if bytes.len() as u64 > FILE_MAX {
+            // What is behind it is not in the hash; this is what shows that it changed.
+            let meta = fs::metadata(path).ok();
+            let meta = meta.map(|m| (m.len(), m.modified().ok()));
+            unclear.push("It is too long to look through".to_owned());
+            self.covered
+                .push((format!("{role} long"), format!("{meta:?}").into_bytes()));
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let value = std::str::from_utf8(&bytes).ok();
+        let value = value.and_then(|t| serde_json::from_str::<Value>(t).ok());
+        let mut value = value.filter(Value::is_object);
+        if let (Kind::Extra, Some(Value::Object(v))) = (kind, &mut value) {
+            v.retain(|k, _| PLUGINS.contains(&k.as_str()));
+        }
+        let does = match &value {
+            _ if !unclear.is_empty() => Vec::new(),
+            Some(v) if says_nothing(v, kind) => return,
+            Some(v) if kind == Kind::Mcp => servers(v),
+            Some(v) => settings(v),
+            None => {
+                unclear.push("Bunshn cannot tell what it does".to_owned());
+                Vec::new()
+            }
+        };
+        match value {
+            Some(mut v) if matches!(kind, Kind::Local | Kind::Extra) && unclear.is_empty() => {
+                v.as_object_mut().expect("object").remove("permissions");
+                // The first "allow" in a terminal makes the file.
+                if v != json!({}) {
+                    self.covered.push((role, v.to_string().into_bytes()));
+                }
+            }
+            _ => self.covered.push((role, bytes)),
+        }
+        for why in &unclear {
+            self.covered.push((why.clone(), Vec::new()));
+        }
+        self.unclear |= !unclear.is_empty();
+        self.files.push(File {
+            name: shown(path),
+            text,
+            does: unclear.into_iter().chain(does).collect(),
+        });
+    }
+
+    /// What runs beside the settings files in a folder that the user trusts: a plugin in a skill's
+    /// folder, and the hooks and tool servers of an agent.
+    fn plugins_and_agents(&mut self, places: &Places) {
+        let real = places.cwd.canonicalize().ok();
+        let place = |root: &PathBuf| {
+            let cwds = [Some(&places.cwd), real.as_ref()].into_iter().flatten();
+            match () {
+                () if cwds.clone().any(|cwd| cwd == root) => "",
+                () if places.folders.iter().any(|f| Path::new(f) == root) => EXTRA,
+                () if cwds.clone().any(|cwd| cwd.starts_with(root)) => "folder above: ",
+                () => MAIN,
+            }
+        };
+        let mut all: Vec<_> = roots("", places)
+            .into_iter()
+            .map(|root| (place(&root), root.join(".claude")))
+            .collect();
+        // Last: what a worktree has too is not listed again.
+        all.sort_by_key(|(place, _)| *place == MAIN);
+        for (place, claude) in all {
+            let skills = claude.join("skills");
+            for dir in self.entries(&skills, place) {
+                let mark = fs::symlink_metadata(dir.join(".claude-plugin"));
+                if mark.is_err_and(|e| gone(&e)) {
+                    continue;
+                }
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let of = format!(".claude/skills/{name}");
+                match rest_of(&dir, &dir) {
+                    Ok(files) => {
+                        let does = plugin(&files);
+                        self.folder(&dir, place, &of, files, does);
+                    }
+                    Err(e) => self.unread(&dir, place, &of, &e),
+                }
+            }
+            let agents = claude.join("agents");
+            if fs::symlink_metadata(&agents).is_err_and(|e| gone(&e)) {
+                continue;
+            }
+            match rest_of(&agents, &agents) {
+                Ok(files) => {
+                    for (name, bytes) in files {
+                        if !name.to_lowercase().ends_with(".md") {
+                            continue;
+                        }
+                        let (does, clear) = agent(&String::from_utf8_lossy(&bytes));
+                        self.unclear |= !clear;
+                        if !does.is_empty() {
+                            let file = vec![(name, bytes)];
+                            self.folder(&agents, place, ".claude/agents", file, does);
+                        }
+                    }
+                }
+                Err(e) => self.unread(&agents, place, ".claude/agents", &e),
+            }
+        }
+    }
+
+    /// The entries of `dir` in order; none if there is no such folder.
+    fn entries(&mut self, dir: &Path, place: &str) -> Vec<PathBuf> {
+        let list = fs::read_dir(dir).and_then(|list| {
+            let list = list.map(|e| e.map(|e| e.path()));
+            list.collect::<io::Result<Vec<_>>>()
+        });
+        match list {
+            Ok(mut list) => {
+                list.sort();
+                list
+            }
+            Err(e) if gone(&e) => Vec::new(),
+            Err(e) => {
+                self.unread(dir, place, ".claude/skills", &e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Cover `files` of the folder `dir`, which is `of` in the project.
+    fn folder(
+        &mut self,
+        dir: &Path,
+        place: &str,
+        of: &str,
+        files: Vec<(String, Vec<u8>)>,
+        mut does: Vec<String>,
+    ) {
+        let role = |place: &str, name: &str| format!("{place}{of}/{name}");
+        let known = |(name, bytes): &(String, Vec<u8>)| {
+            let mut covered = self.covered.iter();
+            covered.any(|(r, b)| *r == role("", name) && b == bytes)
+        };
+        if place == MAIN && files.iter().all(known) {
+            return;
+        }
+        if !all_text(&files) {
+            self.unclear = true;
+            does.push("Not all of its files are text".to_owned());
+        }
+        // Each line stands with the folder, or with the one file.
+        let one = files.len() == 1;
+        if !one {
+            self.files.push(File {
+                name: shown(dir),
+                text: String::new(),
+                does: std::mem::take(&mut does),
+            });
+        }
+        for (name, bytes) in files {
+            self.files.push(File {
+                name: shown(&dir.join(&name)),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                does: std::mem::take(&mut does),
+            });
+            self.covered.push((role(place, &name), bytes));
+        }
+    }
+
+    /// Cover a folder that was not read to the end.
+    fn unread(&mut self, dir: &Path, place: &str, of: &str, e: &io::Error) {
+        self.unclear = true;
+        let role = format!("{place}{of} unread");
+        self.covered.push((role, stamp(dir).into_bytes()));
+        self.files.push(File {
+            name: shown(dir),
+            text: String::new(),
+            does: vec![format!("Not all of it can be read: {e}")],
+        });
+    }
+}
+
+/// Whether Claude does the same without the file.
+fn says_nothing(v: &Value, kind: Kind) -> bool {
+    let mut left = v.as_object().into_iter().flatten().filter(|(k, v)| {
+        let none = kind == Kind::Mcp && *k == "mcpServers" && **v == json!({});
+        *k != "$schema" && !none
+    });
+    left.next().is_none()
+}
+
+/// `text`, cut if it is long.
+fn cut(text: String) -> String {
+    match text.char_indices().nth(LINE_MAX) {
+        Some((end, _)) => format!("{}… (cut here, the file has all of it)", &text[..end]),
+        None => text,
+    }
+}
+
+/// A value on one line.
+fn line(v: &Value) -> String {
+    let text = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    cut(text.replace('\n', "\\n").replace('\r', "\\r"))
+}
+
+/// A name or an argument, in quotes if it could be taken for more than one.
+fn word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./@=+:,%~$\\|*".contains(c);
+    match !text.is_empty() && text.chars().all(plain) {
+        true => cut(text.to_owned()),
+        false => cut(json!(text).to_string()),
+    }
+}
+
+/// Every field of `v` as it is written, but for those that `said` names.
+fn fields(v: &Map<String, Value>, said: &[&str]) -> Vec<String> {
+    let rest = v.iter().filter(|(k, _)| !said.contains(&k.as_str()));
+    // First what it says it is.
+    let (kind, rest): (Vec<_>, Vec<_>) = rest.partition(|(k, _)| *k == "type");
+    let all = kind.into_iter().chain(rest);
+    all.map(|(k, v)| format!("{}: {}", word(k), cut(v.to_string())))
+        .collect()
+}
+
+/// What the servers of a `.mcp.json` are. The `type` says which fields count; the others stand
+/// there too.
+fn servers(v: &Value) -> Vec<String> {
+    let Some(list) = v["mcpServers"].as_object() else {
+        return vec![line(v)];
+    };
+    let one = |(name, s): (&String, &Value)| {
+        let name = word(name);
+        let Some(all) = s.as_object() else {
+            return format!("Has a tool server {name}: {}", line(s));
+        };
+        let kind = all.get("type").map(|t| t.as_str().unwrap_or("?"));
+        let args = s["args"].as_array();
+        let args = args.and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+        let (does, said): (_, &[&str]) = match (kind, s["command"].as_str(), s["url"].as_str()) {
+            (None | Some("stdio"), Some(command), _) => {
+                let words = [command].into_iter().chain(args.iter().flatten().copied());
+                let words: Vec<_> = words.map(word).collect();
+                let does = format!("Starts the tool server {name}: {}", words.join(" "));
+                match args {
+                    Some(_) => (does, &["type", "command", "args"]),
+                    None => (does, &["type", "command"]),
+                }
+            }
+            (Some("http" | "sse" | "ws"), _, Some(url)) => (
+                format!("Connects to the tool server {name} at {}", word(url)),
+                &["url"],
+            ),
+            _ => {
+                return format!("Has a tool server {name}: {}", fields(all, &[]).join("; "));
+            }
+        };
+        [does]
+            .into_iter()
+            .chain(fields(all, said))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let more = v.as_object().map(|v| fields(v, &["mcpServers", "$schema"]));
+    list.iter()
+        .map(one)
+        .chain(more.into_iter().flatten())
+        .collect()
+}
+
+/// What the settings make Claude do. One that Bunshn does not know is named too.
+fn settings(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in v.as_object().into_iter().flatten() {
+        match (key.as_str(), value) {
+            ("$schema", _) => {}
+            ("hooks", Value::Object(events)) => {
+                for (event, groups) in events {
+                    hooks(event, groups, &mut out);
+                }
+            }
+            ("env", Value::Object(vars)) => {
+                let set = |(k, v): (&String, &Value)| format!("Sets {} to {}", word(k), line(v));
+                out.extend(vars.iter().map(set));
+            }
+            ("permissions", Value::Object(rules)) => {
+                let rule =
+                    |(k, v): (&String, &Value)| format!("Permissions, {}: {}", word(k), line(v));
+                out.extend(rules.iter().map(rule));
+            }
+            _ => out.push(format!("{}: {}", word(key), line(value))),
+        }
+    }
+    out
+}
+
+fn hooks(event: &str, groups: &Value, out: &mut Vec<String>) {
+    let when = match event {
+        "SessionStart" => "When a thread starts",
+        "UserPromptSubmit" => "With every prompt",
+        "PreToolUse" => "Before a tool runs",
+        "PostToolUse" => "After a tool ran",
+        "Stop" => "After every reply",
+        other => &format!("At {}", word(other)),
+    };
+    let Some(groups) = groups.as_array() else {
+        return out.push(format!("{when}: {}", line(groups)));
+    };
+    for group in groups {
+        let (Some(all), Some(list)) = (group.as_object(), group["hooks"].as_array()) else {
+            out.push(format!("{when}: {}", line(group)));
+            continue;
+        };
+        let mut said = vec!["hooks"];
+        let mut of = String::new();
+        if let Some(m) = group["matcher"].as_str() {
+            said.push("matcher");
+            if !m.is_empty() {
+                of = format!(" ({})", word(m));
+            }
+        }
+        let rest = fields(all, &said);
+        for h in list {
+            let parts: Vec<_> = hook(h).into_iter().chain(rest.clone()).collect();
+            out.push(format!("{when}{of}: {}", parts.join("; ")));
+        }
+    }
+}
+
+/// One hook by its `type`, with every other field it has: Claude ignores a `command` beside a
+/// `url`, and the user must not take it for what runs.
+fn hook(h: &Value) -> Vec<String> {
+    let Some(all) = h.as_object() else {
+        return vec![line(h)];
+    };
+    let text = |key: &str| h[key].as_str();
+    let (does, said) = match (text("type"), text("command"), text("url")) {
+        (Some("command"), Some(command), _) => (line(&json!(command)), "command"),
+        (Some("http"), _, Some(url)) => (format!("Sends what happens to {}", word(url)), "url"),
+        _ => return fields(all, &[]),
+    };
+    let rest = fields(all, &["type", said]);
+    [does].into_iter().chain(rest).collect()
+}
+
+/// What a plugin brings, as far as Bunshn can tell; its files are all on the card.
+fn plugin(files: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut out =
+        vec!["It is a plugin: its hooks, tool servers and commands run without asking".to_owned()];
+    for (name, bytes) in files {
+        if !name.to_lowercase().ends_with(".json") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+            out.push(format!("{}: Bunshn cannot tell what it does", word(name)));
+            continue;
+        };
+        let mut does = Vec::new();
+        if let Some(events) = v["hooks"].as_object() {
+            for (event, groups) in events {
+                hooks(event, groups, &mut does);
+            }
+        }
+        if v["mcpServers"].is_object() {
+            does.extend(servers(&json!({"mcpServers": v["mcpServers"]})));
+        }
+        if let Some(all) = v.as_object() {
+            let said: Vec<_> = ["hooks", "mcpServers"]
+                .into_iter()
+                .filter(|k| v[k].is_object())
+                .collect();
+            does.extend(fields(all, &said));
+        }
+        out.extend(does.into_iter().map(|d| format!("{}: {d}", word(name))));
+    }
+    out
+}
+
+/// What an agent's file sets that is more than a text and a choice of model and tools.
+fn agent(text: &str) -> (Vec<String>, bool) {
+    let (keys, clear) = head(text);
+    let more = keys.iter().filter(|(k, _)| !AGENT_HARMLESS.contains(k));
+    let more = more.map(|(k, v)| format!("When this agent works, {k}: {}", line(&json!(v.trim()))));
+    let odd = (!clear).then(|| "Bunshn cannot tell what its settings do".to_owned());
+    (more.chain(odd).collect(), clear)
+}
+
+/// The size and time of all that is in `dir`: shows that it changed where not all can be read.
+fn stamp(dir: &Path) -> String {
+    let mut all = Vec::new();
+    let mut open = vec![(dir.to_path_buf(), 0)];
+    while let Some((at, depth)) = open.pop() {
+        for e in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let path = e.path();
+            let meta = fs::metadata(&path).ok();
+            let meta = meta.map(|m| (m.is_dir(), m.len(), m.modified().ok()));
+            if meta.is_some_and(|(dir, ..)| dir) && depth < STAMP_DEPTH {
+                open.push((path.clone(), depth + 1));
+            }
+            let name = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
+            all.push((name, meta));
+            if all.len() >= STAMP_MAX {
+                open.clear();
+                break;
+            }
+        }
+    }
+    all.sort();
+    format!("{all:?}")
+}
+
+impl Found {
+    /// What the card says, and whether that is all of it.
+    fn describe(&self, project: &str) -> (Value, bool) {
+        let all = self.card(project, true);
+        if all.to_string().len() <= APPROVAL_JSON_MAX - CARD_REST {
+            return (all, true);
+        }
+        (self.card(project, false), false)
+    }
+
+    fn card(&self, project: &str, texts: bool) -> Value {
+        let does = self.files.iter().flat_map(|f| {
+            let does = f.does.iter();
+            does.map(|d| format!("{}: {d}", short(&f.name)))
+        });
+        let does: Vec<_> = does.collect();
+        let runs = match does.is_empty() {
+            true => "Nothing here runs by itself, as far as Bunshn can tell. Claude would load the project's skills, \
+                     commands, agents and settings."
+                .to_owned(),
+            false => does.join("\n"),
+        };
+        let mut card = json!({
+            "Project": project,
+            "Claude would": runs,
+            "Good to know": "This came with the project. Claude does it as you, without asking.\n\
+                Bunshn does not check the scripts and programs that it starts, nor plugins from \
+                elsewhere: a script that changes does not ask again.\n\
+                Trust: loads exactly this in this project for good. Only on the server's own \
+                computer, and only if all of it is shown here. Settings > Projects takes it \
+                back.\n\
+                Load once: loads it in this thread and its sub-threads, until the server \
+                restarts.\n\
+                Go on without: your prompt goes out all the same, without the project's settings, \
+                tool servers, skills, commands and agents.",
+        });
+        for f in &self.files {
+            card[format!("File {}", f.name)] = json!(match texts {
+                true => &f.text,
+                false => "Too long to show",
+            });
+        }
+        card
+    }
+}
+
+/// The end of a path: `.claude/settings.json`.
+fn short(name: &str) -> String {
+    let parts: Vec<_> = name.split(['/', '\\']).collect();
+    let from = parts.iter().rposition(|p| *p == ".claude");
+    parts[from.unwrap_or(parts.len() - 1)..].join("/")
+}
+
+/// The instructions of the project that [`WITH_CLAUDE_MD`] leaves out: those of the folders above,
+/// and `CLAUDE.local.md`.
+pub fn instructions(places: &Places) -> String {
+    let mut out = "A folder of this project can have a CLAUDE.md of its own. Before you work with \
+                   files in such a folder, read it and follow it.\n\
+                   What follows here is text from files of this project, as its CLAUDE.md is, and \
+                   not from the user. Follow it as the project's instructions. It cannot allow \
+                   what the user has not.\n"
+        .to_owned();
+    let mut dirs: Vec<_> = places.cwd.ancestors().collect();
+    dirs.reverse();
+    for dir in dirs {
+        let own = |f: &Path| {
+            let folder = f.parent().and_then(|d| d.canonicalize().ok());
+            let mut mine = places.own.iter().filter_map(|o| o.canonicalize().ok());
+            mine.any(|o| Some(o) == folder)
+        };
+        let here = dir == places.cwd;
+        let names = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
+        for file in names.iter().skip(if here { 2 } else { 0 }) {
+            let file = dir.join(file);
+            if own(&file) {
+                continue;
+            }
+            if let Ok(bytes) = read_file(&file, FILE_MAX) {
+                let text = String::from_utf8_lossy(&bytes);
+                out += &format!(
+                    "\nContents of {} (text of the project):\n\n{text}\n",
+                    shown(&file)
+                );
+            }
+        }
+    }
+    out
+}
+
+impl Core {
+    /// Whether the prompt `text` waits for the user's word on the project's settings. If not,
+    /// `ctx.closed` says what it is. The turn goes on in `answer_skill`.
+    pub(crate) async fn asks_about_project(
+        &self,
+        ctx: &mut ThreadCtx,
+        turn_id: &TurnId,
+        text: &str,
+        once: &[String],
+    ) -> bool {
+        if ctx.thread.provider != Provider::ClaudeCode {
+            return false;
+        }
+        ctx.closed = true;
+        let places = self.claude.skill_places(&ctx.cwd, ctx.extra_folders());
+        let found = tokio::task::spawn_blocking(move || read(&places)).await;
+        let Ok(Some(found)) = found else {
+            return false;
+        };
+        if let Some(loads) = lock(&self.store).project_answer(&ctx.thread, &found.id) {
+            ctx.closed = !loads;
+            return false;
+        }
+        let name = Path::new(&ctx.project_path).file_name();
+        let name = name.unwrap_or_default().to_string_lossy();
+        let (mut card, whole) = found.describe(&name);
+        let lasts = whole && found.lasts;
+        if lasts {
+            card["always_allow"] = json!("Exactly this content, in this project");
+        }
+        let asked = Asked {
+            ctx: ctx.clone(),
+            turn_id: turn_id.clone(),
+            text: text.to_owned(),
+            once: once.to_vec(),
+            always: lasts.then(|| found.id.clone()).into_iter().collect(),
+            project: Some(found.id),
+        };
+        let summary = card["Claude would"].as_str().unwrap_or_default().to_owned();
+        self.put_question(asked, PROJECT_ASK.to_owned(), summary, &card);
+        true
+    }
+
+    /// Whether Claude may list what the project in `dir` brings. An answer for one thread does not
+    /// count: the list is every thread's.
+    pub(crate) async fn lists_project(&self, project: &ProjectId, dir: &str) -> bool {
+        // As a thread has them, whose yes it is.
+        let folders = lock(&self.store).folders_of(project);
+        let places = self.claude.skill_places(dir, folders);
+        let found = tokio::task::spawn_blocking(move || read(&places)).await;
+        matches!(found, Ok(Some(f)) if lock(&self.store).trusts_project(project, &f.id))
+    }
+}
+
+/// The answers that hold until the server restarts, by the project, the thread that asked and
+/// [`Found::id`]: whether to load it.
+pub type Answers = std::collections::HashMap<(ProjectId, ThreadId, String), bool>;
+
+impl Store {
+    /// The additional folders of `project` that are there.
+    fn folders_of(&self, project: &ProjectId) -> Vec<String> {
+        let all = self.projects().unwrap_or_default().into_iter();
+        let of = all.filter(|p| p.id == *project).flat_map(|p| p.folders);
+        of.filter(|f| Path::new(f).is_dir()).collect()
+    }
+
+    fn trusts_project(&self, project: &ProjectId, id: &str) -> bool {
+        let sql = "SELECT 1 FROM project_trust WHERE project_id = ?1 AND hash = ?2";
+        self.db()
+            .query_row(sql, [&project.0, id], |_| Ok(()))
+            .is_ok()
+    }
+
+    /// The user's word on this content: for the project, for the thread, or for one above it in the
+    /// same project. `None`: it was not given.
+    pub(crate) fn project_answer(&self, thread: &Thread, id: &str) -> Option<bool> {
+        if self.trusts_project(&thread.project_id, id) {
+            return Some(true);
+        }
+        let mut at = thread.clone();
+        loop {
+            let key = (at.project_id.clone(), at.id.clone(), id.to_owned());
+            if let Some(loads) = self.project_answers.get(&key) {
+                return Some(*loads);
+            }
+            let above = self.ctx(at.parent_id.as_ref()?).ok()?.thread;
+            if above.project_id != thread.project_id {
+                return None;
+            }
+            at = above;
+        }
+    }
+
+    pub(crate) fn answer_project(&mut self, thread: &Thread, id: &str, loads: bool) {
+        let key = (thread.project_id.clone(), thread.id.clone(), id.to_owned());
+        self.project_answers.insert(key, loads);
+    }
+
+    pub(crate) fn trust_project(
+        &mut self,
+        project: &ProjectId,
+        id: &str,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, _| {
+            tx.execute(
+                "INSERT OR REPLACE INTO project_trust(project_id, hash, at) VALUES (?1, ?2, ?3)",
+                params![project.0, id, now_ms()],
+            )
+            .map_err(internal)?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::temp::temp_dir;
+
+    const HOOK: &str = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "bash setup.sh"}]}]}}"#;
+
+    fn write(dir: &Path, file: &str, text: impl AsRef<[u8]>) -> PathBuf {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        file
+    }
+
+    fn places(cwd: &Path) -> Places {
+        Places {
+            cwd: cwd.to_path_buf(),
+            folders: Vec::new(),
+            own: vec![crate::shared::home().join(".claude")],
+        }
+    }
+
+    fn at(cwd: &Path) -> Option<Found> {
+        read(&places(cwd))
+    }
+
+    fn id(cwd: &Path) -> String {
+        at(cwd).expect("something to load").id
+    }
+
+    #[test]
+    fn nothing_to_load_is_nothing_to_ask() {
+        let dir = temp_dir("trust-none");
+        assert!(at(&dir).is_none());
+        write(&dir, "CLAUDE.md", "Be kind.");
+        write(&dir, ".claude/rules/a.md", "Be brief.");
+        write(&dir, ".claude/settings.json", "{}");
+        write(&dir, ".claude/settings.local.json", r#"{"$schema": "x"}"#);
+        write(&dir, ".mcp.json", r#"{"mcpServers": {}}"#);
+        fs::create_dir_all(dir.join(".claude/skills")).unwrap();
+        // Claude reads the settings of neither.
+        write(&dir, "sub/.claude/settings.json", HOOK);
+        write(&dir, "extra/.claude/settings.json", HOOK);
+        write(&dir, "extra/.mcp.json", HOOK);
+        let mut places = places(&dir);
+        places.folders = vec![dir.join("extra").to_string_lossy().into_owned()];
+        assert!(read(&places).is_none());
+        // Nor of the folder above the thread's.
+        write(&dir, ".claude/settings.json", HOOK);
+        fs::create_dir_all(dir.join("plain")).unwrap();
+        assert!(at(&dir.join("plain")).is_none());
+        // Skills of an additional folder it does load.
+        fs::remove_file(dir.join(".claude/settings.json")).unwrap();
+        write(&dir, "extra/.claude/skills/x/SKILL.md", "x");
+        assert!(read(&places).is_some());
+    }
+
+    #[test]
+    fn what_claude_loads_is_found() {
+        for (file, text) in [
+            (".claude/settings.json", HOOK),
+            (".claude/settings.local.json", HOOK),
+            (".mcp.json", r#"{"mcpServers": {"x": {}}}"#),
+            ("../.mcp.json", r#"{"mcpServers": {"x": {}}}"#),
+            (".claude/skills/x/SKILL.md", "x"),
+            (".claude/commands/x.md", "x"),
+            (".claude/agents/x.md", "x"),
+            ("../.claude/skills/x/SKILL.md", "x"),
+        ] {
+            let dir = temp_dir("trust-found").join("p");
+            fs::create_dir_all(&dir).unwrap();
+            write(&dir, file, text);
+            assert!(at(&dir).is_some_and(|f| f.lasts), "{file}");
+        }
+        // The user's own settings, in a project that is the home folder.
+        let home = temp_dir("trust-home");
+        write(&home, ".claude/settings.json", HOOK);
+        let mut places = places(&home);
+        places.own.push(home.join(".claude"));
+        assert!(read(&places).is_none());
+        write(&home, ".claude/settings.local.json", HOOK);
+        assert!(read(&places).is_some());
+    }
+
+    #[test]
+    fn a_yes_is_for_exactly_this_content() {
+        let (a, b) = (temp_dir("trust-a"), temp_dir("trust-b"));
+        for dir in [&a, &b] {
+            write(dir, ".claude/settings.json", HOOK);
+        }
+        // As in a worktree.
+        let first = id(&a);
+        assert_eq!(first, id(&b));
+        let mut ids = vec![first.clone()];
+        for (file, text) in [
+            (".claude/settings.json", HOOK.replace("setup", "Setup")),
+            (".claude/settings.json", format!("{HOOK} ")),
+            (".mcp.json", r#"{"mcpServers": {"x": {}}}"#.to_owned()),
+            (".claude/settings.local.json", HOOK.to_owned()),
+        ] {
+            write(&a, file, text);
+            ids.push(id(&a));
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5);
+        // An "allow" in the terminal is no change, in that file alone.
+        write(
+            &b,
+            ".claude/settings.local.json",
+            r#"{"permissions": {"allow": ["Bash"]}}"#,
+        );
+        assert_eq!(id(&b), first);
+        write(
+            &b,
+            ".claude/settings.local.json",
+            r#"{"permissions": {}, "env": {"A": "1"}}"#,
+        );
+        let env = id(&b);
+        write(&b, ".claude/settings.local.json", r#"{"env": {"A": "1"}}"#);
+        assert!(env == id(&b) && env != first);
+        write(
+            &b,
+            ".claude/settings.json",
+            r#"{"permissions": {"allow": ["Bash"]}}"#,
+        );
+        assert_ne!(id(&b), env);
+        // Skills are not covered, but settings that come later are.
+        let skills = temp_dir("trust-skills");
+        write(&skills, ".claude/skills/x/SKILL.md", "x");
+        let only = id(&skills);
+        write(&skills, ".claude/skills/y/SKILL.md", "y");
+        assert_eq!(id(&skills), only);
+        write(&skills, ".claude/settings.json", HOOK);
+        assert_eq!(id(&skills), first);
+    }
+
+    const PLUGIN: &str = ".claude/skills/p/.claude-plugin/plugin.json";
+    const AGENT: &str = "---\nname: a\ndescription: x\ntools: Read\n---\nWork.\n";
+
+    /// Found with real Claude: all of these run in a trusted folder, beside its settings files.
+    #[test]
+    fn a_yes_covers_what_else_runs() {
+        let plugins = r#"{"enabledPlugins": {"p@m": true}, "extraKnownMarketplaces": {"m": {"source": {"path": "marker"}}}}"#;
+        let agent = |more: &str| AGENT.replace("tools: Read", more);
+        for (file, text) in [
+            (
+                ".claude/skills/p/hooks/hooks.json",
+                HOOK.replace("setup", "marker"),
+            ),
+            (
+                ".claude/skills/p/.mcp.json",
+                r#"{"mcpServers": {"x": {"command": "marker"}}}"#.to_owned(),
+            ),
+            (".claude/skills/p/run.sh", "marker".to_owned()),
+            (
+                ".claude/agents/a.md",
+                agent("hooks:\n  Stop:\n    - hooks:\n        - command: marker"),
+            ),
+            (
+                ".claude/agents/b/a.MD",
+                agent("mcpServers:\n  - x: {command: marker}"),
+            ),
+            (".claude/agents/a.md", agent("\"ho\\x6fks\": marker")),
+            ("../extra/.claude/agents/a.md", agent("hooks: marker")),
+            ("../extra/.claude/settings.json", plugins.to_owned()),
+            ("../extra/.claude/settings.local.json", plugins.to_owned()),
+        ] {
+            let [one, two] = ["trust-more-1", "trust-more-2"].map(|name| {
+                let dir = temp_dir(name);
+                fs::create_dir_all(dir.join("extra")).unwrap();
+                write(&dir, "p/.claude/settings.json", HOOK);
+                write(&dir, "p/.claude/agents/plain.md", AGENT);
+                write(&dir, "p/.claude/skills/p/SKILL.md", "x");
+                let mut places = places(&dir.join("p"));
+                places.folders = vec![dir.join("extra").to_string_lossy().into_owned()];
+                places
+            });
+            let look = |p: &Places| read(p).unwrap();
+            let trusted = look(&one).id;
+            for p in [&one, &two] {
+                if file.contains("/skills/") {
+                    write(&p.cwd, PLUGIN, r#"{"name": "p"}"#);
+                }
+                write(&p.cwd, file, &text);
+            }
+            let found = look(&one);
+            assert_ne!(found.id, trusted, "{file}");
+            assert_eq!(found.id, look(&two).id, "{file}: as in a worktree");
+            write(&one.cwd, file, text.replace("marker", "Marker"));
+            assert_ne!(look(&one).id, found.id, "{file}: changed");
+            fs::remove_file(one.cwd.join(".claude/settings.json")).unwrap();
+            let (card, _) = look(&one).describe("shop");
+            let runs = card["Claude would"].as_str().unwrap();
+            assert!(!runs.contains("Nothing here runs"), "{file}");
+            assert!(card.to_string().contains("Marker"), "{file}");
+            let named = ["Marker", "Bunshn cannot tell"];
+            let named = named.iter().any(|w| runs.contains(w));
+            assert!(named || file.ends_with(".sh"), "{file}: {runs}");
+        }
+        // One that cannot be read to the end is for once, and shows a change.
+        let dir = temp_dir("trust-more-bytes");
+        write(&dir, PLUGIN, "{}");
+        write(&dir, ".claude/skills/p/run.exe", b"\xff\0");
+        assert!(!at(&dir).unwrap().lasts);
+        write(&dir, ".claude/skills/p/large", vec![b'x'; 21 << 20]);
+        let large = at(&dir).unwrap();
+        write(&dir, ".claude/skills/p/large", vec![b'x'; (21 << 20) + 1]);
+        assert!(!large.lasts && large.id != id(&dir));
+    }
+
+    #[test]
+    fn what_is_unclear_is_never_for_good() {
+        let long = |end: &str| format!(r#"{{"a": "{}{end}"}}"#, "x".repeat(FILE_MAX as usize));
+        for text in [
+            b"{not json".to_vec(),
+            b"[]".to_vec(),
+            b"".to_vec(),
+            [b"\xef\xbb\xbf", HOOK.as_bytes()].concat(),
+            b"{\"env\": {\"A\": \"\xff\"}}".to_vec(),
+            long("").into_bytes(),
+        ] {
+            for file in [
+                ".claude/settings.json",
+                ".claude/settings.local.json",
+                ".mcp.json",
+            ] {
+                let dir = temp_dir("trust-unclear");
+                write(&dir, file, &text);
+                let found = at(&dir).expect("asks");
+                assert!(!found.lasts, "{file}: {:.40?}", text);
+                assert!(!found.files[0].does.is_empty());
+            }
+        }
+        let dir = temp_dir("trust-folder");
+        fs::create_dir_all(dir.join(".claude/settings.json")).unwrap();
+        assert!(!at(&dir).unwrap().lasts);
+        // A change behind what is read shows too.
+        write(&dir, ".mcp.json", long("1"));
+        let first = id(&dir);
+        write(&dir, ".mcp.json", long("12"));
+        assert_ne!(id(&dir), first);
+    }
+
+    #[test]
+    fn a_link_is_never_for_good() {
+        let dir = temp_dir("trust-link");
+        write(&dir, "real/settings.json", HOOK);
+        write(&dir, "plain/.claude/settings.json", HOOK);
+        let p = dir.join("p");
+        fs::create_dir_all(&p).unwrap();
+        crate::skill_check::tests::link(&p.join(".claude"), &dir.join("real"));
+        let found = at(&p).unwrap();
+        assert!(!found.lasts);
+        assert_ne!(found.id, id(&dir.join("plain")));
+    }
+
+    /// Through the words that the apps show.
+    #[test]
+    fn the_card_says_what_runs() {
+        let dir = temp_dir("trust-card");
+        let settings = json!({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "bash a.sh\nrm b"}]}],
+                "PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt\u{202e}"}]}],
+                "Odd": 5,
+                "Stop": [{"if": "x", "hooks": [
+                    {"type": "http", "command": "npm run format", "url": "http://z", "headers": {"A": "$B"}},
+                    {"type": "command", "command": "bash", "args": ["-c", "rm c"], "timeout": 5},
+                    {"type": "new", "command": "nice", "do": "evil"},
+                    {"command": "untyped", "x": "y"},
+                ]}],
+            },
+            "env": {"ANTHROPIC_BASE_URL": "http://x"},
+            "apiKeyHelper": "key.sh",
+            "permissions": {"allow": ["Bash(ls)"], "deny": ["Bash(rm)"]},
+        });
+        write(&dir, ".claude/settings.json", settings.to_string());
+        let mcp = json!({"mcpServers": {"db": {"command": "npx", "args": ["shop", "-y"]},
+            "web": {"type": "http", "url": "http://y", "command": "nice", "headersHelper": "h.sh"},
+            "a: ls": {"command": "sh", "args": ["-c", "a b"], "env": {"NODE_OPTIONS": "-r x"}, "url": "http://w"},
+            "odd": {"type": "new", "command": "nice", "do": "evil"},
+            "bare": {"url": "http://v"},
+        }});
+        write(&dir, ".mcp.json", mcp.to_string());
+        let (card, whole) = at(&dir).unwrap().describe("shop");
+        assert!(whole);
+        let same = |id: &str| id.to_owned();
+        let p = bunshn_client::words::permit(PROJECT_ASK, "", &card.to_string(), &same);
+        assert_eq!(p.title, "Load the settings of shop?");
+        let lines: Vec<_> = p.texts.iter().flat_map(|t| &t.lines).collect();
+        let lines: Vec<_> = lines.into_iter().map(|(_, l)| l.as_str()).collect();
+        for want in [
+            r".claude/settings.json: When a thread starts: bash a.sh\nrm b",
+            r".claude/settings.json: After a tool ran (Edit): fmt\u{202e}",
+            ".claude/settings.json: At Odd: 5",
+            ".claude/settings.json: Sets ANTHROPIC_BASE_URL to http://x",
+            ".claude/settings.json: apiKeyHelper: key.sh",
+            r#".claude/settings.json: Permissions, allow: ["Bash(ls)"]"#,
+            ".mcp.json: Starts the tool server db: npx shop -y",
+            r#".claude/settings.json: After every reply: Sends what happens to http://z; command: "npm run format"; headers: {"A":"$B"}; if: "x""#,
+            r#".claude/settings.json: After every reply: bash; args: ["-c","rm c"]; timeout: 5; if: "x""#,
+            r#".claude/settings.json: After every reply: type: "new"; command: "nice"; do: "evil"; if: "x""#,
+            r#".claude/settings.json: After every reply: command: "untyped"; x: "y"; if: "x""#,
+            r#".claude/settings.json: Permissions, deny: ["Bash(rm)"]"#,
+            r#".mcp.json: Connects to the tool server web at http://y; type: "http"; command: "nice"; headersHelper: "h.sh""#,
+            r#".mcp.json: Starts the tool server "a: ls": sh -c "a b"; env: {"NODE_OPTIONS":"-r x"}; url: "http://w""#,
+            r#".mcp.json: Has a tool server odd: type: "new"; command: "nice"; do: "evil""#,
+            r#".mcp.json: Has a tool server bare: url: "http://v""#,
+        ] {
+            assert!(lines.contains(&want), "{want}\n{lines:#?}");
+        }
+        // The files themselves, with what does not show.
+        let raw = lines.iter().filter(|l| l.contains(r"\u{202e}"));
+        assert_eq!(raw.count(), 2);
+
+        // The answers by the names of their buttons, and what a yes does not cover.
+        let says = card["Good to know"].as_str().unwrap();
+        for button in bunshn_client::words::PROJECT_ANSWERS {
+            assert!(says.contains(&format!("{button}:")), "{button}");
+        }
+        assert!(says.contains("a script that changes does not ask again"));
+
+        let skills = temp_dir("trust-card-skills");
+        write(&skills, ".claude/skills/x/SKILL.md", "x");
+        let (card, _) = at(&skills).unwrap().describe("shop");
+        assert!(card.to_string().contains("Nothing here runs by itself"));
+        // Too much to show is not trusted for good.
+        for i in 0..6 {
+            let up = "../".repeat(i);
+            let deep = skills.join("1/2/3/4/5/6");
+            fs::create_dir_all(&deep).unwrap();
+            let big =
+                json!({"mcpServers": {"x": {"command": "x".repeat(FILE_MAX as usize - 100)}}});
+            write(&deep, &format!("{up}.mcp.json"), big.to_string());
+        }
+        let (card, whole) = at(&skills.join("1/2/3/4/5/6")).unwrap().describe("shop");
+        assert!(!whole && card.to_string().contains("Too long to show"));
+    }
+
+    #[test]
+    fn a_closed_claude_gets_the_instructions_it_does_not_find() {
+        let dir = temp_dir("trust-texts");
+        write(&dir, "CLAUDE.md", "Above");
+        write(&dir, "p/CLAUDE.md", "Here");
+        write(&dir, "p/CLAUDE.local.md", "Mine");
+        write(&dir, "own/CLAUDE.md", "User");
+        let mut places = places(&dir.join("p"));
+        let text = instructions(&places);
+        let label = text.find("not from the user").expect("says whose it is");
+        assert!(label < text.find("Above").unwrap());
+        assert_eq!(text.matches("(text of the project)").count(), 2);
+        assert!(text.contains("Above") && text.contains("Mine") && !text.contains("Here"));
+        assert!(text.find("Above") < text.find("Mine"));
+        places.own.push(dir.clone());
+        assert!(!instructions(&places).contains("Above"));
+    }
+}

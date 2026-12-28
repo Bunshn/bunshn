@@ -595,7 +595,12 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
     if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
     else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over)
     else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
-    else Instead(app, ask, online, over) {
+    else if (ask.settings) {
+        if (!over) Actions {
+            Primary("Load once", online) { app.core.answer(ask.id, Answer.ONCE) }
+            Quiet("Go on without", online) { app.core.answer(ask.id, Answer.NO) }
+        }
+    } else Instead(app, ask, online, over) {
         Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
         if (ask.always) Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
         Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }

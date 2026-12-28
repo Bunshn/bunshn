@@ -87,6 +87,8 @@ pub struct Store {
     pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
+    /// Here for the same reason: whether Claude may load a project's settings.
+    pub(crate) project_answers: crate::project_trust::Answers,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
     /// The last reading of each harness's plan.
@@ -128,6 +130,9 @@ pub struct ThreadCtx {
     pub rewind_note: Option<String>,
     /// The turn works on the thread's goal.
     pub goal: Option<crate::goal::GoalRun>,
+    /// Claude gets the prompt without the project's settings, whatever is said meanwhile
+    /// (`project_trust.rs`).
+    pub closed: bool,
 }
 
 impl ThreadCtx {
@@ -766,6 +771,7 @@ impl Store {
         crate::setup::set_up(&db)?;
         db.execute_batch(crate::repo_actions::SCHEMA)?;
         db.execute_batch(crate::skill_ask::SCHEMA)?;
+        db.execute_batch(crate::project_trust::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -801,6 +807,7 @@ impl Store {
             setup_news: Default::default(),
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
+            project_answers: Default::default(),
             held_projects: Default::default(),
             limits_read: Vec::new(),
             suggested_early: Default::default(),
@@ -2592,6 +2599,7 @@ impl Store {
                         asked: String::new(),
                         rewind_note: r.get("rewind_note")?,
                         goal: None,
+                        closed: false,
                     })
                 },
             )
@@ -4555,6 +4563,8 @@ impl Store {
                 tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM skills_trust WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM project_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
