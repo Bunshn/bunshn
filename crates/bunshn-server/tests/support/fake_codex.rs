@@ -19,7 +19,8 @@
 //! concerns. A goal (`thread/goal/set`) begins a turn of its own for every round, as Codex 0.180
 //! does (`Fake::rounds`); `[own goal]` has the model set one itself, `[unseen goal]` begins a round
 //! after the turn, of a goal that was never told.
-//! With a file `hang-start` there, that thread is never opened, and with `slow-start` a new one late.
+//! With a file `hang-start` there, that thread is never opened, with `slow-start` a new one late,
+//! and with `hold-start` once that file is gone.
 
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -456,6 +457,9 @@ fn main() {
                 }
                 if PathBuf::from(cwd).join("slow-start").exists() {
                     std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                while PathBuf::from(cwd).join("hold-start").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 fake.open(&id, thread, p);
             }

@@ -22916,7 +22916,7 @@ async fn codex_waits_for_a_yes_to_the_projects_settings() {
 async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     put(&dir, ".codex/config.toml", "# 1");
-    put(&dir, "slow-start", "");
+    put(&dir, "hold-start", "");
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let me = rig.thread.clone();
@@ -22930,6 +22930,7 @@ async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
     let (ok, why) = completed(&rig.wait_idle_after_turn().await);
     assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
     assert!(!rig.codex_log().contains("process "), "still starting");
+    std::fs::remove_file(dir.join("hold-start")).unwrap();
     codex_logs(&rig, "ended thr_", 1).await;
     // And the next prompt has a thread of its own.
     rig.turn("[text]").await;
