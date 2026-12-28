@@ -6,13 +6,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -449,12 +451,13 @@ private fun Plan(tasks: List<Task>) {
 /** Everything that works below the open chat, each under the thread it works for, and what did. */
 @Composable
 fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> Unit) {
-    val list by produceState(app.core.work(), version) {
-        value = app.core.work()
+    var more by rememberSaveable { mutableIntStateOf(0) }
+    val list by produceState(app.core.work(more.toUInt()), version, more) {
+        value = app.core.work(more.toUInt())
         // The last line of a command is no news for the rest of the app.
         while (value.going > 0u) {
             delay(1000)
-            value = app.core.work()
+            value = app.core.work(more.toUInt())
         }
     }
     Sheet(onClose) { close ->
@@ -485,7 +488,10 @@ fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> U
                     }
                 }
             }
-            if (list.more > 0u) Text("${list.more} more finished", Modifier.padding(vertical = 6.dp), color = muted, style = small)
+            // Each row is drawn, on screen or not.
+            if (list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
+                Text("${list.more} more finished", style = small)
+            }
         }
     }
 }

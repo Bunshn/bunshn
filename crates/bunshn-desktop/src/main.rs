@@ -64,6 +64,7 @@ mod palette;
 mod panel;
 mod picker;
 mod place;
+mod plans;
 mod prefs;
 mod preview;
 mod projects;
@@ -207,6 +208,8 @@ struct BunshnApp {
     work_open: bunshn_client::workers::Opened,
     /// The lines under the pointer, of this chat.
     work_held: Option<(ThreadId, workers::Lines)>,
+    /// The chat whose Work list shows more of what is finished, and how many.
+    work_more: Option<(ThreadId, usize)>,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -297,6 +300,10 @@ struct BunshnApp {
     review: review::Review,
     open_in: open_in::OpenIn,
     offers: panel::Offers,
+    /// The documents that agents began while this app ran: each opens by itself once.
+    plans: HashSet<edits::Key>,
+    /// The documents that a thread writes, by that thread, until its turn is over.
+    writing: HashSet<(ThreadId, edits::Key)>,
     takeover: takeover::Takeover,
     pull: pull::Pull,
     /// The thread whose failing checks a message is being written about.
@@ -639,6 +646,8 @@ impl BunshnApp {
             diff: diff::DiffPanel::new(),
             open_in: Default::default(),
             offers: Default::default(),
+            plans: Default::default(),
+            writing: Default::default(),
             takeover: Default::default(),
             pull: Default::default(),
             fixing: None,
@@ -742,6 +751,7 @@ impl BunshnApp {
             work: Default::default(),
             work_open: Default::default(),
             work_held: None,
+            work_more: None,
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
@@ -1908,6 +1918,14 @@ impl BunshnApp {
                     let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
                     self.unsent.texts.remove(&begun);
                 }
+                let acted = match &ev {
+                    Event::ToolCallFinished { call_id, ok, .. } => {
+                        Some(ok.then(|| call_id.clone()))
+                    }
+                    Event::TurnCompleted { .. } => Some(None),
+                    _ => None,
+                };
+                let over = matches!(ev, Event::TurnCompleted { .. });
                 self.notify_event(&ev, window, cx);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
@@ -1930,8 +1948,14 @@ impl BunshnApp {
                     kid.apply(ev);
                     self.sync_kid_list();
                     if started || ended {
-                        self.load_kid_turns(thread_id, cx);
+                        self.load_kid_turns(thread_id.clone(), cx);
                     }
+                }
+                if started {
+                    self.writing.retain(|(by, _)| *by != thread_id);
+                }
+                if let Some(call) = acted {
+                    self.writer_acted(&thread_id, call.as_deref(), over, window, cx);
                 }
             }
         }
@@ -2237,7 +2261,9 @@ impl Render for BunshnApp {
                 })
                 .clone();
             self.shell_key = key.clone();
-            let mut group = h_resizable(SharedString::from(key)).with_state(&state);
+            // One name whatever is beside the chat: with another, all that is open or has the
+            // focus in it would be made anew as an agent's plan opens the dock.
+            let mut group = h_resizable("shell").with_state(&state);
             if let Some(sidebar) = sidebar {
                 group = group.child(
                     resizable_panel()
@@ -2347,6 +2373,17 @@ impl BunshnApp {
                 max: PANEL_MAX,
             },
         )
+    }
+
+    /// With the dock beside the chat, the sidebar stays if it is there.
+    fn dock_leaves_sidebar(&self, window: &Window, cx: &App) -> bool {
+        let dock = layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        };
+        let (win_w, open) = (window.viewport_size().width, self.settings.sidebar_open);
+        let plan = layout::plan(win_w.as_f32(), self.sidebar_width(cx), open, Some(dock));
+        plan.sidebar == open
     }
 
     /// Current sidebar width (the user can drag it); the default until it has been measured.

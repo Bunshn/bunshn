@@ -349,6 +349,24 @@ pub fn shown_place(
     })
 }
 
+/// Beside a document that an agent still writes.
+pub const BEING_WRITTEN: &str = "Being written";
+
+/// The file or page that a step shows as a plan which the agent now begins to write
+/// (`show` with `writing`), in the workspace at `root`. It is being written until the turn ends
+/// (`asks::turn_goes_on`).
+pub fn written_place(name: &str, input_json: &str, root: &str) -> Option<ShownPlace> {
+    own_tool(name).filter(|tool| *tool == "show")?;
+    let v: Value = serde_json::from_str(input_json).ok()?;
+    // Some models write it as text.
+    let writing = v["writing"].as_bool() == Some(true) || v["writing"].as_str() == Some("true");
+    match shown_place(name, input_json, root, None).filter(|_| writing)? {
+        ShownPlace::File { path, .. } => Some(ShownPlace::File { path, line: None }),
+        page @ ShownPlace::Page(_) => Some(page),
+        _ => None,
+    }
+}
+
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
 pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Option<BunshnCall> {
     let tool = bunshn_tool(name, v)?;
@@ -2130,5 +2148,37 @@ mod tests {
             "Changed 1 file, ran 1 command, 2 other actions"
         );
         assert_eq!(run_summary(&[("wrench", "x")]), "Used 1 tool");
+    }
+
+    #[test]
+    fn only_a_document_shown_with_writing_is_being_written() {
+        let place = |input: &str| written_place("mcp__bunshn__show", input, "/w/p");
+        let plan = ShownPlace::File {
+            path: "docs/plan.md".into(),
+            line: None,
+        };
+        for input in [
+            r#"{"file":"docs/plan.md","writing":true}"#,
+            r#"{"file":"/w/p/docs/plan.md","writing":"true","line":3}"#,
+        ] {
+            assert_eq!(place(input).as_ref(), Some(&plan), "{input}");
+        }
+        assert_eq!(
+            place(r#"{"page":2,"writing":true}"#),
+            Some(ShownPlace::Page(2))
+        );
+        for input in [
+            r#"{"file":"docs/plan.md"}"#,
+            r#"{"file":"docs/plan.md","writing":false}"#,
+            r#"{"diff":true,"writing":true}"#,
+            r#"{"command":2,"writing":true}"#,
+            "{",
+        ] {
+            assert_eq!(place(input), None, "{input}");
+        }
+        assert_eq!(
+            written_place("Write", r#"{"file":"a.md","writing":true}"#, ""),
+            None
+        );
     }
 }

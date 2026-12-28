@@ -11627,11 +11627,15 @@ async fn an_agent_shows_the_user_a_place() {
         json!({"file": "gone.rs"}),
         json!({"page": id + 1}),
         json!({"page": id, "file": "b.txt"}),
+        json!({"diff": true, "writing": true}),
     ] {
         assert!(mcp.tool("show", args.clone()).await.is_err(), "{args}");
     }
     mcp.tool("show", json!({"page": id})).await.unwrap();
     assert_eq!(seen().await, ShownPlace::Page(id));
+    let plan = json!({"file": "src/Loader.rs", "writing": true});
+    mcp.tool("show", plan).await.unwrap();
+    assert_eq!(seen().await, file("src/Loader.rs", None));
 
     // A deleted file has changes, though it cannot be opened.
     let diff = |path: Option<&str>| ShownPlace::Diff {

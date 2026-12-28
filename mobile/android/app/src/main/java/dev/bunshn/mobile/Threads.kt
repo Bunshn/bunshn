@@ -188,6 +188,16 @@ fun ThreadsScreen(
                         )
                     }
 
+                    is ListItem.Finished -> Line(row.depth.toInt(), {
+                        go {
+                            app.workOf = row.of
+                            app.core.open(row.of)
+                        }
+                    }) {
+                        Text(row.text, Modifier.weight(1f), muted)
+                        Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
+                    }
+
                     ListItem.Settled -> Fold(R.drawable.circle_check, "Settled", settled) {
                         settled = !settled
                         // They come below, where there may be no room left on the screen.

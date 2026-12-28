@@ -158,6 +158,8 @@ pub enum Item {
         /// "Running · 12 min · its last line", "Line 12", "Scratchpad · 2 of 4 tasks done".
         line: String,
         is: CommandIs,
+        /// An agent is writing it now.
+        written: bool,
     },
     /// What was started one after another: sub-threads, helpers and commands.
     Workers {

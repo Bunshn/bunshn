@@ -277,19 +277,25 @@ private fun Page(app: App, id: String, here: PadTab, online: Boolean, version: I
     if (shown.isEmpty()) return Box(Modifier.fillMaxSize().padding(28.dp), Alignment.Center) {
         Text("This page is empty.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    Blocks(app, shown, version, online) { app.core.tick(id, here.id, it.at, it.line) }
+}
+
+/** Markdown in its parts. Without `onTick` its tasks are only to be read. */
+@Composable
+fun Blocks(app: App, blocks: List<PadBlock>, version: Int, online: Boolean, onTick: ((PadIs.Task) -> Unit)?) {
     val mark = news(app.prefs).copy(alpha = .16f)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp, 6.dp, 14.dp, 24.dp)) {
-        items(shown) { block ->
+        items(blocks) { block ->
             val fresh = if (block.fresh) Modifier.background(mark, RoundedCornerShape(6.dp)) else Modifier
             Box(Modifier.padding(start = (block.depth.toInt() * 14).dp)) {
                 when (val its = block.`is`) {
                     is PadIs.Task -> Row(
                         Modifier.fillMaxWidth()
-                            .toggleable(its.done, online, Role.Checkbox) { app.core.tick(id, here.id, its.at, its.line) }
+                            .toggleable(its.done, online && onTick != null, Role.Checkbox) { onTick?.invoke(its) }
                             .heightIn(min = 44.dp).padding(vertical = 4.dp),
                         Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
                     ) {
-                        Checkbox(its.done, null, enabled = online)
+                        Checkbox(its.done, null, enabled = online && onTick != null)
                         Box(fresh.padding(horizontal = 3.dp).alpha(if (its.done) .65f else 1f)) { Reply(its.text, app.prefs) }
                     }
 

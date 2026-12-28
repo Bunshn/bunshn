@@ -154,7 +154,7 @@ fun ThreadSheet(
             close()
         }
     }
-    val work = remember(version) { app.core.work() }
+    val work = remember(version) { app.core.work(0u) }
     if (work.rows.isNotEmpty()) SheetLine(R.drawable.split, "Work", opens = true, note = work.headline) {
         onWork()
         close()

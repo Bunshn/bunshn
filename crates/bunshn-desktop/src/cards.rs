@@ -4,9 +4,9 @@
 use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
-    Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text, TextKind, bunshn_call,
-    describe, ended_verb, looked_up, may_always, may_load, own_tool, permit, scratch_page, shorten,
-    shown_place, step_run, visible,
+    BEING_WRITTEN, Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text,
+    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, own_tool, permit,
+    scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
@@ -205,6 +205,12 @@ impl BunshnApp {
                         })
                         .child(name),
                 )
+                .children(self.place_written(&place).then(|| {
+                    div()
+                        .flex_none()
+                        .text_color(pal.primary)
+                        .child(BEING_WRITTEN)
+                }))
                 .children(run.and_then(run_time).map(|time| {
                     div()
                         .text_size(px(theme::text::SM))

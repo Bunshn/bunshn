@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use bunshn_client::asks::asked_at;
 use bunshn_client::reports::{self, Outcome, Stands, age, outcome, stands};
-use bunshn_client::words::{NOT_CONFIRMED, one_line, shown_place, visible};
+use bunshn_client::words::{BEING_WRITTEN, NOT_CONFIRMED, one_line, shown_place, visible};
 use bunshn_client::workers::{Kind, State, Worker, beside};
 use bunshn_protocol::{
     ApprovalId, ChildReport, Document, PASSED_ON, PassedOn, Role, ShownPlace, Thread, ThreadId,
@@ -376,7 +376,7 @@ impl BunshnApp {
     }
 
     /// The document of a card: its name, where it is, and a click opens it beside the chat.
-    fn card_document(
+    pub(crate) fn card_document(
         &self,
         key: u64,
         kid: &ThreadId,
@@ -408,6 +408,7 @@ impl BunshnApp {
         };
         let gone = (path.as_ref())
             .is_some_and(|path| self.files.gone.contains(&(kid.clone(), path.clone())));
+        let written = self.document_written(kid, place);
         let small = |text: String| {
             div()
                 .truncate()
@@ -438,7 +439,10 @@ impl BunshnApp {
                             .text_size(px(text::MD))
                             .child(visible(&name)),
                     )
-                    .child(small(if gone { "No longer there".into() } else { at })),
+                    .child(match written {
+                        true => small(BEING_WRITTEN.into()).text_color(pal.primary),
+                        false => small(if gone { "No longer there".into() } else { at }),
+                    }),
             )
             .cursor_pointer()
             .hover(|s| s.bg(pal.accent.opacity(0.5)))

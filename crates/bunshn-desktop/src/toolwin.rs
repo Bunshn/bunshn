@@ -450,9 +450,9 @@ pub(crate) mod tests {
 
     /// The app with two threads, the first open, and a server that has every file.
     pub(crate) struct Bunshn<'a> {
-        app: Entity<BunshnApp>,
-        cx: &'a mut VisualTestContext,
-        asked: async_channel::Receiver<crate::net::Cmd>,
+        pub(crate) app: Entity<BunshnApp>,
+        pub(crate) cx: &'a mut VisualTestContext,
+        pub(crate) asked: async_channel::Receiver<crate::net::Cmd>,
         pub(crate) main: AnyWindowHandle,
     }
 
@@ -486,7 +486,7 @@ pub(crate) mod tests {
             Self::with(Places::default(), cx)
         }
 
-        fn with(places: Places, cx: &'a mut TestAppContext) -> Self {
+        pub(crate) fn with(places: Places, cx: &'a mut TestAppContext) -> Self {
             let (app, cx) = drawn::app(cx);
             let (cmds, asked) = async_channel::unbounded();
             app.update_in(cx, |app, window, cx| {
@@ -515,7 +515,7 @@ pub(crate) mod tests {
         }
 
         /// Answer what was asked. Gives the texts that were saved.
-        fn serve(&mut self) -> Vec<String> {
+        pub(crate) fn serve(&mut self) -> Vec<String> {
             let mut saved = Vec::new();
             self.cx.run_until_parked();
             while let Ok(cmd) = self.asked.try_recv() {
@@ -563,7 +563,7 @@ pub(crate) mod tests {
         }
 
         /// The windows of tools that are there.
-        fn there(&mut self) -> Vec<Strip> {
+        pub(crate) fn there(&mut self) -> Vec<Strip> {
             let all = WINDOWS.into_iter();
             all.filter(|s| self.find(*s).is_some()).collect()
         }
@@ -577,7 +577,7 @@ pub(crate) mod tests {
         }
 
         /// The window in front, and what has the keyboard in each.
-        fn keyboard(&mut self) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
+        pub(crate) fn keyboard(&mut self) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
             let all = self.cx.windows();
             let focused = all.iter().map(|w| {
                 let focused = w.update(self.cx, |_, window, cx| window.focused(cx));
@@ -626,29 +626,29 @@ pub(crate) mod tests {
             front
         }
 
-        fn dots(&mut self) -> Vec<PanelTab> {
+        pub(crate) fn dots(&mut self) -> Vec<PanelTab> {
             let dots = |app: &BunshnApp| app.offers.dots.iter().map(|(t, _)| *t).collect();
             self.app.read_with(self.cx, |app, _| dots(app))
         }
 
-        fn opens(&mut self, opens: Opens) {
+        pub(crate) fn opens(&mut self, opens: Opens) {
             self.act(|app, _, cx| app.set_opens(opens, cx));
         }
 
         /// Open `a.rs`, and type in it where it is.
-        fn type_in_file(&mut self, words: &str) {
+        pub(crate) fn type_in_file(&mut self, words: &str) {
             self.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
             self.serve();
             self.write(words);
         }
 
         /// The editor of `a.rs`.
-        fn editor(&mut self) -> Entity<EditorState> {
+        pub(crate) fn editor(&mut self) -> Entity<EditorState> {
             let open = |app: &BunshnApp| app.file_editor(app.selected.as_ref()?, "a.rs");
             self.app.read_with(self.cx, |app, _| open(app)).unwrap()
         }
 
-        fn write(&mut self, words: &str) {
+        pub(crate) fn write(&mut self, words: &str) {
             let e = self.editor();
             let words = words.to_owned();
             let home = self
@@ -663,12 +663,12 @@ pub(crate) mod tests {
             self.cx.run_until_parked();
         }
 
-        fn text(&mut self) -> String {
+        pub(crate) fn text(&mut self) -> String {
             let e = self.editor();
             e.read_with(self.cx, |e, _| e.value().to_string())
         }
 
-        fn second(&mut self) {
+        pub(crate) fn second(&mut self) {
             self.cx
                 .executor()
                 .advance_clock(std::time::Duration::from_millis(1100));

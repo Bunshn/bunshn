@@ -176,7 +176,8 @@ fun DocLine(doc: Doc, away: String, modifier: Modifier, onOpen: (Doc) -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text(doc.name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    if (opens) doc.line else "Opens when $away is back", color = muted, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    if (opens) doc.line else "Opens when $away is back",
+                    color = if (opens && doc.written) colours.primary else muted, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

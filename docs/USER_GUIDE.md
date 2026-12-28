@@ -198,6 +198,8 @@ flowchart TD
   parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
+- **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
+  neither read nor settled. **N finished** below them opens the list of all.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
   tabs above the chat, or nowhere (Chat only).
 
@@ -413,8 +415,11 @@ scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs)
 
 - **Ask for it:** "show me where that happens".
 - The chat has a button for each place, so you can go back to it.
-- **Nothing opens by itself.** A dot on the tool's tab, or on "+" while the tool is closed, leads to
-  the place.
+- **Nothing opens by itself**, but for a plan. A dot on the tool's tab, or on "+" while the tool is
+  closed, leads to the place.
+- **A plan that an agent writes** opens beside the chat once, if no other tool is on show, and grows
+  as it is written. Your typing goes on where it was. You can type in the plan once the agent's turn
+  is over. Closed, it stays closed: its button in the chat, or on the sub-thread's card, opens it.
 
 ### Scratchpad
 

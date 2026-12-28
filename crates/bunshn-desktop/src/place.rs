@@ -246,13 +246,28 @@ impl Places {
 
     /// Bring `tool` to the front where it is. Closed, it opens where the setting says.
     pub fn open(&mut self, tool: PanelTab) -> Strip {
-        let to = match self.place(tool) {
+        let to = self.goes_to(tool);
+        self.put(tool, to);
+        to
+    }
+
+    /// The strip that `tool` is in, or that it would open in.
+    pub fn goes_to(&self, tool: PanelTab) -> Strip {
+        match self.place(tool) {
             Some(here) => here,
             None if self.opens == Opens::Dock || !Self::can_leave(tool) => Strip::Dock,
             None => self.window_for(tool),
-        };
-        self.put(tool, to);
-        to
+        }
+    }
+
+    /// `tool` may open without the user's asking: nothing is on show, or the Session tab alone. A
+    /// new window comes only while Bunshn is `in_front`, or it would cover another program.
+    pub fn may_bring(&self, tool: PanelTab, in_front: bool) -> bool {
+        let dock = self.dock_open.then_some(Strip::Dock);
+        let mut on_show = dock.into_iter().chain(self.windows());
+        let free = on_show.all(|s| self.front(s) == PanelTab::Context);
+        let to = self.goes_to(tool);
+        free && (in_front || to == Strip::Dock || self.windows().contains(&to))
     }
 
     /// The tab that comes to the front of its strip when `tool`, now in front, leaves it. Bring it
@@ -505,6 +520,35 @@ mod tests {
         p.take_out(Files);
         assert_eq!([Diff, Files].map(|t| p.in_sight(t, true)), [true, true]);
         assert_eq!([Diff, Files].map(|t| p.in_sight(t, false)), [false, true]);
+    }
+
+    #[test]
+    fn a_document_opens_by_itself_only_where_nothing_else_is_on_show() {
+        let may = |p: &Places| [true, false].map(|front| p.may_bring(Files, front));
+        // Closed, or with the Session tab in front.
+        assert_eq!(may(&dock(Opens::Dock, &[])), [true, true]);
+        assert_eq!(may(&dock(Opens::Dock, &[Context])), [true, true]);
+        assert_eq!(may(&dock(Opens::Dock, &[Context, Diff])), [true, true]);
+        // A hidden dock shows nothing, whatever its tabs.
+        let mut hidden = dock(Opens::Dock, &[Diff, Files]);
+        hidden.show_dock(false);
+        assert_eq!(may(&hidden), [true, true]);
+        // Another tool, or the tool itself with what the user has there.
+        assert_eq!(may(&dock(Opens::Dock, &[Diff, Context])), [false, false]);
+        assert_eq!(may(&dock(Opens::Dock, &[Files])), [false, false]);
+        // One in a window counts too.
+        let mut out = dock(Opens::Dock, &[Context, Diff]);
+        out.take_out(Diff);
+        assert_eq!(may(&out), [false, false]);
+        // A new window only while Bunshn is in front.
+        for opens in [Opens::Tabs, Opens::Windows] {
+            assert_eq!(may(&dock(opens, &[])), [true, false], "{opens:?}");
+        }
+        let mut tabs = dock(Opens::Tabs, &[]);
+        tabs.open(Context);
+        assert_eq!(may(&tabs), [true, true], "the window is there");
+        tabs.open(Diff);
+        assert_eq!(may(&tabs), [false, false]);
     }
 
     // ---- out and back ---------------------------------------------------------------------
