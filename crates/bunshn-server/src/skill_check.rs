@@ -209,7 +209,10 @@ fn top_of(places: &Places, dir: &Path) -> PathBuf {
     let mains = above.clone().filter_map(main_checkout);
     let folders = places.folders.iter().map(PathBuf::from);
     let all = above.map(Path::to_path_buf).chain(mains).chain(folders);
-    let all = all.filter(|top| dir.starts_with(top));
+    // `/P/web:x` can be the same folder as `p/web`.
+    let real = |p: &Path| p.canonicalize().ok();
+    let on_the_way: Vec<_> = dir.ancestors().filter_map(real).collect();
+    let all = all.filter(|top| real(top).is_some_and(|top| on_the_way.contains(&top)));
     all.max_by_key(|top| top.components().count())
         .unwrap_or_else(|| dir.to_path_buf())
 }
@@ -960,14 +963,20 @@ pub(crate) mod tests {
         let root = temp_dir("skill-above");
         let dir = root.join("p");
         write(&root, "own/key", "SECRET");
-        for (at, name) in [("", "p:x"), ("sub/", "p/sub:x"), ("sub/", "sub:x")] {
+        for (at, name) in [
+            ("", "p:x"),
+            ("sub/", "p/sub:x"),
+            ("sub/", "P/sub:x"),
+            ("sub/", "sub:x"),
+        ] {
             let skill = format!("{at}.claude/skills/x");
             write(&dir, &format!("{skill}/SKILL.md"), RISKY);
             if !dir.join(&skill).join("more").exists() {
                 link(&dir.join(&skill).join("more"), &root.join("own"));
             }
             let found = look(name, &places(&dir), Listed::No);
-            assert!(!found.is_empty(), "{name}");
+            // Where letters in capitals count it is another folder.
+            assert!(!found.is_empty() || name.contains('P'), "{name}");
             assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
             assert!(found.iter().all(|f| !f.whole && f.hash.is_none()));
         }

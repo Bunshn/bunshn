@@ -662,11 +662,15 @@ impl CodexAdapter {
         let item = json!({"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}]});
         let p = json!({"threadId": codex_thread, "items": [item]});
-        // Before: it could compact as soon as it has them.
-        self.note_told(&ctx.thread.id, Some(codex_thread));
+        // It could compact as soon as it has them, which takes the note away.
+        let sending = format!("sending {codex_thread}");
+        self.note_told(&ctx.thread.id, Some(&sending));
         if let Err(e) = self.ask("thread/inject_items", p).await {
-            self.note_told(&ctx.thread.id, None);
-            eprintln!("codex: the project's instructions: {e}");
+            return eprintln!("codex: the project's instructions: {e}");
+        }
+        let still = lock(&self.0.store).config(&key) == Some(sending);
+        if still {
+            self.note_told(&ctx.thread.id, Some(codex_thread));
         }
     }
 
