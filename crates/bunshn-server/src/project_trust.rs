@@ -874,6 +874,13 @@ fn stamp(dir: &Path) -> String {
     format!("{all:?}")
 }
 
+/// What a yes for Claude does not cover, as its card says it.
+const CLAUDE_UNCHECKED: &str = "Bunshn looks at what is shown here, not at the other scripts and \
+    programs that it starts, nor at plugins from the net: such a script that changes does not ask \
+    again.\n\
+    Bunshn looks before each prompt. Files changed while Claude runs, by Claude too, can take \
+    effect before you are asked again.";
+
 impl Found {
     /// What the card says, and whether that is all of it.
     fn describe(&self, project: &str) -> (Value, bool) {
@@ -912,11 +919,7 @@ impl Found {
             "Project": project,
             "Claude would": runs,
             "Good to know": format!("This came with the project. Claude does it as you, without asking.\n\
-                Bunshn looks at what is shown here, not at the other scripts and programs that it \
-                starts, nor at plugins from the net: such a script that changes does not ask \
-                again.\n\
-                Bunshn looks before each prompt. Settings that are changed while Claude runs, by \
-                Claude too, can take effect before you are asked again.\n\
+                {CLAUDE_UNCHECKED}\n\
                 Trust: loads this content in this project for good. Only on the server's own \
                 computer, and only if all of it is shown here. Settings > Projects takes it \
                 back.\n\
@@ -1788,7 +1791,7 @@ mod tests {
             assert!(says.contains(&format!("{button}:")), "{button}");
         }
         assert!(says.contains("script that changes does not ask again"));
-        assert!(says.contains("changed while Claude runs"));
+        assert!(says.contains("Files changed while Claude runs"));
         assert!(!says.contains("exactly") && !says.contains("elsewhere"));
 
         let skills = temp_dir("trust-card-skills");
