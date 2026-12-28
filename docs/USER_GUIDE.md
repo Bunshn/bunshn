@@ -693,9 +693,9 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+J, Ctrl+` | Toggle terminal |
 | Ctrl+Shift+Space | Dictate (Windows and Linux) |
 | Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
-| Ctrl+=, Ctrl++ | Zoom in (Windows) |
-| Ctrl+- | Zoom out (Windows) |
-| Ctrl+0 | Reset zoom (Windows) |
+| Ctrl+=, Ctrl++ | Zoom in |
+| Ctrl+- | Zoom out |
+| Ctrl+0 | Reset zoom |
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
@@ -733,4 +733,3 @@ but these features are Windows-only today:
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
 | Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
-| Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

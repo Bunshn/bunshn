@@ -42,6 +42,23 @@ Changes (search for "Bunshn patch"):
 
 Upgrading GPUI: as above.
 
+## gpui-pre-macos 0.3.15
+
+GPUI's macOS backend, patched for the same window zoom. AppKit counts in points and knows nothing of
+the zoom; `src/zoom.rs` has the sums, which `bunshn-desktop`'s tests run on every OS.
+
+Changes (search for "Bunshn patch"):
+
+- `src/zoom.rs`: new. `src/gpui_macos.rs` exports `zoom()` / `set_zoom()`.
+- `src/window.rs`: `set_zoom()` gives every open window its new scale right after the update that
+  asks. `scale_factor`, `bounds`, `content_size`, `resize`, the input method and
+  `convert_mouse_position` count in zoomed pixels; the Metal layer, `is_maximized` and the bounds
+  kept in full screen stay in points. The traffic lights keep their size and move with the header.
+  The smallest window size, the place a window opens at and the displays are without the zoom.
+- `src/events.rs`: places come through `convert_mouse_position`; precise scrolling is in zoomed pixels.
+
+Upgrading GPUI: as above.
+
 ## dirs 5.0.1
 
 A stand-in, not a copy: the two functions `zed-font-kit` (GPUI fonts on Linux and macOS) calls, on
