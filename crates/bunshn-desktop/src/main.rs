@@ -201,6 +201,8 @@ struct BunshnApp {
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
+    /// Where the working line shows it, a line each.
+    work_open: bunshn_client::workers::Opened,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -729,6 +731,7 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
+            work_open: Default::default(),
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),

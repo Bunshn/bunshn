@@ -390,6 +390,8 @@ struct Inner {
     /// The chats whose text this connection was told to send, and the terminals whose output; `None`
     /// before it was.
     followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
+    /// The chats whose working line shows what works below.
+    work_open: bunshn_client::workers::Opened,
     /// The open chat is on the screen.
     looking: bool,
     /// Counts the places that agents have shown.
@@ -7406,6 +7408,19 @@ mod tests {
     }
 
     #[test]
+    fn a_working_line_stays_open_for_its_chat() {
+        let phone = busy();
+        let room = || phone.core.working_line().map(|l| l.room);
+        phone.core.fold_work();
+        phone.core.leave();
+        phone.core.open("kid".into());
+        assert_eq!(room(), Some(None), "nothing works below it");
+        phone.core.leave();
+        phone.core.open("a".into());
+        assert!(matches!(room(), Some(Some(1..))));
+    }
+
+    #[test]
     fn what_works_below_shares_a_frame_and_a_list() {
         let phone = busy();
         let rows = |all: Vec<Worker>| -> Vec<String> {
@@ -7433,6 +7448,27 @@ mod tests {
         assert_eq!((&*headline, going), ("3 at work", 3));
         assert_eq!(all, [kid, command, helper]);
         assert!(phone.core.step("h".into()).is_some());
+        // The working line has the same, once it is opened; another chat's stays closed.
+        let line = || phone.core.working_line().unwrap();
+        let shown = || {
+            (
+                line().folds,
+                line().room,
+                rows(line().rows.into_iter().map(|r| r.worker).collect()),
+            )
+        };
+        assert_eq!(shown(), (true, None, vec![]));
+        phone.core.fold_work();
+        assert_eq!(
+            shown(),
+            (
+                true,
+                Some(3),
+                vec![kid.to_owned(), command.to_owned(), helper.to_owned()]
+            )
+        );
+        phone.core.fold_work();
+        assert_eq!(shown(), (true, None, vec![]));
         // What it lost touch with, it does not call running.
         phone.hear(gone());
         assert!(

@@ -84,7 +84,13 @@ impl BunshnApp {
                 .child(format!("{n} more need{s} you"));
             rows.push(more.into_any_element());
         }
-        rows.extend(line.map(|l| self.render_line(&l, cx)));
+        if let Some(l) = line {
+            let lines = self.work.lines().count();
+            let chat = self.selected.as_ref().filter(|_| lines > 0);
+            let room = chat.and_then(|id| self.work_open.room(id, lines));
+            rows.extend(room.map(|n| self.render_lines(n, height * 0.3, cx)));
+            rows.push(self.render_line(&l, lines > 0, room.is_some(), cx));
+        }
         Some(strip.children(rows).into_any_element())
     }
 

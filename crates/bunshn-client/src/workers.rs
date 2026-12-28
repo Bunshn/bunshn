@@ -384,6 +384,12 @@ impl Work {
         parts.join(" · ")
     }
 
+    /// What the open working line shows, a line each: all of `rows` that is not over, in that order.
+    pub fn lines(&self) -> impl Iterator<Item = (usize, &Worker)> {
+        let going = self.rows[..self.going].iter();
+        going.filter(|(_, w)| !w.state.over()).map(|(d, w)| (*d, w))
+    }
+
     pub fn working(&self) -> impl Iterator<Item = &Worker> {
         let all = self.rows.iter().map(|(_, w)| w);
         all.filter(|w| w.state == State::Working)
@@ -417,6 +423,32 @@ pub fn folds(may: &[bool]) -> Vec<bool> {
         folds
     };
     may.iter().map(fold).collect()
+}
+
+/// The most lines of the open working line in sight; the others are scrolled to.
+pub const LINES: usize = 6;
+
+/// The chats whose working line the user opened, each with the lines it has room for.
+#[derive(Debug, Default)]
+pub struct Opened(HashMap<ThreadId, usize>);
+
+impl Opened {
+    pub fn toggle(&mut self, chat: &ThreadId) {
+        if self.0.remove(chat).is_none() {
+            self.0.insert(chat.clone(), 0);
+        }
+    }
+
+    /// For how many lines there is room now that there are `lines`; `None` if it is not open. The
+    /// room of one that is over stays while others work, or the chat above would move.
+    pub fn room(&mut self, chat: &ThreadId, lines: usize) -> Option<usize> {
+        let room = self.0.get_mut(chat)?;
+        *room = match lines {
+            0 => 0,
+            n => n.min(LINES).max(*room),
+        };
+        Some(*room)
+    }
 }
 
 /// The mark on the left of the working line.
@@ -684,6 +716,39 @@ mod tests {
             action: None,
             setup: false,
         }
+    }
+
+    #[test]
+    fn the_open_line_has_what_works_or_asks_and_keeps_its_room() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        let mut all = vec![
+            sub("later", "top", NeedsYou, 30),
+            sub("first", "top", Working, 10),
+            sub("over", "top", Idle, 5),
+            sub("under first", "first", Working, 20),
+            sub("over under first", "first", Idle, 15),
+        ];
+        let lines = |all: &[Worker]| -> Vec<(usize, String)> {
+            let work = Work::new(&id("top"), all.to_vec());
+            work.lines().map(|(d, w)| (d, w.title.clone())).collect()
+        };
+        let row = |depth: usize, title: &str| (depth, title.to_owned());
+        let three = [row(0, "first"), row(1, "under first"), row(0, "later")];
+        assert_eq!(lines(&all), three);
+        all.truncate(1);
+        assert_eq!(lines(&all), [row(0, "later")]);
+
+        let mut opened = Opened::default();
+        let (a, b) = (id("a"), id("b"));
+        assert_eq!(opened.room(&a, 3), None);
+        opened.toggle(&a);
+        let rooms = [3, 1, 4, 20, 2, 0, 1].map(|n| opened.room(&a, n));
+        assert_eq!(rooms, [3, 3, 4, LINES, LINES, 0, 1].map(Some));
+        assert_eq!(opened.room(&b, 3), None, "each chat has its own");
+        opened.toggle(&a);
+        assert_eq!(opened.room(&a, 3), None);
+        opened.toggle(&a);
+        assert_eq!(opened.room(&a, 2), Some(2), "opened again, it begins anew");
     }
 
     fn at(_: i64) -> String {
