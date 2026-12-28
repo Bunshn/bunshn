@@ -217,18 +217,6 @@ impl State {
     }
 }
 
-/// How long ago `ms` was, in one unit; both in Unix milliseconds.
-pub fn age(ms: i64, now: i64) -> String {
-    let s = ((now - ms) / 1000).max(0);
-    match s {
-        0..=59 => "now".to_owned(),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        86_400..=604_799 => format!("{}d", s / 86_400),
-        _ => format!("{}w", s / 604_800),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{ChildOf, Event, ORCHESTRATOR_PROJECT, Snapshot, Workspace};
@@ -494,14 +482,5 @@ mod tests {
         let project = |id| s.menu(&tid(id)).unwrap().project;
         assert_eq!(project("main").as_deref(), Some("p"));
         assert_eq!((project("orchestrator"), project("top")), (None, None));
-    }
-
-    #[test]
-    fn ages_have_one_unit() {
-        let minute = 60_000;
-        let ages = [0, 59 * minute, 60 * minute, 1440 * minute, 20_160 * minute];
-        assert_eq!(ages.map(|a| age(0, a)), ["now", "59m", "1h", "1d", "2w"]);
-        // The two clocks may differ a little.
-        assert_eq!(age(minute, 0), "now");
     }
 }

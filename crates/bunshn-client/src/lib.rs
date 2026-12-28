@@ -12,6 +12,8 @@ pub mod goals;
 pub mod here;
 pub mod limits;
 pub mod notes;
+pub mod questions;
+pub mod reports;
 pub mod review;
 pub mod scratch;
 pub mod server_update;

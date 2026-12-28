@@ -1897,7 +1897,7 @@ impl Core {
                 id: t.id.0.clone(),
                 title: t.title.clone(),
                 status: t.status.into(),
-                age: list::age(t.updated_at, now),
+                age: bunshn_client::reports::age(t.updated_at, now),
                 pinned: list::pin(t).is_some(),
                 // The archived ones are all done.
                 settled: t.settled_at.is_some() && !t.archived,
@@ -3345,6 +3345,7 @@ mod tests {
             id: "k2",
             ok: true,
             reply: Some("Done."),
+            ..Default::default()
         };
         phone.hear(said("a", &report.to_string(), None));
         phone.hear(turns("a", Working));
@@ -4015,6 +4016,7 @@ mod tests {
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
             reply: Some("## Done\n| A | B |\n|---|---|\n| x | y |"),
+            ..Default::default()
         };
         phone.hear(NetMsg::Event(Event::MessageAppended {
             thread_id: tid("a"),

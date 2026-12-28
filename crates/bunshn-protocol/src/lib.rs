@@ -15,7 +15,7 @@ pub use frame::{
     read_payload, response_id, welcome_protocol, write_frame,
 };
 pub use limit::Refusal;
-pub use report::ChildReport;
+pub use report::{ChildReport, Document, answers as report_answers, answers_in};
 pub use version::Version;
 
 use serde::{Deserialize, Serialize};

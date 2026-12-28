@@ -167,14 +167,7 @@ fn rank(s: ThreadStatus) -> u8 {
 use crate::timeline::now_ms;
 
 pub fn rel_time(ms: i64) -> String {
-    let s = ((now_ms() - ms) / 1000).max(0);
-    match s {
-        0..=59 => "now".into(),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86399 => format!("{}h", s / 3600),
-        86400..=604799 => format!("{}d", s / 86400),
-        _ => format!("{}w", s / 604800),
-    }
+    bunshn_client::reports::age(ms, now_ms())
 }
 
 /// The thread forest, indexed once per list: the sidebar is built again on every change.

@@ -557,6 +557,7 @@ mod tests {
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
             reply: Some("all **good**"),
+            ..Default::default()
         };
         assert_eq!(shown(Role::User, &report.to_string()), "all **good**");
         let sent = bunshn_protocol::with_attachments(&["/data/a.png".into()], "look here");
