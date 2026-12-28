@@ -923,7 +923,7 @@ impl Core {
         if cap.is_some() {
             lock(&self.store).user_wrote(thread)?;
             if lock(&self.store).edit_goal(thread, Some(text), cap)? {
-                self.interrupt(thread, ctx.thread.provider).await?;
+                self.end_turn(thread).await?;
             }
             return Ok(Response::Ok);
         }
@@ -1066,14 +1066,8 @@ impl Core {
     pub(crate) async fn goal_turn_ended(&self, thread: &ThreadId) -> bool {
         let above = lock(&self.store).goals_spent_above(thread);
         for id in above {
-            let provider = {
-                let mut st = lock(&self.store);
-                st.goal_ends(&id, GoalStatus::Capped);
-                st.ctx(&id).map(|c| c.thread.provider)
-            };
-            if let Ok(p) = provider
-                && let Err(e) = self.interrupt(&id, p).await
-            {
+            lock(&self.store).goal_ends(&id, GoalStatus::Capped);
+            if let Err(e) = self.end_turn(&id).await {
                 eprintln!("goal: {}", e.message);
             }
         }

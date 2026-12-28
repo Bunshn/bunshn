@@ -20345,6 +20345,79 @@ async fn codex_stops_and_does_not_go_on_after_a_restart() {
     server.shutdown().await;
 }
 
+/// Paused as a round is about to begin: the goal goes first here too, and the round that begins all
+/// the same is stopped at once, not only when Bunshn gives the turn up.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_stops_between_two_rounds() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = limits_config(&data);
+    // A turn that has to be given up is one that was not stopped.
+    config.timeouts.stop_grace = Duration::from_secs(60);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let thread_id = rig.thread.clone();
+    for n in 1..=10 {
+        rig.events.clear();
+        let before = rig.codex_log().len();
+        rig.prompt("/goal count [rounds] [hold 2]").await;
+        in_round(&mut rig, 2).await;
+        let thread_id = thread_id.clone();
+        rig.call(Request::PauseGoal { thread_id }).await;
+        let g = goal_rests(&mut rig).await;
+        assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+        // The turn can be over before the round that was on its way has begun.
+        codex_logs(&rig, "goal interrupted", n).await;
+        let log = rig.codex_log().split_off(before);
+        let at = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));
+        assert!(at("goal clear") < at("goal interrupted"), "{log}");
+    }
+    server.shutdown().await;
+}
+
+/// Codex begins a turn by itself only for a goal: that goes before the turn is stopped, or the
+/// next round begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_loses_the_goal_of_a_turn_nobody_asked_for() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = codex_goals(&data, &dir).await;
+    rig.turn("[unseen goal]").await;
+    codex_logs(&rig, "goal interrupted", 1).await;
+    let log = rig.codex_log();
+    let clear = log.find("goal clear").unwrap_or(usize::MAX);
+    assert!(clear < log.find("goal interrupted").unwrap(), "{log}");
+    server.shutdown().await;
+}
+
+/// Changed before its agent has the prompt, a goal starts again with the new text too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_changed_while_its_agent_starts_begins_again() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = codex_goals(&data, &dir).await;
+    let thread_id = rig.thread.clone();
+    let start = ClientMsg::Request {
+        id: 900_000,
+        req: Request::SendPrompt {
+            thread_id: thread_id.clone(),
+            text: "/goal later [rounds] [hold 1]".into(),
+        },
+    };
+    rig.tx.send(&start).await.unwrap();
+    // Told before the snapshot that comes before the agent.
+    in_round(&mut rig, 1).await;
+    rig.call(Request::SetGoal {
+        thread_id,
+        text: "sooner [rounds] [met 1]".into(),
+        cap: Some(cap(30, 1000)),
+        anyway: false,
+    })
+    .await;
+    let met = |e: &Event| matches!(e, Event::GoalChanged { goal: Some(g), .. } if g.status == GoalStatus::Met);
+    let met = tokio::time::timeout(Duration::from_secs(60), rig.wait_event(met)).await;
+    assert!(met.is_ok(), "{} {:?}", rig.codex_log(), rig.events);
+    assert!(!rig.codex_log().contains("later"), "{}", rig.codex_log());
+    server.shutdown().await;
+}
+
 /// The model's own goal has no budget: it goes, and the turn that Codex begins for it is stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_gets_no_goal_from_its_model() {
