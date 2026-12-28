@@ -159,7 +159,7 @@ fn parse_grok(out: &str) -> Option<String> {
 /// OpenCode: a private `opencode serve` answers `/api/model/default`, then exits. No effort:
 /// without a variant the provider decides.
 pub async fn opencode(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
-    with_opencode(bin, dir, async |ep| {
+    with_opencode(bin, dir, false, async |ep| {
         // Null until its providers have loaded (a few seconds); OpenCode's own clients poll
         // it the same way.
         let until = Instant::now() + Duration::from_secs(15);
@@ -177,16 +177,21 @@ pub async fn opencode(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
     .await
 }
 
-/// Run `f` against a private `opencode serve` in `dir` once it listens, then stop it.
+/// Run `f` against a private `opencode serve` in `dir` once it listens, then stop it. Unless `open`
+/// it has nothing of a project.
 pub(crate) async fn with_opencode<T>(
     bin: &OsString,
     dir: &Path,
+    open: bool,
     f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let password = uuid::Uuid::new_v4().simple().to_string();
     let mut cmd = command(bin, dir);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env("OPENCODE_SERVER_PASSWORD", &password);
+    if !open {
+        cmd.envs(crate::project_trust::OPENCODE_CLOSED);
+    }
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();

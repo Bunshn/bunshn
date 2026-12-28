@@ -89,6 +89,8 @@ pub struct Store {
     pub(crate) stop_grace: std::time::Duration,
     /// Here for the same reason: whether Claude may load a project's settings.
     pub(crate) project_answers: crate::project_trust::Answers,
+    /// `skill_check::Places::own` of this server's Claude.
+    pub(crate) own_claude: Vec<std::path::PathBuf>,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
     /// The last reading of each harness's plan.
@@ -817,6 +819,7 @@ impl Store {
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             project_answers: Default::default(),
+            own_claude: Vec::new(),
             held_projects: Default::default(),
             limits_read: Vec::new(),
             suggested_early: Default::default(),

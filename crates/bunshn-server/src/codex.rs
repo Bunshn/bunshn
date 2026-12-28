@@ -16,7 +16,7 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, ModelInfo, PermissionMode,
-    PlanEntry, PlanStatus, ProtoError, Question, QuestionOption, Role, Thread, ThreadId,
+    PlanEntry, PlanStatus, ProjectId, ProtoError, Question, QuestionOption, Role, Thread, ThreadId,
     ThreadStatus, ToolServer, ToolServerState, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{approval_json, changes_input, input_json, resolve_program, truncate},
     checkpoint::fail_turn,
+    project_trust,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -142,6 +143,8 @@ struct Run {
     /// Generation of the process running the current turn.
     generation: u64,
     codex_thread: Option<String>,
+    /// `project_trust::Look::open` that Codex opened it with.
+    open: Option<String>,
     turn: Option<TurnId>,
     codex_turn: Option<String>,
     interrupting: bool,
@@ -264,6 +267,32 @@ impl CodexAdapter {
         }
     }
 
+    /// Close every thread of `project` that has its settings, also at work: the user took their yes
+    /// back. The next turn resumes the conversation without them.
+    pub async fn end_open(&self, project: &ProjectId) {
+        let open = |(id, r): (&ThreadId, &Run)| r.open.is_some().then(|| id.clone());
+        let all: Vec<_> = lock(&self.0.runs).iter().filter_map(open).collect();
+        for id in all {
+            let ctx = lock(&self.0.store).ctx(&id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            if self.run(&id, |r| r.turn.is_none() && !r.starting) {
+                self.end_session(&id).await;
+                continue;
+            }
+            let _ = self.interrupt(&id).await;
+            let (this, grace) = (self.clone(), lock(&self.0.store).stop_grace);
+            tokio::spawn(async move {
+                // By then the turn is over, or given up.
+                tokio::time::sleep(grace + Duration::from_secs(1)).await;
+                if this.run(&id, |r| r.open.is_some() && r.turn.is_none() && !r.starting) {
+                    this.end_session(&id).await;
+                }
+            });
+        }
+    }
+
     /// The running app-server, started (and initialised) if there is none. The start goes on when
     /// the caller gives up: the process is for every thread.
     async fn ensure_proc(&self) -> anyhow::Result<Arc<Proc>> {
@@ -380,12 +409,21 @@ impl CodexAdapter {
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
+        let open = project_trust::look(&self.0.store, ctx).await.open;
         // Open already: nothing to work out, or to ask Codex for.
         if let Some(id) = &ctx.session_id
             && ctx.session_dir == ctx.cwd
             && lock(&proc.loaded).contains(id)
         {
-            return Ok(id.clone());
+            if self.run(&ctx.thread.id, |r| r.open == open) {
+                return Ok(id.clone());
+            }
+            // Codex reads the settings only as it opens a thread that it does not have.
+            lock(&proc.loaded).remove(id);
+            let _ = proc
+                .rpc
+                .request("thread/unsubscribe", json!({"threadId": id}))
+                .await;
         }
         let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
@@ -410,6 +448,21 @@ impl CodexAdapter {
                     p["config"]["mcp_servers"][own] = json!({"enabled": false});
                 }
             }
+        }
+        // Always, or in bypass Codex writes a yes of its own into the user's settings.
+        p["config"]["projects"] = project_trust::codex_trust(&ctx.cwd, open.is_some());
+        if open.is_none()
+            && let Some(text) = project_trust::agents_md(
+                std::path::Path::new(&ctx.cwd),
+                &["AGENTS.override.md", "AGENTS.md"],
+            )
+        {
+            // This takes the place of the user's own.
+            let own = proc.rpc.request("config/read", json!({})).await;
+            let own = own.unwrap_or_default();
+            let own = own["config"]["developer_instructions"].as_str();
+            let own = own.map(|o| format!("{o}\n\n")).unwrap_or_default();
+            p["developerInstructions"] = json!(own + &text);
         }
         if let Some(tools) = ctx.thread.tools.as_deref() {
             let read = proc
@@ -441,7 +494,7 @@ impl CodexAdapter {
             r["excludeTurns"] = json!(true);
             match proc.rpc.request("thread/resume", r).await {
                 Ok(_) => {
-                    self.opened(proc, ctx, id);
+                    self.opened(proc, ctx, id, open);
                     return Ok(id.clone());
                 }
                 Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
@@ -461,11 +514,12 @@ impl CodexAdapter {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))?
             .to_owned();
-        self.opened(proc, ctx, &id);
+        self.opened(proc, ctx, &id, open);
         Ok(id)
     }
 
-    fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str) {
+    fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str, open: Option<String>) {
+        self.run(&ctx.thread.id, |r| r.open = open);
         lock(&proc.loaded).insert(id.to_owned());
         lock(&self.0.own).insert(id.to_owned());
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, id, &ctx.cwd) {

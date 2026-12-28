@@ -28,6 +28,9 @@ use crate::{
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
 
+mod others;
+pub use others::{Look, OPENCODE_CLOSED, agents_md, close_opencode, codex_trust, look};
+
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS project_trust(
     project_id TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL,
@@ -80,6 +83,10 @@ pub struct Found {
     /// Bunshn cannot find all that would run, so not even a yes for once would be one: it only goes
     /// on without.
     pub blocked: bool,
+    /// The files of the other harnesses.
+    others: Vec<(Provider, File)>,
+    /// The harnesses that would load something.
+    pub loads: Vec<Provider>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +173,12 @@ pub fn read(places: &Places) -> Option<Found> {
                 Err(e) => !gone(&e),
             })
     };
-    if reading.files.is_empty() && !more() {
+    let claude = !reading.files.is_empty() || more();
+    let (others, mut loads) = reading.others(places);
+    if claude {
+        loads.push(Provider::ClaudeCode);
+    }
+    if loads.is_empty() {
         return None;
     }
     if reading.blocked {
@@ -178,6 +190,8 @@ pub fn read(places: &Places) -> Option<Found> {
         files: reading.files,
         lasts: !reading.unclear && !reading.blocked,
         blocked: reading.blocked,
+        others,
+        loads,
     })
 }
 
@@ -906,7 +920,7 @@ impl Found {
                 "Good to know": without,
             });
             self.texts(&mut card, texts);
-            return card;
+            return self.with_others(card, texts);
         }
         let mut card = json!({
             "Project": project,
@@ -925,7 +939,7 @@ impl Found {
                 {without}"),
         });
         self.texts(&mut card, texts);
-        card
+        self.with_others(card, texts)
     }
 
     fn texts(&self, card: &mut Value, texts: bool) {
@@ -991,7 +1005,9 @@ impl Core {
         text: &str,
         once: &[String],
     ) -> bool {
-        if ctx.thread.provider != Provider::ClaudeCode {
+        let provider = ctx.thread.provider;
+        // It waits for a trust of its own.
+        if provider == Provider::Grok {
             return false;
         }
         ctx.closed = true;
@@ -1000,7 +1016,13 @@ impl Core {
         let Ok(Some(found)) = found else {
             return false;
         };
-        if let Some(loads) = lock(&self.store).project_answer(&ctx.thread, &found.id) {
+        if !found.loads.contains(&provider) {
+            return false;
+        }
+        let answer = lock(&self.store).project_answer(&ctx.thread, &found.id);
+        // Without them it does not start, so a no is for one prompt only.
+        let again = provider == Provider::Antigravity && !once.contains(&found.id);
+        if let Some(loads) = answer.filter(|loads| *loads || !again) {
             ctx.closed = !loads;
             return false;
         }
@@ -1015,24 +1037,39 @@ impl Core {
             ctx: ctx.clone(),
             turn_id: turn_id.clone(),
             text: text.to_owned(),
-            once: once.to_vec(),
+            once: once.iter().chain([&found.id]).cloned().collect(),
             always: lasts.then(|| found.id.clone()).into_iter().collect(),
             project: Some(found.id),
             blocked: found.blocked,
         };
-        let summary = card["Claude would"].as_str().unwrap_or_default().to_owned();
+        let would = card["Claude would"].as_str();
+        let would = would.or(card[others::AGENTS_WOULD].as_str());
+        let summary = would.unwrap_or_default().to_owned();
         self.put_question(asked, PROJECT_ASK.to_owned(), summary, &card);
         true
     }
 
-    /// Whether Claude may list what the project in `dir` brings. An answer for one thread does not
-    /// count: the list is every thread's.
-    pub(crate) async fn lists_project(&self, project: &ProjectId, dir: &str) -> bool {
+    /// Whether `provider` may list what the project in `dir` brings. An answer for one thread does
+    /// not count: the list is every thread's.
+    pub(crate) async fn lists_project(
+        &self,
+        provider: Provider,
+        project: &ProjectId,
+        dir: &str,
+    ) -> bool {
         // As a thread has them, whose yes it is.
         let folders = lock(&self.store).folders_of(project);
         let places = self.claude.skill_places(dir, folders);
         let found = tokio::task::spawn_blocking(move || read(&places)).await;
-        matches!(found, Ok(Some(f)) if lock(&self.store).trusts_project(project, &f.id))
+        match found {
+            // It cannot be started closed, and there is nothing to close.
+            Ok(None) => provider == Provider::Antigravity,
+            Ok(Some(f)) if provider == Provider::Antigravity && !f.loads.contains(&provider) => {
+                true
+            }
+            Ok(Some(f)) => lock(&self.store).trusts_project(project, &f.id),
+            Err(_) => false,
+        }
     }
 }
 
