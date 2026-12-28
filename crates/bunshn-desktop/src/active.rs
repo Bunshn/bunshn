@@ -61,6 +61,8 @@ impl BunshnApp {
         };
         let height = window.viewport_size().height.as_f32() - terminal;
         if let Some(open) = self.render_ask_open(height * 0.5, cx) {
+            // The lines are gone, and with them the word that the pointer has left them.
+            self.work_held = None;
             return Some(strip.child(open).into_any_element());
         }
         let mut rows: Vec<AnyElement> = Vec::new();
