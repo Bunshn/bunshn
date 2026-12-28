@@ -1370,6 +1370,33 @@ mod tests {
         HEARD.with(|h| h.borrow_mut().clear());
     }
 
+    #[gpui_kit::test]
+    fn stop_ends_the_sound_and_nothing_more_is_spoken(cx: &mut TestAppContext) {
+        let (app, cx, local, _) = rig(cx);
+        act(&app, cx, |app, cx| app.read_last(cx));
+        answer(
+            cx,
+            next(&local).unwrap(),
+            Response::Voice(VoiceState::Ready),
+        );
+        speak(cx, &local);
+        // Stopped while the next sentence is being made.
+        let made = next(&local).expect("the one ahead");
+        act(&app, cx, |app, cx| app.read_last(cx));
+        assert!(app.read_with(cx, |app, _| app.aloud.reading.is_none()));
+        answer(
+            cx,
+            made,
+            Response::Audio {
+                rate: 24_000,
+                pcm: vec![1],
+            },
+        );
+        assert!(next(&local).is_none(), "no further sentence is asked for");
+        assert_eq!(playing(), 1, "and the late one is not played");
+        HEARD.with(|h| h.borrow_mut().clear());
+    }
+
     #[test]
     fn a_voice_has_a_name() {
         assert_eq!(voice_label("bf_emma"), "Emma (British)");
