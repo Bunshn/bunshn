@@ -1,7 +1,7 @@
 //! How a sub-thread's report looks in the chat above it, the same in both apps: its outcome in a
 //! few words, whether it stands there or the sub-thread's row does, and how long ago things were.
 
-use bunshn_protocol::{ChildReport, ThreadStatus};
+use bunshn_protocol::{ChildReport, PassedOn, ThreadStatus};
 
 use crate::workers::State;
 
@@ -64,6 +64,40 @@ fn said(reply: &str) -> (String, Option<String>) {
     let question = Some(last).filter(|l| plain(l).ends_with('?'));
     let line = if question == Some(first) { "" } else { first };
     (plain(line), question.map(plain))
+}
+
+/// Of an answer that the main agent gave for the user.
+pub const UNCONFIRMED: &str = "Passed on by the main agent, not confirmed by you";
+
+/// The line in the main chat where an answer was passed on. Long parts are cut: the sub-thread has
+/// all of it.
+pub fn passed_line(passed: &PassedOn) -> String {
+    let short = |s: &str| {
+        let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = line.chars().take(120).collect();
+        let more = if cut.len() < line.len() {
+            "\u{2026}"
+        } else {
+            ""
+        };
+        format!("\u{201c}{cut}{more}\u{201d}")
+    };
+    let mut asked: Vec<_> = passed.questions.iter().map(|q| short(q)).collect();
+    let last = asked.pop().unwrap_or_default();
+    let asked = match asked.is_empty() {
+        true => last,
+        false => format!("{} and {last}", asked.join(", ")),
+    };
+    format!("{UNCONFIRMED}: {} to {asked}", short(passed.text))
+}
+
+/// The reply of a report as it is read once opened: a count of no changed files says nothing.
+pub fn whole(reply: &str) -> &str {
+    let rest = reply
+        .trim_end()
+        .strip_suffix("Files changed in this turn: 0");
+    let rest = rest.filter(|r| r.is_empty() || r.ends_with('\n'));
+    rest.map_or(reply, str::trim_end)
 }
 
 /// Where the chat above shows a sub-thread. Its earlier reports stay where they came.
@@ -212,6 +246,42 @@ mod tests {
         // Its turns are not loaded.
         assert_eq!(stands(Idle, None, None, Some(20)), Report);
         assert_eq!(stands(Idle, None, None, None), Row(None));
+    }
+
+    #[test]
+    fn what_was_passed_on_is_one_line() {
+        let mut passed = PassedOn {
+            thread: "t",
+            title: "Work",
+            questions: vec!["Guests?"],
+            text: "Yes,\n\nboth",
+        };
+        assert_eq!(
+            passed_line(&passed),
+            "Passed on by the main agent, not confirmed by you: \u{201c}Yes, both\u{201d} to \
+             \u{201c}Guests?\u{201d}"
+        );
+        passed.questions = vec!["A?", "B?", "C?"];
+        let line = passed_line(&passed);
+        assert!(line.ends_with("to \u{201c}A?\u{201d}, \u{201c}B?\u{201d} and \u{201c}C?\u{201d}"));
+        let long = "a".repeat(5000);
+        passed.text = &long;
+        let line = passed_line(&passed);
+        assert!(line.contains("a\u{2026}\u{201d} to") && line.chars().count() < 300);
+    }
+
+    #[test]
+    fn an_opened_reply_does_not_count_nothing() {
+        let none = "Ready.\n\nFiles changed in this turn: 0";
+        assert_eq!(whole(none), "Ready.");
+        for said in [
+            "Ready.\n\nFiles changed in this turn: 10",
+            "Files changed in this turn: 0\n\nReady.",
+            "Ready.",
+        ] {
+            assert_eq!(whole(said), said);
+        }
+        assert_eq!(whole("Files changed in this turn: 0"), "");
     }
 
     #[test]

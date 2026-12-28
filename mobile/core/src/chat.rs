@@ -76,6 +76,11 @@ pub enum Item {
     Note {
         text: String,
     },
+    /// An answer that the main agent passed on to a sub-thread, in one line.
+    PassedOn {
+        text: String,
+        thread_id: String,
+    },
     /// What an agent did with a note of the memory.
     Memo {
         memo: MemoInfo,
@@ -586,6 +591,10 @@ impl State {
             },
             Row::Diagram { src, .. } => Item::Diagram { src: src.clone() },
             Row::Note(text) => Item::Note { text: text.clone() },
+            Row::PassedOn { to, line } => Item::PassedOn {
+                text: line.clone(),
+                thread_id: to.0.clone(),
+            },
             Row::Memo(id) => {
                 let open = self.open.as_ref().and_then(|to| self.project_of(to));
                 let project = self.projects.iter().find(|p| Some(&p.id) == open);

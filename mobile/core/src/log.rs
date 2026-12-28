@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bunshn_client::find::{self, Term};
+use bunshn_client::reports::passed_line;
 use bunshn_client::turn::Did;
 use bunshn_client::words::{
     Described, UNFINISHED, describe, error_text, exit_code, is_report, looked_up, one_line,
@@ -13,8 +14,8 @@ use bunshn_client::words::{
 };
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard,
-    PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId, Timeline, ToolCall, TurnId,
-    TurnInfo, Usage, Workspace,
+    PassedOn, PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId, Timeline, ToolCall,
+    TurnId, TurnInfo, Usage, Workspace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,11 @@ pub enum Row {
     },
     /// A server note.
     Note(String),
+    /// The main agent gave a sub-thread an answer for the user.
+    PassedOn {
+        to: ThreadId,
+        line: String,
+    },
     /// What an agent did with a note of the memory: `Log::memos` has its card.
     Memo(i64),
     Step(Step),
@@ -452,9 +458,11 @@ impl Log {
         let its = |i: &usize| self.times.get(*i).is_some_and(|t| t.1 == id);
         let mut all = (0..self.rows.len()).filter(its);
         let has = |i: &usize| match &self.rows[*i] {
-            Row::User(text) | Row::Steer(text) | Row::Assistant(text) | Row::Note(text) => {
-                !find::marks(text, terms).is_empty()
-            }
+            Row::User(text)
+            | Row::Steer(text)
+            | Row::Assistant(text)
+            | Row::Note(text)
+            | Row::PassedOn { line: text, .. } => !find::marks(text, terms).is_empty(),
             Row::Diagram { src, .. } => !find::marks(src, terms).is_empty(),
             _ => false,
         };
@@ -523,8 +531,9 @@ impl Log {
                 if role == Role::User {
                     self.reply.clear();
                 }
-                let memo = memo(message_id.as_deref(), &self.memos);
-                let new = memo.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
+                let id = message_id.as_deref();
+                let card = memo(id, &self.memos).or_else(|| passed(id, &text));
+                let new = card.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
                 self.rows.extend(new);
             }
             // A new one comes right before its message.
@@ -960,8 +969,9 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<((i64, i64), R
     steps(0, &mut add);
     for m in &t.messages {
         let steers = steers(m.message_id.as_deref());
-        let memo = memo(m.message_id.as_deref(), &t.notes);
-        let new = memo.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
+        let id = m.message_id.as_deref();
+        let card = memo(id, &t.notes).or_else(|| passed(id, &m.text));
+        let new = card.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
         add(m.created_at, m.id, new);
         steps(m.id, &mut add);
     }
@@ -979,6 +989,15 @@ fn memo(message_id: Option<&str>, cards: &[NoteCard]) -> Option<Row> {
     let id = message_id?.strip_prefix(NOTE)?.parse().ok()?;
     let there = cards.iter().any(|c| c.id == id);
     there.then_some(Row::Memo(id))
+}
+
+/// The line for a message that says what the main agent passed on.
+fn passed(message_id: Option<&str>, text: &str) -> Option<Row> {
+    let passed = PassedOn::parse(message_id, text)?;
+    Some(Row::PassedOn {
+        to: ThreadId(passed.thread.to_owned()),
+        line: passed_line(&passed),
+    })
 }
 
 /// Whether a message of the user with this id steered a turn instead of starting one.
@@ -1062,6 +1081,7 @@ pub mod tests {
                 Row::User(t) | Row::Steer(t) | Row::Assistant(t) => t.clone(),
                 Row::Diagram { .. } => "diagram".to_owned(),
                 Row::Note(t) => format!("note: {t}"),
+                Row::PassedOn { line, .. } => format!("passed on: {line}"),
                 Row::Memo(id) => format!("memo: {id}"),
                 Row::Step(s) if s.on_card => format!("({})", s.words()),
                 Row::Step(s) => s.words(),

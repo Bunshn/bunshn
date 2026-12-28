@@ -7080,10 +7080,15 @@ mod tests {
     fn what_a_grandchild_asks_reaches_the_top() {
         let phone = deep();
         let core = &phone.core;
-        let strip = core.strip().unwrap();
+        let strip = core.strip(vec![]).unwrap();
         assert_eq!(strip.path, ["build", "emu"]);
         assert_eq!(strip.what, "Run command?  adb install");
         assert_eq!(strip.count, 3);
+        // Not what is asked on a card in sight, but the next one.
+        let strip = core.strip(vec!["1".into()]).unwrap();
+        assert_eq!((strip.path, strip.count), (vec!["desk".to_owned()], 2));
+        let all = ["1", "2", "3"].map(str::to_owned).to_vec();
+        assert_eq!(core.strip(all), None);
         // The card between the two is not done.
         let cards = phone.workers();
         let card = |id: &str| cards.iter().find(|w| w.id == id).unwrap().clone();
@@ -7125,7 +7130,7 @@ mod tests {
         assert_eq!(asked, [always, watch::open_asks(tid("desk"))]);
         let sheet = phone.sheet();
         assert_eq!((&*sheet.id, sheet.at, sheet.count), ("2", 1, 2));
-        assert_eq!(core.strip().unwrap().path, ["desk"]);
+        assert_eq!(core.strip(vec![]).unwrap().path, ["desk"]);
     }
 
     #[test]
@@ -7679,7 +7684,7 @@ mod tests {
         assert!(core.shows_above("p".into()));
         core.show_above("p".into(), false);
         assert!(!core.shows_above("p".into()));
-        assert!(core.strip().is_none());
+        assert!(core.strip(vec![]).is_none());
         let cards = phone.workers().into_iter();
         let cards = cards.map(|w| (w.asking, w.ask.is_some()));
         assert!(cards.eq([(0, false), (0, true)]));

@@ -153,8 +153,10 @@ impl State {
         Tree::new(&self.threads).path(id, from, &self.projects)
     }
 
-    pub fn strip(&self) -> Option<Strip> {
-        let line = self.open_line();
+    /// `seen`: the requests whose cards are all on the screen.
+    pub fn strip(&self, seen: &[String]) -> Option<Strip> {
+        let mut line = self.open_line();
+        line.retain(|(_, id)| id.as_ref().is_none_or(|id| !seen.contains(&id.0)));
         let (thread, id) = line.first()?;
         let open = self.open_thread().map(|t| &t.id);
         // Shortened, or left out if it is long: it is only a line.
@@ -436,9 +438,10 @@ impl Computer {
 
 #[uniffi::export]
 impl Core {
-    /// What waits below the open thread, if anything does.
-    pub fn strip(&self) -> Option<Strip> {
-        lock(&self.inner).state.strip()
+    /// What waits below the open thread, if anything does, but for the requests `seen`: all of
+    /// their cards is on the screen.
+    pub fn strip(&self, seen: Vec<String>) -> Option<Strip> {
+        lock(&self.inner).state.strip(&seen)
     }
 
     /// The request that is read now, if the sheet is open.

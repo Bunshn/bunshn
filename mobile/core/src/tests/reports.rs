@@ -114,6 +114,7 @@ impl Phone {
             Item::User { text, .. } | Item::Assistant { text, .. } => text,
             Item::Report { card } => format!("report {}", card.line),
             Item::ReportBody { .. } => "body".into(),
+            Item::PassedOn { text, thread_id } => format!("{text} > {thread_id}"),
             Item::Workers { rows } => format!("row x{}", rows.len()),
             _ => "?".into(),
         };
@@ -168,15 +169,19 @@ fn a_report_is_a_card_with_its_outcome_and_document() {
     let said: Vec<_> = body
         .answers
         .iter()
-        .map(|a| (&*a.question, &*a.answer, a.passed_on))
+        .map(|a| (&*a.question, &*a.answer, &*a.note))
         .collect();
     assert_eq!(
         said,
         [
-            ("Guests?", "Yes", false),
+            ("Guests?", "Yes", ""),
             // The main agent said so, not the user.
-            ("Tax?", "No", true),
-            ("Old page?", "", false),
+            (
+                "Tax?",
+                "No",
+                "Passed on by the main agent, not confirmed by you"
+            ),
+            ("Old page?", "", ""),
         ]
     );
 }
@@ -246,6 +251,46 @@ fn a_report_that_waited_does_not_hide_a_sub_thread_at_work() {
         "{:?}",
         phone.order()
     );
+}
+
+#[test]
+fn an_opened_reply_does_not_count_no_files() {
+    let text = told("Ready.\n\nFiles changed in this turn: 0", None, None);
+    let messages = vec![at(3, Role::User, &text)];
+    let phone = Phone::with(kid(ThreadStatus::Idle), messages, vec![]);
+    let key = phone.told_cards()[0].0.clone();
+    phone.core.fold(key, true);
+    assert_eq!(phone.body().unwrap().text, "Ready.");
+}
+
+#[test]
+fn what_was_passed_on_is_a_line_where_it_was() {
+    let passed = bunshn_protocol::PassedOn {
+        thread: KID,
+        title: "Checkout design",
+        questions: vec!["Guests?"],
+        text: "Yes",
+    };
+    let line = "Passed on by the main agent, not confirmed by you: \u{201c}Yes\u{201d} to \
+                \u{201c}Guests?\u{201d}";
+    let line = format!("{line} > {KID}");
+    let note = Message {
+        message_id: Some(passed.message_id()),
+        ..at(3, Role::System, &passed.to_string())
+    };
+    // Loaded with the chat, and heard.
+    let messages = vec![at(1, Role::User, "Yes to guests"), note.clone()];
+    let phone = Phone::with(kid(ThreadStatus::Working), messages, vec![]);
+    assert!(phone.order().contains(&line), "{:?}", phone.order());
+    let messages = vec![at(1, Role::User, "Yes to guests")];
+    let phone = Phone::with(kid(ThreadStatus::Working), messages, vec![]);
+    phone.hear(NetMsg::Event(Event::MessageAppended {
+        thread_id: tid("a"),
+        role: Role::System,
+        text: note.text,
+        message_id: note.message_id,
+    }));
+    assert!(phone.order().contains(&line), "{:?}", phone.order());
 }
 
 #[test]

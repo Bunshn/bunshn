@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use bunshn_client::asks::{ASKED_AFTER, asked_at, waits};
 use bunshn_client::goals;
 use bunshn_client::questions::page;
-use bunshn_client::reports::{Stands, age, outcome, stands};
+use bunshn_client::reports::{Stands, UNCONFIRMED, age, outcome, stands, whole};
 use bunshn_client::workers::{self as shared, State as Goes};
 use bunshn_protocol::{
     Approval, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request, Response,
-    ShownPlace, Thread, ThreadId, ThreadStatus, answers_in,
+    ShownPlace, Thread, ThreadId, answers_in,
 };
 
 use crate::chat::{Item, Question, Shown};
@@ -66,8 +66,8 @@ pub struct Given {
     pub question: String,
     /// "": the user did not answer.
     pub answer: String,
-    /// The main agent passed it on, and the user did not confirm it.
-    pub passed_on: bool,
+    /// That the main agent passed it on, and the user did not confirm it, else "".
+    pub note: String,
 }
 
 /// A document that a sub-thread showed.
@@ -140,17 +140,13 @@ impl State {
         };
         let turns = self.logs.get(id).and_then(|log| log.turns.last());
         let began = turns.map(|t| t.started_at).filter(|at| *at > 0);
-        // It may have begun again while its report waited for the chat above.
-        let at = match t.status {
-            ThreadStatus::Idle => log.said_when(row, n).or_else(|| {
-                // Just heard: its row moves behind it with its next turn.
-                let kid = |r: &Row| matches!(r, Row::Kid(kid) if kid == id);
-                let its = log.rows.iter().position(kid);
-                its.is_none_or(|its| its < row).then_some(i64::MAX)
-            }),
-            _ => None,
-        };
-        stands(began, self.asked_when(t), at) == Stands::Report
+        let at = log.said_when(row, n).or_else(|| {
+            // Just heard: its row moves behind it with its next turn.
+            let kid = |r: &Row| matches!(r, Row::Kid(kid) if kid == id);
+            let its = log.rows.iter().position(kid);
+            its.is_none_or(|its| its < row).then_some(i64::MAX)
+        });
+        stands(t.status, began, self.asked_when(t), at) == Stands::Report
     }
 
     /// The card of the report that began the `n`-th turn with row `i` of `log`, and what is under
@@ -201,7 +197,7 @@ impl State {
             },
         )];
         if open {
-            let reply = model::blocks(r.reply.unwrap_or_default());
+            let reply = model::blocks(whole(r.reply.unwrap_or_default()));
             let refs = model::refs(&reply.join("\n\n"));
             let mut docs = match latest {
                 true => self.docs(&id),
@@ -215,7 +211,7 @@ impl State {
                 Given {
                     question: question.to_owned(),
                     answer: passed.unwrap_or(answer).to_owned(),
-                    passed_on: passed.is_some(),
+                    note: passed.map_or("", |_| UNCONFIRMED).to_owned(),
                 }
             });
             let body = WholeReport {

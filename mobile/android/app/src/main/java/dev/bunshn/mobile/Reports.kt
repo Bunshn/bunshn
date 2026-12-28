@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +57,7 @@ import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.WholeReport
+import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.ReportCard
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.WorkerKind
@@ -184,12 +186,12 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
                 for (doc in body.docs) DocLine(doc, away, Modifier, onDoc)
                 if (body.answers.isNotEmpty()) Text(
                     // What the main agent passed on is not the user's word.
-                    if (body.answers.any { it.passedOn }) "Answers" else "Your answers", Modifier.padding(top = 4.dp).semantics { heading() }, fontWeight = FontWeight.SemiBold,
+                    if (body.answers.any { it.note.isNotEmpty() }) "Answers" else "Your answers", Modifier.padding(top = 4.dp).semantics { heading() }, fontWeight = FontWeight.SemiBold,
                 )
                 for (given in body.answers) Column(Modifier.semantics(true) {}, Arrangement.spacedBy(2.dp)) {
                     Text(given.question)
                     if (given.answer.isEmpty()) Text("You did not answer", color = muted) else Text(given.answer, fontWeight = FontWeight.SemiBold)
-                    if (given.passedOn) Text("Passed on by the main agent, not confirmed by you", color = muted, style = MaterialTheme.typography.bodySmall)
+                    if (given.note.isNotEmpty()) Text(given.note, color = muted, style = MaterialTheme.typography.bodySmall)
                 }
             }
             HorizontalDivider(color = colours.outlineVariant)
@@ -215,6 +217,15 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
         }
     }
 }
+
+/** What the main agent answered for the user. A tap opens the sub-thread, which has all of it. */
+@Composable
+fun PassedOnLine(app: App, item: Item.PassedOn) = Text(
+    item.text,
+    Modifier.fillMaxWidth().clickable(onClickLabel = "Open the thread", role = Role.Button) { if (!app.held()) app.core.open(item.threadId) }
+        .heightIn(min = 48.dp).wrapContentHeight(),
+    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+)
 
 /** Whether what has just come up on screen has been there for a moment: a tap before that may be meant
  * for what was in its place. With another `key` it has just come up again. */

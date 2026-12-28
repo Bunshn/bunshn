@@ -127,6 +127,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var work by rememberSaveable(chat.key) { mutableStateOf(false) }
+    // The requests whose cards are all on the screen.
+    var sight by remember(chat.key) { mutableStateOf<List<String>?>(null) }
     val doc = { its: Doc ->
         core.saw(its.threadId)
         when (val spot = its.spot) {
@@ -217,13 +219,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
         bottomBar = {
-            val strip = remember(version) { core.strip() }
+            val asked = remember(version) { core.strip(emptyList()) != null }
+            // Before the list is laid out it is not known what is in sight.
+            val laid = sight != null || chat.missing || chat.items.isEmpty()
+            val strip = remember(version, sight) { if (laid) core.strip(sight.orEmpty()) else null }
             if (finding) FindBar(app, version, online, chat.error) { finding = false }
             else Column {
                 strip?.let { AskStrip(app, it) }
                 PointStrip(app, version, online, go)
                 Composer(
-                    app, chat, version, strip != null, draft, link,
+                    app, chat, version, asked, draft, link,
                     app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
                     onDraft = {
                         draft = it
@@ -253,7 +258,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc) { diff = Triple(it.turnId, it.title, null) }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc) { diff = Triple(it.turnId, it.title, null) }, { sight = it }, Modifier.padding(inner))
         }
     }
     diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
@@ -305,18 +310,19 @@ private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
  * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent, and to go to the end. */
 @Composable
 private fun Messages(
-    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier,
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, onSight: (List<String>) -> Unit, modifier: Modifier,
 ) {
     var went by rememberSaveable { mutableIntStateOf(0) }
     // Each part of a long chat is a list of its own.
-    key(chat.part) { Part(app, chat, online, version, sent, look, modifier, went) { went = it } }
+    key(chat.part) { Part(app, chat, online, version, sent, look, onSight, modifier, went) { went = it } }
 }
 
 /** The end of a chat or, after a search, a part before that. `went` is the last message that this went
  * to, of those that the chat was sent to. */
 @Composable
 private fun Part(
-    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier, went: Int, onWent: (Int) -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, onSight: (List<String>) -> Unit,
+    modifier: Modifier, went: Int, onWent: (Int) -> Unit,
 ) {
     // The "end" item is before them.
     val spot = if (chat.spot.isEmpty() || chat.went.toInt() == went) 0 else chat.items.asReversed().indexOfFirst { it.key == chat.spot } + 1
@@ -326,6 +332,22 @@ private fun Part(
         // With what was said before and after it.
         list.scrollToItem(spot, -list.layoutInfo.viewportSize.height / 3)
         onWent(chat.went.toInt())
+    }
+    val items by rememberUpdatedState(chat.items)
+    val see by rememberUpdatedState(onSight)
+    LaunchedEffect(list) {
+        snapshotFlow {
+            val on = list.layoutInfo
+            val whole = on.visibleItemsInfo.filter { it.offset >= on.viewportStartOffset && it.offset + it.size <= on.viewportEndOffset }
+            val keys = whole.map { it.key }
+            if (on.totalItemsCount == 0) null else items.filter { it.key in keys }.flatMap {
+                when (val item = it.item) {
+                    is Item.Workers -> item.rows.mapNotNull { row -> row.ask?.id }
+                    is Item.Beside -> listOfNotNull(item.ask?.id)
+                    else -> emptyList()
+                }
+            }
+        }.collect { if (it != null) see(it) }
     }
     val inPart = chat.part > 0u
     LaunchedEffect(inPart && spot == 0, chat.newer, online) {
@@ -503,6 +525,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Diagram -> Drawing(app, item.src, version)
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
+        is Item.PassedOn -> PassedOnLine(app, item)
         is Item.Memo -> MemoCard(app, item.memo, online)
 
         is Item.Turn -> TurnHead(item, onFold)

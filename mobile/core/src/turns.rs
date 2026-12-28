@@ -323,7 +323,7 @@ impl Inner {
             let event = match row {
                 Row::User(_) => continue,
                 Row::Assistant(_) | Row::Diagram { .. } => Event::Text,
-                Row::Steer(_) | Row::Note(_) | Row::Memo(_) => Event::Aside,
+                Row::Steer(_) | Row::Note(_) | Row::PassedOn { .. } | Row::Memo(_) => Event::Aside,
                 Row::Thought(t) => Event::Thought { ms: t.ms() },
                 Row::Answered(a) => match a.question.is_empty() {
                     true => Event::Approval {
