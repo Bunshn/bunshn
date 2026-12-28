@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -365,12 +366,15 @@ private fun Line(
 private val INDENT = 26.dp
 
 @Composable
-private fun RowScope.Title(text: String, colour: Color = Color.Unspecified, mark: @Composable () -> Unit = {}) {
+private fun RowScope.Title(text: String, colour: Color = Color.Unspecified, bold: Boolean = false, mark: @Composable () -> Unit = {}) {
     Row(
         Modifier.weight(1f),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, Modifier.weight(1f, fill = false), colour, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            text, Modifier.weight(1f, fill = false).then(if (bold) Modifier.semantics { stateDescription = "New" } else Modifier),
+            colour, fontWeight = if (bold) FontWeight.Bold else null, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
         mark()
     }
 }
@@ -378,7 +382,7 @@ private fun RowScope.Title(text: String, colour: Color = Color.Unspecified, mark
 @Composable
 private fun RowScope.ThreadLine(row: ListItem.Thread) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Title(row.title, if (row.archived) muted else Color.Unspecified) {
+    Title(row.title, if (row.archived) muted else Color.Unspecified, row.unread) {
         if (row.pinned) Icon(painterResource(R.drawable.pin), "Pinned", Modifier.size(16.dp), tint = muted)
         if (row.settled) Icon(painterResource(R.drawable.circle_check), "Settled", Modifier.size(16.dp), tint = muted)
     }

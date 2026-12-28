@@ -24,6 +24,7 @@ mod net;
 mod pads;
 mod places;
 mod quick;
+mod reports;
 mod review;
 mod runs;
 mod scan;
@@ -58,9 +59,9 @@ use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
-    HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread, ThreadId,
-    ThreadStatus, Unsent, UpdateAsk, VoiceState,
+    FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
+    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread,
+    ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -211,6 +212,8 @@ pub enum ListItem {
         folded: u32,
         /// How many threads below it ask something.
         asking: u32,
+        /// It has said something that the user has not looked at.
+        unread: bool,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -286,6 +289,19 @@ pub enum CoreError {
     Behind {
         why: String,
     },
+}
+
+impl FileView {
+    fn of(f: FileText) -> Result<Self, CoreError> {
+        match f.text {
+            Some(text) => Ok(FileView {
+                path: f.path,
+                text,
+                truncated: f.truncated,
+            }),
+            None => Err(failed("Not a text file")),
+        }
+    }
 }
 
 impl std::fmt::Display for CoreError {
@@ -1942,6 +1958,7 @@ impl Core {
                 depth: depth.min(2),
                 folded,
                 asking: marks.get(&t.id).copied().unwrap_or(0),
+                unread: t.unread_at.is_some(),
             },
         });
         rows.collect()
@@ -2086,9 +2103,7 @@ impl Core {
     /// unsent text is.
     pub fn fill(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
         let mut me = lock(&self.inner);
-        let read = me.state.reading.iter().filter_map(|open| open.asks());
-        let mut asks = me.state.logs.values().flat_map(|log| &log.asks).chain(read);
-        let Some(a) = asks.find(|a| a.approval_id.0 == id) else {
+        let Some(a) = me.state.asked_here(&id) else {
             return;
         };
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
@@ -2573,14 +2588,7 @@ impl Core {
         };
         let path = model::relative(&path, &root);
         match self.ask(Request::ReadFile { thread_id, path }).await? {
-            Response::File(f) => match f.text {
-                Some(text) => Ok(FileView {
-                    path: f.path,
-                    text,
-                    truncated: f.truncated,
-                }),
-                None => Err(failed("Not a text file")),
-            },
+            Response::File(f) => FileView::of(f),
             _ => Err(failed("Unexpected answer")),
         }
     }
@@ -2724,6 +2732,7 @@ mod tests {
     mod git;
     mod kept;
     mod pads;
+    mod reports;
     mod runs;
     mod search;
     mod today;
@@ -4067,15 +4076,11 @@ mod tests {
             text: report.to_string(),
             message_id: None,
         }));
-        let shown = Item::Report {
-            heading: "Review finished".into(),
-            ok: true,
-            text: "## Done\n\n- **x**: B: y".into(),
-            images: vec![],
-            files: vec![],
-            thread_id: None,
+        let [Item::Report { card }] = &phone.items()[..] else {
+            panic!("{:?}", phone.items());
         };
-        assert_eq!(phone.items(), [shown]);
+        assert_eq!((&*card.title, &*card.line), ("Review", "Done"));
+        assert_eq!(card.thread_id, None);
     }
 
     #[test]

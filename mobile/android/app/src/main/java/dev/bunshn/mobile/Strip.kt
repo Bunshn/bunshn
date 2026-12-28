@@ -138,7 +138,7 @@ fun AskSheet(app: App, version: Int) {
                     }
                     if (sheet.over.isEmpty() && waits.isNotEmpty()) Text("Waits for $waits", color = muted, style = small)
                 }
-                Answers(app, ask, sheet.live, sheet.over.isNotEmpty())
+                Answers(app, ask, sheet.live, sheet.over.isNotEmpty(), sheet = true)
             }
             if (sheet.over.isNotEmpty()) Row(
                 Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp), Alignment.CenterVertically,

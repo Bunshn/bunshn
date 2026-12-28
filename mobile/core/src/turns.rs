@@ -9,6 +9,7 @@ use bunshn_protocol::{Approval, ThreadStatus};
 use crate::chat::{Detail, Item, LinePart, Shown, changed};
 use crate::log::{Answered, Log, Row, Stretch, step as step_of, turn_key};
 use crate::places::Lead;
+use crate::reports::{Newest, newest};
 use crate::{Core, Inner, lock};
 
 impl From<Detail> for rule::Detail {
@@ -69,6 +70,7 @@ pub struct Chat<'a> {
     pub sought: Option<usize>,
     /// For each row its number, and that of the row that comes next.
     pub numbers: Vec<i64>,
+    pub reports: Newest,
 }
 
 impl<'a> Chat<'a> {
@@ -280,6 +282,7 @@ impl Inner {
             idle,
             sought: None,
             numbers: numbers(log),
+            reports: newest(log),
         };
         let turns = log.stretches();
         let Some(turn) = turns.last() else {
@@ -330,6 +333,7 @@ impl Inner {
                     },
                     false => Event::Question { answered: true },
                 },
+                Row::Kid(id) if state.reported(id, log, &chat.reports) => continue,
                 Row::Kid(_) => {
                     let Some(item) = state.item(row, log) else {
                         continue;
@@ -483,6 +487,9 @@ impl Core {
     /// Open or fold a turn or a line of the open chat, by the key of its item.
     pub fn fold(&self, key: String, open: bool) {
         let mut me = lock(&self.inner);
+        if open {
+            me.opened_report(&key);
+        }
         if let Some(id) = me.state.open_thread().map(|t| t.id.clone()) {
             me.state
                 .on_log(&id, |log, _| _ = log.folds.insert(key, open));

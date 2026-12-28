@@ -709,6 +709,18 @@ impl Log {
             .map_or(Vec::new(), |(_, text)| blocks(text))
     }
 
+    /// When the message in row `i`, which began the `n`-th turn, came: by the computer's clock.
+    pub fn said_when(&self, i: usize, n: usize) -> Option<i64> {
+        let dated = self.times.get(i).map(|t| t.0).filter(|at| *at != LIVE);
+        let began = || self.turn(n).map(|t| t.started_at);
+        dated.or_else(began).filter(|at| *at > 0)
+    }
+
+    /// The last reply of the latest turn.
+    pub fn reply(&self) -> &str {
+        &self.reply
+    }
+
     /// Where the latest turn begins, as far as it is loaded.
     pub fn latest(&self) -> usize {
         let asked = self.rows.iter().rposition(|r| matches!(r, Row::User(_)));

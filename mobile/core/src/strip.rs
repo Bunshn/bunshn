@@ -292,6 +292,13 @@ impl State {
         Some(ask)
     }
 
+    /// A request that is on a card, in a chat that is here or in the sheet.
+    pub fn asked_here(&self, id: &str) -> Option<&Approval> {
+        let read = self.reading.iter().filter_map(|open| open.asks());
+        let mut asks = self.logs.values().flat_map(|log| &log.asks).chain(read);
+        asks.find(|a| a.approval_id.0 == id)
+    }
+
     /// The card of a request is in a chat that is here, or in the sheet.
     pub fn has_card(&self, id: &ApprovalId) -> bool {
         let read = self.reading.as_ref().and_then(|open| open.read.id.as_ref());
