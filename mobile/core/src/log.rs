@@ -532,7 +532,7 @@ impl Log {
                     self.reply.clear();
                 }
                 let id = message_id.as_deref();
-                let card = memo(id, &self.memos).or_else(|| passed(id, &text));
+                let card = memo(id, &self.memos).or_else(|| passed(role, id, &text));
                 let new = card.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
                 self.rows.extend(new);
             }
@@ -970,7 +970,7 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<((i64, i64), R
     for m in &t.messages {
         let steers = steers(m.message_id.as_deref());
         let id = m.message_id.as_deref();
-        let card = memo(id, &t.notes).or_else(|| passed(id, &m.text));
+        let card = memo(id, &t.notes).or_else(|| passed(m.role, id, &m.text));
         let new = card.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
         add(m.created_at, m.id, new);
         steps(m.id, &mut add);
@@ -992,8 +992,8 @@ fn memo(message_id: Option<&str>, cards: &[NoteCard]) -> Option<Row> {
 }
 
 /// The line for a message that says what the main agent passed on.
-fn passed(message_id: Option<&str>, text: &str) -> Option<Row> {
-    let passed = PassedOn::parse(message_id, text)?;
+fn passed(role: Role, message_id: Option<&str>, text: &str) -> Option<Row> {
+    let passed = PassedOn::parse(role, message_id, text)?;
     Some(Row::PassedOn {
         to: ThreadId(passed.thread.to_owned()),
         line: passed_line(&passed),

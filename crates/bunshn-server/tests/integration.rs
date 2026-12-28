@@ -22712,8 +22712,8 @@ async fn an_answer_in_the_main_chat_reaches_the_thread_that_asked() {
     rig.thread = parent.clone();
     let said = rig.timeline().await.messages;
     let mut passed = said.iter().filter(|m| m.role == Role::System);
-    let passed =
-        passed.find_map(|m| bunshn_protocol::PassedOn::parse(m.message_id.as_deref(), &m.text));
+    let passed = passed
+        .find_map(|m| bunshn_protocol::PassedOn::parse(m.role, m.message_id.as_deref(), &m.text));
     let passed = passed.expect("a message in the main chat");
     assert_eq!((passed.thread, passed.text), (&*one.0, "Yes to guests"));
     assert_eq!(passed.questions, ["Who can order?"]);

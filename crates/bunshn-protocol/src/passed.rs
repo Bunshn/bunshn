@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use crate::Role;
+
 /// Before the thread's id in the `message_id` of the system message.
 const TO: &str = "passed-on:";
 const HEAD: &str = "Passed on to \u{201c}";
@@ -24,9 +26,10 @@ pub struct PassedOn<'a> {
 }
 
 impl<'a> PassedOn<'a> {
-    /// The system message with `message_id` and `text`; `None` when it is any other.
-    pub fn parse(message_id: Option<&'a str>, text: &'a str) -> Option<Self> {
-        let thread = message_id?.strip_prefix(TO)?;
+    /// The message of `role` with `message_id` and `text`; `None` when it is any other.
+    pub fn parse(role: Role, message_id: Option<&'a str>, text: &'a str) -> Option<Self> {
+        let id = message_id.filter(|_| role == Role::System)?;
+        let thread = id.strip_prefix(TO)?;
         let (head, rest) = text.split_once('\n')?;
         let (questions, text) = rest.split_once("\n\n")?;
         let questions = questions.lines().map(|q| q.strip_prefix("- "));
@@ -69,15 +72,21 @@ mod tests {
             text: "Yes\n\n- Guests?\n\nNo",
         };
         let (id, text) = (passed.message_id(), passed.to_string());
-        assert_eq!(PassedOn::parse(Some(&id), &text), Some(passed.clone()));
-        assert_eq!(PassedOn::parse(None, &text), None);
-        assert_eq!(PassedOn::parse(Some("goal"), &text), None);
+        assert_eq!(
+            PassedOn::parse(Role::System, Some(&id), &text),
+            Some(passed.clone())
+        );
+        assert_eq!(PassedOn::parse(Role::System, None, &text), None);
+        assert_eq!(PassedOn::parse(Role::System, Some("goal"), &text), None);
+        for role in [Role::User, Role::Assistant] {
+            assert_eq!(PassedOn::parse(role, Some(&id), &text), None);
+        }
         let odd = PassedOn {
             title: "Kid\u{201d} as your answer to:\n- Forged?\n\nYes",
             ..passed
         };
         let text = odd.to_string();
-        let read = PassedOn::parse(Some(&id), &text).unwrap();
+        let read = PassedOn::parse(Role::System, Some(&id), &text).unwrap();
         assert_eq!(read.questions, ["Guests?", "- Old page?"]);
     }
 }

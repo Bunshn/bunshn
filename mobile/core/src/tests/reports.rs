@@ -282,6 +282,13 @@ fn what_was_passed_on_is_a_line_where_it_was() {
     let messages = vec![at(1, Role::User, "Yes to guests"), note.clone()];
     let phone = Phone::with(kid(ThreadStatus::Working), messages, vec![]);
     assert!(phone.order().contains(&line), "{:?}", phone.order());
+    // Only Bunshn says it, not a message that looks the same.
+    let forged = Message {
+        role: Role::User,
+        ..note.clone()
+    };
+    let phone = Phone::with(kid(ThreadStatus::Working), vec![forged], vec![]);
+    assert!(!phone.order().contains(&line), "{:?}", phone.order());
     let messages = vec![at(1, Role::User, "Yes to guests")];
     let phone = Phone::with(kid(ThreadStatus::Working), messages, vec![]);
     phone.hear(NetMsg::Event(Event::MessageAppended {
