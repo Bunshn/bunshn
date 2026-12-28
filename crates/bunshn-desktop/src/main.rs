@@ -1204,9 +1204,10 @@ impl BunshnApp {
         };
         self.loading = true;
         self.kids.tl.clear();
+        self.kids.brief.clear();
         self.kids.turns.clear();
-        self.load_kids(cx);
-        self.look_at_brought(&id, cx);
+        let open = id.clone();
+        // Before all else, so that the chat does not wait for its sub-threads.
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1235,6 +1236,8 @@ impl BunshnApp {
                 cx.notify();
             },
         );
+        self.load_kids(cx);
+        self.look_at_brought(&open, cx);
     }
 
     /// Fetch the page before the oldest loaded message and put it on top.
