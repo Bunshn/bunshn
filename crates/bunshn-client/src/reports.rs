@@ -1,7 +1,7 @@
 //! How a sub-thread's report looks in the chat above it, the same in both apps: its outcome in a
 //! few words, whether it stands there or the sub-thread's row does, and how long ago things were.
 
-use bunshn_protocol::ChildReport;
+use bunshn_protocol::{ChildReport, ThreadStatus};
 
 use crate::workers::State;
 
@@ -75,12 +75,23 @@ pub enum Stands {
     Report,
 }
 
-/// `began`: its latest turn; `asked`: the question that waits for the user, if one does
-/// (`asks::asked_at`); `reported`: its latest report in this chat. All in Unix milliseconds.
-pub fn stands(began: Option<i64>, asked: Option<i64>, reported: Option<i64>) -> Stands {
+/// `status`: the sub-thread's. Only an idle one has its report stand for it: that can come late,
+/// when the next turn runs already. `began`: its latest turn; `asked`: the question that waits for
+/// the user, if one does (`asks::asked_at`); `reported`: its latest report in this chat. All three
+/// in Unix milliseconds.
+pub fn stands(
+    status: ThreadStatus,
+    began: Option<i64>,
+    asked: Option<i64>,
+    reported: Option<i64>,
+) -> Stands {
     match (asked, reported) {
         (Some(at), _) => Stands::Row(Some(at)),
-        (None, Some(at)) if began.is_none_or(|began| at >= began) => Stands::Report,
+        (None, Some(at))
+            if status == ThreadStatus::Idle && began.is_none_or(|began| at >= began) =>
+        {
+            Stands::Report
+        }
         _ => Stands::Row(began),
     }
 }
@@ -181,16 +192,26 @@ mod tests {
     #[test]
     fn a_report_takes_the_place_of_the_row_until_the_next_turn() {
         use Stands::{Report, Row};
+        use ThreadStatus::{Idle, NeedsYou, Working};
         // It works for the first time, has reported, works again, and reports once more.
-        assert_eq!(stands(Some(10), None, None), Row(Some(10)));
-        assert_eq!(stands(Some(10), None, Some(20)), Report);
-        assert_eq!(stands(Some(30), None, Some(20)), Row(Some(30)));
-        assert_eq!(stands(Some(30), None, Some(40)), Report);
+        assert_eq!(stands(Working, Some(10), None, None), Row(Some(10)));
+        assert_eq!(stands(Idle, Some(10), None, Some(20)), Report);
+        assert_eq!(stands(Working, Some(30), None, Some(20)), Row(Some(30)));
+        assert_eq!(stands(Idle, Some(30), None, Some(40)), Report);
         // It asks: near the end of the chat, not where the work began.
-        assert_eq!(stands(Some(30), Some(35), Some(20)), Row(Some(35)));
+        assert_eq!(
+            stands(NeedsYou, Some(30), Some(35), Some(20)),
+            Row(Some(35))
+        );
+        // The chat above was busy: the report came once the next turn had begun, which may not be
+        // loaded yet. That turn runs, or waits for a permission.
+        for status in [Working, NeedsYou] {
+            assert_eq!(stands(status, Some(30), None, Some(40)), Row(Some(30)));
+            assert_eq!(stands(status, None, None, Some(40)), Row(None));
+        }
         // Its turns are not loaded.
-        assert_eq!(stands(None, None, Some(20)), Report);
-        assert_eq!(stands(None, None, None), Row(None));
+        assert_eq!(stands(Idle, None, None, Some(20)), Report);
+        assert_eq!(stands(Idle, None, None, None), Row(None));
     }
 
     #[test]
