@@ -441,7 +441,7 @@ impl Fake {
     /// Every round uses a tool, but for `[idle]`, and has a reason of its own, but for `[same]`.
     /// Each costs `[cost USD]` and reads `[tokens N]`. `[hold N]` stays in round N until it is stopped. `[broke]` runs
     /// into the budget it was started with. `[serve]` leaves a server running from round 1 on.
-    /// `[late]` takes a while to stop. `[recorded]` is a real one, met in round 3.
+    /// `[late]` stops only when it is told a second time. `[recorded]` is a real one, met in round 3.
     fn goal(&mut self, text: &str) {
         fs::write("fake-goal", text).unwrap();
         let blocks = std::env::var("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").unwrap_or_default();
@@ -518,7 +518,7 @@ impl Fake {
             if tag("hold") == Some(round.into()) {
                 while self.asked_cost(usd) {}
                 if text.contains("[late]") {
-                    std::thread::sleep(Duration::from_millis(700));
+                    while self.asked_cost(usd) {}
                 }
                 return self.emit(&[result(usd, stopped)]);
             }
