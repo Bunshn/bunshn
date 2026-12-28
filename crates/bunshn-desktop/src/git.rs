@@ -584,7 +584,18 @@ impl BunshnApp {
             if focus.replace(false) {
                 msg.update(cx, |i, cx| i.focus(window, cx));
             }
-            d.title("Commit").w(px(560.)).child(view.clone())
+            let enter = view.clone();
+            d.title("Commit")
+                .w(px(560.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| {
+                        if !v.busy && v.files.iter().any(|p| p.on) {
+                            v.submit(v.can_push, window, cx);
+                        }
+                    });
+                    false
+                })
+                .child(view.clone())
         });
     }
 
@@ -645,8 +656,17 @@ impl BunshnApp {
             if focus.replace(false) {
                 title.update(cx, |i, cx| i.focus(window, cx));
             }
+            let enter = view.clone();
             d.title("Create pull request")
                 .w(px(600.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| {
+                        if !v.busy {
+                            v.submit(window, cx);
+                        }
+                    });
+                    false
+                })
                 .child(view.clone())
         });
     }
@@ -676,7 +696,18 @@ impl BunshnApp {
             error: None,
         });
         window.open_dialog(cx, move |d, _, _| {
-            d.title("Remove worktree").w(px(480.)).child(view.clone())
+            let enter = view.clone();
+            d.title("Remove worktree")
+                .w(px(480.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| {
+                        if !v.busy {
+                            v.submit(window, cx);
+                        }
+                    });
+                    false
+                })
+                .child(view.clone())
         });
     }
 }

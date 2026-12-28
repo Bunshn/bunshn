@@ -140,22 +140,12 @@ impl AddTool {
         let name = input("Name");
         let token = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Key"));
         for (place, web) in [(&address, true), (&command, false)] {
-            cx.subscribe_in(place, window, move |v, s, ev, window, cx| match ev {
-                InputEvent::Change => {
+            cx.subscribe_in(place, window, move |v, s, ev, window, cx| {
+                if let InputEvent::Change = ev {
                     let text = value(s, cx);
                     if text != v.filled {
                         v.typed(text, web, window, cx);
                     }
-                }
-                InputEvent::PressEnter { .. } => v.go_on(window, cx),
-                _ => {}
-            })
-            .detach();
-        }
-        for s in [&token, &name] {
-            cx.subscribe_in(s, window, |v, _, ev, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    v.go_on(window, cx);
                 }
             })
             .detach();
@@ -281,6 +271,15 @@ impl AddTool {
             .as_ref()
             .map(|c| c.id.clone())
             .unwrap_or_default()
+    }
+
+    /// Enter.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.step {
+            Step::SignIn if !self.busy => self.sign_in(window, cx),
+            Step::SignIn => {}
+            _ => self.go_on(window, cx),
+        }
     }
 
     /// The main button of the step.
@@ -827,7 +826,15 @@ impl BunshnApp {
         let view = self.add_tool_view(check, window, cx);
         let content = view.clone();
         window.open_dialog(cx, move |d, _, _| {
-            d.title(title.clone()).w(px(480.)).child(content.clone())
+            let enter = content.clone();
+            d.title(title.clone())
+                .w(px(480.))
+                // Enter is the step's main button, from whichever field.
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| v.submit(window, cx));
+                    false
+                })
+                .child(content.clone())
         });
         // Else the first button has it.
         view.update(cx, |v, cx| v.focus(window, cx));
@@ -1003,6 +1010,19 @@ mod tests {
         let back = smol::block_on(wait_for_browser(l, "s1"));
         assert_eq!(back.ok().map(|b| b.code).as_deref(), Some("c"));
         browser.join().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_with_nothing_typed_keeps_the_dialog(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (app, cx) = crate::drawn::main_window(cx);
+        app.update_in(cx, |a, window, cx| a.open_add_tool(None, window, cx));
+        for (key, open) in [("enter", true), ("escape", false)] {
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(cx.update(|w, cx| w.has_active_dialog(cx)), open, "{key}");
+        }
     }
 
     #[gpui_kit::test]

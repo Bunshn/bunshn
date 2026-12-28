@@ -104,7 +104,14 @@ impl BunshnApp {
                 };
                 app.open_beside(window, cx, move |window, cx| {
                     window.open_dialog(cx, move |d, _, _| {
-                        d.title(title).w(px(725.)).child(view.clone())
+                        let enter = view.clone();
+                        d.title(title)
+                            .w(px(725.))
+                            .on_ok(move |_, window, cx| {
+                                enter.update(cx, |v, cx| v.submit(window, cx));
+                                false
+                            })
+                            .child(view.clone())
                     })
                 });
             }
