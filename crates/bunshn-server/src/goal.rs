@@ -863,7 +863,7 @@ impl Store {
         let mut texts = Vec::new();
         for id in heard.unwrap_or_default() {
             // One that the user took back meanwhile is not there.
-            if let Ok(p) = self.take_queued(thread, id)
+            if let Ok((p, _)) = self.take_queued(thread, id)
                 && let Err(e) = self.steered(thread, &p.text).map(|()| texts.push(p.text))
             {
                 eprintln!("goal: {}", e.message);

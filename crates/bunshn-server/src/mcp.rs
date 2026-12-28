@@ -1917,6 +1917,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "archive_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let archived = args["archived"].as_bool().unwrap_or(true);
+            let asks = {
+                let st = lock(&core.store);
+                let ids = st.subtree(&t).map_err(|e| e.message)?;
+                ids.into_iter().any(|id| st.asks(&ThreadId(id)))
+            };
+            if archived && asks {
+                return Err(
+                    "it waits for the user's answer, and only the user declines that".into(),
+                );
+            }
             Box::pin(core.handle(Request::ArchiveThread {
                 thread_id: t.clone(),
                 archived,
