@@ -32,15 +32,27 @@ Security
 
 1. **Idea:** one sentence says what a user will notice.
 2. **Design:** mockups shown, the user said yes. Small fixes skip this.
-3. **Build:** failing test first, or proof (below). Clippy and the tests of the crates you touched pass. Report written.
+3. **Build:** failing test first, or proof (below). Clippy passes, and the tests that "What to run" asks for. Report written.
 4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
-5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, tests of the touched crates.
+5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, the smoke set.
 6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally. macOS tests run separately and block nothing.
 7. **Try it:** the user tries the test build. A fault goes back to Build.
 
 Test first or proof (a change with both parts needs both)
 - **Test first** where input and result are clear: protocol, storage, git actions, parsing, limits, permissions, state changes. Every bug fix there starts with a failing test.
 - **Proof** where you have to see it: screens, animation, install, update, release, speed. Give a screenshot, recording, command output or log. "It works" is not proof.
+
+What to run
+- **While building:** only the new test. It fails before the change and passes after.
+- **Before review:** the tests of the modules you changed (`cargo test -p CRATE --lib MODULE::`), your new tests and the smoke set ("Commands").
+- **The full suite of the crate, once, before review:** if the change touches permissions, storage, protocol, or a path that every prompt takes (`run_turn`, `steer`, the adapters' `send_turn`). Such a change can break tests that have nothing to do with it.
+- **Everything:** GitHub, at the push to `dev`. Nobody runs it locally.
+- Report the command and how many tests ran. "0 passed" is not a pass: the shared `target/` can hold another worktree's build. Then `touch` the crate's sources and run again.
+
+Which tests to write
+- One test per rule, at the lowest level that can fail: a table of cases for logic, one integration test per path and not per case.
+- A new test must catch something that no other test does. Extend a test that is there before you add one beside it.
+- Merge or delete a test only on evidence that others catch the same faults (`cargo mutants -f FILE`), never because it is slow.
 
 Branches
 - Three kinds, no staging branch: `main` (stable, only on the user's word), `dev` (test line), `feat/…` or `fix/…` (one per change, each in its own worktree; remove both after release, with the user's yes). The one exception is `set/<date>`, below.
@@ -56,7 +68,7 @@ Branch and commit:
 What a user notices:
 Test first: test name, failed before, passes now
 Proof: file or output
-Checks run: command and result
+Checks run: command, how many tests ran, result
 Not checked:
 Risk: protocol, data, security, release, or none
 Decision needed: or none
@@ -89,6 +101,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p bunshn-server                        # fake harnesses; real smokes are #[ignore]d
 cargo test -p bunshn-server --test integration NAME
+cargo test -p bunshn-server --test integration -- end_to_end streamed_text round_trips turns_ user_queue_runs_in_order a_restart_does   # the smoke set
 cargo test --workspace                             # the full run: GitHub does it; builds the whole desktop
 cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # own data and a free port, never 7878: the installed Bunshn has it
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
@@ -115,7 +128,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 ## Done means
 
 1. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
-2. Tests pass for the crates you touched; the change has its failing-first test, its proof, or both ("Dev flow").
+2. The tests that "What to run" asks for pass; the change has its failing-first test, its proof, or both ("Dev flow").
 3. A shipped feature gets one line in `docs/STATUS.md`.
 4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`).
 
