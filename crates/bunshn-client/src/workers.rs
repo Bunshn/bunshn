@@ -85,7 +85,9 @@ pub struct Worker {
     pub under: ThreadId,
     pub title: String,
     pub state: State,
-    /// When it began, or its latest turn; Unix ms.
+    /// When it was started, which stays: its place among the others; Unix ms.
+    pub start: i64,
+    /// When it began, or its latest turn, or since when it asks; Unix ms.
     pub began: Option<i64>,
     pub ended: Option<i64>,
     /// How it differs from the chat above: "Codex", "own worktree".
@@ -122,6 +124,11 @@ impl Worker {
             (Some(from), Some(to)) => goals::time((to - from).max(0)),
             _ => String::new(),
         }
+    }
+
+    /// Its place among others. Two may have started in the same moment.
+    fn place(&self) -> (i64, String) {
+        (self.start, format!("{:?}", self.of))
     }
 
     pub fn thread(&self) -> Option<&ThreadId> {
@@ -161,6 +168,15 @@ pub fn under<'a>(top: &'a Thread, threads: &'a [Thread]) -> Vec<(&'a Thread, &'a
         at += 1;
     }
     out
+}
+
+/// The sub-threads deeper below `top` that work or ask. The app needs their chats as those of the
+/// direct ones, to say what they do and for how long; [`Load`] says how much of them.
+pub fn busy_deeper<'a>(top: &'a Thread, threads: &'a [Thread]) -> Vec<&'a Thread> {
+    let all = under(top, threads).into_iter();
+    all.filter(|(t, up)| up.id != top.id && t.status != ThreadStatus::Idle)
+        .map(|(t, _)| t)
+        .collect()
 }
 
 /// How much of a sub-thread's chat the app has, or needs, while a chat above it is open.
@@ -293,6 +309,7 @@ pub fn sub_thread(
         under: t.parent_id.clone().unwrap_or(t.id.clone()),
         title,
         state,
+        start: t.created_at,
         began: turn.began,
         ended: turn.ended,
         apart,
@@ -348,6 +365,7 @@ pub fn helper(under: &ThreadId, call: Call, open: bool) -> Worker {
         under: under.clone(),
         title,
         state,
+        start: call.began,
         began: (call.began > 0).then_some(call.began),
         ended: call.ended,
         apart: Vec::new(),
@@ -368,6 +386,7 @@ pub fn command(under: &ThreadId, r: &Run, title: String) -> Worker {
         under: under.clone(),
         title,
         state,
+        start: r.started_at,
         began: Some(r.started_at),
         ended: r.ended_at,
         apart: Vec::new(),
@@ -386,7 +405,7 @@ pub struct Work {
 
 impl Work {
     /// Order `all`, which are in no order, below the thread `top`: what works first, by when it
-    /// began, then what is over, the latest first.
+    /// was started, then what is over, the latest first.
     pub fn new(top: &ThreadId, all: Vec<Worker>) -> Self {
         let mut by: HashMap<ThreadId, Vec<Worker>> = HashMap::new();
         for w in all {
@@ -400,7 +419,7 @@ impl Work {
         }
         let (mut on, mut over): (Vec<_>, Vec<_>) =
             (parts.into_iter()).partition(|p| p.iter().any(|(_, w)| !w.state.over()));
-        on.sort_by_key(|p| p[0].1.began);
+        on.sort_by_cached_key(|p| p[0].1.place());
         over.sort_by_key(|p| std::cmp::Reverse(p[0].1.ended));
         let going = on.iter().map(Vec::len).sum();
         let rows = on.into_iter().chain(over).flatten().collect();
@@ -431,6 +450,23 @@ impl Work {
         going.filter(|(_, w)| !w.state.over()).map(|(d, w)| (*d, w))
     }
 
+    /// Bring `slots`, which were [`Self::lines`], up to date while the pointer is over them: each
+    /// stays where it is, also one that is over, and new ones come after them.
+    pub fn hold(&self, slots: &mut Vec<(usize, Worker)>) {
+        for (_, w) in slots.iter_mut() {
+            match self.rows.iter().find(|(_, now)| now.of == w.of) {
+                Some((_, now)) => *w = now.clone(),
+                None if !w.state.over() => w.state = State::Ended,
+                None => {}
+            }
+        }
+        for (depth, w) in self.lines() {
+            if !slots.iter().any(|(_, s)| s.of == w.of) {
+                slots.push((depth, w.clone()));
+            }
+        }
+    }
+
     pub fn working(&self) -> impl Iterator<Item = &Worker> {
         let all = self.rows.iter().map(|(_, w)| w);
         all.filter(|w| w.state == State::Working)
@@ -445,7 +481,7 @@ fn nest(
     out: &mut Vec<(usize, Worker)>,
 ) {
     let mut under = w.thread().and_then(|id| by.remove(id)).unwrap_or_default();
-    under.sort_by_key(|w| (w.state.over(), w.began));
+    under.sort_by_cached_key(|w| (w.state.over(), w.place()));
     out.push((depth, w));
     for w in under {
         nest(w, depth + 1, by, out);
@@ -471,24 +507,45 @@ pub const LINES: usize = 6;
 
 /// The chats whose working line the user opened, each with the lines it has room for.
 #[derive(Debug, Default)]
-pub struct Opened(HashMap<ThreadId, usize>);
+pub struct Opened {
+    rooms: HashMap<ThreadId, usize>,
+    /// The chat on screen: only that one holds room.
+    shown: Option<ThreadId>,
+}
 
 impl Opened {
     pub fn toggle(&mut self, chat: &ThreadId) {
-        if self.0.remove(chat).is_none() {
-            self.0.insert(chat.clone(), 0);
+        if self.rooms.remove(chat).is_none() {
+            self.rooms.insert(chat.clone(), 0);
         }
     }
 
     /// For how many lines there is room now that there are `lines`; `None` if it is not open. The
-    /// room of one that is over stays while others work, or the chat above would move.
+    /// room of one that is over stays while others work, or the chat above would move. So this
+    /// must hear of no lines too, also when the working line is gone with them.
     pub fn room(&mut self, chat: &ThreadId, lines: usize) -> Option<usize> {
-        let room = self.0.get_mut(chat)?;
+        if self.shown.as_ref() != Some(chat) {
+            self.leave();
+            self.shown = Some(chat.clone());
+        }
+        let room = self.rooms.get_mut(chat)?;
         *room = match lines {
             0 => 0,
             n => n.min(LINES).max(*room),
         };
         Some(*room)
+    }
+
+    /// As [`Self::room`] said last.
+    pub fn last_room(&self, chat: &ThreadId) -> Option<usize> {
+        self.rooms.get(chat).copied()
+    }
+
+    /// The chat is not on screen any more: nothing moves there when its room goes.
+    pub fn leave(&mut self) {
+        if let Some(room) = self.shown.take().and_then(|id| self.rooms.get_mut(&id)) {
+            *room = 0;
+        }
     }
 }
 
@@ -865,6 +922,29 @@ mod tests {
         assert_eq!(opened.room(&a, 3), None);
         opened.toggle(&a);
         assert_eq!(opened.room(&a, 2), Some(2), "opened again, it begins anew");
+        assert_eq!(opened.room(&a, 1), Some(2));
+        opened.room(&b, 0);
+        assert_eq!(opened.room(&a, 1), Some(1), "nobody saw it");
+    }
+
+    #[test]
+    fn held_lines_stay_where_they_are() {
+        use ThreadStatus::{Idle, Working};
+        let work = |all: Vec<Worker>| Work::new(&id("top"), all);
+        let on = |name: &str, at| sub(name, "top", Working, at);
+        let first = work(vec![on("a", 1), on("b", 2), on("c", 3)]);
+        let mut slots: Vec<_> = first.lines().map(|(d, w)| (d, w.clone())).collect();
+        // "a" is over, "b" is gone altogether, and "early" has its place before them all.
+        let next = work(vec![sub("a", "top", Idle, 1), on("c", 3), on("early", 0)]);
+        next.hold(&mut slots);
+        let look = slots.iter().map(|(_, w)| (&*w.title, w.state));
+        let is = [
+            ("a", State::Done),
+            ("b", State::Ended),
+            ("c", State::Working),
+            ("early", State::Working),
+        ];
+        assert_eq!(look.collect::<Vec<_>>(), is);
     }
 
     fn at(_: i64) -> String {

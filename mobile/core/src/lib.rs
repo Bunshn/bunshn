@@ -55,7 +55,7 @@ use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
-use bunshn_client::workers::Load;
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
@@ -461,6 +461,7 @@ impl Inner {
 
     fn open(&mut self, to: MessageTo) {
         self.state.show(to);
+        self.work_open.leave();
         self.error.clear();
         self.load(false);
         self.read();
@@ -484,7 +485,7 @@ impl Inner {
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
     /// a time without connection, `again` those that missed something. What this phone keeps of
     /// them is there at once. Of a settled sub-thread that is its last reply, until it is opened
-    /// or works again.
+    /// or works again. Those deeper down show only while they work or ask.
     fn load(&mut self, again: bool) {
         self.learn_model();
         self.see_places();
@@ -493,6 +494,9 @@ impl Inner {
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
+        let top = self.state.thread(&open);
+        let deeper = top.map(|t| busy_deeper(t, &self.state.threads));
+        let kids = kids.chain(deeper.into_iter().flatten());
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
         let more = self.unload(&open);
         ids.insert(0, open);
@@ -1799,6 +1803,7 @@ impl Core {
     pub fn reading(&self, on: bool) {
         let mut me = lock(&self.inner);
         me.looking = on;
+        me.work_open.leave();
         me.read();
     }
 
@@ -2059,6 +2064,7 @@ impl Core {
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
         me.state.back();
+        me.work_open.leave();
         me.error.clear();
         me.load(false);
         draw_new_diagrams(&mut me, &self.inner, &self.listener);

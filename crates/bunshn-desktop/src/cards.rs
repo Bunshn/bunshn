@@ -901,7 +901,7 @@ impl BunshnApp {
             .chain(self.below.open.iter_mut().map(|o| &mut o.tl))
     }
 
-    fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
+    pub(crate) fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
         self.chats_mut()
             .flat_map(|tl| &mut tl.items)
             .find_map(|i| match i {

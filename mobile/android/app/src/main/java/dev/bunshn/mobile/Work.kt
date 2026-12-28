@@ -323,7 +323,7 @@ private fun Now(line: WorkingLine, onOpen: (() -> Unit)?, onFold: () -> Unit, on
     }
     Row(
         Modifier.fillMaxWidth().then(if (onOpen != null) Modifier.clickable(onClickLabel = what, onClick = onOpen) else Modifier)
-            .padding(12.dp, if (line.folds) 3.dp else 9.dp),
+            .padding(12.dp, if (line.folds) 0.dp else 9.dp),
         Arrangement.spacedBy(12.dp), if (line.below.isEmpty()) Alignment.CenterVertically else Alignment.Top,
     ) {
         Box(Modifier.size(18.dp, 20.dp), Alignment.Center) {
@@ -355,7 +355,7 @@ private fun Now(line: WorkingLine, onOpen: (() -> Unit)?, onFold: () -> Unit, on
         }
         if (line.folds) Row(Modifier.align(Alignment.CenterVertically)) {
             val button = @Composable { icon: Int, says: String, onClick: () -> Unit ->
-                Box(Modifier.size(36.dp).clickable(onClickLabel = says, role = Role.Button, onClick = onClick), Alignment.Center) {
+                Box(Modifier.size(48.dp).clickable(onClickLabel = says, role = Role.Button, onClick = onClick), Alignment.Center) {
                     Icon(painterResource(icon), says, Modifier.size(17.dp), tint = muted)
                 }
             }

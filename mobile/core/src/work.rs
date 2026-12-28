@@ -456,12 +456,14 @@ impl Core {
     pub fn working_line(&self) -> Option<WorkingLine> {
         let at = |at| crate::automations::at(at, now_ms(), &|at| self.listener.offset(at));
         let mut me = lock(&self.inner);
-        let (mut line, work) = me.state.line_now(me.online(), me.starts(), &at)?;
-        line.allowed = me.allowed_now();
+        let now = me.state.line_now(me.online(), me.starts(), &at);
         let open = me.state.open_thread().map(|t| t.id.clone());
-        if let Some(id) = open.filter(|_| line.folds)
-            && let Some(room) = me.work_open.room(&id, work.lines().count())
-        {
+        let lines = now.as_ref().map_or(0, |(_, work)| work.lines().count());
+        // Also of none: what is over leaves no room for the next.
+        let room = open.and_then(|id| me.work_open.room(&id, lines));
+        let (mut line, work) = now?;
+        line.allowed = me.allowed_now();
+        if let Some(room) = room.filter(|_| line.folds) {
             line.room = Some(room as u32);
             line.rows = (work.lines()).map(|(d, w)| row(d, w.clone())).collect();
         }

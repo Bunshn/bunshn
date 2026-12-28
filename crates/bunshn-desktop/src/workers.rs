@@ -24,6 +24,9 @@ use crate::subthread::result_line;
 use crate::theme::{self, Palette, palette, text};
 use crate::timeline::{Edge, Item, Row, TimelineState, ToolItem, hash, now_ms};
 
+/// The lines of the open working line, each with how many it sits under.
+pub(crate) type Lines = Vec<(usize, Worker)>;
+
 /// The height of a line of the open working line.
 const LINE_H: f32 = 28.;
 /// The rows of the Work card that are over; the others are in the chat.
@@ -299,14 +302,57 @@ impl BunshnApp {
     fn toggle_lines(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.selected {
             self.work_open.toggle(id);
+            self.work_held = None;
             cx.notify();
         }
     }
 
+    /// The pointer is over the lines, or no more.
+    fn hold_lines(&mut self, on: bool, cx: &mut Context<Self>) {
+        let live = || self.work.lines().map(|(d, w)| (d, w.clone())).collect();
+        let chat = self.selected.clone().filter(|_| on);
+        self.work_held = chat.map(|id| (id, live()));
+        cx.notify();
+    }
+
+    /// The chat is not on screen.
+    pub(crate) fn leave_lines(&mut self) {
+        self.work_open.leave();
+        self.work_held = None;
+    }
+
+    /// The lines that the working line has, if it `shows`, and for how many it has room, if it is
+    /// open. Under the pointer neither moves.
+    pub(crate) fn lines_now(&mut self, shows: bool) -> (Lines, Option<usize>) {
+        let held = self.work_held.take();
+        let Some(chat) = self.selected.clone().filter(|_| self.draft.is_none()) else {
+            return (Vec::new(), None);
+        };
+        if !shows {
+            self.work_open.room(&chat, 0);
+            return (Vec::new(), None);
+        }
+        if let Some((_, mut lines)) = held.filter(|(id, _)| *id == chat) {
+            self.work.hold(&mut lines);
+            let room = self.work_open.last_room(&chat);
+            self.work_held = Some((chat, lines.clone()));
+            return (lines, room);
+        }
+        let lines: Lines = self.work.lines().map(|(d, w)| (d, w.clone())).collect();
+        let room = self.work_open.room(&chat, lines.len());
+        (lines, room.filter(|n| *n > 0))
+    }
+
     /// Over the working line: what works below, a line each, with room for `room` of them.
-    pub(crate) fn render_lines(&self, room: usize, max: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_lines(
+        &self,
+        lines: &Lines,
+        room: usize,
+        max: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let lines = self.work.lines().map(|(depth, w)| {
+        let lines = lines.iter().map(|(depth, w)| {
             let (of, under) = (w.of.clone(), w.under.clone());
             let time = w.time(now_ms());
             div()
@@ -317,7 +363,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(8.))
                 .h(px(LINE_H))
-                .pl(px(12. + 20. * depth.min(6) as f32))
+                .pl(px(12. + 20. * *depth.min(&6) as f32))
                 .pr_3()
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.card))
@@ -333,6 +379,7 @@ impl BunshnApp {
         div()
             .id("working-lines")
             .debug_selector(|| "working-lines".into())
+            .on_hover(cx.listener(|app, on, _, cx| app.hold_lines(*on, cx)))
             .on_mouse_down(MouseButton::Left, keep_focus)
             .flex()
             .flex_col()
