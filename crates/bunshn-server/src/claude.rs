@@ -1649,7 +1649,7 @@ impl ClaudeAdapter {
 }
 
 /// How long past its time a wakeup still counts: its reply may be a moment in coming.
-const WAKEUP_LATE: i64 = 60_000;
+pub(crate) const WAKEUP_LATE: i64 = 60_000;
 
 /// The timers of the running Claude processes, which a restart ends.
 #[derive(Default)]
@@ -1860,7 +1860,9 @@ impl ProviderAdapter for ClaudeAdapter {
             let before = before(Some(id));
             let quiet = |s: &Session| {
                 let st = s.state();
-                st.heard <= before && st.background.is_empty()
+                // Something woke it and its reply is yet to come: it gets as long as a timer.
+                let owes = st.woke.is_some() && st.heard > now_ms() - WAKEUP_LATE;
+                st.heard <= before && st.background.is_empty() && !owes
             };
             if let Some(s) = &t.session
                 && quiet(s)

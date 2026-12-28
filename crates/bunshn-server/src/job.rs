@@ -604,7 +604,7 @@ mod tests {
         for c in classes(super::contain).await {
             assert_eq!(c, own);
         }
-        let std = std::process::Command::new("cmd")
+        let mut std = std::process::Command::new("cmd")
             .args(["/c", "pause"])
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -612,6 +612,7 @@ mod tests {
         let tree = super::contain_std(&std, false);
         assert_eq!(class(std.id()), own);
         drop(tree);
+        std.wait().unwrap();
         // A terminal.
         let shell = portable_pty::CommandBuilder::new("cmd");
         let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();

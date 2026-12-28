@@ -3207,13 +3207,15 @@ impl Store {
                             AND q.approval_id IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.thread_id = t.id
                                     AND u.finished_at IS NULL)) AND NOT EXISTS
-                 (SELECT 1 FROM json_each(t.timers) WHERE value > ?2))",
+                 (SELECT 1 FROM json_each(t.timers) WHERE value > MIN(?2, ?6)))",
             params![
                 id.0,
                 before,
                 start,
                 i64::MAX,
-                status_to_i(ThreadStatus::Idle)
+                status_to_i(ThreadStatus::Idle),
+                // A timer that just went off still counts: its reply may be a moment in coming.
+                now_ms() - crate::claude::WAKEUP_LATE
             ],
             |r| r.get(0),
         );
@@ -6419,6 +6421,23 @@ fn queue_changed(
 mod tests {
     use super::*;
     use bunshn_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    /// A wakeup that just came due still counts: its reply may be a moment in coming.
+    #[test]
+    fn a_timer_that_just_went_off_keeps_its_agent_a_while() {
+        let dir = crate::temp::temp_dir("late-timer");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s.handle(Request::NewProject { name: "P".into() }).unwrap()
+        else {
+            panic!("project")
+        };
+        let thread = p.default_thread_id;
+        let now = now_ms() + 1;
+        s.set_timer(&thread, "a", Some(now - 1_000)).unwrap();
+        assert_eq!(s.quiet(&thread, now, 0), None);
+        s.set_timer(&thread, "a", Some(now - 61_000)).unwrap();
+        assert_eq!(s.quiet(&thread, now, 0), Some(i64::MAX));
+    }
 
     #[test]
     fn agent_limits_are_stored_within_their_ranges() {
