@@ -35,7 +35,8 @@ use crate::{
     limits::{only_reads, permits},
     project_trust,
     provider::{
-        Left, ProviderAdapter, compacted, is_compact, plan_mode, still_running, tool_state, unused,
+        Before, Left, ProviderAdapter, compacted, idle_since, is_compact, plan_mode, still_running,
+        tool_state, unused,
     },
     store::{Store, ThreadCtx, bad, internal, lock},
 };
@@ -498,7 +499,7 @@ impl OpenCodeHttp {
             ));
         }
         cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
-        crate::job::prepare(&mut cmd);
+        crate::job::prepare_agent(&mut cmd);
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
@@ -521,7 +522,7 @@ impl OpenCodeHttp {
                 base64(format!("opencode:{password}").as_bytes())
             ),
             dir: ctx.cwd.replace('\\', "/"),
-            tree: crate::job::contain(&child),
+            tree: crate::job::contain_agent(&child),
             kill: Mutex::new(Some(kill_tx)),
             stderr: tail,
             state: Mutex::new(St {
@@ -1755,15 +1756,24 @@ impl ProviderAdapter for OpenCodeHttp {
         left.collect()
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
             if let Some(s) = &t.session
-                && unused(&self.0.store, id, &s.tree, before)
+                && unused(&self.0.store, id, &s.tree, before(Some(id)))
             {
                 s.kill();
                 t.session = None;
             }
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let threads = lock(&self.0.threads);
+        let idle = threads.iter().filter_map(|(id, t)| {
+            let tree = &t.session.as_ref()?.tree;
+            Some((id.clone(), idle_since(&self.0.store, id, tree)?))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {

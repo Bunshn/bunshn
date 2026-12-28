@@ -155,7 +155,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. No step says "Waiting on…", "Starting sub-thread…" or "Updated the plan" beside the card that shows the same. The cards stay above the reply while it streams in.
 - [ ] Click a card: the sub-thread opens in a side panel tab. A message typed there goes to it (a chip while it is busy) and the reply streams in. What it asks moves to the panel; its card keeps one line. A draft stays with its sub-thread, also after a look at another thread.
 - [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
-- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens it, and its agent starts a sub-thread for a piece of work.
+- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens an empty new thread beside it, and its agent starts a sub-thread for a piece of work.
 - [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
 - [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
@@ -360,3 +360,27 @@ press, loading the model included. While the next part is made the server uses a
 in between, and paused, nothing (app and server 0.00 s in 5 s; 0.00 and 0.00 s in 5 s when idle).
 Playing: app 0.03 s of CPU in 5 s. Working set: server 15 MB before, 363 MB after the first parts;
 app 102 → 107 MB. An unoptimised build takes 8.6 s to the first sound.
+
+### 2026-12-28: read aloud sentence by sentence
+
+Release `bunshn-speak`, `bf_emma`, one process for each row, Ryzen 7 9800X3D that was also
+running builds: the best of several runs, so compare rows loosely. "First sound" is loading the
+model and dictionaries plus the first request, in a process that had spoken one word.
+
+| Request | First sound, model not loaded / loaded | Speech per second of work | Peak working set |
+|---|---|---|---|
+| before: 2 short sentences (82 characters) | 1.9 s / 1.0 s | 5.3 s | 542 MB |
+| before: 2,000 characters in one | 22 s / 21 s | 5.3 s | 1,003 MB |
+| now: first sentence of those (96 characters) | about 2.1 s / 1.3 s | about 4 s | 542 MB |
+| now: a first sentence of 19 characters | 1.4 s / 0.5 s | about 3.8 s | 542 MB |
+| now: 2,000 characters in one | (clients no longer send it) 33 s for all | 3.7 s | 542 MB |
+
+542 MB is reached while the model loads; speaking stays below it now, whatever the length.
+Splitting costs speed: each sentence is padded and paced by itself, so the same 2,000 characters
+are 119 s of speech (112 s before) after the silence between sentences is trimmed (131 s
+untrimmed), and one long request takes about a third longer in all.
+
+Half precision (fp16) was tried and left out: loaded as `DType::F16`, the first request fails
+(`dtype mismatch in cat, lhs: F16, rhs: F32`), and the convolution, LSTM and normalisation
+kernels are written for f32. Using it needs those ported or the weights widened on every use,
+and this CPU has no fp16 arithmetic (AVX512-FP16), so it would not be faster.

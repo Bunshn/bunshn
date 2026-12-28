@@ -1071,7 +1071,9 @@ impl BunshnApp {
             Act::NewChild => self.new_child_draft(window, cx),
             Act::Fork => self.fork_draft(None, None, window, cx),
             Act::AddProject => self.open_add_project(window, cx),
-            Act::AddEnvironment => self.open_add_env(window, cx),
+            Act::AddEnvironment => {
+                self.open_add_env(window, cx);
+            }
             Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
             Act::SetModel(m) => self.set_options(Some(m), None, cx),
             Act::SetAgent(name) => self.pick_agent(&name, cx),

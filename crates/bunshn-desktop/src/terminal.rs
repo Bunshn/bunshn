@@ -747,7 +747,8 @@ impl BunshnApp {
             | EphemeralEvent::FileChanged { .. }
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::VoiceProgress(_)
-            | EphemeralEvent::RestartToUpdate => return,
+            | EphemeralEvent::RestartToUpdate
+            | EphemeralEvent::AgentLimits(_) => return,
         }
         cx.notify();
     }

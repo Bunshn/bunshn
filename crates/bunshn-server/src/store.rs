@@ -6,28 +6,30 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Result;
 use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
-    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitReading,
-    LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
-    MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge,
-    PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError,
-    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, ShownPlace,
-    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
+    CONTEXT_CLEARED, CheckCounts, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
+    FileAt, GitStatus, LimitReading, LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
+    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT,
+    OpenMerge, PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup,
+    ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage,
+    ShownPlace, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
+    Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::acp_adapter::truncate;
 use crate::attachments;
-use crate::automation::MAX_AUTO_TURNS;
+use crate::automation::{IdleLimits, MAX_AUTO_TURNS};
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
@@ -493,6 +495,9 @@ const MAX_BUSY_CHILDREN: usize = 8;
 const REPORT_MAX: usize = 1_500;
 /// Days a settled thread waits before it is archived, until a client sets it.
 const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
+/// What the agent limits may be set to.
+const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
+const WARM: RangeInclusive<u32> = 0..=32;
 
 /// Whether the tool `name`, as any harness calls it, changes no file and runs no command.
 fn only_reads(name: &str) -> bool {
@@ -1597,6 +1602,15 @@ impl Store {
             } => self.set_actions(&project_id, actions),
             Request::SetProjectSetup { project_id, setup } => self.set_setup(&project_id, setup),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
+            Request::GetAgentLimits => Ok(Response::AgentLimits(self.agent_limits())),
+            Request::SetAgentLimits {
+                sub_thread_minutes,
+                other_minutes,
+                warm,
+                priority,
+            } => self
+                .set_agent_limits(sub_thread_minutes, other_minutes, warm, priority)
+                .map(Response::AgentLimits),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
                 Ok(Response::Ok)
@@ -3196,13 +3210,15 @@ impl Store {
                             AND q.approval_id IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.thread_id = t.id
                                     AND u.finished_at IS NULL)) AND NOT EXISTS
-                 (SELECT 1 FROM json_each(t.timers) WHERE value > ?2))",
+                 (SELECT 1 FROM json_each(t.timers) WHERE value > MIN(?2, ?6)))",
             params![
                 id.0,
                 before,
                 start,
                 i64::MAX,
-                status_to_i(ThreadStatus::Idle)
+                status_to_i(ThreadStatus::Idle),
+                // A timer that just went off still counts: its reply may be a moment in coming.
+                now_ms() - crate::claude::WAKEUP_LATE
             ],
             |r| r.get(0),
         );
@@ -5123,6 +5139,79 @@ impl Store {
         Ok(Response::Ok)
     }
 
+    /// The stored agent limits; what is missing or out of range is the default.
+    pub fn agent_limits(&self) -> AgentLimits {
+        let default = IdleLimits::default();
+        let minutes = |d: Duration| (d.as_secs() / 60) as u32;
+        let number = |key, range: RangeInclusive<u32>, default| {
+            self.config(key)
+                .and_then(|v| v.parse().ok())
+                .filter(|v| range.contains(v))
+                .unwrap_or(default)
+        };
+        AgentLimits {
+            sub_thread_minutes: number(
+                "idle_sub_thread_minutes",
+                IDLE_MINUTES,
+                minutes(default.sub_thread),
+            ),
+            other_minutes: number("idle_other_minutes", IDLE_MINUTES, minutes(default.other)),
+            warm: number("idle_warm", WARM, default.warm as u32),
+            priority: match self.config("agent_priority").as_deref() {
+                Some("normal") => AgentPriority::Normal,
+                Some("low") => AgentPriority::Low,
+                _ => AgentPriority::BelowNormal,
+            },
+        }
+    }
+
+    /// `agent_limits` as the automation tick applies them.
+    pub(crate) fn idle_limits(&self) -> IdleLimits {
+        let set = self.agent_limits();
+        let minutes = |m: u32| Duration::from_secs(u64::from(m) * 60);
+        IdleLimits {
+            sub_thread: minutes(set.sub_thread_minutes),
+            other: minutes(set.other_minutes),
+            warm: set.warm as usize,
+            ..IdleLimits::default()
+        }
+    }
+
+    fn set_agent_limits(
+        &mut self,
+        sub_thread: Option<u32>,
+        other: Option<u32>,
+        warm: Option<u32>,
+        priority: Option<AgentPriority>,
+    ) -> Result<AgentLimits, ProtoError> {
+        let numbers = [
+            ("idle_sub_thread_minutes", sub_thread, IDLE_MINUTES),
+            ("idle_other_minutes", other, IDLE_MINUTES),
+            ("idle_warm", warm, WARM),
+        ];
+        // All are checked before any is stored.
+        for (key, value, range) in &numbers {
+            if value.is_some_and(|v| !range.contains(&v)) {
+                let (min, max) = (range.start(), range.end());
+                return Err(bad(format!("{key} must be {min} to {max}")));
+            }
+        }
+        for (key, value, _) in numbers {
+            if let Some(v) = value {
+                self.set_config(key, Some(&v.to_string()))?;
+            }
+        }
+        if let Some(p) = priority {
+            let name = match p {
+                AgentPriority::Normal => "normal",
+                AgentPriority::BelowNormal => "below_normal",
+                AgentPriority::Low => "low",
+            };
+            self.set_config("agent_priority", Some(name))?;
+        }
+        Ok(self.agent_limits())
+    }
+
     pub(crate) fn config(&self, key: &str) -> Option<String> {
         self.db
             .query_row("SELECT value FROM config WHERE key = ?1", [key], |r| {
@@ -6335,6 +6424,66 @@ fn queue_changed(
 mod tests {
     use super::*;
     use bunshn_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    /// A wakeup that just came due still counts: its reply may be a moment in coming.
+    #[test]
+    fn a_timer_that_just_went_off_keeps_its_agent_a_while() {
+        let dir = crate::temp::temp_dir("late-timer");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s.handle(Request::NewProject { name: "P".into() }).unwrap()
+        else {
+            panic!("project")
+        };
+        let thread = p.default_thread_id;
+        let now = now_ms() + 1;
+        s.set_timer(&thread, "a", Some(now - 1_000)).unwrap();
+        assert_eq!(s.quiet(&thread, now, 0), None);
+        s.set_timer(&thread, "a", Some(now - 61_000)).unwrap();
+        assert_eq!(s.quiet(&thread, now, 0), Some(i64::MAX));
+    }
+
+    #[test]
+    fn agent_limits_are_stored_within_their_ranges() {
+        let dir = crate::temp::temp_dir("agent-limits");
+        let db = dir.join("bunshn.db");
+        let mut s = Store::open(&db).unwrap();
+        let defaults = AgentLimits {
+            sub_thread_minutes: 5,
+            other_minutes: 15,
+            warm: 4,
+            priority: AgentPriority::BelowNormal,
+        };
+        assert_eq!(s.agent_limits(), defaults);
+        let set = |sub_thread_minutes, other_minutes, warm, priority| Request::SetAgentLimits {
+            sub_thread_minutes,
+            other_minutes,
+            warm,
+            priority,
+        };
+        s.handle(set(Some(1), None, Some(0), Some(AgentPriority::Low)))
+            .unwrap();
+        // One value out of range: nothing changes.
+        for bad in [
+            set(Some(0), None, None, None),
+            set(Some(9), Some(121), None, None),
+            set(Some(9), None, Some(33), None),
+        ] {
+            assert!(s.handle(bad).is_err());
+        }
+        drop(s);
+        let s = Store::open(&db).unwrap();
+        let want = AgentLimits {
+            sub_thread_minutes: 1,
+            warm: 0,
+            priority: AgentPriority::Low,
+            ..defaults
+        };
+        assert_eq!(s.agent_limits(), want);
+        let idle = s.idle_limits();
+        assert_eq!(idle.sub_thread, Duration::from_secs(60));
+        assert_eq!(idle.other, Duration::from_secs(15 * 60));
+        assert_eq!((idle.warm, idle.settled), (0, Duration::ZERO));
+    }
 
     #[test]
     fn project_folders_exist_and_do_not_overlap() {

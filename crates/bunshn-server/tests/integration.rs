@@ -98,10 +98,11 @@ async fn call(
 async fn recv_events(rx: &mut ClientRx, n: usize) -> Vec<(u64, Event)> {
     let mut out = Vec::new();
     while out.len() < n {
-        let ServerMsg::Event { seq, event } = rx.recv().await.unwrap() else {
-            panic!("not an event")
-        };
-        out.push((seq, event));
+        match rx.recv().await.unwrap() {
+            ServerMsg::Event { seq, event } => out.push((seq, event)),
+            ServerMsg::Ephemeral(_) => {}
+            other => panic!("not an event: {other:?}"),
+        }
     }
     out
 }
@@ -3383,6 +3384,22 @@ async fn stops_and_resumes(server: Server, mut rig: Rig, log: &str, resumed: &st
     server.end_unused_agents(Duration::ZERO).await;
     rig.turn("[text]").await;
     assert_eq!(runs(), (2, true), "{log:?}");
+    server.shutdown().await;
+}
+
+/// Between the news that something in the background ended and Claude's reply to it, the agent
+/// looks idle: a settled thread's, or one over the cap, must not be ended then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_has_yet_to_react_stays() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[told]").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.end_unused_agents(Duration::ZERO).await;
+    rig.turn("[text]").await;
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
+    assert_eq!(log.matches("args:").count(), 1, "{log}");
     server.shutdown().await;
 }
 

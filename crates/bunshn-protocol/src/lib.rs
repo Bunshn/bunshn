@@ -2529,6 +2529,16 @@ pub enum Request {
         to: MoveTo,
         stash: bool,
     },
+    /// How long idle agents stay and the CPU priority agents run at. Responds `AgentLimits`.
+    /// Send only to a server that announced them (`EphemeralEvent::AgentLimits`).
+    GetAgentLimits,
+    /// Change them; `None` leaves a value as it is. Responds `AgentLimits`.
+    SetAgentLimits {
+        sub_thread_minutes: Option<u32>,
+        other_minutes: Option<u32>,
+        warm: Option<u32>,
+        priority: Option<AgentPriority>,
+    },
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3161,6 +3171,8 @@ impl Request {
             | Request::PairToken
             | Request::GetGitSettings
             | Request::SetGitSettings { .. }
+            | Request::GetAgentLimits
+            | Request::SetAgentLimits { .. }
             | Request::ListForges
             | Request::ForgeSignIn { .. }
             | Request::ForgeSignInPoll { .. }
@@ -3337,6 +3349,7 @@ pub enum Response {
     Conflicted(ConflictFile),
     /// Appended, v40.
     MovePreview(MovePreview),
+    AgentLimits(AgentLimits),
 }
 
 /// What one file of a project offers as actions.
@@ -3509,6 +3522,26 @@ pub enum MergeOutcome {
     NothingToMerge,
     /// Nothing was merged: these files conflict.
     Conflicts(Vec<String>),
+}
+
+/// Server-wide limits on agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLimits {
+    /// Minutes an idle agent of a sub-thread stays.
+    pub sub_thread_minutes: u32,
+    /// Minutes any other idle agent stays.
+    pub other_minutes: u32,
+    /// Idle agents kept at most.
+    pub warm: u32,
+    /// The CPU priority of agents started from now on.
+    pub priority: AgentPriority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentPriority {
+    Normal,
+    BelowNormal,
+    Low,
 }
 
 /// Server-wide git settings, with the git identity the server found.
@@ -3815,6 +3848,9 @@ pub enum EphemeralEvent {
     },
     /// How the download of a voice goes on, or that it or a removal ended (appended, v33).
     VoiceProgress(VoiceState),
+    /// Sent once on each connection, so a client knows this server has these settings and may
+    /// ask for and change them. Older clients skip it.
+    AgentLimits(AgentLimits),
 }
 
 /// The files that `Request::Speak` needs for one voice.

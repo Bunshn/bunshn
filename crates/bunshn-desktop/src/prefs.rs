@@ -2,7 +2,7 @@
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_client::turn::Detail;
-use bunshn_protocol::{Request, Response};
+use bunshn_protocol::{AgentLimits, AgentPriority, Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -141,6 +141,8 @@ pub struct PrefSelects {
     forges: Vec<bunshn_protocol::Forge>,
     /// Asked since the Git page was last opened.
     git_asked: bool,
+    /// Agent limits were asked for since the Advanced page was last opened.
+    limits_asked: bool,
     /// The same of the Providers page.
     pub(crate) suggests_asked: bool,
     /// The computer the Git page is about.
@@ -401,6 +403,7 @@ impl PrefSelects {
             git: None,
             forges: Vec::new(),
             git_asked: false,
+            limits_asked: false,
             suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
@@ -447,20 +450,16 @@ pub(crate) fn row(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
+    wrapping()
         .min_h(px(46.))
         .px(px(16.))
         .py(px(8.))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
+            label_side()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
+                .debug_selector(|| "row-text".into())
                 .child(
                     div()
                         .text_size(px(crate::theme::text::MD))
@@ -476,14 +475,36 @@ pub(crate) fn row(
                     )
                 }),
         )
-        .child(div().flex_none().child(control))
+        .child(control_side().child(control))
         .into_any_element()
 }
 
+/// The least room a row's label keeps before its control takes a line of its own.
+const LABEL_MIN: f32 = 220.;
+
+/// A row of a label and its controls, which breaks between them when they do not fit.
+fn wrapping() -> Div {
+    div().flex().flex_wrap().items_center().gap_x_4().gap_y_2()
+}
+
+/// Takes all the room beside the controls: the large share leaves them their own width.
+fn label_side() -> Div {
+    div().flex_basis(px(LABEL_MIN)).flex_grow(10_000.).min_w_0()
+}
+
+/// As wide as what it holds beside the label, and as wide as the row below it.
+fn control_side() -> Div {
+    let d = div().flex().flex_wrap().items_center().gap_4();
+    d.flex_grow(1.).min_w_0().max_w_full()
+}
+
+/// A control of this width beside its label, and as wide as the row below it.
+pub(crate) fn sized(w: f32) -> Div {
+    div().w(px(w)).min_w_0().flex_grow(1.)
+}
+
 fn pick(sel: &Entity<Choice>, w: f32) -> Div {
-    div()
-        .w(px(w))
-        .child(Select::new(sel).small().menu_width(px(w.max(220.))))
+    sized(w).child(Select::new(sel).small().menu_width(px(w.max(220.))))
 }
 
 /// A title strip to drag the window by. At the right of the window it stops short of the caption
@@ -570,6 +591,7 @@ impl BunshnApp {
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.prefs.git_asked = false;
+        self.prefs.limits_asked = false;
         self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         self.prefs.memory.asked = false;
@@ -643,6 +665,7 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
+                    app.prefs.limits_asked = false;
                     app.prefs.memory.asked = false;
                     app.prefs.suggests_asked = false;
                     match p {
@@ -698,7 +721,7 @@ impl BunshnApp {
             Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
-            Page::Advanced => self.page_advanced(&pal, cx),
+            Page::Advanced => self.page_advanced(&pal, window, cx),
         };
         let reset = (self.page == Page::Keybindings)
             .then(|| self.render_reset_keys(cx))
@@ -1003,9 +1026,9 @@ impl BunshnApp {
                             .icon(icon("plus"))
                             .label("Add environment")
                             .small()
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.open_add_env(window, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_add_env(window, cx);
+                            })),
                     ),
             )
             .child(card(pal, rows))
@@ -1018,7 +1041,149 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn page_advanced(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// Ask `env` for its agent limits, or to change them.
+    fn agent_limits_ask(
+        &self,
+        env: &EnvId,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = env.clone();
+        let done = move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
+            use gpui_kit::component::notification::Notification;
+            match reply {
+                Some(Ok(Response::AgentLimits(limits))) => {
+                    app.agent_limits.insert(id, limits);
+                    cx.notify();
+                }
+                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                _ => {}
+            }
+        };
+        self.request_to(env, req, window, cx, done);
+    }
+
+    /// The limits on agents, for each connected computer whose server has them.
+    fn agent_cards(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let known: Vec<_> = self
+            .envs
+            .iter()
+            .filter(|e| e.connected())
+            .filter_map(|e| Some((e, *self.agent_limits.get(&e.cfg.id)?)))
+            .map(|(e, limits)| (e.cfg.id.clone(), e.cfg.name.clone(), limits))
+            .collect();
+        // Another desktop may have changed them.
+        if !std::mem::replace(&mut self.prefs.limits_asked, true) {
+            for (env, ..) in &known {
+                self.agent_limits_ask(env, Request::GetAgentLimits, window, cx);
+            }
+        }
+        let many = self.envs.len() > 1;
+        known
+            .into_iter()
+            .enumerate()
+            .map(|(i, (env, name, limits))| {
+                let title = match many {
+                    true => format!("Agents on {name}"),
+                    false => "Agents".to_owned(),
+                };
+                let rows = self.agent_rows(pal, i, &env, limits, cx);
+                div()
+                    .child(heading(&title, pal))
+                    .child(card(pal, rows))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn agent_rows(
+        &self,
+        pal: &Palette,
+        card: usize,
+        env: &EnvId,
+        limits: AgentLimits,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let change = |sub_thread_minutes, other_minutes, warm, priority| Request::SetAgentLimits {
+            sub_thread_minutes,
+            other_minutes,
+            warm,
+            priority,
+        };
+        let radios = |id: &'static str,
+                      labels: &[&'static str],
+                      selected: Option<usize>,
+                      request: Box<dyn Fn(usize) -> Request>| {
+            let env = env.clone();
+            labels
+                .iter()
+                .enumerate()
+                .fold(RadioGroup::horizontal((id, card)), |g, (i, l)| {
+                    g.child(Radio::new((id, card * 16 + i)).label(*l))
+                })
+                .selected_index(selected)
+                .on_click(cx.listener(move |app, ix: &usize, window, cx| {
+                    app.agent_limits_ask(&env, request(*ix), window, cx);
+                }))
+        };
+        let at = |all: &[u32], value| all.iter().position(|v| *v == value);
+        const SUB: [u32; 4] = [1, 5, 15, 30];
+        const OTHER: [u32; 4] = [5, 15, 30, 60];
+        const WARM: [u32; 5] = [0, 2, 4, 8, 16];
+        const PRIORITY: [AgentPriority; 3] = [
+            AgentPriority::Normal,
+            AgentPriority::BelowNormal,
+            AgentPriority::Low,
+        ];
+        let sub = radios(
+            "sub-idle",
+            &["1 min", "5 min", "15 min", "30 min"],
+            at(&SUB, limits.sub_thread_minutes),
+            Box::new(move |i| change(Some(SUB[i]), None, None, None)),
+        );
+        let other = radios(
+            "other-idle",
+            &["5 min", "15 min", "30 min", "60 min"],
+            at(&OTHER, limits.other_minutes),
+            Box::new(move |i| change(None, Some(OTHER[i]), None, None)),
+        );
+        let warm = radios(
+            "warm",
+            &["0", "2", "4", "8", "16"],
+            at(&WARM, limits.warm),
+            Box::new(move |i| change(None, None, Some(WARM[i]), None)),
+        );
+        let priority = radios(
+            "priority",
+            &["Normal", "Below normal", "Low"],
+            PRIORITY.iter().position(|p| *p == limits.priority),
+            Box::new(move |i| change(None, None, None, Some(PRIORITY[i]))),
+        );
+        vec![
+            row(pal, "End idle sub-thread agents after", None, sub),
+            row(pal, "End other idle agents after", None, other),
+            row(pal, "Idle agents kept warm", None, warm),
+            row(
+                pal,
+                "Agent CPU priority",
+                Some("Agents and what they run. Applies to agents started after the change"),
+                priority,
+            ),
+        ]
+    }
+
+    fn page_advanced(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = |t: String| {
             div()
                 .max_w(px(360.))
@@ -1115,7 +1280,9 @@ impl BunshnApp {
                     });
                 }),
         );
+        let agents = self.agent_cards(pal, window, cx);
         div()
+            .children(agents)
             .child(heading("About", pal))
             .child(card(pal, about))
             .child(heading("Files", pal))
@@ -1340,8 +1507,7 @@ impl BunshnApp {
             None => div(),
         };
         let input = |state: &Entity<InputState>, w: f32| {
-            div()
-                .w(px(w))
+            sized(w)
                 .font_family(theme::mono())
                 .child(Input::new(state).small())
         };
@@ -1441,8 +1607,7 @@ impl BunshnApp {
                 cx.notify();
             }));
         rows.push(row(pal, "Archive settled threads", None, auto));
-        let own = div()
-            .w(px(340.))
+        let own = sized(340.)
             .font_family(theme::mono())
             .child(Input::new(&self.prefs.own_editor).small());
         rows.push(row(
@@ -1997,50 +2162,59 @@ impl BunshnApp {
             rows.push(
                 div()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
+                        wrapping()
                             .min_h(px(56.))
                             .px(px(16.))
                             .py(px(8.))
                             .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .rounded(px(8.))
-                                    .bg(pal.accent)
+                                label_side()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(
-                                        icon(crate::providers::glyph(p))
-                                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                            .text_color(pal.muted_fg),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
+                                    .gap_4()
                                     .child(
                                         div()
-                                            .text_size(px(crate::theme::text::MD))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(h.name),
+                                            .flex_none()
+                                            .size(px(32.))
+                                            .rounded(px(8.))
+                                            .bg(pal.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                icon(crate::providers::glyph(p))
+                                                    .with_size(Size::Size(px(
+                                                        crate::theme::glyph::MD,
+                                                    )))
+                                                    .text_color(pal.muted_fg),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(crate::theme::text::SM))
-                                            .text_color(pal.muted_fg)
-                                            .child(status),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::theme::text::MD))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(h.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::theme::text::SM))
+                                                    .text_color(pal.muted_fg)
+                                                    .child(status),
+                                            ),
                                     ),
                             )
-                            .child(div().flex().flex_col().items_end().child(model))
-                            .child(switch),
+                            .child(
+                                control_side()
+                                    .justify_between()
+                                    .child(div().flex().flex_col().min_w_0().child(model))
+                                    .child(switch),
+                            ),
                     )
                     .children(suggests)
                     .into_any_element(),
@@ -2055,7 +2229,10 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, Styled as _, TestAppContext,
+        VisualTestContext, div, point, px, size,
+    };
 
     use super::{Page, Request};
     use crate::{drawn, settings_window::SETTINGS, windows};
@@ -2072,6 +2249,33 @@ mod tests {
             branch_prefix: "bunshn/".into(),
             author: None,
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_row_puts_its_control_on_a_line_of_its_own(cx: &mut TestAppContext) {
+        let (_, cx) = drawn::main_window(cx);
+        let mut at = |width: f32| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(600.)), |_, cx| {
+                let control = super::sized(270.)
+                    .h(px(24.))
+                    .debug_selector(|| "control".into());
+                div().w(px(width)).child(super::row(
+                    &crate::theme::palette(cx),
+                    "Inbox: show a thread in",
+                    Some("A thread whose sub-thread needs you appears once"),
+                    control,
+                ))
+            });
+            let text = cx.debug_bounds("row-text").unwrap();
+            (text, cx.debug_bounds("control").unwrap())
+        };
+        let (text, control) = at(800.);
+        assert!(control.left() > text.right(), "beside: {control:?}");
+        assert!((control.size.width - px(270.)).abs() < px(1.));
+        let (text, control) = at(360.);
+        assert!(control.top() >= text.bottom(), "below: {control:?}");
+        assert_eq!(text.size.width, px(328.));
+        assert_eq!(control.size.width, px(328.));
     }
 
     /// A field loses no focus when its window goes.
@@ -2206,6 +2410,37 @@ mod tests {
         assert_eq!(said, 1, "where it was asked for");
         let first = says(crate::settings::Settings::default().group);
         assert_eq!(shown(cx), (first.clone(), first));
+    }
+
+    /// An older server ends the connection on a request it does not know.
+    #[gpui_kit::test]
+    fn agent_limits_are_asked_only_of_a_server_that_has_them(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.open_settings(Page::Advanced, cx);
+        });
+        let there = settings(cx);
+        let asks = || {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter(|c| matches!(c.req, Request::GetAgentLimits))
+                .count()
+        };
+        assert_eq!(asks(), 0);
+        app.update(cx, |app, cx| {
+            let limits = bunshn_protocol::AgentLimits {
+                sub_thread_minutes: 5,
+                other_minutes: 15,
+                warm: 4,
+                priority: bunshn_protocol::AgentPriority::BelowNormal,
+            };
+            app.agent_limits.insert(app.envs[0].cfg.id.clone(), limits);
+            app.show_page(Page::Advanced, cx);
+        });
+        there.run_until_parked();
+        assert_eq!(asks(), 1);
     }
 
     /// Only a changed switch waits for the next start.

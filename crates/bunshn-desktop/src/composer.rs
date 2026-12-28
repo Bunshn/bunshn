@@ -724,11 +724,10 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let child = self.main_parent(&project_id);
         let Some(d) = &mut self.draft else {
             return;
         };
-        (d.project_id, d.child) = (project_id, child);
+        (d.project_id, d.child) = (project_id, None);
         let to = d.to();
         self.fetch_git(cx);
         // Its repository has other branches.
@@ -756,8 +755,7 @@ impl BunshnApp {
             .cloned()
     }
 
-    /// "New thread" in a project: its default thread or a fresh draft, per Settings. A project
-    /// in one-main-thread mode always opens its main thread.
+    /// "New thread" in a project: its default thread or a fresh draft, per Settings.
     pub(crate) fn new_thread(
         &mut self,
         project_id: ProjectId,
@@ -769,9 +767,7 @@ impl BunshnApp {
             .projects
             .iter()
             .find(|p| p.id == project_id)
-            .filter(|p| {
-                p.single_thread || self.settings.new_opens(&project_id.0) == NewOpens::Default
-            })
+            .filter(|_| self.settings.new_opens(&project_id.0) == NewOpens::Default)
             .and_then(|p| p.main_thread().cloned())
         {
             self.select(t, window, cx);

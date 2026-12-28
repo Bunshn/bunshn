@@ -1045,11 +1045,10 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
                 .flatten()
                 .filter_map(|v| v.as_str().map(|s| s.replace('\\', "/")))
                 .collect();
-            let mut files = code.map(&root, &focus);
-            if let Some(dir) = args["path"].as_str().filter(|p| !p.trim().is_empty()) {
-                let dir = format!("{}/", dir.replace('\\', "/").trim_end_matches('/'));
-                files.retain(|f| f.path.starts_with(&dir));
-            }
+            let files = match args["path"].as_str().filter(|p| !p.trim().is_empty()) {
+                Some(dir) => code.map_under(&root, dir, &focus)?,
+                None => code.map(&root, &focus),
+            };
             let max = args["max_chars"]
                 .as_u64()
                 .unwrap_or(8000)

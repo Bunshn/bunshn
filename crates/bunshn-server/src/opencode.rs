@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     acp_adapter::{AcpSpec, resolve_program},
-    provider::{Left, ProviderAdapter},
+    provider::{Before, Left, ProviderAdapter},
     store::ThreadCtx,
 };
 
@@ -202,10 +202,17 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         match self {
             Self::Http(a) => a.end_unused(before).await,
             Self::Acp(a) => a.end_unused(before).await,
+        }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        match self {
+            Self::Http(a) => a.idle().await,
+            Self::Acp(a) => a.idle().await,
         }
     }
 

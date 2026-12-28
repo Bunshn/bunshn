@@ -831,6 +831,43 @@ fn a_thread_needs_no_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_new_thread_opens_empty_also_beside_one_main_thread(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        for (id, main) in [("a", "t1"), ("b", "t2")] {
+            app.put_project(env.clone(), project(id, main));
+        }
+        app.threads = vec![working(1), working(2)];
+        for (t, p) in app.threads.iter_mut().zip(["a", "b"]) {
+            t.project_id.0 = p.into();
+        }
+        app.projects[0].single_thread = true;
+        let alone = |app: &BunshnApp| {
+            assert_eq!(app.selected, None);
+            let d = app.draft.as_ref().expect("the empty new thread");
+            assert_eq!(d.project_id.0, "a");
+            assert!(d.child.is_none(), "beside the main thread, not below it");
+        };
+
+        app.select(ThreadId("t1".into()), window, cx);
+        app.run(crate::keymap::Cmd::NewThread, window, cx);
+        alone(app);
+
+        // The same thread when the project is picked in the message box.
+        app.new_thread(ProjectId("b".into()), window, cx);
+        app.move_draft(ProjectId("a".into()), window, cx);
+        alone(app);
+
+        // Who wants the main thread there says so in Settings.
+        let opens = crate::settings::NewOpens::Default;
+        app.settings.new_opens.insert("a".into(), opens);
+        app.new_thread(ProjectId("a".into()), window, cx);
+        assert_eq!(app.selected, Some(ThreadId("t1".into())));
+    });
+}
+
+#[gpui_kit::test]
 fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));

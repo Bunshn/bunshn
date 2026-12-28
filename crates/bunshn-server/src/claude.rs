@@ -25,7 +25,8 @@ use crate::{
     checkpoint::fail_turn,
     project_trust,
     provider::{
-        Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
+        Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, still_running,
+        tool_state, unused,
     },
     skill_check::{self, Listed, Places},
     store::{Store, ThreadCtx, bad, lock, now_ms},
@@ -406,7 +407,7 @@ impl ClaudeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        crate::job::prepare_agent(&mut cmd);
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -441,7 +442,7 @@ impl ClaudeAdapter {
             suggests,
             open,
             stdin: tx,
-            tree: crate::job::contain(&child),
+            tree: crate::job::contain_agent(&child),
             stderr_tail: Arc::default(),
             child: Mutex::new(child),
             state: Mutex::new(SessionState {
@@ -1648,7 +1649,7 @@ impl ClaudeAdapter {
 }
 
 /// How long past its time a wakeup still counts: its reply may be a moment in coming.
-const WAKEUP_LATE: i64 = 60_000;
+pub(crate) const WAKEUP_LATE: i64 = 60_000;
 
 /// The timers of the running Claude processes, which a restart ends.
 #[derive(Default)]
@@ -1854,11 +1855,14 @@ impl ProviderAdapter for ClaudeAdapter {
         left
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
+            let before = before(Some(id));
             let quiet = |s: &Session| {
                 let st = s.state();
-                st.heard <= before && st.background.is_empty()
+                // Something woke it and its reply is yet to come: it gets as long as a timer.
+                let owes = st.woke.is_some() && st.heard > now_ms() - WAKEUP_LATE;
+                st.heard <= before && st.background.is_empty() && !owes
             };
             if let Some(s) = &t.session
                 && quiet(s)
@@ -1868,6 +1872,18 @@ impl ProviderAdapter for ClaudeAdapter {
                 t.session = None;
             }
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let threads = lock(&self.0.threads);
+        let idle = threads.iter().filter_map(|(id, t)| {
+            let s = t.session.as_ref()?;
+            if !s.state().background.is_empty() {
+                return None;
+            }
+            Some((id.clone(), idle_since(&self.0.store, id, &s.tree)?))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {
