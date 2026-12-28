@@ -1014,6 +1014,19 @@ fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
     rest.remove(*key).map(|v| plain(&v))
 }
 
+/// How the tool name of the question about a project's skill or command begins; its name follows.
+pub const SKILL_ASK: &str = "the project's /";
+
+/// Whether "Always allow" can be the answer to an approval. `own`: the server runs on this
+/// computer; it takes trust in a skill that stays only from there.
+pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
+    match name.starts_with(SKILL_ASK) {
+        true => own && input_json.contains(r#""always_allow":"#),
+        // Claude starts one by itself: each is asked about.
+        false => name != "Skill",
+    }
+}
+
 /// What the approval of a tool call allows. `thread` names a thread id.
 pub fn permit(
     name: &str,
@@ -1468,6 +1481,17 @@ mod tests {
         assert_eq!(tokens(200_000), "200k");
         assert_eq!(tokens(1_048_576), "1M");
         assert_eq!(tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn always_is_offered_only_where_it_holds() {
+        let (skill, card) = ("the project's /x", r#"{"always_allow":"This"}"#);
+        assert!(may_always(skill, card, true));
+        assert!(!may_always(skill, card, false));
+        // Not all of it was shown.
+        assert!(!may_always(skill, r#"{"Text":"\"always_allow\":"}"#, true));
+        assert!(!may_always("Skill", "{}", true));
+        assert!(may_always("Bash", "{}", false));
     }
 
     #[test]

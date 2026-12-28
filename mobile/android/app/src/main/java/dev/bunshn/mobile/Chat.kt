@@ -596,7 +596,7 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
     else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
     else Instead(app, ask, online, over) {
         Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-        Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
+        if (ask.always) Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
         Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }

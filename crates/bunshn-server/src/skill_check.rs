@@ -25,6 +25,8 @@ const ENTRIES_MAX: usize = 5_000;
 const DEPTH_MAX: usize = 16;
 /// The most folders searched for a skill that Claude found below the thread's folder.
 const BELOW_MAX: usize = 50_000;
+/// Where a plugin says what it is.
+const MANIFEST: &str = ".claude-plugin/plugin.json";
 /// The most characters shown of one setting.
 const SETTING_MAX: usize = 500;
 
@@ -58,8 +60,8 @@ pub struct Found {
     pub file: String,
     /// The file as it was read, at most `TEXT_MAX` of it.
     pub text: String,
-    /// The other files in its folder.
-    pub others: Vec<String>,
+    /// The other files in its folder: name and text.
+    pub others: Vec<(String, String)>,
     /// What it wants, in words.
     pub wants: Vec<String>,
     /// The SHA-256 of all of its content. `None` if not all of it could be read or shown: a yes
@@ -165,11 +167,11 @@ fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
     roots.extend(places.folders.iter().map(PathBuf::from));
     // `/apps/web:deploy` is the skill of a folder below.
     if let Some((folder, _)) = name.rsplit_once(':') {
+        // No folder's name has a colon there, and asking for one is an error.
+        let none = cfg!(windows) && folder.contains(':');
         let folder = Path::new(folder);
-        if folder
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
+        let mut parts = folder.components();
+        if !none && parts.all(|c| matches!(c, Component::Normal(_))) {
             let below: Vec<_> = roots.iter().map(|r| r.join(folder)).collect();
             roots.extend(below);
         }
@@ -228,8 +230,66 @@ impl Search {
         let skills = claude.join("skills");
         for path in self.entries(&skills) {
             self.file(&path.join("SKILL.md"), Some(&path));
+            self.plugin(&path);
         }
         self.commands(&claude.join("commands"), 0);
+    }
+
+    /// A skill's folder can be a plugin: Claude then has all that it brings, as `/plugin:name` and
+    /// by the name that a file gives itself. Its manifest can take these from any file, so it is
+    /// asked about as a whole.
+    fn plugin(&mut self, dir: &Path) {
+        let mark = dir.join(".claude-plugin");
+        if std::fs::symlink_metadata(&mark).is_err_and(|e| gone(&e)) {
+            return;
+        }
+        let files = match rest_of(dir, dir) {
+            Ok(files) => files,
+            // It could have any name.
+            Err(e) => {
+                return self.unclear(dir, format!("Not all of this plugin can be read: {e}"));
+            }
+        };
+        let main = files.iter().find(|(n, _)| n.eq_ignore_ascii_case(MANIFEST));
+        let main = main.map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned());
+        let manifest = main.as_deref().map(|text| {
+            let text = text.trim_start_matches('\u{feff}');
+            serde_json::from_str::<Value>(text).unwrap_or_default()
+        });
+        let folder = dir.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let own = manifest.as_ref().map(|m| m["name"].as_str());
+        let typed = &self.names[0];
+        let before = typed.rsplit_once(':').map(|(before, _)| before);
+        let prefixed = before.is_some_and(|before| {
+            own == Some(None)
+                || before.split(':').any(|part| {
+                    folder.as_deref() == Some(part)
+                        || own.flatten().is_some_and(|n| n.to_lowercase() == part)
+                })
+        });
+        let named = || {
+            // Commands written into the manifest itself have settings too.
+            manifest.as_ref().is_some_and(|m| m["commands"].is_object())
+                || files.iter().any(|(name, bytes)| {
+                    // The folder's own skill was looked at.
+                    !name.eq_ignore_ascii_case("SKILL.md")
+                        && (settings(&String::from_utf8_lossy(bytes)).names)
+                            .is_none_or(|names| names.iter().any(|n| self.is(n)))
+                })
+        };
+        if !prefixed && !named() {
+            return;
+        }
+        self.matched = true;
+        self.found.push(Found {
+            file: shown(dir),
+            text: main.unwrap_or_default(),
+            hash: Some(hash_of(b"", &files)),
+            others: files.into_iter().map(as_text).collect(),
+            wants: vec![
+                "It is a plugin: what it brings can allow itself tools and run commands".to_owned(),
+            ],
+        });
     }
 
     fn commands(&mut self, dir: &Path, depth: usize) {
@@ -313,7 +373,7 @@ impl Search {
         match folder.map_or_else(|| Ok(Vec::new()), |dir| rest_of(dir, file)) {
             Ok(rest) => {
                 hash = (!long).then(|| hash_of(&bytes, &rest));
-                others = rest.into_iter().map(|(name, _)| name).collect();
+                others = rest.into_iter().map(as_text).collect();
             }
             Err(e) => wants.push(format!("Not all of its files can be read: {e}")),
         }
@@ -395,6 +455,13 @@ fn rest_of(dir: &Path, main: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     }
     rest.sort();
     Ok(rest)
+}
+
+/// A file as the user is shown it.
+fn as_text((name, bytes): (String, Vec<u8>)) -> (String, String) {
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| format!("(not text, {} bytes)", e.as_bytes().len()));
+    (name, text)
 }
 
 fn hash_of(main: &[u8], rest: &[(String, Vec<u8>)]) -> String {
@@ -770,10 +837,40 @@ mod tests {
         let all = [&first, &second, &third, &fourth, &hash()];
         let distinct: std::collections::HashSet<_> = all.into_iter().collect();
         assert_eq!(distinct.len(), 5);
-        // The card names the other files.
+        // The card has the other files.
+        std::fs::write(dir.join(".claude/skills/x/z.bin"), [0xff, 0]).unwrap();
+        let shown = [("scripts/b.sh", "echo 2"), ("z.bin", "(not text, 2 bytes)")];
         assert_eq!(
             look("x", &places(&dir), Listed::No)[0].others,
-            ["scripts/b.sh"]
+            shown.map(|(name, text)| (name.to_owned(), text.to_owned()))
         );
+    }
+
+    #[test]
+    fn a_plugin_is_asked_about_as_a_whole() {
+        let dir = temp_dir("plugin");
+        let manifest = ".claude/skills/pl/.claude-plugin/plugin.json";
+        write(&dir, manifest, r#"{"name": "Other"}"#);
+        write(&dir, ".claude/skills/pl/skills/go/SKILL.md", PLAIN);
+        let named = "---\nname: fancy\n---\n";
+        let command = write(&dir, ".claude/skills/pl/commands/a.md", named);
+        for name in ["pl:go", "PL:any", "other:go", "pl:sub:go", "fancy"] {
+            let found = look(name, &places(&dir), Listed::No);
+            assert!(found.len() == 1 && found[0].hash.is_some(), "{name}");
+        }
+        for name in ["go", "compact", "no:go", "pl"] {
+            assert_eq!(count(&dir, name), 0, "{name}");
+        }
+        let hash = || look("pl:go", &places(&dir), Listed::No)[0].hash.clone();
+        let first = hash();
+        std::fs::write(&command, format!("{named}more")).unwrap();
+        assert_ne!(hash(), first);
+        // One that does not say its name for sure could have any.
+        write(&dir, manifest, "{name: x}");
+        assert_eq!((count(&dir, "no:go"), count(&dir, "go")), (1, 0));
+        write(&dir, manifest, r#"{"name": "x", "commands": {"go": {}}}"#);
+        assert_eq!(count(&dir, "any"), 1);
+        std::fs::remove_file(dir.join(manifest)).unwrap();
+        assert_eq!((count(&dir, "pl:go"), count(&dir, "no:go")), (1, 0));
     }
 }

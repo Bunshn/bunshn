@@ -4,20 +4,22 @@
 //! open while the question is, and goes on with the answer.
 //!
 //! "Always allow" holds for exactly this content (its SHA-256) in this project, "Allow once" for
-//! this prompt. Only a client answers approvals; no agent has a tool for it.
+//! this prompt. Only a client answers approvals; no agent has a tool for it. Only one on the
+//! server's own computer may say always, and only if the card shows all of it.
 
 use std::{collections::HashMap, sync::Mutex};
 
+use bunshn_client::words::SKILL_ASK;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Event, ProjectId, ProtoError, Provider, ThreadId, ThreadStatus,
-    TurnId,
+    ApprovalDecision, ApprovalId, Event, ProjectId, ProtoError, Provider, Request, ThreadId,
+    ThreadStatus, TurnId,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::{
     Core,
-    acp_adapter::approval_json,
+    acp_adapter::{APPROVAL_JSON_MAX, approval_json},
     skill_check::{self, Found, Listed},
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
@@ -36,15 +38,29 @@ pub struct Asked {
     ctx: ThreadCtx,
     turn_id: TurnId,
     text: String,
-    found: Vec<Found>,
-    /// What the user has allowed for this prompt already ([`Found::id`]).
+    /// What a yes allows for this prompt, with what was allowed before ([`Found::id`]).
     once: Vec<String>,
+    /// What "always" allows for good ([`Found::hash`]).
+    always: Vec<String>,
 }
 
 pub type Asks = Mutex<HashMap<ApprovalId, Asked>>;
 
-/// What the card says about them, beside the name.
-pub fn describe(found: &[Found]) -> Value {
+/// Kept free on the card for what stands beside [`describe`].
+const CARD_REST: usize = 4 * 1024;
+
+/// What the card says about them, beside the name, and whether that is all of it. If the other
+/// files do not fit, they are only named.
+pub fn describe(found: &[Found]) -> (Value, bool) {
+    let fits = |card: &Value| card.to_string().len() <= APPROVAL_JSON_MAX - CARD_REST;
+    let all = card_of(found, true);
+    if fits(&all) {
+        return (all, true);
+    }
+    (card_of(found, false), false)
+}
+
+fn card_of(found: &[Found], texts: bool) -> Value {
     let mut card = json!({});
     for (i, f) in found.iter().enumerate() {
         let n = match i {
@@ -54,8 +70,12 @@ pub fn describe(found: &[Found]) -> Value {
         card[format!("What it wants{n}")] = json!(f.wants.join("\n"));
         card[format!("File{n}")] = json!(f.file);
         card[format!("Text{n}")] = json!(f.text);
-        if !f.others.is_empty() {
-            card[format!("Other files{n}")] = json!(f.others.join("\n"));
+        for (name, text) in f.others.iter().filter(|_| texts) {
+            card[format!("Other file{n}: {name}")] = json!(text);
+        }
+        if !texts && !f.others.is_empty() {
+            let names: Vec<&str> = f.others.iter().map(|(name, _)| &**name).collect();
+            card[format!("Other files{n}, too long to show")] = json!(names.join("\n"));
         }
     }
     card
@@ -129,8 +149,10 @@ impl Core {
         let thread = &ctx.thread.id;
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let name: String = name.chars().take(NAME_MAX).collect();
-        let mut card = describe(&found);
-        if found.iter().any(|f| f.hash.is_some()) {
+        let (mut card, whole) = describe(&found);
+        let always: Vec<String> = found.iter().filter_map(|f| f.hash.clone()).collect();
+        let always = if whole { always } else { Vec::new() };
+        if !always.is_empty() {
             card["always_allow"] = json!("Exactly this content, in this project");
         }
         let wants = found.iter().flat_map(|f| f.wants.iter());
@@ -138,7 +160,7 @@ impl Core {
         let asked = Event::ApprovalRequested {
             thread_id: thread.clone(),
             approval_id: approval_id.clone(),
-            tool_name: format!("the project's /{name}"),
+            tool_name: format!("{SKILL_ASK}{name}"),
             input_summary: format!("/{name}: {}", wants.join("; ")),
             input_json: approval_json(&card),
             call_id: None,
@@ -157,14 +179,21 @@ impl Core {
             drop(asks);
             return self.end_before_start(ctx, turn_id.clone());
         }
+        let ids = found.iter().map(Found::id);
         let asked = Asked {
             ctx: ctx.clone(),
             turn_id: turn_id.clone(),
             text: text.to_owned(),
-            found,
-            once: once.to_vec(),
+            once: once.iter().cloned().chain(ids).collect(),
+            always,
         };
         asks.insert(approval_id, asked);
+    }
+
+    /// Whether `req` would trust a skill for good.
+    pub(crate) fn trusts_a_skill(&self, req: &Request) -> bool {
+        matches!(req, Request::AnswerApproval { approval_id, decision: ApprovalDecision::AllowAlways, .. }
+            if lock(&self.skill_asks).contains_key(approval_id))
     }
 
     /// The user's answer. `None`: it is not about a skill.
@@ -187,12 +216,15 @@ impl Core {
             self.end_asked(approval_id, asked);
             return Some(Ok(thread));
         }
+        let decision = match asked.always.is_empty() {
+            true => ApprovalDecision::AllowOnce,
+            false => decision,
+        };
         let fresh = {
             let mut store = lock(&self.store);
             if decision == ApprovalDecision::AllowAlways {
-                let hashes = asked.found.iter().filter_map(|f| f.hash.as_deref());
                 let project = &asked.ctx.thread.project_id;
-                if let Err(e) = store.trust_skills(project, hashes) {
+                if let Err(e) = store.trust_skills(project, &asked.always) {
                     eprintln!("trusting a skill: {}", e.message);
                 }
             }
@@ -217,10 +249,8 @@ impl Core {
                 return Some(Err(e));
             }
         };
-        let mut once = asked.once;
-        once.extend(asked.found.iter().map(Found::id));
         // Looks again: a file that changed while the question was open is another one.
-        let run = Box::pin(self.run_turn(ctx, asked.turn_id, asked.text, once));
+        let run = Box::pin(self.run_turn(ctx, asked.turn_id, asked.text, asked.once));
         Some(run.await.map(|()| thread))
     }
 
@@ -257,11 +287,7 @@ impl Store {
             .is_ok()
     }
 
-    fn trust_skills<'a>(
-        &mut self,
-        project: &ProjectId,
-        hashes: impl Iterator<Item = &'a str>,
-    ) -> Result<(), ProtoError> {
+    fn trust_skills(&mut self, project: &ProjectId, hashes: &[String]) -> Result<(), ProtoError> {
         self.mutate(|tx, _| {
             for hash in hashes {
                 tx.execute(
@@ -285,11 +311,11 @@ mod tests {
         let found = Found {
             file: "C:/p/.claude/skills/x/SKILL.md".into(),
             text: "---\nallowed-tools: Bash\n---\nPush\u{202e}.".into(),
-            others: vec!["run.sh".into()],
+            others: vec![("run.sh".into(), "echo\u{200b} 1\nexit".into())],
             wants: vec!["Allows itself: Bash".into()],
             hash: None,
         };
-        let card = approval_json(&describe(&[found.clone(), found]));
+        let card = approval_json(&describe(&[found.clone(), found.clone()]).0);
         let same = |id: &str| id.to_owned();
         let p = bunshn_client::words::permit("the project's /x", "", &card, &same);
         assert_eq!(p.title, "Use the project's /x?");
@@ -298,10 +324,19 @@ mod tests {
             "Allows itself: Bash",
             "SKILL.md",
             "Push",
-            "run.sh",
+            "Other file: run.sh",
+            r"echo\\u{200b} 1",
             "Text (2)",
         ] {
             assert!(all.contains(part), "{part}: {all}");
         }
+
+        // Too much for a card: named, and not all of it.
+        let mut long = found;
+        long.others[0].1 = "x".repeat(APPROVAL_JSON_MAX);
+        let (card, whole) = describe(&[long]);
+        let text = approval_json(&card);
+        assert!(!whole && text.contains("run.sh") && text.contains("Allows itself: Bash"));
+        assert!(serde_json::from_str::<Value>(&text).is_ok());
     }
 }

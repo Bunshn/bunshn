@@ -446,10 +446,11 @@ impl Core {
             Some(run) => run.prompt(ctx.thread.provider),
             None => text,
         };
+        self.snapshot_before(&ctx, &turn_id).await;
+        // After the snapshot, which can take long: a file could change meanwhile.
         if self.asks_about_skill(&ctx, &turn_id, &text, &once).await {
             return Ok(());
         }
-        self.snapshot_before(&ctx, &turn_id).await;
         if lock(&self.starting).get(&thread_id) == Some(&true) {
             lock(&self.starting).remove(&thread_id);
             self.end_before_start(&ctx, turn_id);
@@ -2289,8 +2290,16 @@ async fn serve_connection(
                     return Ok(());
                 };
                 let own = matches!(who, Who::Local);
-                if !own && trusts(&req) {
-                    let why = "only Bunshn on the server's own computer can trust commands";
+                let why = if own {
+                    None
+                } else if trusts(&req) {
+                    Some("only Bunshn on the server's own computer can trust commands")
+                } else if core.trusts_a_skill(&req) {
+                    Some("only Bunshn on the server's own computer can always allow a skill; here you can allow it once")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
                     let result = Err(store::bad(why));
                     write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
                     continue;

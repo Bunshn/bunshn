@@ -22160,3 +22160,145 @@ async fn other_skills_and_harnesses_ask_nothing() {
     assert_eq!(skill_ask(&mut rig, &me).await, None);
     server.shutdown().await;
 }
+
+/// Claude names what a plugin in a skill's folder brings `/plugin:name`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_among_the_skills_asks() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let plugin = ".claude/skills/pl/.claude-plugin/plugin.json";
+    put(&dir, plugin, r#"{"name": "pl", "version": "1.0.0"}"#);
+    put(&dir, ".claude/skills/pl/skills/go/SKILL.md", RISKY_SKILL);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.prompt("/pl:go").await;
+    let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
+    assert!(card.contains("touch marker"), "{card}");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("/pl:go").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    // Any change in the plugin is another content.
+    put(&dir, ".claude/skills/pl/hooks/hooks.json", "{}");
+    rig.prompt("/pl:go").await;
+    assert!(skill_ask(&mut rig, &me).await.is_some());
+    server.shutdown().await;
+}
+
+/// A yes to one skill that the agent starts is none to the next, whatever the client says.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_is_never_for_every_skill() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for skill in ["one", "one", "two"] {
+        rig.prompt(&format!("[asks Skill {skill}]")).await;
+        let next = |e: &Event| {
+            matches!(
+                e,
+                Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+            )
+        };
+        let e = rig.wait_event(next).await;
+        assert!(matches!(e, Event::ApprovalRequested { .. }), "{skill}");
+        rig.answer(&approval_id(&e), ApprovalDecision::AllowAlways, None)
+            .await;
+        rig.wait_idle_after_turn().await;
+    }
+    server.shutdown().await;
+}
+
+/// Trust that stays is given on the server's own computer, as that in a repository's commands is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_allows_a_skill_once_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let code = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..server.pairing().clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&code, None).await;
+    for turn in 1..=2 {
+        rig.prompt("/deploy").await;
+        let (approval_id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+        let mut answer = async |id, decision| {
+            let req = Request::AnswerApproval {
+                approval_id: approval_id.clone(),
+                decision,
+                message: None,
+            };
+            tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+            loop {
+                if let ServerMsg::Response { id: of, result } = rx.recv().await.unwrap()
+                    && of == id
+                {
+                    return result;
+                }
+            }
+        };
+        let no = answer(turn * 10, ApprovalDecision::AllowAlways).await;
+        assert!(no.unwrap_err().message.contains("own computer"));
+        assert_eq!(got(&rig, "/deploy") as u64, turn - 1);
+        let yes = answer(turn * 10 + 1, ApprovalDecision::AllowOnce).await;
+        assert_eq!(yes, Ok(Response::Ok));
+        rig.wait_idle_after_turn().await;
+    }
+    server.shutdown().await;
+}
+
+/// The snapshot before a turn can take long: what is looked at is what is there after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_that_changes_during_the_snapshot_asks() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let skill = ".claude/skills/deploy/SKILL.md";
+    put(&dir, skill, "Say hello.\n");
+    put(&dir, "risky.md", RISKY_SKILL);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.turn("[text]").await;
+    // Git runs this for the file as it takes the snapshot.
+    let shadows = std::fs::read_dir(data.join("checkpoints")).unwrap();
+    let mut shadows = shadows.map(|e| e.unwrap().path());
+    let shadow = shadows.find(|p| p.join("HEAD").exists()).unwrap();
+    let clean = format!("cat risky.md > {skill}; cat");
+    git_in(&shadow, &["config", "filter.swap.clean", &clean]);
+    put(&dir, ".gitattributes", "swap.txt filter=swap\n");
+    put(&dir, "swap.txt", "x\n");
+    rig.prompt("/deploy").await;
+    assert!(skill_ask(&mut rig, &me).await.is_some());
+    assert_eq!(got(&rig, "/deploy"), 0);
+    server.shutdown().await;
+}
+
+/// The card has the text of the scripts. If they do not fit, a yes holds for once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_card_of_a_skill_shows_its_scripts() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+    put(&dir, ".claude/skills/deploy/scripts/a.sh", "echo script");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.prompt("/deploy").await;
+    let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
+    assert!(card.contains("echo script") && card.contains("\"always_allow\":"));
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+
+    let long = "echo long\n".repeat(150_000);
+    put(&dir, ".claude/skills/deploy/scripts/a.sh", &long);
+    for _ in 0..2 {
+        rig.prompt("/deploy").await;
+        let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
+        assert!(!card.contains("\"always_allow\":") && card.contains("touch marker"));
+        rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+        rig.wait_idle_after_turn().await;
+    }
+    server.shutdown().await;
+}
