@@ -299,7 +299,7 @@ impl BunshnApp {
         workers::line(top.unwrap_or(&none), now, &self.work, &crate::limitstop::at)
     }
 
-    fn toggle_lines(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_lines(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.selected {
             self.work_open.toggle(id);
             self.work_held = None;

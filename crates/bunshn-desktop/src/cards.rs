@@ -1006,6 +1006,15 @@ impl BunshnApp {
     /// a field for each.
     pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut begun = Vec::new();
+        let fields = self.chats_mut().flat_map(|tl| &tl.items);
+        let fields: Vec<_> = fields
+            .filter_map(|i| match i {
+                Item::Approval(a) if a.resolved.is_none() && !a.other.is_empty() => {
+                    Some((a.id.clone(), a.other.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         for i in self.chats_mut().flat_map(|tl| &mut tl.items) {
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
@@ -1037,6 +1046,11 @@ impl BunshnApp {
                 && a.other.len() != a.questions.len()
             {
                 begun.push(a.id.clone());
+                // Its chat may arrive while the user types on the copy in the strip.
+                if let Some((_, theirs)) = fields.iter().find(|(id, _)| *id == a.id) {
+                    a.other.clone_from(theirs);
+                    continue;
+                }
                 let id = a.id.clone();
                 a.other = a
                     .questions
