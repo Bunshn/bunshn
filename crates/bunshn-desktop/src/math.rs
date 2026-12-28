@@ -247,7 +247,11 @@ mod tests {
     #[test]
     fn a_formula_becomes_a_picture_with_its_baseline() {
         let f = formula(r"\frac{a}{b}", false, [10, 20, 30]).expect("drawn");
-        assert!(f.svg.starts_with("<svg"), "{}", &f.svg[..40.min(f.svg.len())]);
+        assert!(
+            f.svg.starts_with("<svg"),
+            "{}",
+            &f.svg[..40.min(f.svg.len())]
+        );
         // Outlines, not text that needs KaTeX's fonts installed.
         assert!(f.svg.contains("<path") && !f.svg.contains("<text"));
         assert!(f.svg.contains("10,20,30"));
