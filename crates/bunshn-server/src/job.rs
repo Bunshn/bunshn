@@ -4,8 +4,26 @@
 //! processes when it is closed, so dropping a `Tree` (or the server dying) ends them too.
 //! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
 //! command that a harness gives a group of its own is not in it.
+//!
+//! What runs in a tree runs at [`PRIORITY`], so agents do not starve the rest of the machine.
 
 use crate::store::now_ms;
+
+/// The CPU priority of a tree's processes.
+#[allow(dead_code)] // Only one is in use until this is a setting.
+#[derive(Clone, Copy)]
+pub enum Priority {
+    Normal,
+    BelowNormal,
+    Idle,
+}
+
+/// The one place the priority is read from.
+const PRIORITY: Priority = Priority::BelowNormal;
+
+/// The most memory a tree's processes may commit together, in bytes. Windows only.
+#[cfg(windows)]
+const MEMORY_LIMIT: Option<usize> = None;
 
 pub struct Tree {
     #[cfg(windows)]
@@ -30,7 +48,21 @@ pub fn prepare(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        cmd.process_group(0);
+        let nice = match PRIORITY {
+            Priority::Normal => 0,
+            Priority::BelowNormal => 10,
+            Priority::Idle => 19,
+        };
+        // SAFETY: `nice` may be called between fork and exec. A failure leaves the priority.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::nice(nice);
+                Ok(())
+            })
+        };
+    }
 }
 
 /// Put `child` (and so everything it starts after this) in a new tree.
@@ -87,9 +119,13 @@ pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
 fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
         };
         let since = now_ms();
         // SAFETY: plain Win32 calls on handles we own; `info` outlives the call.
@@ -104,6 +140,19 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             if !keep {
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            let class = match PRIORITY {
+                Priority::Normal => None,
+                Priority::BelowNormal => Some(BELOW_NORMAL_PRIORITY_CLASS),
+                Priority::Idle => Some(IDLE_PRIORITY_CLASS),
+            };
+            if let Some(class) = class {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                info.BasicLimitInformation.PriorityClass = class;
+            }
+            if let Some(bytes) = MEMORY_LIMIT {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = bytes;
             }
             SetInformationJobObject(
                 job,
@@ -470,6 +519,44 @@ mod tests {
         assert_eq!(tree.pids(), [shell]);
         tree.kill();
         assert!(soon(&|| super::started(below).is_none()).await);
+    }
+
+    /// What an agent starts runs at `PRIORITY` too, so it does not starve the machine.
+    #[tokio::test]
+    async fn what_an_agent_starts_runs_below_normal() {
+        use tokio::io::AsyncWriteExt as _;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // The line it waits for keeps the grandchild from starting before the tree is there.
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/c", "set /p go= & cmd /c pause >nul"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let tree = super::contain(&child);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").await.unwrap();
+        for _ in 0..50 {
+            if tree.pids().len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pids = tree.pids();
+        assert!(pids.len() > 1, "{pids:?}");
+        for id in pids {
+            // SAFETY: plain Win32 calls on a handle we own.
+            let class = unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+                let class = GetPriorityClass(process);
+                CloseHandle(process);
+                class
+            };
+            assert_eq!(class, BELOW_NORMAL_PRIORITY_CLASS, "process {id}");
+        }
     }
 
     /// A grandchild started through `cmd.exe` dies with the tree.
