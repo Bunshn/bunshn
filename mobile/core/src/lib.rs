@@ -208,12 +208,19 @@ pub enum ListItem {
         archived: bool,
         /// How many threads it sits under, two at most.
         depth: u32,
-        /// Sub-threads that are not listed, as none of them is busy.
+        /// Sub-threads that are not listed, as none of them has news.
         folded: u32,
         /// How many threads below it ask something.
         asking: u32,
         /// It has said something that the user has not looked at.
         unread: bool,
+    },
+    /// "139 finished": sub-threads below the thread `of` that are not listed. They are in its Work
+    /// list.
+    Finished {
+        of: String,
+        depth: u32,
+        text: String,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -1951,6 +1958,11 @@ impl Core {
             },
             ListRow::Settled => ListItem::Settled,
             ListRow::Archived => ListItem::Archived,
+            ListRow::Finished { of, depth, count } => ListItem::Finished {
+                of: of.id.0.clone(),
+                depth: depth.min(2),
+                text: bunshn_client::listed::row(count as usize),
+            },
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
                 text: match u.text.trim().lines().next() {
@@ -3594,7 +3606,7 @@ mod tests {
         }
         made("deep", "k0");
         let state = |id: &str| {
-            let rows = phone.core.work().rows.into_iter();
+            let rows = phone.core.work(0).rows.into_iter();
             let mut its = rows.map(|r| r.worker).filter(|w| w.id == id);
             its.next().unwrap().state
         };
@@ -7567,7 +7579,7 @@ mod tests {
         let blocks: Vec<_> = blocks.map(rows).collect();
         assert_eq!(blocks, [[helper, command, kid]]);
         let list = || {
-            let list = phone.core.work();
+            let list = phone.core.work(0);
             let all = list.rows.iter().map(|r| r.worker.clone()).collect();
             (list.headline, list.going, rows(all))
         };

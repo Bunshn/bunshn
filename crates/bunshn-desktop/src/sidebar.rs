@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bunshn_client::asks::Tree;
 use bunshn_client::find;
+use bunshn_client::listed::{self, Listed};
 use bunshn_client::workers::is_worker;
 use bunshn_protocol::{
     ChildOf, MessageTo, PrInfo, Project, ProjectId, Snippet, Thread, ThreadId, ThreadStatus,
@@ -156,6 +157,13 @@ enum Row {
         text: Snippet,
     },
     Note(&'static str),
+    /// How many sub-threads of a thread are finished and not listed, and the row's left padding.
+    Finished {
+        of: ThreadId,
+        count: usize,
+        base_lp: f32,
+        depth: usize,
+    },
     Gap,
 }
 
@@ -265,6 +273,8 @@ struct Emit<'a> {
     open_all: bool,
     /// How many threads wait below each.
     marks: &'a HashMap<&'a ThreadId, u32>,
+    /// Which sub-threads show; without it, all that pass.
+    listed: Option<&'a Listed<'a>>,
 }
 
 impl Emit<'_> {
@@ -275,6 +285,19 @@ impl Emit<'_> {
     fn visible_kids(&self, t: &Thread) -> Vec<&Thread> {
         let kids = self.forest.kids(t).iter().copied();
         kids.filter(|k| self.has(k)).collect()
+    }
+
+    /// Whether `k` itself has a place under the thread above it.
+    fn shows(&self, k: &Thread) -> bool {
+        let passes = (self.pass)(k);
+        match self.listed {
+            Some(l) if !k.archived => l.shows(k) && (passes || self.selected == Some(&k.id)),
+            _ => passes,
+        }
+    }
+
+    fn holds_shown(&self, k: &Thread) -> bool {
+        self.shows(k) || self.forest.kids(k).iter().any(|k| self.holds_shown(k))
     }
 
     fn count(&self, t: &Thread) -> usize {
@@ -290,12 +313,18 @@ impl Emit<'_> {
         let in_path = self
             .selected
             .is_some_and(|s| &t.id == s || self.forest.desc(t).iter().any(|d| &d.id == s));
-        let collapsed = !kids.is_empty()
-            && match self.subs {
-                SubThreads::Nested => self.collapsed.contains(&t.id),
-                SubThreads::Folded => !in_path && !self.open_all,
-                SubThreads::Tabs | SubThreads::Chat => true,
-            };
+        let finished = self
+            .listed
+            .filter(|_| listed::has_row(t, depth == 0))
+            .map_or(0, |l| l.finished(&t.id));
+        let nested = self.subs == SubThreads::Nested;
+        let folds = match self.subs {
+            SubThreads::Nested => self.collapsed.contains(&t.id),
+            SubThreads::Folded => !in_path && !self.open_all,
+            SubThreads::Tabs | SubThreads::Chat => true,
+        };
+        let has_kids = !kids.is_empty() || nested && finished > 0;
+        let collapsed = has_kids && folds;
         // What asks below it has its own mark.
         let below = || {
             let mut desc = self.forest.desc(t).into_iter();
@@ -315,7 +344,7 @@ impl Emit<'_> {
             base_lp: self.base_lp,
             depth,
             // Only "always nested" folds by hand.
-            has_kids: !kids.is_empty() && self.subs == SubThreads::Nested,
+            has_kids: has_kids && nested,
             collapsed,
             holds_selected: collapsed && in_path,
             hidden_count: if collapsed {
@@ -342,11 +371,21 @@ impl Emit<'_> {
             orchestrator: t.projectless() && t.parent_id.is_none(),
             news: t.unread_at.is_some() && is_worker(t),
         })));
-        if collapsed {
+        if folds {
             return;
         }
-        for k in kids {
-            self.tree(k, depth + 1, out);
+        for k in self.forest.kids(t) {
+            if self.holds_shown(k) {
+                self.tree(k, depth + 1, out);
+            }
+        }
+        if finished > 0 {
+            out.push(Row::Finished {
+                of: t.id.clone(),
+                count: finished,
+                base_lp: self.base_lp,
+                depth: depth + 1,
+            });
         }
     }
 
@@ -487,6 +526,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             filter.matches(t)
         }
     };
+    // A search and a filter show all that fits.
+    let listed = (!searches && filter == Filter::All).then(|| Listed::new(i.threads, i.selected));
     let mut out = Vec::new();
     let mk = |pass: &dyn Fn(&Thread) -> bool,
               muted: &dyn Fn(&Thread) -> bool,
@@ -507,6 +548,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             subs: i.subs,
             open_all: !i.query.is_empty() || i.filter != Filter::All,
             marks: &marks,
+            listed: listed.as_ref(),
         }
         .roots(roots, out)
     };
@@ -728,6 +770,12 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(*text)
                 .into_any_element(),
+            Row::Finished {
+                of,
+                count,
+                base_lp,
+                depth,
+            } => self.finished_row(&pal, (ix, of, *count), *base_lp, *depth, cx),
             Row::Gap => div().h(px(6.)).into_any_element(),
         }
     }
@@ -1211,7 +1259,6 @@ impl BunshnApp {
         let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
-        let rail = pal.border;
         let hover = pal.accent.opacity(0.5);
         // On hover; the menu of the row has them too.
         let acts = t.acts();
@@ -1322,19 +1369,7 @@ impl BunshnApp {
                 }
                 app.select(id.clone(), window, cx)
             }));
-        // One straight rail per indent level, under the parent's leading glyph; consecutive
-        // children join into a continuous line.
-        for level in 0..indent_levels(t.depth) {
-            wrap = wrap.child(
-                div()
-                    .absolute()
-                    .left(px(t.base_lp + INDENT * level as f32 + 3.5))
-                    .top_0()
-                    .w(px(1.))
-                    .h(px(row_h + 1.))
-                    .bg(rail),
-            );
-        }
+        wrap = wrap.children(rails(t.base_lp, t.depth, row_h + 1., pal));
         let fg = if t.muted {
             pal.muted_fg
         } else {
@@ -1541,6 +1576,57 @@ impl BunshnApp {
         .into_any_element()
     }
 
+    /// The sub-threads of a thread that are finished and not listed: a click opens its Work list.
+    fn finished_row(
+        &self,
+        pal: &Palette,
+        (ix, of, count): (usize, &ThreadId, usize),
+        base_lp: f32,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover = pal.accent.opacity(0.5);
+        let held = self.dictating() && self.selected.as_ref() != Some(of);
+        let of = of.clone();
+        div()
+            .id(("finished", ix))
+            .debug_selector(|| "finished".into())
+            .relative()
+            .w_full()
+            .h(px(31.))
+            .cursor_pointer()
+            .when(held, |d| d.cursor_not_allowed().opacity(0.4))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_work_list(of.clone(), window, cx);
+            }))
+            .children(rails(base_lp, depth, 31., pal))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .pr_2()
+                    .pl(px(base_lp + INDENT * indent_levels(depth) as f32))
+                    .rounded(px(6.))
+                    .hover(move |s| s.bg(hover))
+                    .text_color(pal.muted_fg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(listed::row(count)),
+                    )
+                    .child(
+                        icon("chevron-right")
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                            .text_color(pal.muted_fg),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// A new thread that is written but not sent: its first line, and a pencil for its status.
     fn unsent_row(
         &self,
@@ -1597,6 +1683,21 @@ impl BunshnApp {
             )
             .into_any_element()
     }
+}
+
+/// One straight rail per indent level, under the parent's leading glyph; consecutive children join
+/// into a continuous line.
+fn rails(base_lp: f32, depth: usize, h: f32, pal: &Palette) -> impl Iterator<Item = Div> {
+    let rail = pal.border;
+    (0..indent_levels(depth)).map(move |level| {
+        div()
+            .absolute()
+            .left(px(base_lp + INDENT * level as f32 + 3.5))
+            .top_0()
+            .w(px(1.))
+            .h(px(h))
+            .bg(rail)
+    })
 }
 
 /// A thread's pull request: its number, red while a check fails. A click opens its page.
@@ -1948,6 +2049,9 @@ mod tests {
             Row::FoundLine { text, .. } => format!("?   {}", text.text),
             Row::Note(text) => format!("? {text}"),
             Row::Gap => "-".into(),
+            Row::Finished { count, depth, .. } => {
+                format!("{}{}", "  ".repeat(*depth), listed::row(*count))
+            }
             Row::Unsent(u, _) => format!("~{}", u.text),
             Row::Thread(t) => {
                 let mut s = format!("{}{}", "  ".repeat(t.depth), t.id.0);
@@ -2297,6 +2401,54 @@ mod tests {
             assert!(!lines.contains(&"o".to_owned()), "{group:?}");
             assert!(lines.contains(&"o1".to_owned()), "{group:?}");
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn what_is_finished_and_read_is_behind_one_row() {
+        let kid = |id: &str, status, at| {
+            let mut t = th(id, "p1", Some("m"), status, at);
+            t.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+            t
+        };
+        let settled = |mut t: Thread| {
+            t.settled_at = Some(5);
+            t
+        };
+        let mut new = kid("new", Idle, 30);
+        new.unread_at = Some(30);
+        let threads = vec![
+            th("m", "p1", None, Idle, 90),
+            kid("works", Working, 50),
+            kid("asks", NeedsYou, 40),
+            settled(new.clone()),
+            kid("read", Idle, 20),
+            settled(kid("old", Idle, 10)),
+        ];
+        let mut c = Case::new(Group::None, threads, vec![proj("p1", "m")]);
+        c.threads[3].id = ThreadId("gone".into());
+        c.threads.push(new);
+        let shown = ["m (1)", "  works", "  asks", "  new", "  3 finished"];
+        assert_eq!(c.lines(), shown);
+        // The open one has its place, also a settled one.
+        c.selected = Some(ThreadId("old".into()));
+        let open = c.lines();
+        assert_eq!(open[4..], ["  old", "  2 finished"]);
+        // Folded, it keeps its number, of those that are not settled.
+        c.selected = None;
+        c.subs = SubThreads::Folded;
+        assert_eq!(c.lines(), ["m +4 Working (1)"]);
+        c.selected = Some(ThreadId("m".into()));
+        assert_eq!(c.lines(), shown);
+        // A filter and a search show all that fits, and no row.
+        c.filter = Filter::Settled;
+        assert_eq!(c.lines(), ["m (1)", "  gone", "  old"]);
+        c.filter = Filter::All;
+        c.query = "read".into();
+        assert_eq!(c.lines(), ["m (1)", "  read"]);
+        // Nothing finished, no row.
+        c.query.clear();
+        c.threads.retain(|t| t.status != Idle || t.id.0 == "m");
+        assert_eq!(c.lines(), ["m (1)", "  works", "  asks"]);
     }
 
     #[core::prelude::v1::test]

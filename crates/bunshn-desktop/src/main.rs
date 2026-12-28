@@ -207,6 +207,8 @@ struct BunshnApp {
     work_open: bunshn_client::workers::Opened,
     /// The lines under the pointer, of this chat.
     work_held: Option<(ThreadId, workers::Lines)>,
+    /// The chat whose Work list shows more of what is finished, and how many.
+    work_more: Option<(ThreadId, usize)>,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -742,6 +744,7 @@ impl BunshnApp {
             work: Default::default(),
             work_open: Default::default(),
             work_held: None,
+            work_more: None,
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),

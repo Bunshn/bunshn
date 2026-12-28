@@ -449,12 +449,13 @@ private fun Plan(tasks: List<Task>) {
 /** Everything that works below the open chat, each under the thread it works for, and what did. */
 @Composable
 fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> Unit) {
-    val list by produceState(app.core.work(), version) {
-        value = app.core.work()
+    var more by rememberSaveable { mutableIntStateOf(0) }
+    val list by produceState(app.core.work(more.toUInt()), version, more) {
+        value = app.core.work(more.toUInt())
         // The last line of a command is no news for the rest of the app.
         while (value.going > 0u) {
             delay(1000)
-            value = app.core.work()
+            value = app.core.work(more.toUInt())
         }
     }
     Sheet(onClose) { close ->
@@ -485,7 +486,10 @@ fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> U
                     }
                 }
             }
-            if (list.more > 0u) Text("${list.more} more finished", Modifier.padding(vertical = 6.dp), color = muted, style = small)
+            // Each row is drawn, on screen or not.
+            if (list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
+                Text("${list.more} more finished", style = small)
+            }
         }
     }
 }

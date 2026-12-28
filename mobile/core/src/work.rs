@@ -508,11 +508,11 @@ impl Core {
         }
     }
 
-    /// All that works below the open chat, and what did.
-    pub fn work(&self) -> WorkList {
+    /// All that works below the open chat, and what did: of that the newest, and so many `more`.
+    pub fn work(&self, more: u32) -> WorkList {
         let me = lock(&self.inner);
         let work = me.state.work(me.online());
-        let shown = work.rows.len().min(work.going + FINISHED);
+        let shown = work.rows.len().min(work.going + FINISHED + more as usize);
         WorkList {
             headline: work.headline(),
             going: work.going as u32,

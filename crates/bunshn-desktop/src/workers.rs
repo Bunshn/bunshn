@@ -31,6 +31,8 @@ pub(crate) type Lines = Vec<(usize, Worker)>;
 const LINE_H: f32 = 28.;
 /// The rows of the Work card that are over; the others are in the chat.
 const FINISHED: usize = 30;
+/// And how many a click on the rest adds: each is drawn, on screen or not.
+const MORE: usize = 200;
 
 pub(crate) fn key(of: &Of) -> u64 {
     match of {
@@ -751,7 +753,11 @@ impl BunshnApp {
         }
         let pal = palette(cx);
         let (going, over) = self.work.rows.split_at(self.work.going);
-        let left = over.len().saturating_sub(FINISHED);
+        let most = match &self.work_more {
+            Some((chat, n)) if self.selected.as_ref() == Some(chat) => *n,
+            _ => FINISHED,
+        };
+        let left = over.len().saturating_sub(most);
         let line = (!going.is_empty() && !over.is_empty()).then(|| {
             let line = div().h(px(1.)).my(px(6.)).bg(pal.border);
             line.into_any_element()
@@ -759,11 +765,39 @@ impl BunshnApp {
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.extend(going.iter().map(|(d, w)| self.work_row(*d, w, &pal, cx)));
         rows.extend(line);
-        let shown = over.iter().take(FINISHED);
+        let shown = over.iter().take(most);
         rows.extend(shown.map(|(d, w)| self.work_row(*d, w, &pal, cx)));
-        let left = (left > 0).then(|| small(format!("{left} more finished"), &pal));
+        let left = (left > 0).then(|| {
+            Button::new("work-more")
+                .label(format!("{left} more finished"))
+                .link()
+                .small()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let chat = app.selected.clone();
+                    app.work_more = chat.map(|id| (id, most + MORE));
+                    cx.notify();
+                }))
+        });
+        let left = left.map(|b| div().flex().child(b));
         let list = div().flex().flex_col().children(rows).children(left);
         Some((self.work.headline(), list.into_any_element()))
+    }
+
+    /// The Work list of the thread `top`, beside its chat.
+    pub(crate) fn open_work_list(
+        &mut self,
+        top: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The chat on screen cannot be left while dictating.
+        if self.selected.as_ref() != Some(&top) || self.view != crate::View::Chat {
+            self.open_thread(top.clone(), window, cx);
+            if self.selected.as_ref() != Some(&top) {
+                return;
+            }
+        }
+        self.open_card("subs", window, cx);
     }
 
     fn work_row(
