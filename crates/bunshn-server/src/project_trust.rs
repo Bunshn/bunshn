@@ -992,12 +992,13 @@ fn stamp(dir: &Path) -> String {
     format!("{all:?}")
 }
 
-/// What a yes for Claude does not cover, as its card says it.
-const CLAUDE_UNCHECKED: &str = "Bunshn looks at what is shown here, not at the other scripts and \
-    programs that it starts, nor at plugins from the net: such a script that changes does not ask \
-    again.\n\
-    Bunshn looks before each prompt. Files changed while Claude runs, by Claude too, can take \
-    effect before you are asked again.";
+/// What a yes for Claude does not cover, as its card says it. The card of the others says the same
+/// of "an agent".
+const CLAUDE_UNCHECKED: &str = "Bunshn checks only what is shown here. It does not check the other \
+    scripts and programs that those start, or plugins from the net: if one of them changes, you \
+    are not asked again.\n\
+    Bunshn checks before each prompt. Files that change while Claude runs, also when Claude \
+    changes them, can take effect before you are asked again.";
 
 impl Found {
     /// What the card says, and whether that is all of it.
@@ -2123,8 +2124,10 @@ mod tests {
         for button in bunshn_client::words::PROJECT_ANSWERS {
             assert!(says.contains(&format!("{button}:")), "{button}");
         }
-        assert!(says.contains("script that changes does not ask again"));
-        assert!(says.contains("Files changed while Claude runs"));
+        assert!(says.contains("if one of them changes, you are not asked again"));
+        assert!(
+            says.contains("Files that change while Claude runs, also when Claude changes them")
+        );
         assert!(!says.contains("exactly") && !says.contains("elsewhere"));
 
         let skills = temp_dir("trust-card-skills");

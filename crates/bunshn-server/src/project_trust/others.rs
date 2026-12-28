@@ -748,13 +748,9 @@ impl Found {
             if claude {
                 know += "It is the same for the others, but for what is said here.\n";
             } else {
-                know += "This came with the project. The agents do it as you, without asking.\n\
-                         Bunshn looks at what is shown here, not at the other scripts and programs \
-                         that it starts, nor at plugins from the net: such a script that changes \
-                         does not ask again.\n\
-                         Bunshn looks before each prompt. Settings that are changed while an agent \
-                         runs can take effect before you are asked again.\n\
-                         Trust: loads this content in this project for good. Only on the server's \
+                know += "This came with the project. The agents do it as you, without asking.\n";
+                know += &CLAUDE_UNCHECKED.replace("Claude", "an agent");
+                know += "\nTrust: loads this content in this project for good. Only on the server's \
                          own computer, and only if all of it is shown here. Settings > Projects \
                          takes it back.\n\
                          Load once: loads it in this thread and its sub-threads, until the server \
