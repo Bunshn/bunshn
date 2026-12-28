@@ -22,7 +22,8 @@
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
 //! session Claude no longer has (as an error result line instead when the file holds
 //! `result`). Started without a session (a probe) it answers `initialize`
-//! control requests from `initialize.ndjson`, `get_usage` and `get_settings` ones, and nothing else.
+//! control requests from `initialize.ndjson`, `get_usage` and `get_settings` ones, and nothing else;
+//! one with the project's settings not for as long as there is a `hold-open-list` file.
 
 use std::{
     fs,
@@ -635,6 +636,10 @@ fn main() {
             agent: None,
         };
         while let Some(req) = fake.wait_for("control_request") {
+            let open = !args.iter().any(|a| a == "--setting-sources");
+            while open && Path::new("hold-open-list").exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if req["request"]["subtype"] == "initialize" {
                 let id = req["request_id"].as_str().unwrap_or_default();
                 // With the project's own skills, as Claude lists them.

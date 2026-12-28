@@ -29,6 +29,7 @@ mod job;
 mod limits;
 mod lookup;
 mod lsp;
+mod marketplaces;
 pub mod mcp;
 mod merge;
 mod moving;
@@ -1325,9 +1326,11 @@ impl Core {
                 .await
             }
             Request::ForgetActionsTrust { project_id } => {
+                let id = project_id.clone();
                 let done = self
-                    .blocking_ok(move |store| lock(store).forget_trust(&project_id))
+                    .blocking_ok(move |store| lock(store).forget_trust(&id))
                     .await;
+                self.claude.end_open(&project_id);
                 self.commands.forget(Provider::ClaudeCode);
                 done
             }
@@ -1572,12 +1575,13 @@ impl Core {
             let gate = self.commands.gate(provider, &dir);
             if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
+                let mut withdrawn = cache.withdrawn(provider);
                 let open = self.lists_project(project, &dir).await;
                 tokio::spawn(async move {
                     let _probing = probing;
-                    match commands::probe(provider, &bin, &dir, open, &codex).await {
-                        Ok(c) => cache.store(provider, &dir, c),
-                        Err(e) => cache.store_failed(provider, &dir, commands::why(&e)),
+                    let probe = commands::probe(provider, &bin, &dir, open, &codex);
+                    if let Some(res) = withdrawn.unless(probe).await {
+                        cache.store_new(provider, &dir, &res, &withdrawn);
                     }
                 });
             }
@@ -1600,14 +1604,16 @@ impl Core {
         if let Some((c, false)) = self.commands.cached(provider, dir) {
             return Ok(c);
         }
-        let open = self.lists_project(project, dir).await;
-        let res = commands::probe(provider, bin, dir, open, &self.codex).await;
-        match &res {
-            Ok(c) => self.commands.store(provider, dir, c.clone()),
-            // Kept too, so waiters and repeat asks don't probe again until it is old.
-            Err(e) => self.commands.store_failed(provider, dir, commands::why(e)),
+        loop {
+            let mut withdrawn = self.commands.withdrawn(provider);
+            let open = self.lists_project(project, dir).await;
+            let probe = commands::probe(provider, bin, dir, open, &self.codex);
+            if let Some(res) = withdrawn.unless(probe).await {
+                // A failure too, so waiters and repeat asks don't probe again until it is old.
+                self.commands.store_new(provider, dir, &res, &withdrawn);
+                return res;
+            }
         }
-        res
     }
 
     /// The skills of every harness in `dir`, or why it does not say.

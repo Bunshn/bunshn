@@ -45,6 +45,8 @@ pub struct Asked {
     /// The question is about the project's settings (`project_trust::Found::id`), not a skill. A
     /// no then sends the prompt without them.
     pub project: Option<String>,
+    /// Every answer to that is a no (`project_trust::Found::blocked`).
+    pub blocked: bool,
 }
 
 pub type Asks = Mutex<HashMap<ApprovalId, Asked>>;
@@ -170,6 +172,7 @@ impl Core {
             once: once.iter().cloned().chain(ids).collect(),
             always,
             project: None,
+            blocked: false,
         };
         self.put_question(asked, format!("{SKILL_ASK}{name}"), summary, &card);
     }
@@ -236,6 +239,8 @@ impl Core {
             return Some(Ok(thread));
         }
         let decision = match decision {
+            // An older app offers it.
+            _ if asked.blocked => ApprovalDecision::Deny,
             ApprovalDecision::AllowAlways if asked.always.is_empty() => ApprovalDecision::AllowOnce,
             decision => decision,
         };

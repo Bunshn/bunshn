@@ -386,7 +386,9 @@ impl BunshnApp {
         Some(crate::prefs::row(
             pal,
             "What you trusted here",
-            Some("Takes back your yes to the project's Claude settings, skills and shared actions"),
+            Some(
+                "Takes back your yes to the project's Claude settings, skills and shared actions, and stops each Claude that runs with those settings",
+            ),
             button,
         ))
     }

@@ -5,7 +5,7 @@ use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
     Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text, TextKind, bunshn_call,
-    describe, ended_verb, looked_up, may_always, own_tool, permit, scratch_page, shorten,
+    describe, ended_verb, looked_up, may_always, may_load, own_tool, permit, scratch_page, shorten,
     shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
@@ -587,6 +587,7 @@ impl BunshnApp {
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
         let allow = Button::new("once")
+            .debug_selector(|| "allow-once".into())
             .primary()
             .disabled(!live)
             .child(
@@ -625,6 +626,7 @@ impl BunshnApp {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));
         let deny = Button::new("deny")
+            .debug_selector(|| "deny".into())
             .ghost()
             .disabled(!live)
             .child(
@@ -663,7 +665,7 @@ impl BunshnApp {
                 .gap(px(8.))
                 .px(px(14.))
                 .pt(px(10.))
-                .child(allow)
+                .children((a.tool_name != PROJECT_ASK || may_load(&a.input_json)).then_some(allow))
                 // A key is not for always.
                 .children((p.keys.is_empty() && lasts).then_some(always))
                 .child(div().flex_1())

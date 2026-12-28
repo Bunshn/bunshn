@@ -634,7 +634,7 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
             if (ask.keys.isNotEmpty()) Keys(app, ask, live, over)
             else if (ask.settings) {
                 if (!over) Actions {
-                    Primary("Load once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                    if (ask.loads) Primary("Load once", live) { app.core.answer(ask.id, Answer.ONCE) }
                     Quiet("Go on without", live) { app.core.answer(ask.id, Answer.NO) }
                 }
             } else Instead(app, ask, live, over) {
