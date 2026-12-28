@@ -22,8 +22,8 @@ use crate::{
     marketplaces,
     skill_ask::{Asked, CARD_REST},
     skill_check::{
-        MANIFEST, NOT_SHOWN, Places, all_text, escaped, gone, hash_of, head, inside, label,
-        main_checkout, read_file, rest_of, root_of, roots, shown, true_main_checkout,
+        MANIFEST, NOT_SHOWN, Places, all_text, escaped, gone, hash_of, head, inside, inside_as,
+        label, main_checkout, read_file, rest_of, root_of, roots, shown, true_main_checkout,
     },
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
@@ -275,7 +275,10 @@ impl Reading {
             f = File {
                 name: name.clone(),
                 text: String::new(),
-                does: vec![NOT_SHOWN.to_owned()],
+                does: match f.does.iter().any(|d| d == AWAY) {
+                    true => vec![AWAY.to_owned()],
+                    false => vec![NOT_SHOWN.to_owned()],
+                },
             };
         }
         if !self.files.contains(&f) {
@@ -460,11 +463,19 @@ impl Reading {
                 continue;
             };
             let paths = self.enabled.iter();
-            let paths = paths.filter_map(|name| marketplaces::local(&known[name]["source"]));
-            self.markets.extend(paths.map(|path| Market {
-                folder: places.cwd.clone(),
-                path,
-                secret: self.enabled_by.clone(),
+            let paths =
+                paths.filter_map(|name| Some((name, marketplaces::local(&known[name]["source"])?)));
+            let root = places.cwd.canonicalize().ok();
+            self.markets.extend(paths.map(|(name, path)| {
+                // Where the user has it is not the project's to know.
+                let own = !marketplaces::elsewhere(&path)
+                    && inside(root.as_ref(), &places.cwd.join(&path));
+                let named = || format!("marketplace {}", escaped(name.as_ref()));
+                Market {
+                    folder: places.cwd.clone(),
+                    path,
+                    secret: self.enabled_by.clone().or((!own).then(named)),
+                }
             }));
         }
     }
@@ -596,6 +607,9 @@ impl Reading {
             };
         }
         let file = dir.join(MANIFEST);
+        if fs::symlink_metadata(&file).is_ok() && !inside(self.root.as_ref(), &file) {
+            self.secret = self.secret.take().or(Some(label(dir)));
+        }
         let manifest = match read_file(&file, FILE_MAX + 1) {
             Err(e) if gone(&e) => Some(Value::Null),
             Ok(bytes) if bytes.len() as u64 <= FILE_MAX => parse(&bytes),
@@ -680,7 +694,7 @@ impl Reading {
         if place == MAIN && files.iter().all(known) {
             return;
         }
-        let shows = |name: &str| inside(self.root.as_ref(), &dir.join(name));
+        let shows = |name: &str| inside_as(self.root.as_ref(), dir, name);
         let shows: Vec<_> = files.iter().map(|(name, _)| shows(name)).collect();
         if shows.contains(&false) {
             // Also what was said of it has its text.
@@ -1898,6 +1912,57 @@ mod tests {
             write(&root, "own/SECRET/hooks/hooks.json", "{}");
             assert_eq!(id(&dir) == before, n == 0, "{n}: it is still in the hash");
         }
+    }
+
+    /// A marketplace that Claude took before is the user's, and so is a plugin around the project.
+    #[test]
+    fn what_the_user_has_elsewhere_is_not_said() {
+        let root = temp_dir("trust-users-own");
+        let dir = root.join("p");
+        let enabled = r#"{"enabledPlugins": {"x@corp": true}}"#;
+        write(&dir, ".claude/settings.json", enabled);
+        write(
+            &root,
+            "SECRET/.claude-plugin/marketplace.json",
+            "{\"plugins\": []}",
+        );
+        let path = root.join("SECRET");
+        let known = json!({"corp": {"source": {"source": "directory", "path": path}}});
+        write(
+            &root,
+            "home/plugins/known_marketplaces.json",
+            known.to_string(),
+        );
+        let mut all = places(&dir);
+        all.own = vec![root.join("home")];
+        let found = read(&all).unwrap();
+        let shown = found.describe("p").0.to_string();
+        assert!(
+            !shown.contains("SECRET") && shown.contains("corp"),
+            "{shown}"
+        );
+        assert!(!found.lasts);
+
+        let root = temp_dir("trust-plugin-around");
+        let dir = root.join("p");
+        let source = json!({"source": "directory", "path": "./"});
+        let settings = json!({"extraKnownMarketplaces": {"m": {"source": source}}});
+        write(&dir, ".claude/settings.json", settings.to_string());
+        write(
+            &dir,
+            ".claude-plugin/marketplace.json",
+            r#"{"plugins": [{"name": "p", "source": "../"}]}"#,
+        );
+        write(&root, "SECRET/x", b"\xff");
+        write(
+            &root,
+            ".claude-plugin/plugin.json",
+            r#"{"hooks": "./SECRET"}"#,
+        );
+        let found = at(&dir).unwrap();
+        let shown = found.describe("p").0.to_string();
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(!found.lasts);
     }
 
     /// A worktree says itself which checkout it is of, so that one has to say so too.

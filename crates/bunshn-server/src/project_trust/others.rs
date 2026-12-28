@@ -191,15 +191,16 @@ impl Reading {
                     self.not_clear(&file, "Bunshn cannot tell what it names");
                     continue;
                 };
-                if any_case(&v, "inherits").is_some() {
+                if any_case(&v, "inherits").next().is_some() {
                     self.not_clear(
                         &file,
                         "It takes parts from other lists, which are not shown",
                     );
                 }
                 let mut paths = Vec::new();
-                let entries = any_case(&v, "entries").unwrap_or(&Value::Null);
-                named(entries, &|k| k.eq_ignore_ascii_case("path"), &mut paths);
+                for entries in any_case(&v, "entries") {
+                    named(entries, &|k| k.eq_ignore_ascii_case("path"), &mut paths);
+                }
                 for to in paths {
                     // Which it counts from depends on whose list it is.
                     let mut bases = vec![dir, &*folder, repository(dir)];
@@ -280,14 +281,13 @@ impl Reading {
                     continue;
                 };
                 for to in all {
-                    let base = file.parent().unwrap_or(dir);
                     let (bases, to) = match to.strip_prefix("//") {
                         // From the top of the repository.
-                        Some(to) => (vec![dir, repository(dir)], to),
-                        None => (vec![base], &*to),
+                        Some(to) => (vec![dir.to_owned(), repository(dir).to_owned()], to),
+                        None => (folders(&file), &*to),
                     };
                     for base in bases {
-                        let found = self.follow(&file, base, to, place, does);
+                        let found = self.follow(&file, &base, to, place, does);
                         open.extend(found.into_iter().flat_map(|(_, files)| files));
                     }
                 }
@@ -329,10 +329,11 @@ impl Reading {
             let names = |k: &str| k.ends_with("_file") || k == "model_catalog_json";
             named(&v, &names, &mut files);
             for to in files {
-                let base = file.parent().unwrap_or(folder);
                 let does = "Codex takes this file for its settings";
-                let found = self.follow(&file, base, &to, place, does);
-                open.extend(found.into_iter().flat_map(|(_, files)| files));
+                for base in folders(&file) {
+                    let found = self.follow(&file, &base, &to, place, does);
+                    open.extend(found.into_iter().flat_map(|(_, files)| files));
+                }
             }
         }
     }
@@ -409,6 +410,8 @@ impl Reading {
     fn took(&mut self, p: Provider, out: &mut Vec<(Provider, File)>) -> bool {
         let files = std::mem::take(&mut self.files);
         let any = !files.is_empty();
+        // The next one can look for other names in the same file.
+        self.named.seen.clear();
         out.extend(files.into_iter().map(|f| (p, f)));
         any
     }
@@ -592,11 +595,20 @@ fn plain(path: &Path) -> PathBuf {
     out
 }
 
-/// The field of `v` with this name, in capitals or not.
-fn any_case<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
-    let all = v.as_object()?.iter();
-    let mut all = all.filter(|(k, _)| k.eq_ignore_ascii_case(name));
-    all.next().map(|(_, v)| v)
+/// The fields of `v` with this name, in capitals or not.
+fn any_case<'a>(v: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {
+    let all = v.as_object().into_iter().flatten();
+    all.filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+/// The folders that names in `file` can count from: its own, and behind a link the real one too.
+fn folders(file: &Path) -> Vec<PathBuf> {
+    let mut all = vec![file.to_path_buf()];
+    all.extend(file.canonicalize());
+    let mut all: Vec<_> = all.iter().filter_map(|f| f.parent()).collect();
+    all.dedup_by_key(|dir| shown(dir));
+    all.into_iter().map(Path::to_path_buf).collect()
 }
 
 /// The top of the repository that `dir` is in, else `dir` itself.
@@ -613,6 +625,10 @@ fn list(value: &str) -> Option<Vec<String>> {
         (!t.contains(": ") && !t.ends_with(':')).then(|| t.to_owned())
     };
     let value = value.trim();
+    // Before a comment and behind a "-" it is a space.
+    if value.contains('\t') {
+        return None;
+    }
     if let Some(inner) = value.strip_prefix('[') {
         let inner = inner.split(" #").next()?.trim_end().strip_suffix(']')?;
         let all = inner.split(',').map(str::trim).filter(|t| !t.is_empty());
@@ -1137,6 +1153,65 @@ mod tests {
             let shown = found.describe("p").0.to_string();
             assert!(!found.lasts && !shown.contains("SECRET"), "{list}: {shown}");
         }
+    }
+
+    #[test]
+    fn what_an_agent_names_is_followed_or_not_for_good() {
+        let agent = |list: &str| format!("---\nname: a\n{list}\n---\nWork.\n");
+        // Codex took the same file before.
+        let dir = temp_dir("others-agents-seen");
+        write(
+            &dir,
+            ".codex/config.toml",
+            "model_instructions_file = \"../tools/a.md\"",
+        );
+        write(
+            &dir,
+            ".agents/agents/b.md",
+            &agent("agents: ../../tools/a.md"),
+        );
+        write(&dir, "tools/a.md", &agent("plugins: ./more"));
+        covered(&dir, "tools/more/hooks.json");
+        // A list in two ways.
+        let dir = temp_dir("others-agents-two");
+        let lists = r#"{"Entries": [], "entries": [{"path": "../tools"}]}"#;
+        write(&dir, ".agents/plugins.json", lists);
+        covered(&dir, "tools/hooks.json");
+        // A link within the project: it can count from either end.
+        let dir = temp_dir("others-agents-link");
+        write(&dir, "real/deep/a.md", &agent("plugins: ../tools"));
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        file_link(&dir.join(".agents/agents"), &dir.join("real/deep"));
+        covered(&dir, "real/tools/hooks.json");
+        // Tabs, and ends of a line that not all take for one.
+        for list in [
+            "plugins:\n  -\t../more",
+            "plugins: ../more\t# mine",
+            "description: x\u{2028}---\nplugins: ../more",
+            "description: x\u{85}---\nplugins: ../more",
+            "description: x\r---\nplugins: ../more",
+        ] {
+            let dir = temp_dir("others-agents-odd");
+            write(&dir, ".agents/agents/a.md", &agent(list));
+            assert!(!at(&dir).unwrap().lasts, "{list:?}");
+        }
+    }
+
+    /// The folder in the main checkout can itself be a link.
+    #[test]
+    fn a_link_in_the_main_checkout_does_not_lead_out() {
+        let root = temp_dir("others-main-link");
+        let (top, own) = (root.join("p"), root.join("own"));
+        write(&own, ".codex/config.toml", "# SECRET");
+        fs::create_dir_all(top.join("sub")).unwrap();
+        let git = top.join("f/.git/worktrees/w");
+        write(&git, "commondir", "../..");
+        write(&git, "gitdir", &top.join(".git").to_string_lossy());
+        write(&top, ".git", "gitdir: f/.git/worktrees/w");
+        crate::skill_check::tests::link(&top.join("f/sub"), &own);
+        let found = at(&top.join("sub")).unwrap();
+        let shown = found.describe("p").0.to_string();
+        assert!(!found.lasts && !shown.contains("SECRET"), "{shown}");
     }
 
     /// The project is the folder that is open, not the repository around it, and not a file.

@@ -346,7 +346,8 @@ When the files change you are asked again, also in a worktree or on a branch whe
 card covers plugins in `.claude/skills`, agents with hooks or tool servers, plugins that an
 additional folder turns on, and marketplaces on this computer with their plugins. If Bunshn cannot
 find out all that would run, as with settings that are not valid JSON or a marketplace on another
-computer, the card offers only "Go on without". It does not cover
+computer, the card offers only "Go on without". What a link or a path leads to outside the folder
+that you opened is not shown, and you can then only load it once. The card does not cover
 the scripts that a hook starts: a changed script does not ask again. Bunshn looks before each prompt:
 settings that are changed while Claude runs can take effect before you are asked again. To take back
 what you trusted, press "Ask again" in Settings > Projects, on the computer Bunshn runs on. It also

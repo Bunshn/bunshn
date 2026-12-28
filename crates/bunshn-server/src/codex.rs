@@ -1611,6 +1611,13 @@ impl CodexAdapter {
             }
             return;
         }
+        // Also when the turn was given up meanwhile.
+        if method == "item/completed"
+            && p["item"]["type"] == "contextCompaction"
+            && let Err(e) = lock(&self.0.store).set_config(&told_key(thread_id), None)
+        {
+            eprintln!("codex: the instructions are gone: {}", e.message);
+        }
         let mut runs = lock(&self.0.runs);
         if method == "item/completed"
             && let Some(r) = runs.get_mut(thread_id)
@@ -1624,7 +1631,6 @@ impl CodexAdapter {
         let mut delta = None;
         // A request was withdrawn and none is left, while the turn goes on.
         let mut goes_on = false;
-        let mut compacts = false;
         // The tokens that the goal's round used, and whether it used a tool.
         let mut used = (0, false);
         match method {
@@ -1636,7 +1642,6 @@ impl CodexAdapter {
                 if let Some(u) = &mut r.usage {
                     u.context_used = None;
                 }
-                compacts = true;
                 events.push(compacted(thread_id));
             }
             "item/agentMessage/delta" => {
@@ -1785,9 +1790,6 @@ impl CodexAdapter {
             _ => {}
         }
         drop(runs);
-        if compacts && let Err(e) = lock(&self.0.store).set_config(&told_key(thread_id), None) {
-            eprintln!("codex: the instructions are gone: {}", e.message);
-        }
         if used != (0, false) {
             lock(&self.0.store).goal_progress(thread_id, used.0, used.1);
         }
