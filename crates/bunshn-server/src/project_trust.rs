@@ -83,6 +83,8 @@ pub struct Found {
     /// Bunshn cannot find all that would run, so not even a yes for once would be one: it only goes
     /// on without.
     pub blocked: bool,
+    /// The same, but another harness asks, which that does not hold back.
+    without_claude: bool,
     /// The files of the other harnesses.
     others: Vec<(Provider, File)>,
     /// The harnesses that would load something.
@@ -190,6 +192,7 @@ pub fn read(places: &Places) -> Option<Found> {
         files: reading.files,
         lasts: !reading.unclear && !reading.blocked,
         blocked: reading.blocked,
+        without_claude: false,
         others,
         loads,
     })
@@ -1011,11 +1014,16 @@ impl Core {
             return false;
         }
         ctx.closed = true;
+        // It never has them (`codex.rs`), so a yes would do nothing.
+        if provider == Provider::Codex && ctx.thread.tools.is_some() {
+            return false;
+        }
         let places = self.claude.skill_places(&ctx.cwd, ctx.extra_folders());
         let found = tokio::task::spawn_blocking(move || read(&places)).await;
         let Ok(Some(found)) = found else {
             return false;
         };
+        let found = found.asked_by(provider);
         if !found.loads.contains(&provider) {
             return false;
         }
@@ -1042,9 +1050,7 @@ impl Core {
             project: Some(found.id),
             blocked: found.blocked,
         };
-        let would = card["Claude would"].as_str();
-        let would = would.or(card[others::AGENTS_WOULD].as_str());
-        let summary = would.unwrap_or_default().to_owned();
+        let summary = others::would(&card);
         self.put_question(asked, PROJECT_ASK.to_owned(), summary, &card);
         true
     }
@@ -1061,7 +1067,7 @@ impl Core {
         let folders = lock(&self.store).folders_of(project);
         let places = self.claude.skill_places(dir, folders);
         let found = tokio::task::spawn_blocking(move || read(&places)).await;
-        match found {
+        match found.map(|f| f.map(|f| f.asked_by(provider))) {
             // It cannot be started closed, and there is nothing to close.
             Ok(None) => provider == Provider::Antigravity,
             Ok(Some(f)) if provider == Provider::Antigravity && !f.loads.contains(&provider) => {

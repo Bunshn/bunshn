@@ -146,6 +146,8 @@ struct Run {
     /// The yes to the project's settings (`project_trust::Look::open`) that a Codex thread has, and
     /// which one. Stays until that is unloaded, also when Bunshn has closed it.
     open: Option<(String, String)>,
+    /// The Codex thread that was given the project's instructions, and these. Until it compacts.
+    told: Option<(String, String)>,
     turn: Option<TurnId>,
     codex_turn: Option<String>,
     interrupting: bool,
@@ -316,6 +318,11 @@ impl CodexAdapter {
     /// only nobody listens to stays for long; one that is archived ends at once.
     async fn unload(&self, proc: &Proc, thread_id: &ThreadId, id: &str) -> anyhow::Result<()> {
         self.end_wider(&proc.rpc, thread_id, None).await?;
+        self.archive(proc, id, true).await
+    }
+
+    /// End Codex's thread `id`. `back`: it can be resumed after that.
+    async fn archive(&self, proc: &Proc, id: &str, back: bool) -> anyhow::Result<()> {
         let ending = async {
             let p = json!({"threadId": id});
             let archived = proc.rpc.request("thread/archive", p.clone()).await;
@@ -324,7 +331,7 @@ impl CodexAdapter {
             }
             lock(&proc.loaded).remove(id);
             // Else it was gone already.
-            if archived.is_ok() {
+            if back && archived.is_ok() {
                 let back = proc.rpc.request("thread/unarchive", p).await;
                 back.map_err(|e| e.to_string())?;
             }
@@ -453,7 +460,7 @@ impl CodexAdapter {
     }
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
-    async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
+    async fn open_thread(&self, proc: &Arc<Proc>, ctx: &ThreadCtx) -> anyhow::Result<String> {
         let mut ctx = ctx.clone();
         // A thread with limits has only Bunshn's tool servers. Codex does not say which ones the
         // project would bring, so that they could be switched off.
@@ -478,7 +485,7 @@ impl CodexAdapter {
 
     async fn open_with(
         &self,
-        proc: &Proc,
+        proc: &Arc<Proc>,
         ctx: &ThreadCtx,
         open: Option<String>,
     ) -> anyhow::Result<String> {
@@ -528,19 +535,6 @@ impl CodexAdapter {
         }
         // Always, or in bypass Codex writes a yes of its own into the user's settings.
         p["config"]["projects"] = project_trust::codex_trust(&ctx.cwd, open.is_some());
-        if open.is_none()
-            && let Some(text) = project_trust::agents_md(
-                std::path::Path::new(&ctx.cwd),
-                &["AGENTS.override.md", "AGENTS.md"],
-            )
-        {
-            // This takes the place of the user's own.
-            let own = proc.rpc.request("config/read", json!({})).await;
-            let own = own.unwrap_or_default();
-            let own = own["config"]["developer_instructions"].as_str();
-            let own = own.map(|o| format!("{o}\n\n")).unwrap_or_default();
-            p["developerInstructions"] = json!(own + &text);
-        }
         if let Some(tools) = ctx.thread.tools.as_deref() {
             // Without the project's, which it does not know.
             let read = proc.rpc.request("config/read", json!({})).await;
@@ -584,17 +578,58 @@ impl CodexAdapter {
                 }
             }
         }
-        let res = proc
-            .rpc
-            .request("thread/start", p)
-            .await
-            .map_err(|e| anyhow::anyhow!("thread/start: {e}"))?;
-        let id = res["thread"]["id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))?
-            .to_owned();
-        self.opened(proc, ctx, &id, open);
-        Ok(id)
+        // The start goes on when the caller gives up, or nobody would know of the thread and what
+        // the project started in it.
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let (this, proc, ctx) = (self.clone(), proc.clone(), ctx.clone());
+        tokio::spawn(async move {
+            let started = proc.rpc.request("thread/start", p).await;
+            let id = started
+                .map_err(|e| anyhow::anyhow!("thread/start: {e}"))
+                .and_then(|res| {
+                    let id = res["thread"]["id"].as_str().map(str::to_owned);
+                    id.ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))
+                });
+            if let Ok(id) = &id {
+                if tell.is_closed() {
+                    if let Err(e) = this.archive(&proc, id, false).await {
+                        eprintln!("codex: {e}");
+                        if open.is_some() {
+                            proc.rpc.kill();
+                        }
+                    }
+                    return;
+                }
+                this.opened(&proc, &ctx, id, open);
+            }
+            let _ = tell.send(id);
+        });
+        told.await?
+    }
+
+    /// Give Codex the project's `AGENTS.md`, which it leaves out without a yes. As text of the
+    /// user's side, where Codex has it too: not with the authority of `developerInstructions`.
+    async fn tell_instructions(&self, ctx: &ThreadCtx, codex_thread: &str) {
+        if self.run(&ctx.thread.id, |r| r.open.is_some()) {
+            return;
+        }
+        let names = ["AGENTS.override.md", "AGENTS.md"];
+        let cwd = std::path::Path::new(&ctx.cwd);
+        let Some(text) = project_trust::agents_md(cwd, &names) else {
+            return;
+        };
+        let now = Some((codex_thread.to_owned(), text));
+        if self.run(&ctx.thread.id, |r| r.told == now) {
+            return;
+        }
+        let text = now.as_ref().map(|(_, text)| text);
+        let item = json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]});
+        let p = json!({"threadId": codex_thread, "items": [item]});
+        match self.ask("thread/inject_items", p).await {
+            Ok(_) => self.run(&ctx.thread.id, |r| r.told = now),
+            Err(e) => eprintln!("codex: the project's instructions: {e}"),
+        }
     }
 
     fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str, open: Option<String>) {
@@ -680,6 +715,7 @@ impl CodexAdapter {
             r.mode = ctx.thread.tools.is_none().then_some(mode);
             r.rank = rank;
         });
+        self.tell_instructions(&ctx, &codex_thread).await;
         let input = self.input(&ctx, &text).await;
         let mut p = json!({
             "threadId": codex_thread,
@@ -1558,6 +1594,7 @@ impl CodexAdapter {
                 if let Some(u) = &mut r.usage {
                     u.context_used = None;
                 }
+                r.told = None;
                 events.push(compacted(thread_id));
             }
             "item/agentMessage/delta" => {

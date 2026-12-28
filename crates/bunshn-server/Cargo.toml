@@ -24,6 +24,8 @@ bunshn-speak = { path = "../bunshn-speak" }
 bunshn-update = { path = "../bunshn-update" }
 # Signing in to a shared tool (oauth.rs). Already in the tree via bunshn-client.
 sha2 = "0.11.3"
+# Codex's settings (project_trust/others.rs). Already in the tree.
+toml = "1.2.3"
 # The keys of shared tools and the Git sign-ins (vault.rs): ring, already in the tree via quinn,
 # encrypts them, and the key to them is in the keychain of the system.
 keyring = "4.2.0"

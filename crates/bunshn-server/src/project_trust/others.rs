@@ -25,8 +25,12 @@ const INSTRUCTIONS_MAX: usize = 32 * 1024;
 
 const OPENCODE_FILES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 const ANTIGRAVITY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
-/// Of those the parts that are only text.
-const ANTIGRAVITY_TEXTS: [&str; 3] = ["skills", "rules", "workflows"];
+/// Of those the parts that are only text, and the one where only `.md` files are: there are
+/// workflows in JSON and Python too.
+const ANTIGRAVITY_TEXTS: [&str; 2] = ["skills", "rules"];
+const ANTIGRAVITY_WORKFLOWS: &str = "workflows";
+/// Its lists that can name folders elsewhere with something that runs.
+const ANTIGRAVITY_LISTS: [&str; 3] = ["plugins.json", "agents.json", "workflows.json"];
 
 /// The user's own folders, which always load.
 fn own_dirs() -> Vec<PathBuf> {
@@ -124,6 +128,7 @@ impl Reading {
                 let does = "Takes its settings and starts its tool servers. Its hooks need your \
                             yes in Codex too";
                 self.whole(&folder, place, ".codex", does, &[]);
+                self.codex_files(&folder, place);
             }
         }
         if self.took(Provider::Codex, &mut out) {
@@ -132,17 +137,12 @@ impl Reading {
 
         let extra = places.folders.iter().map(|f| (EXTRA, PathBuf::from(f)));
         for (place, dir) in dirs.into_iter().chain(extra) {
-            for name in ANTIGRAVITY_DIRS {
-                let folder = dir.join(name);
-                if theirs(&folder) {
-                    let does = "Runs its hooks and plugins and starts its tool servers";
-                    self.whole(&folder, place, name, does, &ANTIGRAVITY_TEXTS);
-                }
-            }
+            self.antigravity(&dir, place, "", &own);
             let folder = dir.join(".gemini");
             if theirs(&folder) {
                 let does = "Takes its settings";
                 self.whole(&folder, place, ".gemini", does, &[]);
+                self.antigravity_personal(&dir, place, &own);
             }
         }
         if self.took(Provider::Antigravity, &mut out) {
@@ -150,6 +150,152 @@ impl Reading {
         }
         self.files = claudes;
         (out, loads)
+    }
+
+    /// The folders of `dir` that Antigravity takes. `of`: what `dir` is in the project.
+    fn antigravity(&mut self, dir: &Path, place: &str, of: &str, own: &[PathBuf]) {
+        for name in ANTIGRAVITY_DIRS {
+            let folder = dir.join(name);
+            if own.contains(&real(&folder)) {
+                continue;
+            }
+            let does = "Runs its hooks, plugins and workflows and starts its tool servers";
+            self.whole(
+                &folder,
+                place,
+                &format!("{of}{name}"),
+                does,
+                &ANTIGRAVITY_TEXTS,
+            );
+            for list in ANTIGRAVITY_LISTS {
+                let file = folder.join(list);
+                // `whole` has said so if it cannot be read.
+                let Ok(bytes) = read_file(&file, READ_MAX) else {
+                    continue;
+                };
+                let Some(v) = parse(&bytes) else {
+                    self.not_clear(&file, "Bunshn cannot tell what it names");
+                    continue;
+                };
+                if !v["inherits"].is_null() {
+                    self.not_clear(
+                        &file,
+                        "It takes parts from other lists, which are not shown",
+                    );
+                }
+                let mut paths = Vec::new();
+                named(&v["entries"], &|k| k == "path", &mut paths);
+                for to in paths {
+                    // Which of the two it counts from depends on whose list it is.
+                    let root = root_of(dir);
+                    let bases = [Some(dir), (root != dir).then_some(&*root)];
+                    for base in bases.into_iter().flatten() {
+                        self.follow(&file, base, &to, place, does);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `.gemini/config.json` of `dir` can name a folder with more of it for each user.
+    fn antigravity_personal(&mut self, dir: &Path, place: &str, own: &[PathBuf]) {
+        let file = dir.join(".gemini/config.json");
+        let Ok(bytes) = read_file(&file, READ_MAX) else {
+            return;
+        };
+        let Some(v) = parse(&bytes).filter(Value::is_object) else {
+            return self.not_clear(&file, "Bunshn cannot tell what it names");
+        };
+        for (key, to) in v.as_object().into_iter().flatten() {
+            // The name can be written in two ways, as with all of Google's.
+            if key.replace('_', "").to_lowercase() != "personalcustomizationdir" {
+                continue;
+            }
+            let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" });
+            let user = user.ok().filter(|u| !u.is_empty());
+            let to = to.as_str().unwrap_or("{}");
+            let to = match &user {
+                Some(user) => to.replace("{user}", user),
+                None => to.to_owned(),
+            };
+            let Some(at) = self.in_project(&file, dir, &to, place) else {
+                continue;
+            };
+            self.antigravity(&at, place, &format!("personal folder {to}/"), own);
+        }
+    }
+
+    /// Cover the files that the settings in Codex's `folder` name, and those that these name.
+    fn codex_files(&mut self, folder: &Path, place: &str) {
+        // `whole` has said so if it cannot be read.
+        let all = rest_of(folder, folder).unwrap_or_default().into_iter();
+        let mut open: Vec<_> = all.map(|(name, _)| folder.join(name)).collect();
+        let mut seen = Vec::new();
+        while let Some(file) = open.pop() {
+            let id = real(&file);
+            let toml = file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+            if !toml || seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let text = read_file(&file, READ_MAX).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            let Ok(v) = toml::from_str::<Value>(&text) else {
+                self.not_clear(&file, "Bunshn cannot tell which files it names");
+                continue;
+            };
+            let mut files = Vec::new();
+            // `config_file` of an agent, `model_instructions_file` and others.
+            named(&v, &|k| k.ends_with("_file"), &mut files);
+            for to in files {
+                let base = file.parent().unwrap_or(folder);
+                let does = "Codex takes this file for its settings";
+                open.extend(self.follow(&file, base, &to, place, does));
+            }
+        }
+    }
+
+    /// Cover what `file` names with `to`, counted from `base`. Where it is, if it is in the project.
+    fn follow(
+        &mut self,
+        file: &Path,
+        base: &Path,
+        to: &str,
+        place: &str,
+        does: &str,
+    ) -> Option<PathBuf> {
+        let at = self.in_project(file, base, to, place)?;
+        let of = format!("named {to}");
+        if at.is_dir() {
+            self.whole(&at, place, &of, does, &[]);
+        } else {
+            self.single(&at, place, &of, vec![does.to_owned()]);
+        }
+        Some(at)
+    }
+
+    /// Where `to` leads from `base`. What is outside the project is not shown, as it can be
+    /// anything of the user's: a yes is then only for once.
+    fn in_project(&mut self, file: &Path, base: &Path, to: &str, place: &str) -> Option<PathBuf> {
+        if to.starts_with('~') || to.contains(['$', '{', '%']) || marketplaces::elsewhere(to) {
+            self.not_clear(file, &format!("Bunshn cannot tell where {} is", word(to)));
+            return None;
+        }
+        let at = base.join(to);
+        if fs::metadata(&at).is_err_and(|e| missing(&e)) {
+            // Once it is there it is asked about.
+            return Some(at);
+        }
+        // Of `.codex` too the folder that it is in.
+        if !holds(&root_of(base), &at) {
+            self.not_clear(file, &format!("{} is outside the project", word(to)));
+            let role = format!("{place}outside {to}");
+            self.covered.push((role, stamp(&at).into_bytes()));
+            return None;
+        }
+        Some(at)
     }
 
     /// Give `p` the files read since the last time. Whether there were any.
@@ -160,7 +306,8 @@ impl Reading {
         any
     }
 
-    /// Cover all that is in `dir` but for its entries `texts`.
+    /// Cover all that is in `dir` but for its entries `texts`, and with these the `.md` files of
+    /// [`ANTIGRAVITY_WORKFLOWS`].
     fn whole(&mut self, dir: &Path, place: &str, of: &str, does: &str, texts: &[&str]) {
         if fs::symlink_metadata(dir).is_err_and(|e| gone(&e)) {
             return;
@@ -179,6 +326,12 @@ impl Reading {
                 continue;
             }
             let read = match path.is_dir() {
+                true if !texts.is_empty() => {
+                    let workflows = name.eq_ignore_ascii_case(ANTIGRAVITY_WORKFLOWS);
+                    let text = |n: &str| workflows && n.to_lowercase().ends_with(".md");
+                    let all = rest_of(&path, &path);
+                    all.map(|all| all.into_iter().filter(|(n, _)| !text(n)).collect())
+                }
                 true => rest_of(&path, &path),
                 false => read_file(&path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
                     n if n > READ_MAX => Err(io::Error::other("it is too large")),
@@ -287,6 +440,11 @@ impl Reading {
             if !at.contains(['/', '\\', '.']) {
                 continue;
             }
+            // Not even looked at.
+            if marketplaces::elsewhere(at) {
+                self.not_clear(path, AWAY);
+                continue;
+            }
             let at = path.parent().unwrap_or(path).join(at);
             if coded || is_path && !at.exists() {
                 self.not_clear(path, &format!("Bunshn does not find its plugin {name}"));
@@ -299,6 +457,30 @@ impl Reading {
                 self.single(&at, place, &of, vec![does.to_owned()]);
             }
         }
+    }
+}
+
+/// The top of the repository that `dir` is in, else `dir` itself.
+fn root_of(dir: &Path) -> PathBuf {
+    let root = dir.ancestors().find(|d| d.join(".git").exists());
+    let settings = dir.file_name().is_some_and(|n| n == ".codex");
+    let itself = if settings { dir.parent() } else { None };
+    root.or(itself).unwrap_or(dir).to_path_buf()
+}
+
+/// The texts in `v` whose key is one of `which`, however deep.
+fn named(v: &Value, which: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+    match v {
+        Value::Array(all) => all.iter().for_each(|v| named(v, which, out)),
+        Value::Object(all) => {
+            for (k, v) in all {
+                match v.as_str() {
+                    Some(text) if which(k) => out.push(text.to_owned()),
+                    _ => named(v, which, out),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -322,57 +504,112 @@ fn name(p: Provider) -> &'static str {
     }
 }
 
-/// On the card instead of "Claude would" if more than Claude would load something.
-pub(super) const AGENTS_WOULD: &str = "Agents would";
+/// The names of `all`, as in "A, B and C".
+fn names(all: &[Provider]) -> String {
+    let all: Vec<_> = all.iter().map(|p| name(*p)).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => all.concat(),
+    }
+}
+
+/// What each harness would do, of the whole card.
+pub(super) fn would(card: &Value) -> String {
+    use Provider::{Antigravity, ClaudeCode, Codex, OpenCode};
+    let all = [ClaudeCode, OpenCode, Codex, Antigravity].map(|p| format!("{} would", name(p)));
+    let all: Vec<_> = all.iter().filter_map(|k| card[k].as_str()).collect();
+    all.join("\n")
+}
 
 impl Found {
-    /// `card` with what the others would load.
+    /// The same as `provider` is asked about it. What of Claude's cannot be loaded is no reason
+    /// for the others, but then a yes is only for once, and not one for Claude: it has an id of
+    /// its own.
+    pub(super) fn asked_by(mut self, provider: Provider) -> Self {
+        if self.blocked && provider != Provider::ClaudeCode {
+            self.id += " without Claude";
+            (self.blocked, self.without_claude) = (false, true);
+        }
+        self
+    }
+
+    /// `card`, which is Claude's, with what the others would load. Claude's words stay as they are.
     pub(super) fn with_others(&self, mut card: Value, texts: bool) -> Value {
-        if self.others.is_empty() && self.loads.contains(&Provider::ClaudeCode) {
-            if self.loads.contains(&Provider::OpenCode) {
-                card["OpenCode would"] = json!("Load the project's skills too");
-            }
+        let mut others = self.loads.clone();
+        others.retain(|p| *p != Provider::ClaudeCode);
+        if others.is_empty() {
             return card;
         }
-        let of = |p: Provider, f: &File, name: String| {
-            let does = f.does.iter();
-            does.map(|d| format!("{}, {name}: {d}", self::name(p)))
-                .collect::<Vec<_>>()
-        };
-        let claude = self.files.iter();
-        let claude = claude.flat_map(|f| of(Provider::ClaudeCode, f, short(&f.name)));
-        let rest = self.others.iter();
-        let rest = rest.flat_map(|(p, f)| of(*p, f, f.name.clone()));
-        let mut does: Vec<String> = claude.chain(rest).collect();
-        if does.is_empty() {
-            does.push(
-                "Nothing here runs by itself, as far as Bunshn can tell. They would load the \
-                 project's skills."
-                    .to_owned(),
+        for p in &others {
+            let files = self.others.iter().filter(|(of, _)| of == p);
+            let does = files.flat_map(|(_, f)| f.does.iter().map(|d| format!("{}: {d}", f.name)));
+            let does: Vec<_> = does.collect();
+            card[format!("{} would", name(*p))] = json!(match does.is_empty() {
+                true => "Load the project's skills".to_owned(),
+                false => does.join("\n"),
+            });
+        }
+        let claude = self.loads.contains(&Provider::ClaudeCode) && !self.without_claude;
+        let mut know = String::new();
+        if claude {
+            know += card["Good to know"].as_str().unwrap_or_default();
+            know += "\n\nThat is about Claude. ";
+        } else {
+            let all = card.as_object_mut().expect("object");
+            let would = all.remove("Claude would");
+            if let Some(would) = would.filter(|_| self.without_claude) {
+                all.insert("Claude does not load".to_owned(), would);
+                know += "Bunshn cannot find all that Claude would run here, so Claude goes on \
+                         without it, whatever you answer.\n";
+            }
+        }
+        if self.blocked {
+            know += &format!("{} ask for themselves.", names(&others));
+        } else {
+            if claude {
+                know += "It is the same for the others, but for what is said here.\n";
+            } else {
+                know += "This came with the project. The agents do it as you, without asking.\n\
+                         Bunshn looks at what is shown here, not at the other scripts and programs \
+                         that it starts, nor at plugins from the net: such a script that changes \
+                         does not ask again.\n\
+                         Bunshn looks before each prompt. Settings that are changed while an agent \
+                         runs can take effect before you are asked again.\n\
+                         Trust: loads this content in this project for good. Only on the server's \
+                         own computer, and only if all of it is shown here. Settings > Projects \
+                         takes it back.\n\
+                         Load once: loads it in this thread and its sub-threads, until the server \
+                         restarts.\n\
+                         Go on without: see below for each agent.\n";
+            }
+            let mut covers = others.clone();
+            covers.extend(claude.then_some(Provider::ClaudeCode));
+            covers.sort_by_key(|p| *p != Provider::ClaudeCode);
+            know += &format!(
+                "Your answer is for {}. Grok is not covered: Bunshn does not hold it back, only \
+                 Grok's own trust in folders does.",
+                names(&covers)
             );
-        }
-        card.as_object_mut().expect("object").remove("Claude would");
-        card[AGENTS_WOULD] = json!(does.join("\n"));
-        let mut know = "This came with the project. The agents do it as you, without asking. Your \
-                        answer is for all of them.\n\
-                        Bunshn looks at what is shown here, not at the other scripts and programs \
-                        that it starts, nor at plugins from the net: such a script that changes \
-                        does not ask again.\n\
-                        Bunshn looks before each prompt. Settings that are changed while an agent \
-                        runs can take effect before you are asked again.\n"
-            .to_owned();
-        if !self.blocked {
-            know += "Trust: loads this content in this project for good. Only on the server's own \
-                     computer, and only if all of it is shown here. Settings > Projects takes it \
-                     back.\n\
-                     Load once: loads it in this thread and its sub-threads, until the server \
-                     restarts.\n";
-        }
-        know += "Go on without: your prompt goes out all the same, without the project's \
-                 settings, tool servers, plugins, skills, commands and agents.";
-        if self.loads.contains(&Provider::Antigravity) {
-            know += "\nAntigravity cannot start without them. In a thread with Antigravity, Go on \
-                     without ends the turn, and your prompt is not sent.";
+            for p in &others {
+                know += match p {
+                    Provider::OpenCode => {
+                        "\nIf you go on without, OpenCode runs without the project's settings, \
+                         tool servers, plugins, skills, commands and agents. OpenCode still gets \
+                         the project's AGENTS.md, or CLAUDE.md where there is none."
+                    }
+                    Provider::Codex => {
+                        "\nIf you go on without, Codex runs without the project's settings, tool \
+                         servers, hooks and agents. Codex still gets the project's AGENTS.md, the \
+                         names and descriptions of the project's skills, and all of one that you \
+                         name with $."
+                    }
+                    Provider::Antigravity => {
+                        "\nAntigravity cannot start without them. If you go on without, the turn \
+                         ends, and your prompt is not sent."
+                    }
+                    Provider::ClaudeCode | Provider::Grok => "",
+                };
+            }
         }
         card["Good to know"] = json!(know);
         for (_, f) in &self.others {
@@ -403,7 +640,8 @@ pub async fn look(store: &Arc<Mutex<Store>>, ctx: &ThreadCtx) -> Look {
             folders: ctx.extra_folders(),
             own: lock(&store).own_claude.clone(),
         };
-        let Some(found) = read(&places) else {
+        let found = read(&places).map(|f| f.asked_by(ctx.thread.provider));
+        let Some(found) = found else {
             return Look {
                 open: None,
                 waits: false,
@@ -532,12 +770,12 @@ mod tests {
             let dir = temp_dir("others").join("p");
             fs::create_dir_all(&dir).unwrap();
             assert!(at(&dir).is_none());
-            write(&dir, file, "{}");
+            write(&dir, file, if by == Codex { "" } else { "{}" });
             let first = at(&dir).expect(file);
             assert_eq!(first.loads, [by], "{file}");
             assert!(first.lasts, "{file}");
             assert_eq!(first.id, at(&dir).unwrap().id);
-            write(&dir, file, "{ }");
+            write(&dir, file, if by == Codex { "# x" } else { "{ }" });
             assert_ne!(first.id, at(&dir).unwrap().id, "{file}");
         }
     }
@@ -573,13 +811,184 @@ mod tests {
         assert!(!at(&dir).unwrap().lasts);
     }
 
+    fn covered(dir: &Path, file: &str) {
+        let before = at(dir).map(|f| f.id);
+        write(dir, file, "MARK-1");
+        let one = at(dir).unwrap_or_else(|| panic!("{file}: nothing to ask"));
+        assert!(one.lasts, "{file}");
+        assert!(
+            one.describe("p").0.to_string().contains("MARK-1"),
+            "{file} is shown"
+        );
+        write(dir, file, "MARK-2");
+        let two = at(dir).unwrap();
+        assert!(before != Some(one.id.clone()) && one.id != two.id, "{file}");
+    }
+
+    #[test]
+    fn a_workflow_that_is_not_only_text_is_covered() {
+        for file in ["workflow.json", "deep/run.py", "a.md.py"] {
+            let dir = temp_dir("others-workflow");
+            write(&dir, ".agents/workflows/a.md", "text");
+            write(&dir, ".agents/workflows/deep/B.MD", "text");
+            assert!(at(&dir).is_none());
+            covered(&dir, &format!(".agents/workflows/{file}"));
+            assert_eq!(at(&dir).unwrap().loads, [Provider::Antigravity]);
+        }
+    }
+
+    #[test]
+    fn the_personal_folder_of_antigravity_is_covered() {
+        let var = if cfg!(windows) { "USERNAME" } else { "USER" };
+        let user = std::env::var(var).unwrap_or_default();
+        for (key, to) in [
+            ("personal_customization_dir", "people/{user}"),
+            ("personalCustomizationDir", "./people/{user}/"),
+        ] {
+            let root = temp_dir("others-personal");
+            let dir = root.join("p");
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            let set = |to: &str| {
+                write(&dir, ".gemini/config.json", &json!({key: to}).to_string());
+                at(&dir).unwrap()
+            };
+            if !user.is_empty() {
+                assert!(set(to).lasts);
+                for file in ["hooks.json", "workflows/run.py"] {
+                    covered(&dir, &format!("people/{user}/.agents/{file}"));
+                }
+            }
+            // Elsewhere or not to be told: for once, and what is there is not shown.
+            write(&root, "out/.agents/hooks.json", "SECRET-1");
+            for to in ["../out", "~/x", "{home}/x", "$X/y", "//192.0.2.1/x"] {
+                let found = set(to);
+                let shown = found.describe("p").0.to_string();
+                assert!(!found.lasts && !shown.contains("SECRET"), "{to}: {shown}");
+            }
+            let before = set("../out").id;
+            write(&root, "out/.agents/hooks.json", "SECRET-22");
+            assert_ne!(set("../out").id, before);
+        }
+        let dir = temp_dir("others-personal-odd");
+        write(&dir, ".gemini/config.json", "{} // more");
+        assert!(!at(&dir).unwrap().lasts);
+    }
+
+    #[test]
+    fn what_antigravitys_lists_name_is_covered() {
+        for list in ["plugins.json", "agents.json", "workflows.json"] {
+            let dir = temp_dir("others-lists");
+            let list = format!(".agents/{list}");
+            let entries = |to: &str| json!({"entries": [{"path": to}]}).to_string();
+            write(&dir, &list, &entries("tools/x"));
+            assert!(at(&dir).unwrap().lasts);
+            covered(&dir, "tools/x/hooks.json");
+            write(&dir, &list, &entries("../elsewhere"));
+            fs::create_dir_all(dir.join("../elsewhere")).unwrap();
+            assert!(!at(&dir).unwrap().lasts, "{list}");
+            let more = json!({"inherits": [{"path": "tools/more.json"}]});
+            write(&dir, &list, &more.to_string());
+            assert!(!at(&dir).unwrap().lasts, "{list}");
+        }
+    }
+
+    #[test]
+    fn the_files_that_codexs_settings_name_are_covered() {
+        let root = temp_dir("others-codex-files");
+        let dir = root.join("p");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let names = |to: &str| format!("[agents.a]\nconfig_file = \"{to}\"\n");
+        write(&dir, ".codex/config.toml", &names("../shared/a.toml"));
+        let before = at(&dir).unwrap();
+        assert!(before.lasts);
+        // That one names another.
+        let next = |n: usize| format!("# MARK-{n}\nmodel_instructions_file = \"b.md\"\n");
+        write(&dir, "shared/a.toml", &next(1));
+        let one = at(&dir).unwrap();
+        assert!(one.lasts && one.id != before.id);
+        assert!(one.describe("p").0.to_string().contains("MARK-1"));
+        covered(&dir, "shared/b.md");
+
+        write(&root, "out.toml", "SECRET-1");
+        for to in ["../../out.toml", "~/a.toml", "//192.0.2.1/a.toml"] {
+            write(&dir, ".codex/config.toml", &names(to));
+            let found = at(&dir).unwrap();
+            let shown = found.describe("p").0.to_string();
+            assert!(!found.lasts && !shown.contains("SECRET"), "{to}: {shown}");
+        }
+        write(&dir, ".codex/config.toml", "{}");
+        assert!(!at(&dir).unwrap().lasts, "not understood");
+    }
+
+    /// What the card says of each harness, with Claude's own words as they are.
+    #[test]
+    fn the_card_says_what_an_answer_does_to_each() {
+        let mcp = r#"{"mcpServers": {"x": {"command": "x"}}}"#;
+        let card = |files: &[(&str, &str)]| {
+            let dir = temp_dir("others-card");
+            for (file, text) in files {
+                write(&dir, file, text);
+            }
+            at(&dir).unwrap().describe("p").0
+        };
+        let alone = card(&[(".mcp.json", mcp)]);
+        let claude = alone["Good to know"].as_str().unwrap();
+        assert!(!claude.contains("Codex") && !claude.contains("Grok"));
+
+        let own = [
+            ("OpenCode", "opencode.json", "{}"),
+            ("Codex", ".codex/config.toml", "# x"),
+            ("Antigravity", ".agents/hooks.json", "{}"),
+        ];
+        let says = [
+            ("OpenCode", "OpenCode runs without the project's settings"),
+            ("OpenCode", "OpenCode still gets the project's AGENTS.md"),
+            ("Codex", "Codex runs without the project's settings"),
+            ("Codex", "Codex still gets the project's AGENTS.md"),
+            (
+                "Codex",
+                "names and descriptions of the project's skills, and all of one that you name with $",
+            ),
+            ("Antigravity", "Antigravity cannot start without them"),
+            ("Antigravity", "your prompt is not sent"),
+        ];
+        for (name, file, text) in own {
+            for with in [false, true] {
+                let mut files = vec![(file, text)];
+                files.extend(with.then_some((".mcp.json", mcp)));
+                let card = card(&files);
+                let know = card["Good to know"].as_str().unwrap();
+                assert!(card[format!("{name} would")].is_string(), "{card}");
+                assert!(know.contains("Grok is not covered"), "{know}");
+                for (of, says) in says {
+                    assert_eq!(know.contains(says), of == name, "{name}, {says}: {know}");
+                }
+                assert_eq!(know.starts_with(claude), with, "{know}");
+                assert_eq!(
+                    card["Claude would"],
+                    if with {
+                        alone["Claude would"].clone()
+                    } else {
+                        Value::Null
+                    }
+                );
+                for button in ["Trust:", "Load once:", "Go on without:"] {
+                    assert_eq!(know.matches(button).count(), 1, "{button} {know}");
+                }
+            }
+        }
+        let all = card(&own.map(|(_, file, text)| (file, text)));
+        let know = all["Good to know"].as_str().unwrap();
+        assert!(know.contains("OpenCode, Codex and Antigravity"), "{know}");
+    }
+
     #[test]
     fn skills_alone_ask_only_where_they_would_be_missing() {
         let dir = temp_dir("others-skills");
         write(&dir, ".agents/skills/x/SKILL.md", "x");
         let found = at(&dir).unwrap();
         assert_eq!(found.loads, [Provider::OpenCode]);
-        assert!(found.describe("p").0[AGENTS_WOULD].is_string());
+        assert!(found.describe("p").0["OpenCode would"].is_string());
         // Claude's own card stays as it is.
         let dir = temp_dir("others-claude");
         write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);

@@ -638,6 +638,12 @@ fn main() {
             },
             // Without a plan: signed out.
             "account/read" => fake.reply(&id, json!({"account": null, "requiresOpenaiAuth": true})),
+            "thread/inject_items" => {
+                let thread = p["threadId"].as_str().unwrap_or_default();
+                let cwd = fake.threads.get(thread).cloned().unwrap_or_default();
+                log(&cwd, &format!("inject {}", p["items"]));
+                fake.reply(&id, json!({}));
+            }
             "config/mcpServer/reload" => fake.reply(&id, json!({})),
             // As Codex 0.179 answers.
             "mcpServerStatus/list" => fake.reply(&id, json!({"data": [

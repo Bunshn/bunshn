@@ -22833,8 +22833,8 @@ async fn waits_for_a_yes(provider: Provider, opencode_acp: bool) {
     rig.prompt("[text]").await;
     let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
     for part in [
-        "OpenCode, ",
-        "Codex, ",
+        "OpenCode would",
+        "Codex would",
         "a.js",
         "config.toml",
         "always_allow",
@@ -22851,6 +22851,13 @@ async fn waits_for_a_yes(provider: Provider, opencode_acp: bool) {
         _ => std::fs::read_to_string(data.join("mcp").join(format!("{}.md", me.0))).unwrap(),
     };
     assert!(given.contains("MARK-AGENTS"));
+    if provider == Provider::Codex {
+        // Not with the authority of a developer's word, and once.
+        let of = |l: &&str| l.contains("MARK-AGENTS");
+        let told: Vec<_> = given.lines().filter(of).collect();
+        assert_eq!(told.len(), 1, "{given}");
+        assert!(told[0].starts_with("inject ") && told[0].contains(r#""role":"user""#));
+    }
 
     // For once, and then for good. The one that ran without is not kept for a yes.
     for (n, yes) in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways]
@@ -22902,6 +22909,107 @@ async fn opencode_over_acp_waits_for_a_yes_to_the_projects_settings() {
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_waits_for_a_yes_to_the_projects_settings() {
     waits_for_a_yes(Provider::Codex, false).await;
+}
+
+/// Stop while Codex starts a thread with the project's settings: it is ended once Codex names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "slow-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    codex_logs(&rig, "start thr_", 1).await;
+    let thread_id = me.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    assert!(!rig.codex_log().contains("process "), "still starting");
+    codex_logs(&rig, "ended thr_", 1).await;
+    // And the next prompt has a thread of its own.
+    rig.turn("[text]").await;
+    codex_logs(&rig, "start thr_", 2).await;
+    server.shutdown().await;
+}
+
+/// Claude's settings that Bunshn cannot read are never loaded. That is no reason for the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_broken_settings_do_not_stop_the_others() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", "{");
+    put(&dir, ".agents/hooks.json", "{}");
+    put(&dir, ".opencode/plugins/a.js", "// 1");
+    put(&dir, ".codex/config.toml", "# 1");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    for (n, provider) in [
+        Provider::ClaudeCode,
+        Provider::Antigravity,
+        Provider::OpenCode,
+        Provider::Codex,
+        Provider::ClaudeCode,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = std::fs::remove_file(dir.join("fake-acp.log"));
+        if n > 0 {
+            switch(&mut rig, provider).await;
+        }
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        // One yes is for all of the others, and Claude's no is not for them.
+        if n < 2 {
+            let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+            assert_eq!(card.contains(r#""cannot_load":"#), n == 0, "{card}");
+            assert_eq!(card.contains("Claude does not load"), n == 1, "{card}");
+            assert!(!card.contains("always_allow"));
+            rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+        }
+        assert_eq!(
+            completed(&rig.wait_idle_after_turn().await),
+            (true, None),
+            "{n}"
+        );
+        match provider {
+            Provider::ClaudeCode => assert!(!opened(&dir).contains(&true)),
+            Provider::Antigravity => {}
+            _ => assert_eq!(others_opened(&dir).last(), Some(&true), "{n}"),
+        }
+    }
+    server.shutdown().await;
+}
+
+/// Codex with limited tools never has the project's settings, so there is nothing to ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_with_limited_tools_does_not_ask() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("hello [text]").await;
+    put(&dir, ".codex/config.toml", "# 1");
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    for (tools, asks) in [
+        (serde_json::json!(["edit", "shell"]), false),
+        (serde_json::Value::Null, true),
+    ] {
+        let mut args = serde_json::json!({"prompt": "hi [text]", "harness": "codex"});
+        if !tools.is_null() {
+            args["tools"] = tools;
+        }
+        rig.events.clear();
+        let child = mcp.tool("spawn_thread", args).await.unwrap();
+        let id = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+        assert_eq!(settings_ask(&mut rig, &id).await.is_some(), asks);
+        assert!(!others_opened(&dir).contains(&true));
+    }
+    server.shutdown().await;
 }
 
 /// Codex keeps a thread that nobody listens to, with its tool servers and agents: a yes that is
