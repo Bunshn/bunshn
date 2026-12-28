@@ -1,7 +1,7 @@
 //! Composer completions (`Request::ListCommands`): each harness's slash commands, skills and
 //! agents, asked of the harness itself in the project folder and cached for a while. Claude
 //! `initialize`, Codex `skills/list`, a short-lived `opencode serve`, `grok inspect --json`,
-//! and Antigravity's `available_commands_update`.
+//! and Antigravity's `available_commands_update`. The same answers feed `skills.rs`.
 //! Claude's `initialize` also gives its models and agents (`ListModels`, `ListAgents`).
 
 use std::{
@@ -17,26 +17,47 @@ use bunshn_protocol::{AgentInfo, CommandInfo, CommandKind, ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::skills::{self, Origin, Skill};
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP: Duration = Duration::from_secs(300);
+/// A list this old is of a folder nobody uses, such as a removed worktree.
+const FORGET: Duration = Duration::from_secs(24 * 3600);
 
 type Key = (&'static str, String);
 type Cache = HashMap<Key, (Instant, Listing)>;
 
-/// What a harness lists in a folder: completions, and (Claude only) its models and agents.
+/// What a harness lists in a folder: completions, skills, and (Claude only) its models and agents.
 #[derive(Clone, Default)]
 pub struct Listing {
     pub commands: Vec<CommandInfo>,
     pub models: Vec<ModelInfo>,
     pub agents: Vec<AgentInfo>,
+    pub skills: Vec<Skill>,
+    /// Why there are no `skills`, if it did not give them.
+    pub failed: Option<String>,
 }
 
-impl From<Vec<CommandInfo>> for Listing {
-    fn from(commands: Vec<CommandInfo>) -> Self {
+impl Listing {
+    fn new(commands: Vec<CommandInfo>, skills: Option<Vec<Skill>>) -> Self {
         Self {
             commands,
+            failed: skills.is_none().then(|| "it gave no list of skills".into()),
+            skills: skills.unwrap_or_default(),
             ..Self::default()
         }
+    }
+}
+
+/// Why a harness did not answer, in words for an agent.
+pub fn why(e: &anyhow::Error) -> String {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+    if io.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        "not installed".into()
+    } else if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>()) {
+        "it took too long".into()
+    } else {
+        format!("{e:#}")
     }
 }
 
@@ -71,30 +92,40 @@ pub struct Commands(
 );
 
 impl Commands {
-    /// The last list, and whether it is due a refresh (older than `KEEP`). A stale entry is
-    /// marked fresh here so only one caller refreshes it.
+    /// The last list, and whether it is due a refresh (older than `KEEP`). It stays so until the
+    /// harness has answered; `gate` keeps it to one refresh at a time.
     pub fn cached(&self, p: Provider, dir: &str) -> Option<(Listing, bool)> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (at, c) = map.get_mut(&(crate::defaults::key(p), dir.to_owned()))?;
-        let stale = at.elapsed() >= KEEP;
-        if stale {
-            *at = Instant::now();
-        }
-        Some((c.clone(), stale))
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, c) = map.get(&(crate::defaults::key(p), dir.to_owned()))?;
+        Some((c.clone(), at.elapsed() >= KEEP))
     }
 
     pub fn store(&self, p: Provider, dir: &str, c: Listing) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (at, _)| at.elapsed() < FORGET);
         map.insert(
             (crate::defaults::key(p), dir.to_owned()),
             (Instant::now(), c),
         );
     }
 
+    /// It did not answer: what it listed before stays for the message box, but not the skills.
+    pub fn store_failed(&self, p: Provider, dir: &str, why: String) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (at, _)| at.elapsed() < FORGET);
+        let entry = map.entry((crate::defaults::key(p), dir.to_owned()));
+        let (at, list) = entry.or_insert_with(|| (Instant::now(), Listing::default()));
+        *at = Instant::now();
+        list.skills.clear();
+        list.failed = Some(why);
+    }
+
     /// One lock per harness and folder, held while probing, so requests that miss the cache
     /// together start one harness, not one each.
     pub fn gate(&self, p: Provider, dir: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        // Those that nobody holds or waits for.
+        map.retain(|_, gate| Arc::strong_count(gate) > 1);
         map.entry((crate::defaults::key(p), dir.to_owned()))
             .or_default()
             .clone()
@@ -115,19 +146,46 @@ pub async fn probe(
     dir: &str,
     codex: &crate::codex::CodexAdapter,
 ) -> anyhow::Result<Listing> {
-    Ok(match p {
-        Provider::ClaudeCode => claude(bin, dir).await?,
-        Provider::OpenCode => opencode(bin, dir).await?.into(),
-        Provider::Codex => codex
-            .list_skills(dir)
-            .await?
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect::<Vec<_>>()
-            .into(),
-        Provider::Grok => grok(bin, dir).await?.into(),
-        Provider::Antigravity => antigravity(bin, dir).await?.into(),
-    })
+    match p {
+        Provider::ClaudeCode => {
+            let mut list = claude(bin, dir).await?;
+            let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+            let home = set.map_or_else(|| crate::shared::home().join(".claude"), Into::into);
+            claude_paths(&mut list.skills, Path::new(dir), &home);
+            Ok(list)
+        }
+        Provider::OpenCode => opencode(bin, dir).await,
+        Provider::Codex => {
+            let list = codex.skills(dir).await?;
+            let commands = parse_codex(&list).into_iter().map(|(c, _)| c).collect();
+            Ok(Listing::new(commands, skills::codex(&list)))
+        }
+        Provider::Grok => grok(bin, dir).await,
+        Provider::Antigravity => antigravity(bin, dir).await,
+    }
+}
+
+/// Claude does not say where a skill is: the folder of that name in the project, in a folder above
+/// it, or in `home`, Claude's own folder.
+fn claude_paths(skills: &mut [Skill], dir: &Path, home: &Path) {
+    let synced = std::fs::read_dir(home.join("skills/synced"));
+    let synced: Vec<_> = synced.into_iter().flatten().flatten().collect();
+    for s in skills {
+        let name = s.name.rsplit(':').next().unwrap_or_default();
+        if name.contains(['/', '\\']) || name.starts_with('.') {
+            continue;
+        }
+        let mut folders = match s.origin {
+            Some(Origin::Project) => dir.ancestors().map(|d| d.join(".claude/skills")).collect(),
+            Some(Origin::You) => vec![home.join("skills")],
+            Some(Origin::Synced) => synced.iter().map(|d| d.path()).collect(),
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .map(|d| d.join(name).join("SKILL.md"));
+        let path = folders.find(|p| p.is_file());
+        s.path = path.map(|p| p.to_string_lossy().into_owned());
+    }
 }
 
 fn item(kind: CommandKind, sigil: &str, name: &str, description: Option<&str>) -> CommandInfo {
@@ -166,6 +224,7 @@ pub fn mentions(text: &str, sigil: char) -> Vec<(usize, usize, String)> {
 }
 
 /// Claude Code: `initialize`'s `commands` (slash commands and skills), `agents` and `models`.
+/// Without the folder's hooks and MCP servers: nobody has asked for those to run.
 pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args([
@@ -175,6 +234,9 @@ pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
     ])
     .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -229,11 +291,8 @@ fn parse_claude(init: &Value) -> Listing {
         })
         .collect();
     let commands = list("commands").into_iter().filter_map(|c| {
-        let desc = c["description"].as_str().map(|d| {
-            d.strip_suffix(c["descriptionEnding"].as_str().unwrap_or("\0"))
-                .unwrap_or(d)
-        });
-        Some(item(CommandKind::Command, "/", c["name"].as_str()?, desc))
+        let about = skills::claude_about(&c);
+        Some(item(CommandKind::Command, "/", c["name"].as_str()?, about))
     });
     let mentions = list("agents").into_iter().filter_map(|a| {
         let name = a["name"].as_str()?;
@@ -245,9 +304,9 @@ fn parse_claude(init: &Value) -> Listing {
         ))
     });
     Listing {
-        commands: commands.chain(mentions).collect(),
         models,
         agents,
+        ..Listing::new(commands.chain(mentions).collect(), skills::claude(init))
     }
 }
 
@@ -275,7 +334,7 @@ pub fn parse_codex(res: &Value) -> Vec<(CommandInfo, String)> {
 
 /// OpenCode: a short-lived `opencode serve` in the folder; `/api/command` as `/name`,
 /// `/api/skill` as `$id`, subagents from `/api/agent` as `@name` (plugins load first).
-pub async fn opencode(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
+pub async fn opencode(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let dir_h = crate::http::encode(dir);
     crate::defaults::with_opencode(bin, Path::new(dir), async |ep| {
         let get = async |path: &str| {
@@ -289,11 +348,14 @@ pub async fn opencode(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandIn
                 Err(_) => break,
             }
         }
-        Ok(parse_opencode(
+        let skills = get("/api/skill").await?;
+        let commands = parse_opencode(
             &get("/api/command").await?,
-            &get("/api/skill").await?,
+            &skills,
             &get("/api/agent").await?,
-        ))
+        );
+        let skills = skills::opencode(&skills, dir, &crate::shared::home());
+        Ok(Listing::new(commands, skills))
     })
     .await
 }
@@ -324,12 +386,12 @@ pub fn parse_opencode(commands: &Value, skills: &Value, agents: &Value) -> Vec<C
 }
 
 /// Grok Build: `grok inspect --json` skills, run as `/name`.
-pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
+pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args(["inspect", "--json"]);
     let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
     let v: Value = serde_json::from_slice(&out.stdout)?;
-    Ok(v["skills"]
+    let commands = v["skills"]
         .as_array()
         .into_iter()
         .flatten()
@@ -341,12 +403,14 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>>
                 s["description"].as_str(),
             ))
         })
-        .collect())
+        .collect();
+    let skills = skills::grok(&v, dir, &crate::shared::home());
+    Ok(Listing::new(commands, skills))
 }
 
 /// Antigravity: a short-lived `agy acp --stdio` session emits `available_commands_update` right
 /// after `session/new`, listing slash commands and discovered workspace/global skills.
-pub async fn antigravity(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
+pub async fn antigravity(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args(["acp", "--stdio"]).stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -386,7 +450,11 @@ pub async fn antigravity(bin: &OsString, dir: &str) -> anyhow::Result<Vec<Comman
             if v["method"] == "session/update"
                 && v["params"]["update"]["sessionUpdate"] == "available_commands_update"
             {
-                return Ok(parse_antigravity(&v["params"]["update"]));
+                let update = &v["params"]["update"];
+                return Ok(Listing::new(
+                    parse_antigravity(update),
+                    skills::antigravity(update),
+                ));
             }
         }
         anyhow::bail!("antigravity closed before listing commands")
@@ -420,20 +488,19 @@ mod real {
     #[ignore]
     async fn real_commands() {
         let dir = env!("CARGO_MANIFEST_DIR");
-        let show = |name: &str, r: anyhow::Result<Vec<bunshn_protocol::CommandInfo>>| match r {
+        let show = |name: &str, r: anyhow::Result<super::Listing>| match r {
             Ok(l) => println!(
                 "{name}: {} {:?}",
-                l.len(),
-                l.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                l.commands.len(),
+                l.commands
+                    .iter()
+                    .take(5)
+                    .map(|c| &c.text)
+                    .collect::<Vec<_>>()
             ),
             Err(e) => println!("{name}: {e:#}"),
         };
-        show(
-            "claude",
-            super::claude(&"claude".into(), dir)
-                .await
-                .map(|l| l.commands),
-        );
+        show("claude", super::claude(&"claude".into(), dir).await);
         show("grok", super::grok(&"grok".into(), dir).await);
         show("opencode", super::opencode(&"opencode".into(), dir).await);
         show("antigravity", super::antigravity(&"agy".into(), dir).await);
@@ -492,6 +559,85 @@ mod tests {
         assert_eq!(
             (c[1].text.as_str(), c[1].kind),
             ("@agent-explore", CommandKind::Agent)
+        );
+    }
+
+    fn age(kept: &Commands, dir: &str, by: Duration) {
+        let mut map = kept.0.lock().unwrap();
+        let (at, _) = map.get_mut(&("grok", dir.to_owned())).unwrap();
+        *at = at.checked_sub(by).unwrap();
+    }
+
+    #[test]
+    fn an_old_list_stays_old_until_a_new_one_is_there() {
+        let (kept, p) = (Commands::default(), Provider::Grok);
+        kept.store(p, "d", Listing::default());
+        assert!(!kept.cached(p, "d").unwrap().1);
+        age(&kept, "d", KEEP);
+        // Asked twice: the first may still be waiting for the harness, or was cancelled.
+        assert!(kept.cached(p, "d").unwrap().1);
+        assert!(kept.cached(p, "d").unwrap().1);
+        kept.store(p, "d", Listing::default());
+        assert!(!kept.cached(p, "d").unwrap().1);
+    }
+
+    #[test]
+    fn folders_nobody_asks_about_are_forgotten() {
+        let (kept, p) = (Commands::default(), Provider::Grok);
+        for dir in ["gone", "used"] {
+            kept.store(p, dir, Listing::default());
+        }
+        age(&kept, "gone", FORGET);
+        age(&kept, "used", KEEP);
+        kept.store(p, "new", Listing::default());
+        assert!(kept.cached(p, "gone").is_none() && kept.cached(p, "used").is_some());
+        let held = kept.gate(p, "held");
+        drop(kept.gate(p, "free"));
+        assert!(Arc::ptr_eq(&held, &kept.gate(p, "held")));
+        assert_eq!(kept.1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_not_an_empty_list_of_skills() {
+        let (kept, p) = (Commands::default(), Provider::Grok);
+        let one = item(CommandKind::Command, "/", "pdf", None);
+        kept.store(p, "d", Listing::new(vec![one], Some(Vec::new())));
+        let gone = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        kept.store_failed(p, "d", why(&gone.context("starting it")));
+        let (list, stale) = kept.cached(p, "d").unwrap();
+        assert_eq!((list.commands.len(), stale), (1, false));
+        assert_eq!(list.failed.as_deref(), Some("not installed"));
+        assert!(Listing::new(Vec::new(), None).failed.is_some());
+    }
+
+    #[test]
+    fn finds_the_folders_of_claudes_skills() {
+        let root = crate::temp::temp_dir("claude-paths");
+        let (home, tree) = (root.join("home"), root.join("tree"));
+        let made = [
+            tree.join(".claude/skills/own"),
+            home.join("skills/mine"),
+            home.join("skills/synced/a1/docs"),
+        ];
+        for d in &made {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("SKILL.md"), "x").unwrap();
+        }
+        let init = json!({"commands": [
+            {"name": "own", "source": "project"},
+            {"name": "mine", "source": "user"},
+            {"name": "anthropic-skills:docs", "source": "synced"},
+            {"name": "mine"},
+            {"name": "../skills/mine", "source": "user"},
+        ]});
+        let mut skills = parse_claude(&init).skills;
+        claude_paths(&mut skills, &tree.join("below"), &home);
+        let found: Vec<_> = skills.iter().map(|s| s.path.clone()).collect();
+        let at = |d: &std::path::PathBuf| Some(d.join("SKILL.md"));
+        let found: Vec<_> = found.into_iter().map(|p| p.map(Into::into)).collect();
+        assert_eq!(
+            found,
+            [at(&made[0]), at(&made[1]), at(&made[2]), None, None]
         );
     }
 

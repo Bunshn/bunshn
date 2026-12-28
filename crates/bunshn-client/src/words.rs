@@ -385,6 +385,21 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Listing threads",
             String::new(),
         ),
+        "find_skill" => {
+            let query = match s("query") {
+                q if q.trim().is_empty() => "all names".to_owned(),
+                q => quoted(&q),
+            };
+            let starts = "Your installed harnesses, in this folder, to ask each one";
+            fields.push(("Starts".into(), starts.into()));
+            (
+                "search",
+                "Look for a skill?",
+                "Looked for skill",
+                "Looking for skill",
+                query,
+            )
+        }
         "read_thread" => {
             let target = match (th(), number_arg(v, "message")) {
                 (Some(thread), _) => thread,
@@ -1523,6 +1538,16 @@ mod tests {
         .unwrap();
         assert_eq!(c.ask, "Message a thread?");
         assert_eq!(c.fields[0].0, "Code");
+        // The user is told what a yes starts.
+        let find = |args| bunshn_call("mcp__bunshn__find_skill", &args, &name).unwrap();
+        let c = find(serde_json::json!({"query": "unslop"}));
+        assert_eq!(
+            (c.ask, c.target.as_str()),
+            ("Look for a skill?", "\u{201c}unslop\u{201d}")
+        );
+        let starts = "Your installed harnesses, in this folder, to ask each one";
+        assert_eq!(c.fields, [("Starts".to_owned(), starts.to_owned())]);
+        assert_eq!(find(serde_json::json!({})).target, "all names");
         // Antigravity: `mcp_<server>_<tool>`.
         let c = bunshn_call("mcp_bunshn_list_threads", &serde_json::json!({}), &name).unwrap();
         assert_eq!(c.verb, "Listed threads");
