@@ -1373,10 +1373,9 @@ mod tests {
         rig.serve(cx);
         rig.draw(cx);
         let card = |rig: &Rig, cx: &mut VisualTestContext| {
-            rig.app.read_with(cx, |app, cx| {
-                let open = app.below.open.as_ref().unwrap();
-                open.tl.first_approval().unwrap().half(cx)
-            })
+            // The one on show: that of its loaded chat, before the copy that the strip has.
+            rig.app
+                .update(cx, |app, cx| app.question_mut(&ask(1)).unwrap().half(cx))
         };
         assert_eq!(card(&rig, cx), [half("small")]);
         let pick = |rig: &Rig, label: &str, cx: &mut VisualTestContext| {
