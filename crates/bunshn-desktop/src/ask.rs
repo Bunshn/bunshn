@@ -2,7 +2,7 @@
 //! and Esc answer it only once it has been in view for a moment.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
@@ -33,6 +33,57 @@ pub(crate) struct Asked {
     /// Which of its questions each request shows.
     pub pages: HashMap<ApprovalId, usize>,
     pub hold: Hold,
+    pub(crate) cards: Rc<RefCell<Cards>>,
+    /// The key that goes down now went to the open thread's own request.
+    pub on_card: bool,
+}
+
+/// Where a request stands in the chat; `true`: on the card of a sub-thread.
+type Place = (ApprovalId, bool, Bounds<Pixels>);
+
+/// Where the cards that can be answered stand in the chat.
+#[derive(Default)]
+pub(crate) struct Cards {
+    /// In the frame that is being laid out.
+    drawn: Vec<Place>,
+    /// In the last one, and the part of the window that the chat had.
+    last: Vec<Place>,
+    view: Bounds<Pixels>,
+    /// The user scrolls: what moves then moves as they want.
+    pub scrolled: bool,
+}
+
+impl Cards {
+    /// The chat is laid out, in `view`. True if there is another card under the pointer than in
+    /// the last frame, or another part of it: one that slides there brings no event of the mouse.
+    fn laid(&mut self, view: Bounds<Pixels>, pointer: Point<Pixels>) -> bool {
+        let last = std::mem::replace(&mut self.last, std::mem::take(&mut self.drawn));
+        let was_view = std::mem::replace(&mut self.view, view);
+        let scrolled = std::mem::take(&mut self.scrolled);
+        // The list may lay a card out twice: the last time counts.
+        let mut now = self.last.iter().rev();
+        let under = now.find(|(.., at)| at.contains(&pointer) && view.contains(&pointer));
+        let Some((id, _, at)) = under else {
+            return false;
+        };
+        let Some((.., was)) = last.iter().find(|(i, ..)| i == id) else {
+            return true;
+        };
+        let far = |a: Pixels, b: Pixels| (a - b).abs() > px(0.5);
+        if far(was.size.width, at.size.width) || far(was.size.height, at.size.height) {
+            return true;
+        }
+        // What covered the chat there may have gone, too.
+        !scrolled
+            && (far(was.top(), at.top())
+                || far(was.left(), at.left())
+                || !was_view.contains(&pointer))
+    }
+
+    /// The chat is not on show, or something is over it: what comes back is new.
+    pub fn hidden(&mut self) {
+        self.last.clear();
+    }
 }
 
 /// The card is in view now, or none is: what to remember, after `before`.
@@ -73,17 +124,61 @@ impl BunshnApp {
         Some((row, hash(&format!("{} {page}", id.0))))
     }
 
-    /// Goes after the chat list: notes on every frame which card is in view.
-    pub(crate) fn note_ask(&self) -> impl IntoElement + use<> {
+    /// Goes on a card of the chat, over all of it: notes where that is.
+    pub(crate) fn note_card(&self, id: &ApprovalId, kid: bool) -> impl IntoElement + use<> {
+        let (cards, id) = (self.asked.cards.clone(), id.clone());
+        canvas(
+            move |at, _, _| {
+                let drawn = &mut cards.borrow_mut().drawn;
+                drawn.retain(|(i, ..)| *i != id);
+                drawn.push((id, kid, at));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    /// The sub-thread's request whose card the pointer was on in the last frame.
+    pub(crate) fn pointed(&self, window: &Window) -> Option<ApprovalId> {
+        // Windows of a test are never hovered.
+        let here = window.is_window_hovered() || cfg!(test);
+        let pointer = window.mouse_position();
+        let here = here && self.tl_list.viewport_bounds().contains(&pointer);
+        let cards = self.asked.cards.borrow();
+        let mut kids = cards.last.iter().filter(|(_, kid, _)| here && *kid);
+        let under = kids.find(|(.., at)| at.contains(&pointer));
+        under.map(|(id, ..)| id.clone())
+    }
+
+    /// Goes after the chat list: notes on every frame which card is in view, and turns the answers
+    /// off for a moment when one has slid under the pointer.
+    pub(crate) fn note_ask(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (cards, app) = (self.asked.cards.clone(), cx.weak_entity());
+        let over = self.viewer.is_some() || self.palette.is_some();
         let (card, list, ask) = (
             self.asked.card.clone(),
             self.tl_list.clone(),
             self.ask_row(),
         );
         canvas(
-            move |_, _, _| {
+            move |_, window, cx| {
                 let key = ask.filter(|(row, _)| shows(&list, *row)).map(|(_, k)| k);
                 card.set(note(card.get(), key, Instant::now()));
+                let mut cards = cards.borrow_mut();
+                let slid = cards.laid(list.viewport_bounds(), window.mouse_position());
+                if !cards.last.is_empty() && (over || window.has_active_dialog(cx)) {
+                    cards.hidden();
+                } else if slid {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| {
+                            app.moved(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                }
             },
             |_, _, _, _| {},
         )
@@ -181,16 +276,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bunshn_protocol::{ApprovalId, Request};
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{Bounds, Entity, TestAppContext, VisualTestContext, point, px, size};
 
-    use super::{note, seen};
+    use super::{Cards, note, seen};
     use crate::timeline::ApprovalItem;
 
     /// A key typed on the card goes to the server alone, and the card keeps nothing of it.
     #[gpui_kit::test]
     fn a_key_leaves_the_card_once(cx: &mut gpui_kit::TestAppContext) {
         use crate::{drawn, timeline::Item};
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
         let id = ApprovalId("a".into());
         app.update_in(cx, |app, window, cx| {
@@ -253,7 +348,7 @@ mod tests {
         use crate::{drawn, timeline::Item, timeline::TimelineState};
         use bunshn_client::unsent::{answer, answers_in};
         use bunshn_protocol::{Event, HalfAnswer, MessageTo, Question, ThreadId};
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
         let (thread_id, approval_id) = (ThreadId("t1".into()), ApprovalId("a".into()));
         let to = MessageTo::Answer(thread_id.clone(), approval_id.clone());
@@ -362,6 +457,45 @@ mod tests {
                 let _ = c.reply.try_send(Err("test over".into()));
             }
         });
+    }
+
+    #[core::prelude::v1::test]
+    fn only_what_moves_under_the_pointer_has_slid() {
+        type Card = (&'static str, f32, f32);
+        let area = |top: f32, wide: f32, high: f32| {
+            Bounds::new(point(px(0.), px(top)), size(px(wide), px(high)))
+        };
+        let slid = |last: &[Card], now: &[Card], view: [f32; 2], wide: [f32; 2], scrolled| {
+            let place = |wide| {
+                move |&(id, top, high): &Card| (ApprovalId(id.into()), true, area(top, wide, high))
+            };
+            let mut cards = Cards {
+                last: last.iter().map(place(wide[0])).collect(),
+                drawn: now.iter().map(place(wide[1])).collect(),
+                view: area(0., 500., view[0]),
+                scrolled,
+            };
+            cards.laid(area(0., 500., view[1]), point(px(50.), px(150.)))
+        };
+        let last = [("a", 0., 90.), ("b", 100., 90.)];
+        let moved = |now: &[Card]| slid(&last, now, [500.; 2], [100.; 2], false);
+        assert!(!moved(&last));
+        // Another card moved, or went.
+        assert!(!moved(&[("a", 5., 90.), ("b", 100., 90.)]));
+        assert!(!moved(&[("b", 100., 90.)]));
+        assert!(!moved(&[("a", 0., 90.)]));
+        // This one moved, grew, or took the place of the other.
+        assert!(moved(&[("b", 80., 90.)]));
+        assert!(moved(&[("b", 100., 120.)]));
+        assert!(moved(&[("a", 100., 90.)]));
+        // It is new, it got wider, or what covered it there has gone.
+        assert!(slid(&[], &last, [500.; 2], [100.; 2], false));
+        assert!(slid(&last, &last, [500.; 2], [40., 100.], false));
+        assert!(slid(&last, &last, [120., 500.], [100.; 2], false));
+        // The user's own scrolling moves it, but brings no new one.
+        let scrolled = |last: &[Card], now: &[Card]| slid(last, now, [500.; 2], [100.; 2], true);
+        assert!(!scrolled(&last, &[("b", 80., 90.)]));
+        assert!(scrolled(&last[..1], &last));
     }
 
     #[core::prelude::v1::test]

@@ -416,6 +416,11 @@ pub(crate) fn size_label(n: u64) -> String {
     }
 }
 
+/// The server's word for a file or folder that is not there, and for no other failure.
+fn not_there(error: &str) -> bool {
+    error.contains("no such path") || error.contains("workspace is missing")
+}
+
 impl BunshnApp {
     /// The other folders of the open thread's project, as the server begins the paths in them.
     pub(crate) fn thread_folders(&self) -> Vec<String> {
@@ -677,7 +682,7 @@ impl BunshnApp {
         self.request_in_files(req, window, cx, move |app, reply, window, cx| {
             match reply {
                 Some(Ok(Response::File(f))) => app.file_read(&key, f, window, cx),
-                Some(Err(_)) if app.look_above(&key, window, cx) => {}
+                Some(Err(e)) if not_there(&e) && app.look_above(&key, window, cx) => {}
                 Some(Err(e)) => {
                     let kept = app.edit_unread(&key, &e);
                     // Text from the last run, with no editor yet.
@@ -727,9 +732,16 @@ impl BunshnApp {
         };
         self.request_in_files(req, window, cx, move |app, reply, window, cx| {
             let Some(Ok(Response::File(_))) = reply else {
-                if let Some(v) = app.viewing(&at.0, &at.1).filter(|_| reply.is_some()) {
-                    v.error = Some("No longer there".into());
-                    app.files.gone.insert(at);
+                let error = match reply {
+                    Some(Err(e)) if !not_there(&e) => Some(e),
+                    Some(_) => {
+                        app.files.gone.insert(at.clone());
+                        Some("No longer there".to_owned())
+                    }
+                    None => None,
+                };
+                if let Some(v) = app.viewing(&at.0, &at.1).filter(|_| error.is_some()) {
+                    v.error = error;
                 }
                 return cx.notify();
             };
@@ -756,6 +768,14 @@ impl BunshnApp {
         true
     }
 
+    /// The path of a file that a sub-thread showed, from its folder.
+    pub(crate) fn document_path(&self, kid: &ThreadId, path: &str) -> String {
+        let its = self.threads.iter().find(|t| t.id == *kid);
+        let root = its.map(|t| self.thread_dir(t)).unwrap_or_default();
+        let path = shorten(path, &root).replace('\\', "/");
+        path.trim_start_matches("./").to_owned()
+    }
+
     /// Open what a sub-thread showed, beside the chat.
     pub(crate) fn open_document(
         &mut self,
@@ -769,8 +789,9 @@ impl BunshnApp {
         };
         let its = self.threads.iter().find(|t| t.id == *kid);
         let root = its.map(|t| self.thread_dir(t));
-        let path = shorten(&path, root.as_deref().unwrap_or_default()).replace('\\', "/");
-        let path = path.trim_start_matches("./").to_owned();
+        let path = self.document_path(kid, &path);
+        // It may be there again: it is looked for now.
+        self.files.gone.remove(&(kid.clone(), path.clone()));
         let line = line.unwrap_or(1).saturating_sub(1);
         // It works in the same folder.
         if root.is_none_or(|root| root == self.thread_root()) {
@@ -2020,7 +2041,7 @@ mod tests {
                             truncated: false,
                             version: None,
                         })),
-                        false => Err("no such file".into()),
+                        false => Err(format!("no such path: {path}")),
                     };
                     read.push(path);
                     let _ = cmd.reply.try_send(answer);
@@ -2036,6 +2057,20 @@ mod tests {
                 let error = v.error.as_deref();
                 assert_eq!(error, lost.then_some("No longer there"));
                 assert_eq!(!app.files.gone.is_empty(), lost);
+                let at = (
+                    kid.clone(),
+                    app.document_path(&kid, "/work/t2/docs/plan.md"),
+                );
+                assert_eq!(app.files.gone.contains(&at), lost, "as its card asks");
+            });
+            // Another click looks for it again.
+            app.update_in(cx, |app, window, cx| {
+                let place = ShownPlace::File {
+                    path: "docs/plan.md".into(),
+                    line: None,
+                };
+                app.open_document(&kid, place, window, cx);
+                assert!(app.files.gone.is_empty());
             });
         }
     }

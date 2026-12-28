@@ -826,7 +826,7 @@ impl BunshnApp {
                 let (id, label, multi) = (a.id.clone(), o.label.clone(), q.multi_select);
                 let pick = cx.listener(move |app, _: &bool, window, cx| {
                     // The mouse cannot reach it there.
-                    if !app.covered(window, cx) {
+                    if !app.covered(window, cx) && app.may_answer(&id) {
                         app.toggle_pick(&id, qi, &label, multi, cx)
                     }
                 });
@@ -834,18 +834,21 @@ impl BunshnApp {
                 let control = if multi {
                     Checkbox::new(key)
                         .checked(on)
+                        .disabled(!live)
                         .label(o.label.clone())
                         .on_click(pick)
                         .into_any_element()
                 } else {
                     Radio::new(key)
                         .checked(on)
+                        .disabled(!live)
                         .label(o.label.clone())
                         .on_click(pick)
                         .into_any_element()
                 };
                 body = body.child(
                     div()
+                        .debug_selector(move || format!("pick-{qi}-{oi}"))
                         .flex()
                         .flex_col()
                         .text_size(px(theme::text::MD))
@@ -929,9 +932,10 @@ impl BunshnApp {
         }
     }
 
-    fn question_back(&mut self, id: &ApprovalId, cx: &mut Context<Self>) {
+    pub(crate) fn question_back(&mut self, id: &ApprovalId, cx: &mut Context<Self>) {
         if let Some(page) = self.page_of(id, cx).filter(|p| p.back) {
             self.asked.pages.insert(id.clone(), page.at - 1);
+            self.moved(cx);
             cx.notify();
         }
     }

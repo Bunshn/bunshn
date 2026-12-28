@@ -322,6 +322,7 @@ impl BunshnApp {
             .is_some_and(|t| t.status == ThreadStatus::Working);
         self.sync_timeline(working);
         self.tl_list.pause_following_tail();
+        self.asked.hold.held.set(false);
         let is_it = |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) if a.key == key);
         let Some(row) = self.tl_rows.iter().position(|r| is_it(&r.row)) else {
             return;

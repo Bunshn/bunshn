@@ -2,13 +2,14 @@
 //! user. What the card says and where it stands is shared with the phone
 //! (`bunshn_client::reports`); how it works on is a row (`workers.rs`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
 use bunshn_client::asks::asked_at;
 use bunshn_client::reports::{self, Outcome, Stands, age, outcome, stands};
-use bunshn_client::words::{NOT_CONFIRMED, one_line, shown_place};
+use bunshn_client::words::{NOT_CONFIRMED, one_line, shown_place, visible};
 use bunshn_client::workers::{Kind, State, Worker, beside};
 use bunshn_protocol::{
     ApprovalId, ChildReport, Document, PASSED_ON, PassedOn, Role, ShownPlace, Thread, ThreadId,
@@ -25,7 +26,7 @@ use crate::BunshnApp;
 use crate::cards::glyph;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette, text};
-use crate::timeline::{ApprovalItem, Edge, Item, Row, TimelineState, clock_time, hash, now_ms};
+use crate::timeline::{ApprovalItem, At, Edge, Item, Row, TimelineState, clock_time, hash, now_ms};
 use crate::workers::state_mark;
 
 /// A report as its card shows it. The whole reply is read from the message when the card opens.
@@ -69,8 +70,9 @@ impl Report {
 
 /// What the main agent passed on to a sub-thread as the user's answer: a line in the main chat.
 pub(crate) struct Passed {
-    /// "Passed on to “Checkout design”: Yes".
-    line: String,
+    title: String,
+    /// What it passed on.
+    said: String,
     /// The questions that it answered.
     to: String,
 }
@@ -80,8 +82,9 @@ impl Passed {
         let p = PassedOn::parse(role, message_id, text)?;
         let said = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
         Some(Box::new(Self {
-            line: format!("Passed on to \u{201c}{}\u{201d}: {said}", p.title),
-            to: p.questions.join(" \u{b7} "),
+            title: visible(&one_line(p.title)),
+            said: visible(&said),
+            to: visible(&p.questions.join(" \u{b7} ")),
         }))
     }
 
@@ -95,8 +98,31 @@ impl Passed {
             .gap(px(8.))
             .text_size(px(text::SM))
             .text_color(pal.muted_fg)
-            .tooltip(crate::panel::tip(format!("{}\n\n{}", self.to, self.line)))
-            .child(div().min_w_0().truncate().child(self.line.clone()))
+            .tooltip(crate::panel::tip(format!(
+                "{}\n\n{}\n\n{}",
+                self.title, self.to, self.said
+            )))
+            .child(div().flex_none().child("Passed on to"))
+            // Apart from the answer, which a title could imitate.
+            .child(
+                div()
+                    .debug_selector(move || format!("passed-title-{key}"))
+                    .flex_none()
+                    .max_w(px(200.))
+                    .truncate()
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .bg(pal.accent)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("passed-said-{key}"))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(pal.foreground)
+                    .child(self.said.clone()),
+            )
             .child(
                 div()
                     .flex_1()
@@ -175,11 +201,8 @@ fn shown_last(tl: &TimelineState, root: &str) -> Option<ShownPlace> {
 pub(crate) struct Hold {
     /// The requests whose cards are in the chat.
     shown: Vec<ApprovalId>,
-    /// How many rows are above the first of them, and the last of those.
-    above: (usize, Option<Row>),
-    over: bool,
     /// The chat would follow its end, if the pointer were not there.
-    pub held: bool,
+    pub held: Cell<bool>,
 }
 
 /// What stands at the top of a card, whichever kind it is.
@@ -217,9 +240,21 @@ impl BunshnApp {
     /// The user has seen what is new in this report, if it is the latest one of its thread.
     pub(crate) fn report_read(&mut self, id: &ThreadId, key: u64) {
         let last = self.tl_laid.reported.get(&hash(&id.0));
-        if last.is_none_or(|(k, _)| *k == key) {
+        if last.is_none_or(|(k, _)| *k == key) && !self.report_waits(id) {
             self.tell_read(id);
         }
+    }
+
+    /// A newer report of this thread waits in the queue: that is the one nobody has read.
+    fn report_waits(&self, id: &ThreadId) -> bool {
+        let mut all = self.queued.values().flatten();
+        all.any(|p| ChildReport::parse(&p.text).is_some_and(|r| r.id == id.0))
+    }
+
+    /// No newer report of its thread is in the open chat.
+    pub(crate) fn is_latest(&self, r: &Report, at: At) -> bool {
+        let last = self.tl_laid.reported.get(&r.kid);
+        last.is_some_and(|(key, _)| *key == at.key)
     }
 
     /// Open or fold a report where it is: what is above it stays in its place.
@@ -235,9 +270,8 @@ impl BunshnApp {
             true => (self.kid_in_panel())
                 .and_then(|t| self.kids.tl.get(&t.id))
                 .and_then(|tl| tl.items.iter().position(|i| i.key() == key)),
-            false => {
-                (self.tl_rows.iter()).position(|r| matches!(r.row, Row::User(a, _) if a.key == key))
-            }
+            false => (self.tl_rows.iter())
+                .position(|r| matches!(r.row, Row::User(a, _) | Row::Item(a) if a.key == key)),
         };
         let list = match panel {
             true => &self.kids.list,
@@ -314,7 +348,7 @@ impl BunshnApp {
                                     .truncate()
                                     .text_size(px(text::MD))
                                     .when(top.new, |d| d.font_weight(FontWeight::BOLD))
-                                    .child(top.title),
+                                    .child(visible(&top.title)),
                             )
                             .children(open)
                             .child(
@@ -368,8 +402,12 @@ impl BunshnApp {
             }
             _ => return div().into_any_element(),
         };
-        let gone = matches!(place, ShownPlace::File { path, .. }
-            if self.files.gone.contains(&(kid.clone(), path.clone())));
+        let path = match place {
+            ShownPlace::File { path, .. } => Some(self.document_path(kid, path)),
+            _ => None,
+        };
+        let gone = (path.as_ref())
+            .is_some_and(|path| self.files.gone.contains(&(kid.clone(), path.clone())));
         let small = |text: String| {
             div()
                 .truncate()
@@ -394,20 +432,21 @@ impl BunshnApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(text::MD)).child(name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(text::MD))
+                            .child(visible(&name)),
+                    )
                     .child(small(if gone { "No longer there".into() } else { at })),
             )
-            .when(!gone, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(pal.accent.opacity(0.5)))
-                    .child(glyph("chevron-right", theme::glyph::MD, pal.muted_fg))
-            })
-            // Also where it is gone: a click there is not one on the card.
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.accent.opacity(0.5)))
+            .child(glyph("chevron-right", theme::glyph::MD, pal.muted_fg))
+            .when_some(path, |d, path| d.tooltip(crate::panel::tip(visible(&path))))
+            // Also where it was gone: it may be there again.
             .on_click(cx.listener(move |app, _, window, cx| {
                 cx.stop_propagation();
-                if gone {
-                    return;
-                }
                 if latest {
                     app.tell_read(&go);
                 }
@@ -437,6 +476,7 @@ impl BunshnApp {
             return div().into_any_element();
         };
         let (pal, key) = (palette(cx), *key);
+        let latest = latest && !self.report_waits(&r.id);
         let kid = self.kid_of(&r.id);
         let work = self.work_of(&r.id);
         let open = r.folds && self.tl.group_open.get(&key) == Some(&true);
@@ -507,12 +547,10 @@ impl BunshnApp {
                 .border_color(pal.border)
                 .px_3()
                 .py(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
                 .child(text)
-                .children(told(&r.answers, &pal))
         });
+        // Not in the reply, which could imitate it.
+        let told = body.as_ref().and_then(|_| told(&r.answers, &pal));
         let worked = work.filter(|_| latest).map(|w| w.worked(now_ms()));
         let worked = worked.filter(|w| !w.is_empty());
         let foot =
@@ -557,6 +595,7 @@ impl BunshnApp {
         card(pal.border, &pal)
             .child(head)
             .children(body)
+            .children(told)
             .children(foot)
             .into_any_element()
     }
@@ -633,34 +672,35 @@ impl BunshnApp {
             // Its buttons are its own: a press on one card must not end as a click on another.
             .id(SharedString::from(format!("asking-{}", a.id.0)))
             .debug_selector(|| "asking".into())
-            .on_hover(cx.listener(|app, on: &bool, _, cx| app.over_asking(*on, cx)))
+            // As the pointer leaves, the chat follows its end again.
+            .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+            .relative()
             .child(head)
             .child(div().h(px(1.)).bg(pal.border))
             .children(asks)
             .children(named)
             .children(self.kid_below(t, row, cx))
+            .child(self.note_card(&a.id, true))
             .into_any_element()
     }
 
-    /// The pointer came to a card that asks, or left it.
-    fn over_asking(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.asked.hold.over = on;
-        if !on && std::mem::take(&mut self.asked.hold.held) {
-            self.tl_list.set_follow_mode(FollowMode::Tail);
-            cx.notify();
-        }
-    }
-
-    /// Before the chat is laid out: under the pointer it does not follow its end.
-    pub(crate) fn hold_still(&mut self) {
-        if self.asked.hold.over && self.tl_list.is_following_tail() {
+    /// Before the chat is laid out: while the pointer is on a card that asks, it does not follow
+    /// its end.
+    pub(crate) fn hold_still(&mut self, window: &Window) {
+        let over = self.pointed(window).is_some_and(|id| {
+            let mut asks = self.threads.iter().filter_map(|t| self.kid_questions(t));
+            asks.any(|a| a.id == id)
+        });
+        if over && self.tl_list.is_following_tail() {
             self.tl_list.pause_following_tail();
-            self.asked.hold.held = true;
+            self.asked.hold.held.set(true);
+        } else if !over && self.asked.hold.held.take() {
+            self.tl_list.set_follow_mode(FollowMode::Tail);
         }
     }
 
-    /// After the chat is laid out: a card that has just come up under the pointer is not to be
-    /// answered by a click that was meant for what was there.
+    /// A card that has just come up is not to be answered by a click that was meant for what was
+    /// there; for one that moves see `note_ask`.
     pub(crate) fn asks_came(&mut self, cx: &mut Context<Self>) {
         let asking = self.tl_rows.iter().filter_map(|r| match r.row {
             Row::Asking(key) => Some(key),
@@ -668,26 +708,17 @@ impl BunshnApp {
         });
         let asking: Vec<u64> = asking.collect();
         if asking.is_empty() {
-            self.asked.hold.shown.clear();
-            if self.asked.hold.over {
-                self.over_asking(false, cx);
-            }
-            return;
+            return self.asked.hold.shown.clear();
         }
         let its = self.threads.iter();
         let its = its.filter(|t| asking.contains(&hash(&t.id.0)));
         let now: Vec<ApprovalId> = its
             .filter_map(|t| self.kid_questions(t).map(|a| a.id.clone()))
             .collect();
-        let above = (self.tl_rows.iter()).position(|r| matches!(r.row, Row::Asking(_)));
-        let above = above.unwrap_or_default();
-        let above = (above, self.tl_rows[..above].last().map(|r| r.row));
         let hold = &mut self.asked.hold;
         let new = now.iter().any(|id| !hold.shown.contains(id));
-        // A turn that ends folds its steps, and the card moves up.
-        let slid = std::mem::replace(&mut hold.above, above) != above && hold.over;
         hold.shown = now;
-        if new || slid {
+        if new {
             self.moved(cx);
         }
     }
@@ -730,19 +761,24 @@ fn told(answers: &[(String, Option<String>)], pal: &Palette) -> Option<Div> {
                     .child(
                         div()
                             .when(!passed, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(answer.to_owned()),
+                            .child(visible(answer)),
                     )
                     .children(note)
             }
             None => div().text_color(pal.muted_fg).child("Not answered"),
         };
-        div().child(div().child(question.clone())).child(said)
+        div().child(div().child(visible(question))).child(said)
     });
     Some(
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
+            .px_3()
+            .py(px(10.))
+            .border_t_1()
+            .border_color(pal.border)
+            .bg(pal.accent.opacity(0.3))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(
                 match answers.iter().flat_map(|(_, a)| a).any(|a| given(a).1) {
                     true => "Answers",
@@ -1082,10 +1118,8 @@ mod tests {
         };
         let (mid, text) = (passed.message_id(), passed.to_string());
         let line = Passed::read(Role::System, Some(&mid), &text).unwrap();
-        assert_eq!(
-            line.line,
-            "Passed on to \u{201c}Work 100\u{201d}: Yes to guests, no to the old page"
-        );
+        assert_eq!(line.title, "Work 100");
+        assert_eq!(line.said, "Yes to guests, no to the old page");
         assert_eq!(line.to, "Guests? \u{b7} Old page?");
         // Only the server's own message is one.
         assert!(Passed::read(Role::System, None, &text).is_none());
@@ -1399,7 +1433,9 @@ mod tests {
         let id = asks(&app, 100, 70_000, vec![question("Guests?")], cx);
         std::thread::sleep(QUIET + Duration::from_millis(20));
         let before = bounds("asking".into(), cx).expect("the card is in view");
-        cx.simulate_mouse_move(before.center(), None, Modifiers::none());
+        // Where it is after it went up, too.
+        let pointer = before.origin + point(px(60.), px(30.));
+        cx.simulate_mouse_move(pointer, None, Modifiers::none());
         draw(cx);
         assert!(app.read_with(cx, |app, _| app.may_answer(&id)));
         app.update(cx, |app, cx| {
@@ -1411,6 +1447,295 @@ mod tests {
         let slid = bounds("asking".into(), cx).is_none_or(|b| b.top() != before.top());
         assert!(slid, "the case is still there");
         assert!(!app.read_with(cx, |app, _| app.may_answer(&id)));
+    }
+
+    fn wait(cx: &mut VisualTestContext) {
+        std::thread::sleep(QUIET + Duration::from_millis(20));
+        draw(cx);
+    }
+
+    /// The pointer rests in the chat: every card that comes to stand there waits first, whichever
+    /// card moved and why.
+    #[gpui_kit::test]
+    fn a_card_that_comes_under_a_resting_pointer_waits(cx: &mut TestAppContext) {
+        let messages = vec![(Role::Assistant, "They are at work.".into())];
+        let subs = (100..103).map(|n| sub(n, ThreadStatus::Idle)).collect();
+        let (app, _asked, cx) = main_thread(subs, messages, cx);
+        let first = asks(&app, 100, 70_000, vec![question("Guests?")], cx);
+        let card = bounds("asking".into(), cx).expect("the card is in view");
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        wait(cx);
+        let live = |id: &ApprovalId, cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, _| app.may_answer(id))
+        };
+        assert!(live(&first, cx));
+        // It is answered elsewhere, and the open thread's own request stands there next.
+        let own = ApprovalId("own".into());
+        app.update(cx, |app, cx| {
+            app.kids.tl.clear();
+            for t in &mut app.threads {
+                t.status = ThreadStatus::Idle;
+            }
+            let ask = ApprovalItem::new(
+                own.clone(),
+                None,
+                "Bash".into(),
+                "ls\n".repeat(40),
+                "{}".into(),
+            );
+            app.tl.items.push(Item::Approval(ask));
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.asked.hold.shown.is_empty()));
+        assert!(!live(&own, cx), "Allow once can be under the pointer now");
+        wait(cx);
+        assert!(live(&own, cx), "it does not wait for ever");
+    }
+
+    /// The first card stays where it is, and the second goes up under the pointer.
+    #[gpui_kit::test]
+    fn the_second_card_is_watched_too(cx: &mut TestAppContext) {
+        let messages = vec![(Role::Assistant, "They are at work.".into())];
+        let subs = vec![sub(100, ThreadStatus::Idle), sub(101, ThreadStatus::Idle)];
+        let (app, _asked, cx) = main_thread(subs, messages, cx);
+        asks(&app, 100, 70_000, vec![question("Guests?")], cx);
+        let between = Item::message(Role::Assistant, "A word.\n\n".repeat(4), 80_000);
+        app.update(cx, |app, _| app.tl.items.push(between));
+        let second = asks(&app, 101, 90_000, vec![question("Tax?")], cx);
+        // The last one drawn has the name.
+        let card = bounds("asking".into(), cx).expect("the card is in view");
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        wait(cx);
+        assert!(app.read_with(cx, |app, _| app.may_answer(&second)));
+        app.update(cx, |app, cx| {
+            app.tl_list.pause_following_tail();
+            app.tl.items.pop();
+            let shorter = Item::message(Role::Assistant, "A word.".into(), 80_000);
+            app.tl.items.push(shorter);
+            cx.notify();
+        });
+        draw(cx);
+        let now = bounds("asking".into(), cx).expect("still in view");
+        assert_ne!(now.top(), card.top(), "the case is still there");
+        assert!(!app.read_with(cx, |app, _| app.may_answer(&second)));
+    }
+
+    /// The card goes from under the pointer, which brings no event of the mouse.
+    #[gpui_kit::test]
+    fn the_chat_follows_its_end_again_once_the_card_is_gone(cx: &mut TestAppContext) {
+        let messages = vec![(Role::Assistant, "All is well. ".repeat(400))];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        asks(&app, 100, 130_000, vec![question("Guests?")], cx);
+        let card = bounds("asking".into(), cx).expect("the card is in view");
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        draw(cx);
+        assert!(app.read_with(cx, |app, _| app.asked.hold.held.get()));
+        app.update(cx, |app, cx| {
+            app.kids.tl.clear();
+            app.threads[1].status = ThreadStatus::Idle;
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert!(!app.asked.hold.held.get() && app.tl_list.is_following_tail());
+        });
+    }
+
+    /// What is over the card goes, as by a double click: the second press is not for the card.
+    #[gpui_kit::test]
+    fn a_card_that_was_covered_waits(cx: &mut TestAppContext) {
+        let messages = vec![(Role::Assistant, "They are at work.".into())];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        let id = asks(&app, 100, 70_000, vec![question("Guests?")], cx);
+        let card = bounds("asking".into(), cx).expect("the card is in view");
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        let live = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.may_answer(&id));
+        let show = |view: crate::View, cx: &mut VisualTestContext| {
+            app.update(cx, |app, cx| {
+                app.view = view;
+                cx.notify();
+            });
+            draw(cx);
+        };
+        wait(cx);
+        assert!(live(cx));
+        show(crate::View::Overview, cx);
+        show(crate::View::Chat, cx);
+        assert!(!live(cx));
+        wait(cx);
+        app.update_in(cx, |app, window, cx| {
+            app.open_beside(window, cx, |window, cx| {
+                window.open_alert_dialog(cx, |alert, _, _| alert.title("Start?").confirm())
+            });
+        });
+        draw(cx);
+        assert!(live(cx), "nothing pauses while it is covered");
+        cx.update(|window, cx| window.close_dialog(cx));
+        draw(cx);
+        draw(cx);
+        assert!(!live(cx));
+    }
+
+    /// The second press of a double click on "Next" lands on what comes up there.
+    #[gpui_kit::test]
+    fn a_question_that_has_just_come_up_takes_no_pick(cx: &mut TestAppContext) {
+        let messages = vec![(Role::Assistant, "They are at work.".into())];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        let two = vec![question("Guests?"), question("Old page?")];
+        let id = asks(&app, 100, 70_000, two, cx);
+        let press = |q: usize, cx: &mut VisualTestContext| {
+            let at = bounds(format!("pick-{q}-0"), cx).expect("an option");
+            cx.simulate_click(at.origin + point(px(8.), px(8.)), Modifiers::none());
+            draw(cx);
+        };
+        let picked = |q: usize, cx: &mut VisualTestContext| {
+            app.update(cx, |app, _| {
+                let a = app.question_mut(&id).unwrap();
+                !a.picks[q].is_empty()
+            })
+        };
+        press(0, cx);
+        assert!(!picked(0, cx), "the card has just come up");
+        wait(cx);
+        press(0, cx);
+        assert!(picked(0, cx));
+        app.update(cx, |app, cx| app.question_on(id.clone(), cx));
+        draw(cx);
+        press(1, cx);
+        assert!(!picked(1, cx));
+        wait(cx);
+        press(1, cx);
+        assert!(picked(1, cx));
+        app.update(cx, |app, cx| app.question_back(&id, cx));
+        assert!(!app.read_with(cx, |app, _| app.may_answer(&id)));
+    }
+
+    /// "Send now" puts a report into the turn that runs.
+    #[gpui_kit::test]
+    fn a_report_that_was_sent_into_a_turn_is_a_card(cx: &mut TestAppContext) {
+        let messages = vec![
+            (Role::User, "Go on".into()),
+            (Role::Assistant, "One moment.".into()),
+            (Role::User, said(100, "Ready.", None)),
+        ];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        app.update(cx, |app, cx| {
+            app.turns.pop();
+            if let Some(Item::Msg { steered, .. }) = app.tl.items.last_mut() {
+                *steered = true;
+            }
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let key = message_key(&app, 2, cx);
+        app.read_with(cx, |app, _| {
+            let its = |r: &TlRow| matches!(r.row, Row::Item(a) if a.key == key);
+            assert!(app.tl_rows.iter().any(its), "the case is still there");
+        });
+        click(format!("report-{key}"), cx);
+        assert!(bounds(format!("report-foot-{key}"), cx).is_some());
+    }
+
+    /// While a newer report waits in the queue, the one in the chat is not what is unread.
+    #[gpui_kit::test]
+    fn a_report_that_waits_stays_unread(cx: &mut TestAppContext) {
+        let mut kid = sub(100, ThreadStatus::Idle);
+        kid.unread_at = Some(1);
+        let messages = vec![(Role::User, said(100, "The first.", None))];
+        let (app, asked, cx) = main_thread(vec![kid], messages, cx);
+        let main = ThreadId("t1".into());
+        app.update(cx, |app, cx| {
+            let waits = bunshn_protocol::QueuedPrompt {
+                thread_id: main.clone(),
+                id: 1,
+                text: said(100, "The second.", None),
+                user: false,
+            };
+            app.queued.insert(main.clone(), vec![waits]);
+            cx.notify();
+        });
+        draw(cx);
+        sent(&asked);
+        let key = message_key(&app, 0, cx);
+        click(format!("report-{key}"), cx);
+        assert_eq!(read_marks(&asked), []);
+        // It was taken out of the queue.
+        app.update(cx, |app, cx| {
+            app.queued.clear();
+            cx.notify();
+        });
+        draw(cx);
+        click(format!("report-{key}"), cx);
+        assert_eq!(read_marks(&asked), [ThreadId(uuid(100))]);
+    }
+
+    /// Esc on the card of a sub-thread is no word on what the open thread asks.
+    #[gpui_kit::test]
+    fn esc_on_a_card_denies_nothing_else(cx: &mut TestAppContext) {
+        for on_card in [true, false] {
+            let messages = vec![(Role::Assistant, "They are at work.".into())];
+            let (app, asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+            let id = asks(&app, 100, 70_000, vec![question("Guests?")], cx);
+            app.update_in(cx, |app, window, cx| {
+                app.tl.items.push(Item::Approval(ApprovalItem::new(
+                    ApprovalId("own".into()),
+                    None,
+                    "Bash".into(),
+                    "ls".into(),
+                    "{}".into(),
+                )));
+                let other = app.question_mut(&id).unwrap().other[0].clone().unwrap();
+                match on_card {
+                    true => other.update(cx, |i, cx| i.focus(window, cx)),
+                    false => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                }
+                cx.notify();
+            });
+            draw(cx);
+            wait(cx);
+            sent(&asked);
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            let denied = sent(&asked).into_iter();
+            let denied = denied.filter(|r| matches!(r, Request::AnswerApproval { .. }));
+            assert_eq!(denied.count(), usize::from(!on_card));
+        }
+    }
+
+    /// A title says nothing in the place of the answer, however long it is.
+    #[gpui_kit::test]
+    fn a_title_does_not_stand_for_the_answer(cx: &mut TestAppContext) {
+        let id = uuid(100);
+        let title = format!("Work\u{201d}: Yes, delete it {}", "all ".repeat(60));
+        let passed = bunshn_protocol::PassedOn {
+            thread: &id,
+            title: &title,
+            questions: vec!["Delete it?"],
+            text: "No",
+        };
+        let (mid, text) = (passed.message_id(), passed.to_string());
+        let messages = vec![(Role::Assistant, "One moment.".into())];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        app.update(cx, |app, cx| {
+            app.tl.apply(Event::MessageAppended {
+                thread_id: ThreadId("t1".into()),
+                role: Role::System,
+                text,
+                message_id: Some(mid),
+            });
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let key = message_key(&app, 1, cx);
+        let title = bounds(format!("passed-title-{key}"), cx).expect("the title");
+        let said = bounds(format!("passed-said-{key}"), cx).expect("the answer");
+        assert!(title.size.width <= px(200.) && said.left() >= title.right());
+        assert!(said.size.width > px(8.), "it is not cut off");
     }
 
     /// A main thread like the longest one there is: 475 reports of 148 sub-threads.

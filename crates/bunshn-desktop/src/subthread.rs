@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
-use crate::reports::{Latest, latest, placed};
+use crate::reports::{Latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::palette;
@@ -494,7 +494,9 @@ impl BunshnApp {
                 if let Some(item) = tl.items.get(ix)
                     && let Some(report) = item.report()
                 {
-                    let last = latest(tl).get(&report.kid).is_some_and(|(k, _)| k == key);
+                    let mut all = tl.items.iter().rev();
+                    let last = all.find(|i| i.report().is_some_and(|r| r.kid == report.kid));
+                    let last = last.is_some_and(|i| i.key() == *key);
                     let card = self.render_report(item, report, last, true, cx);
                     return self.chat_row().pb(px(10.)).child(card).into_any_element();
                 }

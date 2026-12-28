@@ -1253,7 +1253,6 @@ impl BunshnApp {
     /// Bring the list in line with the timeline's rows in one splice, so measured heights and
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
-        self.hold_still();
         self.work = self.work_below();
         let reported = latest(&self.tl);
         let kids = self.kid_cards(&reported);
@@ -1346,9 +1345,12 @@ impl BunshnApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .on_scroll(cx.listener(|app, _, _, _| {
+            .on_scroll(cx.listener(|app, _, _, cx| {
                 app.aloud_scrolled();
-                app.asked.hold.held = false;
+                app.asked.hold.held.set(false);
+                app.asked.cards.borrow_mut().scrolled = true;
+                // It is about the next frame, also where there was nothing left to scroll.
+                cx.notify();
             }))
             .children(self.render_find(cx))
             .child(
@@ -1364,7 +1366,7 @@ impl BunshnApp {
                 .pb_2(),
             )
             .child(visible_images.finish(self.linked_images.clone()))
-            .child(self.note_ask())
+            .child(self.note_ask(cx))
             .into_any_element()
     }
 
@@ -1415,9 +1417,7 @@ impl BunshnApp {
             },
             Row::User(a, n) => match items.get(a.ix) {
                 Some(item) if let Some(report) = item.report() => {
-                    let latest = self.tl_laid.reported.get(&report.kid);
-                    let latest = latest.is_some_and(|(key, _)| *key == a.key);
-                    let el = self.render_report(item, report, latest, false, cx);
+                    let el = self.render_report(item, report, self.is_latest(report, a), false, cx);
                     match self.turns.get(n).is_some_and(|t| t.reverted) {
                         true => div()
                             .flex()
@@ -1436,13 +1436,28 @@ impl BunshnApp {
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
+                // It was sent into the turn that ran.
+                Some(item) if let Some(report) = item.report() => {
+                    self.render_report(item, report, self.is_latest(report, a), false, cx)
+                }
                 Some(Item::Msg {
                     role: Role::User,
                     text,
                     at,
                     ..
                 }) => self.render_steered_msg(a, text, *at, cx),
-                Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
+                Some(Item::Approval(ap)) => {
+                    let card = self.render_approval(ap, self.selected_thread(), cx);
+                    let waits = ap.resolved.is_none();
+                    // The one that Esc answers.
+                    let next = self.tl.pending_approval().is_some_and(|p| p.id == ap.id);
+                    div()
+                        .relative()
+                        .on_key_down(cx.listener(move |app, _, _, _| app.asked.on_card = next))
+                        .child(card)
+                        .children(waits.then(|| self.note_card(&ap.id, false)))
+                        .into_any_element()
+                }
                 Some(Item::Msg {
                     passed: Some(p), ..
                 }) => p.render(a.key, &pal),
