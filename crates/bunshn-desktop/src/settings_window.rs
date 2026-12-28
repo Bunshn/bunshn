@@ -145,6 +145,8 @@ fn open(app: &Entity<BunshnApp>, cx: &mut App) -> anyhow::Result<AnyWindowHandle
             title: Some(format!("{} settings", chrome::app_name()).into()),
             ..bar
         }),
+        // Its rows stack when narrow, so it may be narrower than the main window.
+        window_min_size: Some(size(px(560.), px(480.))),
         // Above its parent, on Linux and macOS.
         kind: WindowKind::Floating,
         ..options

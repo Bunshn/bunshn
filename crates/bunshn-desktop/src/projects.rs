@@ -369,6 +369,7 @@ impl BunshnApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .px(px(16.))
                     .py(px(8.))
