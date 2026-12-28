@@ -8,14 +8,14 @@ use bunshn_client::asks::{ASKED_AFTER, asked_at, waits};
 use bunshn_client::goals;
 use bunshn_client::questions::page;
 use bunshn_client::reports::{Stands, age, body, outcome, stands};
-use bunshn_client::words::NOT_CONFIRMED;
+use bunshn_client::words::{NOT_CONFIRMED, visible};
 use bunshn_client::workers::{self as shared, State as Goes};
 use bunshn_protocol::{
-    Approval, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request, Response,
-    ShownPlace, Thread, ThreadId, answers_in,
+    Approval, ApprovalId, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request,
+    Response, ShownPlace, Thread, ThreadId, Unsent, answers_in, not_ours,
 };
 
-use crate::chat::{Item, Question, Shown};
+use crate::chat::{Ask, Item, Question, Shown};
 use crate::log::{Log, Row};
 use crate::model::{self, State};
 use crate::places::{Lead, Spot};
@@ -182,12 +182,12 @@ impl State {
             key.clone(),
             Item::Report {
                 card: ReportCard {
-                    title: r.title.split_whitespace().collect::<Vec<_>>().join(" "),
+                    title: visible(&r.title.split_whitespace().collect::<Vec<_>>().join(" ")),
                     about: worker
                         .as_ref()
                         .map_or(shared::Kind::SubThread.word().to_owned(), |w| w.about()),
-                    line: line.chars().take(LINE).collect(),
-                    question: said.question.unwrap_or_default(),
+                    line: visible(&line).chars().take(LINE).collect(),
+                    question: visible(&said.question.unwrap_or_default()),
                     state: state.into(),
                     at,
                     unread: latest && its.is_some_and(|t| t.unread_at.is_some()),
@@ -245,9 +245,9 @@ impl State {
     /// A document of the sub-thread `id`.
     fn doc(&self, id: &ThreadId, d: Document) -> Option<Doc> {
         let thread_id = id.0.clone();
-        let doc = |name, line, spot| {
+        let doc = |name: String, line, spot| {
             Some(Doc {
-                name,
+                name: visible(&name),
                 line,
                 spot,
                 thread_id: thread_id.clone(),
@@ -315,7 +315,8 @@ impl State {
         }
         let line = outcome(&ChildReport {
             ok: true,
-            reply: Some(reply),
+            // No report yet, so nobody has marked what reads like a word of Bunshn.
+            reply: Some(&not_ours(reply)),
             ..Default::default()
         });
         line.line.chars().take(LINE).collect()
@@ -357,8 +358,11 @@ impl Inner {
         let Some(log) = self.state.shown_log() else {
             return;
         };
-        let mut its = newest(log).into_iter();
-        let Some((id, _)) = its.find(|(_, (_, n))| report_key(*n) == key) else {
+        let newest = newest(log);
+        let its = newest.iter().find(|(_, (_, n))| report_key(*n) == key);
+        // What it said since is not in this one.
+        let its = its.filter(|(id, _)| self.state.reported(id, log, &newest));
+        let Some(id) = its.map(|(id, _)| id.clone()) else {
             return;
         };
         self.saw(&id);
@@ -379,6 +383,32 @@ pub fn ago(at: i64) -> String {
 #[uniffi::export]
 pub fn quiet_ms() -> u32 {
     bunshn_client::asks::QUIET.as_millis() as u32
+}
+
+/// What is filled in for one question.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Filled {
+    pub picked: Vec<String>,
+    pub typed: String,
+}
+
+/// The user taps the option `label` of a question with this filled in. Where only one counts, words
+/// that are typed count and not the pick, so a pick takes their place.
+#[uniffi::export]
+pub fn picked(question: Question, now: Filled, label: String) -> Filled {
+    let Filled { mut picked, typed } = now;
+    if question.multi {
+        match picked.iter().position(|p| *p == label) {
+            Some(at) => _ = picked.remove(at),
+            None => picked.push(label),
+        }
+        return Filled { picked, typed };
+    }
+    let off = typed.trim().is_empty() && picked.contains(&label);
+    Filled {
+        picked: if off { Vec::new() } else { vec![label] },
+        typed: String::new(),
+    }
 }
 
 /// Question `at` of a request, with what is filled in. Without `at`, the first that is still open.
@@ -412,21 +442,54 @@ impl Core {
         self.listener.changed();
     }
 
+    /// The request `id` with what is filled in at this moment, wherever that was done; `None` once
+    /// it is over. `chat` has it as it was when the screen last changed.
+    pub fn begun(&self, id: String) -> Option<Ask> {
+        let me = lock(&self.inner);
+        Some(me.state.ask(me.state.asked_here(&id)?))
+    }
+
+    /// The message box of the open chat, for `dictated`; "" if none is open.
+    pub fn message_box(&self) -> String {
+        let me = lock(&self.inner);
+        let open = me.state.open.as_ref();
+        open.and_then(|to| serde_json::to_string(to).ok())
+            .unwrap_or_default()
+    }
+
     /// Put dictated words behind what is typed for question `nth` of a request, wherever its card
-    /// is by now.
-    pub fn dictated(&self, id: String, nth: u32, words: String) {
+    /// is by now. If it waits no more, they go into the box `else_to`, the `message_box` as they were
+    /// spoken: they are the user's.
+    pub fn dictated(&self, id: String, nth: u32, words: String, else_to: String) {
         let mut me = lock(&self.inner);
-        let Some(a) = me.state.asked_here(&id).cloned() else {
+        let s = &me.state;
+        let its = |a: &&Approval| a.approval_id.0 == id;
+        // Of a chat that was left only the list of what is asked is here.
+        let asked = s.asked_here(&id).or_else(|| {
+            let asks = s.asks.values();
+            asks.filter_map(|asks| asks.get(&ApprovalId(id.clone())))
+                .find(its)
+        });
+        let Some(to) = asked.map(|a| MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone()))
+        else {
+            if let Ok(to) = serde_json::from_str(&else_to) {
+                me.state.restore(Unsent {
+                    text: words.trim().to_owned(),
+                    ..Unsent::nothing(to)
+                });
+                self.save_soon(&mut me);
+            }
+            drop(me);
+            self.listener.changed();
             return;
         };
-        let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
         let mut half = me
             .state
             .unsent
             .get(&to)
             .map(bunshn_client::unsent::answers_in)
             .unwrap_or_default();
-        half.resize(a.questions.len().max(half.len()), HalfAnswer::default());
+        half.resize(half.len().max(nth as usize + 1), HalfAnswer::default());
         if let Some(h) = half.get_mut(nth as usize) {
             h.typed = [h.typed.trim_end(), words.trim()]
                 .into_iter()

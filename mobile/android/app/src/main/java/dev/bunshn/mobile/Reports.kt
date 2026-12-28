@@ -29,16 +29,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -53,17 +64,22 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Doc
+import uniffi.bunshn_mobile_core.Filled
 import uniffi.bunshn_mobile_core.WholeReport
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.ReportCard
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.WorkerKind
 import uniffi.bunshn_mobile_core.ago
+import uniffi.bunshn_mobile_core.picked
 import uniffi.bunshn_mobile_core.questionPage
 import uniffi.bunshn_mobile_core.quietMs
+import kotlin.math.abs
 
 private val ROUND = 14.dp
 
@@ -218,39 +234,73 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
     }
 }
 
-/** What the main agent answered for the user. A tap opens the sub-thread, which has all of it. */
+/** What the main agent answered for the user. A tap opens the sub-thread, which has all of it, if it is still there. */
 @Composable
 fun PassedOnLine(app: App, item: Item.PassedOn) = Text(
     item.text,
-    Modifier.fillMaxWidth().clickable(onClickLabel = "Open the thread", role = Role.Button) { if (!app.held()) app.core.open(item.threadId) }
-        .heightIn(min = 48.dp).wrapContentHeight(),
+    Modifier.fillMaxWidth().then(item.threadId?.let { id ->
+        Modifier.clickable(onClickLabel = "Open the thread", role = Role.Button) { if (!app.held()) app.core.open(id) }
+    } ?: Modifier).heightIn(min = 48.dp).wrapContentHeight(),
     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
 )
 
-/** Whether what has just come up on screen has been there for a moment: a tap before that may be meant
- * for what was in its place. With another `key` it has just come up again. */
+/** How far the user has scrolled what is around, in pixels. */
+private val LocalScrolled = staticCompositionLocalOf<FloatState> { mutableFloatStateOf(0f) }
+
+/** Around what scrolls (which takes the modifier): for `settled`, to tell what the user moves from what moves by itself. */
+@Composable
+fun Scrolls(content: @Composable (Modifier) -> Unit) {
+    val scrolled = remember { mutableFloatStateOf(0f) }
+    val hears = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                scrolled.floatValue += consumed.y
+                return Offset.Zero
+            }
+        }
+    }
+    CompositionLocalProvider(LocalScrolled provides scrolled) { content(Modifier.nestedScroll(hears)) }
+}
+
+/** Whether what has the modifier has been where it is for a moment: a tap before that may be meant for
+ * what was in its place. It starts again with another `key`, and when it moves without the user's finger:
+ * for the keyboard, a new row, or the strip. */
 @Composable
 fun settled(key: Any): Pair<Boolean, Modifier> {
     // The list makes its items before they are in sight.
-    var placed by remember(key) { mutableStateOf(false) }
+    var y by remember(key) { mutableFloatStateOf(Float.NaN) }
     var settled by remember(key) { mutableStateOf(false) }
-    LaunchedEffect(key, placed) {
-        if (placed) {
+    val scrolled = LocalScrolled.current
+    val slack = with(LocalDensity.current) { 8.dp.toPx() }
+    LaunchedEffect(key, scrolled) {
+        var rests = Float.NaN
+        snapshotFlow { y - scrolled.floatValue }.filter { !it.isNaN() && !(abs(it - rests) < slack) }.collectLatest {
+            rests = it
+            settled = false
             delay(quietMs().toLong())
             settled = true
         }
     }
-    return settled to Modifier.onPlaced { placed = true }
+    return settled to Modifier.onGloballyPositioned { y = it.positionInWindow().y }
 }
 
 /** The questions of a request, one at a time: nothing is sent before Submit. `sheet`: it is over the
  * message box, which else shows the recording. */
 @Composable
 fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean, sheet: Boolean) {
-    // The core keeps them, also those from another device.
-    var picked by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.picked }) }
-    var typed by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.typed }) }
+    // The core keeps them, also those from the sheet or another device.
+    val begun = remember(ask.id, ask.filled) { app.core.begun(ask.id) ?: ask }
+    var picked by remember(begun) { mutableStateOf(begun.questions.map { it.picked }) }
+    var typed by remember(begun) { mutableStateOf(begun.questions.map { it.typed }) }
     var at by rememberSaveable(ask.id) { mutableStateOf(questionPage(ask.questions, picked, typed, null).at.toInt()) }
+    // What was changed elsewhere is shown before it can be sent.
+    val shown = remember(ask.id) { arrayOf(picked to typed) }
+    remember(begun) {
+        val (picks, words) = shown[0]
+        val other = picked.indices.firstOrNull { picked[it] != picks.getOrNull(it) || typed[it] != words.getOrNull(it) }
+        if (other != null) at = other
+        shown[0] = picked to typed
+    }
     val page = remember(ask.questions, picked, typed, at) { questionPage(ask.questions, picked, typed, at.toUInt()) }
     val now = page.at.toInt()
     val question = ask.questions[now]
@@ -261,10 +311,14 @@ fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean, sheet: Boolean
     val keyboard = LocalSoftwareKeyboardController.current
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
         // The core puts the words in: this card may be out of sight by then.
-        if (ok) dictation.start { said -> app.core.dictated(ask.id, now.toUInt(), said) }
+        if (ok) {
+            val box = app.core.messageBox()
+            dictation.start { said -> app.core.dictated(ask.id, now.toUInt(), said, box) }
+        }
     }
     fun filled() {
         app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+        shown[0] = picked to typed
         app.core.fill(ask.id, picked, typed)
     }
     fun <T> List<T>.with(value: T) = mapIndexed { i, old -> if (i == now) value else old }
@@ -278,14 +332,16 @@ fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean, sheet: Boolean
             if (page.label.isNotEmpty()) Text(page.label, color = muted, style = MaterialTheme.typography.bodySmall)
         }
         for (option in question.options) {
-            val on = option.label in picked[now]
+            // Only one counts: what is typed.
+            val on = option.label in picked[now] && (question.multi || typed[now].isBlank())
             val pick = { _: Boolean ->
-                val others = if (question.multi) picked[now] - option.label else emptyList()
-                picked = picked.with(if (on) others else others + option.label)
+                val then = picked(question, Filled(picked[now], typed[now]), option.label)
+                picked = picked.with(then.picked)
+                typed = typed.with(then.typed)
                 filled()
             }
             Row(
-                Modifier.fillMaxWidth().toggleable(on, still && !over, if (question.multi) Role.Checkbox else Role.RadioButton, pick)
+                Modifier.fillMaxWidth().toggleable(on, still && sure && !over, if (question.multi) Role.Checkbox else Role.RadioButton, pick)
                     .heightIn(min = 48.dp).padding(vertical = 4.dp),
                 Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
             ) {

@@ -339,10 +339,10 @@ enum Pending {
     Sent(Unsent),
     /// What was dictated on the home screen, and who waits to hear what came of it.
     Quick(Unsent, smol::channel::Sender<QuickEnd>),
-    /// An answer to an agent, until the server has it.
-    Answer,
+    /// An answer to an agent, until the server has it. If it says no, the request may still wait.
+    Answer(ThreadId, ApprovalId),
     /// A no that says what to do instead: that goes into the message box if the no does not arrive.
-    Denied(Unsent),
+    Denied(Unsent, ApprovalId),
     /// An answer given in the sheet: the request comes back with this if it does not arrive.
     Below(Asked, Vec<HalfAnswer>),
     /// All that a thread asks, for the sheet.
@@ -593,15 +593,25 @@ impl Inner {
                     self.state
                         .unsent
                         .insert(begun.clone(), Unsent::nothing(begun));
-                    Pending::Denied(Unsent {
+                    let words = Unsent {
                         text: text.clone(),
                         ..Unsent::nothing(MessageTo::Thread(thread))
-                    })
+                    };
+                    Pending::Denied(words, id)
                 }
-                _ => Pending::Answer,
+                _ => Pending::Answer(thread, id),
             };
             self.request(req, what);
             self.read_sheet();
+        }
+    }
+
+    /// The computer did not take an answer: the chat of the request is loaded again, with the request if
+    /// that still waits.
+    fn not_answered(&mut self, thread: ThreadId, id: &ApprovalId) {
+        self.state.answering.remove(id);
+        if self.state.logs.contains_key(&thread) {
+            self.ask_chat(thread);
         }
     }
 
@@ -866,7 +876,7 @@ impl Inner {
                     let _ = tx.try_send(end);
                 }
                 // Twice is better than lost.
-                Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
+                Pending::Unqueued(u) | Pending::Denied(u, _) => self.state.restore(u),
                 Pending::Below(asked, said) => {
                     let why = "The connection was lost, so this may not have been answered.";
                     if let Some(why) = self.state.put_back(asked, said, why) {
@@ -1461,6 +1471,9 @@ fn on_net(
                     }
                     (Pending::Read(thread), reply) => me.have_read(&thread, reply),
                     (Pending::Below(asked, said), Err(e)) => {
+                        if let (thread, Some(id)) = &asked {
+                            me.not_answered(thread.clone(), id);
+                        }
                         if let Some(why) = me.state.put_back(asked, said, &e.message) {
                             me.error = why;
                         }
@@ -1474,8 +1487,15 @@ fn on_net(
                         };
                         me.state.offers.learn_commands(project, provider, list);
                     }
-                    (Pending::Denied(u), Err(e)) => {
+                    (Pending::Answer(thread, id), Err(e)) => {
                         me.error = e.message;
+                        me.not_answered(thread, &id);
+                    }
+                    (Pending::Denied(u, id), Err(e)) => {
+                        me.error = e.message;
+                        if let MessageTo::Thread(thread) = &u.to {
+                            me.not_answered(thread.clone(), &id);
+                        }
                         me.state.restore(u);
                         me.save();
                     }
@@ -2112,6 +2132,15 @@ impl Core {
             .map(|(picks, typed)| HalfAnswer { picks, typed })
             .collect();
         me.state.unsent.insert(to.clone(), unsent_answer(to, &half));
+        // Its card in the chat has to read that too.
+        let sheet = me
+            .state
+            .reading
+            .as_ref()
+            .and_then(|open| open.read.id.as_ref());
+        if sheet.is_some_and(|its| its.0 == id) {
+            me.state.filled += 1;
+        }
         self.save_soon(&mut me);
     }
 
@@ -2224,10 +2253,10 @@ impl Core {
                 p,
                 Pending::Sent(_)
                     | Pending::Quick(..)
-                    | Pending::Answer
+                    | Pending::Answer(..)
                     | Pending::Below(..)
                     | Pending::Unqueued(_)
-                    | Pending::Denied(_)
+                    | Pending::Denied(..)
             )
         };
         let waits = !me.state.waits.is_empty();
@@ -7360,6 +7389,12 @@ mod tests {
             read - 1,
             Err(ProtoError { code, message }),
         ));
+        // Its chat is loaded again as well, for the card there.
+        let asked = phone.asked().0;
+        assert!(
+            matches!(&asked[..], [Request::GetTimelinePage { thread_id, limit: PAGE, .. }] if thread_id.0 == "emu"),
+            "{asked:?}"
+        );
         // The next one is read by now: it stays as it is, and says so.
         let sheet = phone.sheet();
         assert_eq!((&*sheet.id, &*sheet.why, sheet.at), ("2", "", 2));

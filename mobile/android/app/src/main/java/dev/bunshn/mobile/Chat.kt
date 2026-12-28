@@ -87,6 +87,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import android.os.SystemClock
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import uniffi.bunshn_mobile_core.quietMs
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.AskLine
@@ -336,18 +340,30 @@ private fun Part(
     val items by rememberUpdatedState(chat.items)
     val see by rememberUpdatedState(onSight)
     LaunchedEffect(list) {
+        var moves = 0L
         snapshotFlow {
             val on = list.layoutInfo
             val whole = on.visibleItemsInfo.filter { it.offset >= on.viewportStartOffset && it.offset + it.size <= on.viewportEndOffset }
-            val keys = whole.map { it.key }
-            if (on.totalItemsCount == 0) null else items.filter { it.key in keys }.flatMap {
-                when (val item = it.item) {
-                    is Item.Workers -> item.rows.mapNotNull { row -> row.ask?.id }
-                    is Item.Beside -> listOfNotNull(item.ask?.id)
+            val places = whole.associate { it.key to it.offset }
+            if (on.totalItemsCount == 0) null else items.filter { it.key in places }.flatMap { shown ->
+                val asks = when (val item = shown.item) {
+                    is Item.Workers -> item.rows.mapNotNull { row -> row.ask?.open() }
+                    is Item.Beside -> listOfNotNull(item.ask?.open())
                     else -> emptyList()
                 }
+                asks.map { it to places[shown.key] }
             }
-        }.collect { if (it != null) see(it) }
+        }.filterNotNull().collectLatest { asks ->
+            val ids = asks.map { it.first }
+            // Below a card that goes on moving, as a reply streams in, its buttons stay off (`settled`): the
+            // strip has the request until it rests.
+            val now = SystemClock.uptimeMillis()
+            if (moves == 0L) moves = now
+            see(if (now - moves > 2 * quietMs().toLong()) emptyList() else ids)
+            delay(quietMs().toLong())
+            moves = 0L
+            see(ids)
+        }
     }
     val inPart = chat.part > 0u
     LaunchedEffect(inPart && spot == 0, chat.newer, online) {
@@ -387,8 +403,8 @@ private fun Part(
             }
         }
     }
-    Box(modifier.fillMaxSize()) { LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
+    Box(modifier.fillMaxSize()) { Scrolls { scrolls -> LazyColumn(
+        scrolls.fillMaxSize().padding(horizontal = 14.dp), state = list,
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
         reverseLayout = true, verticalArrangement = Arrangement.Bottom,
     ) {
@@ -418,7 +434,7 @@ private fun Part(
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Spinner(20.dp) }
             }
         }
-    }
+    } }
         if (inPart) FilledTonalButton({ app.core.latest() }, Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
             Icon(painterResource(R.drawable.chevron_down), null, Modifier.padding(end = 6.dp).size(18.dp))
             Text("Back to latest")
@@ -438,6 +454,9 @@ private fun Item.isOpen() = when (this) {
     is Item.Report -> card.open
     else -> null
 }
+
+/** What can be answered on its card: what was only kept of one cannot. */
+private fun Ask.open() = id.takeIf { !closed }
 
 private fun Any?.isCard() = this is String && startsWith("thread ")
 
@@ -608,11 +627,17 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
     if (ask.lines.isNotEmpty()) Allows(ask.lines)
     if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
     else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, sheet)
-    else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
-    else Instead(app, ask, online, over) {
-        Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-        if (ask.always) Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
-        Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
+    else {
+        val (still, card) = settled(ask.id)
+        val live = online && still
+        Column(card, Arrangement.spacedBy(if (sheet) 10.dp else 6.dp)) {
+            if (ask.keys.isNotEmpty()) Keys(app, ask, live, over)
+            else Instead(app, ask, live, over) {
+                Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                if (ask.always) Secondary("Always allow", live) { app.core.answer(ask.id, Answer.ALWAYS) }
+                Quiet("Deny", live) { app.core.answer(ask.id, Answer.NO) }
+            }
+        }
     }
 }
 
@@ -621,8 +646,8 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
 @Composable
 private fun Instead(app: App, ask: Ask, online: Boolean, over: Boolean, answers: @Composable RowScope.() -> Unit) {
     val id = ask.id
-    // The core keeps it, also what another device typed.
-    var typed by remember(id, ask.filled) { mutableStateOf(ask.instead) }
+    // The core keeps it, also what was typed in the sheet or on another device.
+    var typed by remember(id, ask.filled) { mutableStateOf((app.core.begun(id) ?: ask).instead) }
     val type = { text: String ->
         typed = text
         app.typing(id, text.isNotBlank())

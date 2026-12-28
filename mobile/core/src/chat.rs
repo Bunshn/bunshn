@@ -79,7 +79,8 @@ pub enum Item {
     /// An answer that the main agent passed on to a sub-thread, in one line.
     PassedOn {
         text: String,
-        thread_id: String,
+        /// The sub-thread, if it is still there.
+        thread_id: Option<String>,
     },
     /// What an agent did with a note of the memory.
     Memo {
@@ -456,9 +457,12 @@ impl Inner {
             last("again".to_owned(), Item::Again);
         }
         fold(&mut items);
-        let spot = at.row.map(|i| {
-            let report = its.reports.values().find(|(row, _)| *row == i);
-            report.map_or_else(|| its.numbered(its.numbers[i]), |(_, n)| report_key(*n))
+        let spot = at.row.map(|i| match &log.rows[i] {
+            Row::User(text) if ChildReport::parse(text).is_some() => {
+                let users = log.rows[..=i].iter().filter(|r| matches!(r, Row::User(_)));
+                report_key(log.users_before + users.count())
+            }
+            _ => its.numbered(its.numbers[i]),
         });
         let spot = spot.filter(|key| items.iter().any(|i| i.key == *key));
         let project = self.state.project_of(to);
@@ -593,7 +597,7 @@ impl State {
             Row::Note(text) => Item::Note { text: text.clone() },
             Row::PassedOn { to, line } => Item::PassedOn {
                 text: line.clone(),
-                thread_id: to.0.clone(),
+                thread_id: self.thread(to).map(|t| t.id.0.clone()),
             },
             Row::Memo(id) => {
                 let open = self.open.as_ref().and_then(|to| self.project_of(to));

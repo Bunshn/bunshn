@@ -138,7 +138,7 @@ fn snapshot(ids: &[&str]) -> Snapshot {
 }
 
 /// The app starts, as `connect` does it.
-fn start(dir: PathBuf) -> Phone {
+pub fn start(dir: PathBuf) -> Phone {
     let phone = Phone::start(dir);
     phone.keeps();
     lock(&phone.core.inner).take_here();

@@ -117,7 +117,7 @@ fun AskSheet(app: App, version: Int) {
             withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(name) }
         }, style = small)
         HorizontalDivider(Modifier.padding(vertical = 12.dp), color = colours.outlineVariant)
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), Arrangement.spacedBy(10.dp)) {
+        Scrolls { scrolls -> Column(scrolls.weight(1f, fill = false).verticalScroll(rememberScrollState()), Arrangement.spacedBy(10.dp)) {
             if (sheet.failed.isNotEmpty()) ErrorNote(sheet.failed)
             if (sheet.why.isNotEmpty() && sheet.over.isEmpty()) ErrorNote(sheet.why)
             if (ask == null) {
@@ -146,7 +146,7 @@ fun AskSheet(app: App, version: Int) {
                 Text(sheet.over, Modifier.weight(1f), muted)
                 if (sheet.count > 0u) Primary("Next", true) { app.core.nextAsk(false) } else Primary("Close", true, close)
             }
-        }
+        } }
         if (sheet.at > 0u && sheet.count > 1u) {
             HorizontalDivider(Modifier.padding(top = 14.dp), color = colours.outlineVariant)
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
