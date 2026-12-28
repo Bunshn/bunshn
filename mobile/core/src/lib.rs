@@ -30,6 +30,7 @@ mod runs;
 mod scan;
 mod search;
 mod setup;
+mod skills;
 mod strip;
 mod today;
 mod turns;
@@ -5340,6 +5341,31 @@ mod tests {
         assert_eq!(asked, [with_key]);
         assert!(!format!("{asked:?}").contains("s3cret"));
         assert_eq!(phone.card().ask, None);
+    }
+
+    #[test]
+    fn skills_are_asked_for_and_kept_for_their_project() {
+        let phone = Phone::new(vec![]);
+        phone.asked();
+        assert_eq!(phone.core.skills_page("p".into(), "".into()), None);
+        let answered = smol::block_on(smol::future::zip(
+            phone.core.ask_skills("p".into()),
+            async {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                let list = Response::Skills(crate::skills::tests::list(true));
+                phone.hear(NetMsg::Response(id, Ok(list)));
+                req
+            },
+        ));
+        let wanted = Request::ListSkills {
+            project_id: ProjectId("p".into()),
+            again: false,
+        };
+        assert_eq!(answered.1, wanted);
+        assert!(answered.0.unwrap(), "Grok has yet to answer");
+        let page = phone.core.skills_page("p".into(), "".into()).unwrap();
+        assert_eq!(page.groups[0].title, "In Shop");
+        assert_eq!(phone.core.skills_page("q".into(), "".into()), None);
     }
 
     #[test]

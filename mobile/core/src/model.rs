@@ -86,6 +86,8 @@ pub struct State {
     pub refilled: u32,
     /// Goes up with every change of a note that an agent wrote.
     pub notes: u32,
+    /// The last list of skills that came, and its project.
+    pub skills: Option<(ProjectId, bunshn_protocol::SkillList)>,
     pub git: Git,
     pub commands: Commands,
     pub pads: Pads,
