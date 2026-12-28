@@ -22817,6 +22817,77 @@ async fn a_worktree_or_branch_that_brings_more_asks_again() {
     server.shutdown().await;
 }
 
+/// "Ask again" does not wait for the next prompt: every Claude that has the project's settings ends,
+/// at work or not. The chats go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_that_is_taken_back_ends_the_running_claudes() {
+    let (data, dir, other) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    async fn runs(rig: &mut Rig, thread_id: &ThreadId) -> bool {
+        let ask = Request::ListToolServers {
+            thread_id: thread_id.clone(),
+            start: false,
+        };
+        match rig.call(ask).await {
+            Response::ToolServers(list) => !list.is_empty(),
+            r => panic!("{r:?}"),
+        }
+    }
+    for at in [&dir, &other] {
+        put(at, ".claude/settings.json", HOOKS);
+    }
+    let mut away = Rig::new(server.pairing(), &other).await;
+    trust_settings(&mut away).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // One that the user went on without.
+    let closed = new_thread(&mut rig, "Closed").await;
+    rig.thread = closed.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &closed).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    // One that rests and one at work, with the settings.
+    rig.thread = me.clone();
+    trust_settings(&mut rig).await;
+    let busy = new_thread(&mut rig, "Busy").await;
+    rig.thread = busy.clone();
+    rig.prompt("[hang]").await;
+    let streams = |m: &Rig| !m.deltas.is_empty();
+    while !streams(&rig) {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    assert!(runs(&mut rig, &me).await && runs(&mut rig, &closed).await);
+
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(
+        matches!(&done, Event::TurnCompleted { ok: false, error: Some(e), .. } if e == "interrupted"),
+        "{done:?}"
+    );
+    assert!(!runs(&mut rig, &me).await && !runs(&mut rig, &busy).await);
+    assert!(runs(&mut rig, &closed).await);
+    let theirs = away.thread.clone();
+    assert!(runs(&mut away, &theirs).await);
+
+    // The conversation is still there.
+    rig.thread = me.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    let log = rig.fake_log();
+    let last = log.lines().rfind(|l| l.starts_with("args: ")).unwrap();
+    assert!(
+        last.contains("--resume ") && last.contains("--setting-sources user"),
+        "{last}"
+    );
+    server.shutdown().await;
+}
+
 /// A project that Bunshn had before asks at its next prompt, whatever was trusted then. One with
 /// nothing to load never asks, and still starts closed.
 #[tokio::test(flavor = "multi_thread")]

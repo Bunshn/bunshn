@@ -19,9 +19,11 @@ use serde_json::{Map, Value, json};
 use crate::{
     Core,
     acp_adapter::APPROVAL_JSON_MAX,
+    marketplaces,
     skill_ask::{Asked, CARD_REST},
     skill_check::{
-        Places, all_text, gone, hash_of, head, main_checkout, read_file, rest_of, roots, shown,
+        MANIFEST, Places, all_text, gone, hash_of, head, main_checkout, read_file, rest_of, roots,
+        shown,
     },
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
@@ -148,6 +150,7 @@ pub fn read(places: &Places) -> Option<Found> {
         }
     }
     reading.plugins_and_agents(places);
+    reading.marketplaces(&places.cwd);
     let more = || {
         let kinds = ["skills", "commands", "agents"];
         let all = roots("", places).into_iter();
@@ -173,6 +176,8 @@ struct Reading {
     /// What the yes is for: each file's place and content.
     covered: Vec<(String, Vec<u8>)>,
     unclear: bool,
+    /// The paths of marketplaces, each with the folder whose settings name it.
+    markets: Vec<(PathBuf, String)>,
 }
 
 impl Reading {
@@ -211,6 +216,12 @@ impl Reading {
         let mut value = value.filter(Value::is_object);
         if let (Kind::Extra, Some(Value::Object(v))) = (kind, &mut value) {
             v.retain(|k, _| PLUGINS.contains(&k.as_str()));
+        }
+        if let (true, Some(v), Some(folder)) = (kind != Kind::Mcp, &value, path.ancestors().nth(2))
+        {
+            let paths = marketplaces::paths(v).into_iter();
+            self.markets
+                .extend(paths.map(|p| (folder.to_path_buf(), p)));
         }
         let does = match &value {
             _ if !unclear.is_empty() => Vec::new(),
@@ -300,6 +311,96 @@ impl Reading {
                 Err(e) => self.unread(&agents, place, ".claude/agents", &e),
             }
         }
+    }
+
+    /// The marketplaces that the settings take from this computer, with every plugin in them:
+    /// Claude runs them as they are now.
+    fn marketplaces(&mut self, cwd: &Path) {
+        let mut seen = Vec::new();
+        let mut new = |path: &Path| {
+            let id = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let new = !seen.contains(&id);
+            seen.push(id);
+            new
+        };
+        for (folder, path) in std::mem::take(&mut self.markets) {
+            for at in marketplaces::places(&path, &folder, cwd) {
+                if fs::metadata(&at.list).is_err_and(|e| gone(&e)) || !new(&at.list) {
+                    continue;
+                }
+                let place = if at.main { MAIN } else { "" };
+                let of = format!("marketplace {path} {}", at.nth);
+                let bytes = match read_file(&at.list, FILE_MAX + 1) {
+                    Ok(bytes) if bytes.len() as u64 <= FILE_MAX => bytes,
+                    Ok(_) => {
+                        self.unread(&at.root, place, &of, &io::Error::other("it is too long"));
+                        continue;
+                    }
+                    Err(e) => {
+                        self.unread(&at.root, place, &of, &e);
+                        continue;
+                    }
+                };
+                let list = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+                let mut does = offers(&list);
+                if !list["plugins"].is_array() {
+                    self.unclear = true;
+                    does.push("Bunshn cannot tell what it offers".to_owned());
+                }
+                let dir = at.list.parent().unwrap_or(&at.root);
+                let name = at.list.file_name().unwrap_or_default().to_string_lossy();
+                self.folder(dir, place, &of, vec![(name.into_owned(), bytes)], does);
+                for (name, dir, entry) in marketplaces::plugins(&list, &at.root) {
+                    if new(&dir) {
+                        self.market_plugin(&dir, place, &format!("{of}: {name}"), entry, cwd);
+                    }
+                }
+            }
+        }
+    }
+
+    fn market_plugin(&mut self, dir: &Path, place: &str, of: &str, entry: &Value, cwd: &Path) {
+        let holds = |dir: &Path| {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            real(cwd).starts_with(real(dir))
+        };
+        if !holds(dir) {
+            return match rest_of(dir, dir) {
+                Ok(files) => {
+                    let does = plugin(&files);
+                    self.folder(dir, place, of, files, does);
+                }
+                Err(e) => self.unread(dir, place, of, &e),
+            };
+        }
+        let manifest = read_file(&dir.join(MANIFEST), FILE_MAX).unwrap_or_default();
+        let manifest = serde_json::from_slice(&manifest).unwrap_or_default();
+        let mut files = Vec::new();
+        for part in marketplaces::parts(&[entry, &manifest]) {
+            let at = dir.join(&part);
+            let read = match fs::metadata(&at) {
+                Err(e) if gone(&e) => continue,
+                Err(e) => Err(e),
+                Ok(_) if holds(&at) => continue,
+                Ok(m) if m.is_dir() => rest_of(&at, &at).map(|all| {
+                    let named = all.into_iter().map(|(n, b)| (format!("{part}/{n}"), b));
+                    named.collect()
+                }),
+                Ok(_) => read_file(&at, FILE_MAX + 1).and_then(|b| {
+                    let fits = b.len() as u64 <= FILE_MAX;
+                    fits.then(|| vec![(part.clone(), b)])
+                        .ok_or_else(|| io::Error::other("it is too long"))
+                }),
+            };
+            match read {
+                Ok(more) => files.extend(more),
+                Err(e) => self.unread(&at, place, &format!("{of}/{part}"), &e),
+            }
+        }
+        files.sort();
+        files.dedup();
+        let does = plugin(&files);
+        self.folder(dir, place, of, files, does);
     }
 
     /// The entries of `dir` in order; none if there is no such folder.
@@ -569,6 +670,18 @@ fn plugin(files: &[(String, Vec<u8>)]) -> Vec<String> {
     out
 }
 
+/// What the list of a marketplace says of each plugin.
+fn offers(list: &Value) -> Vec<String> {
+    let all = list["plugins"].as_array().into_iter().flatten();
+    let one = |p: &Value| {
+        let name = word(p["name"].as_str().unwrap_or("?"));
+        let says = p.as_object().map(|p| fields(p, &["name", "description"]));
+        let says = says.unwrap_or_else(|| vec![line(p)]);
+        format!("Offers the plugin {name}: {}", says.join("; "))
+    };
+    all.map(one).collect()
+}
+
 /// What an agent's file sets that is more than a text and a choice of model and tools.
 fn agent(text: &str) -> (Vec<String>, bool) {
     let (keys, clear) = head(text);
@@ -580,7 +693,9 @@ fn agent(text: &str) -> (Vec<String>, bool) {
 
 /// The size and time of all that is in `dir`: shows that it changed where not all can be read.
 fn stamp(dir: &Path) -> String {
-    let mut all = Vec::new();
+    let meta = fs::metadata(dir).ok().filter(fs::Metadata::is_file);
+    let meta = meta.map(|m| (false, m.len(), m.modified().ok()));
+    let mut all = vec![(PathBuf::new(), meta)];
     let mut open = vec![(dir.to_path_buf(), 0)];
     while let Some((at, depth)) = open.pop() {
         for e in fs::read_dir(&at).into_iter().flatten().flatten() {
@@ -628,9 +743,12 @@ impl Found {
             "Project": project,
             "Claude would": runs,
             "Good to know": "This came with the project. Claude does it as you, without asking.\n\
-                Bunshn does not check the scripts and programs that it starts, nor plugins from \
-                elsewhere: a script that changes does not ask again.\n\
-                Trust: loads exactly this in this project for good. Only on the server's own \
+                Bunshn looks at what is shown here, not at the other scripts and programs that it \
+                starts, nor at plugins from the net: such a script that changes does not ask \
+                again.\n\
+                Bunshn looks before each prompt. Settings that are changed while Claude runs, by \
+                Claude too, can take effect before you are asked again.\n\
+                Trust: loads this content in this project for good. Only on the server's own \
                 computer, and only if all of it is shown here. Settings > Projects takes it \
                 back.\n\
                 Load once: loads it in this thread and its sub-threads, until the server \
@@ -1016,6 +1134,115 @@ mod tests {
         assert!(!large.lasts && large.id != id(&dir));
     }
 
+    /// Found with real Claude: it takes them by a path from the top of the repository, and in a
+    /// worktree from that of the main checkout.
+    #[test]
+    fn a_yes_covers_the_marketplaces_of_the_project() {
+        let settings = |path: &str| {
+            json!({"enabledPlugins": {"p@m": true}, "extraKnownMarketplaces": {
+                "m": {"source": {"source": "directory", "path": path}}}})
+            .to_string()
+        };
+        let list = |source: &str| {
+            json!({"name": "m", "metadata": {"pluginRoot": "./in"},
+                "plugins": [{"name": "p", "source": source, "hooks": {"Stop": "inline"}}]})
+            .to_string()
+        };
+        let market = "mk/.claude-plugin/marketplace.json";
+        for (path, file, source, cwd) in [
+            ("./mk", ".claude/settings.json", "./p", ""),
+            ("mk", ".claude/settings.local.json", "./p", ""),
+            ("ABS/mk", ".claude/settings.json", "./p", ""),
+            ("./mk", "sub/.claude/settings.json", "./p", "sub"),
+            ("./mk", ".claude/settings.json", "p", ""),
+        ] {
+            let dir = temp_dir("trust-market");
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            let path = path.replace("ABS", &dir.to_string_lossy());
+            write(&dir, file, settings(&path));
+            let cwd = dir.join(cwd);
+            let without = id(&cwd);
+            write(&dir, market, list(source));
+            let listed = id(&cwd);
+            assert_ne!(listed, without, "{path}: a list came");
+            let at_root = if source == "p" { "mk/in/p" } else { "mk/p" };
+            write(&dir, &format!("{at_root}/hooks/hooks.json"), HOOK);
+            let hooked = id(&cwd);
+            assert_ne!(hooked, listed, "{path}: a hook came");
+            write(&dir, &format!("{at_root}/run.sh"), "marker");
+            let script = id(&cwd);
+            assert_ne!(script, hooked, "{path}: a script came");
+            write(&dir, &format!("{at_root}/run.sh"), "other");
+            assert_ne!(id(&cwd), script, "{path}: a script changed");
+            assert_eq!(id(&cwd), id(&cwd));
+            let (card, _) = at(&cwd).unwrap().describe("shop");
+            let runs = card["Claude would"].as_str().unwrap();
+            assert!(
+                runs.contains("bash setup.sh") && runs.contains("inline"),
+                "{runs}"
+            );
+        }
+
+        // The whole project is the plugin: what a plugin loads counts, not each file of the work.
+        let dir = temp_dir("trust-market-self");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        write(&dir, ".claude/settings.json", settings("./"));
+        write(&dir, ".claude-plugin/marketplace.json", list("./"));
+        write(
+            &dir,
+            ".claude-plugin/plugin.json",
+            r#"{"hooks": "./odd/h.json"}"#,
+        );
+        let mut last = id(&dir);
+        write(&dir, "src/main.rs", "work");
+        assert_eq!(id(&dir), last);
+        for file in ["hooks/hooks.json", "odd/h.json", ".mcp.json", "agents/a.md"] {
+            write(&dir, file, HOOK);
+            assert_ne!(id(&dir), last, "{file}");
+            last = id(&dir);
+        }
+
+        // A list that cannot be understood is for once.
+        write(&dir, ".claude-plugin/marketplace.json", "{");
+        assert!(!at(&dir).unwrap().lasts);
+    }
+
+    #[test]
+    fn a_worktree_uses_the_marketplace_of_the_main_checkout() {
+        let dir = temp_dir("trust-market-tree");
+        let settings = r#"{"extraKnownMarketplaces": {"m": {"source": {"source": "directory", "path": "./mk"}}}}"#;
+        let list = r#"{"plugins": [{"name": "p", "source": "./p"}]}"#;
+        for at in ["main", "tree"] {
+            write(&dir, &format!("{at}/.claude/settings.json"), settings);
+            write(
+                &dir,
+                &format!("{at}/mk/.claude-plugin/marketplace.json"),
+                list,
+            );
+            write(&dir, &format!("{at}/mk/p/hooks/hooks.json"), HOOK);
+        }
+        let git = dir.join("main/.git/worktrees/tree");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("commondir"), "../..").unwrap();
+        write(&dir, "tree/.git", format!("gitdir: {}", git.display()));
+        let (main, tree) = (dir.join("main"), dir.join("tree"));
+        let trusted = id(&main);
+        assert_eq!(id(&tree), trusted, "the same content");
+        write(
+            &main,
+            "mk/p/hooks/hooks.json",
+            HOOK.replace("setup", "other"),
+        );
+        assert_ne!(id(&tree), trusted, "changed where Claude takes it from");
+        write(&main, "mk/p/hooks/hooks.json", HOOK);
+        write(
+            &tree,
+            "mk/p/hooks/hooks.json",
+            HOOK.replace("setup", "other"),
+        );
+        assert_ne!(id(&tree), trusted);
+    }
+
     #[test]
     fn what_is_unclear_is_never_for_good() {
         let long = |end: &str| format!(r#"{{"a": "{}{end}"}}"#, "x".repeat(FILE_MAX as usize));
@@ -1126,7 +1353,9 @@ mod tests {
         for button in bunshn_client::words::PROJECT_ANSWERS {
             assert!(says.contains(&format!("{button}:")), "{button}");
         }
-        assert!(says.contains("a script that changes does not ask again"));
+        assert!(says.contains("script that changes does not ask again"));
+        assert!(says.contains("changed while Claude runs"));
+        assert!(!says.contains("exactly") && !says.contains("elsewhere"));
 
         let skills = temp_dir("trust-card-skills");
         write(&skills, ".claude/skills/x/SKILL.md", "x");

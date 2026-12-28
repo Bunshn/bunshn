@@ -10,8 +10,8 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer,
-    TurnId, Usage,
+    PlanStatus, ProjectId, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus,
+    ToolServer, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -733,6 +733,22 @@ impl ClaudeAdapter {
         }
         let first = lock(&self.0.store).first_tool(thread_id, s.tree.since);
         first.is_some_and(|at| s.tree.left_running(at, true))
+    }
+
+    /// End every Claude of `project` that has its settings, also at work: the user took their yes
+    /// back. The next turn resumes the conversation without them.
+    pub fn end_open(&self, project: &ProjectId) {
+        for (id, t) in lock(&self.0.threads).iter_mut() {
+            let ctx = lock(&self.0.store).ctx(id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            if let Some(s) = t.session.take_if(|s| s.open) {
+                // `on_exit` then ends the turn as Stop does.
+                s.state().interrupting = true;
+                s.kill();
+            }
+        }
     }
 
     /// Whether Claude is at work or has something in the background that it replies to later.
@@ -1496,13 +1512,12 @@ impl ClaudeAdapter {
 
     /// Start a process for `ctx` and send it the turn.
     fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
+        // Held until the turn is open, or `end_open` could miss this one or end it too early.
+        let mut threads = lock(&self.0.threads);
         match self.spawn(ctx) {
             Ok(s) => {
-                let before = lock(&self.0.threads)
-                    .entry(ctx.thread.id.clone())
-                    .or_default()
-                    .session
-                    .replace(s.clone());
+                let t = threads.entry(ctx.thread.id.clone()).or_default();
+                let before = t.session.replace(s.clone());
                 // One that was started meanwhile to ask for its tools.
                 if let Some(before) = before {
                     before.kill();
@@ -1659,7 +1674,14 @@ impl ProviderAdapter for ClaudeAdapter {
                     && !s.goal
                     && ctx.goal.is_none() =>
             {
-                begin(&self.0.store, &s, &ctx, turn_id, text);
+                let threads = lock(&self.0.threads);
+                let now = threads.get(&thread_id).and_then(|t| t.session.as_ref());
+                if now.is_some_and(|now| now.generation == s.generation) {
+                    return begin(&self.0.store, &s, &ctx, turn_id, text);
+                }
+                // It ended meanwhile.
+                drop(threads);
+                self.start(&ctx, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {

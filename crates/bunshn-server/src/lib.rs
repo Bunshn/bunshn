@@ -29,6 +29,7 @@ mod job;
 mod limits;
 mod lookup;
 mod lsp;
+mod marketplaces;
 pub mod mcp;
 mod merge;
 mod moving;
@@ -1303,9 +1304,11 @@ impl Core {
                 .await
             }
             Request::ForgetActionsTrust { project_id } => {
+                let id = project_id.clone();
                 let done = self
-                    .blocking_ok(move |store| lock(store).forget_trust(&project_id))
+                    .blocking_ok(move |store| lock(store).forget_trust(&id))
                     .await;
+                self.claude.end_open(&project_id);
                 self.commands.forget(Provider::ClaudeCode);
                 done
             }
