@@ -1060,7 +1060,7 @@ mod tests {
         assert!(answer.answer);
         let said = s.messages(&main).unwrap();
         let said = said.last().unwrap();
-        let passed = PassedOn::parse(said.message_id.as_deref(), &said.text).unwrap();
+        let passed = PassedOn::parse(said.role, said.message_id.as_deref(), &said.text).unwrap();
         assert_eq!((passed.thread, passed.title), (&*child.0, "Kid"));
         assert_eq!(passed.questions, ["Guests?"]);
         assert_eq!(
