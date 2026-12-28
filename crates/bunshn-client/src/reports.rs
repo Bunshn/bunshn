@@ -3,6 +3,7 @@
 
 use bunshn_protocol::{ChildReport, PassedOn, ThreadStatus};
 
+use crate::words::NOT_CONFIRMED;
 use crate::workers::State;
 
 /// What the card of a report says. No model writes it: these are words of the reply.
@@ -31,6 +32,13 @@ pub fn outcome(report: &ChildReport) -> Outcome {
         line,
         question,
     }
+}
+
+/// The reply of a report as an open card shows it: without the count of changed files that is zero.
+pub fn body(reply: &str) -> &str {
+    let none = reply.strip_suffix("Files changed in this turn: 0");
+    none.filter(|r| r.is_empty() || r.ends_with('\n'))
+        .map_or(reply, str::trim_end)
 }
 
 /// The first line of prose of a reply, and the question it ends on.
@@ -66,9 +74,6 @@ fn said(reply: &str) -> (String, Option<String>) {
     (plain(line), question.map(plain))
 }
 
-/// Of an answer that the main agent gave for the user.
-pub const UNCONFIRMED: &str = "Passed on by the main agent, not confirmed by you";
-
 /// The line in the main chat where an answer was passed on. Long parts are cut: the sub-thread has
 /// all of it.
 pub fn passed_line(passed: &PassedOn) -> String {
@@ -88,16 +93,7 @@ pub fn passed_line(passed: &PassedOn) -> String {
         true => last,
         false => format!("{} and {last}", asked.join(", ")),
     };
-    format!("{UNCONFIRMED}: {} to {asked}", short(passed.text))
-}
-
-/// The reply of a report as it is read once opened: a count of no changed files says nothing.
-pub fn whole(reply: &str) -> &str {
-    let rest = reply
-        .trim_end()
-        .strip_suffix("Files changed in this turn: 0");
-    let rest = rest.filter(|r| r.is_empty() || r.ends_with('\n'));
-    rest.map_or(reply, str::trim_end)
+    format!("{NOT_CONFIRMED}: {} to {asked}", short(passed.text))
 }
 
 /// Where the chat above shows a sub-thread. Its earlier reports stay where they came.
@@ -200,6 +196,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_says_nothing_of_no_changed_files() {
+        assert_eq!(body("Ready.\n\nFiles changed in this turn: 0"), "Ready.");
+        assert_eq!(body("Files changed in this turn: 0"), "");
+        for kept in [
+            "Ready.\n\nFiles changed in this turn: 10",
+            "Files changed in this turn: 0\n\nReady.",
+            "It said Files changed in this turn: 0",
+        ] {
+            assert_eq!(body(kept), kept);
+        }
+    }
+
+    #[test]
     fn the_parts_after_the_reply_are_not_its_outcome() {
         let asked = [("Guests?".to_owned(), None)];
         let answers = bunshn_protocol::report_answers(&asked);
@@ -268,20 +277,6 @@ mod tests {
         passed.text = &long;
         let line = passed_line(&passed);
         assert!(line.contains("a\u{2026}\u{201d} to") && line.chars().count() < 300);
-    }
-
-    #[test]
-    fn an_opened_reply_does_not_count_nothing() {
-        let none = "Ready.\n\nFiles changed in this turn: 0";
-        assert_eq!(whole(none), "Ready.");
-        for said in [
-            "Ready.\n\nFiles changed in this turn: 10",
-            "Files changed in this turn: 0\n\nReady.",
-            "Ready.",
-        ] {
-            assert_eq!(whole(said), said);
-        }
-        assert_eq!(whole("Files changed in this turn: 0"), "");
     }
 
     #[test]

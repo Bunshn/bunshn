@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use bunshn_client::asks::{ASKED_AFTER, asked_at, waits};
 use bunshn_client::goals;
 use bunshn_client::questions::page;
-use bunshn_client::reports::{Stands, UNCONFIRMED, age, outcome, stands, whole};
+use bunshn_client::reports::{Stands, age, body, outcome, stands};
+use bunshn_client::words::NOT_CONFIRMED;
 use bunshn_client::workers::{self as shared, State as Goes};
 use bunshn_protocol::{
     Approval, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request, Response,
@@ -197,7 +198,7 @@ impl State {
             },
         )];
         if open {
-            let reply = model::blocks(whole(r.reply.unwrap_or_default()));
+            let reply = model::blocks(body(r.reply.unwrap_or_default()));
             let refs = model::refs(&reply.join("\n\n"));
             let mut docs = match latest {
                 true => self.docs(&id),
@@ -211,7 +212,7 @@ impl State {
                 Given {
                     question: question.to_owned(),
                     answer: passed.unwrap_or(answer).to_owned(),
-                    note: passed.map_or("", |_| UNCONFIRMED).to_owned(),
+                    note: passed.map_or("", |_| NOT_CONFIRMED).to_owned(),
                 }
             });
             let body = WholeReport {

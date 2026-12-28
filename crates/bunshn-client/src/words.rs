@@ -5,6 +5,9 @@ use std::cell::RefCell;
 use bunshn_protocol::{Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
+/// Beside an answer in a report that begins with `PASSED_ON`: it is not the user's own.
+pub const NOT_CONFIRMED: &str = "Passed on by the main agent, not confirmed by you";
+
 /// `38s` under a minute, then `2m 5s`.
 pub fn fmt_secs(s: i64) -> String {
     if s < 60 {
