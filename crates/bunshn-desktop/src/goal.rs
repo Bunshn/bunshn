@@ -943,6 +943,7 @@ impl BunshnApp {
             };
             let fields = div()
                 .flex()
+                .flex_wrap()
                 .gap(px(16.))
                 .child(field("Rounds", rounds, 56., pal))
                 .child(field("Cost", money, 64., pal))

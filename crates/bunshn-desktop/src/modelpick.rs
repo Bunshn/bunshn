@@ -270,6 +270,7 @@ impl BunshnApp {
             .label(label.join(" · "))
             .small()
             .w(px(width))
+            .max_w_full()
             .dropdown_caret(true);
         self.pick_popover(target, trigger, width, Anchor::TopRight, cx)
     }

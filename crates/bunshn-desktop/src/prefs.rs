@@ -450,20 +450,16 @@ pub(crate) fn row(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
+    wrapping()
         .min_h(px(46.))
         .px(px(16.))
         .py(px(8.))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
+            label_side()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
+                .debug_selector(|| "row-text".into())
                 .child(
                     div()
                         .text_size(px(crate::theme::text::MD))
@@ -479,14 +475,36 @@ pub(crate) fn row(
                     )
                 }),
         )
-        .child(div().flex_none().child(control))
+        .child(control_side().child(control))
         .into_any_element()
 }
 
+/// The least room a row's label keeps before its control takes a line of its own.
+const LABEL_MIN: f32 = 220.;
+
+/// A row of a label and its controls, which breaks between them when they do not fit.
+fn wrapping() -> Div {
+    div().flex().flex_wrap().items_center().gap_x_4().gap_y_2()
+}
+
+/// Takes all the room beside the controls: the large share leaves them their own width.
+fn label_side() -> Div {
+    div().flex_basis(px(LABEL_MIN)).flex_grow(10_000.).min_w_0()
+}
+
+/// As wide as what it holds beside the label, and as wide as the row below it.
+fn control_side() -> Div {
+    let d = div().flex().flex_wrap().items_center().gap_4();
+    d.flex_grow(1.).min_w_0().max_w_full()
+}
+
+/// A control of this width beside its label, and as wide as the row below it.
+pub(crate) fn sized(w: f32) -> Div {
+    div().w(px(w)).min_w_0().flex_grow(1.)
+}
+
 fn pick(sel: &Entity<Choice>, w: f32) -> Div {
-    div()
-        .w(px(w))
-        .child(Select::new(sel).small().menu_width(px(w.max(220.))))
+    sized(w).child(Select::new(sel).small().menu_width(px(w.max(220.))))
 }
 
 /// A title strip to drag the window by. At the right of the window it stops short of the caption
@@ -1489,8 +1507,7 @@ impl BunshnApp {
             None => div(),
         };
         let input = |state: &Entity<InputState>, w: f32| {
-            div()
-                .w(px(w))
+            sized(w)
                 .font_family(theme::mono())
                 .child(Input::new(state).small())
         };
@@ -1590,8 +1607,7 @@ impl BunshnApp {
                 cx.notify();
             }));
         rows.push(row(pal, "Archive settled threads", None, auto));
-        let own = div()
-            .w(px(340.))
+        let own = sized(340.)
             .font_family(theme::mono())
             .child(Input::new(&self.prefs.own_editor).small());
         rows.push(row(
@@ -2146,50 +2162,59 @@ impl BunshnApp {
             rows.push(
                 div()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
+                        wrapping()
                             .min_h(px(56.))
                             .px(px(16.))
                             .py(px(8.))
                             .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .rounded(px(8.))
-                                    .bg(pal.accent)
+                                label_side()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(
-                                        icon(crate::providers::glyph(p))
-                                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                            .text_color(pal.muted_fg),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
+                                    .gap_4()
                                     .child(
                                         div()
-                                            .text_size(px(crate::theme::text::MD))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(h.name),
+                                            .flex_none()
+                                            .size(px(32.))
+                                            .rounded(px(8.))
+                                            .bg(pal.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                icon(crate::providers::glyph(p))
+                                                    .with_size(Size::Size(px(
+                                                        crate::theme::glyph::MD,
+                                                    )))
+                                                    .text_color(pal.muted_fg),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(crate::theme::text::SM))
-                                            .text_color(pal.muted_fg)
-                                            .child(status),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::theme::text::MD))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(h.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::theme::text::SM))
+                                                    .text_color(pal.muted_fg)
+                                                    .child(status),
+                                            ),
                                     ),
                             )
-                            .child(div().flex().flex_col().items_end().child(model))
-                            .child(switch),
+                            .child(
+                                control_side()
+                                    .justify_between()
+                                    .child(div().flex().flex_col().min_w_0().child(model))
+                                    .child(switch),
+                            ),
                     )
                     .children(suggests)
                     .into_any_element(),
@@ -2204,7 +2229,10 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, Styled as _, TestAppContext,
+        VisualTestContext, div, point, px, size,
+    };
 
     use super::{Page, Request};
     use crate::{drawn, settings_window::SETTINGS, windows};
@@ -2221,6 +2249,33 @@ mod tests {
             branch_prefix: "bunshn/".into(),
             author: None,
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_row_puts_its_control_on_a_line_of_its_own(cx: &mut TestAppContext) {
+        let (_, cx) = drawn::main_window(cx);
+        let mut at = |width: f32| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(600.)), |_, cx| {
+                let control = super::sized(270.)
+                    .h(px(24.))
+                    .debug_selector(|| "control".into());
+                div().w(px(width)).child(super::row(
+                    &crate::theme::palette(cx),
+                    "Inbox: show a thread in",
+                    Some("A thread whose sub-thread needs you appears once"),
+                    control,
+                ))
+            });
+            let text = cx.debug_bounds("row-text").unwrap();
+            (text, cx.debug_bounds("control").unwrap())
+        };
+        let (text, control) = at(800.);
+        assert!(control.left() > text.right(), "beside: {control:?}");
+        assert!((control.size.width - px(270.)).abs() < px(1.));
+        let (text, control) = at(360.);
+        assert!(control.top() >= text.bottom(), "below: {control:?}");
+        assert_eq!(text.size.width, px(328.));
+        assert_eq!(control.size.width, px(328.));
     }
 
     /// A field loses no focus when its window goes.
