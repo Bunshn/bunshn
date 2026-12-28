@@ -268,7 +268,7 @@ mod tests {
         for ok in ["in/f", "a/up/f", "chain/../in/f", "in/none"] {
             assert_eq!(away(&dir.join(ok)), None, "{ok}");
         }
-        assert_eq!(read_to_string(&dir.join("a/up/f")).unwrap(), "text");
+        assert_eq!(read_to_string(dir.join("a/up/f")).unwrap(), "text");
         for out in ["a/out", "a/out/f", "a/up/../out/f", "chain/x/y", "file"] {
             let at = dir.join(out);
             assert!(away(&at).unwrap().contains("no-such-share"), "{out}");
@@ -283,9 +283,9 @@ mod tests {
             assert!(at.is_there() && !at.is_a_dir() && !at.is_a_file());
         }
         // The link itself is here.
-        assert!(symlink_metadata(&dir.join("a/out")).is_ok());
-        assert!(symlink_metadata(&dir.join("a/out/f")).is_err());
-        assert!(metadata(&dir.join("circle/x")).is_err());
+        assert!(symlink_metadata(dir.join("a/out")).is_ok());
+        assert!(symlink_metadata(dir.join("a/out/f")).is_err());
+        assert!(metadata(dir.join("circle/x")).is_err());
         // The user has opened a folder behind it.
         opened([dir.join("chain/p")], || {
             assert_eq!(away(&dir.join("chain/p/f")), None);

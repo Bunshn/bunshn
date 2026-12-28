@@ -2045,7 +2045,11 @@ mod tests {
         let both = json!({"enabledPlugins": {"x@corp": true},
             "extraKnownMarketplaces": {"corp": {"source": source}}});
         write(&dir, ".claude/settings.json", both.to_string());
-        std::fs::remove_dir(root.join("SECRET/x/in")).unwrap();
+        let link = root.join("SECRET/x/in");
+        // It is a folder on Windows only.
+        fs::remove_dir(&link)
+            .or_else(|_| fs::remove_file(&link))
+            .unwrap();
         assert!(!read(&all).unwrap().lasts);
 
         let root = temp_dir("trust-plugin-around");
