@@ -23,6 +23,7 @@ use gpui_kit::component::{WindowExt as _, input::Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::linked_image::{self, Source};
 use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon, theme::palette, timeline::Item};
 
@@ -745,17 +746,69 @@ impl BunshnApp {
             }))
     }
 
+    /// Shows a picture of a sent message large. Here is only a small copy, so the server is asked.
+    fn open_sent(
+        &mut self,
+        thread: &ThreadId,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = Source::Sent(thread.clone(), path.to_owned());
+        self.show_picture(source.clone(), window, cx);
+        let ready = self.linked_images.read(cx).state(&source);
+        if matches!(ready, Some(linked_image::State::Ready { .. })) {
+            return;
+        }
+        let read = Request::ReadImage {
+            thread_id: thread.clone(),
+            path: path.to_owned(),
+        };
+        let (tell, bytes) = async_channel::bounded(1);
+        self.request_in(read, window, cx, move |_, reply, _, _| {
+            let bytes = match reply {
+                Some(Ok(Response::Image(bytes))) => Ok(bytes),
+                Some(Err(e)) => Err(anyhow::anyhow!(e)),
+                // Without a word it says that the connection went.
+                _ => return,
+            };
+            let _ = tell.try_send(bytes);
+        });
+        linked_image::load_sent(&self.linked_images, source, bytes, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thumb_for_test(&mut self, path: &str) {
+        let mut png = Cursor::new(Vec::new());
+        let dot = image::DynamicImage::new_rgb8(120, 80);
+        dot.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let thumb = thumbnail(png.get_ref());
+        self.attached.thumbs.insert(path.to_owned(), thumb);
+    }
+
     /// The files a sent message names: thumbnails of images, names of the rest.
-    pub(crate) fn render_sent_files(&self, paths: &[&str], cx: &App) -> Div {
+    pub(crate) fn render_sent_files(
+        &self,
+        thread: &ThreadId,
+        paths: &[&str],
+        cx: &mut Context<Self>,
+    ) -> Div {
         let pal = palette(cx);
         let file = |path: &&str| {
             let name = SharedString::from(file_name(path).to_owned());
             match self.attached.thumbs.get(*path).cloned().flatten() {
-                Some(t) => img(t)
-                    .h(px(96.))
-                    .max_w(px(240.))
-                    .rounded(px(10.))
-                    .into_any_element(),
+                Some(t) => {
+                    let (thread, path) = (thread.clone(), (*path).to_owned());
+                    div()
+                        .id(SharedString::from(format!("sent-{path}")))
+                        .debug_selector(|| "sent".into())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_sent(&thread, &path, window, cx);
+                        }))
+                        .child(img(t).h(px(96.)).max_w(px(240.)).rounded(px(10.)))
+                        .into_any_element()
+                }
                 None => div()
                     .flex()
                     .items_center()

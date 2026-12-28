@@ -1,4 +1,4 @@
-//! The picture in the Preview tab: the wheel or a pinch zooms, a drag pans (`image_zoom.rs` has
+//! A picture shown large (`viewer.rs`): the wheel or a pinch zooms, a drag pans (`image_zoom.rs` has
 //! the numbers).
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -30,27 +30,21 @@ pub(crate) struct ImageView {
     drag: Option<Point<Pixels>>,
     /// Where the view was last drawn.
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    focus: FocusHandle,
 }
 
 impl ImageView {
-    pub(crate) fn new(cache: Entity<Cache>, source: Source, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(cache: Entity<Cache>, source: Source) -> Self {
         Self {
             cache,
             source,
             zoom: Zoom::default(),
             drag: None,
             bounds: Rc::default(),
-            focus: cx.focus_handle(),
         }
     }
 
     pub(crate) fn source(&self) -> &Source {
         &self.source
-    }
-
-    pub(crate) fn is_focused(&self, window: &Window) -> bool {
-        self.focus.is_focused(window)
     }
 
     fn image(&self, cx: &App) -> Option<Arc<RenderImage>> {
@@ -83,7 +77,6 @@ impl ImageView {
     }
 
     fn press(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
         cx.stop_propagation();
         if ev.click_count == 2 {
             self.drag = None;
@@ -113,7 +106,7 @@ impl ImageView {
         }
     }
 
-    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         let pressed = &ev.keystroke;
         let with = pressed.modifiers;
         // With these it is a shortcut, such as the window's own zoom.
@@ -124,9 +117,8 @@ impl ImageView {
             "+" | "=" => self.change(None, window, cx, |zoom, f, at| zoom.by(f, STEP, at)),
             "-" => self.change(None, window, cx, |zoom, f, at| zoom.by(f, 1. / STEP, at)),
             "0" => self.change(None, window, cx, |zoom, _, _| *zoom = Zoom::default()),
-            _ => return,
+            _ => {}
         }
-        cx.stop_propagation();
     }
 }
 
@@ -189,7 +181,6 @@ impl Render for ImageView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .track_focus(&self.focus)
             .when(pannable, |d| {
                 if dragging {
                     d.cursor_grabbing()
@@ -211,7 +202,6 @@ impl Render for ImageView {
                 });
                 cx.stop_propagation();
             }))
-            .on_key_down(cx.listener(Self::key))
             .child(picture)
             .when(!self.zoom.fits(now), |d| {
                 d.child(
@@ -241,57 +231,11 @@ impl Render for ImageView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{
-        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size,
-    };
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
 
     use super::{ImageView, STEP};
     use crate::linked_image::{Cache, Source};
-    use crate::settings::PanelTab;
-    use crate::{BunshnApp, drawn, keymap, theme};
-
-    /// The app with a large picture open beside the chat, just clicked.
-    fn rig(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
-        let (app, cx) = drawn::app(cx);
-        app.update_in(cx, |app, window, cx| {
-            keymap::bind(&Default::default(), cx);
-            app.put_project("local".into(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
-            app.select(app.threads[0].id.clone(), window, cx);
-            let source = Source::Web("https://example.com/a.png".parse().unwrap());
-            app.linked_images
-                .update(cx, |cache, _| cache.put(source.clone(), 6000, 4000));
-            app.open_image_preview(source, window, cx);
-        });
-        cx.run_until_parked();
-        let at = cx.debug_bounds("image-view").expect("a picture").center();
-        cx.simulate_click(at, Modifiers::default());
-        (app, cx)
-    }
-
-    #[gpui_kit::test]
-    fn shortcuts_go_on_after_its_tab_is_left(cx: &mut TestAppContext) {
-        let (app, cx) = rig(cx);
-        let sidebar =
-            |cx: &mut VisualTestContext| app.read_with(cx, |a, _| a.settings.sidebar_open);
-        let before = sidebar(cx);
-        cx.simulate_keystrokes("secondary-b");
-        assert_ne!(sidebar(cx), before, "with the picture in front");
-        app.update_in(cx, |app, window, cx| {
-            app.pick_tab(PanelTab::Context, window, cx)
-        });
-        cx.run_until_parked();
-        cx.simulate_keystrokes("secondary-b");
-        assert_eq!(sidebar(cx), before, "with another tab in front");
-        app.update_in(cx, |app, window, cx| {
-            assert!(app.panel_focus.is_focused(window));
-            // Only the picture's own focus moves.
-            window.focus(&app.focus, cx);
-            app.pick_tab(PanelTab::Preview, window, cx);
-            app.pick_tab(PanelTab::Context, window, cx);
-            assert!(app.focus.is_focused(window));
-        });
-    }
+    use crate::theme;
 
     #[gpui_kit::test]
     fn the_readout_follows_the_size_of_the_view(cx: &mut TestAppContext) {
@@ -304,7 +248,7 @@ mod tests {
             let source = Source::Web("https://example.com/a.png".parse().unwrap());
             let cache = cx.new(|_| Cache::default());
             cache.update(cx, |cache, _| cache.put(source.clone(), 6000, 4000));
-            ImageView::new(cache, source, cx)
+            ImageView::new(cache, source)
         });
         cx.simulate_resize(size(px(600.), px(400.)));
         view.update_in(cx, |view, window, cx| {

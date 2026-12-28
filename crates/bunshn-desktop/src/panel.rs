@@ -16,7 +16,6 @@ use crate::BunshnApp;
 use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::place::{Left, Places, Strip};
-use crate::preview::Preview;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
@@ -452,12 +451,6 @@ impl BunshnApp {
     /// Make `tab` the front one of its strip, opening it if it is closed, and load what it needs.
     pub(crate) fn show_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
         self.offers.dots.retain(|(t, _)| *t != tab);
-        // The picture lives on behind another tab, and shortcuts need a focus that is drawn.
-        if tab != PanelTab::Preview
-            && matches!(&self.preview, Some(Preview::Image(view)) if view.read(cx).is_focused(window))
-        {
-            window.focus(&self.panel_focus, cx);
-        }
         self.settings.places.open(tab);
         match tab {
             PanelTab::Diff => {
@@ -489,7 +482,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if tab == PanelTab::Preview {
-            self.clear_preview(cx);
+            self.clear_preview();
         }
         if tab == PanelTab::Thread {
             self.kids.panel = None;
@@ -523,7 +516,7 @@ impl BunshnApp {
     pub(crate) fn front_tool(&self, strip: Strip) -> PanelTab {
         // Show the Preview tab while it has content.
         match self.settings.places.front(strip) {
-            PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
+            PanelTab::Preview if !self.preview => PanelTab::Context,
             PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
             PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
@@ -536,7 +529,7 @@ impl BunshnApp {
         let tabs = self.settings.places.tabs(strip);
         tabs.iter()
             .copied()
-            .filter(|&t| t != PanelTab::Preview || self.preview.is_some())
+            .filter(|&t| t != PanelTab::Preview || self.preview)
             .filter(|&t| t != PanelTab::Thread || self.kid_in_panel().is_some())
             .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
             .filter(|&t| t != PanelTab::Log || self.pull.log.is_some())

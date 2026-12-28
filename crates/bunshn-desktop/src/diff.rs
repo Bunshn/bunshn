@@ -1803,11 +1803,13 @@ impl BunshnApp {
         if files.is_empty() {
             return line.into_any_element();
         }
+        let thread = self.selected.clone();
+        let sent = thread.map(|id| self.render_sent_files(&id, &files, cx));
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(self.render_sent_files(&files, cx))
+            .children(sent)
             .child(line)
             .into_any_element()
     }
