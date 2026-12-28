@@ -354,6 +354,10 @@ stops each Claude that runs with those settings; the chats go on with your next 
 Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
 alone.
 
+The same card asks for OpenCode, Codex and Antigravity, and names what each would load. Your answer is
+for all of them. Codex also needs your yes to a project's hooks in Codex itself. Antigravity cannot
+start without the project's settings: there, "Go on without" ends the turn and your prompt is not sent.
+
 ## The chat
 
 - Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,

@@ -22903,6 +22903,127 @@ async fn codex_waits_for_a_yes_to_the_projects_settings() {
     waits_for_a_yes(Provider::Codex, false).await;
 }
 
+/// With the real harness: no plugin or tool server of the project runs before the yes, after "Go on
+/// without" or once the yes is taken back. Needs a config folder of its own and no sign-in:
+/// `BUNSHN_THROWAWAY=<dir>`, with `CODEX_HOME=<dir>/codex` or all of `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`
+/// and `HOME`/`USERPROFILE` in it.
+async fn real_harness_waits_for_a_yes(provider: Provider) {
+    let own = PathBuf::from(std::env::var_os("BUNSHN_THROWAWAY").expect("BUNSHN_THROWAWAY"));
+    let needs: &[&str] = match provider {
+        Provider::Codex => &["CODEX_HOME"],
+        _ => &[
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ],
+    };
+    for var in needs {
+        let dir = std::env::var_os(var).unwrap_or_else(|| panic!("{var}"));
+        assert!(Path::new(&dir).starts_with(&own), "{var}");
+    }
+    let settings = own.join("codex/config.toml");
+    let before = std::fs::read(&settings).ok();
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let mark = |kind: &str| dir.join(format!("ran-{kind}"));
+    let bring = |n: usize| {
+        let out = mark("mcp").display().to_string();
+        let run = match cfg!(windows) {
+            true => vec!["cmd".to_owned(), "/c".into(), format!("echo x>{out}")],
+            false => vec!["sh".to_owned(), "-c".into(), format!("touch {out}")],
+        };
+        let mcp = serde_json::json!({"mcp": {"mk": {"type": "local", "command": run}}});
+        put(&dir, "opencode.json", &mcp.to_string());
+        let out = mark("plugin").display().to_string().replace('\\', "/");
+        let plugin = format!(
+            "import {{writeFileSync}} from 'fs';\nwriteFileSync('{out}', '{n}');\nexport default async () => ({{}});\n"
+        );
+        put(&dir, ".opencode/plugins/a.js", &plugin);
+        let args = serde_json::json!(run[1..]);
+        let codex = format!(
+            "# {n}\n[mcp_servers.mk]\ncommand = \"{}\"\nargs = {args}\n",
+            run[0]
+        );
+        put(&dir, ".codex/config.toml", &codex);
+    };
+    let ran = || ["mcp", "plugin"].map(|k| mark(k).exists());
+    bring(0);
+    let mut config = config(&data);
+    config.opencode_acp = false;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, provider).await;
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    let project_id = rig.project.id.clone();
+    let id = project_id.clone();
+    let list = Request::ListCommands {
+        project_id: id,
+        provider,
+    };
+    rig.call(list).await;
+    assert_eq!(ran(), [false; 2], "listing");
+    let long = Duration::from_secs(6);
+    for (n, yes) in [(0, false), (1, true), (2, false)] {
+        bring(n);
+        rig.events.clear();
+        rig.prompt("hi").await;
+        let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ran(), [false; 2], "before the answer {n}");
+        let answer = match yes {
+            true => ApprovalDecision::AllowOnce,
+            false => ApprovalDecision::Deny,
+        };
+        rig.answer(&id, answer, None).await;
+        // Without a model the turn may fail; what counts is what was started.
+        tokio::time::sleep(long).await;
+        let expected = [yes, yes && provider == Provider::OpenCode];
+        assert_eq!(ran(), expected, "after the answer {n}");
+        let (thread_id, start) = (me.clone(), false);
+        let Response::ToolServers(servers) = rig
+            .call(Request::ListToolServers { thread_id, start })
+            .await
+        else {
+            panic!("tool servers")
+        };
+        let has = servers.iter().any(|s| s.name == "mk");
+        assert_eq!(has, yes, "{n}: {servers:?}");
+        let thread_id = me.clone();
+        let _ = rig.try_call(Request::Interrupt { thread_id }).await;
+        while rig.snapshot_thread(&me).await.status == ThreadStatus::Working {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if yes {
+            let project_id = project_id.clone();
+            rig.call(Request::ForgetActionsTrust { project_id }).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        for kind in ["mcp", "plugin"] {
+            let _ = std::fs::remove_file(mark(kind));
+        }
+    }
+    assert_eq!(
+        std::fs::read(&settings).ok(),
+        before,
+        "Codex's own settings"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_opencode_waits_for_a_yes() {
+    real_harness_waits_for_a_yes(Provider::OpenCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_codex_waits_for_a_yes() {
+    real_harness_waits_for_a_yes(Provider::Codex).await;
+}
+
 /// Antigravity cannot leave them out: without a yes it does not start. Grok asks by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn antigravity_does_not_start_before_a_yes() {
