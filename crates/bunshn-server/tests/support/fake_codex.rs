@@ -19,7 +19,8 @@
 //! concerns. A goal (`thread/goal/set`) begins a turn of its own for every round, as Codex 0.180
 //! does (`Fake::rounds`); `[own goal]` has the model set one itself, `[unseen goal]` begins a round
 //! after the turn, of a goal that was never told.
-//! With a file `hang-start` there, that thread is never opened.
+//! With a file `hang-start` there, that thread is never opened, with `slow-start` a new one late,
+//! and with `hold-start` once that file is gone. `hold-resume` is the same for one that is resumed.
 
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -49,6 +50,8 @@ struct Fake {
     /// Codex thread id -> cwd.
     threads: HashMap<String, String>,
     next: u32,
+    /// How often it was asked for its settings.
+    reads: u32,
     /// Codex thread -> its `[hang]` turn, which still has late events to send.
     hung: HashMap<String, String>,
     /// Codex thread -> its goal.
@@ -317,6 +320,13 @@ impl Fake {
         let id = m["params"]["threadId"].as_str().unwrap_or_default();
         let method = m["method"].as_str().unwrap_or_default();
         match method {
+            // Its own thread ends with that, and stays to be resumed.
+            "thread/archive" if self.threads.contains_key(id) => {
+                let cwd = self.threads.remove(id).unwrap_or_default();
+                log(&cwd, &format!("ended {id}"));
+                self.reply(&m["id"], json!({}));
+            }
+            "thread/unarchive" => self.reply(&m["id"], json!({})),
             "thread/archive" | "thread/delete" => {
                 let archive = method == "thread/archive";
                 let found = self.agents.get(id).filter(|a| {
@@ -417,6 +427,7 @@ fn main() {
         },
         threads: HashMap::new(),
         next: 0,
+        reads: 0,
         hung: HashMap::new(),
         goals: HashMap::new(),
         asked: HashMap::new(),
@@ -444,6 +455,12 @@ fn main() {
                     log(cwd, "not ready");
                     continue;
                 }
+                if PathBuf::from(cwd).join("slow-start").exists() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                while PathBuf::from(cwd).join("hold-start").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 fake.open(&id, thread, p);
             }
             "thread/resume" => {
@@ -457,6 +474,9 @@ fn main() {
                 }
                 let holds = fake.goals.contains_key(&thread);
                 log(cwd, &format!("resume {thread} {p}{}", if holds { " LOOSE" } else { "" }));
+                while PathBuf::from(cwd).join("hold-resume").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 fake.open(&id, thread, p);
             }
             "turn/start" => {
@@ -467,6 +487,7 @@ fn main() {
                     .unwrap_or_default()
                     .to_owned();
                 log(&cwd, &format!("turn {p}"));
+                log(&cwd, &format!("config reads {}", fake.reads));
                 if PathBuf::from(&cwd).join("fake-fail").exists() {
                     send(&json!({"id": id, "error": {"code": -32000, "message": "limit reached"}}));
                     continue;
@@ -613,7 +634,7 @@ fn main() {
                 }
             }
             "config/read" => {
-                log(p["cwd"].as_str().unwrap_or("."), "config/read");
+                fake.reads += 1;
                 let known = json!({"good": {"command": "x"}});
                 fake.reply(&id, json!({"config": {"mcp_servers": known}}))
             }
@@ -624,6 +645,12 @@ fn main() {
             },
             // Without a plan: signed out.
             "account/read" => fake.reply(&id, json!({"account": null, "requiresOpenaiAuth": true})),
+            "thread/inject_items" => {
+                let thread = p["threadId"].as_str().unwrap_or_default();
+                let cwd = fake.threads.get(thread).cloned().unwrap_or_default();
+                log(&cwd, &format!("inject {}", p["items"]));
+                fake.reply(&id, json!({}));
+            }
             "config/mcpServer/reload" => fake.reply(&id, json!({})),
             // As Codex 0.179 answers.
             "mcpServerStatus/list" => fake.reply(&id, json!({"data": [

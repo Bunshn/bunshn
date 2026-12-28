@@ -12,7 +12,8 @@ use std::{
 use bunshn_client::words::used_tool;
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
-    PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    PermissionMode, PlanEntry, PlanStatus, ProjectId, ProtoError, Provider, Role, ThreadId,
+    ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -22,6 +23,7 @@ use crate::{
     checkpoint::fail_turn,
     goalcheck::{self, Judge, Rounds},
     limits::only_reads,
+    project_trust::{self, Look},
     provider::{
         Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, plan_mode,
         still_running, unused,
@@ -163,6 +165,8 @@ struct Session {
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     folders: Vec<String>,
+    /// `project_trust::Look::open` that it started with.
+    open: Option<String>,
     cwd: String,
     /// The agent takes images in prompts (`promptCapabilities.image`).
     images: std::sync::atomic::AtomicBool,
@@ -273,8 +277,15 @@ impl AcpAdapter {
     }
 
     /// Start the process, handshake, and open or resume the ACP session.
-    async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+    async fn start_session(&self, ctx: &ThreadCtx, look: Look) -> anyhow::Result<Arc<Session>> {
         let spec = &self.0.spec;
+        if self.refuses(ctx, &look) {
+            anyhow::bail!(
+                "it has no way to start without the project's settings, which you have not said \
+                 yes to. Your prompt was not sent. Send it again to be asked again, or use another \
+                 harness"
+            );
+        }
         if ctx.thread.tools.is_some() {
             anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
         }
@@ -291,6 +302,18 @@ impl AcpAdapter {
         for (k, v) in (spec.env)(ctx) {
             cmd.env(k, v);
         }
+        if ctx.thread.provider == Provider::OpenCode && look.open.is_none() {
+            let env = (spec.env)(ctx);
+            let config = env.iter().find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT");
+            let config = config.and_then(|(_, v)| serde_json::from_str(v).ok());
+            let mut config = config.unwrap_or_else(|| json!({}));
+            cmd.envs(project_trust::close_opencode(
+                &self.0.store,
+                ctx,
+                &mut config,
+            ));
+            cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        }
         let session = Arc::new(Session {
             generation: self
                 .0
@@ -301,6 +324,7 @@ impl AcpAdapter {
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders,
+            open: look.open,
             cwd: ctx.cwd.clone(),
             images: Default::default(),
             proc: OnceLock::new(),
@@ -552,6 +576,7 @@ impl AcpAdapter {
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
         let _starting = start.lock().await;
+        let mut look = self.look(ctx).await;
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
         if let Some(s) = existing {
             if s.model == ctx.thread.model
@@ -560,15 +585,58 @@ impl AcpAdapter {
                 && s.picked == ctx.thread.agent
                 && s.folders == granted(&self.0.spec, ctx)
                 && s.cwd == ctx.cwd
+                && s.open == look.open
+                && !self.refuses(ctx, &look)
             {
                 return Ok(s);
             }
             s.proc().kill();
             self.thread_state(&ctx.thread.id, |t| t.session = None);
         }
-        let s = self.start_session(ctx).await?;
-        self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
-        Ok(s)
+        loop {
+            let s = self.start_session(ctx, look.clone()).await?;
+            self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
+            // From here on `end_open` finds it. What changed before that shows now.
+            let now = self.look(ctx).await;
+            if now.open == look.open && !self.refuses(ctx, &now) {
+                return Ok(s);
+            }
+            look = now;
+            s.proc().kill();
+            self.thread_state(&ctx.thread.id, |t| t.session = None);
+        }
+    }
+
+    /// What the thread's agent may have of the project's settings. Grok sees to that itself.
+    async fn look(&self, ctx: &ThreadCtx) -> Look {
+        match ctx.thread.provider {
+            Provider::Grok => Look {
+                open: None,
+                waits: false,
+            },
+            _ => project_trust::look(&self.0.store, ctx).await,
+        }
+    }
+
+    /// Antigravity cannot be started without the project's settings, so it is not without a yes.
+    fn refuses(&self, ctx: &ThreadCtx, look: &Look) -> bool {
+        ctx.thread.provider == Provider::Antigravity && look.waits
+    }
+
+    /// End every agent of `project` that has its settings, also at work: the user took their yes
+    /// back.
+    pub fn end_open(&self, project: &ProjectId) {
+        let open = |t: &ThreadState| t.session.clone().filter(|s| s.open.is_some());
+        let all: Vec<_> = lock(&self.0.threads).values().filter_map(open).collect();
+        for s in all {
+            let ctx = lock(&self.0.store).ctx(&s.thread_id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            // `on_exit` then ends the turn as Stop does.
+            s.state().interrupting = true;
+            s.proc().kill();
+        }
     }
 
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {

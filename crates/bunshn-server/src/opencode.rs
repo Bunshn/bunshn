@@ -99,6 +99,14 @@ impl OpenCode {
         }
     }
 
+    /// See [`crate::opencode_http::OpenCodeHttp::end_open`].
+    pub fn end_open(&self, project: &bunshn_protocol::ProjectId) {
+        match self {
+            Self::Http(a) => a.end_open(project),
+            Self::Acp(a) => a.end_open(project),
+        }
+    }
+
     pub async fn list_agents(
         &self,
         ctx: &ThreadCtx,
