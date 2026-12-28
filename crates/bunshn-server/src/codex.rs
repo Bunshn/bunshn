@@ -662,14 +662,19 @@ impl CodexAdapter {
         let item = json!({"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}]});
         let p = json!({"threadId": codex_thread, "items": [item]});
-        match self.ask("thread/inject_items", p).await {
-            Ok(_) => {
-                let told = lock(&self.0.store).set_config(&key, Some(codex_thread));
-                if let Err(e) = told {
-                    eprintln!("codex: noting that it has the instructions: {}", e.message);
-                }
-            }
-            Err(e) => eprintln!("codex: the project's instructions: {e}"),
+        // Before: it could compact as soon as it has them.
+        self.note_told(&ctx.thread.id, Some(codex_thread));
+        if let Err(e) = self.ask("thread/inject_items", p).await {
+            self.note_told(&ctx.thread.id, None);
+            eprintln!("codex: the project's instructions: {e}");
+        }
+    }
+
+    /// Which Codex thread has the project's instructions.
+    fn note_told(&self, thread: &ThreadId, codex_thread: Option<&str>) {
+        let noted = lock(&self.0.store).set_config(&told_key(thread), codex_thread);
+        if let Err(e) = noted {
+            eprintln!("codex: noting who has the instructions: {}", e.message);
         }
     }
 
@@ -1497,6 +1502,10 @@ impl CodexAdapter {
                     lock(&self.0.agents).remove(id);
                 }
                 if let Some(t) = self.thread_of(&params) {
+                    // Also of a turn that was given up.
+                    if method == "item/completed" && params["item"]["type"] == "contextCompaction" {
+                        self.note_told(&t, None);
+                    }
                     if let Some(rank) = self.abandoned(&t, &params) {
                         // It can still start agents.
                         if is_agent_item(&params["item"]) {
@@ -1610,13 +1619,6 @@ impl CodexAdapter {
                 );
             }
             return;
-        }
-        // Also when the turn was given up meanwhile.
-        if method == "item/completed"
-            && p["item"]["type"] == "contextCompaction"
-            && let Err(e) = lock(&self.0.store).set_config(&told_key(thread_id), None)
-        {
-            eprintln!("codex: the instructions are gone: {}", e.message);
         }
         let mut runs = lock(&self.0.runs);
         if method == "item/completed"

@@ -203,10 +203,11 @@ impl Reading {
                 }
                 for to in paths {
                     // Which it counts from depends on whose list it is.
-                    let mut bases = vec![dir, &*folder, repository(dir)];
+                    let mut bases = vec![dir.to_owned(), repository(dir).to_owned()];
                     bases.dedup();
+                    bases.extend(folders(&file));
                     for base in bases {
-                        let found = self.follow(&file, base, &to, place, does);
+                        let found = self.follow(&file, &base, &to, place, does);
                         files.extend(found.into_iter().flat_map(|(_, files)| files));
                     }
                 }
@@ -1179,6 +1180,19 @@ mod tests {
         fs::create_dir_all(dir.join(".agents")).unwrap();
         file_link(&dir.join(".agents/agents"), &dir.join("real/deep"));
         covered(&dir, "real/tools/hooks.json");
+        let dir = temp_dir("others-lists-link");
+        write(
+            &dir,
+            "real/plugins.json",
+            r#"{"entries": [{"path": "more"}]}"#,
+        );
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        if file_link(
+            &dir.join(".agents/plugins.json"),
+            &dir.join("real/plugins.json"),
+        ) {
+            covered(&dir, "real/more/hooks.json");
+        }
         // Tabs, and ends of a line that not all take for one.
         for list in [
             "plugins:\n  -\t../more",

@@ -144,13 +144,9 @@ pub fn listed(skills: &Value, name: &str) -> Listed {
 /// Every file of the project that `/name` could be and that wants something.
 pub fn look(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
     let mut search = Search::new(name);
-    let folder = name.rsplit_once(':').map(|(folder, _)| Path::new(folder));
-    let tops = roots("", places);
     for dir in roots(name, places) {
         // Of `/apps/web:deploy` the project is above that folder.
-        let below = folder.filter(|f| dir.ends_with(f) && !tops.contains(&dir));
-        let above = below.and_then(|f| dir.ancestors().nth(f.components().count()));
-        search.root = root_of(&places.cwd, above.unwrap_or(&dir));
+        search.root = root_of(&places.cwd, &top_of(places, &dir));
         search.claude_folder(&dir.join(".claude"));
     }
     if let Listed::Project { below } = listed
@@ -202,6 +198,20 @@ pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
         new
     });
     roots
+}
+
+/// The nearest folder that `dir` is in, or is, of those that Claude goes by: the opened one, those
+/// above it, their main checkouts and the additional ones.
+fn top_of(places: &Places, dir: &Path) -> PathBuf {
+    let real = places.cwd.canonicalize().ok();
+    let cwds = [Some(&places.cwd), real.as_ref()].into_iter().flatten();
+    let above = cwds.flat_map(|cwd| cwd.ancestors());
+    let mains = above.clone().filter_map(main_checkout);
+    let folders = places.folders.iter().map(PathBuf::from);
+    let all = above.map(Path::to_path_buf).chain(mains).chain(folders);
+    let all = all.filter(|top| dir.starts_with(top));
+    all.max_by_key(|top| top.components().count())
+        .unwrap_or_else(|| dir.to_path_buf())
 }
 
 /// The Git folder of the worktree `dir`, and that of its main checkout.
@@ -263,9 +273,11 @@ pub fn inside(root: Option<&PathBuf>, path: &Path) -> bool {
 }
 
 /// The same for the file `name` of `dir`, as [`rest_of`] names it. An odd name is not that of the
-/// file, so another one could have it.
+/// file, so another one could have it. No step on the way may be outside, as its name is then.
 pub fn inside_as(root: Option<&PathBuf>, dir: &Path, name: &str) -> bool {
-    !name.contains('<') && inside(root, &dir.join(name))
+    let path = dir.join(name);
+    let steps = name.split('/').count();
+    !name.contains('<') && path.ancestors().take(steps).all(|p| inside(root, p))
 }
 
 struct Search {
@@ -296,17 +308,21 @@ impl Search {
     fn unclear(&mut self, file: &Path, why: impl Into<String>) {
         self.matched = true;
         // What a link leads to has names of its own: then that of the link.
-        let known = |p: &&Path| {
-            let dir = p.parent();
-            dir.is_some_and(|dir| inside(self.root.as_ref(), dir))
-        };
-        let top = || file.ancestors().find(|p| p.ends_with(".claude"));
-        let at = file.ancestors().find(known).or_else(top).unwrap_or(file);
-        let new = Found::unclear(at, why);
+        let new = Found::unclear(self.out(file).unwrap_or(file), why);
         let same = |f: &Found| f.file == new.file && f.wants == new.wants;
         if !self.found.iter().any(same) {
             self.found.push(new);
         }
+    }
+
+    /// The first step of `path` that leads out of what can be shown.
+    fn out<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let inside = |p: &Path| inside(self.root.as_ref(), p);
+        let leaves = |p: &&Path| p.parent().is_some_and(inside) && !inside(p);
+        let all: Vec<_> = path.ancestors().collect();
+        let first = all.iter().rev().copied().find(leaves);
+        let top = || all.iter().copied().find(|p| p.ends_with(".claude"));
+        first.or_else(|| (!inside(path)).then(|| top().unwrap_or(path)))
     }
 
     fn claude_folder(&mut self, claude: &Path) {
@@ -365,7 +381,7 @@ impl Search {
         }
         self.matched = true;
         let own = |(name, _): &(String, Vec<u8>)| inside_as(self.root.as_ref(), dir, name);
-        if !files.iter().all(own) {
+        if self.out(dir).is_some() || !files.iter().all(own) {
             return self.unclear(dir, NOT_SHOWN);
         }
         self.found.push(Found {
@@ -457,7 +473,7 @@ impl Search {
         if wants.is_empty() {
             return;
         }
-        if !inside(self.root.as_ref(), file) {
+        if self.out(file).is_some() {
             return self.unclear(file, NOT_SHOWN);
         }
         let own = |dir: &Path, rest: &[(String, Vec<u8>)]| {
@@ -720,7 +736,8 @@ fn key(line: &str) -> Option<(&str, &str)> {
 /// The value of a setting that is one simple word or text.
 pub fn plain(value: &str) -> Option<&str> {
     let value = value.split(" #").next().unwrap_or(value).trim();
-    if value.contains(['\n', '\\']) {
+    // A tab can stand before a comment too.
+    if value.contains(['\n', '\t', '\\']) {
         return None;
     }
     for quote in ['"', '\''] {
@@ -848,6 +865,7 @@ pub(crate) mod tests {
             ("---\n<<: *x\n---\n", "cannot tell"),
             ("---\n  allowed-tools: Bash\n---\n", "cannot tell"),
             ("---\ndescription: never ends\n", "cannot tell"),
+            ("---\nname: a\t# x\n---\n", "cannot tell"),
         ];
         for (text, want) in risky {
             let got = wants(text).unwrap_or_default();
@@ -942,12 +960,17 @@ pub(crate) mod tests {
         let root = temp_dir("skill-above");
         let dir = root.join("p");
         write(&root, "own/key", "SECRET");
-        write(&dir, ".claude/skills/x/SKILL.md", RISKY);
-        link(&dir.join(".claude/skills/x/more"), &root.join("own"));
-        let found = look("p:x", &places(&dir), Listed::No);
-        assert_eq!(found.len(), 1);
-        assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
-        assert!(!found[0].whole && found[0].hash.is_none());
+        for (at, name) in [("", "p:x"), ("sub/", "p/sub:x"), ("sub/", "sub:x")] {
+            let skill = format!("{at}.claude/skills/x");
+            write(&dir, &format!("{skill}/SKILL.md"), RISKY);
+            if !dir.join(&skill).join("more").exists() {
+                link(&dir.join(&skill).join("more"), &root.join("own"));
+            }
+            let found = look(name, &places(&dir), Listed::No);
+            assert!(!found.is_empty(), "{name}");
+            assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
+            assert!(found.iter().all(|f| !f.whole && f.hash.is_none()));
+        }
     }
 
     #[test]
@@ -958,6 +981,9 @@ pub(crate) mod tests {
         write(&root, "own/SECRET2/a/b/c/d/e/f/g/h/i/j/k/x.md", RISKY);
         std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
         link(&dir.join(".claude/commands/x"), &root.join("own"));
+        // And back in again.
+        write(&dir, "back/SKILL.md", "---\nodd\n---\n");
+        link(&root.join("own/SECRET3"), &dir.join("back"));
         let found = look("any", &places(&dir), Listed::No);
         assert!(!found.is_empty());
         assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
