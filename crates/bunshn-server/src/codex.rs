@@ -934,12 +934,13 @@ impl CodexAdapter {
                 false,
             ));
         }
-        let asked = std::mem::take(&mut r.asked);
+        let mut asked = std::mem::take(&mut r.asked);
+        asked.truncate(crate::questions::MOST);
         drop(runs);
         // The user gets them once the turn is over (`questions.rs`).
         if ok
             && !asked.is_empty()
-            && let Err(e) = lock(&self.0.store).ask(thread_id, asked, usize::MAX)
+            && let Err(e) = lock(&self.0.store).ask(thread_id, asked, crate::questions::MOST)
         {
             eprintln!("codex: its questions: {}", e.message);
         }
