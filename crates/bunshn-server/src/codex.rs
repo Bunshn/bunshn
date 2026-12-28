@@ -148,6 +148,8 @@ struct Run {
     open: Option<(String, String)>,
     /// The Codex thread that was given the project's instructions, and these. Until it compacts.
     told: Option<(String, String)>,
+    /// Held while Codex opens the thread, or two would be started and one forgotten.
+    opening: Arc<tokio::sync::Mutex<()>>,
     turn: Option<TurnId>,
     codex_turn: Option<String>,
     interrupting: bool,
@@ -444,7 +446,8 @@ impl CodexAdapter {
                 let proc = self.ensure_proc().await?;
                 // Codex keeps its settings for all threads; an old one cannot read them again.
                 let _ = self.ask("config/mcpServer/reload", json!({})).await;
-                let id = self.open_thread(&proc, ctx).await?;
+                let opened = self.open_thread(&proc, ctx);
+                let id = crate::provider::start(|| false, opened).await?;
                 lock(&self.0.by_codex).insert(id.clone(), thread_id.clone());
                 self.run(thread_id, |r| {
                     r.generation = proc.generation;
@@ -462,6 +465,15 @@ impl CodexAdapter {
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Arc<Proc>, ctx: &ThreadCtx) -> anyhow::Result<String> {
         let mut ctx = ctx.clone();
+        let opening = self.run(&ctx.thread.id, |r| r.opening.clone());
+        let one = Arc::new(opening.lock_owned().await);
+        if ctx.session_id.is_none()
+            && let Ok(now) = lock(&self.0.store).ctx(&ctx.thread.id)
+            && now.thread.provider == ctx.thread.provider
+        {
+            // Started while this waited.
+            (ctx.session_id, ctx.session_dir) = (now.session_id, now.session_dir);
+        }
         // A thread with limits has only Bunshn's tool servers. Codex does not say which ones the
         // project would bring, so that they could be switched off.
         let limited = ctx.thread.tools.is_some();
@@ -471,7 +483,7 @@ impl CodexAdapter {
         };
         let mut open = look(&ctx).await;
         loop {
-            let id = self.open_with(proc, &ctx, open.clone()).await?;
+            let id = self.open_with(proc, &ctx, open.clone(), &one).await?;
             // The yes can be taken back while Codex starts it. After this `end_open` finds it.
             let now = look(&ctx).await;
             if now == open {
@@ -488,6 +500,7 @@ impl CodexAdapter {
         proc: &Arc<Proc>,
         ctx: &ThreadCtx,
         open: Option<String>,
+        one: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<String> {
         let had = self.run(&ctx.thread.id, |r| r.open.clone());
         let same = had.as_ref().map(|(yes, _)| yes) == open.as_ref();
@@ -565,7 +578,27 @@ impl CodexAdapter {
             if let Some(yes) = &open {
                 self.run(&ctx.thread.id, |r| r.open = Some((yes.clone(), id.clone())));
             }
-            match proc.rpc.request("thread/resume", r).await {
+            // It goes on too when the caller gives up, and then nobody else may open it: a yes that
+            // is taken back meanwhile would end the thread before Codex has it.
+            let (tell, told) = tokio::sync::oneshot::channel();
+            let (this, proc_, one) = (self.clone(), proc.clone(), one.clone());
+            let (id_, open_) = (id.clone(), open.is_some());
+            tokio::spawn(async move {
+                let _one = one;
+                let answer = proc_.rpc.request("thread/resume", r);
+                let answer = tokio::time::timeout(crate::provider::START_TIMEOUT, answer).await;
+                let ended = match answer {
+                    Ok(answer) if !tell.is_closed() => return drop(tell.send(answer)),
+                    _ if !open_ => return,
+                    Ok(_) => this.archive(&proc_, &id_, true).await,
+                    Err(_) => Err(anyhow::anyhow!("thread/resume: no answer")),
+                };
+                if let Err(e) = ended {
+                    eprintln!("codex: {e}; ending the process");
+                    proc_.rpc.kill();
+                }
+            });
+            match told.await? {
                 Ok(_) => {
                     self.opened(proc, ctx, id, open);
                     return Ok(id.clone());
@@ -618,6 +651,11 @@ impl CodexAdapter {
         let Some(text) = project_trust::agents_md(cwd, &names) else {
             return;
         };
+        // As Codex itself marks it.
+        let text = format!(
+            "# AGENTS.md instructions for {}\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>",
+            ctx.cwd
+        );
         let now = Some((codex_thread.to_owned(), text));
         if self.run(&ctx.thread.id, |r| r.told == now) {
             return;

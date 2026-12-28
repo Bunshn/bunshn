@@ -22937,6 +22937,28 @@ async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
     server.shutdown().await;
 }
 
+/// The list of tool servers opens the thread too. Two would be started, and one forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_is_started_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, "slow-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "start thr_", 1).await;
+    let start = true;
+    let _ = rig
+        .try_call(Request::ListToolServers { thread_id, start })
+        .await;
+    while !rig.codex_log().contains("turn {") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rig.codex_log().matches("start thr_").count(), 1);
+    server.shutdown().await;
+}
+
 /// Claude's settings that Bunshn cannot read are never loaded. That is no reason for the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn claudes_broken_settings_do_not_stop_the_others() {

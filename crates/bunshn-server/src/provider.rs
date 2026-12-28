@@ -109,7 +109,7 @@ pub fn tool_state(word: &str) -> ToolServerState {
 }
 
 /// How long an agent may take to get ready. OpenCode installs its plugins at the first start.
-const START_TIMEOUT: Duration = Duration::from_secs(120);
+pub const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Wait for an agent to get ready, but not after `START_TIMEOUT`, nor once `stopped` says that
 /// the turn it starts for is not wanted any more. On an error the caller ends the agent.

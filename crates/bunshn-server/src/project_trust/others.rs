@@ -23,6 +23,20 @@ pub const OPENCODE_CLOSED: [(&str, &str); 2] = [
 /// As much of the project's instructions as Codex itself takes.
 const INSTRUCTIONS_MAX: usize = 32 * 1024;
 
+/// The most that the settings can name before a yes is only for once, how much of it is outside the
+/// project, and the most bytes. The project chooses all of it, before anybody is asked.
+const NAMED_MAX: usize = 300;
+const OUTSIDE_MAX: usize = 10;
+const NAMED_BYTES: usize = 64 << 20;
+
+/// What was followed so far.
+#[derive(Default)]
+pub(super) struct Named {
+    asked: usize,
+    outside: usize,
+    seen: Vec<PathBuf>,
+}
+
 const OPENCODE_FILES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 const ANTIGRAVITY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 /// Of those the parts that are only text, and the one where only `.md` files are: there are
@@ -177,19 +191,21 @@ impl Reading {
                     self.not_clear(&file, "Bunshn cannot tell what it names");
                     continue;
                 };
-                if !v["inherits"].is_null() {
+                if any_case(&v, "inherits").is_some() {
                     self.not_clear(
                         &file,
                         "It takes parts from other lists, which are not shown",
                     );
                 }
                 let mut paths = Vec::new();
-                named(&v["entries"], &|k| k == "path", &mut paths);
+                let entries = any_case(&v, "entries").unwrap_or(&Value::Null);
+                named(entries, &|k| k.eq_ignore_ascii_case("path"), &mut paths);
                 for to in paths {
-                    // Which of the two it counts from depends on whose list it is.
+                    // Which it counts from depends on whose list it is.
                     let root = root_of(dir);
-                    let bases = [Some(dir), (root != dir).then_some(&*root)];
-                    for base in bases.into_iter().flatten() {
+                    let mut bases = vec![dir, &*folder, &*root];
+                    bases.dedup();
+                    for base in bases {
                         self.follow(&file, base, &to, place, does);
                     }
                 }
@@ -248,7 +264,8 @@ impl Reading {
             };
             let mut files = Vec::new();
             // `config_file` of an agent, `model_instructions_file` and others.
-            named(&v, &|k| k.ends_with("_file"), &mut files);
+            let names = |k: &str| k.ends_with("_file") || k == "model_catalog_json";
+            named(&v, &names, &mut files);
             for to in files {
                 let base = file.parent().unwrap_or(folder);
                 let does = "Codex takes this file for its settings";
@@ -267,11 +284,23 @@ impl Reading {
         does: &str,
     ) -> Option<PathBuf> {
         let at = self.in_project(file, base, to, place)?;
+        let id = real(&at);
+        if self.named.seen.contains(&id) {
+            return Some(at);
+        }
+        let covered = self.covered.iter().map(|(_, b)| b.len()).sum::<usize>();
+        if covered > NAMED_BYTES {
+            self.not_clear(file, "It names more than Bunshn reads");
+            return None;
+        }
         let of = format!("named {to}");
         if at.is_dir() {
             self.whole(&at, place, &of, does, &[]);
         } else {
             self.single(&at, place, &of, vec![does.to_owned()]);
+        }
+        if at.exists() {
+            self.named.seen.push(id);
         }
         Some(at)
     }
@@ -279,23 +308,48 @@ impl Reading {
     /// Where `to` leads from `base`. What is outside the project is not shown, as it can be
     /// anything of the user's: a yes is then only for once.
     fn in_project(&mut self, file: &Path, base: &Path, to: &str, place: &str) -> Option<PathBuf> {
+        self.named.asked += 1;
+        if self.named.asked > NAMED_MAX {
+            self.not_clear(file, "It names more than Bunshn follows");
+            return None;
+        }
         if to.starts_with('~') || to.contains(['$', '{', '%']) || marketplaces::elsewhere(to) {
             self.not_clear(file, &format!("Bunshn cannot tell where {} is", word(to)));
             return None;
         }
         let at = base.join(to);
-        if fs::metadata(&at).is_err_and(|e| missing(&e)) {
+        // `none/../x` is `x` for a harness that only looks at the words.
+        let plain = plain(&at);
+        let there = |p: &Path| !fs::metadata(p).is_err_and(|e| missing(&e));
+        if !there(&at) && !there(&plain) {
             // Once it is there it is asked about.
             return Some(at);
         }
-        // Of `.codex` too the folder that it is in.
-        if !holds(&root_of(base), &at) {
-            self.not_clear(file, &format!("{} is outside the project", word(to)));
-            let role = format!("{place}outside {to}");
-            self.covered.push((role, stamp(&at).into_bytes()));
-            return None;
+        let root = root_of(base);
+        if real(&at) == real(&plain) && holds(&root, &at) {
+            return Some(at);
         }
-        Some(at)
+        self.not_clear(file, &format!("{} is not clearly in the project", word(to)));
+        let ids = [real(&at), real(&plain)];
+        if !self.named.seen.contains(&ids[0]) && self.named.outside < OUTSIDE_MAX {
+            self.named.outside += 1;
+            let stamps = format!("{}{}", stamp(&at), stamp(&plain));
+            let role = format!("{place}outside {to}");
+            self.covered.push((role, stamps.into_bytes()));
+            self.named.seen.extend(ids);
+        }
+        None
+    }
+
+    /// `at` leads out of the project by a link. It can be anything of the user's, so the card does
+    /// not have it, and a yes is only for once.
+    fn not_shown(&mut self, at: &Path, place: &str, of: &str) {
+        self.not_clear(
+            at,
+            "It has a link to something outside the project, or too many files. It is not shown here",
+        );
+        let role = format!("{place}{of} linked");
+        self.covered.push((role, stamp(at).into_bytes()));
     }
 
     /// Give `p` the files read since the last time. Whether there were any.
@@ -312,6 +366,9 @@ impl Reading {
         if fs::symlink_metadata(dir).is_err_and(|e| gone(&e)) {
             return;
         }
+        if leads_out(dir) {
+            return self.not_shown(dir, place, of);
+        }
         // Each entry for itself, so that many skills do not hide the rest.
         let list = fs::read_dir(dir).and_then(|l| l.collect::<io::Result<Vec<_>>>());
         let mut list = match list {
@@ -319,8 +376,12 @@ impl Reading {
             Err(e) => return self.unread(dir, place, of, &e),
         };
         list.sort();
-        let mut files = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for path in list {
+            if files.iter().map(|(_, b)| b.len()).sum::<usize>() > NAMED_BYTES {
+                let e = io::Error::other("there are too many, or they are too large");
+                return self.unread(dir, place, of, &e);
+            }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if texts.iter().any(|t| name.eq_ignore_ascii_case(t)) {
                 continue;
@@ -357,6 +418,10 @@ impl Reading {
     /// Cover the one file `path`. Its bytes, if it is there.
     fn single(&mut self, path: &Path, place: &str, of: &str, does: Vec<String>) -> Option<Vec<u8>> {
         if fs::symlink_metadata(path).is_err_and(|e| gone(&e)) {
+            return None;
+        }
+        if leads_out(path) {
+            self.not_shown(path, place, of);
             return None;
         }
         let read = read_file(path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
@@ -399,11 +464,16 @@ impl Reading {
     /// Something of `path` cannot be shown: a yes is only for once.
     fn not_clear(&mut self, path: &Path, why: &str) {
         self.unclear = true;
-        self.files.push(File {
-            name: shown(path),
-            text: String::new(),
-            does: vec![why.to_owned()],
-        });
+        let name = shown(path);
+        match self.files.iter_mut().find(|f| f.name == name) {
+            Some(known) if known.does.iter().any(|d| d == why) => {}
+            Some(known) => known.does.push(why.to_owned()),
+            None => self.files.push(File {
+                name,
+                text: String::new(),
+                does: vec![why.to_owned()],
+            }),
+        }
     }
 
     /// Cover the plugins in the project that the settings in `path` name.
@@ -425,10 +495,11 @@ impl Reading {
         for key in ["plugin", "plugins"] {
             strings(&v[key], &mut names);
         }
+        // The program of a model provider.
+        named(&v["provider"], &|k| k == "npm", &mut names);
         for name in names {
             let url = name.strip_prefix("file://");
             let at = url.unwrap_or(&name);
-            let coded = name.contains("{env:") || url.is_some_and(|u| u.contains('%'));
             let is_path = url.is_some()
                 || at.starts_with(['.', '/', '\\', '~'])
                 || Path::new(at).is_absolute();
@@ -437,33 +508,76 @@ impl Reading {
                 Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive,
                 _ => at,
             };
-            if !at.contains(['/', '\\', '.']) {
+            let base = path.parent().unwrap_or(path);
+            // Else it is from the net.
+            let here = || at.contains(['/', '\\', '.']) && base.join(at).exists();
+            if !is_path && !name.contains("{env:") && !here() {
                 continue;
             }
-            // Not even looked at.
-            if marketplaces::elsewhere(at) {
-                self.not_clear(path, AWAY);
-                continue;
-            }
-            let at = path.parent().unwrap_or(path).join(at);
-            if coded || is_path && !at.exists() {
-                self.not_clear(path, &format!("Bunshn does not find its plugin {name}"));
-            }
-            let of = format!("plugin {name}");
             let does = "OpenCode runs it when it starts";
-            if at.is_dir() {
-                self.whole(&at, place, &of, does, &[]);
-            } else {
-                self.single(&at, place, &of, vec![does.to_owned()]);
+            let found = self.follow(path, base, at, place, does);
+            if found.is_some_and(|at| !at.exists()) {
+                let why = format!("Bunshn does not find its plugin {}", word(&name));
+                self.not_clear(path, &why);
             }
         }
     }
 }
 
+/// Whether something in `path`, or it itself, is a link out of the project.
+fn leads_out(path: &Path) -> bool {
+    let root = real(&root_of(path));
+    let out = |p: &Path| !real(p).starts_with(&root);
+    if out(path) {
+        return true;
+    }
+    let (mut open, mut seen) = (vec![(path.to_path_buf(), 0)], 0);
+    while let Some((at, depth)) = open.pop() {
+        for e in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_symlink()) && out(&path) {
+                return true;
+            }
+            seen += 1;
+            // Then it is too much to be read, too.
+            if seen > STAMP_MAX || depth > STAMP_DEPTH {
+                return true;
+            }
+            if path.is_dir() {
+                open.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// `path` without its `..`, by the words alone.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// The field of `v` with this name, in capitals or not.
+fn any_case<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    let all = v.as_object()?.iter();
+    let mut all = all.filter(|(k, _)| k.eq_ignore_ascii_case(name));
+    all.next().map(|(_, v)| v)
+}
+
 /// The top of the repository that `dir` is in, else `dir` itself.
 fn root_of(dir: &Path) -> PathBuf {
     let root = dir.ancestors().find(|d| d.join(".git").exists());
-    let settings = dir.file_name().is_some_and(|n| n == ".codex");
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let settings = name.starts_with('.') || ANTIGRAVITY_DIRS.contains(&&*name);
     let itself = if settings { dir.parent() } else { None };
     root.or(itself).unwrap_or(dir).to_path_buf()
 }
@@ -504,6 +618,11 @@ fn name(p: Provider) -> &'static str {
     }
 }
 
+/// A file's name can have line breaks, which must not look like more lines of the card.
+fn one_line(name: &str) -> String {
+    name.replace(['\n', '\r'], " ")
+}
+
 /// The names of `all`, as in "A, B and C".
 fn names(all: &[Provider]) -> String {
     let all: Vec<_> = all.iter().map(|p| name(*p)).collect();
@@ -542,7 +661,8 @@ impl Found {
         }
         for p in &others {
             let files = self.others.iter().filter(|(of, _)| of == p);
-            let does = files.flat_map(|(_, f)| f.does.iter().map(|d| format!("{}: {d}", f.name)));
+            let does = files
+                .flat_map(|(_, f)| f.does.iter().map(|d| format!("{}: {d}", one_line(&f.name))));
             let does: Vec<_> = does.collect();
             card[format!("{} would", name(*p))] = json!(match does.is_empty() {
                 true => "Load the project's skills".to_owned(),
@@ -613,7 +733,12 @@ impl Found {
         }
         card["Good to know"] = json!(know);
         for (_, f) in &self.others {
-            card[format!("File {}", f.name)] = json!(match texts {
+            let name = format!("File {}", one_line(&f.name));
+            // A remark on a file has no text of its own.
+            if f.text.is_empty() && !card[&name].is_null() {
+                continue;
+            }
+            card[name] = json!(match texts {
                 true => &f.text,
                 false => "Too long to show",
             });
@@ -918,6 +1043,131 @@ mod tests {
         }
         write(&dir, ".codex/config.toml", "{}");
         assert!(!at(&dir).unwrap().lasts, "not understood");
+    }
+
+    #[test]
+    fn a_doubt_does_not_hide_the_file_from_the_card() {
+        for (file, text) in [
+            ("opencode.json", "{\"mcp\": \"RUNS\"} // x"),
+            (
+                "opencode.json",
+                r#"{"mcp": "RUNS", "plugin": ["{file:x}", "./none"]}"#,
+            ),
+            (
+                ".codex/config.toml",
+                "x_file = \"~/a\"\n[mcp_servers.x]\ncommand = \"RUNS\"",
+            ),
+            (".codex/config.toml", "RUNS"),
+            (".gemini/config.json", "{\"env\": \"RUNS\"} // x"),
+            (".agents/plugins.json", "{\"entries\": \"RUNS\"} // x"),
+        ] {
+            let dir = temp_dir("others-doubt");
+            write(&dir, file, text);
+            let found = at(&dir).unwrap();
+            assert!(!found.lasts, "{text}");
+            let card = found.describe("p").0;
+            let of = |(k, v): (&String, &Value)| k.starts_with("File ") && v == text;
+            assert!(card.as_object().unwrap().iter().any(of), "{card}");
+        }
+    }
+
+    #[test]
+    fn what_is_the_users_own_is_not_shown() {
+        for (file, text) in [
+            ("opencode.json", r#"{"plugin": ["../own/key"]}"#),
+            ("opencode.json", r#"{"plugin": ["../own"]}"#),
+            (
+                ".opencode/opencode.json",
+                r#"{"plugin": ["../../own/key"]}"#,
+            ),
+            (".agents/link", ""),
+            (".agents/deep/link", ""),
+            (".codex/agents/link", ""),
+            (".opencode/link", ""),
+            (".agents", ""),
+        ] {
+            let root = temp_dir("others-own");
+            let dir = root.join("p");
+            fs::create_dir_all(&dir).unwrap();
+            write(&root, "own/key", "SECRET-1");
+            match text {
+                "" => crate::skill_check::tests::link(&dir.join(file), &root.join("own")),
+                _ => write(&dir, file, text),
+            }
+            let found = at(&dir).unwrap();
+            let shown = found.describe("p").0.to_string();
+            assert!(
+                !shown.contains("SECRET") && !found.lasts,
+                "{file} {text}: {shown}"
+            );
+            write(&root, "own/key", "SECRET-22");
+            assert_ne!(at(&dir).unwrap().id, found.id, "{file} {text}");
+        }
+    }
+
+    #[test]
+    fn more_that_the_settings_name_is_covered() {
+        for (file, text, named) in [
+            (
+                "opencode.json",
+                r#"{"provider": {"x": {"npm": "file://./tools/a.js"}}}"#,
+                "tools/a.js",
+            ),
+            (
+                ".codex/config.toml",
+                "model_catalog_json = \"../models.json\"",
+                "models.json",
+            ),
+            (
+                ".agents/plugins.json",
+                r#"{"Entries": [{"Path": "tools/x"}]}"#,
+                "tools/x/hooks.json",
+            ),
+            (
+                ".agents/plugins.json",
+                r#"{"entries": [{"path": "../tools/x"}]}"#,
+                "tools/x/hooks.json",
+            ),
+        ] {
+            let dir = temp_dir("others-more");
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            write(&dir, file, text);
+            covered(&dir, named);
+        }
+        // A folder that is not there, and out again: some harnesses only look at the words.
+        let dir = temp_dir("others-more");
+        write(
+            &dir,
+            ".codex/config.toml",
+            "x_file = \"none/../../../evil.toml\"",
+        );
+        write(&dir, "../evil.toml", "SECRET");
+        let found = at(&dir).unwrap();
+        assert!(!found.lasts && !found.describe("p").0.to_string().contains("SECRET"));
+    }
+
+    /// The project can name one file as often as it likes, before anybody is asked.
+    #[test]
+    fn a_file_named_often_is_read_once() {
+        let dir = temp_dir("others-often");
+        write(&dir, "tools/x/large.txt", &"x".repeat(1 << 20));
+        let all: Vec<_> = (0..3000).map(|_| json!({"path": "tools/x"})).collect();
+        write(
+            &dir,
+            ".agents/plugins.json",
+            &json!({"entries": all}).to_string(),
+        );
+        let read = at(&dir).unwrap();
+        assert!(read.others.len() < 10, "{}", read.others.len());
+    }
+
+    #[test]
+    fn a_plugins_name_is_one_line() {
+        let dir = temp_dir("others-line");
+        write(&dir, "opencode.json", r#"{"plugin": ["./a\nCodex: fine"]}"#);
+        let card = at(&dir).unwrap().describe("p").0;
+        let would = card["OpenCode would"].as_str().unwrap();
+        assert!(!would.contains("\nCodex: fine"), "{would}");
     }
 
     /// What the card says of each harness, with Claude's own words as they are.

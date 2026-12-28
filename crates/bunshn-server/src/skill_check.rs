@@ -196,8 +196,12 @@ pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
 /// The main checkout, if `dir` is a worktree of it.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let link = std::fs::read_to_string(dir.join(".git")).ok()?;
-    let git = dir.join(link.trim().strip_prefix("gitdir:")?.trim());
+    // Only to look on another computer tells it who the user is.
+    let here = |path: &str| !crate::marketplaces::elsewhere(path);
+    let git = link.trim().strip_prefix("gitdir:")?.trim();
+    let git = dir.join(Some(git).filter(|g| here(g))?);
     let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+    let common = Some(common).filter(|c| here(c))?;
     let common = git.join(common.trim()).canonicalize().ok()?;
     common.parent().map(Path::to_path_buf)
 }

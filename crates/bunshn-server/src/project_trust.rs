@@ -210,6 +210,8 @@ struct Reading {
     markets: Vec<(PathBuf, String)>,
     /// The marketplaces of the plugins that the settings turn on.
     enabled: Vec<String>,
+    /// What the settings of the other harnesses name (`others.rs`).
+    named: others::Named,
 }
 
 /// A plugin of a marketplace.
