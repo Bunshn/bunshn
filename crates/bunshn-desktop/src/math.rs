@@ -237,6 +237,7 @@ fn draw(tex: &str, display: bool, colour: [u8; 3], svgs: &SvgRenderer) -> Option
         let size = image.size(0);
         let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4;
         // What was promised before it was drawn.
+        let bytes = bytes.max(f.bytes());
         (bytes <= MAX_BITMAP).then_some((
             Picture {
                 image,
