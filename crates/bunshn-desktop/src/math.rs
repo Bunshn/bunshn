@@ -46,6 +46,12 @@ pub(crate) const MAX_KEPT: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2000;
 /// A formula drawn within this time is on show: it is never dropped to make room.
 const ON_SHOW: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const FLIGHT: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+const SWEEP: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const RETRY: Duration = Duration::from_secs(2);
 
 /// A formula as SVG, with its size in em of the text around it.
 #[derive(Debug)]
@@ -359,9 +365,22 @@ struct Kept {
     queue: Vec<Key>,
     /// Whether a task is drawing the queue.
     drawing: bool,
+    #[cfg(test)]
+    skew: Duration,
+    #[cfg(test)]
+    peak: usize,
 }
 
 impl Global for Kept {}
+
+impl Kept {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.skew;
+        #[cfg(not(test))]
+        Instant::now()
+    }
+}
 
 /// The formula's picture, if it is there. If it is not known yet it is drawn in the background,
 /// and the windows are drawn again when it is done.
@@ -369,8 +388,8 @@ fn picture(tex: &SharedString, display: bool, colour: Hsla, cx: &mut App) -> Opt
     let c = Rgba::from(colour);
     let colour = [c.r, c.g, c.b].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
     let key = (tex.clone(), display, colour);
-    let now = Instant::now();
     let kept = cx.default_global::<Kept>();
+    let now = kept.now();
     match kept.cache.get(&key, now) {
         Some(Slot::Ready(p)) => return Some(p),
         Some(_) => return None,
@@ -411,7 +430,14 @@ fn draw_queue(cx: &mut App) {
                 })
                 .await;
             cx.update(|cx| {
-                let now = Instant::now();
+                let now = cx.global::<Kept>().now();
+                #[cfg(test)]
+                {
+                    let flight: usize =
+                        drawn.iter().filter_map(|d| d.1.as_ref()).map(|d| d.1).sum();
+                    let kept = cx.global_mut::<Kept>();
+                    kept.peak = kept.peak.max(kept.cache.bytes + flight);
+                }
                 for (key, drawn) in drawn {
                     for p in cx.global_mut::<Kept>().cache.finish(key, drawn, now) {
                         free(p.image, cx);
@@ -515,8 +541,8 @@ mod tests {
     use gpui_kit::{SharedString, TestAppContext};
 
     use super::{
-        Cache, Key, MAX_BITMAP, MAX_KEPT, MAX_SOURCE, ON_SHOW, Refused, Slot, claim, draw, formula,
-        valid,
+        Cache, FLIGHT, Kept, Key, MAX_BITMAP, MAX_KEPT, MAX_SOURCE, ON_SHOW, RETRY, Refused, SWEEP,
+        Slot, claim, draw, formula, picture, valid,
     };
 
     /// The formulas Bunshn draws in `source`, read as the chat reads Markdown: whether each is a
@@ -548,45 +574,209 @@ mod tests {
         found.into_iter().map(|(_, tex)| tex).collect()
     }
 
+    /// Markdown, and the formulas drawn in its lines. Every case of the two reviews is a row.
+    const DOLLARS: &[(&str, &[&str])] = &[
+        // Math.
+        ("so $x^2$ and $E = mc^2$.", &["x^2", "E = mc^2"]),
+        ("($a+b$), $\\alpha$, $n$-th", &["a+b", "\\alpha", "n"]),
+        ("$2 + 2 = 4$", &["2 + 2 = 4"]),
+        ("**bold $x_1$**", &["x_1"]),
+        ("$2x$", &["2x"]),
+        // On one line with two dollar signs, spaces or not.
+        ("$$ x $$", &["x"]),
+        ("so $$E = mc^2$$ holds", &["E = mc^2"]),
+        // Beside letters that are not ASCII.
+        ("设$x$为实数", &["x"]),
+        ("関数$f$は", &["f"]),
+        ("$x$는", &["x"]),
+        // An ending after it.
+        ("the $n$th term", &["n"]),
+        ("the $1$st, $2$nd and $3$rd", &["1", "2", "3"]),
+        ("all $x$s", &["x"]),
+        // TeX in it: no price, no variable, whatever stands beside it.
+        ("CO$_2$", &["_2"]),
+        ("H$_2$O", &["_2"]),
+        ("90$^\\circ$", &["^\\circ"]),
+        ("$0 \\text{ if } x < 0$", &["0 \\text{ if } x < 0"]),
+        ("$2 \\pi r dr$", &["2 \\pi r dr"]),
+        // Prices.
+        ("$5 and $10", &[]),
+        ("between $5$10", &[]),
+        ("$1,000 vs 900$", &[]),
+        ("5$-10$", &[]),
+        ("$5 mg$", &[]),
+        ("$3 dx$", &[]),
+        // Shell variables and names.
+        ("$HOME/$USER", &[]),
+        ("$HOME:$PATH", &[]),
+        ("$foo=$bar", &[]),
+        ("$env:A=$env:B", &[]),
+        ("A$AP and Ke$ha", &[]),
+        ("${a}${b}", &[]),
+        ("$a$(b)", &[]),
+        ("$a$_b", &[]),
+        ("$a=$s", &[]),
+        ("https://example.com/?a=$b&c=$d", &[]),
+        // The formula touches both dollar signs.
+        ("$ x $", &[]),
+        ("$x $ and $ y$", &[]),
+        // Code and escapes.
+        ("`$x$` and \\$x\\$ and \\$5 or $y$", &["y"]),
+        ("```sh\necho $a$b\n```", &[]),
+        ("    $x$", &[]),
+        // What RaTeX cannot read.
+        ("$\\frac{a}{$ and $\\notacommand{x}$", &[]),
+        // Wrong, and left so: rare.
+        ("costs $5/$ x", &["5/"]),
+        ("$FOO-$", &["FOO-"]),
+    ];
+
     #[test]
-    fn math_in_a_line_is_read() {
-        assert_eq!(inline("so $x^2$ and $E = mc^2$."), ["x^2", "E = mc^2"]);
+    fn the_dollar_rules() {
+        let wrong: Vec<_> = DOLLARS
+            .iter()
+            .map(|(text, math)| (*text, inline(text), *math))
+            .filter(|(_, found, math)| found != math)
+            .map(|(text, found, math)| format!("{text:?}: drew {found:?}, not {math:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_block_is_read_once_it_is_closed() {
+        let block = "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$";
         assert_eq!(
-            inline("($a+b$), $\\alpha$, $n$-th"),
-            ["a+b", r"\alpha", "n"]
+            maths(&format!("Before\n\n{block}\n\nAfter")),
+            [(true, r"\int_0^1 x^2\,dx = \frac{1}{3}".to_owned())]
         );
-        assert_eq!(inline("$2 + 2 = 4$"), ["2 + 2 = 4"]);
-        assert_eq!(inline("**bold $x_1$**"), ["x_1"]);
+        assert_eq!(maths("$$$\nx\n$$$"), [(true, "x".to_owned())]);
+        // A longer fence is not closed by a shorter one.
+        assert_eq!(maths("$$$\nx\n$$"), []);
+        assert_eq!(maths("```sh\n$$\nx\n$$\n```"), []);
     }
 
     #[test]
-    fn prices_and_shell_variables_are_not_math() {
-        for text in [
-            "$5 and $10",
-            "between $5$10",
-            "$HOME/$USER",
-            "$HOME:$PATH",
-            "$foo=$bar",
-            "$env:A=$env:B",
-            "A$AP and Ke$ha",
-            "$1,000 vs 900$",
-            "5$-10$",
-            "${a}${b}",
-            "$a$(b)",
-            "$a$_b",
-            // The formula touches both dollar signs.
-            "$ x $",
-            "$x $ and $ y$",
-        ] {
-            assert_eq!(inline(text), [] as [&str; 0], "{text}");
+    fn a_block_in_a_quote_or_a_list_is_read() {
+        assert_eq!(maths("> $$\n> x\n> $$"), [(true, "x".to_owned())]);
+        assert_eq!(maths("> > $$\n> > x\n> > $$\n"), [(true, "x".to_owned())]);
+        assert_eq!(maths("- item\n\n  $$\n  x\n  $$"), [(true, "x".to_owned())]);
+        // Still arriving.
+        assert_eq!(maths("> $$\n> x\n> $"), []);
+        assert_eq!(maths("> $$\n> x"), []);
+    }
+
+    #[test]
+    fn a_block_that_is_still_arriving_is_not_drawn() {
+        let reply = "The sum:\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\nDone.";
+        let closes = reply.find("\n$$\n\nDone").unwrap() + 3;
+        let mut drawn = std::collections::HashSet::new();
+        for end in (0..=reply.len()).filter(|i| reply.is_char_boundary(*i)) {
+            let found = maths(&reply[..end]);
+            if end < closes {
+                assert_eq!(found, [], "after {:?}", &reply[..end]);
+            }
+            drawn.extend(found);
         }
+        // One formula for the whole reply, not one for each piece of it.
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
     }
 
-    #[test]
-    fn code_and_escaped_dollars_are_not_math() {
-        assert_eq!(inline("`$x$` and \\$x\\$ and \\$5 or $y$"), ["y"]);
-        assert_eq!(maths("```sh\necho $a$b\n$$\nx\n$$\n```"), []);
-        assert_eq!(maths("    $x$"), []);
+    /// A window's frame: it asks for these formulas. Returns how many have their picture.
+    fn frame(cx: &mut TestAppContext, texs: &[SharedString]) -> usize {
+        cx.update(|cx| {
+            texs.iter()
+                .filter(|tex| picture(tex, false, gpui_kit::black(), cx).is_some())
+                .count()
+        })
+    }
+
+    /// Lets the queue run until it is done. Whenever it waits, the windows draw: `shown`.
+    fn settle(cx: &mut TestAppContext, shown: &[SharedString]) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !cx.update(|cx| cx.default_global::<Kept>().drawing) {
+                return;
+            }
+            cx.executor().advance_clock(SWEEP);
+            frame(cx, shown);
+        }
+        panic!("the queue does not end");
+    }
+
+    /// Time passes with nothing drawn.
+    fn later(cx: &mut TestAppContext, time: Duration) {
+        cx.update(|cx| cx.default_global::<Kept>().skew += time);
+        cx.executor().advance_clock(time);
+    }
+
+    /// `n` formulas of nearly 2 MB each, all different, from `first` on.
+    fn big(first: usize, n: usize) -> Vec<SharedString> {
+        (first..first + n)
+            .map(|i| SharedString::from(format!(r"\rule{{25.{i:03}em}}{{12em}}")))
+            .collect()
+    }
+
+    /// How many of them fit in the cache.
+    fn fit() -> usize {
+        MAX_KEPT / formula(&big(0, 1)[0], false, [0, 0, 0]).unwrap().bytes()
+    }
+
+    #[gpui_kit::test]
+    fn a_long_message_never_has_more_in_memory_than_fits(cx: &mut TestAppContext) {
+        // 3 KB of message; 233 MB of pictures when the whole queue was drawn before any was
+        // stored.
+        let all = big(0, 120);
+        frame(cx, &all);
+        settle(cx, &all);
+        let (peak, kept) = cx.update(|cx| {
+            let kept = cx.default_global::<Kept>();
+            (kept.peak, kept.cache.bytes)
+        });
+        assert!(peak <= MAX_KEPT + FLIGHT, "{} MB at once", peak >> 20);
+        assert!(kept <= MAX_KEPT, "{} MB kept", kept >> 20);
+        // What fits is drawn, the rest stays text.
+        assert_eq!(frame(cx, &all), fit());
+    }
+
+    #[gpui_kit::test]
+    fn a_formula_without_room_is_tried_again(cx: &mut TestAppContext) {
+        let (first, second) = (big(0, fit()), big(500, 10));
+        let both = [first.clone(), second.clone()].concat();
+        frame(cx, &both);
+        settle(cx, &both);
+        assert_eq!(frame(cx, &first), first.len());
+        assert_eq!(frame(cx, &second), 0, "no room beside what is on show");
+        // Asked again at once, it is not drawn again: that would be every frame.
+        settle(cx, &both);
+        assert_eq!(frame(cx, &second), 0);
+        // The first are scrolled away. Later the second get their pictures.
+        later(cx, RETRY);
+        frame(cx, &second);
+        settle(cx, &second);
+        assert_eq!(frame(cx, &second), second.len());
+        // And the first again when they are scrolled back and the second away.
+        later(cx, RETRY);
+        frame(cx, &first);
+        settle(cx, &first);
+        assert_eq!(frame(cx, &first), first.len());
+        let kept = cx.update(|cx| cx.default_global::<Kept>().cache.bytes);
+        assert!(kept <= MAX_KEPT, "{} MB kept", kept >> 20);
+    }
+
+    #[gpui_kit::test]
+    fn a_still_window_keeps_its_pictures(cx: &mut TestAppContext) {
+        let (still, other) = (big(0, fit()), big(500, fit()));
+        frame(cx, &still);
+        settle(cx, &still);
+        assert_eq!(frame(cx, &still), still.len());
+        // Nothing draws the first window for a while. Then another window shows as many: when
+        // room is looked for, both draw.
+        later(cx, Duration::from_secs(60));
+        let both = [still.clone(), other.clone()].concat();
+        frame(cx, &other);
+        settle(cx, &both);
+        assert_eq!(frame(cx, &still), still.len());
+        assert_eq!(frame(cx, &other), 0);
     }
 
     #[test]
@@ -604,34 +794,6 @@ mod tests {
             Some(Refused::Unread)
         );
         assert_eq!(formula("", false, [0, 0, 0]).err(), Some(Refused::Unread));
-    }
-
-    #[test]
-    fn a_block_is_read_once_it_is_closed() {
-        let block = "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$";
-        assert_eq!(
-            maths(&format!("Before\n\n{block}\n\nAfter")),
-            [(true, r"\int_0^1 x^2\,dx = \frac{1}{3}".to_owned())]
-        );
-        assert_eq!(maths("$$$\nx\n$$$"), [(true, "x".to_owned())]);
-        // A longer fence is not closed by a shorter one.
-        assert_eq!(maths("$$$\nx\n$$"), []);
-    }
-
-    #[test]
-    fn a_block_that_is_still_arriving_is_not_drawn() {
-        let reply = "The sum:\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\nDone.";
-        let closes = reply.find("\n$$\n\nDone").unwrap() + 3;
-        let mut drawn = std::collections::HashSet::new();
-        for end in (0..=reply.len()).filter(|i| reply.is_char_boundary(*i)) {
-            let found = maths(&reply[..end]);
-            if end < closes {
-                assert_eq!(found, [], "after {:?}", &reply[..end]);
-            }
-            drawn.extend(found);
-        }
-        // One formula for the whole reply, not one for each piece of it.
-        assert_eq!(drawn.len(), 1, "{drawn:?}");
     }
 
     #[test]
