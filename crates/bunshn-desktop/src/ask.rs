@@ -462,6 +462,41 @@ mod tests {
         }
     }
 
+    /// Esc closes a picture shown large and answers nothing; the next one is for the card again.
+    #[gpui_kit::test]
+    fn no_key_reaches_the_card_behind_a_picture(cx: &mut TestAppContext) {
+        use bunshn_protocol::ApprovalDecision::Deny;
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            app.note_press(window, cx);
+            let source = crate::linked_image::Source::Web("https://a.test/a.png".parse().unwrap());
+            app.linked_images
+                .update(cx, |cache, _| cache.put(source.clone(), 30, 20));
+            app.open_picture(source, window, cx);
+        });
+        draw(cx);
+        let answers = || {
+            let all = std::iter::from_fn(|| asked.try_recv().ok());
+            let decision = |c: crate::net::Cmd| {
+                let of = match &c.req {
+                    Request::AnswerApproval { decision, .. } => Some(*decision),
+                    _ => None,
+                };
+                std::mem::forget(c.reply);
+                of
+            };
+            all.filter_map(decision).collect::<Vec<_>>()
+        };
+        cx.simulate_keystrokes("enter escape");
+        draw(cx);
+        assert_eq!(answers(), []);
+        assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(answers(), [Deny]);
+    }
+
     /// The keyboard stays in the text box while a dialog opens beside it: the next key may be meant
     /// for that one.
     #[gpui_kit::test]

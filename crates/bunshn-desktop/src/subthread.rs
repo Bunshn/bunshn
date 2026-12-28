@@ -476,7 +476,7 @@ impl BunshnApp {
                     .items_end()
                     .gap(px(4.))
                     .when(!files.is_empty(), |d| {
-                        d.child(self.render_sent_files(&files, cx))
+                        d.child(self.render_sent_files(&t.id, &files, cx))
                     })
                     .when(!text.is_empty(), |d| {
                         d.child(
