@@ -1203,6 +1203,7 @@ mod tests {
             text: String::new(),
             at,
             prepared: Default::default(),
+            report: Default::default(),
             id: None,
             key: 0,
             steered: false,

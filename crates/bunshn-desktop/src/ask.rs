@@ -3,6 +3,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -11,6 +12,7 @@ use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
+use crate::reports::Hold;
 use crate::windows::UpdateAt as _;
 use crate::{
     BunshnApp,
@@ -28,6 +30,9 @@ pub(crate) struct Asked {
     card: Rc<Cell<Option<(u64, Instant)>>>,
     /// The last time Enter went down.
     enter: Option<Instant>,
+    /// Which of its questions each request shows.
+    pub pages: HashMap<ApprovalId, usize>,
+    pub hold: Hold,
 }
 
 /// The card is in view now, or none is: what to remember, after `before`.
@@ -54,16 +59,18 @@ fn shows(list: &ListState, row: usize) -> bool {
 }
 
 impl BunshnApp {
-    /// The row of the approval that Enter and Esc answer, and its key.
+    /// The row of the approval that Enter and Esc answer, and its key. The next question of a
+    /// request must be seen first too.
     fn ask_row(&self) -> Option<(usize, u64)> {
         let id = &self.tl.pending_approval()?.id;
+        let page = self.asked.pages.get(id).copied().unwrap_or(0);
         let row = self.tl_rows.iter().rposition(|r| match r.row {
             Row::Item(at) => {
                 matches!(self.tl.items.get(at.ix), Some(Item::Approval(a)) if a.id == *id)
             }
             _ => false,
         })?;
-        Some((row, hash(&id.0)))
+        Some((row, hash(&format!("{} {page}", id.0))))
     }
 
     /// Goes after the chat list: notes on every frame which card is in view.
@@ -92,8 +99,8 @@ impl BunshnApp {
         }) && !window.has_active_dialog(cx)
     }
 
-    /// Enter in the message box. It allows the approval that waits (or submits the answers to a
-    /// question), denies it with what is typed, or sends that as a message.
+    /// Enter in the message box. It allows the approval that waits (or goes on to the next question
+    /// and submits the answers on the last one), denies it with what is typed, or sends that as a message.
     pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let last = self.asked.enter.replace(now);
@@ -132,7 +139,7 @@ impl BunshnApp {
         }
         // Comments alone answer nothing: they wait for the next message.
         match (nothing, question) {
-            (true, true) => self.submit_question(id, cx),
+            (true, true) => self.question_on(id, cx),
             (true, false) => self.allow(id, cx),
             (false, _) => self.deny_with(id, typed, window, cx),
         }
@@ -339,11 +346,19 @@ mod tests {
             app.submit_question(approval_id.clone(), cx);
             let early = sent();
             assert_eq!(early.0, 0);
-            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            let wait =
+                || std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            wait();
+            app.submit_question(approval_id.clone(), cx);
+            let part = sent();
+            assert_eq!(part.0, 0, "the second one has no answer");
+            app.question_on(approval_id.clone(), cx);
+            app.toggle_pick(&approval_id, 1, "B", true, cx);
+            wait();
             app.submit_question(approval_id.clone(), cx);
             let later = sent();
             assert_eq!(later.0, 1);
-            for c in all.into_iter().chain(early.1).chain(later.1) {
+            for c in all.into_iter().chain(early.1).chain(part.1).chain(later.1) {
                 let _ = c.reply.try_send(Err("test over".into()));
             }
         });

@@ -3,6 +3,7 @@
 //! needs the user.
 
 use bunshn_client::review::{Comment, brief, join, split};
+use bunshn_client::workers::is_worker;
 use bunshn_protocol::{
     ChildOf, ChildReport, CommandInfo, CommandKind, MessageTo, PermissionMode, Provider,
     QueuedPrompt, Request, Response, Role, Thread, ThreadId, ThreadOrigin, ThreadSetup,
@@ -417,19 +418,24 @@ impl BunshnApp {
             return;
         }
         let open = self.selected.clone().filter(|_| self.view == View::Chat);
-        let unread = |t: &&mut Thread| Some(&t.id) == open.as_ref() && t.unread_at.is_some();
-        let Some(t) = self.threads.iter_mut().find(unread) else {
+        // The chat of a sub-thread beside it is read as well.
+        let beside = self.kids.panel.clone().filter(|id| self.kid_beside(id));
+        for id in open.into_iter().chain(beside) {
+            self.tell_read(&id);
+        }
+    }
+
+    /// The user has read what is new in a thread.
+    pub(crate) fn tell_read(&mut self, id: &ThreadId) {
+        let mut threads = self.threads.iter();
+        let Some(at) = threads.position(|t| t.id == *id && t.unread_at.is_some()) else {
             return;
         };
-        let (thread_id, project) = (t.id.clone(), t.project_id.clone());
-        let env = self.env_of_project(&project);
+        let env = self.env_of_project(&self.threads[at].project_id);
+        let thread_id = id.clone();
         if env.connected() && env.dispatch(Request::MarkRead { thread_id }).is_some() {
             // Asked once; the server's word follows.
-            let read = |t: &mut Thread| t.unread_at = None;
-            self.threads
-                .iter_mut()
-                .filter(|t| Some(&t.id) == open.as_ref())
-                .for_each(read);
+            self.threads[at].unread_at = None;
         }
     }
 
@@ -441,7 +447,9 @@ impl BunshnApp {
         let below = self.waiting_here();
         let threads = &self.threads;
         let done = |t: &&Thread| t.archived || t.settled_at.is_some();
-        let unread = threads.iter().filter(|t| t.unread_at.is_some() && !done(t));
+        // A sub-thread reports to the chat above it: what is new there is a bold title, no more.
+        let news = |t: &&Thread| t.unread_at.is_some() && !done(t) && !is_worker(t);
+        let unread = threads.iter().filter(news);
         let mut unread: Vec<&Thread> = unread.collect();
         unread.sort_by_key(|t| t.unread_at);
         let unread: Vec<ThreadId> = unread.into_iter().map(|t| t.id.clone()).collect();

@@ -686,6 +686,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a card leads to opens in the window of its tool, and a report in its place.
+    #[gpui_kit::test]
+    fn a_sub_threads_card_works_with_tools_in_windows(cx: &mut TestAppContext) {
+        use bunshn_protocol::{Role, Workspace};
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        let place = ShownPlace::File {
+            path: "docs/plan.md".into(),
+            line: None,
+        };
+        b.act(|app, window, cx| {
+            app.threads[1].parent_id = Some(id(1));
+            app.threads[1].origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+            app.threads[1].workspace = Workspace::Folder {
+                path: "/work/t2".into(),
+            };
+            app.open_document(&id(2), place, window, cx);
+        });
+        b.serve();
+        assert!(b.find(Strip::Own(Files)).is_some());
+        let shown = b.app.read_with(b.cx, |app, _| app.shown_file());
+        assert_eq!(shown, Some((id(2), "docs/plan.md".into())));
+        // The sub-thread has a report of its own.
+        let text = "[Bunshn] Child thread \u{201c}Look\u{201d} (01890a5d-ac96-774b-bcce-b302099a8057) finished. Its reply:\n\nAll is well.";
+        let key = b.act(|app, window, cx| {
+            let mut tl = crate::timeline::TimelineState::default();
+            let item = crate::timeline::Item::message(Role::User, text.into(), 1);
+            let key = item.key();
+            tl.items.push(item);
+            app.kids.tl.insert(id(2), tl);
+            app.open_kid_panel(id(2), window, cx);
+            key
+        });
+        b.serve();
+        // Its chat always stays beside the one above it.
+        b.act(|app, _, cx| app.fold_report(key, true, true, cx));
+        let mut at = VisualTestContext::from_window(b.main, b.cx);
+        at.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+        at.update(|window, cx| window.draw(cx).clear(cx));
+        let foot: &'static str = Box::leak(format!("report-foot-{key}").into_boxed_str());
+        assert!(at.debug_bounds(foot).is_some(), "it is open");
+    }
+
     #[gpui_kit::test]
     fn a_new_setting_moves_the_windows_and_takes_no_keyboard(cx: &mut TestAppContext) {
         let mut b = Bunshn::with(Places::docked(&[Diff, Files, Session]), cx);

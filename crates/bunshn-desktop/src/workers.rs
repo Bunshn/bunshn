@@ -44,13 +44,14 @@ pub(crate) fn dot(color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// How a worker stands, on the right of its row.
-fn state_mark(state: State, pal: &Palette) -> AnyElement {
+/// How a worker stands, on the right of its row; `read`: its end is no news.
+pub(crate) fn state_mark(state: State, read: bool, pal: &Palette) -> AnyElement {
     let ended = |name, color| glyph(name, theme::glyph::MD, color).into_any_element();
     let mark = match state {
         State::Working => spinner(pal, theme::glyph::MD),
         State::NeedsYou => dot(pal.warning_fg),
         State::Below => crate::below::ring(pal).into_any_element(),
+        State::Done if read => ended("circle-check", pal.muted_fg),
         State::Done => ended("circle-check", pal.success_fg),
         State::Failed => ended("circle-x", pal.error_fg),
         State::Stopped => ended("circle-stop", pal.muted_fg),
@@ -73,14 +74,20 @@ fn small(text: String, pal: &Palette) -> Div {
         .child(text)
 }
 
-fn title(w: &Worker) -> Div {
+/// `news`: the sub-thread is over and nobody has read its reply; `None`: not known of this one.
+fn title(w: &Worker, news: Option<bool>) -> Div {
+    let weight = match news {
+        Some(true) => FontWeight::BOLD,
+        Some(false) => FontWeight::NORMAL,
+        None => FontWeight::MEDIUM,
+    };
     match w.of {
         Of::Command(_) => mono(w.title.clone(), text::SM),
         _ => div().child(w.title.clone()),
     }
     .min_w_0()
     .truncate()
-    .font_weight(FontWeight::MEDIUM)
+    .font_weight(weight)
 }
 
 /// "Sub-thread · Codex · Reading CHANGELOG.md".
@@ -156,6 +163,13 @@ impl BunshnApp {
         let runs = self.runs.get(&top.id).into_iter().flatten();
         all.extend(runs.map(|r| workers::command(&top.id, r, run_label(r, &root))));
         Work::new(&top.id, all)
+    }
+
+    /// Whether a sub-thread that is over has news for the user; `None` for all else.
+    fn news(&self, w: &Worker) -> Option<bool> {
+        let id = w.thread().filter(|_| w.state.over())?;
+        let t = self.threads.iter().find(|t| t.id == *id)?;
+        Some(t.unread_at.is_some())
     }
 
     /// How the latest turn of a sub-thread stands, as far as that is known here.
@@ -406,6 +420,7 @@ impl BunshnApp {
             }),
             _ => None,
         };
+        let news = self.news(w);
         let (of, go) = (w.of.clone(), w.thread().cloned());
         let time = w.time(now_ms());
         let group = SharedString::from(format!("worker-{row}"));
@@ -421,7 +436,7 @@ impl BunshnApp {
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx)))
             .child(kind_icon(w, &pal))
-            .child(title(w).max_w(relative(0.5)))
+            .child(title(w, news).max_w(relative(0.5)))
             .child(about(w, line, &pal).flex_1())
             .when_some(go, |d, id| {
                 let open = Button::new(("worker-open", row as usize))
@@ -437,7 +452,7 @@ impl BunshnApp {
                 d.child(hidden.child(open))
             })
             .children((!time.is_empty()).then(|| small(time, &pal)))
-            .child(state_mark(w.state, &pal));
+            .child(state_mark(w.state, news == Some(false), &pal));
         div()
             .relative()
             .flex()
@@ -605,6 +620,7 @@ impl BunshnApp {
     ) -> AnyElement {
         let own = self.selected.as_ref() == Some(&w.under);
         let (of, under) = (w.of.clone(), w.under.clone());
+        let news = self.news(w);
         let run = match w.of {
             Of::Command(id) if own && w.state == State::Working => self.run_here(id),
             _ => None,
@@ -650,12 +666,16 @@ impl BunshnApp {
                             .flex()
                             .flex_col()
                             .text_size(px(text::MD))
-                            .child(title(w))
+                            .child(title(w, news))
                             .child(about(w, &w.line, pal).text_size(px(text::XS))),
                     )
                     .children(stop)
                     .children((!time.is_empty()).then(|| small(time, pal)))
-                    .child(div().pt(px(2.)).child(state_mark(w.state, pal))),
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .child(state_mark(w.state, news == Some(false), pal)),
+                    ),
             )
             .into_any_element()
     }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
 use bunshn_protocol::{
-    ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
+    MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -17,10 +17,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
+use crate::reports::{Latest, latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::palette;
-use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem};
+use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
@@ -130,14 +131,6 @@ pub(crate) fn result_line(
     (running.or_else(latest).unwrap_or_default(), String::new())
 }
 
-/// Where in time the card goes: where the latest turn began. A first turn began with the thread.
-fn placed_at(created_at: i64, turns: &[TurnInfo]) -> i64 {
-    match turns {
-        [_, .., last] => last.started_at.max(created_at),
-        _ => created_at,
-    }
-}
-
 impl BunshnApp {
     /// The selected thread's sub-threads, oldest first.
     pub(crate) fn kid_threads(&self) -> Vec<&Thread> {
@@ -153,19 +146,22 @@ impl BunshnApp {
         kids
     }
 
-    /// The same, as the chat places their cards: in the order their latest turns began.
-    pub(crate) fn kid_cards(&self) -> Vec<Kid<'_>> {
+    /// The same, as the chat places them: in the order their latest turns began. One that has
+    /// `reported` since has no row.
+    pub(crate) fn kid_cards(&self, reported: &Latest) -> Vec<Kid<'_>> {
         let mut kids: Vec<_> = self
             .kid_threads()
             .into_iter()
-            .map(|t| Kid {
-                id: &t.id.0,
-                at: placed_at(
-                    t.created_at,
-                    self.kids.turns.get(&t.id).map_or(&[], Vec::as_slice),
-                ),
-                title: &t.title,
-                beside: bunshn_client::workers::beside(t).is_some(),
+            .map(|t| {
+                let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
+                let last = reported.get(&hash(&t.id.0)).map(|(_, at)| *at);
+                let (at, row) = placed(t, turns, self.kid_questions(t), last);
+                Kid {
+                    id: &t.id.0,
+                    at,
+                    title: &t.title,
+                    row,
+                }
             })
             .collect();
         kids.sort_by_key(|k| k.at);
@@ -453,21 +449,16 @@ impl BunshnApp {
             },
             (
                 Some(Item::Msg {
-                    role,
-                    text,
-                    at,
-                    key,
-                    prepared,
-                    ..
+                    role, text, key, ..
                 }),
                 _,
             ) if *role == Role::User => {
-                if let Some(report) = ChildReport::parse(text) {
-                    let state = format!("kid-report-{}-{key}", t.id.0);
-                    return div()
-                        .pb(px(10.))
-                        .child(self.render_report(state, None, report, prepared, *at, false, cx))
-                        .into_any_element();
+                if let Some(item) = tl.items.get(ix)
+                    && let Some(report) = item.report()
+                {
+                    let last = latest(tl).get(&report.kid).is_some_and(|(k, _)| k == key);
+                    let card = self.render_report(item, report, last, true, cx);
+                    return self.chat_row().pb(px(10.)).child(card).into_any_element();
                 }
                 let (files, text) = bunshn_protocol::split_attachments(text);
                 div()
@@ -547,9 +538,7 @@ impl BunshnApp {
 mod tests {
     use bunshn_protocol::{Event, Role, ThreadId, TurnId};
 
-    use bunshn_protocol::TurnInfo;
-
-    use super::{TimelineState, placed_at, reply_parts, result_line};
+    use super::{TimelineState, reply_parts, result_line};
 
     #[core::prelude::v1::test]
     fn a_row_shows_only_the_latest_turn() {
@@ -624,27 +613,5 @@ mod tests {
             ("Why? Because.".into(), "".into())
         );
         assert_eq!(reply_parts("Ship it?"), ("".into(), "Ship it?".into()));
-    }
-
-    #[core::prelude::v1::test]
-    fn a_row_goes_where_the_latest_turn_began() {
-        let turn = |started_at, finished_at| TurnInfo {
-            turn_id: TurnId("u".into()),
-            thread_id: ThreadId("t".into()),
-            started_at,
-            finished_at,
-            ok: finished_at.map(|_| true),
-            has_checkpoint: false,
-            reverted: false,
-            files_changed: 0,
-            additions: 0,
-            deletions: 0,
-            usage: None,
-        };
-        let one = [turn(1_000, Some(41_000))];
-        let two = [turn(1_000, Some(41_000)), turn(100_000, None)];
-        assert_eq!(placed_at(500, &[]), 500);
-        assert_eq!(placed_at(500, &one), 500);
-        assert_eq!(placed_at(500, &two), 100_000);
     }
 }

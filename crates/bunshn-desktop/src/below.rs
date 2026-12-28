@@ -37,7 +37,7 @@ pub(crate) struct Below {
     /// When the last answer was given on a card or in the strip, the strip's request went away, or
     /// another device changed what is filled in on a card:
     /// what is under the pointer now was not there before.
-    moved: Option<Instant>,
+    pub(crate) moved: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -316,6 +316,7 @@ impl BunshnApp {
                 approval_id,
                 ..
             } => {
+                self.asked.pages.remove(approval_id);
                 if let Some(a) = asks.get_mut(thread_id) {
                     a.list.retain(|l| l.id != *approval_id);
                     a.asked = None;

@@ -39,6 +39,8 @@ pub(crate) struct Laid {
     pub allowed: Vec<usize>,
     /// [`BunshnApp::names`].
     pub names: u64,
+    /// The latest report of each sub-thread in the chat.
+    pub reported: crate::reports::Latest,
 }
 
 /// The errors of turns.
@@ -87,7 +89,7 @@ fn event<'a>(row: Row, tl: &'a TimelineState, did: Did<'a>) -> Event<'a> {
     match row {
         Row::Live => Event::Text,
         Row::Plan => Event::Plan,
-        Row::Worker(..) => Event::Worker { call: None },
+        Row::Worker(..) | Row::Asking(_) => Event::Worker { call: None },
         Row::Thinking(i) => Event::Thought {
             ms: (tl.thinking.get(i)).and_then(|t| between(t.started, t.ended)),
         },

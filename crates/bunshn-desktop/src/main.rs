@@ -71,6 +71,7 @@ mod providers;
 mod pull;
 mod rebase;
 mod remote;
+mod reports;
 mod review;
 mod runs;
 mod scratchpad;
@@ -2127,6 +2128,7 @@ impl Render for BunshnApp {
             self.aloud_sync();
             self.follow_read();
             self.sync_timeline(v.status == ThreadStatus::Working);
+            self.asks_came(cx);
         }
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.

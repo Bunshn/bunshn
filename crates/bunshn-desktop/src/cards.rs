@@ -1,6 +1,7 @@
 //! Work log (grouped tool calls), approval cards and the plan card.
 //! Sizes follow `docs/design/cards.js`.
 
+use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
     Described, LookedUp, Permit, Quoted, Text, TextKind, bunshn_call, describe, ended_verb,
@@ -776,37 +777,58 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// A pending question approval: each question with its options (radio buttons, or
-    /// checkboxes for multi-select) and an "Other" field, then Submit and Decline.
+    /// The question that a request shows now.
+    pub(crate) fn question_page(&self, a: &ApprovalItem, cx: &App) -> Page {
+        let at = self.asked.pages.get(&a.id).copied();
+        page(&a.questions, &a.half(cx), at)
+    }
+
+    /// The questions of a request, one at a time: its options (radio buttons, or checkboxes for
+    /// multi-select) and an "Other" field, then the way on and Decline.
     fn question_card(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AskCard {
         let pal = palette(cx);
         let live = self.may_answer(&a.id);
-        let label_el = |label: &str| {
+        let page = self.question_page(a, cx);
+        let qi = page.at;
+        let small = |text: String| {
             div()
-                .text_size(px(theme::text::XS))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::text::SM))
                 .text_color(pal.muted_fg)
-                .child(label.to_uppercase())
+                .child(text)
         };
-        let mut body = div().flex().flex_col().gap(px(12.)).px(px(14.)).pt(px(10.));
-        for (qi, q) in a.questions.iter().enumerate() {
-            let picks = a.picks.get(qi).cloned().unwrap_or_default();
-            let mut block = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .when(!q.header.is_empty(), |b| b.child(label_el(&q.header)))
-                .child(
-                    div()
-                        .text_size(px(theme::text::MD))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(q.question.clone()),
-                );
+        let mut body = div().flex().flex_col().gap(px(10.)).px(px(14.)).pt(px(10.));
+        if let Some(q) = a.questions.get(qi) {
+            let head = (!q.header.is_empty()).then(|| {
+                div()
+                    .text_size(px(theme::text::XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.muted_fg)
+                    .child(q.header.to_uppercase())
+            });
+            body = body.children(head).child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::text::LG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(q.question.clone()),
+                    )
+                    .child(small(page.label()).flex_none()),
+            );
+            let picks = a.picks.get(qi).map_or(&[][..], Vec::as_slice);
             for (oi, o) in q.options.iter().enumerate() {
                 let on = picks.contains(&o.label);
                 let (id, label, multi) = (a.id.clone(), o.label.clone(), q.multi_select);
-                let pick = cx.listener(move |app, _: &bool, _, cx| {
-                    app.toggle_pick(&id, qi, &label, multi, cx)
+                let pick = cx.listener(move |app, _: &bool, window: &mut Window, cx| {
+                    // Tab reaches it behind an open dialog.
+                    if !window.has_active_dialog(cx) {
+                        app.toggle_pick(&id, qi, &label, multi, cx)
+                    }
                 });
                 let key = SharedString::from(format!("q-{}-{qi}-{oi}", a.id.0));
                 let control = if multi {
@@ -822,30 +844,23 @@ impl BunshnApp {
                         .on_click(pick)
                         .into_any_element()
                 };
-                block = block.child(
+                body = body.child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(theme::text::SM))
-                        .child(control)
+                        .flex_col()
+                        .text_size(px(theme::text::MD))
+                        .child(div().flex().child(control))
                         .when(!o.description.is_empty(), |r| {
-                            r.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(pal.muted_fg)
-                                    .child(o.description.clone()),
-                            )
+                            r.child(small(o.description.clone()).pl(px(21.)))
                         }),
                 );
             }
             if let Some(Some(other)) = a.other.get(qi) {
-                block = block.child(Input::new(other).small());
+                body = body.child(Input::new(other));
             }
-            body = body.child(block);
         }
-        let (id, id2) = (a.id.clone(), a.id.clone());
+        let [on, back, no] = [(); 3].map(|()| a.id.clone());
+        let last = page.at + 1 >= page.of;
         AskCard {
             head: div()
                 .flex()
@@ -872,14 +887,20 @@ impl BunshnApp {
                 .px(px(14.))
                 .pt(px(12.))
                 .child(
-                    Button::new("q-submit")
+                    Button::new("q-on")
                         .primary()
-                        .label("Submit")
-                        .disabled(!live)
-                        .on_click(answers(cx, move |app, cx| {
-                            app.submit_question(id.clone(), cx)
-                        })),
+                        .label(if last { "Submit" } else { "Next" })
+                        .disabled(!live || !(page.next || page.submit))
+                        .on_click(answers(cx, move |app, cx| app.question_on(on.clone(), cx))),
                 )
+                .when(page.back, |d| {
+                    d.child(
+                        Button::new("q-back")
+                            .ghost()
+                            .label("Back")
+                            .on_click(answers(cx, move |app, cx| app.question_back(&back, cx))),
+                    )
+                })
                 .child(div().flex_1())
                 .child(
                     Button::new("q-decline")
@@ -887,10 +908,38 @@ impl BunshnApp {
                         .label("Decline")
                         .disabled(!live)
                         .on_click(answers(cx, move |app, cx| {
-                            app.answer(id2.clone(), ApprovalDecision::Deny, None, cx)
+                            app.answer(no.clone(), ApprovalDecision::Deny, None, cx)
                         })),
                 ),
         }
+    }
+
+    /// "Next", or "Submit" on the last question.
+    pub(crate) fn question_on(&mut self, id: ApprovalId, cx: &mut Context<Self>) {
+        let Some(page) = self.page_of(&id, cx).filter(|_| self.may_answer(&id)) else {
+            return;
+        };
+        if page.next {
+            self.asked.pages.insert(id, page.at + 1);
+            // A second press is not meant for the question that has come up.
+            self.moved(cx);
+            cx.notify();
+        } else if page.submit {
+            self.submit_question(id, cx);
+        }
+    }
+
+    fn question_back(&mut self, id: &ApprovalId, cx: &mut Context<Self>) {
+        if let Some(page) = self.page_of(id, cx).filter(|p| p.back) {
+            self.asked.pages.insert(id.clone(), page.at - 1);
+            cx.notify();
+        }
+    }
+
+    fn page_of(&mut self, id: &ApprovalId, cx: &App) -> Option<Page> {
+        let at = self.asked.pages.get(id).copied();
+        let a = self.question_mut(id)?;
+        Some(page(&a.questions, &a.half(cx), at))
     }
 
     /// The loaded chats: the open thread's, its sub-threads', then the request from further down
@@ -1068,10 +1117,17 @@ impl BunshnApp {
             if let Some(half) = half.map(|(_, u)| unsent::answers_in(u)) {
                 self.fill_card(&id, &half, window, cx);
             }
+            // It stays at this question, also when that gets its answer here or elsewhere.
+            if let Some(page) = self.page_of(&id, cx) {
+                self.asked.pages.entry(id).or_insert(page.at);
+            }
         }
     }
 
     pub(crate) fn submit_question(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        if self.page_of(&approval_id, cx).is_none_or(|p| !p.submit) {
+            return;
+        }
         let Some(answers) = self.question_mut(&approval_id).map(|a| a.answers(cx)) else {
             return;
         };
