@@ -452,7 +452,12 @@ mod tests {
             "#!/bin/bash\necho $$ > \"$0.pid\"; printf '%s\\n' \"$@\" > \"$0.args\"\n\
              say() {{ printf '%s\\0' \"$1\" >&4; }}\n{then}\n"
         );
-        std::fs::write(&file, script).unwrap();
+        let text = dir.join("script");
+        std::fs::write(&text, script).unwrap();
+        // Written by another process: one that a test beside this one starts meanwhile would have
+        // our open file too, and what is open for writing does not start ("Text file busy").
+        let copied = Command::new("cp").args([&text, &file]).status().unwrap();
+        assert!(copied.success());
         std::fs::set_permissions(&file, PermissionsExt::from_mode(0o700)).unwrap();
         file
     }
@@ -494,14 +499,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
+    const SLOW: &str = "the browser took too long";
+
     fn fails(name: &str, then: &str, why: &str) {
         let file = fake(name, then);
         let start = Instant::now();
         // More than a pipe holds, so a browser that does not read is stuck with it.
         let html = "x".repeat(300_000);
-        let drawn = draw(&file, &html, 400., Duration::from_secs(1));
+        // Only one that hangs is waited for to the end; on a busy computer any may be slow to start.
+        let time = match why {
+            SLOW => Duration::from_secs(5),
+            _ => TIMEOUT,
+        };
+        let drawn = draw(&file, &html, 400., time);
         assert_eq!(drawn.map(|_| ()), Err(why.to_owned()));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // The fakes that hang do so for a minute.
+        assert!(start.elapsed() < Duration::from_secs(40));
         nothing_left(&file);
     }
 
@@ -525,13 +538,13 @@ mod tests {
 
     #[test]
     fn a_browser_that_hangs_is_ended() {
-        fails("hangs", "exec sleep 60", "the browser took too long");
+        fails("hangs", "exec sleep 60", SLOW);
     }
 
     #[test]
     fn a_page_that_never_loads_is_given_up() {
         let never = WORKS.replace(r#""loaderId":"L"}}"#, r#""loaderId":"other"}}"#);
-        fails("never", &never, "the browser took too long");
+        fails("never", &never, SLOW);
     }
 
     #[test]

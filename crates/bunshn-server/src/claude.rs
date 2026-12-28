@@ -634,6 +634,10 @@ impl ClaudeAdapter {
             } else {
                 format!("claude exited: {tail}")
             };
+            // No result came to name what the goal had running.
+            if s.goal {
+                lock(&self.0.store).goal_takes(&s.thread_id, st.background.clone());
+            }
             return self.end_turn(s, st, Some(error));
         }
         let events = self.deny_all_pending(&mut st);

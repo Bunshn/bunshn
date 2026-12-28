@@ -18948,8 +18948,11 @@ async fn a_setup_goes_on_after_a_restart() {
 use bunshn_protocol::{Goal, GoalCap, GoalStatus};
 
 async fn goal_rig(data: &Path, dir: &Path) -> (Server, Rig) {
+    goal_rig_with(limits_config(data), dir).await
+}
+
+async fn goal_rig_with(mut config: Config, dir: &Path) -> (Server, Rig) {
     std::fs::create_dir_all(dir).unwrap();
-    let mut config = limits_config(data);
     config.claude_home = Some(dir.join("claude-home"));
     let server = Server::start(config).await.unwrap();
     let rig = Rig::new(server.pairing(), dir).await;
@@ -18988,6 +18991,12 @@ async fn goal_goes_on(rig: &mut Rig) {
     rig.wait_event(works).await;
     let at = rig.events.iter().position(|(_, e)| works(e)).unwrap();
     rig.events.drain(..=at);
+}
+
+/// Wait until Claude is in the first round: it runs only a while after Bunshn has begun it.
+async fn at_work(rig: &mut Rig) {
+    rig.wait_event(|e| matches!(e, Event::ToolCallFinished { .. }))
+        .await;
 }
 
 /// Wait until round `n` runs.
@@ -19402,7 +19411,10 @@ async fn a_cancelled_goal_stays_so_after_the_next_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_goal_that_is_stopped_does_not_go_on() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let (server, mut rig) = goal_rig(&data, &dir).await;
+    let mut config = limits_config(&data);
+    // Its process is not to be killed between the change and the stop.
+    config.timeouts.stop_grace = Duration::from_secs(60);
+    let (server, mut rig) = goal_rig_with(config, &dir).await;
     let thread_id = rig.thread.clone();
     for (n, stop) in [
         Request::Interrupt {
@@ -19417,7 +19429,7 @@ async fn a_changed_goal_that_is_stopped_does_not_go_on() {
     {
         rig.events.clear();
         rig.prompt("/goal later [hold 1] [late] [serve]").await;
-        in_round(&mut rig, 1).await;
+        at_work(&mut rig).await;
         rig.call(Request::SetGoal {
             thread_id: thread_id.clone(),
             text: "sooner [met 1]".into(),
@@ -19434,6 +19446,21 @@ async fn a_changed_goal_that_is_stopped_does_not_go_on() {
         let last = goal_notes(&rig).pop().unwrap();
         assert_eq!(last, "Ended with the goal's turn: npm run dev.");
     }
+    server.shutdown().await;
+}
+
+/// A Claude that ignores Stop is killed, and what it had started is named all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_is_killed_says_what_ended_with_it() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.prompt("/goal later [hold 1] [late] [serve]").await;
+    at_work(&mut rig).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::PauseGoal { thread_id }).await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Paused);
+    let notes = goal_notes(&rig);
+    assert_eq!(notes, ["Ended with the goal's turn: npm run dev."]);
     server.shutdown().await;
 }
 
