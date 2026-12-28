@@ -6,9 +6,10 @@
 //! drawn, the source shows as text.
 //!
 //! The text is an agent's or a file's: a formula's source and bitmap are limited, the pictures
-//! kept are limited by their bytes, and a formula that needs a font of the system stays text.
+//! kept and those being drawn are limited by their bytes, and a formula that needs a font of the
+//! system stays text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,15 +43,17 @@ pub(crate) const MAX_BITMAP: usize = 2 * 1024 * 1024;
 const MAX_SIDE: f32 = 8192.;
 /// Bytes of bitmaps kept. Formulas beyond it stay text while the others are on show.
 pub(crate) const MAX_KEPT: usize = 32 * 1024 * 1024;
-/// Formulas remembered, drawn or not, before those not shown lately are forgotten.
+/// Formulas remembered, drawn or not, before a sweep forgets those no window shows.
 const MAX_ENTRIES: usize = 2000;
-/// A formula drawn within this time is on show: it is never dropped to make room.
-const ON_SHOW: Duration = Duration::from_secs(2);
-#[cfg(test)]
+/// Formulas laid out in one chunk, and the bytes of bitmaps one chunk may rasterise before it is
+/// stored: what is in memory beside the pictures kept.
+const CHUNK: usize = 32;
 const FLIGHT: usize = 8 * 1024 * 1024;
-#[cfg(test)]
+/// A sweep waits until the window that wants room has drawn again, at most `LATE` (it may be
+/// hidden by then), and then `SWEEP` for the other windows: so each marks the formulas it shows.
 const SWEEP: Duration = Duration::from_millis(100);
-#[cfg(test)]
+const LATE: Duration = Duration::from_secs(1);
+/// After this a formula that found no room is tried again.
 const RETRY: Duration = Duration::from_secs(2);
 
 /// A formula as SVG, with its size in em of the text around it.
@@ -86,38 +89,61 @@ pub(crate) enum Refused {
 }
 
 /// Whether `$…$` in a line is math and not prices or shell variables. `before` and `after` are
-/// the text around the node, `raw` its source with the dollar signs. As pandoc reads it, the
-/// formula touches both dollar signs; and when in doubt it stays text.
+/// the text around the node, `raw` its source with the dollar signs. When in doubt it stays
+/// text. The rows of `the_dollar_rules` in the tests are the rule.
 fn reads_as_math(before: &str, raw: &str, after: &str) -> bool {
     let fence = raw.chars().take_while(|c| *c == '$').count();
     let Some(inner) = raw.get(fence..raw.len().saturating_sub(fence)) else {
         return false;
     };
+    // As pandoc reads `$…$`: the formula touches both dollar signs. `$$ x $$` need not.
     let touches = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
-    if !touches(inner.chars().next()) || !touches(inner.chars().next_back()) {
+    if fence == 1 && !(touches(inner.chars().next()) && touches(inner.chars().next_back())) {
         return false;
     }
+    // TeX in it: no price, no variable. "CO$_2$", "90$^\circ$", "$2 \pi r dr$".
+    let tex = inner.trim();
+    if fence > 1 || tex.contains(['\\', '^']) || tex.starts_with('_') {
+        return true;
+    }
+    // The neighbours, ASCII only: "设$x$为实数" is math.
     // "5$-10$", "A$AP and Ke$ha".
-    if before.ends_with(|c: char| c.is_alphanumeric()) {
+    if before.ends_with(|c: char| c.is_ascii_alphanumeric()) {
         return false;
     }
-    // "$5 and $10", "$HOME/$USER", "$foo=$bar", "${a}$(b)".
-    if after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '{' | '(')) {
+    // "$5 and $10", "$HOME/$USER", "$foo=$bar", "${a}$(b)"; but "the $n$th term", "$x$s".
+    let glued = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let ending = ["th", "st", "nd", "rd", "s"]
+        .iter()
+        .any(|e| after.strip_prefix(e).is_some_and(|rest| !glued(rest)));
+    let plain = tex.chars().all(|c| c.is_ascii_alphanumeric());
+    if (glued(after) || after.starts_with(['{', '('])) && !(ending && plain) {
         return false;
     }
     // "$1,000 vs 900$": a number, then plain words.
     let word = |w: &str| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic());
-    !(inner.starts_with(|c: char| c.is_ascii_digit()) && inner.split_whitespace().any(word))
+    !(tex.starts_with(|c: char| c.is_ascii_digit()) && tex.split_whitespace().any(word))
 }
 
 /// Whether a `$$` block has its closing line. While a reply arrives it has none, and every
 /// longer piece of it would be drawn and kept.
 fn closed(raw: &str) -> bool {
-    let fence = |l: &str| l.len() >= 2 && l.chars().all(|c| c == '$');
+    // In a quote the closing line reads "> $$".
+    let bare = |l: &str| {
+        l.trim()
+            .trim_start_matches(|c: char| c == '>' || c.is_whitespace())
+            .len()
+    };
+    let fence = |l: &str| {
+        let l = l
+            .trim()
+            .trim_start_matches(|c: char| c == '>' || c.is_whitespace());
+        l.len() >= 2 && l.chars().all(|c| c == '$')
+    };
     let mut lines = raw.trim_end().lines();
     let (first, last) = (lines.next(), lines.next_back());
     let open = first.map_or(0, |l| l.trim().chars().take_while(|c| *c == '$').count());
-    last.is_some_and(|l| fence(l.trim()) && l.trim().len() >= open)
+    last.is_some_and(|l| fence(l) && bare(l) >= open)
 }
 
 /// The formula in `node`, if it is one that is drawn: a block (`block`) or math in a line.
@@ -235,26 +261,71 @@ struct Picture {
     baseline: f32,
 }
 
-/// Lays out and rasterises a formula. For a background thread; `None`: it stays text.
-fn draw(tex: &str, display: bool, colour: [u8; 3], svgs: &SvgRenderer) -> Option<(Picture, usize)> {
-    crate::diagram::caught(std::panic::AssertUnwindSafe(|| {
-        let f = formula(tex, display, colour).ok()?;
-        let image = svgs.render_single_frame(f.svg.as_bytes(), f.scale).ok()?;
-        let size = image.size(0);
-        let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4;
-        // What was promised before it was drawn.
-        let bytes = bytes.max(f.bytes());
-        (bytes <= MAX_BITMAP).then_some((
-            Picture {
+/// What became of a formula in a chunk.
+enum Outcome<T> {
+    /// Its picture and the bytes of it.
+    Drawn(T, usize),
+    /// It cannot be drawn.
+    No,
+    /// There is no room for it: it was not rasterised.
+    Wait,
+    /// The chunk was full: it goes back into the queue.
+    Later,
+}
+
+/// Lays out the formulas of a chunk and rasterises those there is `room` for (bytes), up to
+/// `FLIGHT` bytes of them. For a background thread.
+fn draw_chunk(
+    batch: Vec<Key>,
+    mut room: usize,
+    svgs: &SvgRenderer,
+) -> Vec<(Key, Outcome<Picture>)> {
+    let mut flight = 0;
+    let mut out = Vec::with_capacity(batch.len());
+    for key in batch {
+        if flight >= FLIGHT {
+            out.push((key, Outcome::Later));
+            continue;
+        }
+        let outcome = crate::diagram::caught(std::panic::AssertUnwindSafe(|| {
+            let Ok(f) = formula(&key.0, key.1, key.2) else {
+                return Outcome::No;
+            };
+            if f.bytes() > room {
+                return Outcome::Wait;
+            }
+            if flight > 0 && flight + f.bytes() > FLIGHT {
+                return Outcome::Later;
+            }
+            let Ok(image) = svgs.render_single_frame(f.svg.as_bytes(), f.scale) else {
+                return Outcome::No;
+            };
+            let size = image.size(0);
+            let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4;
+            // What was promised before it was drawn.
+            if bytes > MAX_BITMAP {
+                return Outcome::No;
+            }
+            let picture = Picture {
                 image,
                 w: f.w,
                 h: f.h,
                 baseline: f.baseline,
-            },
-            bytes,
-        ))
-    }))
-    .flatten()
+            };
+            Outcome::Drawn(picture, bytes.max(f.bytes()))
+        }))
+        .unwrap_or(Outcome::No);
+        match &outcome {
+            Outcome::Drawn(_, bytes) => {
+                room = room.saturating_sub(*bytes);
+                flight += bytes;
+            }
+            Outcome::Later => flight = FLIGHT,
+            _ => {}
+        }
+        out.push((key, outcome));
+    }
+    out
 }
 
 /// A formula's source, whether it is a block, and its colour.
@@ -262,24 +333,44 @@ type Key = (SharedString, bool, [u8; 3]);
 
 #[derive(Clone)]
 enum Slot<T> {
-    /// Being drawn.
+    /// In the queue or being drawn.
     Pending,
     Ready(T),
-    /// It stays text: it cannot be drawn, or there was no room for it.
+    /// It cannot be drawn: it stays text.
     No,
+    /// There was no room for it: it is text until it is tried again.
+    NoRoom,
 }
 
 struct Entry<T> {
     slot: Slot<T>,
     bytes: usize,
-    used: Instant,
+    /// The sweep it was last asked for in.
+    seen: u64,
+    /// When it last found no room, and how often.
+    tried: Option<Instant>,
+    tries: u8,
 }
 
-/// The formulas' pictures, limited by their bytes. What was asked for lately is on show and
-/// stays; when those alone fill it, a new formula stays text.
+/// What a frame gets when it asks for a formula.
+enum Ask<T> {
+    Ready(T),
+    /// Text for now.
+    Text,
+    /// Text for now; put it in the queue.
+    Draw,
+    /// Text for now; it found no room once and is due again after `RETRY`.
+    Wake,
+}
+
+/// The formulas' pictures, limited by their bytes. Room is made by a sweep: every window draws
+/// once and so marks what it shows, and only what no window asked for is dropped. When what is
+/// on show fills it, a new formula stays text and is tried again later.
 struct Cache<T> {
     map: HashMap<Key, Entry<T>>,
     bytes: usize,
+    /// The number of the last sweep.
+    sweep: u64,
 }
 
 impl<T> Default for Cache<T> {
@@ -287,74 +378,130 @@ impl<T> Default for Cache<T> {
         Cache {
             map: HashMap::new(),
             bytes: 0,
+            sweep: 0,
         }
     }
 }
 
 impl<T: Clone> Cache<T> {
-    /// The formula's state, if it is known; it counts as shown at `now`.
-    fn get(&mut self, key: &Key, now: Instant) -> Option<Slot<T>> {
-        let e = self.map.get_mut(key)?;
-        e.used = now;
-        Some(e.slot.clone())
-    }
-
-    /// Notes that the formula is being drawn.
-    fn pending(&mut self, key: Key, now: Instant) {
-        let entry = Entry {
-            slot: Slot::Pending,
-            bytes: 0,
-            used: now,
+    /// A frame asks for the formula, which marks it as on show.
+    fn ask(&mut self, key: &Key, now: Instant) -> Ask<T> {
+        let sweep = self.sweep;
+        let Some(e) = self.map.get_mut(key) else {
+            let entry = Entry {
+                slot: Slot::Pending,
+                bytes: 0,
+                seen: sweep,
+                tried: None,
+                tries: 0,
+            };
+            self.map.insert(key.clone(), entry);
+            return Ask::Draw;
         };
-        self.map.insert(key, entry);
+        e.seen = sweep;
+        match &e.slot {
+            Slot::Ready(p) => Ask::Ready(p.clone()),
+            Slot::Pending | Slot::No => Ask::Text,
+            Slot::NoRoom if e.tried.is_none_or(|t| t + RETRY <= now) => {
+                e.slot = Slot::Pending;
+                Ask::Draw
+            }
+            Slot::NoRoom if e.tries <= 1 => Ask::Wake,
+            Slot::NoRoom => Ask::Text,
+        }
     }
 
-    /// Stores a finished formula (`None`: it stays text). Returns the pictures to free: those
-    /// that made room, or the new one if there is none and it stays text.
-    fn finish(&mut self, key: Key, drawn: Option<(T, usize)>, now: Instant) -> Vec<T> {
+    /// Whether the formula is still waited for: a sweep forgets what no window shows.
+    fn pending(&self, key: &Key) -> bool {
+        matches!(self.map.get(key), Some(e) if matches!(e.slot, Slot::Pending))
+    }
+
+    /// Bytes a chunk may fill: what is free, and after a sweep (`swept`) also what no window
+    /// asked for in it.
+    fn room(&self, swept: bool) -> usize {
+        let unmarked = |e: &Entry<T>| {
+            if swept && e.seen < self.sweep {
+                e.bytes
+            } else {
+                0
+            }
+        };
+        MAX_KEPT.saturating_sub(self.bytes) + self.map.values().map(unmarked).sum::<usize>()
+    }
+
+    /// Stores what became of a formula. Returns the pictures to free: those dropped to make
+    /// room (only after a sweep, only what no window asked for in it, oldest first), or the
+    /// new one if there is no room.
+    fn finish(&mut self, key: Key, outcome: Outcome<T>, swept: bool, now: Instant) -> Vec<T> {
         let mut out = Vec::new();
-        // Dropped while it was drawn: nothing shows it.
-        if !matches!(self.map.get(&key), Some(e) if matches!(e.slot, Slot::Pending)) {
-            out.extend(drawn.map(|d| d.0));
+        if !self.pending(&key) {
+            if let Outcome::Drawn(p, _) = outcome {
+                out.push(p);
+            }
             return out;
         }
-        let need = drawn.as_ref().map_or(0, |d| d.1);
-        if self.bytes + need > MAX_KEPT || self.map.len() > MAX_ENTRIES {
-            let mut old: Vec<(Instant, Key)> = self
-                .map
-                .iter()
-                .filter(|(k, e)| **k != key && e.used + ON_SHOW <= now)
-                .map(|(k, e)| (e.used, k.clone()))
-                .collect();
-            old.sort();
-            for (_, k) in old {
-                if self.bytes + need <= MAX_KEPT && self.map.len() <= MAX_ENTRIES {
-                    break;
-                }
-                if let Some(e) = self.map.remove(&k) {
-                    self.bytes -= e.bytes;
-                    if let Slot::Ready(p) = e.slot {
-                        out.push(p);
+        let slot = match outcome {
+            Outcome::Later => return out,
+            Outcome::No => Slot::No,
+            Outcome::Wait => Slot::NoRoom,
+            Outcome::Drawn(p, bytes) => {
+                if swept && self.bytes + bytes > MAX_KEPT {
+                    let mut old: Vec<(u64, Key)> = self
+                        .map
+                        .iter()
+                        .filter(|(_, e)| e.seen < self.sweep && e.bytes > 0)
+                        .map(|(k, e)| (e.seen, k.clone()))
+                        .collect();
+                    old.sort();
+                    for (_, k) in old {
+                        if self.bytes + bytes <= MAX_KEPT {
+                            break;
+                        }
+                        out.extend(self.remove(&k));
                     }
                 }
+                if self.bytes + bytes <= MAX_KEPT {
+                    self.bytes += bytes;
+                    if let Some(e) = self.map.get_mut(&key) {
+                        e.bytes = bytes;
+                    }
+                    Slot::Ready(p)
+                } else {
+                    out.push(p);
+                    Slot::NoRoom
+                }
             }
+        };
+        if let Some(e) = self.map.get_mut(&key) {
+            if matches!(slot, Slot::NoRoom) {
+                e.tried = Some(now);
+                e.tries = e.tries.saturating_add(1);
+            }
+            e.slot = slot;
         }
-        let (slot, bytes) = match drawn {
-            Some((p, bytes)) if self.bytes + bytes <= MAX_KEPT => (Slot::Ready(p), bytes),
-            Some((p, _)) => {
-                out.push(p);
-                (Slot::No, 0)
-            }
-            None => (Slot::No, 0),
-        };
-        self.bytes += bytes;
-        let entry = Entry {
-            slot,
-            bytes,
-            used: now,
-        };
-        self.map.insert(key, entry);
         out
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<T> {
+        let e = self.map.remove(key)?;
+        self.bytes -= e.bytes;
+        match e.slot {
+            Slot::Ready(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// After a sweep: forgets what no window asked for and has no picture, and the pictures too
+    /// if there are too many entries. Returns the pictures to free.
+    fn forget(&mut self) -> Vec<T> {
+        let many = self.map.len() > MAX_ENTRIES;
+        let gone: Vec<Key> = self
+            .map
+            .iter()
+            .filter(|(_, e)| e.seen < self.sweep && (many || e.bytes == 0))
+            .map(|(k, _)| k.clone())
+            .collect();
+        gone.iter().filter_map(|k| self.remove(k)).collect()
     }
 }
 
@@ -362,9 +509,14 @@ impl<T: Clone> Cache<T> {
 #[derive(Default)]
 struct Kept {
     cache: Cache<Picture>,
-    queue: Vec<Key>,
+    queue: VecDeque<Key>,
     /// Whether a task is drawing the queue.
     drawing: bool,
+    /// Whether a task waits to try the formulas again that found no room.
+    waking: bool,
+    /// In a sweep: a formula that wants room, and whom to tell when a window asks for it again.
+    watch: Option<(Key, async_channel::Sender<()>)>,
+    /// Time added to the clock, and the most bytes of pictures there were at once.
     #[cfg(test)]
     skew: Duration,
     #[cfg(test)]
@@ -390,61 +542,132 @@ fn picture(tex: &SharedString, display: bool, colour: Hsla, cx: &mut App) -> Opt
     let key = (tex.clone(), display, colour);
     let kept = cx.default_global::<Kept>();
     let now = kept.now();
-    match kept.cache.get(&key, now) {
-        Some(Slot::Ready(p)) => return Some(p),
-        Some(_) => return None,
-        None => {}
+    if let Some((_, drew)) = kept.watch.take_if(|w| w.0 == key) {
+        let _ = drew.try_send(());
     }
-    kept.cache.pending(key.clone(), now);
-    kept.queue.push(key);
-    if !std::mem::replace(&mut kept.drawing, true) {
-        draw_queue(cx);
+    match kept.cache.ask(&key, now) {
+        Ask::Ready(p) => return Some(p),
+        Ask::Text => {}
+        Ask::Draw => {
+            kept.queue.push_back(key);
+            if !std::mem::replace(&mut kept.drawing, true) {
+                draw_queue(cx);
+            }
+        }
+        // Once, so it is tried again when nothing else draws the window. Not again after
+        // that: a window with more formulas than fit would never be still.
+        Ask::Wake => {
+            if !std::mem::replace(&mut kept.waking, true) {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(RETRY).await;
+                    cx.update(|cx| {
+                        cx.global_mut::<Kept>().waking = false;
+                        cx.refresh_windows();
+                    });
+                })
+                .detach();
+            }
+        }
     }
     None
 }
 
-/// Draws what is queued, batch after batch, until nothing is left.
+/// Draws what is queued, chunk after chunk, until nothing is left. Each chunk is stored before
+/// the next is drawn, and none is rasterised without room for it, so the pictures in memory
+/// never exceed `MAX_KEPT` and `FLIGHT`, however long the message.
 fn draw_queue(cx: &mut App) {
     let svgs = cx.svg_renderer();
     cx.spawn(async move |cx| {
+        // Whether the windows have marked what they show, in this run.
+        let mut swept = false;
         loop {
-            let batch = cx.update(|cx| {
+            let (batch, room) = cx.update(|cx| {
                 let kept = cx.global_mut::<Kept>();
-                kept.drawing = !kept.queue.is_empty();
-                std::mem::take(&mut kept.queue)
+                let mut batch = Vec::new();
+                while batch.len() < CHUNK
+                    && let Some(key) = kept.queue.pop_front()
+                {
+                    if kept.cache.pending(&key) {
+                        batch.push(key);
+                    }
+                }
+                kept.drawing = !batch.is_empty();
+                (batch, kept.cache.room(swept))
             });
             if batch.is_empty() {
                 return;
             }
             let svgs = svgs.clone();
-            let drawn = cx
+            let done = cx
                 .background_executor()
-                .spawn(async move {
-                    batch
-                        .into_iter()
-                        .map(|key| {
-                            let drawn = draw(&key.0, key.1, key.2, &svgs);
-                            (key, drawn)
-                        })
-                        .collect::<Vec<_>>()
-                })
+                .spawn(async move { draw_chunk(batch, room, &svgs) })
                 .await;
-            cx.update(|cx| {
-                let now = cx.global::<Kept>().now();
+            let sweep = cx.update(|cx| {
+                let kept = cx.global_mut::<Kept>();
+                let now = kept.now();
                 #[cfg(test)]
                 {
-                    let flight: usize =
-                        drawn.iter().filter_map(|d| d.1.as_ref()).map(|d| d.1).sum();
-                    let kept = cx.global_mut::<Kept>();
+                    let flight = |d: &(Key, Outcome<Picture>)| match d.1 {
+                        Outcome::Drawn(_, bytes) => bytes,
+                        _ => 0,
+                    };
+                    let flight: usize = done.iter().map(flight).sum();
                     kept.peak = kept.peak.max(kept.cache.bytes + flight);
                 }
-                for (key, drawn) in drawn {
-                    for p in cx.global_mut::<Kept>().cache.finish(key, drawn, now) {
-                        free(p.image, cx);
+                let (mut freed, mut back, mut wants) = (Vec::new(), Vec::new(), None);
+                let mut sweep = !swept && kept.cache.map.len() > MAX_ENTRIES;
+                for (key, outcome) in done {
+                    match outcome {
+                        Outcome::Later => back.push(key),
+                        // Before it stays text, see what the windows no longer show.
+                        Outcome::Wait if !swept => {
+                            sweep = true;
+                            wants.get_or_insert_with(|| key.clone());
+                            back.push(key);
+                        }
+                        outcome => freed.extend(kept.cache.finish(key, outcome, swept, now)),
                     }
                 }
+                for key in back.into_iter().rev() {
+                    kept.queue.push_front(key);
+                }
+                let sweep = sweep.then(|| {
+                    kept.cache.sweep += 1;
+                    let (drew, draws) = async_channel::bounded(2);
+                    match wants {
+                        Some(key) => kept.watch = Some((key, drew.clone())),
+                        None => _ = drew.try_send(()),
+                    }
+                    (drew, draws)
+                });
+                for p in freed {
+                    free(p.image, cx);
+                }
+                // Shows the new pictures; for a sweep, each window marks what it shows.
                 cx.refresh_windows();
+                sweep
             });
+            if let Some((late, draws)) = sweep {
+                // A fixed time would not do: a window that draws slower would lose what it
+                // shows, ask again, and start the next sweep.
+                let timer = cx.background_executor().timer(LATE);
+                cx.background_executor()
+                    .spawn(async move {
+                        timer.await;
+                        let _ = late.try_send(());
+                    })
+                    .detach();
+                let _ = draws.recv().await;
+                cx.background_executor().timer(SWEEP).await;
+                swept = true;
+                cx.update(|cx| {
+                    let kept = cx.global_mut::<Kept>();
+                    kept.watch = None;
+                    for p in kept.cache.forget() {
+                        free(p.image, cx);
+                    }
+                });
+            }
         }
     })
     .detach();
@@ -541,8 +764,8 @@ mod tests {
     use gpui_kit::{SharedString, TestAppContext};
 
     use super::{
-        Cache, FLIGHT, Kept, Key, MAX_BITMAP, MAX_KEPT, MAX_SOURCE, ON_SHOW, RETRY, Refused, SWEEP,
-        Slot, claim, draw, formula, picture, valid,
+        Ask, Cache, FLIGHT, Kept, Key, LATE, MAX_BITMAP, MAX_KEPT, MAX_SOURCE, Outcome, Picture,
+        RETRY, Refused, SWEEP, claim, draw_chunk, formula, picture, valid,
     };
 
     /// The formulas Bunshn draws in `source`, read as the chat reads Markdown: whether each is a
@@ -697,8 +920,8 @@ mod tests {
             if !cx.update(|cx| cx.default_global::<Kept>().drawing) {
                 return;
             }
-            cx.executor().advance_clock(SWEEP);
             frame(cx, shown);
+            cx.executor().advance_clock(SWEEP);
         }
         panic!("the queue does not end");
     }
@@ -866,11 +1089,56 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_window_that_draws_late_loses_nothing(cx: &mut TestAppContext) {
+        let all = big(0, fit() + 5);
+        frame(cx, &all);
+        // Room is looked for, and the window takes its time to draw again.
+        cx.run_until_parked();
+        cx.executor().advance_clock(SWEEP * 5);
+        let state = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let kept = cx.default_global::<Kept>();
+                (kept.drawing, kept.cache.sweep, kept.cache.map.len())
+            })
+        };
+        // Nothing was forgotten meanwhile, and no second sweep begun.
+        assert_eq!(state(cx), (true, 1, all.len()));
+        settle(cx, &all);
+        assert_eq!(state(cx), (false, 1, all.len()));
+        assert_eq!(frame(cx, &all), fit());
+    }
+
+    #[gpui_kit::test]
+    fn a_window_that_no_longer_draws_is_not_waited_for(cx: &mut TestAppContext) {
+        let all = big(0, fit() + 5);
+        frame(cx, &all);
+        // It is hidden: nothing asks again.
+        cx.run_until_parked();
+        cx.executor().advance_clock(LATE + SWEEP);
+        cx.run_until_parked();
+        let (drawing, waiting, kept) = cx.update(|cx| {
+            let kept = cx.default_global::<Kept>();
+            (kept.drawing, kept.queue.len(), kept.cache.bytes)
+        });
+        // What it waited for is forgotten; the pictures it has stay until room is needed.
+        assert!(!drawing && waiting == 0);
+        assert!(kept <= MAX_KEPT);
+        assert_eq!(frame(cx, &all[..fit()]), fit());
+    }
+
+    fn chunk_key(tex: &str) -> Key {
+        (SharedString::from(tex.to_owned()), true, [0, 0, 0])
+    }
+
+    #[gpui_kit::test]
     fn the_bitmap_is_as_big_as_promised(cx: &mut TestAppContext) {
         let svgs = cx.update(|cx| cx.svg_renderer());
         for tex in [r"\frac{-b \pm \sqrt{b^2-4ac}}{2a}", r"\rule{30em}{12em}"] {
             let f = formula(tex, true, [0, 0, 0]).expect("laid out");
-            let (p, bytes) = draw(tex, true, [0, 0, 0], &svgs).expect("drawn");
+            let mut done = draw_chunk(vec![chunk_key(tex)], MAX_KEPT, &svgs);
+            let Some((_, Outcome::Drawn(p, bytes))) = done.pop() else {
+                panic!("{tex}: not drawn");
+            };
             let size = p.image.size(0);
             // 40 px per em (20 for a big one), not the 53 the SVG's pt would give.
             assert!(
@@ -882,68 +1150,117 @@ mod tests {
             assert!(bytes <= MAX_BITMAP);
         }
         // Four of them were 1 GB.
-        assert!(draw(r"\rule{400em}{400em}", false, [0, 0, 0], &svgs).is_none());
+        let done = draw_chunk(vec![chunk_key(r"\rule{400em}{400em}")], MAX_KEPT, &svgs);
+        assert!(matches!(done[0].1, Outcome::No));
+    }
+
+    #[gpui_kit::test]
+    fn a_chunk_draws_what_there_is_room_for(cx: &mut TestAppContext) {
+        let svgs = cx.update(|cx| cx.svg_renderer());
+        let keys = |n| -> Vec<Key> {
+            big(0, n)
+                .into_iter()
+                .map(|tex| (tex, false, [0, 0, 0]))
+                .collect()
+        };
+        let each = formula(&big(0, 1)[0], false, [0, 0, 0]).unwrap().bytes();
+        // No room: nothing is rasterised.
+        let done = draw_chunk(keys(3), each - 1, &svgs);
+        assert!(done.iter().all(|d| matches!(d.1, Outcome::Wait)));
+        // Room for two.
+        let done = draw_chunk(keys(3), 2 * each + each / 2, &svgs);
+        let drawn = |d: &&(Key, Outcome<Picture>)| matches!(d.1, Outcome::Drawn(..));
+        assert_eq!(done.iter().filter(drawn).count(), 2);
+        assert!(matches!(done[2].1, Outcome::Wait));
+        // Room for all, but a chunk holds no more than `FLIGHT`: the rest comes later.
+        let done = draw_chunk(keys(12), MAX_KEPT, &svgs);
+        let n = done.iter().filter(drawn).count();
+        assert!(n >= 1 && n * each <= FLIGHT, "{n} drawn");
+        assert!(done[n..].iter().all(|d| matches!(d.1, Outcome::Later)));
     }
 
     fn key(n: usize) -> Key {
         (SharedString::from(format!("x_{{{n}}}")), false, [0, 0, 0])
     }
 
-    /// Asks for formula `n` as a frame does, and finishes it at once with `bytes` of picture.
-    fn show(cache: &mut Cache<usize>, n: usize, bytes: usize, now: Instant) -> Vec<usize> {
-        if cache.get(&key(n), now).is_some() {
-            return Vec::new();
+    /// A window asks for formula `n`; if it is to be drawn, that is done at once, with `bytes`
+    /// of picture. Returns the pictures freed.
+    fn show(cache: &mut Cache<usize>, n: usize, bytes: usize, swept: bool) -> Vec<usize> {
+        let now = Instant::now();
+        match cache.ask(&key(n), now) {
+            Ask::Draw => cache.finish(key(n), Outcome::Drawn(n, bytes), swept, now),
+            _ => Vec::new(),
         }
-        cache.pending(key(n), now);
-        cache.finish(key(n), Some((n, bytes)), now)
     }
 
     #[test]
-    fn what_a_frame_shows_is_never_dropped() {
-        // More formulas in one message than fit: 301 small ones emptied the cache on every
-        // frame before.
+    fn what_the_windows_show_is_never_dropped() {
         let each = MAX_KEPT / 300;
         let mut cache = Cache::default();
-        let start = Instant::now();
-        let mut freed = Vec::new();
-        for frame in 0..5 {
-            let now = start + Duration::from_millis(16 * frame);
-            for n in 0..400 {
-                freed.extend(show(&mut cache, n, each, now));
-            }
-        }
-        // Those without room stay text; no picture that is on show was dropped for them.
-        assert!(freed.iter().all(|n| *n >= 300), "dropped {freed:?}");
-        assert!(freed.len() <= 100, "{} freed", freed.len());
-        assert!(cache.bytes <= MAX_KEPT);
-        let now = start + Duration::from_millis(80);
-        assert!(matches!(cache.get(&key(0), now), Some(Slot::Ready(0))));
-        assert!(matches!(cache.get(&key(399), now), Some(Slot::No)));
-    }
-
-    #[test]
-    fn what_is_no_longer_shown_makes_room() {
-        let each = MAX_KEPT / 300;
-        let mut cache = Cache::default();
-        let start = Instant::now();
         for n in 0..300 {
-            show(&mut cache, n, each, start);
+            assert!(show(&mut cache, n, each, false).is_empty());
         }
-        // Another chat, later: the old pictures go, oldest first, and only as many as needed.
-        let later = start + ON_SHOW;
-        let freed: Vec<usize> = (300..310)
-            .flat_map(|n| show(&mut cache, n, each, later))
+        // It is full. A sweep: the windows draw, those 300 formulas and 100 more.
+        cache.sweep += 1;
+        let freed: Vec<usize> = (0..400)
+            .flat_map(|n| show(&mut cache, n, each, true))
             .collect();
-        assert_eq!(freed.len(), 10, "{freed:?}");
-        assert!(freed.iter().all(|n| *n < 300));
+        // The new ones find no room; none on show was dropped for them.
+        assert_eq!(freed, (300..400).collect::<Vec<_>>());
         assert!(cache.bytes <= MAX_KEPT);
-        assert!(matches!(
-            cache.get(&key(309), later),
-            Some(Slot::Ready(309))
-        ));
-        // One that was dropped while it was drawn is not kept.
+        let now = Instant::now();
+        assert!(matches!(cache.ask(&key(0), now), Ask::Ready(0)));
+        // It is tried again later, not on the next frame; and woken for only once.
+        assert!(matches!(cache.ask(&key(399), now), Ask::Wake));
+        assert!(matches!(cache.ask(&key(399), now + RETRY), Ask::Draw));
+        cache.finish(key(399), Outcome::Wait, true, now + RETRY);
+        assert!(matches!(cache.ask(&key(399), now + RETRY), Ask::Text));
+        assert!(matches!(cache.ask(&key(399), now + RETRY * 2), Ask::Draw));
+        // What cannot be drawn is not tried again.
+        cache.finish(key(399), Outcome::No, true, now);
+        assert!(matches!(cache.ask(&key(399), now + RETRY * 9), Ask::Text));
+    }
+
+    #[test]
+    fn what_no_window_shows_makes_room() {
+        let each = MAX_KEPT / 300;
+        let mut cache = Cache::default();
+        for n in 0..300 {
+            show(&mut cache, n, each, false);
+        }
+        // Before a sweep nothing is dropped: nobody knows what is on show.
+        assert_eq!(show(&mut cache, 300, each, false), [300]);
+        assert!(cache.room(false) < each);
+        // A sweep: the windows draw, and only the first 100 are still on show.
+        cache.sweep += 1;
+        for n in 0..100 {
+            show(&mut cache, n, each, true);
+        }
+        assert!(cache.room(true) >= 200 * each);
+        let freed: Vec<usize> = (301..311)
+            .flat_map(|n| show(&mut cache, n, each, true))
+            .collect();
+        // Only as many as needed, and none that is on show.
+        assert_eq!(freed.len(), 10, "{freed:?}");
+        assert!(freed.iter().all(|n| (100..300).contains(n)), "{freed:?}");
+        assert!(cache.bytes <= MAX_KEPT);
+        let now = Instant::now();
+        assert!(matches!(cache.ask(&key(310), now), Ask::Ready(310)));
+        // What has no picture and is not on show is forgotten in the next sweep.
+        cache.sweep += 1;
+        cache.ask(&key(0), now);
+        assert!(cache.forget().is_empty());
+        assert!(!cache.map.contains_key(&key(300)) && cache.map.contains_key(&key(0)));
+        assert!(
+            cache.map.contains_key(&key(150)),
+            "a picture stays until room is needed"
+        );
+        // One that was forgotten while it was drawn is not kept.
         let mut cache: Cache<usize> = Cache::default();
-        assert_eq!(cache.finish(key(1), Some((1, each)), start), [1]);
+        assert_eq!(
+            cache.finish(key(1), Outcome::Drawn(1, each), false, now),
+            [1]
+        );
         assert_eq!(cache.bytes, 0);
     }
 }
