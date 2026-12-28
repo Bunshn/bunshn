@@ -62,6 +62,7 @@ private fun stepIcon(name: String) = when (name) {
 /** The room above an item: what was done for a text belongs to it, and the steps are one list. */
 fun gap(item: Item): Dp = when (item) {
     is Item.Step -> 0.dp
+    is Item.ReportBody -> 0.dp
     is Item.Line -> if (item.under) 0.dp else 8.dp
     else -> 12.dp
 }

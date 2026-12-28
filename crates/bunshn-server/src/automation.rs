@@ -713,7 +713,9 @@ impl Core {
             if owed {
                 let note = format!(
                     "The report of child thread \u{201c}{}\u{201d} ({}) was not delivered: {}",
-                    child.title, child.id.0, e.message
+                    child.title.split_whitespace().collect::<Vec<_>>().join(" "),
+                    child.id.0,
+                    e.message
                 );
                 if let Err(e) = lock(&self.store).note(parent, note) {
                     eprintln!("auto-continue: {}", e.message);

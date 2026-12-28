@@ -49,8 +49,10 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Branch
 import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineMark
 import uniffi.bunshn_mobile_core.Status
@@ -75,13 +77,15 @@ fun Branch.icon() = when (this) {
     Branch.SIDE -> R.drawable.message_circle
 }
 
+fun WorkerState.failed() = this == WorkerState.FAILED
+
 private fun WorkerState.over() = when (this) {
     WorkerState.DONE, WorkerState.FAILED, WorkerState.STOPPED, WorkerState.ENDED -> true
     WorkerState.WORKING, WorkerState.NEEDS_YOU, WorkerState.BELOW -> false
 }
 
 @Composable
-private fun StateMark(state: WorkerState, asking: UInt) = Box(Modifier.size(18.dp), Alignment.Center) {
+fun StateMark(state: WorkerState, asking: UInt, fresh: Boolean = true) = Box(Modifier.size(18.dp), Alignment.Center) {
     val colours = MaterialTheme.colorScheme
     val mark = @Composable { icon: Int, what: String, tint: Color ->
         Icon(painterResource(icon), what, Modifier.size(17.dp), tint = tint)
@@ -90,7 +94,7 @@ private fun StateMark(state: WorkerState, asking: UInt) = Box(Modifier.size(18.d
         WorkerState.WORKING -> Spinner()
         WorkerState.NEEDS_YOU -> Dot()
         WorkerState.BELOW -> Ring(asking, false)
-        WorkerState.DONE -> mark(R.drawable.circle_check, "Done", colours.secondary)
+        WorkerState.DONE -> mark(R.drawable.circle_check, "Done", if (fresh) colours.secondary else colours.onSurfaceVariant)
         WorkerState.FAILED -> mark(R.drawable.circle_x, "Failed", colours.error)
         WorkerState.STOPPED -> mark(R.drawable.circle_stop, "Stopped", colours.onSurfaceVariant)
         WorkerState.ENDED -> mark(R.drawable.circle, "Ended", colours.onSurfaceVariant)
@@ -109,8 +113,10 @@ private fun WorkerLine(worker: Worker, modifier: Modifier = Modifier) = Row(modi
     )
     Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val thread = worker.kind == WorkerKind.SUB_THREAD
             Text(
-                worker.title, Modifier.weight(1f), fontWeight = FontWeight.Medium,
+                worker.title, Modifier.weight(1f),
+                fontWeight = if (!thread || !worker.state.over()) FontWeight.Medium else if (worker.unread) FontWeight.Bold else FontWeight.Normal,
                 fontFamily = if (worker.kind == WorkerKind.COMMAND) LocalCodeFont.current else null,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
             )
@@ -122,8 +128,9 @@ private fun WorkerLine(worker: Worker, modifier: Modifier = Modifier) = Row(modi
                     value = timeSince(since)
                 }
             }
-            if (time.isNotEmpty()) Text(time, color = muted, style = small, maxLines = 1)
-            StateMark(worker.state, worker.asking)
+            val says = worker.ago?.let { since(it) } ?: time
+            if (says.isNotEmpty()) Text(says, color = muted, style = small, maxLines = 1)
+            StateMark(worker.state, worker.asking, !thread || worker.unread)
         }
         Text(
             buildAnnotatedString {
@@ -154,7 +161,11 @@ private fun Below(app: App, thread: String, who: String, modifier: Modifier = Mo
 
 /** Workers that were started one after another, in one frame. A tap opens one. */
 @Composable
-fun WorkerBlock(app: App, rows: List<Worker>, online: Boolean, onOpen: ((Worker) -> Unit)) {
+fun WorkerBlock(app: App, rows: List<Worker>, online: Boolean, away: String, onDoc: (Doc) -> Unit, onOpen: (Worker) -> Unit) {
+    rows.singleOrNull()?.let { its ->
+        val ask = its.ask
+        if (ask != null && ask.questions.isNotEmpty()) return Asking(app, its, ask, online, away, onDoc, onOpen)
+    }
     val colours = MaterialTheme.colorScheme
     var all by rememberSaveable { mutableStateOf(false) }
     val older = rows.count { it.folds }
@@ -180,6 +191,7 @@ fun WorkerBlock(app: App, rows: List<Worker>, online: Boolean, onOpen: ((Worker)
                         WorkerLine(worker)
                         val under = Modifier.padding(start = 30.dp, top = 6.dp)
                         if (worker.question.isNotEmpty()) Question(worker.question, under)
+                        worker.doc?.let { DocLine(it, away, under, onDoc) }
                         worker.ask?.let { AskBox(app, it, online, under) }
                         if (worker.asking > 0u) Below(app, worker.id, worker.below, Modifier.padding(start = 30.dp))
                     }
@@ -189,9 +201,39 @@ fun WorkerBlock(app: App, rows: List<Worker>, online: Boolean, onOpen: ((Worker)
     }
 }
 
+/** A sub-thread that asks: what it says and shows, and its questions, to be answered right here. */
+@Composable
+private fun Asking(
+    app: App, worker: Worker, ask: Ask, online: Boolean, away: String, onDoc: (Doc) -> Unit, onOpen: (Worker) -> Unit,
+) {
+    val colours = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colours.tertiary)) {
+        Column {
+            Column(Modifier.clickable(onClickLabel = "Open the thread", role = Role.Button) { onOpen(worker) }.padding(12.dp, 10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(painterResource(worker.kind.icon()), null, Modifier.padding(top = 2.dp).size(18.dp))
+                    Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CardTitle(worker.title, true, Modifier.weight(1f))
+                            val time = worker.ago?.let { since(it) } ?: ""
+                            if (time.isNotEmpty()) Text(time, color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                            StateMark(worker.state, worker.asking)
+                        }
+                        CardLine(worker.about, worker.line, strong = true, failed = false)
+                    }
+                }
+                worker.doc?.let { DocLine(it, away, Modifier.padding(start = 30.dp, top = 8.dp), onDoc) }
+            }
+            HorizontalDivider(color = colours.outlineVariant)
+            Column(Modifier.padding(14.dp, 10.dp)) { Answers(app, ask, online && rested(app)) }
+            if (worker.asking > 0u) Below(app, worker.id, worker.below, Modifier.padding(horizontal = 14.dp))
+        }
+    }
+}
+
 /** What a finished reply ends with. One of more than three lines loses its start, never its end. */
 @Composable
-private fun Question(text: String, modifier: Modifier) {
+fun Question(text: String, modifier: Modifier) {
     var from by remember(text) { mutableIntStateOf(0) }
     Text(
         if (from == 0) text else "…" + text.substring(from), modifier, style = MaterialTheme.typography.bodyMedium, maxLines = 3,
