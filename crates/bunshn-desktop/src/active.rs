@@ -32,6 +32,7 @@ impl BunshnApp {
     ) -> Option<AnyElement> {
         let waiting = self.waiting_here();
         let line = self.working_line();
+        let (lines, room) = self.lines_now(line.is_some());
         let reads = self.below.open.is_some();
         if waiting.is_empty() && line.is_none() && !reads {
             return None;
@@ -84,7 +85,10 @@ impl BunshnApp {
                 .child(format!("{n} more need{s} you"));
             rows.push(more.into_any_element());
         }
-        rows.extend(line.map(|l| self.render_line(&l, cx)));
+        if let Some(l) = line {
+            rows.extend(room.map(|n| self.render_lines(&lines, n, height * 0.3, cx)));
+            rows.push(self.render_line(&l, !lines.is_empty(), room.is_some(), cx));
+        }
         Some(strip.children(rows).into_any_element())
     }
 

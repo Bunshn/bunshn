@@ -677,6 +677,40 @@ fn the_open_chat_comes_first_and_settled_sub_threads_only_when_needed(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_nested_sub_thread_is_loaded_while_it_works_or_asks(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    let page = |id: &str| (id.to_owned(), crate::TIMELINE_PAGE);
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = (1..=6).map(working).collect();
+        // 1 > 2 > 3, 4 and 5; 5 > 6.
+        for (n, up) in [(2, 1), (3, 2), (4, 2), (5, 2), (6, 5)] {
+            let t: &mut Thread = &mut app.threads[n - 1];
+            t.parent_id = Some(ThreadId(format!("t{up}")));
+            t.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+        }
+        app.threads[3].status = ThreadStatus::NeedsYou;
+        app.threads[4].status = ThreadStatus::Idle;
+        app.select(ThreadId("t1".into()), window, cx);
+    });
+    let asked = pages_asked(&sent);
+    assert_eq!(asked, ["t1", "t2", "t3", "t4", "t6"].map(page));
+    app.update_in(cx, |app, window, cx| {
+        for status in [ThreadStatus::Working, ThreadStatus::NeedsYou] {
+            let mut t = app.threads[4].clone();
+            t.status = status;
+            let ev = bunshn_protocol::Event::ThreadUpdated(t);
+            let env = app.envs[0].cfg.id.clone();
+            app.apply(env, crate::net::NetEvent::Event(ev), window, cx);
+        }
+    });
+    assert_eq!(pages_asked(&sent), [page("t5")], "once, as it works again");
+}
+
+#[gpui_kit::test]
 fn the_card_of_a_settled_sub_thread_has_its_reply_and_when_it_ran(cx: &mut TestAppContext) {
     use bunshn_protocol::{Message, Request, Response, Role, Timeline, TurnId, TurnInfo};
     let (app, cx) = app(cx);

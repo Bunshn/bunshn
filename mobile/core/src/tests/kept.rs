@@ -1020,6 +1020,37 @@ fn a_settled_sub_thread_that_works_again_loads_its_page_once() {
 }
 
 #[test]
+fn a_nested_sub_thread_is_loaded_while_it_works_or_asks() {
+    let phone = start(folder());
+    family(&phone);
+    let nested = |seq, id: &str, status| {
+        let t = Thread {
+            parent_id: Some(tid("w")),
+            origin: Some(ThreadOrigin::Agent),
+            status,
+            ..thread(id, "p", 9)
+        };
+        phone.event(seq, Event::ThreadUpdated(t));
+    };
+    nested(11, "n1", ThreadStatus::Working);
+    nested(12, "n2", ThreadStatus::NeedsYou);
+    nested(13, "n3", ThreadStatus::Idle);
+    phone.core.open("a".into());
+    let asked = |phone: &Phone| -> Vec<String> {
+        let all = pages(phone, Role::Assistant).into_iter();
+        let mut all: Vec<_> = all
+            .filter(|(id, n)| id.starts_with('n') && *n == PAGE)
+            .collect();
+        all.sort();
+        all.into_iter().map(|(id, _)| id).collect()
+    };
+    assert_eq!(asked(&phone), ["n1", "n2"]);
+    nested(14, "n3", ThreadStatus::Working);
+    nested(15, "n3", ThreadStatus::NeedsYou);
+    assert_eq!(asked(&phone), ["n3"], "once, as it works again");
+}
+
+#[test]
 fn a_settled_sub_thread_whose_last_message_is_no_reply_loads_its_page() {
     let phone = start(folder());
     family(&phone);

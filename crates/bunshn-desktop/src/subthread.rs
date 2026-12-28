@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
-use bunshn_client::workers::Load;
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
@@ -177,7 +177,8 @@ impl BunshnApp {
     }
 
     /// Ask for the chat of each sub-thread as far as it is needed and not here yet: of a settled
-    /// one its last reply, until it is opened or works again.
+    /// one its last reply, until it is opened or works again. Those deeper down show only on the
+    /// working line and in the Work card, while they work or ask.
     // shortcut: a sub-thread shows its newest page only; page back like the main chat if people
     // read long sub-threads in the panel.
     pub(crate) fn load_kids(&mut self, cx: &mut Context<Self>) {
@@ -190,7 +191,11 @@ impl BunshnApp {
             let load = Load::due(t, self.kids.panel.as_ref() == Some(&t.id), has)?;
             Some((t.id.clone(), load))
         };
-        let all: Vec<_> = self.kid_threads().into_iter().filter_map(due).collect();
+        let top = self.selected_thread();
+        let deeper = top.map(|t| busy_deeper(t, &self.threads));
+        let all = self.kid_threads().into_iter();
+        let all = all.chain(deeper.into_iter().flatten());
+        let all: Vec<_> = all.filter_map(due).collect();
         for (id, load) in all {
             self.load_kid(id, load, cx);
         }

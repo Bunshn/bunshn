@@ -201,6 +201,10 @@ struct BunshnApp {
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
+    /// Where the working line shows it, a line each.
+    work_open: bunshn_client::workers::Opened,
+    /// The lines under the pointer, of this chat.
+    work_held: Option<(ThreadId, workers::Lines)>,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -729,6 +733,8 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
+            work_open: Default::default(),
+            work_held: None,
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
@@ -2130,6 +2136,9 @@ impl Render for BunshnApp {
             self.aloud_sync();
             self.follow_read();
             self.sync_timeline(v.status == ThreadStatus::Working);
+        }
+        if max || in_overview {
+            self.leave_lines();
         }
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
