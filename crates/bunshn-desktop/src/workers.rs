@@ -355,6 +355,9 @@ impl BunshnApp {
             return (lines, room);
         }
         let lines: Lines = self.work.lines().map(|(d, w)| (d, w.clone())).collect();
+        // Forgetting first: here the room is that of the lines, and only the phone keeps that of
+        // lines that are over.
+        self.work_open.room(&chat, 0);
         let room = self.work_open.room(&chat, lines.len());
         (lines, room.filter(|n| *n > 0))
     }
@@ -1081,12 +1084,12 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             assert!(!app.settings.places.on_show(PanelTab::Context));
             assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
-            // All but one end: nothing moves.
+            // All but one end: the room of the others goes.
             app.threads.truncate(3);
             cx.notify();
         });
         cx.run_until_parked();
-        assert_eq!(height(cx), Some(six));
+        assert_eq!(height(cx), Some(super::LINE_H));
         // Another chat has its own; back in this one it is still open.
         for (chat, open) in [("t20", false), ("t1", true)] {
             app.update(cx, |app, cx| {
@@ -1184,6 +1187,30 @@ mod tests {
         stand(&app, cx, Idle, 3..=7);
         look(cx, "t1");
         assert_eq!(height(cx), one);
+    }
+
+    #[gpui_kit::test]
+    fn the_open_line_is_as_tall_as_its_lines(cx: &mut TestAppContext) {
+        use ThreadStatus::{Idle, Working};
+        let (app, cx) = opened(cx, 4);
+        let lines = |n: f32| Some(n * super::LINE_H);
+        assert_eq!(height(cx), lines(3.));
+        stand(&app, cx, Idle, 2..=3);
+        assert_eq!(height(cx), lines(1.));
+        // The box ends where the working line begins.
+        let under = |cx: &mut VisualTestContext| {
+            let (lines, line) = (cx.debug_bounds("working-lines"), cx.debug_bounds("working"));
+            line.unwrap().top() - lines.unwrap().bottom()
+        };
+        assert_eq!(under(cx), gpui_kit::px(0.));
+        stand(&app, cx, Working, 2..=2);
+        assert_eq!(height(cx), lines(2.));
+        stand(&app, cx, Idle, 2..=4);
+        assert_eq!(height(cx), None);
+        // Closed, it has no box, whatever comes and goes.
+        app.update(cx, |app, cx| app.toggle_lines(cx));
+        stand(&app, cx, Working, 2..=4);
+        assert_eq!(height(cx), None);
     }
 
     #[gpui_kit::test]

@@ -33,6 +33,11 @@ $files = [ordered]@{
     'gpui-pre-macos-LICENSE-APACHE.txt'   = Join-Path $repo 'vendor/gpui-pre-macos/LICENSE-APACHE'
     # The icon set gpui-kit embeds is Lucide (ISC), not covered by the crate's own licence.
     'icons-Lucide-LICENSE.txt'            = Join-Path (Get-CrateDir 'gpui-kit-assets') 'LICENSE-LUCIDE'
+    # The math fonts RaTeX embeds are KaTeX's (OFL), not covered by the crate's MIT. The crate's copy of
+    # the OFL has no copyright lines.
+    'fonts-KaTeX-OFL.txt'                 = Join-Path (Get-CrateDir 'ratex-katex-fonts') 'fonts/OFL.txt'
+    # The fonts' copyright and reserved names, and KaTeX's own MIT notice: RaTeX is made from KaTeX.
+    'math-KaTeX-NOTICE.txt'               = Join-Path $repo 'crates/bunshn-desktop/assets/math/NOTICE.txt'
     'rust-std-COPYRIGHT.html'             = Join-Path (& ($cargo -replace 'cargo(\.exe)?$', 'rustc$1') --print sysroot) 'share/doc/rust/COPYRIGHT-library.html'
 }
 foreach ($name in $files.Keys) { Copy-Item $files[$name] (Join-Path $dir $name) }
