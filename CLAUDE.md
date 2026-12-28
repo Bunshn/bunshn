@@ -35,7 +35,7 @@ Security
 3. **Build:** failing test first, or proof (below). Clippy and the tests of the crates you touched pass. Report written.
 4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
 5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, tests of the touched crates.
-6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally. macOS tests run separately and block nothing.
+6. **Dev push:** the integrator pushes. GitHub checks what changed since the last commit that passed (`scripts/affected.mjs`: the changed crates and those that depend on them; everything for the lock file, toolchain, workflows or `vendor/`) and publishes nothing if a check fails, so there is no full run locally. A tree that a pull request already passed is not tested again. A full run: label `full-ci` on a pull request, or `gh workflow run ci.yml --ref dev`; `weekly.yml` does one each week. macOS tests run separately and block nothing.
 7. **Try it:** the user tries the test build. A fault goes back to Build.
 
 Test first or proof (a change with both parts needs both)

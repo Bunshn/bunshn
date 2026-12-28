@@ -7,6 +7,9 @@ on:
       version:
         description: What the app is called; empty for a build that is not published.
         type: string
+      ref:
+        description: What to check out; empty for the commit of the event.
+        type: string
     outputs:
       apk:
         description: Artifact ID of the unsigned APK.
@@ -25,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml names the version and tools; rustup installs them on first use.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -47,6 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           # All commits: their number is the versionCode. Those of the whole repo, so it never drops.
           fetch-depth: 0
           persist-credentials: false

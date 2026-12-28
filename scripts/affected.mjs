@@ -1,0 +1,148 @@
+// What CI has to run (ci.yml `changes`). Prints `name=value` lines for $GITHUB_OUTPUT.
+//
+// pull_request: the crates whose files changed against the base, and those that depend on them.
+// push: nothing, if this very tree has passed; else what changed since the last commit that passed.
+// Anything else, the label `full-ci`, or any doubt: everything.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const ALL = "all";
+
+/** Each crate with the crates it depends on, by the `path =` lines of its Cargo.toml. */
+export function dependencies(root) {
+  const names = (file) =>
+    [...readFileSync(file, "utf8").matchAll(/path\s*=\s*"(?:\.\.\/)+(?:crates\/)?(bunshn-[a-z0-9-]+)"/g)].map((m) => m[1]);
+  const crates = {};
+  for (const name of readdirSync(`${root}/crates`)) {
+    if (existsSync(`${root}/crates/${name}/Cargo.toml`)) crates[name] = names(`${root}/crates/${name}/Cargo.toml`);
+  }
+  return { crates, mobile: names(`${root}/mobile/core/Cargo.toml`) };
+}
+
+/** What the changed files ask for. A path that is not known here asks for everything. */
+export function affected(files, { crates, mobile }) {
+  const changed = new Set();
+  let phone = false;
+  let install = false;
+  for (const f of files) {
+    const crate = /^crates\/([^/]+)\/(.*)$/.exec(f);
+    if (crate) {
+      if (!(crate[1] in crates)) return ALL;
+      if (/^(CLAUDE|README)\.md$/.test(crate[2])) continue;
+      changed.add(crate[1]);
+      if (f === "crates/bunshn-update/update-keys.txt") install = true;
+    } else if (f.startsWith("mobile/")) {
+      if (!f.endsWith(".md")) phone = true;
+    } else if (/^(packaging\/|scripts\/(install|update-test)[^/]*$)/.test(f)) {
+      install = true;
+    } else if (
+      // Read by no test of a pull request; the `changes` and `deps` jobs, which always run, check some.
+      !/^(docs\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices|affected|affected\.test)\.(ps1|sh|mjs)$)/.test(f)
+    ) {
+      return ALL;
+    }
+  }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [name, deps] of Object.entries(crates)) {
+      if (!changed.has(name) && deps.some((d) => changed.has(d))) {
+        changed.add(name);
+        grew = true;
+      }
+    }
+  }
+  if (mobile.some((d) => changed.has(d))) phone = true;
+  return { crates: [...changed].sort(), mobile: phone, install };
+}
+
+/** The job outputs for a result of `affected`. */
+export function outputs(result, event) {
+  const all = result === ALL;
+  const crates = all ? [] : result.crates;
+  const run = all || crates.length > 0;
+  const windows = "blacksmith-4vcpu-windows-2025";
+  const linux = { os: "blacksmith-4vcpu-ubuntu-2204", part: "all", args: "" };
+  // Windows is slow: with the server's tests, its run is split in two jobs.
+  const onWindows =
+    all || crates.includes("bunshn-server")
+      ? [
+          { os: windows, part: "unit", args: "--lib --bins --examples" },
+          { os: windows, part: "integration", args: '--test "*"' },
+        ]
+      : [{ os: windows, part: "all", args: "" }];
+  return {
+    packages: !run ? "" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
+    tests: JSON.stringify({ include: [...onWindows, linux] }),
+    install: String(all || result.install),
+    // On a push, release.yml calls mobile.yml itself.
+    mobile: String(event !== "push" && (all || result.mobile)),
+  };
+}
+
+const git = (...args) => execFileSync("git", ["-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 26 }).trim();
+const api = (path) =>
+  JSON.parse(execFileSync("gh", ["api", `repos/${process.env.GITHUB_REPOSITORY}/${path}`], { encoding: "utf8", maxBuffer: 1 << 26 }));
+const diff = (from) => git("diff", "--name-only", "--no-renames", from, "HEAD", "--").split("\n").filter(Boolean);
+const isAncestor = (sha) => {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+};
+// The check of a push is `ci / check` of release.yml's run. The run as a whole may be red for the release.
+const passed = (run) =>
+  api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === "ci / check" && j.conclusion === "success");
+
+/** For a push: what has not passed yet. */
+function sinceLastPass(deps) {
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const pushes = (query) => api(`actions/workflows/release.yml/runs?event=push&per_page=50${query}`).workflow_runs;
+  // This tree has passed already, on dev or main.
+  const same = pushes("").find((r) => r.head_commit?.tree_id === tree && passed(r));
+  if (same) {
+    console.error(`this tree passed in run ${same.id}`);
+    return { crates: [], mobile: false, install: false };
+  }
+  // Not the commit before this push: its run may have failed or been replaced in the queue.
+  const branch = encodeURIComponent(process.env.GITHUB_REF_NAME);
+  const last = pushes(`&branch=${branch}`).find((r) => isAncestor(r.head_sha) && passed(r));
+  if (!last) throw new Error("no earlier commit that passed");
+  // A pull request that passed with this tree, against that commit. Its run's name has the merge commit
+  // that was tested (ci.yml run-name). Not from a fork, whose workflow may say anything.
+  for (const run of api("actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=50").workflow_runs) {
+    const merge = /^#\d+ @([0-9a-f]{40}) /.exec(run.display_title)?.[1];
+    if (!merge || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY) continue;
+    const commit = api(`git/commits/${merge}`);
+    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha) {
+      console.error(`this tree passed in pull request run ${run.id}`);
+      return { crates: [], mobile: false, install: false };
+    }
+  }
+  console.error(`changed since ${last.head_sha}, which passed`);
+  return affected(diff(last.head_sha), deps);
+}
+
+function main() {
+  const { GITHUB_EVENT_NAME: event, PR_NUMBER: pr } = process.env;
+  let result = ALL;
+  try {
+    const deps = dependencies(".");
+    if (event === "pull_request") {
+      // Read now, not from the event: "Re-run all jobs" then sees a label added since.
+      const full = api(`pulls/${pr}`).labels.some((l) => l.name === "full-ci");
+      // HEAD is the merge of the pull request into its base.
+      if (!full) result = affected(diff("HEAD^1"), deps);
+    } else if (event === "push") {
+      result = sinceLastPass(deps);
+    }
+  } catch (error) {
+    console.error(`::warning title=Full run::What changed is not known: ${error.message}`);
+  }
+  const out = outputs(result, event);
+  console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n"));
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) main();
