@@ -637,7 +637,12 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
         val live = online && still
         Column(card, Arrangement.spacedBy(if (sheet) 10.dp else 6.dp)) {
             if (ask.keys.isNotEmpty()) Keys(app, ask, live, over)
-            else Instead(app, ask, live, over) {
+            else if (ask.settings) {
+                if (!over) Actions {
+                    if (ask.loads) Primary("Load once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                    Quiet("Go on without", live) { app.core.answer(ask.id, Answer.NO) }
+                }
+            } else Instead(app, ask, live, over) {
                 Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
                 if (ask.always) Secondary("Always allow", live) { app.core.answer(ask.id, Answer.ALWAYS) }
                 Quiet("Deny", live) { app.core.answer(ask.id, Answer.NO) }

@@ -1053,6 +1053,21 @@ fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
 /// How the tool name of the question about a project's skill or command begins; its name follows.
 pub const SKILL_ASK: &str = "the project's /";
 
+/// The tool name of the question whether Claude may load a project's own settings. An app that does
+/// not know it takes it for a skill's, which has the same answers; no skill has a space in its name.
+pub const PROJECT_ASK: &str = "the project's /.claude settings";
+
+/// What [`PROJECT_ASK`] can be answered with: allow always, allow once and deny.
+pub const PROJECT_ANSWERS: [&str; 3] = ["Trust", "Load once", "Go on without"];
+
+/// On the card of a [`PROJECT_ASK`] that can only be answered with "Go on without", with why.
+pub const CANNOT_LOAD: &str = "cannot_load";
+
+/// Whether [`PROJECT_ASK`] can be answered with "Load once".
+pub fn may_load(input_json: &str) -> bool {
+    !input_json.contains(r#""cannot_load":"#)
+}
+
 /// Whether "Always allow" can be the answer to an approval. `own`: the server runs on this
 /// computer; it takes trust in a skill that stays only from there.
 pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
@@ -1156,6 +1171,13 @@ pub fn permit(
                             | "toolSummary"
                     )
             });
+        }
+        _ if name == PROJECT_ASK => {
+            let project = take(&mut rest, &["Project"]).unwrap_or_default();
+            (p.glyph, p.title) = (
+                "folder",
+                format!("Load the settings of {}?", visible(&project)),
+            );
         }
         _ => {}
     }
@@ -1526,6 +1548,9 @@ mod tests {
         assert!(!may_always(skill, card, false));
         // Not all of it was shown.
         assert!(!may_always(skill, r#"{"Text":"\"always_allow\":"}"#, true));
+        assert!(!may_always(PROJECT_ASK, card, false) && may_always(PROJECT_ASK, card, true));
+        assert!(may_load(card) && may_load(r#"{"Text":"\"cannot_load\":"}"#));
+        assert!(!may_load(&format!(r#"{{"{CANNOT_LOAD}":"This"}}"#)));
         assert!(!may_always("Skill", "{}", true));
         assert!(may_always("Bash", "{}", false));
     }

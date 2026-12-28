@@ -558,6 +558,8 @@ impl State {
                 };
             }
             let shown = Ask::new(a, &self.place(&id));
+            // "Deny" would send the prompt: that is for the app, which says so.
+            let settings = shown.settings;
             let title = Some(shown.title).filter(|t| !t.is_empty());
             let lines = shown.lines.into_iter().map(|l| l.text);
             let questions = shown.questions.into_iter().map(|q| q.text);
@@ -567,7 +569,7 @@ impl State {
             // A folder or a file may have a line break in its name too.
             let one = one_line(a) && !all.iter().any(|l| l.contains('\n'));
             let clear = one && !unsaid(a) && !replaces(a);
-            let allow = deny && shown.keys.is_empty() && clear && room.fits(&all);
+            let allow = deny && !settings && shown.keys.is_empty() && clear && room.fits(&all);
             let all = all.join("\n");
             let row = start(&all.replace('\n', " ⏎ "), TEXT);
             // The screen breaks lines too, without a mark.
@@ -584,7 +586,7 @@ impl State {
                 text,
                 folded,
                 allow,
-                deny,
+                deny: deny && !settings,
             }
         });
         Some(Alert {

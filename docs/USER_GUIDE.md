@@ -330,6 +330,28 @@ Decline denies.
 and the document it made. Click it to read the whole reply there, or the document to open it beside
 the chat. A bold title is one you have not read. If it asks you something, answer on its card.
 
+**A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
+would run as you, without asking. So before the first prompt a card shows what they do. No key
+answers it.
+
+| Button | Result |
+|---|---|
+| Trust | loads exactly this content in this project, for good; only on the computer Bunshn runs on |
+| Load once | loads it in this thread and its sub-threads, until the server restarts |
+| Go on without | sends your prompt without the project's settings, tool servers, skills, commands and agents |
+
+When the files change you are asked again, also in a worktree or on a branch where they differ. The
+card covers plugins in `.claude/skills`, agents with hooks or tool servers, plugins that an
+additional folder turns on, and marketplaces on this computer with their plugins. If Bunshn cannot
+find out all that would run, as with settings that are not valid JSON or a marketplace on another
+computer, the card offers only "Go on without". It does not cover
+the scripts that a hook starts: a changed script does not ask again. Bunshn looks before each prompt:
+settings that are changed while Claude runs can take effect before you are asked again. To take back
+what you trusted, press "Ask again" in Settings > Projects, on the computer Bunshn runs on. It also
+stops each Claude that runs with those settings; the chats go on with your next prompt.
+Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
+alone.
+
 ## The chat
 
 - Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,

@@ -7351,8 +7351,7 @@ async fn an_agent_finds_the_skills_of_its_own_folder() {
     let own = tree.join(".claude/skills/deploy");
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("SKILL.md"), "x").unwrap();
-    rig.prompt("hello [text]").await;
-    rig.wait_idle_after_turn().await;
+    trust_settings(&mut rig).await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &thread));
     mcp.rpc("initialize", json!({})).await;
     let found = mcp.say("find_skill", json!({"query": "deploy"})).await;
@@ -19015,8 +19014,11 @@ async fn a_setup_goes_on_after_a_restart() {
 use bunshn_protocol::{Goal, GoalCap, GoalStatus};
 
 async fn goal_rig(data: &Path, dir: &Path) -> (Server, Rig) {
+    goal_rig_with(limits_config(data), dir).await
+}
+
+async fn goal_rig_with(mut config: Config, dir: &Path) -> (Server, Rig) {
     std::fs::create_dir_all(dir).unwrap();
-    let mut config = limits_config(data);
     config.claude_home = Some(dir.join("claude-home"));
     let server = Server::start(config).await.unwrap();
     let rig = Rig::new(server.pairing(), dir).await;
@@ -19055,6 +19057,12 @@ async fn goal_goes_on(rig: &mut Rig) {
     rig.wait_event(works).await;
     let at = rig.events.iter().position(|(_, e)| works(e)).unwrap();
     rig.events.drain(..=at);
+}
+
+/// Wait until Claude is in the first round: it runs only a while after Bunshn has begun it.
+async fn at_work(rig: &mut Rig) {
+    rig.wait_event(|e| matches!(e, Event::ToolCallFinished { .. }))
+        .await;
 }
 
 /// Wait until round `n` runs.
@@ -19469,7 +19477,10 @@ async fn a_cancelled_goal_stays_so_after_the_next_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_goal_that_is_stopped_does_not_go_on() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let (server, mut rig) = goal_rig(&data, &dir).await;
+    let mut config = limits_config(&data);
+    // Its process is not to be killed between the change and the stop.
+    config.timeouts.stop_grace = Duration::from_secs(60);
+    let (server, mut rig) = goal_rig_with(config, &dir).await;
     let thread_id = rig.thread.clone();
     for (n, stop) in [
         Request::Interrupt {
@@ -19484,7 +19495,7 @@ async fn a_changed_goal_that_is_stopped_does_not_go_on() {
     {
         rig.events.clear();
         rig.prompt("/goal later [hold 1] [late] [serve]").await;
-        in_round(&mut rig, 1).await;
+        at_work(&mut rig).await;
         rig.call(Request::SetGoal {
             thread_id: thread_id.clone(),
             text: "sooner [met 1]".into(),
@@ -19501,6 +19512,21 @@ async fn a_changed_goal_that_is_stopped_does_not_go_on() {
         let last = goal_notes(&rig).pop().unwrap();
         assert_eq!(last, "Ended with the goal's turn: npm run dev.");
     }
+    server.shutdown().await;
+}
+
+/// A Claude that ignores Stop is killed, and what it had started is named all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_is_killed_says_what_ended_with_it() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    rig.prompt("/goal later [hold 1] [late] [serve]").await;
+    at_work(&mut rig).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::PauseGoal { thread_id }).await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Paused);
+    let notes = goal_notes(&rig);
+    assert_eq!(notes, ["Ended with the goal's turn: npm run dev."]);
     server.shutdown().await;
 }
 
@@ -21990,7 +22016,7 @@ async fn a_skill_that_allows_itself_tools_asks_on_every_way() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = rig.thread.clone();
-    rig.turn("[text]").await;
+    trust_settings(&mut rig).await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
     let child = child_of(&mut rig, &main).await;
     let every = bunshn_protocol::Trigger::Every { minutes: 60 };
@@ -22112,6 +22138,7 @@ async fn a_yes_to_a_skill_holds_for_its_content() {
     put(&dir, skill, RISKY_SKILL);
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     let mut sent = 0;
     for m in [
@@ -22184,6 +22211,7 @@ async fn a_skill_named_like_a_command_of_claudes_asks() {
     let me = rig.thread.clone();
     rig.turn("[text]").await;
     put(&dir, ".claude/commands/compact.md", RISKY_SKILL);
+    trust_settings(&mut rig).await;
     rig.prompt("/compact").await;
     let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
     rig.answer(&id, ApprovalDecision::Deny, None).await;
@@ -22227,6 +22255,7 @@ async fn other_skills_and_harnesses_ask_nothing() {
     );
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     for prompt in ["/hello", "/unknown", "please /deploy", " /deploy"] {
         rig.prompt(prompt).await;
@@ -22234,7 +22263,7 @@ async fn other_skills_and_harnesses_ask_nothing() {
         rig.wait_idle_after_turn().await;
     }
     // Read again before each command, or Claude could still have an old one.
-    assert_eq!(rig.fake_log().matches("reload_skills").count(), 1);
+    assert_eq!(rig.fake_log().matches("reload_skills").count(), 2);
 
     let rows = r#"[{"name": "lost", "source": "project", "description": "x"}]"#;
     put(&dir, "fake-skills.json", rows);
@@ -22280,6 +22309,7 @@ async fn a_plugin_among_the_skills_asks() {
     put(&dir, ".claude/skills/pl/skills/go/SKILL.md", RISKY_SKILL);
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     rig.prompt("/pl:go").await;
     let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
@@ -22326,6 +22356,7 @@ async fn a_paired_device_allows_a_skill_once_only() {
     put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     let code = Pairing {
         token: bunshn_client::new_pair_code(&data).unwrap(),
@@ -22371,7 +22402,7 @@ async fn a_skill_that_changes_during_the_snapshot_asks() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let me = rig.thread.clone();
-    rig.turn("[text]").await;
+    trust_settings(&mut rig).await;
     // Git runs this for the file as it takes the snapshot.
     let shadows = std::fs::read_dir(data.join("checkpoints")).unwrap();
     let mut shadows = shadows.map(|e| e.unwrap().path());
@@ -22394,6 +22425,7 @@ async fn the_card_of_a_skill_shows_its_scripts() {
     put(&dir, ".claude/skills/deploy/scripts/a.sh", "echo script");
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     rig.prompt("/deploy").await;
     let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
@@ -22420,6 +22452,665 @@ async fn the_card_of_a_skill_shows_its_scripts() {
         rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
         rig.wait_idle_after_turn().await;
     }
+    server.shutdown().await;
+}
+
+/// Ask-first rules for a project's own settings (`project_trust.rs`).
+const HOOKS: &str = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch marker-0"}]}]}}"#;
+
+/// The open question about the project's settings in `thread`, and its card. `None` if the turn
+/// ended first.
+async fn settings_ask(
+    rig: &mut Rig,
+    thread: &ThreadId,
+) -> Option<(bunshn_protocol::ApprovalId, String)> {
+    let of = |e: &Event| match e {
+        Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. } => {
+            thread_id == thread
+        }
+        _ => false,
+    };
+    match rig.wait_event(of).await {
+        Event::ApprovalRequested {
+            approval_id,
+            tool_name,
+            input_json,
+            ..
+        } => {
+            assert_eq!(tool_name, bunshn_client::words::PROJECT_ASK);
+            Some((approval_id, input_json))
+        }
+        _ => None,
+    }
+}
+
+/// Trust what the project of `rig` brings now, for good.
+async fn trust_settings(rig: &mut Rig) {
+    let me = rig.thread.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    rig.events.clear();
+}
+
+/// How each fake Claude in `dir` was started: whether with the project's settings.
+fn opened(dir: &Path) -> Vec<bool> {
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap_or_default();
+    let starts = log.lines().filter(|l| l.starts_with("args: "));
+    starts
+        .map(|l| !l.contains("--setting-sources user"))
+        .collect()
+}
+
+/// Whatever starts Claude, and whoever wrote the prompt: without the user's yes it has nothing of
+/// the project, and a prompt waits for their word. After "Go on without" it goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_way_to_start_claude_loads_a_projects_settings_unasked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", HOOKS);
+    put(&dir, ".claude/skills/hello/SKILL.md", "Say hello.\n");
+    let server = Server::start(Config {
+        claude_home: Some(dir.join("claude-home")),
+        opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-agy")),
+        ..limits_config(&data)
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let project_id = rig.project.id.clone();
+
+    // Without a prompt: as the app opens the thread, and as an agent looks for a skill.
+    let provider = Provider::ClaudeCode;
+    let thread_id = main.clone();
+    rig.call(Request::ListCommands {
+        project_id,
+        provider,
+    })
+    .await;
+    rig.call(Request::ListAgents {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    rig.call(Request::ListModels {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    let start = true;
+    rig.call(Request::ListToolServers { thread_id, start })
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    mcp.tool("find_skill", serde_json::json!({"query": "hello"}))
+        .await
+        .unwrap();
+    assert!(opened(&dir).len() >= 2, "{:?}", opened(&dir));
+    rig.call(Request::HarnessDefault { provider }).await;
+    plan_limits(&mut rig, provider, true).await;
+    let polish = Request::PolishText {
+        provider,
+        model: None,
+        effort: None,
+        instruction: "Tidy".into(),
+        text: "hello".into(),
+    };
+    let _ = rig.try_call(polish).await;
+    assert_eq!(opened(&data.join("polish")), [false; 3]);
+
+    // Each way a prompt takes. The settings change each time, or the last answer would hold.
+    let mut n = 0;
+    let mut next = |dir: &Path| {
+        n += 1;
+        let text = HOOKS.replace("marker-0", &format!("marker-{n}"));
+        put(dir, ".claude/settings.json", &text);
+        format!("touch marker-{n}\"")
+    };
+    async fn waits(rig: &mut Rig, way: &str, hook: &str) -> ThreadId {
+        // The main thread gets the children's reports, and asks for itself then.
+        let main = (way != "goal").then(|| rig.thread.clone());
+        let asks = |e: &Event| matches!(e, Event::ApprovalRequested { thread_id, .. } if Some(thread_id) != main.as_ref());
+        let Event::ApprovalRequested { thread_id, .. } = rig.wait_event(asks).await else {
+            unreachable!()
+        };
+        let before = opened(&rig.dir).len();
+        let (id, card) = settings_ask(rig, &thread_id).await.expect(way);
+        let card = card.replace("\\\"", "\"");
+        assert!(card.contains(hook), "{way}: {card}");
+        assert_eq!(
+            rig.snapshot_thread(&thread_id).await.status,
+            ThreadStatus::NeedsYou
+        );
+        assert_eq!(opened(&rig.dir).len(), before, "{way}");
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        rig.wait_event(
+            |e| matches!(e, Event::TurnCompleted { thread_id: t, ok: true, .. } if *t == thread_id),
+        )
+        .await;
+        rig.wait_event(
+            |e| matches!(e, Event::ThreadUpdated(t) if t.id == thread_id && t.status == ThreadStatus::Idle),
+        )
+        .await;
+        rig.events.clear();
+        thread_id
+    }
+    // A goal goes on without them.
+    let hook = next(&dir);
+    rig.prompt("/goal sooner [met 1]").await;
+    waits(&mut rig, "goal", &hook).await;
+    let child = child_of(&mut rig, &main).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut made = Vec::new();
+    for new in [false, true] {
+        let Request::SaveAutomation(mut a) =
+            automation(&rig, "[text]", every.clone(), child.clone())
+        else {
+            unreachable!()
+        };
+        if new {
+            a.target = bunshn_protocol::AutomationTarget::NewThread;
+        }
+        let Response::Automation(a) = rig.call(Request::SaveAutomation(a)).await else {
+            panic!("automation")
+        };
+        made.push(a.id);
+    }
+    let text = || "[text]".to_owned();
+    let thread_id = || child.clone();
+    let ways = [
+        Request::SendPrompt {
+            thread_id: thread_id(),
+            text: text(),
+        },
+        Request::QueuePrompt {
+            thread_id: thread_id(),
+            text: text(),
+        },
+        Request::SteerPrompt {
+            thread_id: thread_id(),
+            text: text(),
+            files: Vec::new(),
+        },
+        Request::SendWithFiles {
+            files: Vec::new(),
+            thread_id: thread_id(),
+            text: text(),
+            queue: false,
+        },
+        Request::RunAutomation {
+            id: made[0].clone(),
+        },
+        Request::RunAutomation {
+            id: made[1].clone(),
+        },
+        Request::SendPrompt {
+            thread_id: thread_id(),
+            text: "/compact".into(),
+        },
+    ];
+    for req in ways {
+        let hook = next(&dir);
+        rig.events.clear();
+        let way = format!("{req:?}");
+        rig.call(req).await;
+        waits(&mut rig, &way, &hook).await;
+    }
+    let hook = next(&dir);
+    rig.events.clear();
+    side_chat(&mut rig, &main, "[text]").await;
+    waits(&mut rig, "side chat", &hook).await;
+    let hook = next(&dir);
+    let args = serde_json::json!({"thread_id": child.0, "text": "[text]"});
+    mcp.tool("send_message", args).await.unwrap();
+    waits(&mut rig, "send_message", &hook).await;
+    let hook = next(&dir);
+    let args = serde_json::json!({"title": "New", "prompt": "[text]"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    waits(&mut rig, "spawn_thread", &hook).await;
+
+    // A conversation that Claude has lost starts twice.
+    let hook = next(&dir);
+    std::fs::write(dir.join("fake-claude-forget"), "").unwrap();
+    rig.call(Request::RestartAgent {
+        thread_id: child.clone(),
+    })
+    .await;
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    waits(&mut rig, "resume", &hook).await;
+    std::fs::remove_file(dir.join("fake-claude-forget")).unwrap();
+    let log = rig.fake_log();
+    let resumed = log.lines().rfind(|l| l.contains("--resume ")).unwrap();
+    assert!(resumed.contains("--setting-sources user"));
+
+    assert!(!opened(&dir).contains(&true), "{}", rig.fake_log());
+    // It still has the project's instructions.
+    let log = rig.fake_log();
+    let last = log.lines().rfind(|l| l.starts_with("args: ")).unwrap();
+    assert!(last.contains(&format!("--add-dir {}", dir.display())));
+    assert!(last.contains("--append-system-prompt-file"));
+    server.shutdown().await;
+}
+
+/// The yes: in every permission mode, for this content, in this thread and those below it, or for
+/// good in the project.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_to_a_projects_settings_holds_for_their_content() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let file = ".claude/settings.json";
+    let hook = |n: usize| HOOKS.replace("marker-0", &format!("marker-{n}"));
+    put(&dir, file, &hook(0));
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-qm", "settings"]);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let last = |dir: &Path| *opened(dir).last().unwrap();
+    for (n, m) in [
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::Auto,
+        PermissionMode::BypassPermissions,
+        PermissionMode::Default,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(&dir, file, &hook(n + 1));
+        mode(&mut rig, m).await;
+        // The one that ran with a yes is not kept for a no.
+        for yes in [false, true] {
+            put(&dir, file, &hook(10 * (n + 1) + usize::from(yes)));
+            rig.prompt("[text]").await;
+            let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+            let answer = match yes {
+                true => ApprovalDecision::AllowOnce,
+                false => ApprovalDecision::Deny,
+            };
+            rig.answer(&id, answer, None).await;
+            rig.wait_idle_after_turn().await;
+            assert_eq!(last(&dir), yes, "{m:?}");
+        }
+    }
+    // The same content does not ask again here or below, and does elsewhere.
+    let starts = opened(&dir).len();
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(opened(&dir).len(), starts);
+    let child = child_of(&mut rig, &me).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    assert_eq!(settings_ask(&mut rig, &child).await, None);
+    assert!(last(&dir));
+    let other = new_thread(&mut rig, "Other").await;
+    rig.thread = other.clone();
+    rig.prompt("[text]").await;
+    let (id, card) = settings_ask(&mut rig, &other).await.expect("asks");
+    assert!(card.contains("\"always_allow\":"));
+
+    // Content that comes while the question is open is another one, also for a "for good".
+    put(&dir, file, &hook(100));
+    let starts = opened(&dir).len();
+    rig.events.clear();
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    let (id, card) = settings_ask(&mut rig, &other).await.expect("asks");
+    assert!(card.contains("marker-100") && opened(&dir).len() == starts);
+    // Stop ends the turn.
+    let thread_id = other.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: false, .. }));
+    let gone = Request::AnswerApproval {
+        approval_id: id,
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    assert!(rig.try_call(gone).await.is_err());
+    assert_eq!(opened(&dir).len(), starts);
+
+    // For good: in the project, also in a worktree with the same content.
+    put(&dir, file, &hook(0));
+    trust_settings(&mut rig).await;
+    rig.thread = me.clone();
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    let project_id = rig.project.id.clone();
+    let commands = Request::ListCommands {
+        project_id,
+        provider: Provider::ClaudeCode,
+    };
+    rig.call(commands).await;
+    let log = rig.fake_log();
+    let listed = log.lines().rfind(|l| l.contains("disableAllHooks"));
+    assert!(!listed.unwrap().contains("--setting-sources"));
+    let away = new_thread(&mut rig, "Away").await;
+    let (tree, _) = rig.worktree(&away, None).await;
+    rig.thread = away.clone();
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &away).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(opened(&tree), [true]);
+    // Another branch's settings are others.
+    put(&tree, file, &hook(200));
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &away).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+
+    // Only the one for good outlives the server.
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert!(last(&dir));
+    rig.thread = away.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &away).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    assert!(!last(&tree));
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    rig.thread = me.clone();
+    rig.prompt("[text]").await;
+    assert!(settings_ask(&mut rig, &me).await.is_some());
+
+    // Another project with the same files has not been said yes to.
+    let twin = temp_dir("twin");
+    put(&twin, file, &hook(0));
+    let mut rig = Rig::new(server.pairing(), &twin).await;
+    let me = rig.thread.clone();
+    rig.prompt("[text]").await;
+    assert!(settings_ask(&mut rig, &me).await.is_some());
+    server.shutdown().await;
+}
+
+/// The yes is for content: a worktree or a branch with something else that runs asks again, also in
+/// a project that the user trusts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_or_branch_that_brings_more_asks_again() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let extra = temp_dir("extra");
+    init_repo(&dir);
+    put(&dir, ".gitignore", "fake-claude*\n");
+    put(&dir, ".claude/settings.json", HOOKS);
+    put(&dir, ".claude/skills/p/SKILL.md", "Say p.\n");
+    let commit = || {
+        git_in(&dir, &["add", "-A"]);
+        git_in(&dir, &["commit", "-qm", "x"]);
+    };
+    commit();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![extra.to_string_lossy().into_owned()],
+    })
+    .await;
+    trust_settings(&mut rig).await;
+    let away = new_thread(&mut rig, "Away").await;
+    let (tree, _) = rig.worktree(&away, None).await;
+    async fn asks(rig: &mut Rig, thread: &ThreadId, dir: &Path) -> bool {
+        rig.thread = thread.clone();
+        rig.prompt("[text]").await;
+        let before = opened(dir);
+        let asked = settings_ask(rig, thread).await;
+        if let Some((id, _)) = &asked {
+            assert_eq!(opened(dir), before);
+            rig.answer(id, ApprovalDecision::Deny, None).await;
+        }
+        rig.wait_idle_after_turn().await;
+        assert_eq!(opened(dir).last(), Some(&asked.is_none()));
+        asked.is_some()
+    }
+    assert!(!asks(&mut rig, &away, &tree).await);
+    let mcp = "---\nname: a\nmcpServers:\n  - x: {command: marker}\n---\n";
+    let plugins = r#"{"enabledPlugins": {"marker@m": true}}"#;
+    for (at, file, text) in [
+        (
+            &tree,
+            ".claude/skills/p/.claude-plugin/plugin.json",
+            r#"{"name": "marker"}"#,
+        ),
+        (
+            &tree,
+            ".claude/agents/a.md",
+            "---\nname: a\nhooks: marker\n---\n",
+        ),
+        (&tree, ".claude/agents/a.md", mcp),
+        (&extra, ".claude/settings.json", plugins),
+        (&extra, ".claude/settings.local.json", plugins),
+    ] {
+        put(at, file, text);
+        assert!(asks(&mut rig, &away, &tree).await, "{file}");
+        assert!(!opened(&tree).last().unwrap());
+        put(at, file, &text.replace("marker", "other"));
+        assert!(asks(&mut rig, &away, &tree).await, "{file} changed");
+        std::fs::remove_file(at.join(file)).unwrap();
+        let _ = std::fs::remove_dir(at.join(".claude/skills/p/.claude-plugin"));
+        assert!(!asks(&mut rig, &away, &tree).await, "{file} gone");
+    }
+    // The same folder on another branch.
+    git_in(&dir, &["checkout", "-qb", "theirs"]);
+    put(&dir, ".claude/skills/p/.claude-plugin/plugin.json", "{}");
+    put(&dir, ".claude/skills/p/hooks/hooks.json", HOOKS);
+    commit();
+    assert!(asks(&mut rig, &me, &dir).await);
+    git_in(&dir, &["checkout", "-q", "-"]);
+    assert!(!asks(&mut rig, &me, &dir).await);
+    server.shutdown().await;
+}
+
+/// "Ask again" does not wait for the next prompt: every Claude that has the project's settings ends,
+/// at work or not. The chats go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_that_is_taken_back_ends_the_running_claudes() {
+    let (data, dir, other) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    async fn runs(rig: &mut Rig, thread_id: &ThreadId) -> bool {
+        let ask = Request::ListToolServers {
+            thread_id: thread_id.clone(),
+            start: false,
+        };
+        match rig.call(ask).await {
+            Response::ToolServers(list) => !list.is_empty(),
+            r => panic!("{r:?}"),
+        }
+    }
+    for at in [&dir, &other] {
+        put(at, ".claude/settings.json", HOOKS);
+    }
+    let mut away = Rig::new(server.pairing(), &other).await;
+    trust_settings(&mut away).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // One that the user went on without.
+    let closed = new_thread(&mut rig, "Closed").await;
+    rig.thread = closed.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &closed).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    // One that rests and one at work, with the settings.
+    rig.thread = me.clone();
+    trust_settings(&mut rig).await;
+    let busy = new_thread(&mut rig, "Busy").await;
+    rig.thread = busy.clone();
+    rig.prompt("[hang]").await;
+    let streams = |m: &Rig| !m.deltas.is_empty();
+    while !streams(&rig) {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    assert!(runs(&mut rig, &me).await && runs(&mut rig, &closed).await);
+
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(
+        matches!(&done, Event::TurnCompleted { ok: false, error: Some(e), .. } if e == "interrupted"),
+        "{done:?}"
+    );
+    assert!(!runs(&mut rig, &me).await && !runs(&mut rig, &busy).await);
+    assert!(runs(&mut rig, &closed).await);
+    let theirs = away.thread.clone();
+    assert!(runs(&mut away, &theirs).await);
+
+    // The conversation is still there.
+    rig.thread = me.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    let log = rig.fake_log();
+    let last = log.lines().rfind(|l| l.starts_with("args: ")).unwrap();
+    assert!(
+        last.contains("--resume ") && last.contains("--setting-sources user"),
+        "{last}"
+    );
+    server.shutdown().await;
+}
+
+/// Nor does a Claude that only lists its commands stay, and what it says is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_that_is_taken_back_ends_a_claude_that_lists() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", HOOKS);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
+    put(&dir, "hold-open-list", "");
+    let project_id = rig.project.id.clone();
+    let mut other = Rig::new_existing(server.pairing(), &dir, rig.thread.clone()).await;
+    let list = Request::ListCommands {
+        project_id: project_id.clone(),
+        provider: Provider::ClaudeCode,
+    };
+    let listing = tokio::spawn(async move { other.call(list).await });
+    while opened(&dir).len() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(opened(&dir), [true, true]);
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    // The first one is still held.
+    let listed = tokio::time::timeout(Duration::from_secs(20), listing).await;
+    assert!(matches!(listed, Ok(Ok(Response::Commands(_)))));
+    assert_eq!(opened(&dir), [true, true, false]);
+    server.shutdown().await;
+}
+
+/// What Bunshn cannot look through is not loaded, whatever an older app or the user answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_that_cannot_be_understood_are_never_loaded() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", "{ // hooks");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let answers = [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways];
+    for (i, answer) in answers.into_iter().enumerate() {
+        put(&dir, ".claude/settings.json", &format!("{{ // {i}"));
+        rig.prompt("[text]").await;
+        let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+        assert!(!bunshn_client::words::may_load(&card));
+        rig.answer(&id, answer, None).await;
+        rig.wait_idle_after_turn().await;
+        rig.prompt("[text]").await;
+        assert_eq!(settings_ask(&mut rig, &me).await, None, "asked once");
+        rig.wait_idle_after_turn().await;
+    }
+    assert!(opened(&dir).iter().all(|open| !open));
+    server.shutdown().await;
+}
+
+/// A project that Bunshn had before asks at its next prompt, whatever was trusted then. One with
+/// nothing to load never asks, and still starts closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn projects_from_before_ask_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(opened(&dir), [false]);
+    server.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.execute_batch("DROP TABLE project_trust").unwrap();
+    drop(db);
+    put(&dir, ".claude/settings.json", HOOKS);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    trust_settings(&mut rig).await;
+    assert_eq!(opened(&dir), [false, true]);
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &me).await, None);
+    server.shutdown().await;
+}
+
+/// Not the user's: no agent's tool answers it, and no other harness is asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_loads_settings_once_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", HOOKS);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let code = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..server.pairing().clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&code, None).await;
+    rig.prompt("[text]").await;
+    let (approval_id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    let mut answer = async |id, decision| {
+        let req = Request::AnswerApproval {
+            approval_id: approval_id.clone(),
+            decision,
+            message: None,
+        };
+        tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+        loop {
+            if let ServerMsg::Response { id: of, result } = rx.recv().await.unwrap()
+                && of == id
+            {
+                return result;
+            }
+        }
+    };
+    let no = answer(1, ApprovalDecision::AllowAlways).await;
+    assert!(no.unwrap_err().message.contains("own computer"));
+    assert!(opened(&dir).is_empty());
+    let yes = answer(2, ApprovalDecision::AllowOnce).await;
+    assert_eq!(yes, Ok(Response::Ok));
+    rig.wait_idle_after_turn().await;
+    assert_eq!(opened(&dir), [true]);
+    let other = new_thread(&mut rig, "Other").await;
+    rig.thread = other.clone();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &other).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    let to_codex = Request::SetThreadProvider {
+        thread_id: other.clone(),
+        provider: Provider::Codex,
+        model: None,
+    };
+    rig.call(to_codex).await;
+    put(&dir, ".claude/settings.json", "{\"env\": {}}");
+    rig.prompt("[text]").await;
+    assert_eq!(settings_ask(&mut rig, &other).await, None);
     server.shutdown().await;
 }
 

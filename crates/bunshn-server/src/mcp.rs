@@ -1791,7 +1791,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "find_skill" => {
             let cwd = lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd;
-            let answers = core.skills(&cwd).await;
+            let answers = core.skills(&scope.me.project_id, &cwd).await;
             let query = args["query"].as_str().unwrap_or_default();
             let found = crate::skills::find(&answers, scope.me.provider, query);
             Ok(Value::String(found))

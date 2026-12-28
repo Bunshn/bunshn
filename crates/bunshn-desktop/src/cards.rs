@@ -4,9 +4,9 @@
 use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
-    BEING_WRITTEN, Described, LookedUp, Permit, Quoted, Text, TextKind, bunshn_call, describe,
-    ended_verb, looked_up, may_always, own_tool, permit, scratch_page, shorten, shown_place,
-    step_run, visible,
+    BEING_WRITTEN, Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text,
+    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, own_tool, permit,
+    scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
@@ -408,6 +408,9 @@ impl BunshnApp {
             let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
             let (name, color, label) = match decision {
                 ApprovalDecision::AllowOnce if asks => ("circle-check", pal.success_fg, "Answered"),
+                ApprovalDecision::Deny if a.tool_name == PROJECT_ASK => {
+                    ("circle-x", pal.muted_fg, "Went on without")
+                }
                 ApprovalDecision::AllowOnce => ("circle-check", pal.success_fg, "Allowed"),
                 ApprovalDecision::AllowAlways => ("circle-check", pal.success_fg, "Always allowed"),
                 ApprovalDecision::Deny if asks => ("circle-x", pal.error_fg, "Declined"),
@@ -583,9 +586,14 @@ impl BunshnApp {
                 .text_size(px(crate::theme::text::XS))
                 .child(label)
         };
+        let [always, once, no] = match a.tool_name == PROJECT_ASK {
+            true => PROJECT_ANSWERS,
+            false => ["Always allow", "Allow once", "Deny"],
+        };
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
         let allow = Button::new("once")
+            .debug_selector(|| "allow-once".into())
             .primary()
             .disabled(!live)
             .child(
@@ -593,7 +601,7 @@ impl BunshnApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child("Allow once")
+                    .child(once)
                     .when(keys, |d| {
                         d.child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg))
                     }),
@@ -616,7 +624,7 @@ impl BunshnApp {
         let always = Button::new("always")
             .outline()
             .disabled(!live)
-            .label("Always allow")
+            .label(always)
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
                 b.tooltip(until)
             })
@@ -624,6 +632,7 @@ impl BunshnApp {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));
         let deny = Button::new("deny")
+            .debug_selector(|| "deny".into())
             .ghost()
             .disabled(!live)
             .child(
@@ -631,7 +640,7 @@ impl BunshnApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child("Deny")
+                    .child(no)
                     .when(keys, |d| d.child(chip("Esc", pal.accent, pal.muted_fg))),
             )
             .on_click(answers(cx, move |app, cx| {
@@ -662,7 +671,7 @@ impl BunshnApp {
                 .gap(px(8.))
                 .px(px(14.))
                 .pt(px(10.))
-                .child(allow)
+                .children((a.tool_name != PROJECT_ASK || may_load(&a.input_json)).then_some(allow))
                 // A key is not for always.
                 .children((p.keys.is_empty() && lasts).then_some(always))
                 .child(div().flex_1())

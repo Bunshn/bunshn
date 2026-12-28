@@ -2,7 +2,7 @@
 
 use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
-use bunshn_client::words::{is_report, own_tool};
+use bunshn_client::words::{PROJECT_ASK, is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, GOAL_NOTE, HANDOFF, HalfAnswer,
     HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
@@ -752,9 +752,11 @@ impl TimelineState {
         })
     }
 
+    /// The approval that Enter and Esc answer. No key answers whether a project's own settings are
+    /// loaded.
     pub fn pending_approval(&self) -> Option<&ApprovalItem> {
         self.items.iter().rev().find_map(|i| match i {
-            Item::Approval(a) if a.resolved.is_none() => Some(a),
+            Item::Approval(a) if a.resolved.is_none() && a.tool_name != PROJECT_ASK => Some(a),
             _ => None,
         })
     }
