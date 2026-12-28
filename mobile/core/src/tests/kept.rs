@@ -1200,3 +1200,35 @@ fn a_chat_in_memory_stays_whole_when_its_reply_comes() {
     phone.core.open("k".into());
     assert_eq!(phone.says(), [format!("k {PAGE}")]);
 }
+
+#[test]
+fn a_store_full_of_older_chats_still_takes_a_settled_one_whole() {
+    let day = 24 * 60 * 60 * 1000;
+    // Read before the settled one, or after it.
+    for (read_at, whole) in [(-day, true), (day, false)] {
+        let dir = read(&["b"]).stop();
+        edit_list(&dir, |list| {
+            list["chats"]["b"]["size"] = 15_800_000.into();
+            list["chats"]["b"]["read"] = (now_ms() + read_at).into();
+        });
+        let phone = start(dir);
+        *phone.told.6.lock().unwrap() = true;
+        let mut list = snapshot(&["b", "a", "k"]);
+        let k = &mut list.threads[2];
+        k.parent_id = Some(tid("a"));
+        k.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+        k.settled_at = Some(1);
+        phone.at(10, 10);
+        phone.hear(NetMsg::Online(Some(list), vec![]));
+        phone.core.open("a".into());
+        pages(&phone, Role::Assistant);
+        let asked = in_the_background(&phone);
+        assert_eq!(asked.contains(&"k".to_owned()), whole);
+        assert!(phone.files().contains(&"t-b.json".to_owned()));
+        phone.hear(gone());
+        phone.core.open("k".into());
+        phone.settled();
+        let limit = if whole { PAGE } else { 1 };
+        assert_eq!(phone.says(), [format!("k {limit}")]);
+    }
+}

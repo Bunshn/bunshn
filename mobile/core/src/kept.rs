@@ -47,7 +47,7 @@ const LIST_WAIT: u64 = 60;
 const CHAT_WAIT: u64 = 3;
 /// Seconds between two chats that are only fetched to be there without the computer.
 const MORE_WAIT: u64 = 1;
-/// Bytes that stay free of `CHATS_MOST` then: they are not to push out others.
+/// Bytes that stay free of `CHATS_MOST` then: they are not to push out what was read since.
 const MORE_ROOM: usize = 500_000;
 
 /// The last page of a thread, text only.
@@ -960,12 +960,17 @@ impl Inner {
         if self.pending.values().any(busy) {
             return self.fetch_soon();
         }
-        let chats = self.kept.chats.values().chain(self.kept.pads.values());
-        let size: usize = chats.map(|e| e.size).sum();
+        // What was read before it gives way, see `prune`.
+        let fits = |id: &ThreadId| {
+            let read = self.kept.chats.get(id).map_or(i64::MAX, |e| e.read);
+            let chats = self.kept.chats.values().chain(self.kept.pads.values());
+            let size: usize = chats.filter(|e| e.read >= read).map(|e| e.size).sum();
+            size + MORE_ROOM < CHATS_MOST
+        };
         let all = self.state.threads.iter();
-        let last = all.filter(|t| self.kept.more.contains(&t.id));
+        let last = all.filter(|t| self.kept.more.contains(&t.id) && fits(&t.id));
         let last = last.max_by_key(|t| t.updated_at).map(|t| t.id.clone());
-        let Some(id) = last.filter(|_| size + MORE_ROOM < CHATS_MOST) else {
+        let Some(id) = last else {
             return self.kept.more.clear();
         };
         self.kept.more.remove(&id);
