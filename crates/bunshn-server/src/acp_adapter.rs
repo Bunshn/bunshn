@@ -23,7 +23,8 @@ use crate::{
     goalcheck::{self, Judge, Rounds},
     limits::only_reads,
     provider::{
-        Left, ProviderAdapter, compacted, is_compact, note, plan_mode, still_running, unused,
+        Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, plan_mode,
+        still_running, unused,
     },
     store::{Store, ThreadCtx, bad, lock},
 };
@@ -1672,15 +1673,24 @@ impl ProviderAdapter for AcpAdapter {
         left.collect()
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
             if let Some(s) = &t.session
-                && unused(&self.0.store, id, s.proc().tree(), before)
+                && unused(&self.0.store, id, s.proc().tree(), before(Some(id)))
             {
                 s.proc().kill();
                 t.session = None;
             }
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let threads = lock(&self.0.threads);
+        let idle = threads.iter().filter_map(|(id, t)| {
+            let tree = t.session.as_ref()?.proc().tree();
+            Some((id.clone(), idle_since(&self.0.store, id, tree)?))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {

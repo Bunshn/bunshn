@@ -1881,13 +1881,22 @@ impl Core {
     }
 
     /// See `ProviderAdapter::end_unused`.
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: provider::Before<'_>) {
         self.claude.end_unused(before).await;
         self.opencode.end_unused(before).await;
         self.codex.end_unused(before).await;
         self.grok.end_unused(before).await;
         self.antigravity.end_unused(before).await;
-        self.shared.end_unused(before);
+    }
+
+    /// See `ProviderAdapter::idle`.
+    async fn idle_agents(&self) -> Vec<(bunshn_protocol::ThreadId, i64)> {
+        let mut idle = self.claude.idle().await;
+        idle.extend(self.opencode.idle().await);
+        idle.extend(self.codex.idle().await);
+        idle.extend(self.grok.idle().await);
+        idle.extend(self.antigravity.idle().await);
+        idle
     }
 }
 
@@ -2141,11 +2150,12 @@ impl Server {
         self.endpoint.local_addr().expect("bound endpoint")
     }
 
-    /// Stop the agents nobody has used for `time`. The server does this by itself after half an
-    /// hour; tests do not wait that long.
+    /// Stop the agents and shared tools nobody has used for `time`. The server does this by
+    /// itself (`automation::IdleLimits`); tests do not wait that long.
     pub async fn end_unused_agents(&self, time: Duration) {
         let before = store::now_ms() - time.as_millis() as i64;
-        self.core.end_unused(before).await;
+        self.core.end_unused(&|_| before).await;
+        self.core.shared.end_unused(before);
     }
 
     /// Whether an agent waits for `thread` in `wait_thread`; for tests, which act once it does.

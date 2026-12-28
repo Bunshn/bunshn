@@ -25,7 +25,8 @@ use crate::{
     checkpoint::fail_turn,
     project_trust,
     provider::{
-        Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
+        Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, still_running,
+        tool_state, unused,
     },
     skill_check::{self, Listed, Places},
     store::{Store, ThreadCtx, bad, lock, now_ms},
@@ -1854,8 +1855,9 @@ impl ProviderAdapter for ClaudeAdapter {
         left
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
+            let before = before(Some(id));
             let quiet = |s: &Session| {
                 let st = s.state();
                 st.heard <= before && st.background.is_empty()
@@ -1868,6 +1870,18 @@ impl ProviderAdapter for ClaudeAdapter {
                 t.session = None;
             }
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let threads = lock(&self.0.threads);
+        let idle = threads.iter().filter_map(|(id, t)| {
+            let s = t.session.as_ref()?;
+            if !s.state().background.is_empty() {
+                return None;
+            }
+            Some((id.clone(), idle_since(&self.0.store, id, &s.tree)?))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {
