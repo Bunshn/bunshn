@@ -23,17 +23,14 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,12 +67,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.compose.components.markdownComponents
@@ -92,10 +87,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import android.os.SystemClock
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import uniffi.bunshn_mobile_core.quietMs
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.AskLine
 import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineKind
 import uniffi.bunshn_mobile_core.Link
@@ -131,6 +131,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var work by rememberSaveable(chat.key) { mutableStateOf(false) }
+    // The requests whose cards are all on the screen.
+    var sight by remember(chat.key) { mutableStateOf<List<String>?>(null) }
+    val doc = { its: Doc ->
+        core.saw(its.threadId)
+        when (val spot = its.spot) {
+            is Spot.File -> Peek.at(spot.path, null, its.threadId)
+            is Spot.Page -> pad = spot.id
+            else -> {}
+        }
+    }
     val go = { spot: Spot ->
         when (spot) {
             is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
@@ -213,13 +223,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
         bottomBar = {
-            val strip = remember(version) { core.strip() }
+            val asked = remember(version) { core.strip(emptyList()) != null }
+            // Before the list is laid out it is not known what is in sight.
+            val laid = sight != null || chat.missing || chat.items.isEmpty()
+            val strip = remember(version, sight) { if (laid) core.strip(sight.orEmpty()) else null }
             if (finding) FindBar(app, version, online, chat.error) { finding = false }
             else Column {
                 strip?.let { AskStrip(app, it) }
                 PointStrip(app, version, online, go)
                 Composer(
-                    app, chat, version, strip != null, draft, link,
+                    app, chat, version, asked, draft, link,
                     app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
                     onDraft = {
                         draft = it
@@ -249,7 +262,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open) { diff = Triple(it.turnId, it.title, null) }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc) { diff = Triple(it.turnId, it.title, null) }, { sight = it }, Modifier.padding(inner))
         }
     }
     diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
@@ -267,7 +280,8 @@ private val ALL = Triple("", "Changes", null)
 /** Opens what the agent did: a step by its id, a place, or the files of a turn, unless the computer is
  * `away`. */
 private class Look(
-    val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val worker: (Worker) -> Unit, val changed: (Item.Changed) -> Unit,
+    val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val worker: (Worker) -> Unit, val doc: (Doc) -> Unit,
+    val changed: (Item.Changed) -> Unit,
 )
 
 @Composable
@@ -300,18 +314,19 @@ private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
  * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent, and to go to the end. */
 @Composable
 private fun Messages(
-    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier,
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, onSight: (List<String>) -> Unit, modifier: Modifier,
 ) {
     var went by rememberSaveable { mutableIntStateOf(0) }
     // Each part of a long chat is a list of its own.
-    key(chat.part) { Part(app, chat, online, version, sent, look, modifier, went) { went = it } }
+    key(chat.part) { Part(app, chat, online, version, sent, look, onSight, modifier, went) { went = it } }
 }
 
 /** The end of a chat or, after a search, a part before that. `went` is the last message that this went
  * to, of those that the chat was sent to. */
 @Composable
 private fun Part(
-    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, modifier: Modifier, went: Int, onWent: (Int) -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, sent: Int, look: Look, onSight: (List<String>) -> Unit,
+    modifier: Modifier, went: Int, onWent: (Int) -> Unit,
 ) {
     // The "end" item is before them.
     val spot = if (chat.spot.isEmpty() || chat.went.toInt() == went) 0 else chat.items.asReversed().indexOfFirst { it.key == chat.spot } + 1
@@ -321,6 +336,34 @@ private fun Part(
         // With what was said before and after it.
         list.scrollToItem(spot, -list.layoutInfo.viewportSize.height / 3)
         onWent(chat.went.toInt())
+    }
+    val items by rememberUpdatedState(chat.items)
+    val see by rememberUpdatedState(onSight)
+    LaunchedEffect(list) {
+        var moves = 0L
+        snapshotFlow {
+            val on = list.layoutInfo
+            val whole = on.visibleItemsInfo.filter { it.offset >= on.viewportStartOffset && it.offset + it.size <= on.viewportEndOffset }
+            val places = whole.associate { it.key to it.offset }
+            if (on.totalItemsCount == 0) null else items.filter { it.key in places }.flatMap { shown ->
+                val asks = when (val item = shown.item) {
+                    is Item.Workers -> item.rows.mapNotNull { row -> row.ask?.open() }
+                    is Item.Beside -> listOfNotNull(item.ask?.open())
+                    else -> emptyList()
+                }
+                asks.map { it to places[shown.key] }
+            }
+        }.filterNotNull().collectLatest { asks ->
+            val ids = asks.map { it.first }
+            // Below a card that goes on moving, as a reply streams in, its buttons stay off (`settled`): the
+            // strip has the request until it rests.
+            val now = SystemClock.uptimeMillis()
+            if (moves == 0L) moves = now
+            see(if (now - moves > 2 * quietMs().toLong()) emptyList() else ids)
+            delay(quietMs().toLong())
+            moves = 0L
+            see(ids)
+        }
     }
     val inPart = chat.part > 0u
     LaunchedEffect(inPart && spot == 0, chat.newer, online) {
@@ -346,7 +389,12 @@ private fun Part(
         val its = if (turned < 0) null else shown.firstOrNull { it.key == tapped[0]?.first }
         // What opens or folds comes in below what was tapped, which stays under the finger.
         if (turned >= 0) tapped[0] = null
-        if (its != null) list.requestScrollToItem(turned + 1, -its.offset)
+        // A report gets lower as it opens. What is above it holds its top in place.
+        val above = its?.let { shown.firstOrNull { up -> up.index == it.index + 1 } }
+        if (above != null) list.requestScrollToItem(turned + 2, -above.offset)
+        else if (its != null) list.requestScrollToItem(turned + 1, -its.offset)
+        // It was folded from its end, with its head out of sight.
+        else if (turned >= 0) list.requestScrollToItem(turned + 1, -list.layoutInfo.viewportSize.height / 2)
         else if (shown.firstOrNull()?.key.let { it.isCard() || it == LATER }) {
             val keys = chat.items.asReversed().map { it.key }
             shown.firstOrNull { !it.key.isCard() && it.key in keys }?.let {
@@ -355,8 +403,8 @@ private fun Part(
             }
         }
     }
-    Box(modifier.fillMaxSize()) { LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
+    Box(modifier.fillMaxSize()) { Scrolls { scrolls -> LazyColumn(
+        scrolls.fillMaxSize().padding(horizontal = 14.dp), state = list,
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
         reverseLayout = true, verticalArrangement = Arrangement.Bottom,
     ) {
@@ -373,8 +421,10 @@ private fun Part(
             } else Modifier
             Box(Modifier.padding(top = gap(it.item)).then(if (it.undone) here.then(undone) else here)) {
                 ItemRow(app, it.item, online, version, look, it.said) { open ->
-                    tapped[0] = it.key to open
-                    app.core.fold(it.key, open)
+                    // The end of a report folds its head, which is the item before.
+                    val key = it.key.removeSuffix(BODY)
+                    tapped[0] = key to open
+                    app.core.fold(key, open)
                 }
             }
         }
@@ -384,7 +434,7 @@ private fun Part(
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Spinner(20.dp) }
             }
         }
-    }
+    } }
         if (inPart) FilledTonalButton({ app.core.latest() }, Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
             Icon(painterResource(R.drawable.chevron_down), null, Modifier.padding(end = 6.dp).size(18.dp))
             Text("Back to latest")
@@ -392,14 +442,21 @@ private fun Part(
     }
 }
 
+/** What the key of an open report ends with, after that of its card. */
+private const val BODY = " body"
+
 /** The place of the messages behind the part that is shown. */
 private const val LATER = "later"
 
 private fun Item.isOpen() = when (this) {
     is Item.Turn -> open
     is Item.Line -> open
+    is Item.Report -> card.open
     else -> null
 }
+
+/** What can be answered on its card: what was only kept of one cannot. */
+private fun Ask.open() = id.takeIf { !closed }
 
 private fun Any?.isCard() = this is String && startsWith("thread ")
 
@@ -471,39 +528,8 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
             }
         }
 
-        is Item.Report -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            var open by rememberSaveable { mutableStateOf(false) }
-            val folds = item.text.isNotBlank()
-            Row(
-                Modifier.fillMaxWidth().clickable(enabled = folds) { open = !open }.padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (folds) Icon(
-                    painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_right),
-                    if (open) "Fold" else "Show the report", Modifier.size(14.dp), tint = muted,
-                )
-                Icon(
-                    painterResource(if (item.ok) R.drawable.circle_check else R.drawable.circle_x), null,
-                    Modifier.size(16.dp),
-                    tint = if (item.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
-                )
-                Text(
-                    item.heading, Modifier.weight(1f), color = muted, style = small,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                item.threadId?.let { id ->
-                    Icon(
-                        painterResource(R.drawable.maximize_2), "Open sub-thread",
-                        Modifier.clickable { if (!app.held()) app.core.open(id) }.padding(6.dp).size(16.dp),
-                        tint = muted,
-                    )
-                }
-            }
-            if (open) {
-                Reply(item.text, app.prefs)
-                Attached(app, item.images, item.files)
-            }
-        }
+        is Item.Report -> ReportHead(item.card, look.away, look.doc, onFold)
+        is Item.ReportBody -> ReportRest(app, item.body, look.away, look.doc) { onFold(false) }
 
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (item.text.isNotBlank()) Reply(item.text, app.prefs, item.past)
@@ -518,6 +544,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Diagram -> Drawing(app, item.src, version)
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
+        is Item.PassedOn -> PassedOnLine(app, item)
         is Item.Memo -> MemoCard(app, item.memo, online)
 
         is Item.Turn -> TurnHead(item, onFold)
@@ -527,7 +554,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Changed -> ChangedRow(item, look.away) { look.changed(item) }
 
         is Item.Place -> PlaceCard(app, item, look.away, look.go)
-        is Item.Workers -> WorkerBlock(app, item.rows, online, look.worker)
+        is Item.Workers -> WorkerBlock(app, item.rows, online, look.away, look.doc, look.worker)
         is Item.Beside -> BesideLine(app, item, online)
         is Item.Asks -> AskBox(app, item.ask, online)
         is Item.Again -> Again(app, online)
@@ -572,38 +599,50 @@ fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Modifier) {
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
-            // Its buttons come on by themselves, a moment after an answer or the sheet was in their place.
-            val version = app.changes()
-            var moment by remember { mutableIntStateOf(0) }
-            val rest = remember(version, moment) { app.core.rest() }
-            LaunchedEffect(version, moment) {
-                if (rest > 0u) {
-                    delay(rest.toLong())
-                    moment += 1
-                }
-            }
-            Answers(app, ask, online && rest == 0u)
+            Answers(app, ask, online && rested(app))
         }
     }
+}
+
+/** Whether requests can be answered: their buttons come on by themselves, a moment after an answer or the
+ * sheet was in their place. */
+@Composable
+fun rested(app: App): Boolean {
+    val version = app.changes()
+    var moment by remember { mutableIntStateOf(0) }
+    val rest = remember(version, moment) { app.core.rest() }
+    LaunchedEffect(version, moment) {
+        if (rest > 0u) {
+            delay(rest.toLong())
+            moment += 1
+        }
+    }
+    return rest == 0u
 }
 
 /** What an agent asks, without its title, and what can be answered. Once it is `over` nothing can,
  * but what was typed stays. */
 @Composable
-fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
+fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: Boolean = false) {
     if (ask.lines.isNotEmpty()) Allows(ask.lines)
     if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
-    else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over)
-    else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
-    else if (ask.settings) {
-        if (!over) Actions {
-            Primary("Load once", online) { app.core.answer(ask.id, Answer.ONCE) }
-            Quiet("Go on without", online) { app.core.answer(ask.id, Answer.NO) }
+    else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, sheet)
+    else {
+        val (still, card) = settled(ask.id)
+        val live = online && still
+        Column(card, Arrangement.spacedBy(if (sheet) 10.dp else 6.dp)) {
+            if (ask.keys.isNotEmpty()) Keys(app, ask, live, over)
+            else if (ask.settings) {
+                if (!over) Actions {
+                    Primary("Load once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                    Quiet("Go on without", live) { app.core.answer(ask.id, Answer.NO) }
+                }
+            } else Instead(app, ask, live, over) {
+                Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                if (ask.always) Secondary("Always allow", live) { app.core.answer(ask.id, Answer.ALWAYS) }
+                Quiet("Deny", live) { app.core.answer(ask.id, Answer.NO) }
+            }
         }
-    } else Instead(app, ask, online, over) {
-        Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
-        if (ask.always) Secondary("Always allow", online) { app.core.answer(ask.id, Answer.ALWAYS) }
-        Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }
 
@@ -612,8 +651,8 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
 @Composable
 private fun Instead(app: App, ask: Ask, online: Boolean, over: Boolean, answers: @Composable RowScope.() -> Unit) {
     val id = ask.id
-    // The core keeps it, also what another device typed.
-    var typed by remember(id, ask.filled) { mutableStateOf(ask.instead) }
+    // The core keeps it, also what was typed in the sheet or on another device.
+    var typed by remember(id, ask.filled) { mutableStateOf((app.core.begun(id) ?: ask).instead) }
     val type = { text: String ->
         typed = text
         app.typing(id, text.isNotBlank())
@@ -697,59 +736,3 @@ private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) 
     onClick, Modifier.weight(1f).wrapContentWidth(Alignment.End).height(BUTTON), enabled, BOX,
     ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), contentPadding = PADDING,
 ) { Text(text) }
-
-/** Each question with its options and a field for an answer of one's own. */
-@Composable
-private fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean) {
-    // The core keeps them, also those from another device.
-    var picked by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.picked }) }
-    var typed by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.typed }) }
-    fun filled() {
-        app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
-        app.core.fill(ask.id, picked, typed)
-    }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    fun <T> List<T>.with(at: Int, value: T) = mapIndexed { i, old -> if (i == at) value else old }
-    ask.questions.forEachIndexed { at, question ->
-        val its = picked[at]
-        Text(
-            question.text, Modifier.padding(top = if (at == 0) 0.dp else 8.dp),
-            fontSize = ASK, fontWeight = FontWeight.Medium,
-        )
-        for (option in question.options) {
-            val on = option.label in its
-            val pick = { _: Boolean ->
-                val others = if (question.multi) its - option.label else emptyList()
-                picked = picked.with(at, if (on) others else others + option.label)
-                filled()
-            }
-            Row(
-                Modifier.fillMaxWidth().toggleable(on, role = if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
-                    .heightIn(min = 38.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (question.multi) Checkbox(on, null) else RadioButton(on, null)
-                Text(buildAnnotatedString {
-                    append(option.label)
-                    if (option.about.isNotEmpty()) withStyle(SpanStyle(muted, 13.sp)) { append("   ${option.about}") }
-                })
-            }
-        }
-        if (question.other) {
-            Field(
-                typed[at], {
-                    typed = typed.with(at, it)
-                    filled()
-                }, if (question.options.isEmpty()) "Answer" else "Other",
-                Modifier.fillMaxWidth(),
-            )
-        }
-    }
-    if (!over) Actions {
-        Primary("Submit", online && (picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })) {
-            app.answering -= ask.id
-            app.core.reply(ask.id, picked, typed)
-        }
-        Quiet("Decline", online) { app.core.answer(ask.id, Answer.NO) }
-    }
-}

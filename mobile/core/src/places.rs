@@ -298,7 +298,9 @@ impl Inner {
         let shown = self.state.pointed.as_ref().map(|p| &p.place);
         let log = self.state.shown_log();
         let any = |its: fn(&Lead) -> bool| log.is_some_and(|log| leads(log).any(its));
-        let pages = matches!(shown, Some(ShownPlace::Page(_))) || any(|l| l.page().is_some());
+        let pages = matches!(shown, Some(ShownPlace::Page(_)))
+            || any(|l| l.page().is_some())
+            || log.is_some_and(|log| self.state.reports_page(log));
         if pages {
             let top = self.state.top(&id);
             self.ask_pad(&top);

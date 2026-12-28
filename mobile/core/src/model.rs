@@ -107,6 +107,10 @@ pub struct State {
     pub answering: HashSet<ApprovalId>,
     /// What was said to requests whose answer did not arrive, and why, until they are read again.
     pub unheard: HashMap<ApprovalId, (Vec<HalfAnswer>, String)>,
+    /// The sub-threads whose card was opened: their page is needed, not only their last reply.
+    pub whole: HashSet<ThreadId>,
+    /// Files that sub-threads showed and that were not there when they were to be opened.
+    pub gone: HashSet<(ThreadId, String)>,
     /// When the last answer was given, or the sheet was closed.
     pub moved: Option<Instant>,
 }
@@ -164,6 +168,7 @@ impl State {
         self.reading = None;
         self.trail.clear();
         self.logs.clear();
+        self.whole.clear();
         self.diagrams.clear();
     }
 
@@ -236,7 +241,9 @@ impl State {
     pub fn place_cards(&mut self) {
         for t in &self.threads {
             let Some(parent) = &t.parent_id else { continue };
-            let when = self.logs.get(&t.id).and_then(Log::moved_to);
+            let moved = || self.logs.get(&t.id).and_then(Log::moved_to);
+            // One that asks stands where it did so, near the end.
+            let when = self.asked_when(t).or_else(moved);
             if let Some(when) = when
                 && let Some(log) = self.logs.get_mut(parent)
             {
@@ -247,7 +254,7 @@ impl State {
 
     /// How much of its chat is needed.
     pub fn load(&self, id: &ThreadId) -> Load {
-        let open = self.is_open(id);
+        let open = self.is_open(id) || self.whole.contains(id);
         self.thread(id).map_or(Load::Page, |t| Load::of(t, open))
     }
 
@@ -334,7 +341,9 @@ impl State {
                 self.queued.extend(prompts);
             }
             e => {
-                if let Event::TurnStarted { thread_id, .. } = &e {
+                if let Event::TurnStarted { thread_id, .. }
+                | Event::QuestionAsked { thread_id, .. } = &e
+                {
                     let parent = self.thread(thread_id).and_then(|t| t.parent_id.clone());
                     if let Some(log) = parent.and_then(|p| self.logs.get_mut(&p)) {
                         log.moved_here(thread_id);

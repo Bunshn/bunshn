@@ -79,10 +79,14 @@ object Peek {
     /** The line of `file` that is shown, from 1. */
     var line: Int? = null
 
-    fun at(path: String, line: Int?) {
+    /** The sub-thread that showed `file`, "" for one of the open chat. */
+    var from = ""
+
+    fun at(path: String, line: Int?, from: String = "") {
         if (IMAGE.containsMatchIn(path)) image = path
         else {
             this.line = line
+            this.from = from
             file = path
         }
     }
@@ -286,6 +290,7 @@ fun Peeks(app: App) {
     Peek.file?.let { path -> Full(name(path).substringBefore(':'), {
         Peek.file = null
         Peek.line = null
+        Peek.from = ""
     }) { FileText(app, path, Peek.line) } }
 }
 
@@ -371,7 +376,7 @@ private fun FileText(app: App, path: String, at: Int?) {
     val list = rememberLazyListState()
     LaunchedEffect(path) {
         try {
-            val file = app.core.file(path)
+            val file = if (Peek.from.isEmpty()) app.core.file(path) else app.core.document(Peek.from, path)
             lines = file.text.lines()
             note = if (file.truncated) "Only the start of this large file is shown." else ""
             val count = lines.orEmpty().size
