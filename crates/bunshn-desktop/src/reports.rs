@@ -76,8 +76,8 @@ pub(crate) struct Passed {
 }
 
 impl Passed {
-    pub fn read(message_id: Option<&str>, text: &str) -> Option<Box<Self>> {
-        let p = PassedOn::parse(message_id, text)?;
+    pub fn read(role: Role, message_id: Option<&str>, text: &str) -> Option<Box<Self>> {
+        let p = PassedOn::parse(role, message_id, text)?;
         let said = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
         Some(Box::new(Self {
             line: format!("Passed on to \u{201c}{}\u{201d}: {said}", p.title),
@@ -1081,14 +1081,15 @@ mod tests {
             text: "Yes to guests,\nno to the old page",
         };
         let (mid, text) = (passed.message_id(), passed.to_string());
-        let line = Passed::read(Some(&mid), &text).unwrap();
+        let line = Passed::read(Role::System, Some(&mid), &text).unwrap();
         assert_eq!(
             line.line,
             "Passed on to \u{201c}Work 100\u{201d}: Yes to guests, no to the old page"
         );
         assert_eq!(line.to, "Guests? \u{b7} Old page?");
         // Only the server's own message is one.
-        assert!(Passed::read(None, &text).is_none());
+        assert!(Passed::read(Role::System, None, &text).is_none());
+        assert!(Passed::read(Role::User, Some(&mid), &text).is_none());
         let messages = vec![
             (Role::User, "Yes to guests, no to the old page".into()),
             (Role::Assistant, "One moment.".into()),

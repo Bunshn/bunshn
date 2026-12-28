@@ -205,14 +205,8 @@ impl Item {
     /// [`Self::message`] as the server names it.
     fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
         let mut item = Self::message(role, text, at);
-        if let Self::Msg {
-            role: Role::System,
-            text,
-            passed,
-            ..
-        } = &mut item
-        {
-            *passed = Passed::read(message_id, text);
+        if let Self::Msg { text, passed, .. } = &mut item {
+            *passed = Passed::read(role, message_id, text);
         }
         if let Self::Msg { steered, goal, .. } = &mut item {
             *steered = message_id == Some(STEERED);
