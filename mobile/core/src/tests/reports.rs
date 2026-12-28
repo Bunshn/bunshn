@@ -882,3 +882,74 @@ fn an_answer_of_the_sheet_that_is_refused_brings_the_card_back_too() {
     phone.core.close_ask();
     assert_eq!(phone.ask().questions.len(), 2);
 }
+
+/// A sub-thread and the open thread each write a document.
+#[test]
+fn a_document_says_so_while_it_is_written() {
+    let phone = Phone::with(
+        kid(ThreadStatus::Working),
+        vec![at(1, Role::User, "Go"), at(3, Role::Assistant, "Started.")],
+        vec![turn(KID, 15, None)],
+    );
+    let of = |e| phone.hear(NetMsg::Event(e));
+    let step = |thread: &str, call: &str, name: &str, input: &str| {
+        of(Event::ToolCallStarted {
+            thread_id: tid(thread),
+            call_id: call.into(),
+            name: name.into(),
+            input_summary: "".into(),
+            input_json: input.into(),
+        });
+        of(Event::ToolCallFinished {
+            thread_id: tid(thread),
+            call_id: call.into(),
+            ok: true,
+            output_excerpt: "".into(),
+        });
+    };
+    const SHOW: &str = "mcp__bunshn__show";
+    step(KID, "s", SHOW, r#"{"file":"docs/notes.md"}"#);
+    assert_eq!(phone.card().doc, None, "only shown: it is on the report");
+    let plan = r#"{"file":"docs/plan.md","writing":true}"#;
+    step(KID, "p", SHOW, plan);
+    let doc = phone.card().doc.unwrap();
+    assert_eq!(
+        (&*doc.name, &*doc.line, doc.written),
+        ("plan.md", "Being written", true)
+    );
+    let crate::places::Spot::File { path, .. } = doc.spot else {
+        panic!()
+    };
+    // Open, it is read again after each step, and once the turn is over.
+    let grown = || phone.core.grown(KID.into(), path.clone());
+    let first = grown().unwrap();
+    step(KID, "e", "Edit", "{}");
+    assert!(grown().unwrap() > first);
+    assert_eq!(phone.core.grown(KID.into(), "docs/notes.md".into()), None);
+    // Also after the thread stopped: its link stays.
+    of(Event::ThreadUpdated(kid(ThreadStatus::Idle)));
+    assert_eq!(grown(), None);
+    let doc = phone.card().doc.unwrap();
+    assert_eq!((&*doc.line, doc.written), ("File in Shop", false));
+
+    // The open chat's own.
+    let own = |status| {
+        Event::ThreadUpdated(Thread {
+            status,
+            ..thread("a", "p", 3)
+        })
+    };
+    of(own(ThreadStatus::Working));
+    step("a", "p", SHOW, plan);
+    let line = || {
+        let place = |i| match i {
+            Item::Place { line, written, .. } => Some((line, written)),
+            _ => None,
+        };
+        phone.items().into_iter().find_map(place).unwrap()
+    };
+    assert_eq!(line(), ("Being written".into(), true));
+    assert!(phone.core.grown("".into(), "docs/plan.md".into()).is_some());
+    of(own(ThreadStatus::Idle));
+    assert_eq!(line(), ("File".into(), false));
+}

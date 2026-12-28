@@ -8,11 +8,11 @@ use bunshn_client::asks::{ASKED_AFTER, asked_at, waits};
 use bunshn_client::goals;
 use bunshn_client::questions::page;
 use bunshn_client::reports::{Stands, age, body, outcome, stands};
-use bunshn_client::words::{NOT_CONFIRMED, visible};
+use bunshn_client::words::{BEING_WRITTEN, NOT_CONFIRMED, visible};
 use bunshn_client::workers::{self as shared, State as Goes};
 use bunshn_protocol::{
     Approval, ApprovalId, ChildReport, Document, HalfAnswer, MessageTo, PASSED_ON, Request,
-    Response, ShownPlace, Thread, ThreadId, Unsent, answers_in, not_ours,
+    Response, ShownPlace, Thread, ThreadId, ThreadStatus, Unsent, answers_in, not_ours,
 };
 
 use crate::chat::{Ask, Item, Question, Shown};
@@ -81,6 +81,8 @@ pub struct Doc {
     pub spot: Spot,
     /// Whose it is, also if that thread is gone.
     pub thread_id: String,
+    /// It is being written now.
+    pub written: bool,
 }
 
 /// Which question of a request shows, and what can be done with it.
@@ -245,12 +247,24 @@ impl State {
     /// A document of the sub-thread `id`.
     fn doc(&self, id: &ThreadId, d: Document) -> Option<Doc> {
         let thread_id = id.0.clone();
+        let written = match d {
+            Document::Page(page) => ShownPlace::Page(page),
+            Document::File(path) => ShownPlace::File {
+                path: path.to_owned(),
+                line: None,
+            },
+        };
+        let written = self.being_written(id, &written);
         let doc = |name: String, line, spot| {
             Some(Doc {
                 name: visible(&name),
-                line,
+                line: match written {
+                    true => BEING_WRITTEN.to_owned(),
+                    false => line,
+                },
                 spot,
                 thread_id: thread_id.clone(),
+                written,
             })
         };
         let open = self.open_thread()?;
@@ -331,8 +345,8 @@ impl State {
         };
         let asks = |r: &Row| {
             let Row::Kid(id) = r else { return false };
-            let asks = self.thread(id).is_some_and(waits);
-            asks && (self.docs(id).iter()).any(|d| matches!(d.spot, Spot::Page { .. }))
+            let busy = (self.thread(id)).is_some_and(|t| t.status != ThreadStatus::Idle);
+            busy && (self.docs(id).iter()).any(|d| matches!(d.spot, Spot::Page { .. }))
         };
         log.rows.iter().any(|r| page(r) || asks(r))
     }
@@ -501,6 +515,23 @@ impl Core {
         self.save_soon(&mut me);
         drop(me);
         self.listener.changed();
+    }
+
+    /// Another number each time that a file which is open here may have grown: after each step of
+    /// the thread that writes it (`from`, "" for the open one), and once it is done.
+    pub fn grown(&self, from: String, path: String) -> Option<u32> {
+        let me = lock(&self.inner);
+        let s = &me.state;
+        let id = match from.is_empty() {
+            true => s.open_thread()?.id.clone(),
+            false => ThreadId(from),
+        };
+        let log = s.logs.get(&id)?;
+        let file = ShownPlace::File { path, line: None };
+        s.being_written(&id, &file).then(|| {
+            let steps = log.rows.iter().filter_map(crate::log::step);
+            steps.filter(|step| step.ok.is_some()).count() as u32
+        })
     }
 
     /// A file that the sub-thread `thread_id` showed: from its own folder or, if that is gone, as

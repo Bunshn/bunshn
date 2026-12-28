@@ -306,9 +306,9 @@ impl State {
         let up = self.thread(t.parent_id.as_ref()?)?;
         let works = shared::works_below(&self.threads).get(id).copied();
         let mut w = self.worker(self.sub_thread(t, up, works.unwrap_or(0)));
-        if t.status != ThreadStatus::Working {
-            w.doc = self.docs(id).into_iter().next();
-        }
+        let working = t.status == ThreadStatus::Working;
+        let mut docs = self.docs(id).into_iter();
+        w.doc = docs.find(|d| d.written || !working);
         w.ask = self.kid_ask(t);
         (w.below, w.asking) = self.below(id);
         if let Some(log) = self.logs.get(id).filter(|log| log.failed.is_none())

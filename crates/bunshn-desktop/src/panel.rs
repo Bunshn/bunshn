@@ -122,8 +122,9 @@ pub(crate) fn page_tab(
 /// What agents want to show in the tools. Nothing opens by itself for it.
 #[derive(Default)]
 pub(crate) struct Offers {
-    /// Tabs with something that is not on show: a dot stands for it, and leads to the place.
-    pub dots: Vec<(PanelTab, Option<ShownPlace>)>,
+    /// Tabs with something that is not on show: a dot stands for it, and leads to the place
+    /// that a thread shows.
+    pub dots: Vec<(PanelTab, Option<(ThreadId, ShownPlace)>)>,
     /// What a turn changed, to point out once it has ended.
     pub at_end: Option<ShownPlace>,
     /// The command that an agent shows, while its terminal is not in front.
@@ -278,7 +279,7 @@ impl BunshnApp {
                 }
             }
         };
-        self.offer_tab(tab, Some(place), cx);
+        self.offer_tab(tab, Some((id.clone(), place)), cx);
     }
 
     /// Open a place that an agent shows.
@@ -300,7 +301,7 @@ impl BunshnApp {
     pub(crate) fn pick_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
         let dot = self.offers.dots.iter().find(|(t, _)| *t == tab);
         match dot.and_then(|(_, place)| place.clone()) {
-            Some(place) => self.go_to(place, window, cx),
+            Some((id, place)) => self.open_document(&id, place, window, cx),
             None => self.set_panel_tab(tab, window, cx),
         }
     }
@@ -310,11 +311,12 @@ impl BunshnApp {
     }
 
     /// An agent has something for the open thread in `tab`, at `place` if it is one place. A dot
-    /// says so, on the tab or on "+": the agent opens nothing, and nothing changes in front.
+    /// says so, on the tab or on "+", and nothing changes in front. Only a document that is being
+    /// written opens by itself (`plans.rs`).
     pub(crate) fn offer_tab(
         &mut self,
         tab: PanelTab,
-        place: Option<ShownPlace>,
+        place: Option<(ThreadId, ShownPlace)>,
         cx: &mut Context<Self>,
     ) {
         if self.in_sight(tab) && place.is_none() {
@@ -330,6 +332,7 @@ impl BunshnApp {
     /// Another thread comes on screen.
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
+            self.keep_written();
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
             self.takeover_leave();

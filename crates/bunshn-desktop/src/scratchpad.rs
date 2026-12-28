@@ -9,7 +9,7 @@ use bunshn_client::scratch::{Page, added, follow, replacement};
 use bunshn_client::words::scratch_page;
 use bunshn_protocol::{MAX_SCRATCH, Request, Response, ScratchPage, ThreadId, page_title};
 use gpui_kit::component::{
-    Selectable as _, Sizable as _, Size, WindowExt as _,
+    Disableable as _, Selectable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Editor, EditorState, InputEvent},
     text::{RangeHighlight, TextView, TextViewState},
@@ -61,6 +61,8 @@ struct Sheet {
 
 struct Drawn {
     view: Entity<TextViewState>,
+    /// It follows its end, as it is being written.
+    follows: bool,
     text: String,
     /// The words of `text` to point out, once it is parsed.
     marks: Option<Vec<Range<usize>>>,
@@ -510,6 +512,7 @@ impl BunshnApp {
             let parsed = cx.observe(&view, |app, view, cx| app.pad_mark(&view, cx));
             sheet.drawn = Some(Drawn {
                 view,
+                follows: false,
                 text: String::new(),
                 marks: None,
                 _parsed: parsed,
@@ -571,6 +574,7 @@ impl BunshnApp {
             };
             label_pictures(text, drawn).into_owned()
         };
+        let written = self.shown_page().is_some_and(|id| self.page_written(id));
         let Some(sheet) = self.pad_mut().and_then(Pad::sheet_mut) else {
             return;
         };
@@ -582,6 +586,7 @@ impl BunshnApp {
         let marks = before.map(|before| added(&label(&before), &text));
         d.marks = Some(marks.unwrap_or_default());
         d.view.update(cx, |v, cx| v.set_text(&text, cx));
+        crate::plans::follow_end(&d.view, &mut d.follows, written, cx);
         d.text = text;
         let view = d.view.clone();
         self.pad_mark(&view, cx);
@@ -628,8 +633,13 @@ impl BunshnApp {
         }
     }
 
+    /// The page on show in the scratchpad.
+    pub(crate) fn shown_page(&self) -> Option<i64> {
+        self.pad()?.sheet().map(Sheet::id)
+    }
+
     /// Turn to a page.
-    fn scratch_turn(&mut self, id: i64) {
+    pub(crate) fn scratch_turn(&mut self, id: i64) {
         if let Some(pad) = self.pad_mut() {
             pad.shown = id;
             pad.tabs.scroll_to_item(pad.ix());
@@ -738,6 +748,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.shown_page().is_some_and(|id| self.page_written(id)) {
+            return;
+        }
         let Some(sheet) = self.pad_mut().and_then(Pad::sheet_mut) else {
             return;
         };
@@ -835,6 +848,7 @@ impl BunshnApp {
                 )
         });
         let sheet = pad.sheet();
+        let written = sheet.is_some_and(|s| self.page_written(s.id()));
         let add = Button::new("scratch-add")
             .icon(icon("plus"))
             .ghost()
@@ -871,6 +885,7 @@ impl BunshnApp {
                         .ghost()
                         .small()
                         .tooltip("Delete page")
+                        .disabled(written)
                         .on_click(cx.listener(|app, _, window, cx| app.delete_scratch(window, cx))),
                 )
                 .child(div().flex().flex_none().children(ways))
@@ -895,7 +910,12 @@ impl BunshnApp {
                 })
                 .font_family(theme::mono())
                 .text_size(px(theme::text::SM))
-                .child(Editor::new(editor).bordered(false).h_full())
+                .child(
+                    Editor::new(editor)
+                        .readonly(written)
+                        .bordered(false)
+                        .h_full(),
+                )
         });
         let app = cx.weak_entity();
         let drawn = sheet.drawn.as_ref().filter(|_| view != ScratchView::Source);
@@ -943,6 +963,7 @@ impl BunshnApp {
                     .children(editor)
                     .children(page),
             )
+            .children(written.then(|| crate::plans::written_foot(&pal)))
             .into_any_element()
     }
 }

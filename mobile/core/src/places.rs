@@ -2,12 +2,16 @@
 //! message box for the last one. Nothing opens by itself unless the user wants that (the app's
 //! settings).
 
-use bunshn_client::words::{own_tool, scratch_page, shorten, shown_place};
+use bunshn_client::asks::turn_goes_on;
+use bunshn_client::words::{
+    BEING_WRITTEN, own_tool, scratch_page, shorten, shown_place, written_place,
+};
 use bunshn_protocol::{EphemeralEvent, ShownPlace, ThreadId, TurnId, TurnInfo};
 
 use crate::chat::{Item, changes};
-use crate::log::{Log, Row};
+use crate::log::{Log, Row, step};
 use crate::model::State;
+use crate::model::relative;
 use crate::runs::CommandIs;
 use crate::{Core, Inner, lock};
 
@@ -126,14 +130,44 @@ fn leads(log: &Log) -> impl Iterator<Item = &Lead> {
 }
 
 impl State {
+    /// A thread writes this document now: a file, whatever its line, or a page.
+    pub fn being_written(&self, by: &ThreadId, place: &ShownPlace) -> bool {
+        let Some((t, log)) = self.thread(by).zip(self.logs.get(by)) else {
+            return false;
+        };
+        let root = self.place(by).root();
+        let same = |p: ShownPlace| match (&p, place) {
+            (ShownPlace::File { path: a, .. }, ShownPlace::File { path: b, .. }) => {
+                relative(a, root) == relative(b, root)
+            }
+            _ => p == *place,
+        };
+        let mut steps = log.rows[log.latest()..].iter().filter_map(step);
+        turn_goes_on(t.status, log.asks.iter().map(|a| &*a.tool_name))
+            && steps.any(|s| {
+                let its = written_place(&s.name, &s.input, root);
+                s.ok != Some(false) && its.is_some_and(same)
+            })
+    }
+
     /// The card of a place; `None` if there is nothing to open any more. `turn`: the one it is in.
     fn place_card(&self, lead: &Lead, turn: Option<(usize, &TurnInfo)>, on: bool) -> Option<Item> {
         let id = &self.open_thread()?.id;
+        let place = match lead {
+            Lead::Page(page) => Some(ShownPlace::Page(*page)),
+            Lead::Shown(place) => Some(place.clone()),
+            Lead::Run { .. } => None,
+        };
+        let written = place.is_some_and(|p| self.being_written(id, &p));
         let card = |spot, title, line: String, is| Item::Place {
             spot,
             title,
-            line,
+            line: match written {
+                true => BEING_WRITTEN.to_owned(),
+                false => line,
+            },
             is,
+            written,
         };
         let plain = CommandIs::Ended;
         if let Lead::Shown(ShownPlace::Run(run)) = lead {

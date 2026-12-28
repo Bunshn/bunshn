@@ -309,6 +309,16 @@ impl FilesState {
         let v = self.view()?;
         v.page.as_ref().map(|_| v.text.as_ref())
     }
+
+    #[cfg(test)]
+    pub(crate) fn no_folders(&mut self) {
+        self.dirs.insert(String::new(), Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_list(&self, cx: &App) -> Option<ListState> {
+        Some(self.view()?.page.as_ref()?.read(cx).list_state().clone())
+    }
 }
 
 #[derive(Default)]
@@ -324,6 +334,8 @@ struct Viewing {
     text: SharedString,
     /// A Markdown file's page.
     page: Option<Entity<TextViewState>>,
+    /// The page follows its end, as it is being written.
+    follows: bool,
     /// The file's text that `page` is, or is being, made from.
     page_from: Option<SharedString>,
     /// Shown as source though it could be drawn.
@@ -665,6 +677,20 @@ impl BunshnApp {
             self.solve_sync(window, cx);
         }
         self.read_file(&(id, path), window, cx);
+    }
+
+    /// The same for a file that an agent went on with: it stays where the user is in it.
+    pub(crate) fn read_grown(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.viewing(&key.0, &key.1);
+        if let Some(v) = v.filter(|v| v.editor.is_some()) {
+            v.goto = None;
+        }
+        self.read_file(key, window, cx);
     }
 
     /// Read the file again. Its tab shows what it is now, with what is typed and not saved.
@@ -1018,6 +1044,7 @@ impl BunshnApp {
         page: SharedString,
         cx: &mut Context<Self>,
     ) {
+        let written = self.being_written(&(id.clone(), path.to_owned()));
         // A newer text may be on its way.
         let Some(v) = self
             .viewing(id, path)
@@ -1027,7 +1054,13 @@ impl BunshnApp {
         };
         match &v.page {
             Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
-            None => v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx))),
+            None => {
+                v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
+                v.follows = false;
+            }
+        }
+        if let Some(p) = &v.page {
+            crate::plans::follow_end(p, &mut v.follows, written, cx);
         }
         v.text = page;
         cx.notify();
@@ -1158,6 +1191,21 @@ impl BunshnApp {
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
             app.show_file_at(path, 0, 0, window, cx)
         });
+    }
+
+    /// The same for a file of thread `id`, which may be a sub-thread.
+    pub(crate) fn bring_file_of(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.thread != self.selected {
+            self.files_sync(window, cx);
+        }
+        let of = Some(id).filter(|id| self.files.thread.as_ref() != Some(id));
+        self.open_file_in(of, path, window, cx);
     }
 
     fn show_file_at(
@@ -1803,6 +1851,7 @@ impl BunshnApp {
             })
             .child(body)
             .children(self.render_edit_note(&key, pal, cx))
+            .children((self.being_written(&key)).then(|| crate::plans::written_foot(pal)))
             .when(!v.diags.is_empty(), |d| {
                 d.child(problems_list(pal, &v.diags, cx))
             })

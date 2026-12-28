@@ -639,8 +639,15 @@ impl BunshnApp {
                 d.child(div().pl(px(16.)).pr_3().child(self.step_body(t, &pal)))
             })
             .when_some(thread, |d, t| {
-                d.children(self.render_pull_line(t, row, cx))
-                    .children(self.kid_below(t, row, cx))
+                let its = self.documents(t).into_iter().zip(row..);
+                let its = its.map(|(place, key)| self.card_document(key, &t.id, &place, false, cx));
+                let its: Vec<_> = its.collect();
+                d.children((!its.is_empty()).then(|| {
+                    let its = div().flex().flex_col().gap(px(6.)).children(its);
+                    its.pl(px(36.)).pr_3().pb(px(10.))
+                }))
+                .children(self.render_pull_line(t, row, cx))
+                .children(self.kid_below(t, row, cx))
             })
             .when_some(ask.zip(thread), |d, (a, t)| {
                 d.child(

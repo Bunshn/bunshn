@@ -22,6 +22,16 @@ pub fn waits(t: &Thread) -> bool {
     t.status == ThreadStatus::NeedsYou
 }
 
+/// Whether the latest turn of a thread still runs. `asked`: the tools of what it asks. Questions
+/// from after the turn (`ASKED_AFTER`) leave it over.
+pub fn turn_goes_on<'a>(status: ThreadStatus, asked: impl IntoIterator<Item = &'a str>) -> bool {
+    match status {
+        ThreadStatus::Idle => false,
+        ThreadStatus::Working => true,
+        ThreadStatus::NeedsYou => !asked.into_iter().any(|tool| tool == ASKED_AFTER),
+    }
+}
+
 /// The threads of a server, by what sits under what.
 pub struct Tree<'a>(HashMap<&'a ThreadId, &'a Thread>);
 
@@ -374,6 +384,15 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn questions_after_the_turn_leave_it_over() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        assert!(turn_goes_on(Working, []) && !turn_goes_on(Idle, []));
+        // A permission in the middle of it, or one that is not known here yet.
+        assert!(turn_goes_on(NeedsYou, ["Bash"]) && turn_goes_on(NeedsYou, []));
+        assert!(!turn_goes_on(NeedsYou, [ASKED_AFTER]));
     }
 
     #[test]

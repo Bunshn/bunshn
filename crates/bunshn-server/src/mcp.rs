@@ -490,7 +490,9 @@ start with code_map; code_symbols and code_outline find definitions without a la
 The scratchpad_* tools write pages that stay open beside the chat: use them for what the user \
 should keep in view or work out with you, such as a plan, notes, a comparison or a diagram. The \
 user writes on the same pages, so read a page again before you rely on it. When you talk about \
-one place, such as the line with a bug, call show and the user sees it beside the chat. Start \
+one place, such as the line with a bug, call show and the user sees it beside the chat. When you \
+begin a plan or a design document, first create it with its title and one line, then call show \
+with writing. Then add one section at a time, at the end. Start \
 what goes on for longer, such as a development server or a long build, with run_command: the user \
 can watch it, type in it and stop it, and it does not end with your turn. When the user wants \
 you to have another tool or MCP server, set it up with add_mcp_server, not in the settings of \
@@ -1189,13 +1191,14 @@ fn panel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "show",
-            "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it, and it opens by itself where it does not disturb them. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
+            "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string", "description": "A file in your workspace, or the full path of one in the project's other folders."},
                 "line": {"type": "integer", "description": "With file: the line to show, from 1."},
                 "diff": {"type": "boolean", "description": "Show what you changed in this turn, at file if given. It opens when the turn ends."},
                 "page": {"type": "integer", "description": "A scratchpad page, instead of a file."},
                 "command": {"type": "integer", "description": "The terminal of a command you started with run_command, by its number: when the user should watch it or type in it."},
+                "writing": {"type": "boolean", "description": "With file or page: a plan or a design document that you begin to write now. It opens beside the chat where that does not disturb the user, who reads along and can edit it once your turn has ended."},
             }},
             "annotations": own,
         }),
@@ -1356,6 +1359,10 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
         (None, None) => return Err("missing file, diff, page or command".into()),
         _ => return Err("show one place at a time".into()),
     };
+    let document = matches!(place, ShownPlace::File { .. } | ShownPlace::Page(_));
+    if args["writing"].as_bool() == Some(true) && !document {
+        return Err("writing goes with a file or a page".into());
+    }
     st.shown(caller, &place).map_err(|e| e.message)?;
     let shown = EphemeralEvent::Shown {
         thread_id: caller.clone(),
