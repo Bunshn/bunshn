@@ -306,7 +306,10 @@ pub(super) const AGENTS_WOULD: &str = "Agents would";
 impl Found {
     /// `card` with what the others would load.
     pub(super) fn with_others(&self, mut card: Value, texts: bool) -> Value {
-        if self.loads.iter().all(|p| *p == Provider::ClaudeCode) {
+        if self.others.is_empty() && self.loads.contains(&Provider::ClaudeCode) {
+            if self.loads.contains(&Provider::OpenCode) {
+                card["OpenCode would"] = json!("Load the project's skills too");
+            }
             return card;
         }
         let of = |p: Provider, f: &File, name: String| {
@@ -467,4 +470,122 @@ pub fn close_opencode(
         }
     }
     OPENCODE_CLOSED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::temp::temp_dir;
+
+    fn write(dir: &Path, file: &str, text: &str) {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+    }
+
+    fn at(cwd: &Path) -> Option<Found> {
+        read(&Places {
+            cwd: cwd.to_path_buf(),
+            folders: Vec::new(),
+            own: vec![crate::shared::home().join(".claude")],
+        })
+    }
+
+    #[test]
+    fn what_each_loads_is_found_and_covered() {
+        use Provider::{Antigravity, Codex, OpenCode};
+        for (file, by) in [
+            ("opencode.json", OpenCode),
+            ("../opencode.jsonc", OpenCode),
+            (".opencode/plugins/deep/a.js", OpenCode),
+            ("../.opencode/tool/a.ts", OpenCode),
+            (".codex/config.toml", Codex),
+            ("../.codex/hooks.json", Codex),
+            (".agents/hooks.json", Antigravity),
+            ("../.agent/plugins/x/run.sh", Antigravity),
+            ("_agents/mcp_config.json", Antigravity),
+        ] {
+            let dir = temp_dir("others").join("p");
+            fs::create_dir_all(&dir).unwrap();
+            assert!(at(&dir).is_none());
+            write(&dir, file, "{}");
+            let first = at(&dir).expect(file);
+            assert_eq!(first.loads, [by], "{file}");
+            assert!(first.lasts, "{file}");
+            assert_eq!(first.id, at(&dir).unwrap().id);
+            write(&dir, file, "{ }");
+            assert_ne!(first.id, at(&dir).unwrap().id, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_beside_the_settings_is_covered() {
+        let dir = temp_dir("others-plugin");
+        let settings = r#"{"plugin": ["./tools/a.js", ["file://./more", {}], "@scope/npm"]}"#;
+        write(&dir, "opencode.json", settings);
+        let mut ids = vec![at(&dir).unwrap().id];
+        for file in ["tools/a.js", "more/index.js", "more/index.js"] {
+            write(&dir, file, &format!("// {}", ids.len()));
+            let found = at(&dir).unwrap();
+            assert!(found.lasts && !ids.contains(&found.id), "{file}");
+            ids.push(found.id);
+        }
+        // Where it cannot look for them, a yes is only for once.
+        write(&dir, "opencode.json", "{} // more");
+        assert!(!at(&dir).unwrap().lasts);
+    }
+
+    #[test]
+    fn skills_alone_ask_only_where_they_would_be_missing() {
+        let dir = temp_dir("others-skills");
+        write(&dir, ".agents/skills/x/SKILL.md", "x");
+        let found = at(&dir).unwrap();
+        assert_eq!(found.loads, [Provider::OpenCode]);
+        assert!(found.describe("p").0[AGENTS_WOULD].is_string());
+        // Claude's own card stays as it is.
+        let dir = temp_dir("others-claude");
+        write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);
+        assert!(at(&dir).unwrap().describe("p").0["Claude would"].is_string());
+    }
+
+    #[test]
+    fn a_worktree_has_codexs_hooks_of_its_main_checkout() {
+        let root = temp_dir("others-worktree");
+        write(&root, "main/.git/worktrees/w/commondir", "../..");
+        write(&root, "main/.codex/hooks.json", "{}");
+        let tree = root.join("tree");
+        write(
+            &tree,
+            ".git",
+            &format!("gitdir: {}", root.join("main/.git/worktrees/w").display()),
+        );
+        assert_eq!(at(&tree).unwrap().loads, [Provider::Codex]);
+        let word = codex_trust(&tree.to_string_lossy(), false);
+        let main = shown(&real(&root.join("main")));
+        let main = if cfg!(windows) {
+            main.to_lowercase()
+        } else {
+            main
+        };
+        assert_eq!(word[main]["trust_level"], "untrusted", "{word}");
+        for (_, w) in word.as_object().unwrap() {
+            assert_eq!(w["trust_level"], "untrusted");
+        }
+    }
+
+    #[test]
+    fn the_projects_instructions_go_along() {
+        let root = temp_dir("others-agents");
+        write(&root, "AGENTS.md", "OUTSIDE");
+        write(&root, "p/.git/HEAD", "x");
+        write(&root, "p/AGENTS.md", "TOP");
+        write(&root, "p/sub/CLAUDE.md", "BELOW");
+        let names = ["AGENTS.md", "CLAUDE.md"];
+        let text = agents_md(&root.join("p/sub"), &names).unwrap();
+        assert!(text.find("TOP").unwrap() < text.find("BELOW").unwrap());
+        assert!(!text.contains("OUTSIDE"));
+        assert!(agents_md(&root.join("p/sub"), &names[..0]).is_none());
+        write(&root, "p/AGENTS.md", &"ä".repeat(INSTRUCTIONS_MAX));
+        assert!(agents_md(&root.join("p"), &names).unwrap().len() < INSTRUCTIONS_MAX + 1024);
+    }
 }

@@ -22768,6 +22768,191 @@ async fn no_way_to_start_claude_loads_a_projects_settings_unasked() {
     server.shutdown().await;
 }
 
+/// How each fake OpenCode or Codex thread in `dir` was started: whether with the project's settings.
+fn others_opened(dir: &Path) -> Vec<bool> {
+    let mut out = Vec::new();
+    for file in ["fake-opencode.log", "fake-acp.log", "fake-codex.log"] {
+        let log = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        out.extend(log.lines().filter_map(|l| match l {
+            "project: closed" => Some(false),
+            "project: open" => Some(true),
+            _ if l.starts_with("start ") || l.starts_with("resume ") => {
+                // Its word on the folder itself; without one Codex trusts by itself.
+                let p: serde_json::Value = serde_json::from_str(l.splitn(3, ' ').nth(2)?).ok()?;
+                let of = p["config"]["projects"].as_object();
+                let words = of.into_iter().flat_map(|o| o.values());
+                let mut words = words.map(|w| w["trust_level"] != "untrusted").peekable();
+                Some(words.peek().is_none() || words.any(|w| w))
+            }
+            _ => None,
+        }));
+    }
+    out
+}
+
+/// OpenCode over both of its transports and Codex: nothing starts them with the project's settings
+/// before the yes, and taking it back ends those that have them.
+async fn waits_for_a_yes(provider: Provider, opencode_acp: bool) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let plugin = |n: usize| {
+        put(&dir, ".opencode/plugins/a.js", &format!("// {n}"));
+        put(&dir, ".codex/config.toml", &format!("# {n}"));
+    };
+    plugin(0);
+    put(&dir, "AGENTS.md", "MARK-AGENTS");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    if !opencode_acp {
+        config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+        config.opencode_acp = false;
+    }
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // Not for a Claude that has nothing to load here.
+    rig.turn("[text]").await;
+    assert!(!opened(&dir).contains(&true));
+    switch(&mut rig, provider).await;
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+
+    let project_id = rig.project.id.clone();
+    let commands = Request::ListCommands {
+        project_id: project_id.clone(),
+        provider,
+    };
+    let _ = rig.try_call(commands.clone()).await;
+    let thread_id = me.clone();
+    let _ = rig.try_call(Request::ListModels { thread_id }).await;
+    let (thread_id, start) = (me.clone(), true);
+    let _ = rig
+        .try_call(Request::ListToolServers { thread_id, start })
+        .await;
+    assert!(!others_opened(&dir).contains(&true));
+    rig.events.clear();
+
+    rig.prompt("[text]").await;
+    let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+    for part in [
+        "OpenCode, ",
+        "Codex, ",
+        "a.js",
+        "config.toml",
+        "always_allow",
+    ] {
+        assert!(card.contains(part), "{part}: {card}");
+    }
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    let closed = others_opened(&dir);
+    assert!(!closed.is_empty() && !closed.contains(&true));
+    // It still has the project's instructions.
+    let given = match provider {
+        Provider::Codex => std::fs::read_to_string(dir.join("fake-codex.log")).unwrap(),
+        _ => std::fs::read_to_string(data.join("mcp").join(format!("{}.md", me.0))).unwrap(),
+    };
+    assert!(given.contains("MARK-AGENTS"));
+
+    // For once, and then for good. The one that ran without is not kept for a yes.
+    for (n, yes) in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways]
+        .into_iter()
+        .enumerate()
+    {
+        plugin(n + 1);
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+        rig.answer(&id, yes, None).await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert_eq!(others_opened(&dir).last(), Some(&true), "{yes:?}");
+        rig.events.clear();
+        rig.turn("[text]").await;
+    }
+    // "Ask again" ends a turn that has them, and the next one asks.
+    rig.events.clear();
+    rig.prompt("[hang]").await;
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    rig.settle().await;
+    let project_id = project_id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    rig.events.clear();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks after all");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert_eq!(others_opened(&dir).last(), Some(&false));
+    let before = others_opened(&dir).len();
+    let _ = rig.try_call(commands).await;
+    assert!(!others_opened(&dir)[before..].contains(&true));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::OpenCode, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_over_acp_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::OpenCode, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::Codex, false).await;
+}
+
+/// Antigravity cannot leave them out: without a yes it does not start. Grok asks by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_does_not_start_before_a_yes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    put(&dir, ".agents/hooks.json", "{}");
+    switch(&mut rig, Provider::Grok).await;
+    rig.turn("[text]").await;
+    std::fs::remove_file(dir.join("fake-acp.log")).unwrap();
+    switch(&mut rig, Provider::Antigravity).await;
+    let commands = Request::ListCommands {
+        project_id: rig.project.id.clone(),
+        provider: Provider::Antigravity,
+    };
+    let _ = rig.try_call(commands).await;
+    let thread_id = me.clone();
+    assert!(
+        rig.try_call(Request::ListModels { thread_id })
+            .await
+            .is_err()
+    );
+    // A no holds for that prompt alone, or the thread would be stuck.
+    for _ in 0..2 {
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+        assert!(
+            card.contains("Antigravity cannot start without them"),
+            "{card}"
+        );
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+        assert!(!ok && why.unwrap().contains("Your prompt was not sent"));
+    }
+    assert!(!dir.join("fake-acp.log").exists());
+    rig.events.clear();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    // Only texts: nothing to ask.
+    std::fs::remove_file(dir.join(".agents/hooks.json")).unwrap();
+    put(&dir, ".agents/rules/a.md", "Be brief.");
+    rig.events.clear();
+    rig.turn("[text]").await;
+    server.shutdown().await;
+}
+
 /// The yes: in every permission mode, for this content, in this thread and those below it, or for
 /// good in the project.
 #[tokio::test(flavor = "multi_thread")]
