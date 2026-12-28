@@ -120,7 +120,14 @@ impl BunshnApp {
             poll: None,
         });
         window.open_dialog(cx, move |d, _, _| {
-            d.title(title.clone()).w(px(440.)).child(view.clone())
+            let enter = view.clone();
+            d.title(title.clone())
+                .w(px(440.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| v.submit(window, cx));
+                    false
+                })
+                .child(view.clone())
         });
     }
 
@@ -253,6 +260,16 @@ impl SignInView {
                 }
             }
         }));
+    }
+
+    /// Enter: the main button of the step.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            _ if self.busy => {}
+            Mode::Intro => self.start_code(window, cx),
+            Mode::Token => self.submit_token(window, cx),
+            Mode::Code(_) => {}
+        }
     }
 
     fn submit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {

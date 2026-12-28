@@ -4,8 +4,8 @@
 use bunshn_client::skills as page;
 use bunshn_protocol::{ProjectId, Provider, Request, Response, SkillInfo, SkillList, SkillState};
 use gpui_kit::component::{
-    Sizable as _, Size,
-    button::Button,
+    Disableable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
@@ -30,6 +30,8 @@ pub struct SkillsPage {
     project: Option<ProjectId>,
     /// Asked since the page was opened.
     pub asked: bool,
+    /// The next ask is for new lists.
+    again: bool,
     /// Counts the asks: an answer to an earlier one is dropped.
     ask: u64,
     list: Option<SkillList>,
@@ -52,6 +54,7 @@ impl SkillsPage {
             env: crate::env::LOCAL.to_owned(),
             project: None,
             asked: false,
+            again: false,
             ask: 0,
             list: None,
             error: None,
@@ -85,10 +88,8 @@ impl BunshnApp {
         let Some(project_id) = page.project.clone() else {
             return;
         };
-        let req = Request::ListSkills {
-            project_id,
-            again: false,
-        };
+        let again = std::mem::take(&mut page.again);
+        let req = Request::ListSkills { project_id, again };
         self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
             let page = &mut app.prefs.skills;
             if page.ask != ask {
@@ -115,6 +116,13 @@ impl BunshnApp {
         });
     }
 
+    /// Ask for new lists, not those the server kept.
+    fn skills_refresh(&mut self, cx: &mut Context<Self>) {
+        let page = &mut self.prefs.skills;
+        (page.again, page.asked, page.error) = (true, false, None);
+        cx.notify();
+    }
+
     pub(crate) fn page_skills(
         &mut self,
         pal: &Palette,
@@ -135,7 +143,9 @@ impl BunshnApp {
         }
         let live = self.env(&self.prefs.skills.env);
         let live = live.is_some_and(|e| e.connected());
-        if !self.prefs.skills.asked && live {
+        // An older server ends the connection on a request it does not know.
+        let offers = self.skill_servers.contains(&self.prefs.skills.env);
+        if !self.prefs.skills.asked && live && offers {
             self.skills_ask(window, cx);
         }
         let tools = self.skills_tools(pal, cx);
@@ -148,6 +158,10 @@ impl BunshnApp {
                 .child(text)
         };
         let body = div().child(tools);
+        if live && !offers {
+            let why = "Update the server to see its skills".into();
+            return body.child(note(why)).into_any_element();
+        }
         if let Some(e) = &page.error {
             return body.child(note(e.clone())).into_any_element();
         }
@@ -168,12 +182,13 @@ impl BunshnApp {
         let groups = page::groups(list, &find);
         let answered = page::answered(list);
         let waiting = page::waiting(list);
+        let held = page::held(list);
         let none = groups.is_empty() && waiting.is_empty();
         let groups = groups.into_iter().map(|(part, skills)| {
             let most = page.more.iter().find(|m| m.0 == part).map_or(ROWS, |m| m.1);
             let rest = skills.len().saturating_sub(most);
             let rows = skills.into_iter().take(most).enumerate();
-            let rows = rows.map(|(ix, s)| skill_row(pal, part, ix, s, &answered));
+            let rows = rows.map(|(ix, s)| skill_row(pal, part, ix, s, &answered, &held));
             div()
                 .child(heading(&part.title(&project), pal))
                 .child(card(pal, rows.collect()))
@@ -209,20 +224,18 @@ impl BunshnApp {
                         .child(format!("Asking {}", names.join(", "))),
                 )
         });
-        let typed = page::query(&find);
-        let nothing = none.then(|| {
-            note(match typed.is_empty() {
-                true => "No skills".into(),
-                false => {
-                    let who: Vec<_> = answered.iter().map(|p| label(*p)).collect();
-                    let who = who.join(", ");
-                    format!("No skill \"{typed}\". Looked in {who} for {project}.")
-                }
-            })
+        let nothing = none.then(|| note(page::nothing(list, &find, &project)));
+        let trust = (!held.is_empty()).then(|| {
+            let names: Vec<_> = held.iter().map(|p| label(*p)).collect();
+            note(format!(
+                "Project skills need your trust in {}",
+                names.join(", ")
+            ))
         });
         // Who is not installed matters only to a "no".
         let silent = page::silent(list, none);
-        body.children(groups)
+        body.children(trust)
+            .children(groups)
             .children(nothing)
             .children(silent.into_iter().map(note))
             .children(asking)
@@ -273,6 +286,14 @@ impl BunshnApp {
         let search = icon("search")
             .with_size(Size::Size(px(theme::glyph::MD)))
             .text_color(pal.muted_fg);
+        let asks = self.env(&page.env).is_some_and(|e| e.connected())
+            && self.skill_servers.contains(&page.env);
+        let refresh = Button::new("skills-refresh")
+            .ghost()
+            .icon(icon("refresh-cw"))
+            .tooltip("Refresh")
+            .disabled(!asks || page.project.is_none())
+            .on_click(cx.listener(|app, _, _, cx| app.skills_refresh(cx)));
         div()
             .children(machine.map(|m| div().flex().mt(px(12.)).child(m)))
             .child(
@@ -287,7 +308,8 @@ impl BunshnApp {
                             .flex_1()
                             .min_w(px(140.))
                             .child(Input::new(&page.find).prefix(search)),
-                    ),
+                    )
+                    .child(refresh),
             )
     }
 }
@@ -299,6 +321,7 @@ fn skill_row(
     ix: usize,
     s: &SkillInfo,
     answered: &[Provider],
+    held: &[Provider],
 ) -> AnyElement {
     let icons = answered.iter().map(|p| {
         let state = s.uses.iter().find(|u| u.provider == *p).map(|u| u.state);
@@ -306,6 +329,9 @@ fn skill_row(
             Some(SkillState::On) => (pal.foreground, "can use it"),
             Some(SkillState::Off) => (pal.muted_fg.opacity(0.35), "has it switched off"),
             Some(SkillState::Waits) => (pal.warning_fg, "waits for your yes"),
+            None if part == page::Part::Project && held.contains(p) => {
+                (pal.warning_fg, "needs your trust in the project first")
+            }
             None => (pal.muted_fg.opacity(0.35), "does not have it"),
         };
         div()
@@ -374,6 +400,12 @@ mod tests {
             app.open_settings(Page::Skills, cx);
         });
         main.run_until_parked();
+        // An older server ends the connection on a request it does not know.
+        assert!(asked.try_recv().is_err());
+        app.update(main, |app, cx| {
+            app.skill_servers.insert(app.envs[0].cfg.id.clone());
+            cx.notify();
+        });
         let window =
             main.update(|_, cx| crate::windows::find(crate::settings_window::SETTINGS, cx));
         let cx = &mut VisualTestContext::from_window(window.unwrap(), main);
@@ -393,21 +425,25 @@ mod tests {
                     provider: Provider::ClaudeCode,
                     failed: None,
                     waiting: false,
+                    closed: false,
                 },
                 SkillsAsked {
                     provider: Provider::Grok,
                     failed: None,
                     waiting,
+                    closed: false,
                 },
             ],
         };
         // How often it asked, with these answers in turn.
+        let agains = std::cell::RefCell::new(Vec::new());
         let answer = |waits: &[bool], cx: &mut VisualTestContext| {
             let mut asks = 0;
             cx.run_until_parked();
             while let Ok(cmd) = asked.try_recv() {
                 let got = match cmd.req {
-                    Request::ListSkills { .. } => {
+                    Request::ListSkills { again, .. } => {
+                        agains.borrow_mut().push(again);
                         asks += 1;
                         Response::Skills(list(waits.get(asks - 1) == Some(&true)))
                     }
@@ -423,6 +459,11 @@ mod tests {
             let list = app.prefs.skills.list.as_ref().unwrap();
             assert!(page::waiting(list).is_empty());
         });
+        // Refresh asks for new lists once; the asks for the rest do not.
+        agains.borrow_mut().clear();
+        app.update(cx, |app, cx| app.skills_refresh(cx));
+        assert_eq!(answer(&[true], cx), 2);
+        assert_eq!(*agains.borrow(), [true, false]);
         // Left while one is still waiting: the answer asks for no more.
         app.update(cx, |app, cx| app.show_page(Page::Skills, cx));
         cx.run_until_parked();

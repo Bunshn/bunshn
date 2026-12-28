@@ -4,8 +4,34 @@
 //! processes when it is closed, so dropping a `Tree` (or the server dying) ends them too.
 //! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
 //! command that a harness gives a group of its own is not in it.
+//!
+//! An agent's tree (the `_agent` functions) runs at the priority set (`set_priority`), so agents
+//! do not starve the rest of the machine. Every other tree keeps the server's own priority.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use bunshn_protocol::AgentPriority;
 
 use crate::store::now_ms;
+
+/// The CPU priority of the processes of agent trees made from now on (`set_priority`).
+static PRIORITY: AtomicU8 = AtomicU8::new(AgentPriority::BelowNormal as u8);
+
+pub fn set_priority(priority: AgentPriority) {
+    PRIORITY.store(priority as u8, Ordering::Relaxed);
+}
+
+fn priority() -> AgentPriority {
+    match PRIORITY.load(Ordering::Relaxed) {
+        0 => AgentPriority::Normal,
+        2 => AgentPriority::Low,
+        _ => AgentPriority::BelowNormal,
+    }
+}
+
+/// The most memory a tree's processes may commit together, in bytes. Windows only.
+#[cfg(windows)]
+const MEMORY_LIMIT: Option<usize> = None;
 
 pub struct Tree {
     #[cfg(windows)]
@@ -33,16 +59,45 @@ pub fn prepare(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
 }
 
+/// [`prepare`] for an agent, ready for [`contain_agent`].
+pub fn prepare_agent(cmd: &mut tokio::process::Command) {
+    prepare(cmd);
+    #[cfg(unix)]
+    {
+        let nice = match priority() {
+            AgentPriority::Normal => 0,
+            AgentPriority::BelowNormal => 10,
+            AgentPriority::Low => 19,
+        };
+        // SAFETY: `nice` may be called between fork and exec. A failure leaves the priority.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::nice(nice);
+                Ok(())
+            })
+        };
+    }
+}
+
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle(), false);
+    return new(child.raw_handle(), false, false);
     #[cfg(unix)]
     Tree {
         group: child.id(),
         keep: false,
         since: now_ms(),
     }
+}
+
+/// [`contain`] for an agent: it and what it starts run at the priority set.
+pub fn contain_agent(child: &tokio::process::Child) -> Tree {
+    #[cfg(windows)]
+    return new(child.raw_handle(), false, true);
+    // `prepare_agent` set it.
+    #[cfg(unix)]
+    contain(child)
 }
 
 /// Run `cmd` to its end. Nothing it started runs on, also when this is given up.
@@ -60,6 +115,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
     return new(
         Some(std::os::windows::io::AsRawHandle::as_raw_handle(child)),
         keep,
+        false,
     );
     #[cfg(unix)]
     Tree {
@@ -73,7 +129,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
 /// in any terminal.
 pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     #[cfg(windows)]
-    return new(child.as_raw_handle(), true);
+    return new(child.as_raw_handle(), true, false);
     #[cfg(unix)]
     Tree {
         // It leads a session of its own, and so a group.
@@ -83,13 +139,25 @@ pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     }
 }
 
+/// [`contain_pty`] for a command an agent asked to run: on Windows it runs at the priority set.
+pub fn contain_pty_agent(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
+    #[cfg(windows)]
+    return new(child.as_raw_handle(), true, true);
+    #[cfg(unix)]
+    contain_pty(child)
+}
+
 #[cfg(windows)]
-fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
+fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
         };
         let since = now_ms();
         // SAFETY: plain Win32 calls on handles we own; `info` outlives the call.
@@ -104,6 +172,19 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             if !keep {
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            let class = match agent.then(priority) {
+                None | Some(AgentPriority::Normal) => None,
+                Some(AgentPriority::BelowNormal) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+                Some(AgentPriority::Low) => Some(IDLE_PRIORITY_CLASS),
+            };
+            if let Some(class) = class {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                info.BasicLimitInformation.PriorityClass = class;
+            }
+            if let Some(bytes) = MEMORY_LIMIT {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = bytes;
             }
             SetInformationJobObject(
                 job,
@@ -470,6 +551,73 @@ mod tests {
         assert_eq!(tree.pids(), [shell]);
         tree.kill();
         assert!(soon(&|| super::started(below).is_none()).await);
+    }
+
+    /// The priority classes of a shell in the tree `contain` makes and of what it starts.
+    async fn classes(contain: fn(&tokio::process::Child) -> super::Tree) -> Vec<u32> {
+        use tokio::io::AsyncWriteExt as _;
+        // The line it waits for keeps the grandchild from starting before the tree is there.
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/c", "set /p go= & cmd /c pause >nul"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let tree = contain(&child);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").await.unwrap();
+        for _ in 0..50 {
+            if tree.pids().len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pids = tree.pids();
+        assert!(pids.len() > 1, "{pids:?}");
+        pids.into_iter().map(class).collect()
+    }
+
+    fn class(id: u32) -> u32 {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain Win32 calls on a handle we own.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            let class = GetPriorityClass(process);
+            CloseHandle(process);
+            class
+        }
+    }
+
+    /// An agent and what it starts run below normal, so they do not starve the machine. What
+    /// the server or the user starts keeps the server's own priority.
+    #[tokio::test]
+    async fn only_agents_run_below_normal() {
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        // Normal, unless the tests themselves run in an agent's tree.
+        let own = class(std::process::id());
+        for c in classes(super::contain_agent).await {
+            assert_eq!(c, BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        // A server's git call, and one that may leave something running.
+        for c in classes(super::contain).await {
+            assert_eq!(c, own);
+        }
+        let mut std = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tree = super::contain_std(&std, false);
+        assert_eq!(class(std.id()), own);
+        drop(tree);
+        std.wait().unwrap();
+        // A terminal.
+        let shell = portable_pty::CommandBuilder::new("cmd");
+        let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
+        let _tree = super::contain_pty(&*child);
+        assert_eq!(class(child.process_id().unwrap()), own);
     }
 
     /// A grandchild started through `cmd.exe` dies with the tree.

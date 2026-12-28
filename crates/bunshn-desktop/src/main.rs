@@ -405,6 +405,10 @@ struct BunshnApp {
     quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
     /// What the other computers' servers said about their updates.
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
+    /// The agent limits of each connected computer whose server has them.
+    agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
+    /// Computers whose server answers `ListSkills`.
+    pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
 
 fn choice(
@@ -710,6 +714,8 @@ impl BunshnApp {
             #[cfg(any(target_os = "macos", test))]
             quit_asked: Default::default(),
             server_updates: Default::default(),
+            agent_limits: Default::default(),
+            skill_servers: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -1022,14 +1028,6 @@ impl BunshnApp {
             },
             cx,
         );
-    }
-
-    /// In one-main-thread mode a new thread is a sub-thread of the project's main thread.
-    pub(crate) fn main_parent(&self, project: &ProjectId) -> Option<ChildOf> {
-        self.projects
-            .iter()
-            .find(|p| &p.id == project && p.single_thread)
-            .map(|p| ChildOf::Spawn(p.default_thread_id.clone()))
     }
 
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
@@ -1570,6 +1568,9 @@ impl BunshnApp {
         }
         match ev {
             NetEvent::Version(v) => {
+                // A server that has them says so again.
+                self.agent_limits.remove(&env_id);
+                self.skill_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                 }
@@ -1671,6 +1672,14 @@ impl BunshnApp {
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
+                self.agent_limits.insert(env_id, limits);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ListsSkills) => {
+                self.skill_servers.insert(env_id);
+                cx.notify();
+            }
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
                     self.updates.asked = Some(std::time::Instant::now());

@@ -98,10 +98,11 @@ async fn call(
 async fn recv_events(rx: &mut ClientRx, n: usize) -> Vec<(u64, Event)> {
     let mut out = Vec::new();
     while out.len() < n {
-        let ServerMsg::Event { seq, event } = rx.recv().await.unwrap() else {
-            panic!("not an event")
-        };
-        out.push((seq, event));
+        match rx.recv().await.unwrap() {
+            ServerMsg::Event { seq, event } => out.push((seq, event)),
+            ServerMsg::Ephemeral(_) => {}
+            other => panic!("not an event: {other:?}"),
+        }
     }
     out
 }
@@ -3383,6 +3384,22 @@ async fn stops_and_resumes(server: Server, mut rig: Rig, log: &str, resumed: &st
     server.end_unused_agents(Duration::ZERO).await;
     rig.turn("[text]").await;
     assert_eq!(runs(), (2, true), "{log:?}");
+    server.shutdown().await;
+}
+
+/// Between the news that something in the background ended and Claude's reply to it, the agent
+/// looks idle: a settled thread's, or one over the cap, must not be ended then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_has_yet_to_react_stays() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[told]").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.end_unused_agents(Duration::ZERO).await;
+    rig.turn("[text]").await;
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
+    assert_eq!(log.matches("args:").count(), 1, "{log}");
     server.shutdown().await;
 }
 
@@ -7392,9 +7409,24 @@ async fn a_client_lists_the_skills_of_a_project() {
     let own = dir.join(".claude/skills/deploy");
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("SKILL.md"), "x").unwrap();
-    trust_settings(&mut rig).await;
     let project_id = rig.project.id.clone();
-    let mut ask = async |again: bool| {
+    // A client asks only a server that says it can answer.
+    let (_tx, mut rx, _) = bunshn_client::connect(server.pairing(), None)
+        .await
+        .unwrap();
+    let announced = async {
+        loop {
+            let msg = rx.recv().await.unwrap();
+            if let ServerMsg::Ephemeral(EphemeralEvent::ListsSkills) = msg {
+                break;
+            }
+        }
+    };
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, announced)
+        .await
+        .expect("announced");
+    let ask = async |rig: &mut Rig, mut again: bool| {
         loop {
             let project_id = project_id.clone();
             let req = Request::ListSkills { project_id, again };
@@ -7404,9 +7436,18 @@ async fn a_client_lists_the_skills_of_a_project() {
             if list.asked.iter().all(|a| !a.waiting) {
                 return list;
             }
+            again = false;
         }
     };
-    let list = ask(false).await;
+    let claude = |l: &bunshn_protocol::SkillList| {
+        let its = l.asked.iter().find(|a| a.provider == Provider::ClaudeCode);
+        its.unwrap().closed
+    };
+    // Before the user's yes the page must not pass for a "no".
+    assert!(claude(&ask(&mut rig, false).await));
+    trust_settings(&mut rig).await;
+    let list = ask(&mut rig, false).await;
+    assert!(!claude(&list));
     let deploy = list.skills.iter().find(|s| s.name == "deploy").unwrap();
     assert_eq!(deploy.from, SkillFrom::Project);
     let on = SkillUse {
@@ -7424,8 +7465,10 @@ async fn a_client_lists_the_skills_of_a_project() {
         let deploy = l.skills.iter().find(|s| s.name == "deploy");
         deploy.and_then(|s| s.path.clone())
     };
-    assert!(path(&ask(false).await).is_some());
-    assert_eq!(path(&ask(true).await), None);
+    assert!(path(&ask(&mut rig, false).await).is_some());
+    let before = opened(&dir).len();
+    assert_eq!(path(&ask(&mut rig, true).await), None);
+    assert_eq!(opened(&dir).len(), before + 1);
     server.shutdown().await;
 }
 

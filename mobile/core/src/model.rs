@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use bunshn_client::aloud::{CODE, DIAGRAM, plain};
+use bunshn_client::aloud::{CODE, DIAGRAM, plain, sentences};
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_client::workers::Load;
 use bunshn_protocol::{
-    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, Goal, HalfAnswer, LimitStop,
-    MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread,
-    ThreadId, ThreadStatus, Unsent, VoiceState,
+    ApprovalId, Automation, ChildOf, EphemeralEvent, Event, Goal, HalfAnswer, LimitStop, MessageTo,
+    Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
+    VoiceState,
 };
 
 use crate::Link;
@@ -621,7 +621,7 @@ pub fn relative(path: &str, root: &str) -> String {
 }
 
 /// What to read aloud for the last turn: the paragraphs of its answer (what follows the last
-/// tool call) as plain text, one entry per
+/// tool call) as plain text, one sentence per
 /// request to the server. Code blocks and diagrams are named, not read.
 pub fn speakable(rows: &[Row]) -> Vec<String> {
     let turn = rows
@@ -642,8 +642,9 @@ pub fn speakable(rows: &[Row]) -> Vec<String> {
             _ => continue,
         };
         // Two skipped blocks in a row say so once.
-        if !text.trim().is_empty() && out.last() != Some(&text) {
-            out.push(text.chars().take(MAX_SPEAK_CHARS).collect());
+        let named = text == CODE || text == DIAGRAM;
+        if !named || out.last() != Some(&text) {
+            out.extend(sentences(&text, out.is_empty()));
         }
     }
     out

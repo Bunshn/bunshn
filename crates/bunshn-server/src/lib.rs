@@ -1447,6 +1447,12 @@ impl Core {
                 self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
                     .await
             }
+            req @ Request::SetAgentLimits { .. } => {
+                let mut store = lock(&self.store);
+                let res = store.handle(req);
+                job::set_priority(store.agent_limits().priority);
+                res
+            }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
             Request::MergeIntoParent { thread_id } => self
                 .merge_into_parent(thread_id, None)
@@ -1591,7 +1597,7 @@ impl Core {
         let ask = async |p: Provider| {
             let bin = match self.bin(p) {
                 Ok(bin) => bin,
-                Err(e) => return (p, Err(e.message), false),
+                Err(e) => return (p, Err(e.message), false, false),
             };
             let gate = self.commands.gate(p, dir);
             let due = self.commands.cached(p, dir).is_none_or(|(_, stale)| stale);
@@ -1610,8 +1616,8 @@ impl Core {
             // Held while someone asks the harness.
             let answered = tokio::time::timeout_at(until, gate.lock()).await.is_ok();
             match self.commands.cached(p, dir) {
-                Some((l, _)) => (p, l.failed.map_or(Ok(l.skills), Err), !answered),
-                None => (p, Ok(Vec::new()), true),
+                Some((l, _)) => (p, l.failed.map_or(Ok(l.skills), Err), !answered, l.closed),
+                None => (p, Ok(Vec::new()), true, false),
             }
         };
         let all: [_; 5] = tokio::join!(
@@ -1623,7 +1629,9 @@ impl Core {
         )
         .into();
         let waiting: Vec<_> = all.iter().filter(|a| a.2).map(|a| a.0).collect();
-        skills::list(&all.map(|(p, answer, _)| (p, answer)), &waiting)
+        let closed: Vec<_> = all.iter().filter(|a| a.3).map(|a| a.0).collect();
+        let answers = all.map(|(p, answer, ..)| (p, answer));
+        skills::list(&answers, &waiting, &closed)
     }
 
     /// The harness's completions (and Claude's models and agents) in `dir`, from cache at once;
@@ -1941,13 +1949,22 @@ impl Core {
     }
 
     /// See `ProviderAdapter::end_unused`.
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: provider::Before<'_>) {
         self.claude.end_unused(before).await;
         self.opencode.end_unused(before).await;
         self.codex.end_unused(before).await;
         self.grok.end_unused(before).await;
         self.antigravity.end_unused(before).await;
-        self.shared.end_unused(before);
+    }
+
+    /// See `ProviderAdapter::idle`.
+    async fn idle_agents(&self) -> Vec<(bunshn_protocol::ThreadId, i64)> {
+        let mut idle = self.claude.idle().await;
+        idle.extend(self.opencode.idle().await);
+        idle.extend(self.codex.idle().await);
+        idle.extend(self.grok.idle().await);
+        idle.extend(self.antigravity.idle().await);
+        idle
     }
 }
 
@@ -2024,6 +2041,7 @@ impl Server {
         let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
         let store = Arc::new(Mutex::new(Store::open(&db)?));
         lock(&store).stop_grace = config.timeouts.stop_grace;
+        job::set_priority(lock(&store).agent_limits().priority);
         // Before anything is accepted, so no thread or upload appears meanwhile. A database made
         // just now knows no thread, also when the one before it was lost: nothing goes then.
         if had_db {
@@ -2201,11 +2219,12 @@ impl Server {
         self.endpoint.local_addr().expect("bound endpoint")
     }
 
-    /// Stop the agents nobody has used for `time`. The server does this by itself after half an
-    /// hour; tests do not wait that long.
+    /// Stop the agents and shared tools nobody has used for `time`. The server does this by
+    /// itself (`automation::IdleLimits`); tests do not wait that long.
     pub async fn end_unused_agents(&self, time: Duration) {
         let before = store::now_ms() - time.as_millis() as i64;
-        self.core.end_unused(before).await;
+        self.core.end_unused(&|_| before).await;
+        self.core.shared.end_unused(before);
     }
 
     /// Whether an agent waits for `thread` in `wait_thread`; for tests, which act once it does.
@@ -2443,6 +2462,11 @@ async fn serve_connection(
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
+    let limits = lock(&core.store).agent_limits();
+    let limits = ServerMsg::Ephemeral(EphemeralEvent::AgentLimits(limits));
+    write_frame(&mut send, &limits).await?;
+    let skills = ServerMsg::Ephemeral(EphemeralEvent::ListsSkills);
+    write_frame(&mut send, &skills).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2641,7 +2665,9 @@ impl Follows {
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::PlanLimitsChanged(_)
-            | EphemeralEvent::VoiceProgress(_) => true,
+            | EphemeralEvent::VoiceProgress(_)
+            | EphemeralEvent::AgentLimits(_)
+            | EphemeralEvent::ListsSkills => true,
         }
     }
 }

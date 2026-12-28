@@ -120,7 +120,11 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        // Language servers are not agents.
+        match lsp {
+            true => crate::job::prepare(&mut cmd),
+            false => crate::job::prepare_agent(&mut cmd),
+        }
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -172,7 +176,10 @@ impl AcpProcess {
             pending,
             next_id: 1.into(),
             closed,
-            tree: crate::job::contain(&child),
+            tree: match lsp {
+                true => crate::job::contain(&child),
+                false => crate::job::contain_agent(&child),
+            },
             child: Mutex::new(child),
             stderr_tail,
         }))

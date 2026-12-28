@@ -602,7 +602,11 @@ impl Runs {
         let (e, store) = (entry.clone(), self.store.clone());
         let started = terminal::start(cmd, COLS, ROWS, move |data| e.printed(&store, data))?;
         let (pty, mut child, written) = started;
-        l.tree = Some(job::contain_pty(&*child));
+        // A command without a name is the agent's; an action is the user's.
+        l.tree = Some(match l.run.action {
+            Some(_) => job::contain_pty(&*child),
+            None => job::contain_pty_agent(&*child),
+        });
         l.screen = Screen::new(Answers(pty.typed.clone()));
         l.pty = Some(pty);
         l.run.started_at = now_ms();

@@ -540,6 +540,7 @@ impl BunshnApp {
         let line = || {
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(12.))
                 .px(px(12.))

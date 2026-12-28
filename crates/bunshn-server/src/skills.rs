@@ -410,8 +410,13 @@ pub fn find(answers: &[(Provider, Answer)], me: Provider, query: &str) -> String
 const LIST_MAX: usize = 3000;
 const PATH_MAX: usize = 1000;
 
-/// The same list for a person (Settings > Skills). `waiting`: who has not answered yet.
-pub fn list(answers: &[(Provider, Answer)], waiting: &[Provider]) -> SkillList {
+/// The same list for a person (Settings > Skills). `waiting`: who has not answered yet. `closed`:
+/// who was asked without the project's own files.
+pub fn list(
+    answers: &[(Provider, Answer)],
+    waiting: &[Provider],
+    closed: &[Provider],
+) -> SkillList {
     let mut skills: Vec<SkillInfo> = join(answers)
         .into_iter()
         .map(|e| {
@@ -433,7 +438,11 @@ pub fn list(answers: &[(Provider, Answer)], waiting: &[Provider]) -> SkillList {
                     Some(Origin::BuiltIn) => SkillFrom::BuiltIn,
                     None => SkillFrom::Unknown,
                 },
-                path: e.skill.path.filter(|p| p.len() <= PATH_MAX),
+                // Left out rather than changed: it would name another file.
+                path: e.skill.path.filter(|p| {
+                    let seen = |c: char| !c.is_control() && !crate::notes::unseen(c);
+                    p.len() <= PATH_MAX && p.chars().all(seen)
+                }),
                 uses,
             }
         })
@@ -447,6 +456,7 @@ pub fn list(answers: &[(Provider, Answer)], waiting: &[Provider]) -> SkillList {
             provider: *provider,
             failed: why.map(|w| clean(w, NAME_MAX * 2)),
             waiting,
+            closed: closed.contains(provider),
         }
     });
     SkillList {
@@ -544,7 +554,7 @@ mod tests {
 
     #[test]
     fn the_page_gets_the_same_list() {
-        let got = list(&saved(), &[Grok]);
+        let got = list(&saved(), &[Grok], &[ClaudeCode]);
         let of = |name: &'static str| got.skills.iter().filter(move |s| s.name == name);
         let shared = of("blender-export").next().unwrap();
         assert_eq!(shared.from, SkillFrom::You);
@@ -559,7 +569,21 @@ mod tests {
         assert!(names.is_sorted(), "{names:?}");
         let who = |p| got.asked.iter().find(|a| a.provider == p).unwrap();
         assert!(who(Grok).waiting && who(Grok).failed.is_none());
+        assert!(who(ClaudeCode).closed && !who(Codex).closed);
         assert_eq!(who(Antigravity).failed.as_deref(), Some("not installed"));
+    }
+
+    #[test]
+    fn a_path_that_would_not_show_as_it_is_is_left_out() {
+        let skills = json!({"skills": [
+            {"name": "a", "source": {"path": "/s/\u{202e}dm.LLIKS/SKILL.md"}},
+            {"name": "b", "source": {"path": "/s/b\nc/SKILL.md"}},
+            {"name": "c", "source": {"path": "/my skills/c/SKILL.md"}},
+        ]});
+        let skills = grok(&skills, DIR, Path::new(HOME)).ok_or_else(String::new);
+        let got = list(&[(Grok, skills)], &[], &[]);
+        let paths: Vec<_> = got.skills.iter().map(|s| s.path.as_deref()).collect();
+        assert_eq!(paths, [None, None, Some("/my skills/c/SKILL.md")]);
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -605,6 +605,8 @@ pub struct SkillsAsked {
     pub failed: Option<String>,
     /// It has not answered yet.
     pub waiting: bool,
+    /// It was asked without the project's own files, which wait for the user's trust.
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2586,11 +2588,23 @@ pub enum Request {
         to: MoveTo,
         stash: bool,
     },
-    /// The skills of every harness for a project's folder (appended, v41). Responds `Skills` within
+    /// How long idle agents stay and the CPU priority agents run at. Responds `AgentLimits`.
+    /// Send only to a server that announced them (`EphemeralEvent::AgentLimits`).
+    GetAgentLimits,
+    /// Change them; `None` leaves a value as it is. Responds `AgentLimits`.
+    SetAgentLimits {
+        sub_thread_minutes: Option<u32>,
+        other_minutes: Option<u32>,
+        warm: Option<u32>,
+        priority: Option<AgentPriority>,
+    },
+    /// The skills of every harness for a project's folder (appended, v40). Responds `Skills` within
     /// a second or so; while a harness in `SkillList::asked` is `waiting`, ask again for the rest.
+    /// Send only to a server that announced it (`EphemeralEvent::ListsSkills`).
     ListSkills {
         project_id: ProjectId,
-        /// Do not use the kept lists.
+        /// Do not use the kept lists: for the first ask only. With it on the asks for the rest,
+        /// every one starts the harnesses again.
         again: bool,
     },
 }
@@ -3226,6 +3240,8 @@ impl Request {
             | Request::PairToken
             | Request::GetGitSettings
             | Request::SetGitSettings { .. }
+            | Request::GetAgentLimits
+            | Request::SetAgentLimits { .. }
             | Request::ListForges
             | Request::ForgeSignIn { .. }
             | Request::ForgeSignInPoll { .. }
@@ -3402,7 +3418,7 @@ pub enum Response {
     Conflicted(ConflictFile),
     /// Appended, v40.
     MovePreview(MovePreview),
-    /// Appended, v41.
+    AgentLimits(AgentLimits),
     Skills(SkillList),
 }
 
@@ -3576,6 +3592,26 @@ pub enum MergeOutcome {
     NothingToMerge,
     /// Nothing was merged: these files conflict.
     Conflicts(Vec<String>),
+}
+
+/// Server-wide limits on agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLimits {
+    /// Minutes an idle agent of a sub-thread stays.
+    pub sub_thread_minutes: u32,
+    /// Minutes any other idle agent stays.
+    pub other_minutes: u32,
+    /// Idle agents kept at most.
+    pub warm: u32,
+    /// The CPU priority of agents started from now on.
+    pub priority: AgentPriority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentPriority {
+    Normal,
+    BelowNormal,
+    Low,
 }
 
 /// Server-wide git settings, with the git identity the server found.
@@ -3882,6 +3918,11 @@ pub enum EphemeralEvent {
     },
     /// How the download of a voice goes on, or that it or a removal ended (appended, v33).
     VoiceProgress(VoiceState),
+    /// Sent once on each connection, so a client knows this server has these settings and may
+    /// ask for and change them. Older clients skip it.
+    AgentLimits(AgentLimits),
+    /// Sent once on each connection: this server answers `Request::ListSkills`.
+    ListsSkills,
 }
 
 /// The files that `Request::Speak` needs for one voice.

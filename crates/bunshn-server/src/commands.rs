@@ -34,6 +34,8 @@ pub struct Listing {
     pub models: Vec<ModelInfo>,
     pub agents: Vec<AgentInfo>,
     pub skills: Vec<Skill>,
+    /// Asked without the project's own skills, which wait for the user's trust.
+    pub closed: bool,
     /// Why there are no `skills`, if it did not give them.
     pub failed: Option<String>,
 }
@@ -119,6 +121,7 @@ impl Commands {
         let (at, list) = entry.or_insert_with(|| (Instant::now(), Listing::default()));
         *at = Instant::now();
         list.skills.clear();
+        list.closed = false;
         list.failed = Some(why);
     }
 
@@ -222,6 +225,10 @@ pub async fn probe(
             let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
             let home = set.map_or_else(|| crate::shared::home().join(".claude"), Into::into);
             claude_paths(&mut list.skills, Path::new(dir), &home);
+            let own = Path::new(dir).join(".claude");
+            let brings = ["skills", "commands"].iter().any(|d| own.join(d).is_dir());
+            // In the user's home they are the user's own.
+            list.closed = !open && own != home && brings;
             Ok(list)
         }
         Provider::OpenCode => opencode(bin, dir).await,
@@ -464,7 +471,7 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args(["inspect", "--json"]);
     let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
-    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let v = grok_json(&out.stdout)?;
     let commands = v["skills"]
         .as_array()
         .into_iter()
@@ -480,6 +487,12 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
         .collect();
     let skills = skills::grok(&v, dir, &crate::shared::home());
     Ok(Listing::new(commands, skills))
+}
+
+/// What `grok inspect --json` printed.
+fn grok_json(out: &[u8]) -> anyhow::Result<Value> {
+    let read = serde_json::from_slice(out);
+    read.map_err(|_| anyhow::anyhow!("it gave no answer that Bunshn can read"))
 }
 
 /// Antigravity: a short-lived `agy acp --stdio` session emits `available_commands_update` right
@@ -584,6 +597,14 @@ mod real {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_of_grok_that_cannot_be_read_says_so_in_plain_words() {
+        for out in [&b""[..], b"Error: no"] {
+            let why = why(&grok_json(out).unwrap_err());
+            assert_eq!(why, "it gave no answer that Bunshn can read");
+        }
+    }
 
     #[test]
     fn lists_clear_once() {

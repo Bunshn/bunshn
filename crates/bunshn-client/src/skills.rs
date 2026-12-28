@@ -96,6 +96,26 @@ pub fn waiting(list: &SkillList) -> Vec<Provider> {
     its.map(|a| a.provider).collect()
 }
 
+/// Who was asked without the project's own files.
+pub fn held(list: &SkillList) -> Vec<Provider> {
+    let its = list.asked.iter().filter(|a| a.closed);
+    its.map(|a| a.provider).collect()
+}
+
+/// What to say when a search, or all of it, finds nothing.
+pub fn nothing(list: &SkillList, find: &str, project: &str) -> String {
+    let who: Vec<_> = answered(list).into_iter().map(harness_name).collect();
+    let find = query(find);
+    match (who.is_empty(), find.is_empty()) {
+        (true, _) => format!("No harness answered for {project}."),
+        (false, true) => "No skills".into(),
+        (false, false) => format!(
+            "No skill \"{find}\". Looked in {} for {project}.",
+            who.join(", ")
+        ),
+    }
+}
+
 /// Who did not answer. `all`: also those that are not on that computer, so that "no" is never a
 /// guess.
 pub fn silent(list: &SkillList, all: bool) -> Vec<String> {
@@ -166,6 +186,7 @@ mod tests {
             provider,
             failed: failed.map(Into::into),
             waiting,
+            closed: provider == Provider::ClaudeCode,
         };
         let list = SkillList {
             skills: Vec::new(),
@@ -183,5 +204,16 @@ mod tests {
             ["Codex did not answer: it took too long"]
         );
         assert_eq!(silent(&list, true).len(), 2);
+        assert_eq!(held(&list), [Provider::ClaudeCode]);
+        assert_eq!(
+            nothing(&list, "x", "app"),
+            "No skill \"x\". Looked in Claude Code for app."
+        );
+        let none = SkillList {
+            skills: Vec::new(),
+            asked: vec![asked(Provider::Codex, Some("it took too long"), false)],
+        };
+        assert_eq!(nothing(&none, "x", "app"), "No harness answered for app.");
+        assert_eq!(nothing(&none, "", "app"), "No harness answered for app.");
     }
 }

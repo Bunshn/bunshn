@@ -10,7 +10,7 @@ use bunshn_protocol::{
 
 use crate::{
     job::Tree,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, lock, now_ms},
 };
 
 /// What a harness is driven by.
@@ -56,9 +56,12 @@ pub trait ProviderAdapter {
     /// error it is where it was, and the next turn tries again.
     async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()>;
 
-    /// Stop the agents nobody has used since `before` (Unix ms); each holds hundreds of MB.
-    /// The next turn resumes them.
-    async fn end_unused(&self, before: i64);
+    /// Stop the agents nobody has used since `before` says; each holds hundreds of MB. The next
+    /// turn resumes them.
+    async fn end_unused(&self, before: Before<'_>);
+
+    /// The agents that `end_unused` could stop now: their threads, and when each was last used.
+    async fn idle(&self) -> Vec<(ThreadId, i64)>;
 
     /// What its threads left running after their turns, such as a development server. An update
     /// waits for it: a restart would end it.
@@ -145,6 +148,19 @@ pub fn still_running(store: &Mutex<Store>, thread: &ThreadId, tree: &Tree) -> Op
         thread: Some(thread.clone()),
         what: tree.left_program(first_tool, true)?,
     })
+}
+
+/// The time (Unix ms) since which the agent of a thread must be unused to be stopped; `None` asks
+/// for a process that serves no thread of its own.
+pub type Before<'a> = &'a (dyn Fn(Option<&ThreadId>) -> i64 + Sync);
+
+/// When the agent in `tree` was last used, if it can stop now.
+pub fn idle_since(store: &Mutex<Store>, thread: &ThreadId, tree: &Tree) -> Option<i64> {
+    if !unused(store, thread, tree, now_ms()) {
+        return None;
+    }
+    let updated = lock(store).ctx(thread).map(|c| c.thread.updated_at);
+    Some(updated.unwrap_or_default().max(tree.since))
 }
 
 /// Whether the agent in `tree` can stop until its thread's next prompt: nobody has used it since
