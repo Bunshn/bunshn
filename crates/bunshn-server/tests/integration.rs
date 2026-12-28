@@ -22880,9 +22880,13 @@ async fn a_queued_message_leaves_a_new_question_open() {
                 answers: vec![vec!["Guests".into()]],
             })
             .await;
-            turn_of(&mut rig, &child).await;
         }
-        turn_of(&mut rig, &child).await;
+        rig.wait_event(|e| {
+            matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+                if *thread_id == child && text == later)
+        })
+        .await;
+        rig.settle().await;
         let said = prompts_of(&mut rig, &child).await;
         match now {
             true => assert_eq!(said, ["[allow]", later]),
