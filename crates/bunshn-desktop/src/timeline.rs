@@ -21,7 +21,7 @@ use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::keymap::{Cmd, hint};
-use crate::reports::{Report, latest};
+use crate::reports::{Passed, Report, latest};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 use crate::turns::lay;
@@ -150,6 +150,8 @@ pub enum Item {
         steered: bool,
         /// Bunshn's, about the thread's goal.
         goal: bool,
+        /// Bunshn's, about an answer that the agent passed on to a sub-thread.
+        passed: Option<Box<Passed>>,
         /// See [`Item::report`].
         report: OnceCell<Option<Box<Report>>>,
     },
@@ -182,6 +184,7 @@ impl Item {
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             steered: false,
             goal: false,
+            passed: None,
             report: OnceCell::new(),
         }
     }
@@ -202,6 +205,15 @@ impl Item {
     /// [`Self::message`] as the server names it.
     fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
         let mut item = Self::message(role, text, at);
+        if let Self::Msg {
+            role: Role::System,
+            text,
+            passed,
+            ..
+        } = &mut item
+        {
+            *passed = Passed::read(message_id, text);
+        }
         if let Self::Msg { steered, goal, .. } = &mut item {
             *steered = message_id == Some(STEERED);
             *goal = message_id == Some(GOAL_NOTE);
@@ -1437,6 +1449,9 @@ impl BunshnApp {
                     ..
                 }) => self.render_steered_msg(a, text, *at, cx),
                 Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
+                Some(Item::Msg {
+                    passed: Some(p), ..
+                }) => p.render(a.key, &pal),
                 // A child thread's report: a heading line, then its reply.
                 Some(Item::Msg {
                     role: Role::System,

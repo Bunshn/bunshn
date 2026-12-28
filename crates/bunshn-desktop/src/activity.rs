@@ -1208,6 +1208,7 @@ mod tests {
             key: 0,
             steered: false,
             goal: false,
+            passed: None,
         }
     }
 

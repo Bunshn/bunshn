@@ -530,6 +530,14 @@ impl BunshnApp {
             ) if *role == Role::Assistant => self
                 .chat_markdown(&format!("kidp-{key}"), text, &pal, cx)
                 .into_any_element(),
+            (
+                Some(Item::Msg {
+                    passed: Some(p),
+                    key,
+                    ..
+                }),
+                _,
+            ) => p.render(*key, &pal),
             (Some(Item::Msg { text, .. }), _) => div()
                 .text_size(small)
                 .text_color(pal.muted_fg)

@@ -7,12 +7,12 @@ use std::path::Path;
 use std::rc::Rc;
 
 use bunshn_client::asks::asked_at;
-use bunshn_client::reports::{Outcome, Stands, age, outcome, stands};
-use bunshn_client::words::{one_line, shown_place};
+use bunshn_client::reports::{self, Outcome, Stands, age, outcome, stands};
+use bunshn_client::words::{NOT_CONFIRMED, one_line, shown_place};
 use bunshn_client::workers::{Kind, State, Worker, beside};
 use bunshn_protocol::{
-    ApprovalId, ChildReport, Document, Role, ShownPlace, Thread, ThreadId, ThreadStatus, TurnInfo,
-    answers_in,
+    ApprovalId, ChildReport, Document, PASSED_ON, PassedOn, Role, ShownPlace, Thread, ThreadId,
+    ThreadStatus, TurnInfo, answers_in,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -67,6 +67,48 @@ impl Report {
     }
 }
 
+/// What the main agent passed on to a sub-thread as the user's answer: a line in the main chat.
+pub(crate) struct Passed {
+    /// "Passed on to “Checkout design”: Yes".
+    line: String,
+    /// The questions that it answered.
+    to: String,
+}
+
+impl Passed {
+    pub fn read(message_id: Option<&str>, text: &str) -> Option<Box<Self>> {
+        let p = PassedOn::parse(message_id, text)?;
+        let said = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(Box::new(Self {
+            line: format!("Passed on to \u{201c}{}\u{201d}: {said}", p.title),
+            to: p.questions.join(" \u{b7} "),
+        }))
+    }
+
+    /// `key`: of its message.
+    pub fn render(&self, key: u64, pal: &Palette) -> AnyElement {
+        // All of it is in the tooltip: it was sent in the user's name.
+        div()
+            .id(("passed", key as usize))
+            .debug_selector(move || format!("passed-{key}"))
+            .flex()
+            .gap(px(8.))
+            .text_size(px(text::SM))
+            .text_color(pal.muted_fg)
+            .tooltip(crate::panel::tip(format!("{}\n\n{}", self.to, self.line)))
+            .child(div().min_w_0().truncate().child(self.line.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .opacity(0.7)
+                    .child(self.to.clone()),
+            )
+            .into_any_element()
+    }
+}
+
 /// The latest report of each sub-thread in a chat, by [`Report::kid`]: the key of its message and
 /// when it came.
 pub(crate) type Latest = HashMap<u64, (u64, i64)>;
@@ -96,16 +138,17 @@ pub(crate) fn placed(
     if beside(t).is_some() {
         return (first, Some(Row::Beside(key)));
     }
-    let working = t.status == ThreadStatus::Working;
+    // It works, or waits for a permission.
+    let busy = t.status != ThreadStatus::Idle;
     let began = match turns.last() {
         // The turn that runs now is not loaded yet.
-        Some(last) if working && last.finished_at.is_some() => Some(t.updated_at),
-        None if working && reported.is_some() => Some(t.updated_at),
+        Some(last) if busy && last.finished_at.is_some() => Some(t.updated_at),
+        None if busy && reported.is_some() => Some(t.updated_at),
         None if reported.is_some() => None,
         _ => Some(first),
     };
     let asked = asks.map(|a| asked_at(&a.id).unwrap_or(t.updated_at));
-    match stands(began, asked, reported) {
+    match stands(t.status, began, asked, reported) {
         Stands::Report => (first, None),
         Stands::Row(at) => {
             let row = match asks {
@@ -451,7 +494,7 @@ impl BunshnApp {
                     .child(self.card_document(key, &r.id, place, latest, cx))
             }));
         let reply = ChildReport::parse(said).filter(|_| open);
-        let body = reply.and_then(|r| r.reply).map(|body| {
+        let body = reply.and_then(|r| r.reply).map(reports::body).map(|body| {
             let workspace = self.image_workspace().map(Rc::<Path>::from);
             let message = prepared.prepare(body, workspace.as_ref(), false);
             let id = format!("report-body-{key}");
@@ -662,6 +705,12 @@ fn card(edge: Hsla, pal: &Palette) -> Div {
         .overflow_hidden()
 }
 
+/// An answer in a report, and whether the main agent passed it on.
+fn given(answer: &str) -> (&str, bool) {
+    let passed = answer.strip_prefix(PASSED_ON);
+    (passed.unwrap_or(answer), passed.is_some())
+}
+
 /// What the user answered, below the reply.
 fn told(answers: &[(String, Option<String>)], pal: &Palette) -> Option<Div> {
     if answers.is_empty() {
@@ -669,7 +718,22 @@ fn told(answers: &[(String, Option<String>)], pal: &Palette) -> Option<Div> {
     }
     let all = answers.iter().map(|(question, answer)| {
         let said = match answer {
-            Some(answer) => div().font_weight(FontWeight::MEDIUM).child(answer.clone()),
+            Some(answer) => {
+                let (answer, passed) = given(answer);
+                let note = passed.then(|| {
+                    div()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(NOT_CONFIRMED)
+                });
+                div()
+                    .child(
+                        div()
+                            .when(!passed, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(answer.to_owned()),
+                    )
+                    .children(note)
+            }
             None => div().text_color(pal.muted_fg).child("Not answered"),
         };
         div().child(div().child(question.clone())).child(said)
@@ -679,11 +743,12 @@ fn told(answers: &[(String, Option<String>)], pal: &Palette) -> Option<Div> {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Your answers"),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                match answers.iter().flat_map(|(_, a)| a).any(|a| given(a).1) {
+                    true => "Answers",
+                    false => "Your answers",
+                },
+            ))
             .children(all),
     )
 }
@@ -704,7 +769,7 @@ mod tests {
         TestAppContext, VisualTestContext, point, px, size,
     };
 
-    use super::{Report, placed};
+    use super::{Passed, Report, given, placed};
     use crate::timeline::{ApprovalItem, Item, Row, TimelineState, TlRow};
     use crate::{BunshnApp, drawn};
 
@@ -957,6 +1022,14 @@ mod tests {
         assert_eq!(at(&kid(idle, 0), &[], Some(41_001)), None);
         assert_eq!(at(&kid(works, 0), &two, Some(41_001)), Some(100_000));
         assert_eq!(at(&kid(works, 90_000), &one, Some(41_001)), Some(90_000));
+        // The report came late, when it works again or waits for a permission: the row stays.
+        let needs = ThreadStatus::NeedsYou;
+        for status in [works, needs] {
+            let t = kid(status, 90_000);
+            assert_eq!(at(&t, &two, Some(200_000)), Some(100_000));
+            assert_eq!(at(&t, &one, Some(200_000)), Some(90_000));
+            assert_eq!(at(&t, &[], Some(200_000)), Some(90_000));
+        }
         // It asks: where that was, not where the work began.
         let ask = ApprovalItem::new(
             asked_then(200_000),
@@ -972,6 +1045,77 @@ mod tests {
             Some(41_001),
         );
         assert!(matches!(asking, (200_000, Some(Row::Asking(_)))));
+    }
+
+    #[core::prelude::v1::test]
+    fn an_answer_that_was_passed_on_is_not_the_users_own() {
+        let passed = format!("{}Yes to guests", bunshn_protocol::PASSED_ON);
+        let all = [
+            ("Guests?".into(), Some("Yes".into())),
+            ("Tax?".into(), Some(passed)),
+        ];
+        let block = bunshn_protocol::report_answers(&all);
+        let (title, id) = ("Work", uuid(1));
+        let text = ChildReport {
+            title,
+            id: &id,
+            ok: true,
+            reply: Some("Ready."),
+            document: None,
+            answers: block.as_deref(),
+        };
+        let read = Report::read(&text.to_string()).unwrap();
+        let shown = read.answers.iter().map(|(_, a)| given(a.as_ref().unwrap()));
+        let shown: Vec<_> = shown.collect();
+        assert_eq!(shown, [("Yes", false), ("Yes to guests", true)]);
+    }
+
+    /// Whatever the detail of the chat, the user sees what was sent in their name.
+    #[gpui_kit::test]
+    fn the_main_chat_says_what_was_passed_on(cx: &mut TestAppContext) {
+        let id = uuid(100);
+        let passed = bunshn_protocol::PassedOn {
+            thread: &id,
+            title: "Work 100",
+            questions: vec!["Guests?", "Old page?"],
+            text: "Yes to guests,\nno to the old page",
+        };
+        let (mid, text) = (passed.message_id(), passed.to_string());
+        let line = Passed::read(Some(&mid), &text).unwrap();
+        assert_eq!(
+            line.line,
+            "Passed on to \u{201c}Work 100\u{201d}: Yes to guests, no to the old page"
+        );
+        assert_eq!(line.to, "Guests? \u{b7} Old page?");
+        // Only the server's own message is one.
+        assert!(Passed::read(None, &text).is_none());
+        let messages = vec![
+            (Role::User, "Yes to guests, no to the old page".into()),
+            (Role::Assistant, "One moment.".into()),
+        ];
+        let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
+        app.update(cx, |app, cx| {
+            app.tl.apply(Event::MessageAppended {
+                thread_id: ThreadId("t1".into()),
+                role: Role::System,
+                text,
+                message_id: Some(mid),
+            });
+            let after = Item::message(Role::Assistant, "Passed on.".into(), 190_000);
+            app.tl.items.push(after);
+            cx.notify();
+        });
+        let key = message_key(&app, 2, cx);
+        for detail in crate::settings::ChatDetail::ALL {
+            app.update(cx, |app, cx| {
+                app.settings.chat_detail = detail;
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+            let line = bounds(format!("passed-{key}"), cx).expect("the line");
+            assert!(line.size.height < px(24.), "one line: {detail:?}");
+        }
     }
 
     #[gpui_kit::test]
