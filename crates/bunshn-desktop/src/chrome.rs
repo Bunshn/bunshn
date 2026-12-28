@@ -26,9 +26,13 @@ pub fn reserved_right() -> f32 {
     }
 }
 
-/// Space the macOS traffic lights take at the top-left.
+/// Space the macOS traffic lights take at the top-left. They keep their size when the window zooms.
 pub fn reserved_left() -> f32 {
-    if cfg!(target_os = "macos") { 72. } else { 0. }
+    if cfg!(target_os = "macos") {
+        72. / crate::zoom::now()
+    } else {
+        0.
+    }
 }
 
 /// `--instance NAME`: this Bunshn runs beside the normal one, with its own data.

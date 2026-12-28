@@ -39,7 +39,7 @@ pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
 /// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 32] = [
+pub const FREE_TOOLS: [&str; 33] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -61,6 +61,7 @@ pub const FREE_TOOLS: [&str; 32] = [
     "scratchpad_write",
     "scratchpad_edit",
     "show",
+    "ask_user",
     "run_command",
     "read_command",
     "stop_command",
@@ -73,6 +74,9 @@ pub const FREE_TOOLS: [&str; 32] = [
     "memory_write",
     "memory_delete",
 ];
+
+/// How a sub-thread asks the user something (`questions.rs`).
+const ASK_USER: &str = "ask_user";
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
@@ -466,10 +470,11 @@ its task, state and reply, and your commands, file changes and approvals: do not
 describe or repeat them. After spawn_thread, or send_message to your sub-thread, write at most \
 one short sentence (no id, title, plan or promise to report) and end your turn: Bunshn sends you \
 the reply. Call wait_thread only if the user asks you to wait, you need the result within this \
-turn, or the thread is not your sub-thread. When a reply arrives the user can already read it: \
-do not restate it or its checks. Answer in one or two sentences with only the outcome, what \
-failed, and what they must decide or do. If the next step is agreed, start it without a report. \
-With several threads running, speak early only for failures and decisions, then sum up once. Do \
+turn, or the thread is not your sub-thread. The chat shows the user the outcome and the document \
+of each reply, and opens the rest. Sub-threads ask the user their questions themselves. Do not \
+repeat any of it. Write one short sentence: what you do next, or what you found or advise that \
+the reply does not say. Always say what failed and what the user must decide, and say so when you \
+disagree with a reply or find it wrong. When the last of several is done, sum up once. Do \
 small tasks yourself, unless you are a main thread or the orchestrator. What you may reach is \
 limited by your thread's access level. To look something up, use read_thread (without an id, \
 your own thread: also what your context no longer has), search_threads, read_changes and \
@@ -485,7 +490,9 @@ start with code_map; code_symbols and code_outline find definitions without a la
 The scratchpad_* tools write pages that stay open beside the chat: use them for what the user \
 should keep in view or work out with you, such as a plan, notes, a comparison or a diagram. The \
 user writes on the same pages, so read a page again before you rely on it. When you talk about \
-one place, such as the line with a bug, call show and the user sees it beside the chat. Start \
+one place, such as the line with a bug, call show and the user sees it beside the chat. When you \
+begin a plan or a design document, first create it with its title and one line, then call show \
+with writing. Then add one section at a time, at the end. Start \
 what goes on for longer, such as a development server or a long build, with run_command: the user \
 can watch it, type in it and stop it, and it does not end with your turn. When the user wants \
 you to have another tool or MCP server, set it up with add_mcp_server, not in the settings of \
@@ -594,6 +601,10 @@ fn may_use(line: &[Thread], tool: &str) -> bool {
     let side = |t: &Thread| t.origin == Some(ThreadOrigin::Side);
     if side(me) {
         return SIDE_TOOLS.contains(&tool);
+    }
+    // Every other thread is the one that the user reads.
+    if tool == ASK_USER && !bunshn_client::workers::is_worker(me) {
+        return false;
     }
     // The pages of the scratchpad are those of the thread that the side chat is about.
     let writes = matches!(tool, "scratchpad_write" | "scratchpad_edit");
@@ -737,10 +748,25 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "send_message",
-            "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends. A thread takes 25 automatic prompts (from agents, automations and reports) until the user writes in it or in a thread above it; from 20 on, automatic_prompts in the result says how many it has had.",
+            "description": "Send a prompt to a thread. If it is busy, or waits for the user's answer, the prompt is queued and sent after that. A thread takes 25 automatic prompts (from agents, automations and reports) until the user writes in it or in a thread above it; from 20 on, automatic_prompts in the result says how many it has had.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id, "text": {"type": "string"},
+                "answer": {"type": "boolean", "description": "text is the user's answer to the questions that the sub-thread waits with, in the user's words. Only in a turn that the user's own message began, and only what they said there."},
             }, "required": ["thread_id", "text"]},
+        }),
+        json!({
+            "name": ASK_USER,
+            "description": "Ask the user 1 to 4 questions that you need answered to go on. The user sees them when your turn is over: after the call write your reply and end your turn. The answers come to you as your next message, however long that takes. Ask only what the user has to decide, never for a permission, a key or a password.",
+            "inputSchema": {"type": "object", "properties": {
+                "questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
+                    "question": {"type": "string", "description": "One question, clear without your reply."},
+                    "options": {"type": "array", "minItems": 2, "maxItems": 4, "description": "The one you recommend first, its description beginning with \"Recommended\". The user can also write an answer of their own: do not add \"Other\".", "items": {"type": "object", "properties": {
+                        "label": {"type": "string", "description": "The answer in a few words."},
+                        "description": {"type": "string", "description": "What it means for the user."},
+                    }, "required": ["label"]}},
+                }, "required": ["question", "options"]}},
+            }, "required": ["questions"]},
+            "annotations": {"readOnlyHint": true},
         }),
         json!({
             "name": "interrupt_thread",
@@ -1165,13 +1191,14 @@ fn panel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "show",
-            "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it, and it opens by itself where it does not disturb them. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
+            "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string", "description": "A file in your workspace, or the full path of one in the project's other folders."},
                 "line": {"type": "integer", "description": "With file: the line to show, from 1."},
                 "diff": {"type": "boolean", "description": "Show what you changed in this turn, at file if given. It opens when the turn ends."},
                 "page": {"type": "integer", "description": "A scratchpad page, instead of a file."},
                 "command": {"type": "integer", "description": "The terminal of a command you started with run_command, by its number: when the user should watch it or type in it."},
+                "writing": {"type": "boolean", "description": "With file or page: a plan or a design document that you begin to write now. It opens beside the chat where that does not disturb the user, who reads along and can edit it once your turn has ended."},
             }},
             "annotations": own,
         }),
@@ -1332,6 +1359,11 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
         (None, None) => return Err("missing file, diff, page or command".into()),
         _ => return Err("show one place at a time".into()),
     };
+    let document = matches!(place, ShownPlace::File { .. } | ShownPlace::Page(_));
+    if args["writing"].as_bool() == Some(true) && !document {
+        return Err("writing goes with a file or a page".into());
+    }
+    st.shown(caller, &place).map_err(|e| e.message)?;
     let shown = EphemeralEvent::Shown {
         thread_id: caller.clone(),
         place,
@@ -1759,7 +1791,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "find_skill" => {
             let cwd = lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd;
-            let answers = core.skills(&cwd).await;
+            let answers = core.skills(&scope.me.project_id, &cwd).await;
             let query = args["query"].as_str().unwrap_or_default();
             let found = crate::skills::find(&answers, scope.me.provider, query);
             Ok(Value::String(found))
@@ -1892,6 +1924,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "archive_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let archived = args["archived"].as_bool().unwrap_or(true);
+            let asks = {
+                let st = lock(&core.store);
+                let ids = st.subtree(&t).map_err(|e| e.message)?;
+                ids.into_iter().any(|id| st.asks(&ThreadId(id)))
+            };
+            if archived && asks {
+                return Err(
+                    "it waits for the user's answer, and only the user declines that".into(),
+                );
+            }
             Box::pin(core.handle(Request::ArchiveThread {
                 thread_id: t.clone(),
                 archived,
@@ -1914,9 +1956,25 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "settled": settled}))
         }
+        ASK_USER => {
+            let questions = crate::questions::parse(args)?;
+            lock(&core.store)
+                .ask(caller, questions, crate::questions::MAX_QUESTIONS)
+                .map_err(|e| e.message)?;
+            Ok(json!(
+                "The user gets your questions when your turn is over. Write your reply now, \
+                 without the questions, and end your turn. The answers are your next message."
+            ))
+        }
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
+            if args["answer"].as_bool() == Some(true) {
+                core.pass_on(caller, &t, &text)
+                    .await
+                    .map_err(|e| e.message)?;
+                return Ok(json!({"thread_id": t.0, "delivery": "answered"}));
+            }
             {
                 let st = lock(&core.store);
                 st.owe_reply(caller, &t).map_err(|e| e.message)?;
@@ -1925,6 +1983,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
             let mut out =
                 json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
+            if !sent && lock(&core.store).asks(&t) {
+                out["waits_for"] = json!("the user's answer to its questions");
+            }
             if count >= WARN_AUTO_TURNS {
                 out["automatic_prompts"] = json!(format!(
                     "{count} of {MAX_AUTO_TURNS} automatic prompts since the user last wrote in \
@@ -2211,19 +2272,26 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
                 let st = lock(&core.store);
                 (st.last_finished_turn(thread), st.last_reply_message(thread))
             };
-            if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
+            if let (ThreadStatus::Idle, Some(turn)) = (status, turn.clone()) {
                 core.auto.collect(by, thread, turn);
             }
             let reply = reply.map(|m| crate::lookup::reply(&core.store, thread, m));
             if let Some(text) = &reply {
                 keep_web(&lock(&core.store), caller, text)?;
             }
-            return Ok(json!({
+            let mut out = json!({
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
                 "last_reply": reply,
-            }));
+            });
+            let st = lock(&core.store);
+            if st.asks(thread) {
+                out["waits_for"] = json!("the user's answer to its questions");
+            } else if let Some(answers) = turn.and_then(|turn| st.answers_for(thread, &turn).0) {
+                out["answers"] = json!(answers);
+            }
+            return Ok(out);
         }
         // Wake on anything about the thread, or re-check every few seconds.
         let next = tokio::time::timeout_at(
@@ -2421,7 +2489,8 @@ mod side_tests {
 
     /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
     /// change anything, or reach beyond the side chat?
-    const NOT_ASIDE: [&str; 9] = [
+    const NOT_ASIDE: [&str; 10] = [
+        "ask_user",
         "scratchpad_write",
         "scratchpad_edit",
         "run_command",

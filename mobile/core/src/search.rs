@@ -5,13 +5,13 @@ use std::cmp::Reverse;
 use std::path::Path;
 
 use bunshn_client::find::{self, Term};
+use bunshn_client::reports::age;
 use bunshn_protocol::{
     Project, Request, Response, Role, SearchResults, Snippet, Thread, ThreadHits, ThreadId,
     ThreadPart,
 };
 
 use crate::ask::{all_of, cannot};
-use crate::list::age;
 use crate::{Core, Inner, draw_new_diagrams, id_of, kept, lock, now_ms};
 
 /// Characters before the first match of a line, on a narrow screen.

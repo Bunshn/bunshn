@@ -190,7 +190,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. A goal that works there pauses after its round. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
-| `MarkRead{thread_id}` | `Ok` | `ThreadUpdated`, if the thread was unread. Since protocol 18. The user has the thread on screen: clears `Thread.unread_at`, which the end of a turn sets (not for sub-threads and side chats) and a new turn clears |
+| `MarkRead{thread_id}` | `Ok` | `ThreadUpdated`, if the thread was unread. Since protocol 18. The user has the thread on screen: clears `Thread.unread_at`, which the end of a turn sets (not for side chats) and a new turn clears |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
 | `SetProjectFolders{project_id, folders}` | `Ok` | `ProjectUpdated`. Sets `Project.folders`, the folders its agents work in beside `path`. A new one must be a full path to a folder that exists; none may hold another one or the project's own. In a project without a folder the first one becomes `path`: new threads start there, those that are there keep their own folder and may work in it too. Running agents get them with their next turn |
 | `RenameProject{project_id, name}` | `Ok` | `ProjectUpdated`, and `ThreadUpdated` when the default thread still had the project's name: it is renamed too. The folder keeps its name. Refused for "No project" |
@@ -227,7 +227,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `StartThread(Unsent{to, text, setup, files})` | `Thread` | Sends a thread's first message in one step: makes the thread when `to` is a new one (`ThreadCreated`, titled from the text), gives it `setup` (`ThreadUpdated`), makes its worktree, then the `SendPrompt` events. On an error the new thread is deleted again (`ThreadDeleted`) and the text stays unsent. For `Thread(id)` only the worktree of `setup` counts. `files` is not read: use `StartWithFiles`. `Child(Side(parent_id))` (protocol 15) makes a side chat (`ThreadOrigin::Side`): a thread with the conversation so far that has no agent tools, may not change files without asking, and never reports to its parent |
 | `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
 | `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
-| `AnswerQuestion{approval_id, answers}` | `Ok` | `ApprovalResolved`, `ThreadUpdated`; for a Codex question asked after its turn, the answers start a new turn |
+| `AnswerQuestion{approval_id, answers}` | `Ok` | `ApprovalResolved`, `ThreadUpdated`; for questions that were asked after the turn (`ApprovalRequested.tool_name` is `ask_user`), the answers start a new turn |
 | `GetTurns{thread_id}` | `Turns` | none |
 | `GetDiff{thread_id, scope}` | `Diff` | none |
 | `RevertFile{thread_id, scope, path}` | `Ok` | `FilesReverted` |
@@ -253,7 +253,7 @@ The server keeps a message's files in `<data>/attachments/<thread>/` until the t
 
 A prompt whose trimmed text is exactly `/clear` (from either request) reaches no harness: the thread's agent ends, its session is forgotten, and `MessageAppended` (System, "Context cleared") and `ThreadUpdated` follow. No turn starts; queued prompts behind it are sent at once. `SendPrompt` still refuses it while a turn runs.
 
-A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when a Codex question follows the turn). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
+A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when questions follow the turn: `ApprovalRequested` + `QuestionAsked` come between the two, and stay open over a restart until the user answers, declines or writes to the thread). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
 
 **Handoff** (v16). An agent that has no session of its thread gets the conversation as text in front of the next message: `HandoffReason::Harness` (the thread went to another harness), `SessionLost` (the harness no longer has the session), `Fork`, or `Folder` (its worktree was removed and the harness could not take its session along). `Thread.handoff` says why, from the moment that is known until the agent has answered: a turn that fails before that keeps it, and the next one carries it again. A lost session is mostly found out during the turn, so `Thread.handoff` may never show it. `Timeline.handoffs` has the `HandedOver` of each message whose `message_id` starts with `HANDOFF`; `messages` is 0 when the agent started empty. The server writes the text from its log (`handoff.rs`), at most 60,000 characters, or a tenth of the model's context if that is less.
 
@@ -456,7 +456,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ToolCallStarted{thread_id, call_id, name, input_summary, input_json}` | `input_json` is cut when very large. |
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
 | `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. The id is a UUID v7: ids sort by when they were made, and say when. |
-| `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
+| `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. An option that the agent recommends is the first, and its description begins with "Recommended". |
 | `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`, `steering`, `actions`, `setup`). |
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
 | `PlanUpdated{thread_id, entries}` | The agent's plan, replacing the last one. |

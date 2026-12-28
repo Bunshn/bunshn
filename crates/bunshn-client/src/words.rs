@@ -5,6 +5,9 @@ use std::cell::RefCell;
 use bunshn_protocol::{Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
+/// Beside an answer in a report that begins with `PASSED_ON`: it is not the user's own.
+pub const NOT_CONFIRMED: &str = "Passed on by the main agent, not confirmed by you";
+
 /// `38s` under a minute, then `2m 5s`.
 pub fn fmt_secs(s: i64) -> String {
     if s < 60 {
@@ -344,6 +347,24 @@ pub fn shown_place(
         path: path?,
         line: line.filter(|n| *n > 0),
     })
+}
+
+/// Beside a document that an agent still writes.
+pub const BEING_WRITTEN: &str = "Being written";
+
+/// The file or page that a step shows as a plan which the agent now begins to write
+/// (`show` with `writing`), in the workspace at `root`. It is being written until the turn ends
+/// (`asks::turn_goes_on`).
+pub fn written_place(name: &str, input_json: &str, root: &str) -> Option<ShownPlace> {
+    own_tool(name).filter(|tool| *tool == "show")?;
+    let v: Value = serde_json::from_str(input_json).ok()?;
+    // Some models write it as text.
+    let writing = v["writing"].as_bool() == Some(true) || v["writing"].as_str() == Some("true");
+    match shown_place(name, input_json, root, None).filter(|_| writing)? {
+        ShownPlace::File { path, .. } => Some(ShownPlace::File { path, line: None }),
+        page @ ShownPlace::Page(_) => Some(page),
+        _ => None,
+    }
 }
 
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
@@ -1032,6 +1053,21 @@ fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
 /// How the tool name of the question about a project's skill or command begins; its name follows.
 pub const SKILL_ASK: &str = "the project's /";
 
+/// The tool name of the question whether Claude may load a project's own settings. An app that does
+/// not know it takes it for a skill's, which has the same answers; no skill has a space in its name.
+pub const PROJECT_ASK: &str = "the project's /.claude settings";
+
+/// What [`PROJECT_ASK`] can be answered with: allow always, allow once and deny.
+pub const PROJECT_ANSWERS: [&str; 3] = ["Trust", "Load once", "Go on without"];
+
+/// On the card of a [`PROJECT_ASK`] that can only be answered with "Go on without", with why.
+pub const CANNOT_LOAD: &str = "cannot_load";
+
+/// Whether [`PROJECT_ASK`] can be answered with "Load once".
+pub fn may_load(input_json: &str) -> bool {
+    !input_json.contains(r#""cannot_load":"#)
+}
+
 /// Whether "Always allow" can be the answer to an approval. `own`: the server runs on this
 /// computer; it takes trust in a skill that stays only from there.
 pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
@@ -1135,6 +1171,13 @@ pub fn permit(
                             | "toolSummary"
                     )
             });
+        }
+        _ if name == PROJECT_ASK => {
+            let project = take(&mut rest, &["Project"]).unwrap_or_default();
+            (p.glyph, p.title) = (
+                "folder",
+                format!("Load the settings of {}?", visible(&project)),
+            );
         }
         _ => {}
     }
@@ -1505,6 +1548,9 @@ mod tests {
         assert!(!may_always(skill, card, false));
         // Not all of it was shown.
         assert!(!may_always(skill, r#"{"Text":"\"always_allow\":"}"#, true));
+        assert!(!may_always(PROJECT_ASK, card, false) && may_always(PROJECT_ASK, card, true));
+        assert!(may_load(card) && may_load(r#"{"Text":"\"cannot_load\":"}"#));
+        assert!(!may_load(&format!(r#"{{"{CANNOT_LOAD}":"This"}}"#)));
         assert!(!may_always("Skill", "{}", true));
         assert!(may_always("Bash", "{}", false));
     }
@@ -2102,5 +2148,37 @@ mod tests {
             "Changed 1 file, ran 1 command, 2 other actions"
         );
         assert_eq!(run_summary(&[("wrench", "x")]), "Used 1 tool");
+    }
+
+    #[test]
+    fn only_a_document_shown_with_writing_is_being_written() {
+        let place = |input: &str| written_place("mcp__bunshn__show", input, "/w/p");
+        let plan = ShownPlace::File {
+            path: "docs/plan.md".into(),
+            line: None,
+        };
+        for input in [
+            r#"{"file":"docs/plan.md","writing":true}"#,
+            r#"{"file":"/w/p/docs/plan.md","writing":"true","line":3}"#,
+        ] {
+            assert_eq!(place(input).as_ref(), Some(&plan), "{input}");
+        }
+        assert_eq!(
+            place(r#"{"page":2,"writing":true}"#),
+            Some(ShownPlace::Page(2))
+        );
+        for input in [
+            r#"{"file":"docs/plan.md"}"#,
+            r#"{"file":"docs/plan.md","writing":false}"#,
+            r#"{"diff":true,"writing":true}"#,
+            r#"{"command":2,"writing":true}"#,
+            "{",
+        ] {
+            assert_eq!(place(input), None, "{input}");
+        }
+        assert_eq!(
+            written_place("Write", r#"{"file":"a.md","writing":true}"#, ""),
+            None
+        );
     }
 }

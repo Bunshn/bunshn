@@ -19,6 +19,7 @@ use crate::BunshnApp;
 use crate::linked_image::free;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette};
+use crate::viewer::{Shows, TOOLBAR, TOP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -709,10 +710,8 @@ impl BunshnApp {
     }
 }
 
-/// A diagram shown over a whole window, to zoom and pan (the card's Maximise).
-pub struct Viewer {
-    /// The one it is over.
-    window: AnyWindowHandle,
+/// A diagram shown large (`viewer.rs`), to zoom and pan (the card's Maximise).
+pub(crate) struct Drawing {
     kind: Kind,
     src: String,
     image: Arc<RenderImage>,
@@ -751,11 +750,10 @@ impl BunshnApp {
         image: Arc<RenderImage>,
         w: f32,
         h: f32,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.viewer = Some(Viewer {
-            window: window.window_handle(),
+        let drawing = Drawing {
             kind,
             src: src.clone(),
             image,
@@ -765,8 +763,8 @@ impl BunshnApp {
             zoom: None,
             scroll: ScrollHandle::new(),
             drag: None,
-        });
-        cx.notify();
+        };
+        self.open_large(Shows::Diagram(drawing), window, cx);
         if kind == Kind::Html {
             return;
         }
@@ -783,7 +781,7 @@ impl BunshnApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if let (Some(v), Some(hi)) = (&mut app.viewer, hi)
+                if let (Some(v), Some(hi)) = (app.drawing_mut(), hi)
                     && v.src == want
                 {
                     v.hi = Some(hi);
@@ -794,53 +792,48 @@ impl BunshnApp {
         .detach();
     }
 
-    pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self.viewer.take() {
-            // The card's picture is the cache's, unless that was cleared under the viewer.
-            let own = (!self.diagrams.has(&v.image)).then_some(v.image);
-            for image in v.hi.into_iter().chain(own) {
-                free(image, cx);
-            }
+    pub(crate) fn free_drawing(&self, drawing: Drawing, cx: &mut App) {
+        // The card's picture is the cache's, unless that was cleared under the viewer.
+        let own = (!self.diagrams.has(&drawing.image)).then_some(drawing.image);
+        for image in drawing.hi.into_iter().chain(own) {
+            free(image, cx);
         }
-        cx.notify();
     }
 
-    /// Close it if it is over this window. Whether it was.
-    pub(crate) fn close_viewer_in(&mut self, at: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
-        let its = self.viewer.as_ref().is_some_and(|v| v.window == at);
-        if its {
-            self.close_viewer(cx);
+    fn drawing_mut(&mut self) -> Option<&mut Drawing> {
+        match &mut self.viewer.as_mut()?.shows {
+            Shows::Diagram(drawing) => Some(drawing),
+            Shows::Picture(_) => None,
         }
-        its
     }
 
     /// The zoom that fits the diagram in the viewer's body.
-    fn viewer_fit(&self, window: &Window) -> f32 {
-        let Some(v) = &self.viewer else { return 1. };
+    fn viewer_fit(v: &Drawing, window: &Window) -> f32 {
         let size = window.viewport_size();
         // Window margins, toolbar and body padding.
         let aw = (size.width.as_f32() - 48. - 32.).max(100.);
-        let ah = (size.height.as_f32() - 48. - 44. - 32.).max(100.);
+        let ah = (size.height.as_f32() - TOP - 24. - TOOLBAR - 32.).max(100.);
         (aw / v.w).min(ah / v.h).clamp(ZOOM_MIN, ZOOM_MAX)
     }
 
     fn viewer_zoom(&mut self, factor: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        let fit = self.viewer_fit(window);
-        if let Some(v) = &mut self.viewer {
+        if let Some(v) = self.drawing_mut() {
+            let fit = Self::viewer_fit(v, window);
             v.zoom = factor.map(|f| (v.zoom.unwrap_or(fit) * f).clamp(ZOOM_MIN, ZOOM_MAX));
             cx.notify();
         }
     }
 
-    pub(crate) fn render_viewer(
+    /// Its tools, put in `toolbar`, and the diagram.
+    pub(crate) fn render_drawing(
         &self,
-        window: &mut Window,
+        v: &Drawing,
+        toolbar: Div,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let here = window.window_handle();
-        let v = self.viewer.as_ref().filter(|v| v.window == here)?;
+    ) -> (Div, AnyElement) {
         let pal = theme::palette(cx);
-        let zoom = v.zoom.unwrap_or_else(|| self.viewer_fit(window));
+        let zoom = v.zoom.unwrap_or_else(|| Self::viewer_fit(v, window));
         let image = v.hi.clone().unwrap_or_else(|| v.image.clone());
         let tool = |id: &'static str, glyph: &'static str, tip: &'static str| {
             Button::new(id)
@@ -849,16 +842,7 @@ impl BunshnApp {
                 .small()
                 .tooltip(tip)
         };
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .h(px(44.))
-            .px(px(12.))
-            .border_b_1()
-            .border_color(pal.border)
-            .text_size(px(theme::text::SM))
-            .text_color(pal.muted_fg)
+        let toolbar = toolbar
             .child(div().flex_1().child(v.kind.label()))
             .child(
                 tool("viewer-out", "zoom-out", "Zoom out (Ctrl+wheel)").on_click(cx.listener(
@@ -886,7 +870,7 @@ impl BunshnApp {
                     .small()
                     .tooltip("Actual size")
                     .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(v) = &mut app.viewer {
+                        if let Some(v) = app.drawing_mut() {
                             v.zoom = Some(1.);
                             cx.notify();
                         }
@@ -896,10 +880,6 @@ impl BunshnApp {
                 Clipboard::new("viewer-copy")
                     .value(v.src.clone())
                     .tooltip("Copy source"),
-            )
-            .child(
-                tool("viewer-close", "x", "Close (Esc)")
-                    .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx))),
             );
         let body = div()
             .id("viewer-body")
@@ -924,14 +904,14 @@ impl BunshnApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, ev: &MouseDownEvent, _, cx| {
-                    if let Some(v) = &mut app.viewer {
+                    if let Some(v) = app.drawing_mut() {
                         v.drag = Some((ev.position, v.scroll.offset()));
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _, cx| {
-                let Some(v) = &mut app.viewer else { return };
+                let Some(v) = app.drawing_mut() else { return };
                 let Some((start, off)) = v.drag else { return };
                 if !ev.dragging() {
                     v.drag = None;
@@ -949,7 +929,7 @@ impl BunshnApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _: &MouseUpEvent, _, cx| {
-                    if let Some(v) = &mut app.viewer {
+                    if let Some(v) = app.drawing_mut() {
                         v.drag = None;
                         cx.notify();
                     }
@@ -971,38 +951,7 @@ impl BunshnApp {
                             .h(px(v.h * zoom)),
                     ),
             );
-        Some(
-            div()
-                .id("viewer-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .p(px(24.))
-                .bg(hsla(
-                    0.,
-                    0.,
-                    0.,
-                    if cx.theme().is_dark() { 0.6 } else { 0.35 },
-                ))
-                .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx)))
-                .child(
-                    div()
-                        .id("viewer-card")
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(pal.border)
-                        .bg(pal.background)
-                        .overflow_hidden()
-                        // Clicks inside stay inside (the scrim closes).
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(toolbar)
-                        .child(body),
-                )
-                .into_any_element(),
-        )
+        (toolbar, body.into_any_element())
     }
 }
 

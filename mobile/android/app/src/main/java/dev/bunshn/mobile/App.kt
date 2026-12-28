@@ -75,6 +75,9 @@ class App : Application(), Listener {
         }
     }
 
+    /** The thread that is being opened with its Work list over it. */
+    var workOf: String? = null
+
     /** Cards with an answer typed or picked and not sent. */
     val answering = mutableSetOf<String>()
 
@@ -315,6 +318,8 @@ class App : Application(), Listener {
     }
 
     override fun offset(at: Long) = TimeZone.getDefault().getOffset(at) / 60_000
+
+    override fun unmetered() = !getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
 
     override fun glance() {
         // The core may already say so while it is made.

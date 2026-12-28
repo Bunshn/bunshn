@@ -2,7 +2,8 @@
 //! and Esc answer it only once it has been in view for a moment.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -11,6 +12,7 @@ use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
+use crate::reports::Hold;
 use crate::windows::UpdateAt as _;
 use crate::{
     BunshnApp,
@@ -25,9 +27,63 @@ const HELD: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(crate) struct Asked {
     /// The card in view that waits for an answer, and since when it is.
-    card: Rc<Cell<Option<(u64, Instant)>>>,
+    pub(crate) card: Rc<Cell<Option<(u64, Instant)>>>,
     /// The last time Enter went down.
     enter: Option<Instant>,
+    /// Which of its questions each request shows.
+    pub pages: HashMap<ApprovalId, usize>,
+    pub hold: Hold,
+    pub(crate) cards: Rc<RefCell<Cards>>,
+    /// The key that goes down now went to the open thread's own request.
+    pub on_card: bool,
+}
+
+/// Where a request stands in the chat; `true`: on the card of a sub-thread.
+type Place = (ApprovalId, bool, Bounds<Pixels>);
+
+/// Where the cards that can be answered stand in the chat.
+#[derive(Default)]
+pub(crate) struct Cards {
+    /// In the frame that is being laid out.
+    drawn: Vec<Place>,
+    /// In the last one, and the part of the window that the chat had.
+    last: Vec<Place>,
+    view: Bounds<Pixels>,
+    /// The user scrolls: what moves then moves as they want.
+    pub scrolled: bool,
+}
+
+impl Cards {
+    /// The chat is laid out, in `view`. True if there is another card under the pointer than in
+    /// the last frame, or another part of it: one that slides there brings no event of the mouse.
+    fn laid(&mut self, view: Bounds<Pixels>, pointer: Point<Pixels>) -> bool {
+        let last = std::mem::replace(&mut self.last, std::mem::take(&mut self.drawn));
+        let was_view = std::mem::replace(&mut self.view, view);
+        let scrolled = std::mem::take(&mut self.scrolled);
+        // The list may lay a card out twice: the last time counts.
+        let mut now = self.last.iter().rev();
+        let under = now.find(|(.., at)| at.contains(&pointer) && view.contains(&pointer));
+        let Some((id, _, at)) = under else {
+            return false;
+        };
+        let Some((.., was)) = last.iter().find(|(i, ..)| i == id) else {
+            return true;
+        };
+        let far = |a: Pixels, b: Pixels| (a - b).abs() > px(0.5);
+        if far(was.size.width, at.size.width) || far(was.size.height, at.size.height) {
+            return true;
+        }
+        // What covered the chat there may have gone, too.
+        !scrolled
+            && (far(was.top(), at.top())
+                || far(was.left(), at.left())
+                || !was_view.contains(&pointer))
+    }
+
+    /// The chat is not on show, or something is over it: what comes back is new.
+    pub fn hidden(&mut self) {
+        self.last.clear();
+    }
 }
 
 /// The card is in view now, or none is: what to remember, after `before`.
@@ -54,29 +110,75 @@ fn shows(list: &ListState, row: usize) -> bool {
 }
 
 impl BunshnApp {
-    /// The row of the approval that Enter and Esc answer, and its key.
+    /// The row of the approval that Enter and Esc answer, and its key. The next question of a
+    /// request must be seen first too.
     fn ask_row(&self) -> Option<(usize, u64)> {
         let id = &self.tl.pending_approval()?.id;
+        let page = self.asked.pages.get(id).copied().unwrap_or(0);
         let row = self.tl_rows.iter().rposition(|r| match r.row {
             Row::Item(at) => {
                 matches!(self.tl.items.get(at.ix), Some(Item::Approval(a)) if a.id == *id)
             }
             _ => false,
         })?;
-        Some((row, hash(&id.0)))
+        Some((row, hash(&format!("{} {page}", id.0))))
     }
 
-    /// Goes after the chat list: notes on every frame which card is in view.
-    pub(crate) fn note_ask(&self) -> impl IntoElement + use<> {
+    /// Goes on a card of the chat, over all of it: notes where that is.
+    pub(crate) fn note_card(&self, id: &ApprovalId, kid: bool) -> impl IntoElement + use<> {
+        let (cards, id) = (self.asked.cards.clone(), id.clone());
+        canvas(
+            move |at, _, _| {
+                let drawn = &mut cards.borrow_mut().drawn;
+                drawn.retain(|(i, ..)| *i != id);
+                drawn.push((id, kid, at));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    /// The sub-thread's request whose card the pointer was on in the last frame.
+    pub(crate) fn pointed(&self, window: &Window) -> Option<ApprovalId> {
+        // Windows of a test are never hovered.
+        let here = window.is_window_hovered() || cfg!(test);
+        let pointer = window.mouse_position();
+        let here = here && self.tl_list.viewport_bounds().contains(&pointer);
+        let cards = self.asked.cards.borrow();
+        let mut kids = cards.last.iter().filter(|(_, kid, _)| here && *kid);
+        let under = kids.find(|(.., at)| at.contains(&pointer));
+        under.map(|(id, ..)| id.clone())
+    }
+
+    /// Goes after the chat list: notes on every frame which card is in view, and turns the answers
+    /// off for a moment when one has slid under the pointer.
+    pub(crate) fn note_ask(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (cards, app) = (self.asked.cards.clone(), cx.weak_entity());
+        let over = self.viewer.is_some() || self.palette.is_some();
         let (card, list, ask) = (
             self.asked.card.clone(),
             self.tl_list.clone(),
             self.ask_row(),
         );
         canvas(
-            move |_, _, _| {
+            move |_, window, cx| {
                 let key = ask.filter(|(row, _)| shows(&list, *row)).map(|(_, k)| k);
                 card.set(note(card.get(), key, Instant::now()));
+                let mut cards = cards.borrow_mut();
+                let slid = cards.laid(list.viewport_bounds(), window.mouse_position());
+                if !cards.last.is_empty() && (over || window.has_active_dialog(cx)) {
+                    cards.hidden();
+                } else if slid {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| {
+                            app.moved(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                }
             },
             |_, _, _, _| {},
         )
@@ -84,16 +186,16 @@ impl BunshnApp {
         .size_0()
     }
 
-    /// Whether a key may answer the approval that waits. Not while a dialog is open: that can come
-    /// with the keyboard still in the message box, and the key is meant for it.
+    /// Whether a key may answer the approval that waits. Not while a dialog or a picture is open:
+    /// that can come with the keyboard still in the message box, and the key is meant for it.
     pub(crate) fn ask_seen(&self, window: &mut Window, cx: &mut App) -> bool {
         self.ask_row().is_some_and(|(row, key)| {
             shows(&self.tl_list, row) && seen(self.asked.card.get(), key, Instant::now())
-        }) && !window.has_active_dialog(cx)
+        }) && !self.covered(window, cx)
     }
 
-    /// Enter in the message box. It allows the approval that waits (or submits the answers to a
-    /// question), denies it with what is typed, or sends that as a message.
+    /// Enter in the message box. It allows the approval that waits (or goes on to the next question
+    /// and submits the answers on the last one), denies it with what is typed, or sends that as a message.
     pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let last = self.asked.enter.replace(now);
@@ -132,7 +234,7 @@ impl BunshnApp {
         }
         // Comments alone answer nothing: they wait for the next message.
         match (nothing, question) {
-            (true, true) => self.submit_question(id, cx),
+            (true, true) => self.question_on(id, cx),
             (true, false) => self.allow(id, cx),
             (false, _) => self.deny_with(id, typed, window, cx),
         }
@@ -174,16 +276,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bunshn_protocol::{ApprovalId, Request};
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{Bounds, Entity, TestAppContext, VisualTestContext, point, px, size};
 
-    use super::{note, seen};
+    use super::{Cards, note, seen};
     use crate::timeline::ApprovalItem;
 
     /// A key typed on the card goes to the server alone, and the card keeps nothing of it.
     #[gpui_kit::test]
     fn a_key_leaves_the_card_once(cx: &mut gpui_kit::TestAppContext) {
         use crate::{drawn, timeline::Item};
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
         let id = ApprovalId("a".into());
         app.update_in(cx, |app, window, cx| {
@@ -246,7 +348,7 @@ mod tests {
         use crate::{drawn, timeline::Item, timeline::TimelineState};
         use bunshn_client::unsent::{answer, answers_in};
         use bunshn_protocol::{Event, HalfAnswer, MessageTo, Question, ThreadId};
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
         let (thread_id, approval_id) = (ThreadId("t1".into()), ApprovalId("a".into()));
         let to = MessageTo::Answer(thread_id.clone(), approval_id.clone());
@@ -339,14 +441,61 @@ mod tests {
             app.submit_question(approval_id.clone(), cx);
             let early = sent();
             assert_eq!(early.0, 0);
-            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            let wait =
+                || std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            wait();
+            app.submit_question(approval_id.clone(), cx);
+            let part = sent();
+            assert_eq!(part.0, 0, "the second one has no answer");
+            app.question_on(approval_id.clone(), cx);
+            app.toggle_pick(&approval_id, 1, "B", true, cx);
+            wait();
             app.submit_question(approval_id.clone(), cx);
             let later = sent();
             assert_eq!(later.0, 1);
-            for c in all.into_iter().chain(early.1).chain(later.1) {
+            for c in all.into_iter().chain(early.1).chain(part.1).chain(later.1) {
                 let _ = c.reply.try_send(Err("test over".into()));
             }
         });
+    }
+
+    #[core::prelude::v1::test]
+    fn only_what_moves_under_the_pointer_has_slid() {
+        type Card = (&'static str, f32, f32);
+        let area = |top: f32, wide: f32, high: f32| {
+            Bounds::new(point(px(0.), px(top)), size(px(wide), px(high)))
+        };
+        let slid = |last: &[Card], now: &[Card], view: [f32; 2], wide: [f32; 2], scrolled| {
+            let place = |wide| {
+                move |&(id, top, high): &Card| (ApprovalId(id.into()), true, area(top, wide, high))
+            };
+            let mut cards = Cards {
+                last: last.iter().map(place(wide[0])).collect(),
+                drawn: now.iter().map(place(wide[1])).collect(),
+                view: area(0., 500., view[0]),
+                scrolled,
+            };
+            cards.laid(area(0., 500., view[1]), point(px(50.), px(150.)))
+        };
+        let last = [("a", 0., 90.), ("b", 100., 90.)];
+        let moved = |now: &[Card]| slid(&last, now, [500.; 2], [100.; 2], false);
+        assert!(!moved(&last));
+        // Another card moved, or went.
+        assert!(!moved(&[("a", 5., 90.), ("b", 100., 90.)]));
+        assert!(!moved(&[("b", 100., 90.)]));
+        assert!(!moved(&[("a", 0., 90.)]));
+        // This one moved, grew, or took the place of the other.
+        assert!(moved(&[("b", 80., 90.)]));
+        assert!(moved(&[("b", 100., 120.)]));
+        assert!(moved(&[("a", 100., 90.)]));
+        // It is new, it got wider, or what covered it there has gone.
+        assert!(slid(&[], &last, [500.; 2], [100.; 2], false));
+        assert!(slid(&last, &last, [500.; 2], [40., 100.], false));
+        assert!(slid(&last, &last, [120., 500.], [100.; 2], false));
+        // The user's own scrolling moves it, but brings no new one.
+        let scrolled = |last: &[Card], now: &[Card]| slid(last, now, [500.; 2], [100.; 2], true);
+        assert!(!scrolled(&last, &[("b", 80., 90.)]));
+        assert!(scrolled(&last[..1], &last));
     }
 
     #[core::prelude::v1::test]
@@ -462,6 +611,251 @@ mod tests {
         }
     }
 
+    /// Esc closes a picture shown large and answers nothing; the next one is for the card again.
+    #[gpui_kit::test]
+    fn no_key_reaches_the_card_behind_a_picture(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+        });
+        picture(&app, cx);
+        for key in ["enter", "space"] {
+            press(key, cx);
+            assert!(app.read_with(cx, |app, _| app.viewer.is_some()), "{key}");
+        }
+        press("escape", cx);
+        draw(cx);
+        assert_eq!(answered(&asked), 0);
+        assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+        std::thread::sleep(super::SEEN + Duration::from_millis(20));
+        press("escape", cx);
+        assert_eq!(answered(&asked), 1);
+    }
+
+    /// Nobody has seen a card that came behind a picture: its time starts when the picture closes.
+    #[gpui_kit::test]
+    fn a_card_that_came_behind_a_picture_is_new_after_it(cx: &mut TestAppContext) {
+        let answers = ["escape", "enter"].map(|key| {
+            let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+            let card = app.update_in(cx, |app, window, cx| {
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                let card = app.tl.items.pop().expect("the card");
+                app.sync_timeline(false);
+                cx.notify();
+                card
+            });
+            draw(cx);
+            picture(&app, cx);
+            app.update(cx, |app, cx| {
+                app.tl.items.push(card);
+                app.sync_timeline(false);
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+            std::thread::sleep(
+                super::SEEN.max(bunshn_client::asks::QUIET) + Duration::from_millis(20),
+            );
+            press("escape", cx);
+            assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+            press(key, cx);
+            answered(&asked)
+        });
+        assert_eq!(answers, [0, 0], "Esc, Enter");
+    }
+
+    /// The keyboard went to a box behind the picture, and Enter came before the next frame.
+    #[gpui_kit::test]
+    fn enter_sends_nothing_from_a_box_behind_a_picture(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        let kid = bunshn_protocol::ThreadId("t2".into());
+        app.update_in(cx, |app, window, cx| {
+            let mut t = crate::drawn::working(2);
+            t.parent_id = Some(bunshn_protocol::ThreadId("t1".into()));
+            app.threads.push(t);
+            app.open_kid_panel(kid.clone(), window, cx);
+        });
+        draw(cx);
+        let boxes = app.read_with(cx, |app, _| {
+            [app.input.clone(), app.kids.inputs[&kid].clone()]
+        });
+        for (at, input) in boxes.into_iter().enumerate() {
+            for covered in [true, false] {
+                app.update_in(cx, |_, window, cx| {
+                    input.update(cx, |i, cx| i.set_value("hello", window, cx));
+                });
+                if covered {
+                    picture(&app, cx);
+                }
+                cx.update(|window, cx| {
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+                });
+                cx.run_until_parked();
+                let left = input.read_with(cx, |i, _| i.value().to_string());
+                assert_eq!(left.trim() == "hello", covered, "box {at}: {left:?}");
+                if covered {
+                    assert_eq!(answered(&asked), 0);
+                }
+                app.update(cx, |app, cx| app.close_viewer(cx));
+                draw(cx);
+            }
+        }
+    }
+
+    /// A picture, larger than the window, shown over the main one.
+    fn picture(app: &Entity<crate::BunshnApp>, cx: &mut VisualTestContext) {
+        app.update_in(cx, |app, window, cx| {
+            app.note_press(window, cx);
+            let source = crate::linked_image::Source::Web("https://a.test/a.png".parse().unwrap());
+            app.linked_images.update(cx, |cache, _| {
+                if cache.state(&source).is_none() {
+                    cache.put(source.clone(), 3000, 2000)
+                }
+            });
+            app.open_picture(source, window, cx);
+        });
+        draw(cx);
+    }
+
+    /// Down and up: a button takes Enter and Space only then.
+    fn press(key: &'static str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    }
+
+    /// How many answers, or messages, went to the server.
+    fn answered(asked: &async_channel::Receiver<crate::net::Cmd>) -> usize {
+        let all = std::iter::from_fn(|| asked.try_recv().ok());
+        let answer = |c: &crate::net::Cmd| {
+            matches!(
+                c.req,
+                Request::AnswerApproval { .. }
+                    | Request::AnswerQuestion { .. }
+                    | Request::AllowWithKeys { .. }
+                    | Request::SendPrompt { .. }
+            )
+        };
+        let all: Vec<_> = all.collect();
+        let n = all.iter().filter(|c| answer(c)).count();
+        all.into_iter().for_each(|c| std::mem::forget(c.reply));
+        n
+    }
+
+    /// The button with the percentage goes when it is pressed, and the keyboard was on it.
+    #[gpui_kit::test]
+    fn a_button_that_goes_leaves_the_keyboard_in_the_viewer(cx: &mut TestAppContext) {
+        for tabs in 1..=12 {
+            let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+            picture(&app, cx);
+            press("+", cx);
+            draw(cx);
+            assert!(cx.debug_bounds("image-fit").is_some());
+            // Copy, download, close, and this one.
+            for _ in 0..4 {
+                press("tab", cx);
+                draw(cx);
+            }
+            press("enter", cx);
+            draw(cx);
+            assert!(cx.debug_bounds("image-fit").is_none(), "it was pressed");
+            for _ in 0..tabs {
+                press("tab", cx);
+                draw(cx);
+            }
+            press("enter", cx);
+            assert_eq!(answered(&asked), 0, "after {tabs}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_allow_while_a_picture_is_open(cx: &mut TestAppContext) {
+        any_keys(("Bash", r#"{"command":"ls"}"#), cx);
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_send_a_key_while_a_picture_is_open(cx: &mut TestAppContext) {
+        let keys = r#"{"name":"x","source":"npx x","keys":["API_KEY"]}"#;
+        any_keys(("bunshn__add_mcp_server", keys), cx);
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_pick_while_a_picture_is_open(cx: &mut TestAppContext) {
+        any_keys(("AskUserQuestion", "{}"), cx);
+    }
+
+    /// Whatever has the keyboard, and whatever is pressed, nothing is answered.
+    fn any_keys(ask: (&str, &str), cx: &mut TestAppContext) {
+        use crate::timeline::Item;
+        let (app, asked, cx) = waiting(ask, cx);
+        if ask.0 == "AskUserQuestion" {
+            app.update_in(cx, |app, window, cx| {
+                app.tl.apply(bunshn_protocol::Event::QuestionAsked {
+                    thread_id: bunshn_protocol::ThreadId("t1".into()),
+                    approval_id: ApprovalId("a".into()),
+                    questions: vec![bunshn_protocol::Question {
+                        header: String::new(),
+                        question: "Which?".into(),
+                        options: vec![bunshn_protocol::QuestionOption {
+                            label: "One".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: true,
+                        allow_other: true,
+                    }],
+                });
+                app.ensure_question_inputs(window, cx);
+                cx.notify();
+            });
+            draw(cx);
+        }
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        // The same presses each time, in no order.
+        let mut seed = 7_u32;
+        for step in 0..240 {
+            if app.read_with(cx, |app, _| app.viewer.is_none()) {
+                picture(&app, cx);
+            }
+            // Now and then the keyboard is behind it, before it is drawn again: in the message
+            // box, the card's field, or up to all of the card's buttons.
+            if step % 3 == 0 {
+                app.update_in(cx, |app, window, cx| match step / 3 % 4 {
+                    0 => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                    1 => window.focus(&app.chat_focus, cx),
+                    2 => match app.tl.items.last() {
+                        Some(Item::Approval(a)) if !a.keys.is_empty() => {
+                            a.keys[0].1.clone().update(cx, |i, cx| i.focus(window, cx))
+                        }
+                        _ => window.focus(&app.focus, cx),
+                    },
+                    _ => {
+                        app.input.update(cx, |i, cx| i.focus(window, cx));
+                        for _ in 0..step / 12 % 6 {
+                            window.focus_prev(cx);
+                        }
+                    }
+                });
+            }
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let key = ["tab", "enter", "space", "escape", "shift-tab", "enter"]
+                [(seed >> 16) as usize % 6];
+            press(key, cx);
+            assert_eq!(answered(&asked), 0, "{key} at {step}, {}", ask.0);
+            let picked = app.read_with(cx, |app, _| match app.tl.items.last() {
+                Some(Item::Approval(a)) => a.picks.iter().any(|p| !p.is_empty()),
+                _ => false,
+            });
+            assert!(!picked, "{key} at {step}");
+            if seed & 0x10000 == 0 {
+                draw(cx);
+            }
+        }
+    }
+
     /// The keyboard stays in the text box while a dialog opens beside it: the next key may be meant
     /// for that one.
     #[gpui_kit::test]
@@ -532,5 +926,47 @@ mod tests {
             }
         }
         assert_eq!(answered, cases[4..], "only without a dialog");
+    }
+
+    /// What the server never loads is not offered.
+    #[gpui_kit::test]
+    fn settings_that_cannot_be_loaded_have_no_such_button(cx: &mut TestAppContext) {
+        use bunshn_client::words::PROJECT_ASK;
+        for (json, loads) in [("{}", true), (r#"{"cannot_load":"x"}"#, false)] {
+            let (_, _, cx) = waiting((PROJECT_ASK, json), cx);
+            draw(cx);
+            assert_eq!(cx.debug_bounds("allow-once").is_some(), loads, "{json}");
+            assert!(cx.debug_bounds("deny").is_some());
+        }
+    }
+
+    /// Whether a project's own settings are loaded is answered with a click alone.
+    #[gpui_kit::test]
+    fn no_key_loads_a_projects_settings(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        for (tool, by_key) in [("Bash", true), (bunshn_client::words::PROJECT_ASK, false)] {
+            for key in ["enter", "escape"] {
+                let (app, asked, cx) = waiting((tool, r#"{"command":"ls"}"#), cx);
+                app.update_in(cx, |app, window, cx| {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                    assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+                });
+                draw(cx);
+                app.update(cx, |app, _| {
+                    let since = Instant::now().checked_sub(super::SEEN * 2).unwrap();
+                    if let Some((card, _)) = app.asked.card.get() {
+                        app.asked.card.set(Some((card, since)));
+                    }
+                });
+                cx.simulate_keystrokes(key);
+                cx.run_until_parked();
+                let mut answered = false;
+                while let Ok(cmd) = asked.try_recv() {
+                    answered |= matches!(cmd.req, Request::AnswerApproval { .. });
+                    std::mem::forget(cmd.reply);
+                }
+                assert_eq!(answered, by_key, "{tool} {key}");
+            }
+        }
     }
 }

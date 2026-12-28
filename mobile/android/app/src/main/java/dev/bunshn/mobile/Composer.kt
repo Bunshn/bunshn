@@ -70,6 +70,7 @@ import uniffi.bunshn_mobile_core.Hold
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Queued
 import uniffi.bunshn_mobile_core.Status
+import uniffi.bunshn_mobile_core.Worker
 
 /** Messages that wait for the end of the turn. A tap takes one back into the message box, which is
  * right under them unless `alone`. */
@@ -242,6 +243,7 @@ fun Composer(
     onSend: () -> Unit,
     onRequest: () -> Unit,
     onWork: () -> Unit,
+    onWorker: (Worker) -> Unit,
 ) {
     val dictation = app.dictation
     val recording = dictation.listening
@@ -286,7 +288,7 @@ fun Composer(
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        WorkingBar(app, chat, version, asked, onRequest, onWork)
+        WorkingBar(app, chat, version, asked, onRequest, onWork, onWorker)
         LinkNote(app, link)
         ErrorNote(error)
         WritingDown(dictation, chat.hold)

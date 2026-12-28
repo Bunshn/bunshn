@@ -359,7 +359,12 @@ impl BunshnApp {
     }
 
     /// Open the Session tab with the card `key` unfolded and in sight.
-    fn open_card(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_card(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The Usage card is folded unless the user opened it, the others are the other way round.
         let flipped = &mut self.settings.cards_flipped;
         match (key == "usage", flipped.iter().position(|k| k == key)) {

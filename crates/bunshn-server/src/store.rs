@@ -18,9 +18,9 @@ use bunshn_protocol::{
     LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
     MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge,
     PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError,
-    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, Snapshot,
-    Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall,
-    TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, ShownPlace,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -87,6 +87,8 @@ pub struct Store {
     pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
+    /// Here for the same reason: whether Claude may load a project's settings.
+    pub(crate) project_answers: crate::project_trust::Answers,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
     /// The last reading of each harness's plan.
@@ -124,10 +126,15 @@ pub struct ThreadCtx {
     /// The prompt as the user wrote it, without what the server puts before it: only the files it
     /// names go along as images.
     pub asked: String,
+    /// What Bunshn says before this prompt; the chat does not show it (`questions.rs`).
+    pub before: String,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
     pub rewind_note: Option<String>,
     /// The turn works on the thread's goal.
     pub goal: Option<crate::goal::GoalRun>,
+    /// Claude gets the prompt without the project's settings, whatever is said meanwhile
+    /// (`project_trust.rs`).
+    pub closed: bool,
 }
 
 impl ThreadCtx {
@@ -368,6 +375,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
     // 1 for the user's answer to a question of the agent: a failed turn does not hold it back.
     ("prompt_queue", "answer", "INTEGER NOT NULL DEFAULT 0"),
+    // Unix ms it was written, which its place in the queue does not say.
+    ("prompt_queue", "written", "INTEGER NOT NULL DEFAULT 0"),
     // Its place, once the queue was reordered; NULL is the order they came in (`seq`).
     ("prompt_queue", "ord", "INTEGER"),
     // An agent question approval's `Vec<Question>` (postcard).
@@ -388,6 +397,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
     // 1 while a sub-thread's turn has ended and its parent is still to be told; 0 once settled.
     ("turns", "report_due", "INTEGER"),
+    // The document its agent showed last in that turn, as a `ShownPlace` in JSON.
+    ("turns", "shown", "TEXT"),
+    // Unix ms the user wrote the message of their own that began it; NULL if none did.
+    ("turns", "user_wrote_at", "INTEGER"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `handoff::Pending` as JSON while the agent has yet to get the conversation.
@@ -744,6 +757,7 @@ impl Store {
         db.execute_batch(crate::devices::SCHEMA)?;
         db.execute_batch(crate::notes::SCHEMA)?;
         db.execute_batch(crate::goal::SCHEMA)?;
+        db.execute_batch(crate::questions::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -766,6 +780,7 @@ impl Store {
         crate::setup::set_up(&db)?;
         db.execute_batch(crate::repo_actions::SCHEMA)?;
         db.execute_batch(crate::skill_ask::SCHEMA)?;
+        db.execute_batch(crate::project_trust::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -801,6 +816,7 @@ impl Store {
             setup_news: Default::default(),
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
+            project_answers: Default::default(),
             held_projects: Default::default(),
             limits_read: Vec::new(),
             suggested_early: Default::default(),
@@ -810,7 +826,7 @@ impl Store {
     }
 
     /// Agent processes do not survive a server restart: settle their threads, drop pending
-    /// approvals, and give projects from older databases a default thread.
+    /// approvals but for the questions that wait after their turn (`questions.rs`), and give projects from older databases a default thread.
     fn recover(&mut self) -> Result<()> {
         let missing: Vec<(String, String)> = self
             .db
@@ -823,10 +839,24 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
-            tx.execute("DELETE FROM approvals", []).map_err(internal)?;
-            // The answers begun to them.
-            tx.execute("DELETE FROM unsent WHERE box LIKE '{\"Answer\":%'", [])
+            // A turn that was cut off asks nothing.
+            tx.execute("DELETE FROM open_questions WHERE approval_id IS NULL", [])
                 .map_err(internal)?;
+            let waits = "(SELECT approval_id FROM open_questions)";
+            tx.execute(
+                &format!("DELETE FROM approvals WHERE approval_id NOT IN {waits}"),
+                [],
+            )
+            .map_err(internal)?;
+            // The answers begun to them.
+            tx.execute(
+                &format!(
+                    "DELETE FROM unsent WHERE box LIKE '{{\"Answer\":%'
+                     AND json_extract(box, '$.Answer[1]') NOT IN {waits}"
+                ),
+                [],
+            )
+            .map_err(internal)?;
             // MCP tokens of threads deleted before deletion took them along.
             tx.execute(
                 "DELETE FROM config WHERE key LIKE 'mcp:%' AND value NOT IN (SELECT id FROM threads)",
@@ -834,7 +864,10 @@ impl Store {
             )
             .map_err(internal)?;
             tx.execute(
-                "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
+                &format!(
+                    "UPDATE waits SET ended_at = ?1
+                     WHERE ended_at IS NULL AND approval_id NOT IN {waits}"
+                ),
                 [now_ms()],
             )
             .map_err(internal)?;
@@ -1296,6 +1329,34 @@ impl Store {
                 |r| Ok(TurnId(r.get(0)?)),
             )
             .ok()
+    }
+
+    /// The agent of `thread` shows `place`. A document is named in the report of its turn.
+    pub fn shown(&self, thread: &ThreadId, place: &ShownPlace) -> Result<(), ProtoError> {
+        if !matches!(place, ShownPlace::File { .. } | ShownPlace::Page(_)) {
+            return Ok(());
+        }
+        let Some(turn) = self.open_turn(thread) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(place).map_err(internal)?;
+        self.db
+            .execute(
+                "UPDATE turns SET shown = ?2 WHERE turn_id = ?1",
+                [&turn.0, &json],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// The document that was shown last in `turn`.
+    pub fn document(&self, turn: &TurnId) -> Option<ShownPlace> {
+        let shown = self.db.query_row(
+            "SELECT shown FROM turns WHERE turn_id = ?1",
+            [&turn.0],
+            |r| r.get::<_, Option<String>>(0),
+        );
+        serde_json::from_str(&shown.ok()??).ok()
     }
 
     /// Append a system note to a thread's timeline.
@@ -2498,10 +2559,12 @@ impl Store {
 
     /// `/clear`: forget the thread's session and how full its context was, and say so.
     pub fn clear_context(&mut self, thread_id: &ThreadId, text: &str) -> Result<(), ProtoError> {
-        if self.ctx(thread_id)?.thread.status != ThreadStatus::Idle {
+        if !self.free(&self.ctx(thread_id)?.thread) {
             return Err(bad("a turn is already in progress"));
         }
         self.mutate(|tx, events| {
+            crate::questions::dismiss(tx, events, thread_id)?;
+            set_status(tx, events, thread_id, ThreadStatus::Idle)?;
             crate::resume::clear(tx, events, thread_id)?;
             crate::goal::clear(tx, events, thread_id)?;
             tx.execute(
@@ -2590,8 +2653,10 @@ impl Store {
                         folders,
                         session_id: r.get("session_id")?,
                         asked: String::new(),
+                        before: String::new(),
                         rewind_note: r.get("rewind_note")?,
                         goal: None,
+                        closed: false,
                     })
                 },
             )
@@ -2619,13 +2684,14 @@ impl Store {
         Ok(p.folder().map(PathBuf::from))
     }
 
-    /// Record the user's prompt and start a turn: the thread becomes Working.
+    /// Record the user's prompt and start a turn: the thread becomes Working. Questions that wait
+    /// for the user are closed by it.
     pub fn begin_turn(
         &mut self,
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
-        self.begin(thread_id, text, false)
+        self.begin(thread_id, text, false, false)
     }
 
     /// As [`Self::begin_turn`], for a thread that goes on after a usage limit.
@@ -2634,7 +2700,7 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
-        self.begin(thread_id, text, true)
+        self.begin(thread_id, text, true, false)
     }
 
     fn begin(
@@ -2642,9 +2708,10 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
         resumed: bool,
+        own: bool,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
         let mut ctx = self.ctx(thread_id)?;
-        if ctx.thread.status != ThreadStatus::Idle {
+        if !self.free(&ctx.thread) {
             return Err(bad("a turn is already in progress"));
         }
         let me = &ctx.thread;
@@ -2670,6 +2737,9 @@ impl Store {
         let turn_id = TurnId(new_id());
         let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
+            if !own {
+                crate::questions::dismiss(tx, events, thread_id)?;
+            }
             crate::resume::began(tx, events, thread_id, resumed)?;
             crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
@@ -2742,7 +2812,8 @@ impl Store {
     }
 
     /// A turn the agent began by itself. `why` stands in for the prompt: the apps pair each turn
-    /// with a user message. What the next prompt has to tell the agent still waits for that one.
+    /// with a user message. What the next prompt has to tell the agent still waits for that one,
+    /// and questions for the user stay open.
     pub fn begin_own_turn(
         &mut self,
         thread_id: &ThreadId,
@@ -2752,7 +2823,7 @@ impl Store {
         if self.restarting {
             return Err(bad("Bunshn is restarting to update"));
         }
-        let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
+        let (ctx, turn_id) = self.begin(thread_id, why, false, true)?;
         self.keep_rewind_note(thread_id, ctx.rewind_note.as_deref());
         Ok((ctx, turn_id))
     }
@@ -2908,7 +2979,9 @@ impl Store {
                 .map_err(internal)?;
                 // An approval still open when the turn ends was dropped with it.
                 tx.execute(
-                    "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
+                    "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL
+                     AND approval_id NOT IN
+                         (SELECT approval_id FROM open_questions WHERE approval_id IS NOT NULL)",
                     params![thread_id.0, now_ms()],
                 )
                 .map_err(internal)?;
@@ -2937,6 +3010,7 @@ impl Store {
             // After them: a client hears of the limit first.
             if changed > 0 {
                 crate::goal::turn_over(tx, events, thread_id, &end, usage)?;
+                crate::questions::turn_over(tx, events, thread_id, turn_id, ok)?;
             }
             match status {
                 Some(s) => set_status(tx, events, thread_id, s),
@@ -3106,7 +3180,7 @@ impl Store {
         Ok((self.target(thread_id)?, commit, live))
     }
 
-    /// For a thread that is idle, has not changed since `before` and whose agent waits for no
+    /// For a thread that is idle or only waits with questions, has not changed since `before` and whose agent waits for no
     /// timer: when its first tool call since `start` began, or `i64::MAX` if it made none, or is
     /// deleted. `None` for a thread in use. All in Unix milliseconds.
     pub fn quiet(&self, id: &ThreadId, before: i64, start: i64) -> Option<i64> {
@@ -3114,7 +3188,11 @@ impl Store {
             "SELECT COALESCE((SELECT MIN(c.started_at) FROM tool_calls c
                               WHERE c.thread_id = t.id AND c.started_at >= ?3), ?4)
              FROM (SELECT 1) LEFT JOIN threads t ON t.id = ?1
-             WHERE t.id IS NULL OR (t.updated_at <= ?2 AND t.status = ?5 AND NOT EXISTS
+             WHERE t.id IS NULL OR (t.updated_at <= ?2 AND (t.status = ?5
+                 OR EXISTS (SELECT 1 FROM open_questions q WHERE q.thread_id = t.id
+                            AND q.approval_id IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.thread_id = t.id
+                                    AND u.finished_at IS NULL)) AND NOT EXISTS
                  (SELECT 1 FROM json_each(t.timers) WHERE value > ?2))",
             params![
                 id.0,
@@ -3148,7 +3226,7 @@ impl Store {
         let shares = !ctx.folders.is_empty();
         let mut beside = self.threads()?;
         beside.retain(|t| t.project_id == me.project_id && (shares || t.workspace == me.workspace));
-        if beside.iter().any(|t| t.status != ThreadStatus::Idle) {
+        if beside.iter().any(|t| !self.free(t)) {
             return Err(bad("another thread is working in this checkout"));
         }
         if beside.iter().any(|t| self.held.contains(&t.id)) {
@@ -3180,7 +3258,7 @@ impl Store {
             if self.held.contains(&t.id) {
                 return Err(bad("the checkout is already being changed"));
             }
-            if t.status == ThreadStatus::Idle || (t.id == p.id && caller == Some(&p.id)) {
+            if self.free(t) || (t.id == p.id && caller == Some(&p.id)) {
                 continue;
             }
             let side = |t: &Thread| t.origin == Some(ThreadOrigin::Side);
@@ -3210,7 +3288,7 @@ impl Store {
             if self.held.contains(&t.id) {
                 return Err(bad("the checkout is already being changed"));
             }
-            if t.status != ThreadStatus::Idle {
+            if !self.free(&t) {
                 return Err(bad(if t.id == *thread_id {
                     "a turn is in progress; try again after it".to_owned()
                 } else {
@@ -4309,7 +4387,8 @@ impl Store {
         if archived {
             let mut aside = false;
             let threads = self.threads()?;
-            let busy = |t: &&Thread| t.status != ThreadStatus::Idle && ids.contains(&t.id.0);
+            // A question that waits is declined with it.
+            let busy = |t: &&Thread| ids.contains(&t.id.0) && !self.free(t);
             for t in threads.iter().filter(busy) {
                 // Up to the thread itself, which may be in a side chat.
                 aside = crate::limits::upward(&threads, t)
@@ -4330,6 +4409,9 @@ impl Store {
         self.mutate(|tx, events| {
             for id in ids {
                 let id = ThreadId(id);
+                if archived {
+                    crate::questions::refuse(tx, events, &id)?;
+                }
                 tx.execute(
                     "UPDATE threads SET archived = ?2,
                      settled_at = iif(?2 OR settled_at IS NULL, settled_at, ?3) WHERE id = ?1",
@@ -4347,7 +4429,7 @@ impl Store {
     }
 
     /// A thread and all its descendants.
-    fn subtree(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+    pub(crate) fn subtree(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
         self.db
             .prepare(
                 "WITH RECURSIVE tree(id) AS (
@@ -4417,7 +4499,7 @@ impl Store {
                     "a project's default thread and the orchestrator cannot be deleted",
                 ));
             }
-            if t.status != ThreadStatus::Idle {
+            if !self.free(t) {
                 return Err(bad("stop the thread (and its sub-threads) before deleting"));
             }
             doomed
@@ -4517,6 +4599,8 @@ impl Store {
                     "scratch",
                     "handoffs",
                     "fork_base",
+                    "open_questions",
+                    "answered",
                     "moves",
                     "stashes",
                 ] {
@@ -4555,6 +4639,8 @@ impl Store {
                 tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM skills_trust WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM project_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
@@ -5333,8 +5419,8 @@ impl Store {
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "INSERT INTO prompt_queue(thread_id, text, user) VALUES (?1, ?2, ?3)",
-                params![thread.0, text, user],
+                "INSERT INTO prompt_queue(thread_id, text, user, written) VALUES (?1, ?2, ?3, ?4)",
+                params![thread.0, text, user, now_ms()],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -5344,26 +5430,24 @@ impl Store {
     }
 
     /// Put a popped prompt back, at the front.
-    /// `answer`: as `pop_prompt` said.
-    pub fn requeue(&mut self, p: &QueuedPrompt, answer: bool) -> Result<(), ProtoError> {
-        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user, answer)
+    /// `queued`: as `pop_prompt` said.
+    pub fn requeue(&mut self, p: &QueuedPrompt, queued: Queued) -> Result<(), ProtoError> {
+        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user, queued)
     }
 
-    /// Queue the user's answer to a question of the agent, ahead of the rest.
-    pub fn queue_answer(&mut self, thread: &ThreadId, text: &str) -> Result<(), ProtoError> {
-        self.put_first(thread, None, text, true, true)?;
-        self.sent(MessageTo::Thread(thread.clone()), text);
-        Ok(())
-    }
-
-    /// Queue `text` for `thread` ahead of the rest.
+    /// Queue `text`, `written` then, for `thread` ahead of the rest.
     pub fn queue_first(
         &mut self,
         thread: &ThreadId,
         text: &str,
         user: bool,
+        written: i64,
     ) -> Result<(), ProtoError> {
-        self.put_first(thread, None, text, user, false)?;
+        let queued = Queued {
+            answer: false,
+            written,
+        };
+        self.put_first(thread, None, text, user, queued)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
     }
@@ -5374,18 +5458,9 @@ impl Store {
         id: Option<i64>,
         text: &str,
         user: bool,
-        answer: bool,
+        queued: Queued,
     ) -> Result<(), ProtoError> {
-        self.mutate(|tx, events| {
-            tx.execute(
-                "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, ord)
-                 VALUES (?1, ?2, ?3, ?4, ?5,
-                 (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
-                params![id, thread.0, text, user, answer],
-            )
-            .map_err(internal)?;
-            queue_changed(tx, events, thread)
-        })
+        self.mutate(|tx, events| insert_first(tx, events, thread, id, text, user, queued))
     }
 
     pub fn first_queued(&self, thread: &ThreadId) -> Option<i64> {
@@ -5394,12 +5469,17 @@ impl Store {
     }
 
     /// Take the queued prompt `id` of `thread` out, wherever it stands.
-    pub fn take_queued(&mut self, thread: &ThreadId, id: i64) -> Result<QueuedPrompt, ProtoError> {
+    pub fn take_queued(
+        &mut self,
+        thread: &ThreadId,
+        id: i64,
+    ) -> Result<(QueuedPrompt, Queued), ProtoError> {
         let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
         let p =
             (queue.into_iter().find(|p| p.id == id)).ok_or_else(|| not_found("queued prompt"))?;
+        let queued = queued_as(&self.db, id).map_err(internal)?;
         self.cancel_queued(thread, id)?;
-        Ok(p)
+        Ok((p, queued))
     }
 
     /// Only of the user's own: what an agent or an automation sent is not theirs to put words in.
@@ -5463,36 +5543,44 @@ impl Store {
     }
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
-    /// `users`: only one of the user, whatever is before it. With it, whether it is the user's answer
-    /// to a question: a failed turn does not hold that.
+    /// `users`: questions wait there, so only one that the user wrote after them, whatever is
+    /// before it. A failed turn does not hold an answer.
     pub fn pop_prompt(
         &mut self,
         thread: &ThreadId,
         users: bool,
-    ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
+    ) -> Result<Option<(QueuedPrompt, Queued)>, ProtoError> {
         // After a usage limit the thread goes on first, and a new worktree is made ready.
         if self.resume_planned(thread) || self.setup_waits(thread) {
             return Ok(None);
         }
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
-            let answers: Vec<i64> = tx
-                .prepare_cached("SELECT seq FROM prompt_queue WHERE thread_id = ?1 AND answer")
-                .and_then(|mut s| s.query_map([&thread.0], |r| r.get(0))?.collect())
-                .map_err(internal)?;
-            let answer = |p: &QueuedPrompt| answers.contains(&p.id);
-            let Some(p) = queue_of(tx, Some(thread))
-                .map_err(internal)?
-                .into_iter()
-                .find(|p| if p.user { !held || answer(p) } else { !users })
-            else {
+            let asked_at = match users {
+                true => crate::questions::asked_at(tx, thread)?,
+                false => None,
+            };
+            let mut next = None;
+            for p in queue_of(tx, Some(thread)).map_err(internal)? {
+                let queued = queued_as(tx, p.id).map_err(internal)?;
+                let goes = match p.user {
+                    true => {
+                        (!held || queued.answer) && asked_at.is_none_or(|at| queued.written >= at)
+                    }
+                    false => !users,
+                };
+                if goes {
+                    next = Some((p, queued));
+                    break;
+                }
+            }
+            let Some((p, queued)) = next else {
                 return Ok(None);
             };
-            let answer = answer(&p);
             tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
-            Ok(Some((p, answer)))
+            Ok(Some((p, queued)))
         })
     }
 
@@ -5918,7 +6006,7 @@ fn add_note(db: &Connection, thread_id: &ThreadId, note: &str) -> rusqlite::Resu
     )
 }
 
-fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {
+pub(crate) fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {
     tx.query_row(
         &format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"),
         [&id.0],
@@ -5944,7 +6032,7 @@ pub(crate) fn touch(
     append(tx, events, Event::ThreadUpdated(thread))
 }
 
-fn set_status(
+pub(crate) fn set_status(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     id: &ThreadId,
@@ -5960,6 +6048,7 @@ fn set_status(
         {
             ThreadStatus::NeedsYou
         }
+        ThreadStatus::Idle => crate::questions::idle(tx, id)?,
         s => s,
     };
     tx.execute(
@@ -6110,8 +6199,8 @@ pub(crate) fn record(
                 crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
             }
             tx.execute(
-                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
-                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
+                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND origin IS NOT ?3",
+                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Side)],
             )
             .map_err(internal)?;
         }
@@ -6167,6 +6256,60 @@ fn queue_of(db: &Connection, thread: Option<&ThreadId>) -> rusqlite::Result<Vec<
         })
     })?
     .collect()
+}
+
+/// How a prompt stands in the queue, beside what the apps show of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Queued {
+    /// It answers a question of the thread's agent.
+    pub answer: bool,
+    /// Unix ms.
+    pub written: i64,
+}
+
+fn queued_as(db: &Connection, id: i64) -> rusqlite::Result<Queued> {
+    db.prepare_cached("SELECT answer, written FROM prompt_queue WHERE seq = ?1")?
+        .query_row([id], |r| {
+            Ok(Queued {
+                answer: r.get(0)?,
+                written: r.get(1)?,
+            })
+        })
+}
+
+/// Queue `text`, the answer to a question of `thread`'s agent, ahead of the rest. `user`: in the
+/// user's own words, not passed on by an agent.
+pub(crate) fn queue_front(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    thread: &ThreadId,
+    text: &str,
+    user: bool,
+) -> Result<(), ProtoError> {
+    let queued = Queued {
+        answer: true,
+        written: now_ms(),
+    };
+    insert_first(tx, events, thread, None, text, user, queued)
+}
+
+fn insert_first(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    thread: &ThreadId,
+    id: Option<i64>,
+    text: &str,
+    user: bool,
+    queued: Queued,
+) -> Result<(), ProtoError> {
+    tx.execute(
+        "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, written, ord)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+         (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
+        params![id, thread.0, text, user, queued.answer, queued.written],
+    )
+    .map_err(internal)?;
+    queue_changed(tx, events, thread)
 }
 
 fn queue_changed(
@@ -6320,12 +6463,15 @@ mod tests {
             panic!("project")
         };
         let t = p.default_thread_id;
-        let fork = s
-            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
-            .unwrap();
-        let Response::Thread(kid) = fork else {
-            panic!("thread")
+        let mut child = |origin| {
+            let child = s.child_thread(&t, origin, "Kid".into(), None, None, false);
+            let Ok(Response::Thread(kid)) = child else {
+                panic!("thread")
+            };
+            kid
         };
+        let kid = child(ThreadOrigin::Agent);
+        let side = child(ThreadOrigin::Side);
         let unread = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.unread_at;
         let run = |s: &mut Store, t: &ThreadId| {
             let (_, turn) = s.begin_turn(t, "go").unwrap();
@@ -6343,15 +6489,17 @@ mod tests {
         };
         run(&mut s, &t);
         run(&mut s, &kid.id);
+        run(&mut s, &side.id);
         assert!(unread(&s, &t).is_some());
-        // A sub-thread reports to its parent.
-        assert_eq!(unread(&s, &kid.id), None);
+        // The user sees the replies of a side chat as they come.
+        assert_eq!(unread(&s, &side.id), None);
         // Also after a restart.
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let mut events = s.attach(None).unwrap().live;
         let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
         assert!(listed.iter().any(|x| x.id == t && x.unread_at.is_some()));
+        assert!(unread(&s, &kid.id).is_some());
         for _ in 0..2 {
             let thread_id = t.clone();
             s.handle(Request::MarkRead { thread_id }).unwrap();
@@ -6362,8 +6510,10 @@ mod tests {
         assert!(matches!(said, Event::ThreadUpdated(x) if x.id == t && x.unread_at.is_none()));
         assert!(events.try_recv().is_err());
         run(&mut s, &t);
-        s.begin_turn(&t, "more").unwrap();
-        assert_eq!(unread(&s, &t), None);
+        for id in [&t, &kid.id] {
+            s.begin_turn(id, "more").unwrap();
+            assert_eq!(unread(&s, id), None);
+        }
     }
 
     #[test]
@@ -7449,11 +7599,11 @@ mod tests {
         assert!(!s.has_queued(&a));
         s.hold_queue(&a, false).unwrap();
         assert!(s.has_queued(&a));
-        let one = s.pop_prompt(&a, false).unwrap().unwrap().0;
+        let (one, queued) = s.pop_prompt(&a, false).unwrap().unwrap();
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
-        s.requeue(&one, false).unwrap();
-        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some((one, false)));
+        s.requeue(&one, queued).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some((one, queued)));
         assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);

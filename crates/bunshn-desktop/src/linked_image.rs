@@ -23,10 +23,11 @@ use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReade
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use bunshn_protocol::ThreadId;
 use bunshn_update::system_program;
 
 use crate::{
-    BunshnApp, image_view::ImageView, panel::toolbar, settings::PanelTab, sidebar::icon, theme,
+    BunshnApp, image_view::ImageView, settings::PanelTab, sidebar::icon, theme, viewer::Shows,
 };
 
 const CACHE_SIZE: usize = 18;
@@ -40,7 +41,12 @@ const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Web(Url),
-    File { root: PathBuf, path: PathBuf },
+    File {
+        root: PathBuf,
+        path: PathBuf,
+    },
+    /// Sent with a message: its server has it, at this path.
+    Sent(ThreadId, String),
 }
 
 fn supported(format: ImageFormat) -> bool {
@@ -188,7 +194,7 @@ impl Source {
 
     pub(crate) fn requires_click(&self) -> bool {
         match self {
-            Self::Web(_) => true,
+            Self::Web(_) | Self::Sent(..) => true,
             Self::File { root, path } => {
                 path.is_absolute() && workspace_relative(root, path).is_none()
             }
@@ -199,6 +205,7 @@ impl Source {
         match self {
             Self::Web(url) => url.origin().ascii_serialization(),
             Self::File { path, .. } => path.display().to_string(),
+            Self::Sent(_, path) => path.clone(),
         }
     }
 
@@ -209,11 +216,13 @@ impl Source {
                 .is_ok()
                 .then_some("Show in folder"),
             Self::File { root, path } => workspace_relative(root, path).map(|_| "Show in folder"),
+            Self::Sent(..) => None,
         }
     }
 
     pub(crate) fn open_original(&self, window: &mut Window, cx: &mut App) {
         match self {
+            Self::Sent(..) => {}
             Self::Web(url) => cx.open_url(url.as_str()),
             Self::File { root, path } => {
                 let (root, path) = (root.clone(), path.clone());
@@ -245,6 +254,8 @@ impl Source {
                 .and_then(|mut parts| parts.next_back())
                 .and_then(|name| percent_decode_str(name).decode_utf8().ok()),
             Self::File { path, .. } => path.file_name().map(|name| name.to_string_lossy()),
+            // Either system's path.
+            Self::Sent(_, path) => path.rsplit(['/', '\\']).next().map(Into::into),
         };
         let name: String = name
             .as_deref()
@@ -600,7 +611,43 @@ pub(crate) fn load(cache: &Entity<Cache>, source: Source, clicked: bool, cx: &mu
     load_image(cache, source, clicked, false, cx);
 }
 
+/// Load a picture that comes from its server as `bytes`.
+pub(crate) fn load_sent(
+    cache: &Entity<Cache>,
+    source: Source,
+    bytes: async_channel::Receiver<Result<Vec<u8>>>,
+    cx: &mut App,
+) {
+    let bytes = async move { bytes.recv().await.unwrap_or_else(|_| Err(gone())) };
+    load_from(cache, source, true, false, bytes, cx);
+}
+
+fn gone() -> anyhow::Error {
+    anyhow!("Not connected to the server")
+}
+
 fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: bool, cx: &mut App) {
+    let from = source.clone();
+    let bytes = async move {
+        match from {
+            Source::Web(url) => download(&url).await,
+            Source::File { root, path } => {
+                smol::unblock(move || read_workspace_image(&root, &path, clicked)).await
+            }
+            Source::Sent(..) => Err(gone()),
+        }
+    };
+    load_from(cache, source, clicked, gallery, bytes, cx);
+}
+
+fn load_from(
+    cache: &Entity<Cache>,
+    source: Source,
+    clicked: bool,
+    gallery: bool,
+    bytes: impl Future<Output = Result<Vec<u8>>> + 'static,
+    cx: &mut App,
+) {
     if !clicked && source.requires_click() {
         return;
     }
@@ -638,14 +685,7 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
 
         let key = source.clone();
         let task = cx.spawn(async move |this, cx| {
-            let bytes = match &key {
-                Source::Web(url) => download(url).await,
-                Source::File { root, path } => {
-                    let (root, path) = (root.clone(), path.clone());
-                    smol::unblock(move || read_workspace_image(&root, &path, clicked)).await
-                }
-            };
-            let loaded = match bytes {
+            let loaded = match bytes.await {
                 Ok(bytes) => {
                     let source = key.clone();
                     smol::unblock(move || decode(&source, bytes)).await
@@ -889,7 +929,7 @@ impl BunshnApp {
                     return;
                 }
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
-                    let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
+                    let _ = app.update(cx, |app, cx| app.open_picture(source, window, cx));
                 } else if let Some((path, line)) = workspace_file(url, click_root.as_deref())
                     .or_else(|| folder_file(url, &click_folders))
                 {
@@ -922,11 +962,37 @@ impl BunshnApp {
             })
     }
 
-    pub(crate) fn render_image_preview(
+    /// Shows the picture at `source` large, and loads it: the user clicked it.
+    pub(crate) fn open_picture(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_picture(source.clone(), window, cx);
+        load(&self.linked_images, source, true, cx);
+    }
+
+    pub(crate) fn show_picture(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cache = self.linked_images.clone();
+        let view = cx.new(|_| ImageView::new(cache, source.clone()));
+        self.open_large(Shows::Picture(view), window, cx);
+        self.linked_images
+            .update(cx, |cache, _| cache.pin(Some(source)));
+    }
+
+    /// Its name and tools, put in `toolbar`, and the picture.
+    pub(crate) fn render_picture(
         &self,
         view: &Entity<ImageView>,
+        toolbar: Div,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (Div, AnyElement) {
         let pal = theme::palette(cx);
         let source = view.read(cx).source();
         let state = self.linked_images.read(cx).state(source);
@@ -936,10 +1002,11 @@ impl BunshnApp {
                 .flex_col()
                 .items_start()
                 .gap_2()
+                .flex_1()
                 .p_4()
                 .text_size(px(theme::text::MD))
                 .text_color(pal.muted_fg);
-            return match state {
+            let body = match state {
                 Some(State::Failed(error)) => {
                     let action = source.original_action().map(|label| {
                         let source = source.clone();
@@ -952,29 +1019,23 @@ impl BunshnApp {
                     body.child(error.clone()).children(action)
                 }
                 _ => body.child("Loading image…"),
-            }
-            .into_any_element();
+            };
+            return (toolbar.child(div().flex_1()), body.into_any_element());
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
+        let name = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(image.name.clone());
+        let body = div()
+            .flex_1()
             .min_h_0()
-            .child(
-                toolbar(&pal)
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(theme::text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(image.name.clone()),
-                    )
-                    .children(image_actions(image, cx)),
-            )
-            .child(div().flex_1().min_h_0().p_3().child(view.clone()))
-            .into_any_element()
+            .p_3()
+            .bg(pal.code_bg)
+            .child(view.clone());
+        let toolbar = toolbar.child(name).children(image_actions(image, cx));
+        (toolbar, body.into_any_element())
     }
 }
 

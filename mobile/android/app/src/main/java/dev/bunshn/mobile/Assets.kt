@@ -67,7 +67,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.PadBlock
 import uniffi.bunshn_mobile_core.Picture
+import uniffi.bunshn_mobile_core.filePage
 
 /** What a reply points to, opened over the chat: an image or a file. */
 object Peek {
@@ -79,15 +81,20 @@ object Peek {
     /** The line of `file` that is shown, from 1. */
     var line: Int? = null
 
-    fun at(path: String, line: Int?) {
+    /** The sub-thread that showed `file`, "" for one of the open chat. */
+    var from = ""
+
+    fun at(path: String, line: Int?, from: String = "") {
         if (IMAGE.containsMatchIn(path)) image = path
         else {
             this.line = line
+            this.from = from
             file = path
         }
     }
 }
 
+private val MARKDOWN = Regex("\\.(md|markdown)$", RegexOption.IGNORE_CASE)
 private val IMAGE = Regex("\\.(png|jpe?g|gif|webp|bmp|svg)$", RegexOption.IGNORE_CASE)
 
 /** Decoded images by thread and source, 48 MiB at most. */
@@ -286,6 +293,7 @@ fun Peeks(app: App) {
     Peek.file?.let { path -> Full(name(path).substringBefore(':'), {
         Peek.file = null
         Peek.line = null
+        Peek.from = ""
     }) { FileText(app, path, Peek.line) } }
 }
 
@@ -369,20 +377,30 @@ private fun FileText(app: App, path: String, at: Int?) {
     var note by remember(path) { mutableStateOf("Loading…") }
     var over by remember(path) { mutableStateOf("") }
     val list = rememberLazyListState()
-    LaunchedEffect(path) {
+    val version = app.changes()
+    // It grows while an agent writes it.
+    val grown = remember(path, version) { app.core.grown(Peek.from, path) }
+    var page by remember(path) { mutableStateOf<List<PadBlock>?>(null) }
+    LaunchedEffect(path, grown) {
+        val again = lines != null
         try {
-            val file = app.core.file(path)
+            val file = if (Peek.from.isEmpty()) app.core.file(path) else app.core.document(Peek.from, path)
+            if (at == null && MARKDOWN.containsMatchIn(path)) page = withContext(Dispatchers.Default) { filePage(file.text) }
             lines = file.text.lines()
             note = if (file.truncated) "Only the start of this large file is shown." else ""
             val count = lines.orEmpty().size
             if (at != null && at > count) over = "Line $at is not there any more: the file has $count lines now."
             // Some lines before it stay in sight.
-            if (at != null) list.scrollToItem((minOf(at, count) - 4).coerceAtLeast(0))
+            if (at != null && !again) list.scrollToItem((minOf(at, count) - 4).coerceAtLeast(0))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             note = why(e)
         }
+    }
+    page?.let { blocks ->
+        if (note.isNotEmpty()) FrameNote(note)
+        return Blocks(app, blocks, version, online = false, onTick = null)
     }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val code = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)

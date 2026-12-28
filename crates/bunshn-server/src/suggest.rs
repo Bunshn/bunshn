@@ -75,7 +75,7 @@ impl Store {
         let Some(t) = known.iter().find(|t| &t.id == thread) else {
             return;
         };
-        if text.is_empty() || !self.wants_suggestion(t) {
+        if text.is_empty() || !self.wants_suggestion(t) || self.asks(thread) {
             return;
         }
         let thread_id = thread.clone();

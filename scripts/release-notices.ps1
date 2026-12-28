@@ -1,7 +1,7 @@
 # Gathers the licence notices a release archive must ship into <Out>/licences (docs/RELEASING.md):
 #   pwsh -File scripts/release-notices.ps1 -Out <release folder>
 # Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate and desktop assets), the harness marks' NOTICE
-# (Lobe Icons, MIT), the tool marks' NOTICE (Simple Icons, CC0), the vendored gpui-pre-windows and gpui-pre-linux licences (Apache-2.0), the Rust standard library's
+# (Lobe Icons, MIT), the tool marks' NOTICE (Simple Icons, CC0), the vendored gpui-pre-windows, gpui-pre-linux and gpui-pre-macos licences (Apache-2.0), the Rust standard library's
 # licences, and every linked crate's licence with its text. Fails if a linked crate is not permissive.
 param([Parameter(Mandatory)][string]$Out, [string]$Target = ($IsWindows ? 'x86_64-pc-windows-msvc' : $IsMacOS ? 'aarch64-apple-darwin' : 'x86_64-unknown-linux-gnu'))
 $ErrorActionPreference = 'Stop'
@@ -30,6 +30,7 @@ $files = [ordered]@{
     'tool-icons-NOTICE.txt'               = Join-Path $repo 'crates/bunshn-desktop/assets/tools/NOTICE.txt'
     'gpui-pre-windows-LICENSE-APACHE.txt' = Join-Path $repo 'vendor/gpui-pre-windows/LICENSE-APACHE'
     'gpui-pre-linux-LICENSE-APACHE.txt'   = Join-Path $repo 'vendor/gpui-pre-linux/LICENSE-APACHE'
+    'gpui-pre-macos-LICENSE-APACHE.txt'   = Join-Path $repo 'vendor/gpui-pre-macos/LICENSE-APACHE'
     # The icon set gpui-kit embeds is Lucide (ISC), not covered by the crate's own licence.
     'icons-Lucide-LICENSE.txt'            = Join-Path (Get-CrateDir 'gpui-kit-assets') 'LICENSE-LUCIDE'
     # The math fonts RaTeX embeds are KaTeX's (OFL), not covered by the crate's MIT.

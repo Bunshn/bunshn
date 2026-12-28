@@ -24,6 +24,7 @@ mod net;
 mod pads;
 mod places;
 mod quick;
+mod reports;
 mod review;
 mod runs;
 mod scan;
@@ -55,11 +56,12 @@ use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
-    HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread, ThreadId,
-    ThreadStatus, Unsent, UpdateAsk, VoiceState,
+    FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
+    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread,
+    ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -96,6 +98,8 @@ pub trait Listener: Send + Sync {
     /// By how many minutes the phone's clock is ahead of UTC at `at`, Unix milliseconds. Asked
     /// while the core is locked.
     fn offset(&self, at: i64) -> i32;
+    /// Whether the phone is on a network where data costs nothing.
+    fn unmetered(&self) -> bool;
 }
 
 /// A computer the phone is paired with.
@@ -204,10 +208,19 @@ pub enum ListItem {
         archived: bool,
         /// How many threads it sits under, two at most.
         depth: u32,
-        /// Sub-threads that are not listed, as none of them is busy.
+        /// Sub-threads that are not listed, as none of them has news.
         folded: u32,
         /// How many threads below it ask something.
         asking: u32,
+        /// It has said something that the user has not looked at.
+        unread: bool,
+    },
+    /// "139 finished": sub-threads below the thread `of` that are not listed. They are in its Work
+    /// list.
+    Finished {
+        of: String,
+        depth: u32,
+        text: String,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -285,6 +298,19 @@ pub enum CoreError {
     },
 }
 
+impl FileView {
+    fn of(f: FileText) -> Result<Self, CoreError> {
+        match f.text {
+            Some(text) => Ok(FileView {
+                path: f.path,
+                text,
+                truncated: f.truncated,
+            }),
+            None => Err(failed("Not a text file")),
+        }
+    }
+}
+
 impl std::fmt::Display for CoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (CoreError::Failed { why } | CoreError::Behind { why }) = self;
@@ -308,6 +334,8 @@ type Reply = Result<Response, ProtoError>;
 enum Pending {
     /// With the last event that was heard when it was asked for.
     Timeline(ThreadId, u64),
+    /// The same for the last reply of a settled sub-thread (`Load::Reply`).
+    LastReply(ThreadId, u64),
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
@@ -318,10 +346,10 @@ enum Pending {
     Sent(Unsent),
     /// What was dictated on the home screen, and who waits to hear what came of it.
     Quick(Unsent, smol::channel::Sender<QuickEnd>),
-    /// An answer to an agent, until the server has it.
-    Answer,
+    /// An answer to an agent, until the server has it. If it says no, the request may still wait.
+    Answer(ThreadId, ApprovalId),
     /// A no that says what to do instead: that goes into the message box if the no does not arrive.
-    Denied(Unsent),
+    Denied(Unsent, ApprovalId),
     /// An answer given in the sheet: the request comes back with this if it does not arrive.
     Below(Asked, Vec<HalfAnswer>),
     /// All that a thread asks, for the sheet.
@@ -390,6 +418,8 @@ struct Inner {
     /// The chats whose text this connection was told to send, and the terminals whose output; `None`
     /// before it was.
     followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
+    /// The chats whose working line shows what works below.
+    work_open: bunshn_client::workers::Opened,
     /// The open chat is on the screen.
     looking: bool,
     /// Counts the places that agents have shown.
@@ -454,6 +484,7 @@ impl Inner {
 
     fn open(&mut self, to: MessageTo) {
         self.state.show(to);
+        self.work_open.leave();
         self.error.clear();
         self.load(false);
         self.read();
@@ -476,7 +507,8 @@ impl Inner {
 
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
     /// a time without connection, `again` those that missed something. What this phone keeps of
-    /// them is there at once.
+    /// them is there at once. Of a settled sub-thread that is its last reply, until it is opened
+    /// or works again. Those deeper down show only while they work or ask.
     fn load(&mut self, again: bool) {
         self.learn_model();
         self.see_places();
@@ -485,11 +517,19 @@ impl Inner {
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
+        let top = self.state.thread(&open);
+        let deeper = top.map(|t| busy_deeper(t, &self.state.threads));
+        let kids = kids.chain(deeper.into_iter().flatten());
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        let more = self.unload(&open);
         ids.insert(0, open);
         ids.retain(|id| match self.state.logs.get(id) {
+            _ if more && self.state.is_open(id) => true,
             // Streaming text is not sent again.
-            Some(log) => again && !(log.current && self.state.idle(id)),
+            Some(log) => {
+                let more = log.brief && self.state.load(id) == Load::Page;
+                again && !(log.current && self.state.idle(id)) || more && !self.asks_chat(id)
+            }
             None => true,
         });
         // From now on they hear what happens.
@@ -504,7 +544,6 @@ impl Inner {
         if !self.online() || self.kept.catching {
             return;
         }
-        // A card shows its whole latest turn, so a sub-thread's page is as long.
         for thread_id in ids {
             self.ask_chat(thread_id);
         }
@@ -561,15 +600,25 @@ impl Inner {
                     self.state
                         .unsent
                         .insert(begun.clone(), Unsent::nothing(begun));
-                    Pending::Denied(Unsent {
+                    let words = Unsent {
                         text: text.clone(),
                         ..Unsent::nothing(MessageTo::Thread(thread))
-                    })
+                    };
+                    Pending::Denied(words, id)
                 }
-                _ => Pending::Answer,
+                _ => Pending::Answer(thread, id),
             };
             self.request(req, what);
             self.read_sheet();
+        }
+    }
+
+    /// The computer did not take an answer: the chat of the request is loaded again, with the request if
+    /// that still waits.
+    fn not_answered(&mut self, thread: ThreadId, id: &ApprovalId) {
+        self.state.answering.remove(id);
+        if self.state.logs.contains_key(&thread) {
+            self.ask_chat(thread);
         }
     }
 
@@ -834,7 +883,7 @@ impl Inner {
                     let _ = tx.try_send(end);
                 }
                 // Twice is better than lost.
-                Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
+                Pending::Unqueued(u) | Pending::Denied(u, _) => self.state.restore(u),
                 Pending::Below(asked, said) => {
                     let why = "The connection was lost, so this may not have been answered.";
                     if let Some(why) = self.state.put_back(asked, said, why) {
@@ -1352,6 +1401,26 @@ fn on_net(
                             log.load(timeline, more, users_before, at);
                         });
                     }
+                    (
+                        Pending::LastReply(thread, heard),
+                        Ok(Response::TimelinePage {
+                            timeline,
+                            more,
+                            users_before,
+                        }),
+                    ) => {
+                        // Its page may be here by now.
+                        let waits = me.state.logs.get(&thread).is_some_and(|log| log.brief);
+                        if waits && !Load::Reply.is_enough(&timeline) {
+                            me.ask_page(thread, Load::Page);
+                        } else if waits {
+                            let page = kept::Page::new(&timeline, more, users_before).brief();
+                            me.keep(thread.clone(), heard, page);
+                            me.state.on_log(&thread, |log, at| {
+                                log.load_reply(timeline, more, users_before, at);
+                            });
+                        }
+                    }
                     (what @ (Pending::Keep(..) | Pending::KeepTurns(..)), reply) => {
                         me.kept_reply(what, reply);
                     }
@@ -1409,6 +1478,9 @@ fn on_net(
                     }
                     (Pending::Read(thread), reply) => me.have_read(&thread, reply),
                     (Pending::Below(asked, said), Err(e)) => {
+                        if let (thread, Some(id)) = &asked {
+                            me.not_answered(thread.clone(), id);
+                        }
                         if let Some(why) = me.state.put_back(asked, said, &e.message) {
                             me.error = why;
                         }
@@ -1422,8 +1494,15 @@ fn on_net(
                         };
                         me.state.offers.learn_commands(project, provider, list);
                     }
-                    (Pending::Denied(u), Err(e)) => {
+                    (Pending::Answer(thread, id), Err(e)) => {
                         me.error = e.message;
+                        me.not_answered(thread, &id);
+                    }
+                    (Pending::Denied(u, id), Err(e)) => {
+                        me.error = e.message;
+                        if let MessageTo::Thread(thread) = &u.to {
+                            me.not_answered(thread.clone(), &id);
+                        }
                         me.state.restore(u);
                         me.save();
                     }
@@ -1767,6 +1846,7 @@ impl Core {
     pub fn reading(&self, on: bool) {
         let mut me = lock(&self.inner);
         me.looking = on;
+        me.work_open.leave();
         me.read();
     }
 
@@ -1878,6 +1958,11 @@ impl Core {
             },
             ListRow::Settled => ListItem::Settled,
             ListRow::Archived => ListItem::Archived,
+            ListRow::Finished { of, depth, count } => ListItem::Finished {
+                of: of.id.0.clone(),
+                depth: depth.min(2),
+                text: bunshn_client::listed::row(count as usize),
+            },
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
                 text: match u.text.trim().lines().next() {
@@ -1897,7 +1982,7 @@ impl Core {
                 id: t.id.0.clone(),
                 title: t.title.clone(),
                 status: t.status.into(),
-                age: list::age(t.updated_at, now),
+                age: bunshn_client::reports::age(t.updated_at, now),
                 pinned: list::pin(t).is_some(),
                 // The archived ones are all done.
                 settled: t.settled_at.is_some() && !t.archived,
@@ -1905,6 +1990,7 @@ impl Core {
                 depth: depth.min(2),
                 folded,
                 asking: marks.get(&t.id).copied().unwrap_or(0),
+                unread: t.unread_at.is_some(),
             },
         });
         rows.collect()
@@ -2027,6 +2113,7 @@ impl Core {
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
         me.state.back();
+        me.work_open.leave();
         me.error.clear();
         me.load(false);
         draw_new_diagrams(&mut me, &self.inner, &self.listener);
@@ -2048,9 +2135,7 @@ impl Core {
     /// unsent text is.
     pub fn fill(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
         let mut me = lock(&self.inner);
-        let read = me.state.reading.iter().filter_map(|open| open.asks());
-        let mut asks = me.state.logs.values().flat_map(|log| &log.asks).chain(read);
-        let Some(a) = asks.find(|a| a.approval_id.0 == id) else {
+        let Some(a) = me.state.asked_here(&id) else {
             return;
         };
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
@@ -2059,6 +2144,15 @@ impl Core {
             .map(|(picks, typed)| HalfAnswer { picks, typed })
             .collect();
         me.state.unsent.insert(to.clone(), unsent_answer(to, &half));
+        // Its card in the chat has to read that too.
+        let sheet = me
+            .state
+            .reading
+            .as_ref()
+            .and_then(|open| open.read.id.as_ref());
+        if sheet.is_some_and(|its| its.0 == id) {
+            me.state.filled += 1;
+        }
         self.save_soon(&mut me);
     }
 
@@ -2171,10 +2265,10 @@ impl Core {
                 p,
                 Pending::Sent(_)
                     | Pending::Quick(..)
-                    | Pending::Answer
+                    | Pending::Answer(..)
                     | Pending::Below(..)
                     | Pending::Unqueued(_)
-                    | Pending::Denied(_)
+                    | Pending::Denied(..)
             )
         };
         let waits = !me.state.waits.is_empty();
@@ -2535,14 +2629,7 @@ impl Core {
         };
         let path = model::relative(&path, &root);
         match self.ask(Request::ReadFile { thread_id, path }).await? {
-            Response::File(f) => match f.text {
-                Some(text) => Ok(FileView {
-                    path: f.path,
-                    text,
-                    truncated: f.truncated,
-                }),
-                None => Err(failed("Not a text file")),
-            },
+            Response::File(f) => FileView::of(f),
             _ => Err(failed("Unexpected answer")),
         }
     }
@@ -2686,6 +2773,7 @@ mod tests {
     mod git;
     mod kept;
     mod pads;
+    mod reports;
     mod runs;
     mod search;
     mod today;
@@ -2729,6 +2817,8 @@ mod tests {
         Mutex<Vec<Alert>>,
         // How often what shows outside the app has changed.
         Mutex<u32>,
+        // It is on Wi-Fi.
+        Mutex<bool>,
     );
 
     impl Listener for Told {
@@ -2749,6 +2839,9 @@ mod tests {
         }
         fn offset(&self, _: i64) -> i32 {
             120
+        }
+        fn unmetered(&self) -> bool {
+            *self.6.lock().unwrap()
         }
     }
 
@@ -3345,6 +3438,7 @@ mod tests {
             id: "k2",
             ok: true,
             reply: Some("Done."),
+            ..Default::default()
         };
         phone.hear(said("a", &report.to_string(), None));
         phone.hear(turns("a", Working));
@@ -3512,7 +3606,7 @@ mod tests {
         }
         made("deep", "k0");
         let state = |id: &str| {
-            let rows = phone.core.work().rows.into_iter();
+            let rows = phone.core.work(0).rows.into_iter();
             let mut its = rows.map(|r| r.worker).filter(|w| w.id == id);
             its.next().unwrap().state
         };
@@ -4015,6 +4109,7 @@ mod tests {
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
             reply: Some("## Done\n| A | B |\n|---|---|\n| x | y |"),
+            ..Default::default()
         };
         phone.hear(NetMsg::Event(Event::MessageAppended {
             thread_id: tid("a"),
@@ -4022,15 +4117,11 @@ mod tests {
             text: report.to_string(),
             message_id: None,
         }));
-        let shown = Item::Report {
-            heading: "Review finished".into(),
-            ok: true,
-            text: "## Done\n\n- **x**: B: y".into(),
-            images: vec![],
-            files: vec![],
-            thread_id: None,
+        let [Item::Report { card }] = &phone.items()[..] else {
+            panic!("{:?}", phone.items());
         };
-        assert_eq!(phone.items(), [shown]);
+        assert_eq!((&*card.title, &*card.line), ("Review", "Done"));
+        assert_eq!(card.thread_id, None);
     }
 
     #[test]
@@ -6677,6 +6768,12 @@ mod tests {
         assert!(edit("a.txt").allow);
         assert!(!edit("a.txt\n+ y").allow);
         assert!(!told("Zoom\nin", serde_json::json!({"level": "2"})).allow);
+        // A no would send the prompt: only the app says so.
+        let settings = told(
+            bunshn_client::words::PROJECT_ASK,
+            serde_json::json!({"Project": "x"}),
+        );
+        assert!(!settings.allow && !settings.deny);
         // Nor what puts a text in the place of all that a file has: that is not shown.
         for text in ["x", "", "\n", " "] {
             let input = serde_json::json!({"file_path": "a.txt", "content": text});
@@ -7030,10 +7127,15 @@ mod tests {
     fn what_a_grandchild_asks_reaches_the_top() {
         let phone = deep();
         let core = &phone.core;
-        let strip = core.strip().unwrap();
+        let strip = core.strip(vec![]).unwrap();
         assert_eq!(strip.path, ["build", "emu"]);
         assert_eq!(strip.what, "Run command?  adb install");
         assert_eq!(strip.count, 3);
+        // Not what is asked on a card in sight, but the next one.
+        let strip = core.strip(vec!["1".into()]).unwrap();
+        assert_eq!((strip.path, strip.count), (vec!["desk".to_owned()], 2));
+        let all = ["1", "2", "3"].map(str::to_owned).to_vec();
+        assert_eq!(core.strip(all), None);
         // The card between the two is not done.
         let cards = phone.workers();
         let card = |id: &str| cards.iter().find(|w| w.id == id).unwrap().clone();
@@ -7075,7 +7177,7 @@ mod tests {
         assert_eq!(asked, [always, watch::open_asks(tid("desk"))]);
         let sheet = phone.sheet();
         assert_eq!((&*sheet.id, sheet.at, sheet.count), ("2", 1, 2));
-        assert_eq!(core.strip().unwrap().path, ["desk"]);
+        assert_eq!(core.strip(vec![]).unwrap().path, ["desk"]);
     }
 
     #[test]
@@ -7305,6 +7407,12 @@ mod tests {
             read - 1,
             Err(ProtoError { code, message }),
         ));
+        // Its chat is loaded again as well, for the card there.
+        let asked = phone.asked().0;
+        assert!(
+            matches!(&asked[..], [Request::GetTimelinePage { thread_id, limit: PAGE, .. }] if thread_id.0 == "emu"),
+            "{asked:?}"
+        );
         // The next one is read by now: it stays as it is, and says so.
         let sheet = phone.sheet();
         assert_eq!((&*sheet.id, &*sheet.why, sheet.at), ("2", "", 2));
@@ -7406,6 +7514,58 @@ mod tests {
     }
 
     #[test]
+    fn a_working_line_stays_open_for_its_chat() {
+        let phone = busy();
+        let room = || phone.core.working_line().map(|l| l.room);
+        phone.core.fold_work();
+        phone.core.leave();
+        phone.core.open("kid".into());
+        assert_eq!(room(), Some(None), "nothing works below it");
+        phone.core.leave();
+        phone.core.open("a".into());
+        assert!(matches!(room(), Some(Some(1..))));
+    }
+
+    #[test]
+    fn the_room_of_workers_that_are_over_goes_with_the_last() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let names = ["k1", "k2", "k3", "k4", "k5", "k6"];
+        let stand =
+            |names: &[&str], status| names.iter().for_each(|k| phone.hear(kid(k, "a", status)));
+        let room = || phone.core.working_line().and_then(|l| l.room);
+        use ThreadStatus::{Idle, Working};
+        phone.core.fold_work();
+        // The chat works on without them, or is idle itself: then it has no working line at all.
+        for own in [Working, Idle] {
+            phone.status(own);
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            stand(&names[1..], Idle);
+            assert_eq!(room(), Some(6), "nothing moves while one works");
+            stand(&names, Idle);
+            assert_eq!(room(), None);
+            stand(&names[..1], Working);
+            assert_eq!(room(), Some(1), "{own:?}");
+        }
+        // They end while the user is in another chat, or the phone in a pocket.
+        for away in [true, false] {
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            match away {
+                true => phone.core.leave(),
+                false => phone.core.reading(false),
+            }
+            stand(&names[1..], Idle);
+            match away {
+                true => phone.core.open("a".into()),
+                false => phone.core.reading(true),
+            }
+            assert_eq!(room(), Some(1), "{away}");
+        }
+    }
+
+    #[test]
     fn what_works_below_shares_a_frame_and_a_list() {
         let phone = busy();
         let rows = |all: Vec<Worker>| -> Vec<String> {
@@ -7425,7 +7585,7 @@ mod tests {
         let blocks: Vec<_> = blocks.map(rows).collect();
         assert_eq!(blocks, [[helper, command, kid]]);
         let list = || {
-            let list = phone.core.work();
+            let list = phone.core.work(0);
             let all = list.rows.iter().map(|r| r.worker.clone()).collect();
             (list.headline, list.going, rows(all))
         };
@@ -7433,6 +7593,27 @@ mod tests {
         assert_eq!((&*headline, going), ("3 at work", 3));
         assert_eq!(all, [kid, command, helper]);
         assert!(phone.core.step("h".into()).is_some());
+        // The working line has the same, once it is opened; another chat's stays closed.
+        let line = || phone.core.working_line().unwrap();
+        let shown = || {
+            (
+                line().folds,
+                line().room,
+                rows(line().rows.into_iter().map(|r| r.worker).collect()),
+            )
+        };
+        assert_eq!(shown(), (true, None, vec![]));
+        phone.core.fold_work();
+        assert_eq!(
+            shown(),
+            (
+                true,
+                Some(3),
+                vec![kid.to_owned(), command.to_owned(), helper.to_owned()]
+            )
+        );
+        phone.core.fold_work();
+        assert_eq!(shown(), (true, None, vec![]));
         // What it lost touch with, it does not call running.
         phone.hear(gone());
         assert!(
@@ -7556,7 +7737,7 @@ mod tests {
         assert!(core.shows_above("p".into()));
         core.show_above("p".into(), false);
         assert!(!core.shows_above("p".into()));
-        assert!(core.strip().is_none());
+        assert!(core.strip(vec![]).is_none());
         let cards = phone.workers().into_iter();
         let cards = cards.map(|w| (w.asking, w.ask.is_some()));
         assert!(cards.eq([(0, false), (0, true)]));

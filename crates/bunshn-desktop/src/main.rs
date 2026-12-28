@@ -65,6 +65,7 @@ mod palette;
 mod panel;
 mod picker;
 mod place;
+mod plans;
 mod prefs;
 mod preview;
 mod projects;
@@ -72,6 +73,7 @@ mod providers;
 mod pull;
 mod rebase;
 mod remote;
+mod reports;
 mod review;
 mod runs;
 mod scratchpad;
@@ -99,6 +101,7 @@ mod turns;
 mod unsent;
 mod update;
 mod updater;
+mod viewer;
 mod window_place;
 mod windows;
 mod workers;
@@ -202,6 +205,12 @@ struct BunshnApp {
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
+    /// Where the working line shows it, a line each.
+    work_open: bunshn_client::workers::Opened,
+    /// The lines under the pointer, of this chat.
+    work_held: Option<(ThreadId, workers::Lines)>,
+    /// The chat whose Work list shows more of what is finished, and how many.
+    work_more: Option<(ThreadId, usize)>,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -292,6 +301,10 @@ struct BunshnApp {
     review: review::Review,
     open_in: open_in::OpenIn,
     offers: panel::Offers,
+    /// The documents that agents began while this app ran: each opens by itself once.
+    plans: HashSet<edits::Key>,
+    /// The documents that a thread writes, by that thread, until its turn is over.
+    writing: HashSet<(ThreadId, edits::Key)>,
     takeover: takeover::Takeover,
     pull: pull::Pull,
     /// The thread whose failing checks a message is being written about.
@@ -349,12 +362,14 @@ struct BunshnApp {
     scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
-    /// A diagram maximised over the window.
-    viewer: Option<diagram::Viewer>,
+    /// A diagram or a picture shown large over a window.
+    viewer: Option<viewer::Viewer>,
+    /// What had the keyboard before the last press of the mouse.
+    pressed_from: Option<FocusHandle>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
-    /// The content open in the Preview tab.
-    preview: Option<preview::Preview>,
+    /// The Preview tab has a page.
+    preview: bool,
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
@@ -434,6 +449,8 @@ impl BunshnApp {
                 this.limits_look(cx);
             }
             match ev {
+                // Meant for what is shown large.
+                InputEvent::PressEnter { .. } if this.viewer_over(window.window_handle()) => {}
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
@@ -630,6 +647,8 @@ impl BunshnApp {
             diff: diff::DiffPanel::new(),
             open_in: Default::default(),
             offers: Default::default(),
+            plans: Default::default(),
+            writing: Default::default(),
             takeover: Default::default(),
             pull: Default::default(),
             fixing: None,
@@ -664,8 +683,9 @@ impl BunshnApp {
             scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
+            pressed_from: None,
             html: Default::default(),
-            preview: None,
+            preview: false,
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
@@ -730,6 +750,9 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
+            work_open: Default::default(),
+            work_held: None,
+            work_more: None,
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
@@ -1205,9 +1228,10 @@ impl BunshnApp {
         };
         self.loading = true;
         self.kids.tl.clear();
+        self.kids.brief.clear();
         self.kids.turns.clear();
-        self.load_kids(cx);
-        self.look_at_brought(&id, cx);
+        let open = id.clone();
+        // Before all else, so that the chat does not wait for its sub-threads.
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1236,6 +1260,8 @@ impl BunshnApp {
                 cx.notify();
             },
         );
+        self.load_kids(cx);
+        self.look_at_brought(&open, cx);
     }
 
     /// Fetch the page before the oldest loaded message and put it on top.
@@ -1893,6 +1919,14 @@ impl BunshnApp {
                     let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
                     self.unsent.texts.remove(&begun);
                 }
+                let acted = match &ev {
+                    Event::ToolCallFinished { call_id, ok, .. } => {
+                        Some(ok.then(|| call_id.clone()))
+                    }
+                    Event::TurnCompleted { .. } => Some(None),
+                    _ => None,
+                };
+                let over = matches!(ev, Event::TurnCompleted { .. });
                 self.notify_event(&ev, window, cx);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
@@ -1915,8 +1949,14 @@ impl BunshnApp {
                     kid.apply(ev);
                     self.sync_kid_list();
                     if started || ended {
-                        self.load_kid_turns(thread_id, cx);
+                        self.load_kid_turns(thread_id.clone(), cx);
                     }
+                }
+                if started {
+                    self.writing.retain(|(by, _)| *by != thread_id);
+                }
+                if let Some(call) = acted {
+                    self.writer_acted(&thread_id, call.as_deref(), over, window, cx);
                 }
             }
         }
@@ -2127,7 +2167,13 @@ impl Render for BunshnApp {
             self.sync_find(cx);
             self.aloud_sync();
             self.follow_read();
+            self.hold_still(window);
             self.sync_timeline(v.status == ThreadStatus::Working);
+            self.asks_came(cx);
+        }
+        if max || in_overview {
+            self.asked.cards.borrow_mut().hidden();
+            self.leave_lines();
         }
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
@@ -2216,7 +2262,9 @@ impl Render for BunshnApp {
                 })
                 .clone();
             self.shell_key = key.clone();
-            let mut group = h_resizable(SharedString::from(key)).with_state(&state);
+            // One name whatever is beside the chat: with another, all that is open or has the
+            // focus in it would be made anew as an agent's plan opens the dock.
+            let mut group = h_resizable("shell").with_state(&state);
             if let Some(sidebar) = sidebar {
                 group = group.child(
                     resizable_panel()
@@ -2268,9 +2316,11 @@ impl Render for BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
+            .capture_key_down(cx.listener(|app, _, _, _| app.asked.on_card = false))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {
                     return;
@@ -2292,8 +2342,10 @@ impl Render for BunshnApp {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
-                    // Only from the chat: Esc elsewhere (editor, diff, terminal, root) is not a deny.
-                    && (app.chat_focus.contains_focused(window, cx)
+                    // Only from its card, the chat itself or the message box: Esc elsewhere (editor,
+                    // diff, terminal, root, the card of a sub-thread) is not a deny.
+                    && (app.asked.on_card
+                        || app.chat_focus.is_focused(window)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                     && !ev.is_held
                     && app.ask_seen(window, cx)
@@ -2322,6 +2374,17 @@ impl BunshnApp {
                 max: PANEL_MAX,
             },
         )
+    }
+
+    /// With the dock beside the chat, the sidebar stays if it is there.
+    fn dock_leaves_sidebar(&self, window: &Window, cx: &App) -> bool {
+        let dock = layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        };
+        let (win_w, open) = (window.viewport_size().width, self.settings.sidebar_open);
+        let plan = layout::plan(win_w.as_f32(), self.sidebar_width(cx), open, Some(dock));
+        plan.sidebar == open
     }
 
     /// Current sidebar width (the user can drag it); the default until it has been measured.
@@ -2390,7 +2453,13 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
-        if !cmd.for_every_window() && !self.in_main_window(window) {
+        let every = cmd.for_every_window();
+        // Behind it nobody sees what the key does.
+        if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
+            return;
+        }
+        if !every && !self.in_main_window(window) {
+            self.close_viewer_in(self.main, cx);
             return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
         }
         match cmd {
@@ -2643,7 +2712,10 @@ fn main() {
             return;
         }
         let bt = std::backtrace::Backtrace::force_capture();
-        let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+        let version = env!("CARGO_PKG_VERSION");
+        let text = format!("{at} {version} panic: {info}\n{bt}\n");
+        let _ = append_log(&log, &text, 1 << 20);
         default_hook(info);
     }));
     let note = |text: &str| {

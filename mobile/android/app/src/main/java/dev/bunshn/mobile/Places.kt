@@ -77,7 +77,7 @@ fun PlaceCard(app: App, item: Item.Place, away: String, onOpen: (Spot) -> Unit) 
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
-                        line, color = colours.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        line, color = if (item.written) colours.primary else colours.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

@@ -19,7 +19,7 @@
 use bunshn_client::goals::{Word, minutes, money, round_ms, rounds, stops_at, time, worked_ms};
 use bunshn_protocol::{
     Event, GOAL_NOTE, Goal, GoalCap, GoalRound, GoalStatus, PermissionMode, ProtoError, Provider,
-    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, TurnId, Usage,
+    Response, Role, ThreadId, ThreadOrigin, TurnId, Usage,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -776,8 +776,10 @@ impl Store {
             };
             let now = now_ms();
             close_round(tx, events, &mut h, reason, now)?;
+            let asks = crate::questions::asked_now(tx, thread)?;
             let stop = match () {
                 _ if h.ending.is_some() => h.ending,
+                _ if asks => Some(GoalStatus::Paused),
                 _ if h.again => Some(GoalStatus::Paused),
                 _ if h.full() => Some(GoalStatus::Capped),
                 _ if h.stuck() => Some(GoalStatus::Stuck),
@@ -861,7 +863,7 @@ impl Store {
         let mut texts = Vec::new();
         for id in heard.unwrap_or_default() {
             // One that the user took back meanwhile is not there.
-            if let Ok(p) = self.take_queued(thread, id)
+            if let Ok((p, _)) = self.take_queued(thread, id)
                 && let Err(e) = self.steered(thread, &p.text).map(|()| texts.push(p.text))
             {
                 eprintln!("goal: {}", e.message);
@@ -921,11 +923,11 @@ impl Core {
         if cap.is_some() {
             lock(&self.store).user_wrote(thread)?;
             if lock(&self.store).edit_goal(thread, Some(text), cap)? {
-                self.interrupt(thread, ctx.thread.provider).await?;
+                self.end_turn(thread).await?;
             }
             return Ok(Response::Ok);
         }
-        if ctx.thread.status != ThreadStatus::Idle {
+        if !lock(&self.store).free(&ctx.thread) {
             return Err(bad("a turn is already in progress"));
         }
         // With what else waits for the thread's worktree (`setup.rs`).
@@ -1034,7 +1036,7 @@ impl Core {
                     let mut st = lock(&self.store);
                     let ctx = st.ctx(thread)?;
                     can(&ctx)?;
-                    let waits = ctx.thread.status != ThreadStatus::Idle || st.restarting;
+                    let waits = !st.free(&ctx.thread) || st.restarting;
                     if waits {
                         st.user_wrote(thread)?;
                         st.queue_prompt(thread, whole, true)?;
@@ -1064,20 +1066,14 @@ impl Core {
     pub(crate) async fn goal_turn_ended(&self, thread: &ThreadId) -> bool {
         let above = lock(&self.store).goals_spent_above(thread);
         for id in above {
-            let provider = {
-                let mut st = lock(&self.store);
-                st.goal_ends(&id, GoalStatus::Capped);
-                st.ctx(&id).map(|c| c.thread.provider)
-            };
-            if let Ok(p) = provider
-                && let Err(e) = self.interrupt(&id, p).await
-            {
+            lock(&self.store).goal_ends(&id, GoalStatus::Capped);
+            if let Err(e) = self.end_turn(&id).await {
                 eprintln!("goal: {}", e.message);
             }
         }
         {
             let mut st = lock(&self.store);
-            if !st.goal_again(thread) {
+            if st.asks(thread) || !st.goal_again(thread) {
                 st.goal_stays(thread);
                 return false;
             }
@@ -1098,7 +1094,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::Request;
+    use bunshn_protocol::{Request, ThreadStatus};
 
     use super::*;
 

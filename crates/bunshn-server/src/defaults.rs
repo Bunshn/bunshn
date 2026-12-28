@@ -64,6 +64,7 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
         "stream-json",
         "--verbose",
     ])
+    .args(crate::project_trust::CLOSED)
     .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);

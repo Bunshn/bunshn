@@ -218,7 +218,7 @@ impl BunshnApp {
     /// Whether the user can type in the file now.
     fn can_type(&self, key: &Key) -> bool {
         let o = self.edits.all.get(key);
-        o.is_some_and(|o| o.edit.clash().is_none())
+        o.is_some_and(|o| o.edit.clash().is_none()) && !self.being_written(key)
     }
 
     /// The files of the thread with text that is not saved.
@@ -421,6 +421,7 @@ impl BunshnApp {
         };
         let folder = self.edit_folder(&key.0);
         let live = self.edit_env(&key.0).is_some_and(|e| e.connected());
+        let written = !again && self.being_written(key);
         let Some(o) = self.edits.all.get_mut(key) else {
             return;
         };
@@ -430,6 +431,11 @@ impl BunshnApp {
         o.unsaved = o.edit.unsaved(&now);
         if !o.unsaved {
             return self.edit_marks(key, cx);
+        }
+        if written {
+            // `tend_edits` saves it once the agent is done.
+            o.wanted = false;
+            return cx.notify();
         }
         o.wanted = true;
         o.restored = false;
@@ -625,7 +631,7 @@ impl BunshnApp {
             if !o.unsaved || quiet || !self.can_type(key) {
                 continue;
             }
-            if typing.as_ref() != Some(key) {
+            if typing.as_ref() != Some(key) || o.closing {
                 left.push(key.clone());
             }
         }

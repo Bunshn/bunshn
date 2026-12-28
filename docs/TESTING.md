@@ -80,7 +80,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] `/btw` and a question while a turn runs: a side chat opens beside the chat and answers; the turn goes on and the parent gets no report.
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
 - [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
-- [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
+- [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. several questions come one at a time, with **Next** and **Back**. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
 - [ ] Codex (when subscribed): a question asked during a turn is answered in place and the turn continues; a question in the final message appears when the turn ends, and the answer goes out as the next prompt.
 
 ### 2. Changes, diff and rewind
@@ -219,6 +219,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 13. Chat content
 
 - [ ] A ```` ```mermaid ```` fence in a reply renders as a diagram (a ```` ```plantuml ```` one stays code); a broken one shows the error and the source. Maximise (or click) opens the viewer: zoom, 1:1, drag, copy source, Esc closes.
+- [ ] A click on a picture in a reply, on one you sent and on one in a Markdown file shows it large: wheel, drag, double-click, `+`/`-`/`0`. Esc closes it and does not answer a waiting approval.
 - [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tab with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
@@ -243,7 +244,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 | Terminal (M6) | `bunshn-server/src/terminal.rs`, `bunshn-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
 | Harness detection | `bunshn-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
 | Desktop UX | `chrome.rs`, `shell.rs`, `sidebar.rs`, `composer.rs`, `diff.rs`, `prefs.rs`, `timeline.rs` | Frameless window, settings pages (all built), split diff, sidebar naming, plan card kept in place in history (`Timeline.plan_after_message_id`), no idle redraws. |
-| Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` and `gpui-pre-linux` in `vendor/`). |
+| Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows`, `gpui-pre-linux` and `gpui-pre-macos` in `vendor/`). |
 | Since 0.3.0 | `bunshn-server/src/{automation,store,workspace,claude,codex}.rs`, `bunshn-protocol/tests/golden.rs`, `bunshn-desktop/src/{timeline,delete,notify,modelpick,cards}.rs` | Protocol v3, prompt queue, agent questions, reasoning stream, delete thread / remove project, child worktrees, PR state polling, tray notifications, paged and virtualised chat timeline. |
 
 ### Where the risk is (look here hardest)
@@ -265,7 +266,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture, zoom and notifications are Windows-only.
+- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture and notifications are Windows-only.
 - OpenCode over HTTP shows no plan card (it has no todo event). Question cards are not yet checked against real Claude.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 

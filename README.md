@@ -140,7 +140,7 @@ GitHub builds each file from this repository. To check yours, run
 Windows comes first. Linux is built and tested too. There, dictation needs PipeWire's,
 PulseAudio's or ALSA's own programs, HTML snapshots need Chrome, Chromium, Edge or Brave, and the
 tray icon needs X11. On macOS there are test builds only, and dictation, HTML snapshots and the Preview
-tab, the tray icon and window zoom are missing.
+tab and the tray icon are missing.
 
 ## Build
 

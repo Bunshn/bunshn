@@ -24,8 +24,15 @@ use crate::subthread::result_line;
 use crate::theme::{self, Palette, palette, text};
 use crate::timeline::{Edge, Item, Row, TimelineState, ToolItem, hash, now_ms};
 
+/// The lines of the open working line, each with how many it sits under.
+pub(crate) type Lines = Vec<(usize, Worker)>;
+
+/// The height of a line of the open working line.
+const LINE_H: f32 = 28.;
 /// The rows of the Work card that are over; the others are in the chat.
 const FINISHED: usize = 30;
+/// And how many a click on the rest adds: each is drawn, on screen or not.
+const MORE: usize = 200;
 
 pub(crate) fn key(of: &Of) -> u64 {
     match of {
@@ -44,13 +51,14 @@ pub(crate) fn dot(color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// How a worker stands, on the right of its row.
-fn state_mark(state: State, pal: &Palette) -> AnyElement {
+/// How a worker stands, on the right of its row; `read`: its end is no news.
+pub(crate) fn state_mark(state: State, read: bool, pal: &Palette) -> AnyElement {
     let ended = |name, color| glyph(name, theme::glyph::MD, color).into_any_element();
     let mark = match state {
         State::Working => spinner(pal, theme::glyph::MD),
         State::NeedsYou => dot(pal.warning_fg),
         State::Below => crate::below::ring(pal).into_any_element(),
+        State::Done if read => ended("circle-check", pal.muted_fg),
         State::Done => ended("circle-check", pal.success_fg),
         State::Failed => ended("circle-x", pal.error_fg),
         State::Stopped => ended("circle-stop", pal.muted_fg),
@@ -73,14 +81,20 @@ fn small(text: String, pal: &Palette) -> Div {
         .child(text)
 }
 
-fn title(w: &Worker) -> Div {
+/// `news`: the sub-thread is over and nobody has read its reply; `None`: not known of this one.
+fn title(w: &Worker, news: Option<bool>) -> Div {
+    let weight = match news {
+        Some(true) => FontWeight::BOLD,
+        Some(false) => FontWeight::NORMAL,
+        None => FontWeight::MEDIUM,
+    };
     match w.of {
         Of::Command(_) => mono(w.title.clone(), text::SM),
         _ => div().child(w.title.clone()),
     }
     .min_w_0()
     .truncate()
-    .font_weight(FontWeight::MEDIUM)
+    .font_weight(weight)
 }
 
 /// "Sub-thread · Codex · Reading CHANGELOG.md".
@@ -107,6 +121,11 @@ fn about(w: &Worker, line: &str, pal: &Palette) -> Div {
                     .child(line),
             )
         })
+}
+
+/// A click there leaves the focus where it is, mostly in the message box.
+fn keep_focus(_: &MouseDownEvent, window: &mut Window, _: &mut App) {
+    window.prevent_default();
 }
 
 fn kind_icon(w: &Worker, pal: &Palette) -> Icon {
@@ -156,6 +175,13 @@ impl BunshnApp {
         let runs = self.runs.get(&top.id).into_iter().flatten();
         all.extend(runs.map(|r| workers::command(&top.id, r, run_label(r, &root))));
         Work::new(&top.id, all)
+    }
+
+    /// Whether a sub-thread that is over has news for the user; `None` for all else.
+    fn news(&self, w: &Worker) -> Option<bool> {
+        let id = w.thread().filter(|_| w.state.over())?;
+        let t = self.threads.iter().find(|t| t.id == *id)?;
+        Some(t.unread_at.is_some())
     }
 
     /// How the latest turn of a sub-thread stands, as far as that is known here.
@@ -289,8 +315,107 @@ impl BunshnApp {
         workers::line(top.unwrap_or(&none), now, &self.work, &crate::limitstop::at)
     }
 
-    /// The working line; a click goes to the request, or opens the Work card.
-    pub(crate) fn render_line(&self, l: &Line, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn toggle_lines(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = &self.selected {
+            self.work_open.toggle(id);
+            self.work_held = None;
+            cx.notify();
+        }
+    }
+
+    /// The pointer is over the lines, or no more.
+    fn hold_lines(&mut self, on: bool, cx: &mut Context<Self>) {
+        let live = || self.work.lines().map(|(d, w)| (d, w.clone())).collect();
+        let chat = self.selected.clone().filter(|_| on);
+        self.work_held = chat.map(|id| (id, live()));
+        cx.notify();
+    }
+
+    /// The chat is not on screen.
+    pub(crate) fn leave_lines(&mut self) {
+        self.work_open.leave();
+        self.work_held = None;
+    }
+
+    /// The lines that the working line has, if it `shows`, and for how many it has room, if it is
+    /// open. Under the pointer neither moves.
+    pub(crate) fn lines_now(&mut self, shows: bool) -> (Lines, Option<usize>) {
+        let held = self.work_held.take();
+        let Some(chat) = self.selected.clone().filter(|_| self.draft.is_none()) else {
+            return (Vec::new(), None);
+        };
+        if !shows {
+            self.work_open.room(&chat, 0);
+            return (Vec::new(), None);
+        }
+        if let Some((_, mut lines)) = held.filter(|(id, _)| *id == chat) {
+            self.work.hold(&mut lines);
+            let room = self.work_open.last_room(&chat);
+            self.work_held = Some((chat, lines.clone()));
+            return (lines, room);
+        }
+        let lines: Lines = self.work.lines().map(|(d, w)| (d, w.clone())).collect();
+        let room = self.work_open.room(&chat, lines.len());
+        (lines, room.filter(|n| *n > 0))
+    }
+
+    /// Over the working line: what works below, a line each, with room for `room` of them.
+    pub(crate) fn render_lines(
+        &self,
+        lines: &Lines,
+        room: usize,
+        max: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let lines = lines.iter().map(|(depth, w)| {
+            let (of, under) = (w.of.clone(), w.under.clone());
+            let time = w.time(now_ms());
+            div()
+                .id(("line", key(&w.of) as usize))
+                .debug_selector(|| format!("line-{}", w.title))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(LINE_H))
+                .pl(px(12. + 20. * *depth.min(&6) as f32))
+                .pr_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.card))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_listed(of.clone(), under.clone(), window, cx)
+                }))
+                .child(kind_icon(w, &pal))
+                .child(title(w, self.news(w)).max_w(relative(0.5)))
+                .child(small(w.line.clone(), &pal).flex_1().min_w_0().truncate())
+                .children((!time.is_empty()).then(|| small(time, &pal)))
+                .child(state_mark(w.state, self.news(w) == Some(false), &pal))
+        });
+        div()
+            .id("working-lines")
+            .debug_selector(|| "working-lines".into())
+            .on_hover(cx.listener(|app, on, _, cx| app.hold_lines(*on, cx)))
+            .on_mouse_down(MouseButton::Left, keep_focus)
+            .flex()
+            .flex_col()
+            .h(px((room as f32 * LINE_H).min(max)))
+            .overflow_y_scroll()
+            .border_b_1()
+            .border_color(pal.border)
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// The working line; a click goes to the request, or shows what works below, if `has` any,
+    /// a line each. The button at its end opens the Work card.
+    pub(crate) fn render_line(
+        &self,
+        l: &Line,
+        has: bool,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let still = |name| glyph(name, theme::glyph::MD, pal.muted_fg).into_any_element();
         let mark = match l.mark {
@@ -317,6 +442,7 @@ impl BunshnApp {
         div()
             .id("working")
             .debug_selector(|| "working".into())
+            .on_mouse_down(MouseButton::Left, keep_focus)
             .flex()
             .items_center()
             .gap(px(8.))
@@ -327,6 +453,7 @@ impl BunshnApp {
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, window, cx| match asks {
                 true => app.show_request(cx),
+                false if has => app.toggle_lines(cx),
                 false => app.set_panel_tab(PanelTab::Context, window, cx),
             }))
             .child(
@@ -347,6 +474,32 @@ impl BunshnApp {
             .children(self.allowed_now(&pal))
             .children(l.below.iter().map(count))
             .children((!time.is_empty()).then(|| small(time, &pal)))
+            .when(has, |d| {
+                let chevron = if open { "chevron-down" } else { "chevron-up" };
+                let fold = div()
+                    .id("working-fold")
+                    .debug_selector(|| "working-fold".into())
+                    .flex_none()
+                    .child(glyph(chevron, theme::glyph::MD, pal.muted_fg))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.toggle_lines(cx)
+                    }));
+                let panel = Button::new("working-panel")
+                    .icon(icon("panel-right"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Show in the panel")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.set_panel_tab(PanelTab::Context, window, cx)
+                    }));
+                let panel = div()
+                    .debug_selector(|| "working-panel".into())
+                    .flex_none()
+                    .child(panel);
+                d.child(fold).child(panel)
+            })
             .into_any_element()
     }
 
@@ -382,6 +535,24 @@ impl BunshnApp {
         }
     }
 
+    /// A click on one of a list of all that works below, which may be in another chat.
+    fn open_listed(
+        &mut self,
+        of: Of,
+        under: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let own = self.selected.as_ref() == Some(&under);
+        self.show_in_main(window, cx, move |app, window, cx| match &of {
+            Of::Thread(id) => app.select(id.clone(), window, cx),
+            // It is in the chat of its own thread.
+            _ if !own => app.select(under, window, cx),
+            Of::Helper(call) => app.show_helper(call, cx),
+            of => app.open_worker(of, window, cx),
+        })
+    }
+
     /// One row of a block in the chat, with what it asks or shows under it.
     pub(crate) fn render_worker(&self, row: u64, edge: Edge, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
@@ -406,6 +577,7 @@ impl BunshnApp {
             }),
             _ => None,
         };
+        let news = self.news(w);
         let (of, go) = (w.of.clone(), w.thread().cloned());
         let time = w.time(now_ms());
         let group = SharedString::from(format!("worker-{row}"));
@@ -421,7 +593,7 @@ impl BunshnApp {
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx)))
             .child(kind_icon(w, &pal))
-            .child(title(w).max_w(relative(0.5)))
+            .child(title(w, news).max_w(relative(0.5)))
             .child(about(w, line, &pal).flex_1())
             .when_some(go, |d, id| {
                 let open = Button::new(("worker-open", row as usize))
@@ -437,7 +609,7 @@ impl BunshnApp {
                 d.child(hidden.child(open))
             })
             .children((!time.is_empty()).then(|| small(time, &pal)))
-            .child(state_mark(w.state, &pal));
+            .child(state_mark(w.state, news == Some(false), &pal));
         div()
             .relative()
             .flex()
@@ -467,8 +639,15 @@ impl BunshnApp {
                 d.child(div().pl(px(16.)).pr_3().child(self.step_body(t, &pal)))
             })
             .when_some(thread, |d, t| {
-                d.children(self.render_pull_line(t, row, cx))
-                    .children(self.kid_below(t, row, cx))
+                let its = self.documents(t).into_iter().zip(row..);
+                let its = its.map(|(place, key)| self.card_document(key, &t.id, &place, false, cx));
+                let its: Vec<_> = its.collect();
+                d.children((!its.is_empty()).then(|| {
+                    let its = div().flex().flex_col().gap(px(6.)).children(its);
+                    its.pl(px(36.)).pr_3().pb(px(10.))
+                }))
+                .children(self.render_pull_line(t, row, cx))
+                .children(self.kid_below(t, row, cx))
             })
             .when_some(ask.zip(thread), |d, (a, t)| {
                 d.child(
@@ -581,7 +760,11 @@ impl BunshnApp {
         }
         let pal = palette(cx);
         let (going, over) = self.work.rows.split_at(self.work.going);
-        let left = over.len().saturating_sub(FINISHED);
+        let most = match &self.work_more {
+            Some((chat, n)) if self.selected.as_ref() == Some(chat) => *n,
+            _ => FINISHED,
+        };
+        let left = over.len().saturating_sub(most);
         let line = (!going.is_empty() && !over.is_empty()).then(|| {
             let line = div().h(px(1.)).my(px(6.)).bg(pal.border);
             line.into_any_element()
@@ -589,11 +772,39 @@ impl BunshnApp {
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.extend(going.iter().map(|(d, w)| self.work_row(*d, w, &pal, cx)));
         rows.extend(line);
-        let shown = over.iter().take(FINISHED);
+        let shown = over.iter().take(most);
         rows.extend(shown.map(|(d, w)| self.work_row(*d, w, &pal, cx)));
-        let left = (left > 0).then(|| small(format!("{left} more finished"), &pal));
+        let left = (left > 0).then(|| {
+            Button::new("work-more")
+                .label(format!("{left} more finished"))
+                .link()
+                .small()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let chat = app.selected.clone();
+                    app.work_more = chat.map(|id| (id, most + MORE));
+                    cx.notify();
+                }))
+        });
+        let left = left.map(|b| div().flex().child(b));
         let list = div().flex().flex_col().children(rows).children(left);
         Some((self.work.headline(), list.into_any_element()))
+    }
+
+    /// The Work list of the thread `top`, beside its chat.
+    pub(crate) fn open_work_list(
+        &mut self,
+        top: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The chat on screen cannot be left while dictating.
+        if self.selected.as_ref() != Some(&top) || self.view != crate::View::Chat {
+            self.open_thread(top.clone(), window, cx);
+            if self.selected.as_ref() != Some(&top) {
+                return;
+            }
+        }
+        self.open_card("subs", window, cx);
     }
 
     fn work_row(
@@ -605,6 +816,7 @@ impl BunshnApp {
     ) -> AnyElement {
         let own = self.selected.as_ref() == Some(&w.under);
         let (of, under) = (w.of.clone(), w.under.clone());
+        let news = self.news(w);
         let run = match w.of {
             Of::Command(id) if own && w.state == State::Working => self.run_here(id),
             _ => None,
@@ -633,14 +845,7 @@ impl BunshnApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.accent))
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        let (of, under) = (of.clone(), under.clone());
-                        app.show_in_main(window, cx, move |app, window, cx| match &of {
-                            Of::Thread(id) => app.select(id.clone(), window, cx),
-                            // It is in the chat of its own thread.
-                            _ if !own => app.select(under, window, cx),
-                            Of::Helper(call) => app.show_helper(call, cx),
-                            of => app.open_worker(of, window, cx),
-                        })
+                        app.open_listed(of.clone(), under.clone(), window, cx)
                     }))
                     .child(div().pt(px(2.)).child(kind_icon(w, pal)))
                     .child(
@@ -650,12 +855,16 @@ impl BunshnApp {
                             .flex()
                             .flex_col()
                             .text_size(px(text::MD))
-                            .child(title(w))
+                            .child(title(w, news))
                             .child(about(w, &w.line, pal).text_size(px(text::XS))),
                     )
                     .children(stop)
                     .children((!time.is_empty()).then(|| small(time, pal)))
-                    .child(div().pt(px(2.)).child(state_mark(w.state, pal))),
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .child(state_mark(w.state, news == Some(false), pal)),
+                    ),
             )
             .into_any_element()
     }
@@ -715,10 +924,11 @@ mod tests {
     use bunshn_protocol::{
         Event, Role, Run, Thread, ThreadId, ThreadOrigin, ThreadStatus, TurnId, TurnInfo,
     };
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
     use crate::BunshnApp;
     use crate::drawn::{app, project, working};
+    use crate::settings::PanelTab;
     use crate::timeline::{Row, TimelineState, TlRow};
 
     #[gpui_kit::test]
@@ -828,6 +1038,182 @@ mod tests {
             assert_eq!(line(app), None);
             assert_eq!(app.work.headline(), "1 at work");
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_working_line_opens_in_place(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        let kid = |n: i64, status| Thread {
+            parent_id: Some(ThreadId("t1".into())),
+            origin: Some(ThreadOrigin::Agent),
+            status,
+            ..working(n)
+        };
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1), working(20)];
+            // None of their chats is loaded.
+            app.threads
+                .extend((2..11).map(|n| kid(n, ThreadStatus::Working)));
+            app.selected = Some(ThreadId("t1".into()));
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, name: &'static str| {
+            let at = cx.debug_bounds(name).expect(name).center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let height = |cx: &mut VisualTestContext| {
+            let lines = cx.debug_bounds("working-lines");
+            lines.map(|b| b.size.height.as_f32())
+        };
+        assert_eq!(height(cx), None);
+        let row = cx.debug_bounds("working").unwrap();
+        app.update(cx, |app, _| app.settings.places.show_dock(false));
+        click(cx, "working");
+        let six = height(cx).unwrap();
+        assert!(six <= 6. * super::LINE_H, "{six}");
+        assert!(cx.debug_bounds("line-Thread 2").is_some());
+        assert_eq!(cx.debug_bounds("working").unwrap(), row, "it stays put");
+        app.update_in(cx, |app, window, cx| {
+            assert!(!app.settings.places.on_show(PanelTab::Context));
+            assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+            // All but one end: nothing moves.
+            app.threads.truncate(3);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(height(cx), Some(six));
+        // Another chat has its own; back in this one it is still open.
+        for (chat, open) in [("t20", false), ("t1", true)] {
+            app.update(cx, |app, cx| {
+                app.selected = Some(ThreadId(chat.into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(height(cx).is_some(), open, "{chat}");
+        }
+        click(cx, "working");
+        assert_eq!(height(cx), None);
+        click(cx, "working-fold");
+        assert!(height(cx).is_some());
+        click(cx, "working-panel");
+        assert!(height(cx).is_some(), "the row stays as it is");
+        app.update(cx, |app, _| {
+            assert!(app.settings.places.on_show(PanelTab::Context));
+        });
+        click(cx, "line-Thread 2");
+        app.update(cx, |app, _| {
+            assert_eq!(app.selected, Some(ThreadId("t2".into())));
+        });
+    }
+
+    /// The chat "t1" with sub-threads 2 to `last` at work, its line open.
+    fn opened(
+        cx: &mut TestAppContext,
+        last: i64,
+    ) -> (gpui_kit::Entity<BunshnApp>, &mut VisualTestContext) {
+        let (app, cx) = app(cx);
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1), working(20)];
+            app.threads.extend((2..=last).map(|n| Thread {
+                parent_id: Some(ThreadId("t1".into())),
+                origin: Some(ThreadOrigin::Agent),
+                created_at: n,
+                ..working(n)
+            }));
+            app.selected = Some(ThreadId("t1".into()));
+            app.toggle_lines(cx);
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    /// These threads work or are over from now on.
+    fn stand(
+        app: &gpui_kit::Entity<BunshnApp>,
+        cx: &mut VisualTestContext,
+        status: ThreadStatus,
+        which: std::ops::RangeInclusive<i64>,
+    ) {
+        app.update(cx, |app, cx| {
+            let ids: Vec<_> = which.map(|n| ThreadId(format!("t{n}"))).collect();
+            let its = app.threads.iter_mut().filter(|t| ids.contains(&t.id));
+            its.for_each(|t| t.status = status);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn height(cx: &mut VisualTestContext) -> Option<f32> {
+        let lines = cx.debug_bounds("working-lines");
+        lines.map(|b| b.size.height.as_f32())
+    }
+
+    #[gpui_kit::test]
+    fn the_room_of_workers_that_are_over_goes_with_the_last(cx: &mut TestAppContext) {
+        use ThreadStatus::{Idle, Working};
+        let (app, cx) = opened(cx, 7);
+        let one = Some(super::LINE_H);
+        assert!(height(cx) > one);
+        // The chat works on without them, or is idle itself: then it has no working line at all.
+        for own in [Working, Idle] {
+            stand(&app, cx, Working, 2..=7);
+            stand(&app, cx, own, 1..=1);
+            assert!(height(cx) > one, "{own:?}");
+            stand(&app, cx, Idle, 2..=7);
+            assert_eq!(cx.debug_bounds("working").is_some(), own == Working);
+            stand(&app, cx, Working, 2..=2);
+            assert_eq!(height(cx), one, "{own:?}");
+        }
+        // They end while the user is in another chat.
+        stand(&app, cx, Working, 1..=7);
+        let look = |cx: &mut VisualTestContext, chat: &str| {
+            app.update(cx, |app, cx| {
+                app.selected = Some(ThreadId(chat.into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        look(cx, "t20");
+        stand(&app, cx, Idle, 3..=7);
+        look(cx, "t1");
+        assert_eq!(height(cx), one);
+    }
+
+    #[gpui_kit::test]
+    fn no_line_moves_under_the_pointer(cx: &mut TestAppContext) {
+        use ThreadStatus::{Idle, Working};
+        let (app, cx) = opened(cx, 5);
+        stand(&app, cx, Idle, 5..=5);
+        let three = cx.debug_bounds("line-Thread 3").unwrap();
+        let away = cx.debug_bounds("working").unwrap().center();
+        cx.simulate_mouse_move(three.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        // One above it ends, and another begins.
+        stand(&app, cx, Idle, 2..=2);
+        stand(&app, cx, Working, 5..=5);
+        assert_eq!(cx.debug_bounds("line-Thread 3"), Some(three));
+        // Even when nothing works any more, a click there opens what it says.
+        stand(&app, cx, Idle, 2..=5);
+        assert_eq!(cx.debug_bounds("line-Thread 3"), Some(three));
+        stand(&app, cx, Working, 3..=5);
+        cx.simulate_mouse_move(away, None, Modifiers::default());
+        cx.run_until_parked();
+        let titles = |app: &BunshnApp| -> Vec<String> {
+            app.work.lines().map(|(_, w)| w.title.clone()).collect()
+        };
+        app.update(cx, |app, _| {
+            assert_eq!(titles(app), ["Thread 3", "Thread 4", "Thread 5"]);
+        });
+        let [three, four] = ["line-Thread 3", "line-Thread 4"].map(|l| cx.debug_bounds(l).unwrap());
+        assert!(three.origin.y < four.origin.y);
+        assert_eq!(cx.debug_bounds("line-Thread 2"), None);
     }
 
     #[gpui_kit::test]

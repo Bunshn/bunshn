@@ -14,8 +14,22 @@ use bunshn_protocol::{
 /// approve what nobody has read.
 pub const QUIET: Duration = Duration::from_secs(1);
 
+/// The tool named on a request that holds questions asked as a turn ended: it outlives that turn,
+/// and the ones the agent begins by itself.
+pub const ASKED_AFTER: &str = "ask_user";
+
 pub fn waits(t: &Thread) -> bool {
     t.status == ThreadStatus::NeedsYou
+}
+
+/// Whether the latest turn of a thread still runs. `asked`: the tools of what it asks. Questions
+/// from after the turn (`ASKED_AFTER`) leave it over.
+pub fn turn_goes_on<'a>(status: ThreadStatus, asked: impl IntoIterator<Item = &'a str>) -> bool {
+    match status {
+        ThreadStatus::Idle => false,
+        ThreadStatus::Working => true,
+        ThreadStatus::NeedsYou => !asked.into_iter().any(|tool| tool == ASKED_AFTER),
+    }
 }
 
 /// The threads of a server, by what sits under what.
@@ -278,6 +292,7 @@ impl Reading {
             // A turn that is stopped denies what it still asks first.
             Event::TurnCompleted { thread_id, ok, .. }
                 if *thread_id == self.thread
+                    && (self.ask.as_ref()).is_none_or(|a| a.tool_name != ASKED_AFTER)
                     && (was.is_none() || was == Some(Over::Denied) && !ok) =>
             {
                 self.over = Some(Over::Moot);
@@ -369,6 +384,15 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn questions_after_the_turn_leave_it_over() {
+        use ThreadStatus::{Idle, NeedsYou, Working};
+        assert!(turn_goes_on(Working, []) && !turn_goes_on(Idle, []));
+        // A permission in the middle of it, or one that is not known here yet.
+        assert!(turn_goes_on(NeedsYou, ["Bash"]) && turn_goes_on(NeedsYou, []));
+        assert!(!turn_goes_on(NeedsYou, [ASKED_AFTER]));
     }
 
     #[test]
@@ -479,6 +503,18 @@ mod tests {
             ok,
             error: None,
             usage: None,
+        }
+    }
+
+    /// The agent begins a turn by itself while its questions wait: they are not over with it.
+    #[test]
+    fn questions_outlive_the_turns_after_them() {
+        for (tool, over) in [("Bash", true), (ASKED_AFTER, false)] {
+            let mut r = Reading::new((id("t"), Some(ApprovalId(OLD.into()))), Instant::now());
+            let mut asked = ask(OLD);
+            asked.tool_name = tool.into();
+            r.loaded(&[asked], Instant::now());
+            assert_eq!(r.hear(&ended(true)), over, "{tool}");
         }
     }
 

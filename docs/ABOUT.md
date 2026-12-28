@@ -18,8 +18,8 @@ your option. Bundled fonts (Inter, JetBrains Mono, Noto Serif) are under the SIL
 (`fonts/*-OFL.txt` in [Bunshn/brand](https://github.com/Bunshn/brand) and
 `crates/bunshn-desktop/assets/fonts/NotoSerif-OFL.txt`); harness marks are from Lobe Icons (MIT,
 `crates/bunshn-desktop/assets/harness/NOTICE.txt`); tool marks are from Simple Icons (CC0,
-`crates/bunshn-desktop/assets/tools/NOTICE.txt`); `vendor/gpui-pre-windows`
-and `vendor/gpui-pre-linux` are Apache-2.0, patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
+`crates/bunshn-desktop/assets/tools/NOTICE.txt`); `vendor/gpui-pre-windows`,
+`vendor/gpui-pre-linux` and `vendor/gpui-pre-macos` are Apache-2.0, patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
 weights (CC-BY-4.0) on first use.
 
 Unless you state otherwise, any contribution you submit for inclusion in Bunshn is dual licensed

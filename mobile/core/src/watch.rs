@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::{asks::Tree, words::permit};
+use bunshn_client::{asks::Tree, words::permit, workers::works_below};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Event, Question, Request, Response, Snapshot, Thread,
     ThreadId, ThreadStatus, Workspace,
@@ -122,15 +122,19 @@ pub enum Place {
 /// What came of something heard: a thread, and whether it asks something.
 pub type News = Option<(ThreadId, bool)>;
 
-/// Whether a thread that turns into `t` is worth an alert.
-fn turned(state: &State, t: &Thread) -> News {
+/// Whether a thread that turns into `t`, one of `threads` as they are then, is worth an alert.
+fn turned(state: &State, t: &Thread, threads: &[Thread]) -> News {
     let was = state
         .thread(&t.id)
         .map_or(ThreadStatus::Idle, |old| old.status);
     let needs_you = t.status == ThreadStatus::NeedsYou;
     // A sub-thread reports to its parent: only what it asks is for the user.
-    let ended = t.status == ThreadStatus::Idle && t.parent_id.is_none();
-    (was != t.status && (needs_you || ended)).then(|| (t.id.clone(), needs_you))
+    // While some of them work, the next report starts another turn: the last one is told.
+    let ended = || {
+        let over = t.status == ThreadStatus::Idle && t.parent_id.is_none();
+        over && !works_below(threads).contains_key(&t.id)
+    };
+    (was != t.status && (needs_you || ended())).then(|| (t.id.clone(), needs_you))
 }
 
 /// The start of `text`, at most `most` characters.
@@ -394,7 +398,7 @@ impl State {
     /// Apply an event, and say what it is worth.
     pub fn hear(&mut self, e: Event) -> News {
         let news = match &e {
-            Event::ThreadUpdated(t) => turned(self, t),
+            Event::ThreadUpdated(t) => turned(self, t, &self.threads),
             _ => None,
         };
         let of = log::of(&e).cloned();
@@ -413,7 +417,7 @@ impl State {
     /// alert. What waits already in the first one is for `Core::review`.
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
         let known = self.listed && !self.threads.is_empty();
-        let news = s.threads.iter().filter_map(|t| turned(self, t));
+        let news = s.threads.iter().filter_map(|t| turned(self, t, &s.threads));
         let mut news: Vec<_> = if known { news.collect() } else { Vec::new() };
         self.apply_snapshot(s);
         self.listed = true;
@@ -554,6 +558,8 @@ impl State {
                 };
             }
             let shown = Ask::new(a, &self.place(&id));
+            // "Deny" would send the prompt: that is for the app, which says so.
+            let settings = shown.settings;
             let title = Some(shown.title).filter(|t| !t.is_empty());
             let lines = shown.lines.into_iter().map(|l| l.text);
             let questions = shown.questions.into_iter().map(|q| q.text);
@@ -563,7 +569,7 @@ impl State {
             // A folder or a file may have a line break in its name too.
             let one = one_line(a) && !all.iter().any(|l| l.contains('\n'));
             let clear = one && !unsaid(a) && !replaces(a);
-            let allow = deny && shown.keys.is_empty() && clear && room.fits(&all);
+            let allow = deny && !settings && shown.keys.is_empty() && clear && room.fits(&all);
             let all = all.join("\n");
             let row = start(&all.replace('\n', " ⏎ "), TEXT);
             // The screen breaks lines too, without a mark.
@@ -580,7 +586,7 @@ impl State {
                 text,
                 folded,
                 allow,
-                deny,
+                deny: deny && !settings,
             }
         });
         Some(Alert {
@@ -1066,5 +1072,93 @@ impl Core {
             })
         };
         smol::future::or(answered, late).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ThreadStatus::{Idle, NeedsYou, Working};
+    use bunshn_protocol::ThreadOrigin;
+
+    use super::*;
+    use crate::model::tests::{project, thread, tid};
+
+    fn at(id: &str, parent: Option<&str>, status: ThreadStatus) -> Thread {
+        Thread {
+            status,
+            parent_id: parent.map(tid),
+            ..thread(id, "p", 1)
+        }
+    }
+
+    fn list(threads: Vec<Thread>) -> Snapshot {
+        Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads,
+            ..Default::default()
+        }
+    }
+
+    /// The main thread works, and so do the sub-threads `a` and, below `a`, `deep`.
+    fn busy() -> State {
+        let mut s = State::default();
+        s.take(list(vec![
+            at("main", None, Working),
+            at("a", Some("main"), Working),
+            at("deep", Some("a"), Working),
+        ]));
+        s
+    }
+
+    fn turns(s: &mut State, t: Thread) -> News {
+        s.hear(Event::ThreadUpdated(t))
+    }
+
+    #[test]
+    fn the_end_of_a_turn_is_told_once_nothing_works_below() {
+        let mut s = busy();
+        // One of two is done, and its report starts a turn above.
+        assert_eq!(turns(&mut s, at("a", Some("main"), Idle)), None);
+        assert_eq!(turns(&mut s, at("main", None, Idle)), None);
+        assert_eq!(turns(&mut s, at("main", None, Working)), None);
+        assert_eq!(turns(&mut s, at("deep", Some("a"), Idle)), None);
+        let told = Some((tid("main"), false));
+        assert_eq!(turns(&mut s, at("main", None, Idle)), told);
+    }
+
+    #[test]
+    fn a_question_is_told_at_once_and_holds_nothing_back() {
+        let mut s = busy();
+        let asks = |id| Some((tid(id), true));
+        assert_eq!(turns(&mut s, at("a", Some("main"), NeedsYou)), asks("a"));
+        assert_eq!(turns(&mut s, at("main", None, NeedsYou)), asks("main"));
+        turns(&mut s, at("main", None, Working));
+        turns(&mut s, at("deep", Some("a"), Idle));
+        // Only one that waits for the user is left.
+        let told = Some((tid("main"), false));
+        assert_eq!(turns(&mut s, at("main", None, Idle)), told);
+    }
+
+    #[test]
+    fn a_fork_or_a_side_chat_holds_nothing_back() {
+        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+            let mut s = State::default();
+            let origin = Some(origin);
+            let beside = at("beside", Some("main"), Working);
+            let beside = Thread { origin, ..beside };
+            s.take(list(vec![at("main", None, Working), beside]));
+            let told = Some((tid("main"), false));
+            assert_eq!(turns(&mut s, at("main", None, Idle)), told);
+        }
+    }
+
+    #[test]
+    fn a_list_after_a_time_away_goes_by_what_works_now() {
+        let mut s = busy();
+        let still = vec![at("main", None, Idle), at("a", Some("main"), Working)];
+        assert!(s.take(list(still)).is_empty());
+        let mut s = busy();
+        let done = vec![at("main", None, Idle), at("a", Some("main"), Idle)];
+        assert_eq!(s.take(list(done)), [(tid("main"), false)]);
     }
 }

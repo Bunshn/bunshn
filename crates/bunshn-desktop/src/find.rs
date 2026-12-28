@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bunshn_client::find::{self as text, Term};
 use bunshn_client::review::GAP;
-use bunshn_protocol::{ChildReport, FoundMessage, Request, Response, Role, ThreadId, ThreadStatus};
+use bunshn_protocol::{FoundMessage, Request, Response, Role, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -303,13 +303,10 @@ impl BunshnApp {
 
     /// Open the report of a sub-thread, if the message is one.
     fn unfold(&mut self, key: u64) {
-        let report = self.tl.items.iter().any(|i| {
-            matches!(i, Item::Msg { role: Role::User, text, .. }
-                if i.key() == key && ChildReport::parse(text).is_some())
-        });
-        if report {
-            let state = format!("report-{:?}-{key}", self.selected);
-            self.tl.group_open.insert(state, true);
+        let item = self.tl.items.iter().find(|i| i.key() == key);
+        if let Some(kid) = item.and_then(Item::report).map(|r| r.id.clone()) {
+            self.tl.group_open.insert(key, true);
+            self.report_read(&kid, key);
         }
     }
 
@@ -325,6 +322,7 @@ impl BunshnApp {
             .is_some_and(|t| t.status == ThreadStatus::Working);
         self.sync_timeline(working);
         self.tl_list.pause_following_tail();
+        self.asked.hold.held.set(false);
         let is_it = |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) if a.key == key);
         let Some(row) = self.tl_rows.iter().position(|r| is_it(&r.row)) else {
             return;
@@ -710,7 +708,7 @@ mod tests {
     // The one that `gpui_kit::test` writes, not itself.
     use core::prelude::v1::test;
 
-    use bunshn_protocol::{Message, Timeline};
+    use bunshn_protocol::{ChildReport, Message, Timeline};
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::*;
@@ -842,6 +840,7 @@ mod tests {
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
             reply: Some("a **needle**"),
+            ..Default::default()
         };
         let sent = bunshn_protocol::with_attachments(&["/d/needle.png".into()], "a needle");
         let all = vec![

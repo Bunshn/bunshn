@@ -1,12 +1,13 @@
 //! Sub-threads in their parent's chat: where their rows go (`workers.rs` draws them), what they
 //! ask there, and the chat of one in the side panel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
-    ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
+    MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -17,10 +18,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
+use crate::reports::{Latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::palette;
-use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem};
+use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
@@ -28,6 +30,8 @@ use crate::{BunshnApp, TIMELINE_PAGE};
 pub(crate) struct Kids {
     /// Each child's loaded chat, kept current by its events.
     pub tl: HashMap<ThreadId, TimelineState>,
+    /// Of these `tl` has the last reply only, or that is asked for (`Load::Reply`).
+    pub brief: HashSet<ThreadId>,
     /// Each child's turns: how many, and when the latest ran.
     pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
     /// The sub-thread shown in the side panel.
@@ -43,6 +47,7 @@ impl Default for Kids {
     fn default() -> Self {
         Self {
             tl: HashMap::new(),
+            brief: HashSet::new(),
             turns: HashMap::new(),
             panel: None,
             inputs: HashMap::new(),
@@ -130,14 +135,6 @@ pub(crate) fn result_line(
     (running.or_else(latest).unwrap_or_default(), String::new())
 }
 
-/// Where in time the card goes: where the latest turn began. A first turn began with the thread.
-fn placed_at(created_at: i64, turns: &[TurnInfo]) -> i64 {
-    match turns {
-        [_, .., last] => last.started_at.max(created_at),
-        _ => created_at,
-    }
-}
-
 impl BunshnApp {
     /// The selected thread's sub-threads, oldest first.
     pub(crate) fn kid_threads(&self) -> Vec<&Thread> {
@@ -153,68 +150,103 @@ impl BunshnApp {
         kids
     }
 
-    /// The same, as the chat places their cards: in the order their latest turns began.
-    pub(crate) fn kid_cards(&self) -> Vec<Kid<'_>> {
+    /// The same, as the chat places them: in the order their latest turns began. One that has
+    /// `reported` since has no row.
+    pub(crate) fn kid_cards(&self, reported: &Latest) -> Vec<Kid<'_>> {
         let mut kids: Vec<_> = self
             .kid_threads()
             .into_iter()
-            .map(|t| Kid {
-                id: &t.id.0,
-                at: placed_at(
-                    t.created_at,
-                    self.kids.turns.get(&t.id).map_or(&[], Vec::as_slice),
-                ),
-                title: &t.title,
-                beside: bunshn_client::workers::beside(t).is_some(),
+            .map(|t| {
+                let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
+                let last = reported.get(&hash(&t.id.0)).map(|(_, at)| *at);
+                let (at, row) = placed(t, turns, self.kid_questions(t), last);
+                Kid {
+                    id: &t.id.0,
+                    at,
+                    title: &t.title,
+                    row,
+                }
             })
             .collect();
         kids.sort_by_key(|k| k.at);
         kids
     }
 
-    /// Ask for the chat of each sub-thread that has none yet.
+    /// Ask for the chat of each sub-thread as far as it is needed and not here yet: of a settled
+    /// one its last reply, until it is opened or works again. Those deeper down show only on the
+    /// working line and in the Work card, while they work or ask.
     // shortcut: a sub-thread shows its newest page only; page back like the main chat if people
     // read long sub-threads in the panel.
     pub(crate) fn load_kids(&mut self, cx: &mut Context<Self>) {
-        let missing: Vec<ThreadId> = self
-            .kid_threads()
-            .iter()
-            .map(|t| t.id.clone())
-            .filter(|id| !self.kids.tl.contains_key(id))
-            .collect();
-        for id in missing {
-            // A placeholder, so the page is asked for once.
-            self.kids.tl.insert(id.clone(), TimelineState::default());
-            self.request(
-                Request::GetTimelinePage {
-                    thread_id: id.clone(),
-                    before: None,
-                    limit: TIMELINE_PAGE,
-                },
-                cx,
-                move |app, reply, cx| match reply {
-                    Some(Ok(Response::TimelinePage {
-                        timeline,
-                        more,
-                        users_before,
-                    })) if app.kids.tl.contains_key(&id) => {
-                        let tl = TimelineState::from_page(timeline, more, users_before);
-                        app.kids.tl.insert(id.clone(), tl);
-                        app.sync_kid_list();
-                        app.load_kid_turns(id, cx);
-                        cx.notify();
-                    }
-                    // Without the placeholder, the next `load_kids` asks again.
-                    Some(Err(_)) => {
-                        app.kids.tl.remove(&id);
-                        app.sync_kid_list();
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            );
+        let due = |t: &Thread| {
+            let has = match self.kids.brief.contains(&t.id) {
+                true => Load::Reply,
+                false => Load::Page,
+            };
+            let has = self.kids.tl.contains_key(&t.id).then_some(has);
+            let load = Load::due(t, self.kids.panel.as_ref() == Some(&t.id), has)?;
+            Some((t.id.clone(), load))
+        };
+        let top = self.selected_thread();
+        let deeper = top.map(|t| busy_deeper(t, &self.threads));
+        let all = self.kid_threads().into_iter();
+        let all = all.chain(deeper.into_iter().flatten());
+        let all: Vec<_> = all.filter_map(due).collect();
+        for (id, load) in all {
+            self.load_kid(id, load, cx);
         }
         self.sync_kid_list();
+    }
+
+    fn load_kid(&mut self, id: ThreadId, load: Load, cx: &mut Context<Self>) {
+        // A placeholder, so it is asked for once. A reply that is here shows until the page is.
+        self.kids.tl.entry(id.clone()).or_default();
+        match load {
+            Load::Reply => self.kids.brief.insert(id.clone()),
+            Load::Page => self.kids.brief.remove(&id),
+        };
+        let req = Request::GetTimelinePage {
+            thread_id: id.clone(),
+            before: None,
+            limit: load.limit(TIMELINE_PAGE),
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            // More may have been asked for since.
+            let waits = app.kids.brief.contains(&id) == (load == Load::Reply);
+            if !waits || !app.kids.tl.contains_key(&id) {
+                return;
+            }
+            match reply {
+                Some(Ok(Response::TimelinePage { timeline, .. })) if !load.is_enough(&timeline) => {
+                    app.load_kid(id, Load::Page, cx);
+                }
+                Some(Ok(Response::TimelinePage {
+                    timeline,
+                    more,
+                    users_before,
+                })) => {
+                    let mut tl = TimelineState::from_page(timeline, more, users_before);
+                    let old = app.kids.tl.remove(&id);
+                    // The page does not say it, and its turns are known already.
+                    tl.turn_error = old.and_then(|old| old.turn_error);
+                    app.kids.tl.insert(id.clone(), tl);
+                    if app.kids.panel.as_ref() == Some(&id) {
+                        // Its rows are not those of the reply alone.
+                        app.kids.list.reset(0);
+                    }
+                    app.sync_kid_list();
+                    app.load_kid_turns(id, cx);
+                    cx.notify();
+                }
+                // Without the placeholder, the next `load_kids` asks again.
+                Some(Err(_)) => {
+                    app.kids.tl.remove(&id);
+                    app.sync_kid_list();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
     }
 
     /// A sub-thread's turns, also saying whether the last one went wrong before its events
@@ -301,6 +333,8 @@ impl BunshnApp {
                         shift: false,
                         secondary,
                     } = ev
+                        // Else it is meant for what is shown large.
+                        && !app.viewer_over(window.window_handle())
                     {
                         app.send_typed(&to, *secondary, window, cx);
                     }
@@ -311,7 +345,7 @@ impl BunshnApp {
         }
         self.kids.panel = Some(id);
         self.kids.list.reset(0);
-        self.sync_kid_list();
+        self.load_kids(cx);
         self.kids.list.set_follow_mode(FollowMode::Tail);
         self.set_panel_tab(PanelTab::Thread, window, cx);
     }
@@ -453,21 +487,18 @@ impl BunshnApp {
             },
             (
                 Some(Item::Msg {
-                    role,
-                    text,
-                    at,
-                    key,
-                    prepared,
-                    ..
+                    role, text, key, ..
                 }),
                 _,
             ) if *role == Role::User => {
-                if let Some(report) = ChildReport::parse(text) {
-                    let state = format!("kid-report-{}-{key}", t.id.0);
-                    return div()
-                        .pb(px(10.))
-                        .child(self.render_report(state, None, report, prepared, *at, false, cx))
-                        .into_any_element();
+                if let Some(item) = tl.items.get(ix)
+                    && let Some(report) = item.report()
+                {
+                    let mut all = tl.items.iter().rev();
+                    let last = all.find(|i| i.report().is_some_and(|r| r.kid == report.kid));
+                    let last = last.is_some_and(|i| i.key() == *key);
+                    let card = self.render_report(item, report, last, true, cx);
+                    return self.chat_row().pb(px(10.)).child(card).into_any_element();
                 }
                 let (files, text) = bunshn_protocol::split_attachments(text);
                 div()
@@ -476,7 +507,7 @@ impl BunshnApp {
                     .items_end()
                     .gap(px(4.))
                     .when(!files.is_empty(), |d| {
-                        d.child(self.render_sent_files(&files, cx))
+                        d.child(self.render_sent_files(&t.id, &files, cx))
                     })
                     .when(!text.is_empty(), |d| {
                         d.child(
@@ -501,6 +532,14 @@ impl BunshnApp {
             ) if *role == Role::Assistant => self
                 .chat_markdown(&format!("kidp-{key}"), text, &pal, cx)
                 .into_any_element(),
+            (
+                Some(Item::Msg {
+                    passed: Some(p),
+                    key,
+                    ..
+                }),
+                _,
+            ) => p.render(*key, &pal),
             (Some(Item::Msg { text, .. }), _) => div()
                 .text_size(small)
                 .text_color(pal.muted_fg)
@@ -547,9 +586,7 @@ impl BunshnApp {
 mod tests {
     use bunshn_protocol::{Event, Role, ThreadId, TurnId};
 
-    use bunshn_protocol::TurnInfo;
-
-    use super::{TimelineState, placed_at, reply_parts, result_line};
+    use super::{TimelineState, reply_parts, result_line};
 
     #[core::prelude::v1::test]
     fn a_row_shows_only_the_latest_turn() {
@@ -624,27 +661,5 @@ mod tests {
             ("Why? Because.".into(), "".into())
         );
         assert_eq!(reply_parts("Ship it?"), ("".into(), "Ship it?".into()));
-    }
-
-    #[core::prelude::v1::test]
-    fn a_row_goes_where_the_latest_turn_began() {
-        let turn = |started_at, finished_at| TurnInfo {
-            turn_id: TurnId("u".into()),
-            thread_id: ThreadId("t".into()),
-            started_at,
-            finished_at,
-            ok: finished_at.map(|_| true),
-            has_checkpoint: false,
-            reverted: false,
-            files_changed: 0,
-            additions: 0,
-            deletions: 0,
-            usage: None,
-        };
-        let one = [turn(1_000, Some(41_000))];
-        let two = [turn(1_000, Some(41_000)), turn(100_000, None)];
-        assert_eq!(placed_at(500, &[]), 500);
-        assert_eq!(placed_at(500, &one), 500);
-        assert_eq!(placed_at(500, &two), 100_000);
     }
 }

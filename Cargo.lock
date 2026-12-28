@@ -1017,6 +1017,7 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "gpui-pre-linux",
+ "gpui-pre-macos",
  "gpui-pre-windows",
  "image",
  "ksni",
@@ -3812,8 +3813,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macos"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2549aa2c7e494f6ddf9338c2773756aab7dc1770b3c13cb7e017a48c9e240d70"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_macos 0.27.2",

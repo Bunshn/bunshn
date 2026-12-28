@@ -9,9 +9,10 @@ use std::rc::Rc;
 
 use bunshn_client::edit::plain;
 use bunshn_client::review::Comment;
+use bunshn_client::words::shorten;
 use bunshn_protocol::{
     CodeSymbol, DirEntry, DirtyStatus, FileText, LspDiagnostic, Request, Response, Severity,
-    ThreadId,
+    ShownPlace, ThreadId,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
@@ -273,13 +274,23 @@ pub(crate) struct FilesState {
     /// The one shown, by its place in `views`.
     shown: usize,
     tabs: ScrollHandle,
-    /// The paths open in other threads, and the one shown.
-    pub(crate) kept: HashMap<ThreadId, (Vec<String>, usize)>,
+    /// The files open in other threads, and the one shown.
+    pub(crate) kept: HashMap<ThreadId, (Vec<At>, usize)>,
+    /// Documents of sub-threads that are not there any more, by the thread that showed them.
+    pub(crate) gone: HashSet<(ThreadId, String)>,
     /// The tree column shows the viewed file's outline instead of the folders.
     outline: bool,
 }
 
+/// An open file: its path, and the sub-thread in whose folder it is, if not in the open thread's.
+type At = (Option<ThreadId>, String);
+
 impl FilesState {
+    /// The thread in whose folder the file of a tab is.
+    fn owner<'a>(&'a self, v: &'a Viewing) -> Option<&'a ThreadId> {
+        v.of.as_ref().or(self.thread.as_ref())
+    }
+
     fn view(&self) -> Option<&Viewing> {
         self.views.get(self.shown)
     }
@@ -288,8 +299,10 @@ impl FilesState {
         self.views.get_mut(self.shown)
     }
 
+    /// The path of the shown file, if it is one of the open thread's own.
     pub(crate) fn shown_path(&self) -> Option<String> {
-        self.view().map(|v| v.path.clone())
+        let v = self.view().filter(|v| v.of.is_none())?;
+        Some(v.path.clone())
     }
 
     /// The shown page's text, once it is made.
@@ -298,10 +311,22 @@ impl FilesState {
         let v = self.view()?;
         v.page.as_ref().map(|_| v.text.as_ref())
     }
+
+    #[cfg(test)]
+    pub(crate) fn no_folders(&mut self) {
+        self.dirs.insert(String::new(), Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_list(&self, cx: &App) -> Option<ListState> {
+        Some(self.view()?.page.as_ref()?.read(cx).list_state().clone())
+    }
 }
 
 #[derive(Default)]
 struct Viewing {
+    /// The sub-thread in whose folder it is, if not in the open thread's.
+    of: Option<ThreadId>,
     path: String,
     size: u64,
     truncated: bool,
@@ -311,6 +336,8 @@ struct Viewing {
     text: SharedString,
     /// A Markdown file's page.
     page: Option<Entity<TextViewState>>,
+    /// The page follows its end, as it is being written.
+    follows: bool,
     /// The file's text that `page` is, or is being, made from.
     page_from: Option<SharedString>,
     /// Shown as source though it could be drawn.
@@ -403,6 +430,11 @@ pub(crate) fn size_label(n: u64) -> String {
     }
 }
 
+/// The server's word for a file or folder that is not there, and for no other failure.
+fn not_there(error: &str) -> bool {
+    error.contains("no such path") || error.contains("workspace is missing")
+}
+
 impl BunshnApp {
     /// The other folders of the open thread's project, as the server begins the paths in them.
     pub(crate) fn thread_folders(&self) -> Vec<String> {
@@ -437,7 +469,7 @@ impl BunshnApp {
             let old = std::mem::take(&mut self.files);
             let mut kept = old.kept;
             if let Some(id) = old.thread.filter(|_| !old.views.is_empty()) {
-                let paths = old.views.into_iter().map(|v| v.path).collect();
+                let paths = old.views.into_iter().map(|v| (v.of, v.path)).collect();
                 kept.insert(id, (paths, old.shown));
             }
             let back = self.selected.as_ref().and_then(|id| kept.remove(id));
@@ -447,14 +479,16 @@ impl BunshnApp {
             let mut back = back;
             for path in self.selected.iter().flat_map(|id| self.unsaved_of(id)) {
                 let (paths, _) = back.get_or_insert_default();
-                if !paths.contains(&path) {
-                    paths.push(path);
+                let at = (None, path);
+                if !paths.contains(&at) {
+                    paths.push(at);
                 }
             }
             if let Some((paths, shown)) = back {
-                let path = paths[shown].clone();
-                self.files.views = paths.into_iter().map(|p| self.new_view(p)).collect();
-                self.open_file(path, window, cx);
+                let (of, path) = paths[shown].clone();
+                let views = paths.into_iter();
+                self.files.views = views.map(|(of, p)| self.new_view(of, p)).collect();
+                self.open_file_in(of, path, window, cx);
             }
         }
         // Also retries a root that never arrived (asked before the connection was up).
@@ -485,7 +519,7 @@ impl BunshnApp {
         for ix in 0..self.files.views.len() {
             let v = &mut self.files.views[ix];
             let Some(old) = v.editor.take() else { continue };
-            let key = (id.clone(), v.path.clone());
+            let key = (v.of.clone().unwrap_or_else(|| id.clone()), v.path.clone());
             let (text, picked, scroll) = {
                 let e = old.read(cx);
                 (e.value(), e.selected_range(), e.scroll_offset())
@@ -514,7 +548,7 @@ impl BunshnApp {
         for ix in 0..self.files.views.len() {
             let v = &mut self.files.views[ix];
             let Some(e) = v.editor.take() else { continue };
-            let key = (id.clone(), v.path.clone());
+            let key = (v.of.clone().unwrap_or_else(|| id.clone()), v.path.clone());
             self.edit_put_away(&key, plain(&e.read(cx).value()));
             self.save_file(&key, false, window, cx);
         }
@@ -569,22 +603,23 @@ impl BunshnApp {
         for d in dirs {
             self.files_fetch(d, cx);
         }
-        if let Some(path) = self.files.view().map(|v| v.path.clone()) {
-            self.open_file(path, window, cx);
+        if let Some((of, path)) = self.files.view().map(|v| (v.of.clone(), v.path.clone())) {
+            self.open_file_in(of, path, window, cx);
         }
     }
 
     /// The open file `path` of this thread: other threads have files with the same path.
     fn viewing(&mut self, id: &ThreadId, path: &str) -> Option<&mut Viewing> {
-        let same = self.files.thread.as_ref() == Some(id);
-        let mut views = self.files.views.iter_mut();
-        views.find(|v| same && v.path == path)
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| self.files.owner(v) == Some(id) && v.path == path)?;
+        self.files.views.get_mut(ix)
     }
 
-    fn new_view(&self, path: String) -> Viewing {
+    fn new_view(&self, of: Option<ThreadId>, path: String) -> Viewing {
         let kinds = &self.settings.markup_source;
         let source = Markup::of(&path).is_some_and(|m| kinds.iter().any(|k| k == m.key()));
         Viewing {
+            of,
             path,
             source,
             ..Default::default()
@@ -594,28 +629,43 @@ impl BunshnApp {
     /// The file that is shown, by its thread and path.
     pub(crate) fn shown_file(&self) -> Option<(ThreadId, String)> {
         let v = self.files.view()?;
-        Some((self.files.thread.clone()?, v.path.clone()))
+        Some((self.files.owner(v)?.clone(), v.path.clone()))
     }
 
     /// The editor of an open file.
     pub(crate) fn file_editor(&self, id: &ThreadId, path: &str) -> Option<Entity<EditorState>> {
-        let same = self.files.thread.as_ref() == Some(id);
-        let v = self.files.views.iter().find(|v| same && v.path == path)?;
+        let mut views = self.files.views.iter();
+        let v = views.find(|v| self.files.owner(v) == Some(id) && v.path == path)?;
         v.editor.clone()
     }
 
     /// Show `path` in its tab, or in a new one, and read it. A file read before keeps what it
     /// shows until the answer is in, and its scroll after that.
     pub(crate) fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.files.thread.clone() else {
+        self.open_file_in(None, path, window, cx)
+    }
+
+    /// The same for a file in the folder of the sub-thread `of`.
+    fn open_file_in(
+        &mut self,
+        of: Option<ThreadId>,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = of.clone().or(self.files.thread.clone()) else {
             return;
         };
-        if let Some(left) = self.shown_file().filter(|(_, p)| *p != path) {
+        if let Some(left) = self
+            .shown_file()
+            .filter(|l| *l != (id.clone(), path.clone()))
+        {
             self.save_file(&left, false, window, cx);
         }
-        let ix = self.files.views.iter().position(|v| v.path == path);
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| v.of == of && v.path == path);
         let ix = ix.unwrap_or_else(|| {
-            let view = self.new_view(path.clone());
+            let view = self.new_view(of.clone(), path.clone());
             self.files.views.push(view);
             self.files.views.len() - 1
         });
@@ -625,10 +675,24 @@ impl BunshnApp {
         v.goto = None;
         v.error = None;
         cx.notify();
-        if self.places_left(&path) > 0 {
+        if of.is_none() && self.places_left(&path) > 0 {
             self.solve_sync(window, cx);
         }
         self.read_file(&(id, path), window, cx);
+    }
+
+    /// The same for a file that an agent went on with: it stays where the user is in it.
+    pub(crate) fn read_grown(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.viewing(&key.0, &key.1);
+        if let Some(v) = v.filter(|v| v.editor.is_some()) {
+            v.goto = None;
+        }
+        self.read_file(key, window, cx);
     }
 
     /// Read the file again. Its tab shows what it is now, with what is typed and not saved.
@@ -646,6 +710,7 @@ impl BunshnApp {
         self.request_in_files(req, window, cx, move |app, reply, window, cx| {
             match reply {
                 Some(Ok(Response::File(f))) => app.file_read(&key, f, window, cx),
+                Some(Err(e)) if not_there(&e) && app.look_above(&key, window, cx) => {}
                 Some(Err(e)) => {
                     let kept = app.edit_unread(&key, &e);
                     // Text from the last run, with no editor yet.
@@ -663,6 +728,117 @@ impl BunshnApp {
                 _ => {}
             }
             cx.notify();
+        });
+    }
+
+    /// The document of a sub-thread that was in its folder may be in the open thread's by now: that
+    /// folder goes when its work is merged. False if there is nowhere else to look.
+    fn look_above(
+        &mut self,
+        (kid, path): &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let project = |id: &ThreadId| {
+            let t = self.threads.iter().find(|t| t.id == *id);
+            t.map(|t| t.project_id.clone())
+        };
+        let up = self.files.thread.clone();
+        let same = up.as_ref().is_some_and(|up| project(up) == project(kid));
+        if !same || self.unsaved(kid, path) {
+            return false;
+        }
+        let mut views = self.files.views.iter();
+        let open = views.any(|v| v.of.as_ref() == Some(kid) && v.path == *path);
+        let Some(up) = up.filter(|_| open) else {
+            return false;
+        };
+        let at = (kid.clone(), path.clone());
+        let req = Request::ReadFile {
+            thread_id: up,
+            path: path.clone(),
+        };
+        self.request_in_files(req, window, cx, move |app, reply, window, cx| {
+            let Some(Ok(Response::File(_))) = reply else {
+                let error = match reply {
+                    Some(Err(e)) if !not_there(&e) => Some(e),
+                    Some(_) => {
+                        app.files.gone.insert(at.clone());
+                        Some("No longer there".to_owned())
+                    }
+                    None => None,
+                };
+                if let Some(v) = app.viewing(&at.0, &at.1).filter(|_| error.is_some()) {
+                    v.error = error;
+                }
+                return cx.notify();
+            };
+            let shown = app.shown_file().as_ref() == Some(&at);
+            let mut views = app.files.views.iter();
+            let Some(ix) = views.position(|v| v.of.as_ref() == Some(&at.0) && v.path == at.1)
+            else {
+                return;
+            };
+            // Its tab becomes that of the file up there, if there is none yet.
+            let twin = |v: &Viewing| v.of.is_none() && v.path == at.1;
+            if app.files.views.iter().any(twin) {
+                app.files.views.remove(ix);
+                if app.files.shown > ix {
+                    app.files.shown -= 1;
+                }
+            } else {
+                app.files.views[ix] = app.new_view(None, at.1.clone());
+            }
+            if shown {
+                app.open_file(at.1, window, cx);
+            }
+        });
+        true
+    }
+
+    /// The path of a file that a sub-thread showed, from its folder.
+    pub(crate) fn document_path(&self, kid: &ThreadId, path: &str) -> String {
+        let its = self.threads.iter().find(|t| t.id == *kid);
+        let root = its.map(|t| self.thread_dir(t)).unwrap_or_default();
+        let path = shorten(path, &root).replace('\\', "/");
+        path.trim_start_matches("./").to_owned()
+    }
+
+    /// Open what a sub-thread showed, beside the chat.
+    pub(crate) fn open_document(
+        &mut self,
+        kid: &ThreadId,
+        place: ShownPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ShownPlace::File { path, line } = place else {
+            return self.go_to(place, window, cx);
+        };
+        let its = self.threads.iter().find(|t| t.id == *kid);
+        let root = its.map(|t| self.thread_dir(t));
+        let path = self.document_path(kid, &path);
+        // It may be there again: it is looked for now.
+        self.files.gone.remove(&(kid.clone(), path.clone()));
+        let line = line.unwrap_or(1).saturating_sub(1);
+        // It works in the same folder.
+        if root.is_none_or(|root| root == self.thread_root()) {
+            return self.open_file_at(path, line, 0, window, cx);
+        }
+        let kid = kid.clone();
+        self.set_panel_tab(PanelTab::Files, window, cx);
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            if !app.review.writing() {
+                window.focus(&app.panel_focus, cx);
+            }
+            if app.files.thread != app.selected {
+                app.files_sync(window, cx);
+            }
+            app.open_file_in(Some(kid), path, window, cx);
+            if let Some(v) = app.files.view_mut() {
+                v.goto = Some((line, 0));
+                v.source |= line > 0;
+            }
         });
     }
 
@@ -870,6 +1046,7 @@ impl BunshnApp {
         page: SharedString,
         cx: &mut Context<Self>,
     ) {
+        let written = self.being_written(&(id.clone(), path.to_owned()));
         // A newer text may be on its way.
         let Some(v) = self
             .viewing(id, path)
@@ -879,7 +1056,13 @@ impl BunshnApp {
         };
         match &v.page {
             Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
-            None => v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx))),
+            None => {
+                v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
+                v.follows = false;
+            }
+        }
+        if let Some(p) = &v.page {
+            crate::plans::follow_end(p, &mut v.follows, written, cx);
         }
         v.text = page;
         cx.notify();
@@ -944,15 +1127,16 @@ impl BunshnApp {
 
     /// Close the file in tab `ix`. When it was the one shown, the one before it takes its place.
     fn close_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.files.views.get(ix).map(|v| v.path.clone()) else {
+        let Some(v) = self.files.views.get(ix) else {
             return;
         };
-        if let Some(id) = self.files.thread.clone()
+        let (of, path) = (v.of.clone(), v.path.clone());
+        if let Some(id) = self.files.owner(v).cloned()
             && !self.edit_close(&(id, path.clone()), window, cx)
         {
             // It goes once it is saved. Until then, and if it cannot be, the user sees why.
             if ix != self.files.shown {
-                self.open_file(path, window, cx);
+                self.open_file_in(of, path, window, cx);
             }
             return;
         }
@@ -962,9 +1146,9 @@ impl BunshnApp {
         if ix < files.shown || was_shown {
             files.shown = files.shown.saturating_sub(1);
         }
-        let next = files.view().filter(|_| was_shown).map(|v| v.path.clone());
-        match next {
-            Some(path) => self.open_file(path, window, cx),
+        let next = files.view().filter(|_| was_shown);
+        match next.map(|v| (v.of.clone(), v.path.clone())) {
+            Some((of, path)) => self.open_file_in(of, path, window, cx),
             None => cx.notify(),
         }
     }
@@ -976,12 +1160,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same = self.files.thread.as_ref() == Some(id);
-        let ix = self
-            .files
-            .views
-            .iter()
-            .position(|v| same && v.path == *path);
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| self.files.owner(v) == Some(id) && v.path == *path);
         if let Some(ix) = ix {
             self.close_file(ix, window, cx);
         }
@@ -1013,6 +1193,21 @@ impl BunshnApp {
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
             app.show_file_at(path, 0, 0, window, cx)
         });
+    }
+
+    /// The same for a file of thread `id`, which may be a sub-thread.
+    pub(crate) fn bring_file_of(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.thread != self.selected {
+            self.files_sync(window, cx);
+        }
+        let of = Some(id).filter(|id| self.files.thread.as_ref() != Some(id));
+        self.open_file_in(of, path, window, cx);
     }
 
     fn show_file_at(
@@ -1295,7 +1490,7 @@ impl BunshnApp {
         for (i, (path, name, is_dir)) in own.chain(more).enumerate() {
             let folder = i >= first;
             let open = is_dir && self.files.open.contains(&path);
-            let viewing = self.files.view().is_some_and(|v| v.path == path);
+            let viewing = (self.files.view()).is_some_and(|v| v.of.is_none() && v.path == path);
             let dirty = self.dirty(&path, is_dir);
             let tone = dirty.map(|s| match s {
                 DirtyStatus::Added | DirtyStatus::Untracked => pal.success,
@@ -1453,7 +1648,7 @@ impl BunshnApp {
             // Two files of the same name also say where they are.
             let twin = views.iter().filter(|o| file_name(&o.path) == name).count() > 1;
             let place = Some(folder(&v.path)).filter(|f| twin && !f.is_empty());
-            let unsaved = self.files.thread.as_ref();
+            let unsaved = self.files.owner(v);
             let unsaved = unsaved.is_some_and(|id| self.unsaved(id, &v.path));
             let label = div()
                 .flex()
@@ -1478,9 +1673,10 @@ impl BunshnApp {
                 0 => v.path.clone(),
                 n => format!("{}  ({})", v.path, size_label(n)),
             };
-            let path = v.path.clone();
+            let (of, path) = (v.of.clone(), v.path.clone());
+            let owner = of.as_ref().map_or("", |id| &*id.0);
             crate::panel::page_tab(
-                format!("file-tab-{path}").into(),
+                format!("file-tab-{owner}-{path}").into(),
                 label,
                 ix == self.files.shown,
                 &pal,
@@ -1492,9 +1688,9 @@ impl BunshnApp {
                 cx,
             )
             .tooltip(crate::panel::tip(tip))
-            .on_click(
-                cx.listener(move |app, _, window, cx| app.open_file(path.clone(), window, cx)),
-            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_file_in(of.clone(), path.clone(), window, cx)
+            }))
         });
         let tabs = crate::panel::page_tabs("file-tabs", &self.files.tabs).children(tabs);
         crate::panel::toolbar(&pal)
@@ -1657,6 +1853,7 @@ impl BunshnApp {
             })
             .child(body)
             .children(self.render_edit_note(&key, pal, cx))
+            .children((self.being_written(&key)).then(|| crate::plans::written_foot(pal)))
             .when(!v.diags.is_empty(), |d| {
                 d.child(problems_list(pal, &v.diags, cx))
             })
@@ -1687,6 +1884,7 @@ impl BunshnApp {
         });
         // A page looks like a reply in the chat.
         self.chat_row()
+            .debug_selector(|| "file-page".into())
             .flex_1()
             .min_h_0()
             .px_0()
@@ -1845,6 +2043,87 @@ mod tests {
             app.files.view().map(|v| v.source)
         });
         assert_eq!(next, Some(true), "the next Markdown file opens as source");
+    }
+
+    /// A sub-thread's document is read in its own folder. When that is gone after a merge, the same
+    /// file is in the folder of the open thread, or nowhere.
+    #[gpui_kit::test]
+    fn a_sub_threads_document_is_found_after_a_merge(cx: &mut gpui_kit::TestAppContext) {
+        use bunshn_protocol::{ThreadId, Workspace};
+        // Whose folder has it, whose file is shown then, and whether the card says it is gone.
+        let cases = [
+            (Some("t2"), Some("t2"), false),
+            (Some("t1"), Some("t1"), false),
+            (None, Some("t2"), true),
+        ];
+        for (has, shows, lost) in cases {
+            let (app, cx) = crate::drawn::app(cx);
+            let (cmds, asked) = async_channel::unbounded();
+            let kid = ThreadId("t2".into());
+            app.update_in(cx, |app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                app.envs[0].cmds = cmds;
+                app.put_project(env, crate::drawn::project("p", "t1"));
+                app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+                app.threads[1].workspace = Workspace::Worktree {
+                    path: "/work/t2".into(),
+                    branch: "t2".into(),
+                };
+                app.selected = Some(app.threads[0].id.clone());
+                let place = ShownPlace::File {
+                    path: "/work/t2/docs/plan.md".into(),
+                    line: None,
+                };
+                app.open_document(&kid, place, window, cx);
+            });
+            let mut read = Vec::new();
+            for _ in 0..4 {
+                cx.run_until_parked();
+                while let Ok(cmd) = asked.try_recv() {
+                    let Request::ReadFile { path, thread_id } = cmd.req else {
+                        std::mem::forget(cmd.reply);
+                        continue;
+                    };
+                    let answer = match has == Some(&*thread_id.0) {
+                        true => Ok(Response::File(FileText {
+                            path: path.clone(),
+                            size: 4,
+                            text: Some("# Hi".into()),
+                            truncated: false,
+                            version: None,
+                        })),
+                        false => Err(format!("no such path: {path}")),
+                    };
+                    read.push(path);
+                    let _ = cmd.reply.try_send(answer);
+                }
+            }
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(read.iter().all(|p| p == "docs/plan.md"), "{read:?}");
+            app.read_with(cx, |app, _| {
+                let shown = app.shown_file().map(|(id, _)| id.0);
+                assert_eq!(shown.as_deref(), shows, "{has:?}");
+                assert_eq!(app.files.views.len(), 1);
+                let v = app.files.view().unwrap();
+                let error = v.error.as_deref();
+                assert_eq!(error, lost.then_some("No longer there"));
+                assert_eq!(!app.files.gone.is_empty(), lost);
+                let at = (
+                    kid.clone(),
+                    app.document_path(&kid, "/work/t2/docs/plan.md"),
+                );
+                assert_eq!(app.files.gone.contains(&at), lost, "as its card asks");
+            });
+            // Another click looks for it again.
+            app.update_in(cx, |app, window, cx| {
+                let place = ShownPlace::File {
+                    path: "docs/plan.md".into(),
+                    line: None,
+                };
+                app.open_document(&kid, place, window, cx);
+                assert!(app.files.gone.is_empty());
+            });
+        }
     }
 
     #[gpui_kit::test]

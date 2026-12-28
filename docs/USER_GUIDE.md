@@ -198,6 +198,8 @@ flowchart TD
   parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
+- **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
+  neither read nor settled. **N finished** below them opens the list of all.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
   tabs above the chat, or nowhere (Chat only).
 
@@ -322,8 +324,35 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
-an "Other" field where allowed. Submit (or Enter with an empty composer) answers; Decline
-denies.
+an "Other" field where allowed. Several questions come one at a time: Next goes on, Back returns.
+Submit on the last one sends them all (Enter with an empty composer does the same as the button);
+Decline denies.
+
+**Sub-threads.** What a sub-thread reports is a card in the chat above it: its outcome, how long ago,
+and the document it made. Click it to read the whole reply there, or the document to open it beside
+the chat. A bold title is one you have not read. If it asks you something, answer on its card.
+
+**A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
+would run as you, without asking. So before the first prompt a card shows what they do. No key
+answers it.
+
+| Button | Result |
+|---|---|
+| Trust | loads exactly this content in this project, for good; only on the computer Bunshn runs on |
+| Load once | loads it in this thread and its sub-threads, until the server restarts |
+| Go on without | sends your prompt without the project's settings, tool servers, skills, commands and agents |
+
+When the files change you are asked again, also in a worktree or on a branch where they differ. The
+card covers plugins in `.claude/skills`, agents with hooks or tool servers, plugins that an
+additional folder turns on, and marketplaces on this computer with their plugins. If Bunshn cannot
+find out all that would run, as with settings that are not valid JSON or a marketplace on another
+computer, the card offers only "Go on without". It does not cover
+the scripts that a hook starts: a changed script does not ask again. Bunshn looks before each prompt:
+settings that are changed while Claude runs can take effect before you are asked again. To take back
+what you trusted, press "Ask again" in Settings > Projects, on the computer Bunshn runs on. It also
+stops each Claude that runs with those settings; the chats go on with your next prompt.
+Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
+alone.
 
 ## The chat
 
@@ -386,8 +415,11 @@ scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs)
 
 - **Ask for it:** "show me where that happens".
 - The chat has a button for each place, so you can go back to it.
-- **Nothing opens by itself.** A dot on the tool's tab, or on "+" while the tool is closed, leads to
-  the place.
+- **Nothing opens by itself**, but for a plan. A dot on the tool's tab, or on "+" while the tool is
+  closed, leads to the place.
+- **A plan that an agent writes** opens beside the chat once, if no other tool is on show, and grows
+  as it is written. Your typing goes on where it was. You can type in the plan once the agent's turn
+  is over. Closed, it stays closed: its button in the chat, or on the sub-thread's card, opens it.
 
 ### Scratchpad
 
@@ -661,9 +693,9 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+J, Ctrl+` | Toggle terminal |
 | Ctrl+Shift+Space | Dictate (Windows and Linux) |
 | Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
-| Ctrl+=, Ctrl++ | Zoom in (Windows) |
-| Ctrl+- | Zoom out (Windows) |
-| Ctrl+0 | Reset zoom (Windows) |
+| Ctrl+=, Ctrl++ | Zoom in |
+| Ctrl+- | Zoom out |
+| Ctrl+0 | Reset zoom |
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
@@ -701,4 +733,3 @@ but these features are Windows-only today:
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
 | Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
-| Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

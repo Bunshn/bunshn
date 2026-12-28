@@ -397,6 +397,7 @@ impl BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
@@ -449,9 +450,9 @@ pub(crate) mod tests {
 
     /// The app with two threads, the first open, and a server that has every file.
     pub(crate) struct Bunshn<'a> {
-        app: Entity<BunshnApp>,
-        cx: &'a mut VisualTestContext,
-        asked: async_channel::Receiver<crate::net::Cmd>,
+        pub(crate) app: Entity<BunshnApp>,
+        pub(crate) cx: &'a mut VisualTestContext,
+        pub(crate) asked: async_channel::Receiver<crate::net::Cmd>,
         pub(crate) main: AnyWindowHandle,
     }
 
@@ -485,7 +486,7 @@ pub(crate) mod tests {
             Self::with(Places::default(), cx)
         }
 
-        fn with(places: Places, cx: &'a mut TestAppContext) -> Self {
+        pub(crate) fn with(places: Places, cx: &'a mut TestAppContext) -> Self {
             let (app, cx) = drawn::app(cx);
             let (cmds, asked) = async_channel::unbounded();
             app.update_in(cx, |app, window, cx| {
@@ -514,7 +515,7 @@ pub(crate) mod tests {
         }
 
         /// Answer what was asked. Gives the texts that were saved.
-        fn serve(&mut self) -> Vec<String> {
+        pub(crate) fn serve(&mut self) -> Vec<String> {
             let mut saved = Vec::new();
             self.cx.run_until_parked();
             while let Ok(cmd) = self.asked.try_recv() {
@@ -562,7 +563,7 @@ pub(crate) mod tests {
         }
 
         /// The windows of tools that are there.
-        fn there(&mut self) -> Vec<Strip> {
+        pub(crate) fn there(&mut self) -> Vec<Strip> {
             let all = WINDOWS.into_iter();
             all.filter(|s| self.find(*s).is_some()).collect()
         }
@@ -576,7 +577,7 @@ pub(crate) mod tests {
         }
 
         /// The window in front, and what has the keyboard in each.
-        fn keyboard(&mut self) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
+        pub(crate) fn keyboard(&mut self) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
             let all = self.cx.windows();
             let focused = all.iter().map(|w| {
                 let focused = w.update(self.cx, |_, window, cx| window.focused(cx));
@@ -625,29 +626,29 @@ pub(crate) mod tests {
             front
         }
 
-        fn dots(&mut self) -> Vec<PanelTab> {
+        pub(crate) fn dots(&mut self) -> Vec<PanelTab> {
             let dots = |app: &BunshnApp| app.offers.dots.iter().map(|(t, _)| *t).collect();
             self.app.read_with(self.cx, |app, _| dots(app))
         }
 
-        fn opens(&mut self, opens: Opens) {
+        pub(crate) fn opens(&mut self, opens: Opens) {
             self.act(|app, _, cx| app.set_opens(opens, cx));
         }
 
         /// Open `a.rs`, and type in it where it is.
-        fn type_in_file(&mut self, words: &str) {
+        pub(crate) fn type_in_file(&mut self, words: &str) {
             self.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
             self.serve();
             self.write(words);
         }
 
         /// The editor of `a.rs`.
-        fn editor(&mut self) -> Entity<EditorState> {
+        pub(crate) fn editor(&mut self) -> Entity<EditorState> {
             let open = |app: &BunshnApp| app.file_editor(app.selected.as_ref()?, "a.rs");
             self.app.read_with(self.cx, |app, _| open(app)).unwrap()
         }
 
-        fn write(&mut self, words: &str) {
+        pub(crate) fn write(&mut self, words: &str) {
             let e = self.editor();
             let words = words.to_owned();
             let home = self
@@ -662,12 +663,12 @@ pub(crate) mod tests {
             self.cx.run_until_parked();
         }
 
-        fn text(&mut self) -> String {
+        pub(crate) fn text(&mut self) -> String {
             let e = self.editor();
             e.read_with(self.cx, |e, _| e.value().to_string())
         }
 
-        fn second(&mut self) {
+        pub(crate) fn second(&mut self) {
             self.cx
                 .executor()
                 .advance_clock(std::time::Duration::from_millis(1100));
@@ -684,6 +685,49 @@ pub(crate) mod tests {
             mark: 0,
             web: false,
         }
+    }
+
+    /// What a card leads to opens in the window of its tool, and a report in its place.
+    #[gpui_kit::test]
+    fn a_sub_threads_card_works_with_tools_in_windows(cx: &mut TestAppContext) {
+        use bunshn_protocol::{Role, Workspace};
+        let mut b = Bunshn::new(cx);
+        b.opens(Opens::Windows);
+        let place = ShownPlace::File {
+            path: "docs/plan.md".into(),
+            line: None,
+        };
+        b.act(|app, window, cx| {
+            app.threads[1].parent_id = Some(id(1));
+            app.threads[1].origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+            app.threads[1].workspace = Workspace::Folder {
+                path: "/work/t2".into(),
+            };
+            app.open_document(&id(2), place, window, cx);
+        });
+        b.serve();
+        assert!(b.find(Strip::Own(Files)).is_some());
+        let shown = b.app.read_with(b.cx, |app, _| app.shown_file());
+        assert_eq!(shown, Some((id(2), "docs/plan.md".into())));
+        // The sub-thread has a report of its own.
+        let text = "[Bunshn] Child thread \u{201c}Look\u{201d} (01890a5d-ac96-774b-bcce-b302099a8057) finished. Its reply:\n\nAll is well.";
+        let key = b.act(|app, window, cx| {
+            let mut tl = crate::timeline::TimelineState::default();
+            let item = crate::timeline::Item::message(Role::User, text.into(), 1);
+            let key = item.key();
+            tl.items.push(item);
+            app.kids.tl.insert(id(2), tl);
+            app.open_kid_panel(id(2), window, cx);
+            key
+        });
+        b.serve();
+        // Its chat always stays beside the one above it.
+        b.act(|app, _, cx| app.fold_report(key, true, true, cx));
+        let mut at = VisualTestContext::from_window(b.main, b.cx);
+        at.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+        at.update(|window, cx| window.draw(cx).clear(cx));
+        let foot: &'static str = Box::leak(format!("report-foot-{key}").into_boxed_str());
+        assert!(at.debug_bounds(foot).is_some(), "it is open");
     }
 
     #[gpui_kit::test]

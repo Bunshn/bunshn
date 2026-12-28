@@ -10,8 +10,8 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer,
-    TurnId, Usage,
+    PlanStatus, ProjectId, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus,
+    ToolServer, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -23,6 +23,7 @@ use tokio::{
 use crate::{
     acp_adapter::{approval_json, input_json},
     checkpoint::fail_turn,
+    project_trust,
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
@@ -168,6 +169,8 @@ struct Session {
     goal: bool,
     /// Started to suggest the next prompt after a reply.
     suggests: bool,
+    /// Started with the project's own settings, which the user said yes to.
+    open: bool,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
@@ -211,11 +214,18 @@ struct Inner {
     threads: Mutex<HashMap<ThreadId, ThreadState>>,
     approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
     next_generation: std::sync::atomic::AtomicU64,
+    /// Goes up with each [`ClaudeAdapter::end_open`], under the lock of `threads`.
+    withdrawn: std::sync::atomic::AtomicU64,
 }
 
 /// Where the thread's agent reads how to reach the Bunshn tools.
 pub fn mcp_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::PathBuf {
     data_dir.join("mcp").join(format!("{}.json", thread.0))
+}
+
+/// Where the thread's agent reads the project's instructions that it does not find by itself.
+pub fn instructions_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::PathBuf {
+    data_dir.join("mcp").join(format!("{}.md", thread.0))
 }
 
 #[derive(Clone)]
@@ -236,10 +246,63 @@ impl ClaudeAdapter {
             threads: Mutex::default(),
             approvals: Mutex::default(),
             next_generation: 1.into(),
+            withdrawn: 0.into(),
         }))
     }
 
-    fn spawn(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+    /// Whether a Claude for `ctx` may have the project's settings: only with the user's yes to
+    /// exactly what is there now.
+    fn may_open(&self, ctx: &ThreadCtx) -> bool {
+        let places = self.skill_places(&ctx.cwd, ctx.extra_folders());
+        !ctx.closed
+            && project_trust::read(&places).is_some_and(|found| {
+                lock(&self.0.store).project_answer(&ctx.thread, &found.id) == Some(true)
+            })
+    }
+
+    /// The threads, and [`Self::may_open`] as it is until they are let go: `end_open` waits for
+    /// them. The project's files are read before, as that can take long.
+    fn threads_and_open(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> (
+        std::sync::MutexGuard<'_, HashMap<ThreadId, ThreadState>>,
+        bool,
+    ) {
+        let count = || {
+            let withdrawn = &self.0.withdrawn;
+            withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        loop {
+            let before = count();
+            let open = self.may_open(ctx);
+            let threads = lock(&self.0.threads);
+            if count() == before {
+                return (threads, open);
+            }
+        }
+    }
+
+    /// Keep the project's settings out of `cmd`, but not its instructions.
+    fn close(&self, cmd: &mut Command, ctx: &ThreadCtx) {
+        cmd.args(project_trust::CLOSED)
+            .args(["--add-dir", &ctx.cwd])
+            .env(project_trust::WITH_CLAUDE_MD, "1");
+        let places = self.skill_places(&ctx.cwd, Vec::new());
+        let file = instructions_file(lock(&self.0.store).data_dir(), &ctx.thread.id);
+        let written = std::fs::create_dir_all(file.parent().expect("has parent"))
+            .and_then(|()| std::fs::write(&file, project_trust::instructions(&places)));
+        match written {
+            Ok(()) => {
+                cmd.arg("--append-system-prompt-file").arg(&file);
+            }
+            Err(e) => eprintln!("claude: writing the project's instructions: {e}"),
+        }
+    }
+
+    /// The one place where a Claude for a thread starts. `open` is from
+    /// [`Self::threads_and_open`], still held.
+    fn spawn(&self, ctx: &ThreadCtx, open: bool) -> anyhow::Result<Arc<Session>> {
         let mut cmd = Command::new(&self.0.bin);
         cmd.args([
             "-p",
@@ -278,6 +341,9 @@ impl ClaudeAdapter {
         }
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
+        }
+        if !open {
+            self.close(&mut cmd, ctx);
         }
         let folders = ctx.extra_folders();
         for f in &folders {
@@ -373,6 +439,7 @@ impl ClaudeAdapter {
             resumed: ctx.session_id.is_some(),
             goal: ctx.goal.is_some(),
             suggests,
+            open,
             stdin: tx,
             tree: crate::job::contain(&child),
             stderr_tail: Arc::default(),
@@ -415,11 +482,18 @@ impl ClaudeAdapter {
     ) -> anyhow::Result<Vec<ToolServer>> {
         let (tx, answer) = oneshot::channel();
         {
+            let runs = |t: &ThreadState| t.session.is_some();
             let mut threads = lock(&self.0.threads);
-            let t = threads.entry(ctx.thread.id.clone()).or_default();
-            if t.session.is_none() && start {
-                t.session = Some(self.spawn(ctx)?);
+            if start && !threads.get(&ctx.thread.id).is_some_and(runs) {
+                drop(threads);
+                let open;
+                (threads, open) = self.threads_and_open(ctx);
+                let t = threads.entry(ctx.thread.id.clone()).or_default();
+                if t.session.is_none() {
+                    t.session = Some(self.spawn(ctx, open)?);
+                }
             }
+            let t = threads.entry(ctx.thread.id.clone()).or_default();
             let Some(s) = &t.session else {
                 return Ok(Vec::new());
             };
@@ -593,6 +667,10 @@ impl ClaudeAdapter {
             } else {
                 format!("claude exited: {tail}")
             };
+            // No result came to name what the goal had running.
+            if s.goal {
+                lock(&self.0.store).goal_takes(&s.thread_id, st.background.clone());
+            }
             return self.end_turn(s, st, Some(error));
         }
         let events = self.deny_all_pending(&mut st);
@@ -692,6 +770,25 @@ impl ClaudeAdapter {
         }
         let first = lock(&self.0.store).first_tool(thread_id, s.tree.since);
         first.is_some_and(|at| s.tree.left_running(at, true))
+    }
+
+    /// End every Claude of `project` that has its settings, also at work: the user took their yes
+    /// back. The next turn resumes the conversation without them.
+    pub fn end_open(&self, project: &ProjectId) {
+        let mut threads = lock(&self.0.threads);
+        let withdrawn = &self.0.withdrawn;
+        withdrawn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for (id, t) in threads.iter_mut() {
+            let ctx = lock(&self.0.store).ctx(id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            if let Some(s) = t.session.take_if(|s| s.open) {
+                // `on_exit` then ends the turn as Stop does.
+                s.state().interrupting = true;
+                s.kill();
+            }
+        }
     }
 
     /// Whether Claude is at work or has something in the background that it replies to later.
@@ -1455,13 +1552,12 @@ impl ClaudeAdapter {
 
     /// Start a process for `ctx` and send it the turn.
     fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
-        match self.spawn(ctx) {
+        // Held until the turn is open, or `end_open` could miss this one or end it too early.
+        let (mut threads, open) = self.threads_and_open(ctx);
+        match self.spawn(ctx, open) {
             Ok(s) => {
-                let before = lock(&self.0.threads)
-                    .entry(ctx.thread.id.clone())
-                    .or_default()
-                    .session
-                    .replace(s.clone());
+                let t = threads.entry(ctx.thread.id.clone()).or_default();
+                let before = t.session.replace(s.clone());
                 // One that was started meanwhile to ask for its tools.
                 if let Some(before) = before {
                     before.kill();
@@ -1592,6 +1688,7 @@ impl ProviderAdapter for ClaudeAdapter {
             None => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
         };
         let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
+        let open = self.may_open(&ctx);
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
@@ -1612,10 +1709,19 @@ impl ProviderAdapter for ClaudeAdapter {
                     // Not worth what it runs in the background, which would end with it.
                     && (s.suggests == self.wants_suggestions(&ctx)
                         || !s.state().background.is_empty())
+                    // To load more can wait for that too, to load less cannot.
+                    && (s.open == open || (open && self.works_on(&thread_id, &s)))
                     && !s.goal
                     && ctx.goal.is_none() =>
             {
-                begin(&self.0.store, &s, &ctx, turn_id, text);
+                let threads = lock(&self.0.threads);
+                let now = threads.get(&thread_id).and_then(|t| t.session.as_ref());
+                if now.is_some_and(|now| now.generation == s.generation) {
+                    return begin(&self.0.store, &s, &ctx, turn_id, text);
+                }
+                // It ended meanwhile.
+                drop(threads);
+                self.start(&ctx, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {

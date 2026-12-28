@@ -552,6 +552,12 @@ fn is_item(line: &str) -> bool {
     mark.is_some_and(|r| r.starts_with([' ', '\t']))
 }
 
+/// A Markdown file in the parts that the phone draws. Not for the UI thread.
+#[uniffi::export]
+pub fn file_page(text: String) -> Vec<PadBlock> {
+    parts(&text, &[])
+}
+
 /// A page in the parts that the phone draws, with those marked that hold one of the `fresh` places.
 fn parts(text: &str, fresh: &[Range<usize>]) -> Vec<PadBlock> {
     let mut out: Vec<PadBlock> = Vec::new();

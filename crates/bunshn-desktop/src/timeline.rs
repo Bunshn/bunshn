@@ -2,10 +2,10 @@
 
 use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
-use bunshn_client::words::{is_report, own_tool};
+use bunshn_client::words::{PROJECT_ASK, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, GOAL_NOTE, HANDOFF,
-    HalfAnswer, HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, GOAL_NOTE, HANDOFF, HalfAnswer,
+    HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -21,6 +21,7 @@ use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::keymap::{Cmd, hint};
+use crate::reports::{Passed, Report, latest};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 use crate::turns::lay;
@@ -149,6 +150,10 @@ pub enum Item {
         steered: bool,
         /// Bunshn's, about the thread's goal.
         goal: bool,
+        /// Bunshn's, about an answer that the agent passed on to a sub-thread.
+        passed: Option<Box<Passed>>,
+        /// See [`Item::report`].
+        report: OnceCell<Option<Box<Report>>>,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
@@ -179,12 +184,30 @@ impl Item {
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             steered: false,
             goal: false,
+            passed: None,
+            report: OnceCell::new(),
+        }
+    }
+
+    /// The message as a sub-thread's report, if it is one. Read once: a main thread has hundreds.
+    pub(crate) fn report(&self) -> Option<&Report> {
+        match self {
+            Self::Msg {
+                role: Role::User,
+                text,
+                report,
+                ..
+            } => report.get_or_init(|| Report::read(text)).as_deref(),
+            _ => None,
         }
     }
 
     /// [`Self::message`] as the server names it.
     fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
         let mut item = Self::message(role, text, at);
+        if let Self::Msg { text, passed, .. } = &mut item {
+            *passed = Passed::read(role, message_id, text);
+        }
         if let Self::Msg { steered, goal, .. } = &mut item {
             *steered = message_id == Some(STEERED);
             *goal = message_id == Some(GOAL_NOTE);
@@ -261,6 +284,8 @@ pub enum Row {
     Error,
     /// What works below this chat (`crate::workers::key`).
     Worker(u64, Edge),
+    /// A sub-thread that has asked the user, on a card of its own (`crate::reports`).
+    Asking(u64),
     /// The older finished rows of the block that begins with this one: how many, and whether they
     /// show.
     Older(u64, usize, bool),
@@ -317,7 +342,7 @@ fn moved_top(
     top: usize,
     hold: bool,
 ) -> Option<(usize, bool)> {
-    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Beside(_));
+    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Asking(_) | Row::Beside(_));
     if !range.contains(&top) || !(hold || old[range.clone()].iter().any(card)) {
         return None;
     }
@@ -333,8 +358,8 @@ pub struct Kid<'a> {
     /// Where in time its row goes.
     pub at: i64,
     pub title: &'a str,
-    /// A fork or a side chat.
-    pub beside: bool,
+    /// None while its report stands for it.
+    pub row: Option<Row>,
 }
 
 /// `rows` with a row for each step that began a worker (`worker` says which), in its place.
@@ -404,7 +429,7 @@ fn blocks(
     out
 }
 
-/// `rows` with one card per sub-thread (by [`Kid::at`]), each put where its latest turn began:
+/// `rows` with the row of each sub-thread that has one (by [`Kid::at`]), each put where its latest turn began:
 /// before the first message that came after it. What a card shows goes from the list: the steps
 /// [`TimelineState::steps`] leaves out, the "Allowed" notes of those steps, and the server's notes
 /// that a sub-thread ended (`Store::report_to_parent`).
@@ -420,14 +445,11 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
         _ => None,
     };
     let reports = |text: &str| kids.iter().any(|k| is_report(text, k.title));
-    let card = |k: &Kid| TlRow {
-        row: match k.beside {
-            true => Row::Beside(hash(k.id)),
-            false => Row::Worker(hash(k.id), Edge::default()),
-        },
-        muted: false,
-    };
-    let mut out = Vec::with_capacity(rows.len() + kids.len());
+    let cards: Vec<(i64, TlRow)> = (kids.iter())
+        .filter_map(|k| Some((k.at, k.row?)))
+        .map(|(at, row)| (at, TlRow { row, muted: false }))
+        .collect();
+    let mut out = Vec::with_capacity(rows.len() + cards.len());
     let mut next = 0;
     let mut listed = vec![false; tl.items.len()];
     let begins = (1..tl.items.len()).filter(|ix| tl.items[*ix].is_user());
@@ -450,13 +472,13 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
         }
         // A streaming reply is newer than every card, as it will be once it is a message.
         let tail = matches!(r.row, Row::Live | Row::Error);
-        while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].at)) {
-            out.push(card(&kids[next]));
+        while next < cards.len() && (tail || m.is_some_and(|(.., at)| at > cards[next].0)) {
+            out.push(cards[next].1);
             next += 1;
         }
         out.push(r);
     }
-    out.extend(kids[next..].iter().map(card));
+    out.extend(cards[next..].iter().map(|(_, card)| *card));
     out
 }
 
@@ -517,8 +539,8 @@ pub struct TimelineState {
     /// Item index where the plan was first emitted (live, or from the server's record of the
     /// message it followed). `None` renders it at the end.
     pub plan_at: Option<usize>,
-    /// Reports the user opened (`diff.rs` `render_report`).
-    pub group_open: std::collections::HashMap<String, bool>,
+    /// Reports the user opened, by the [`Item::key`] of their message.
+    pub group_open: std::collections::HashMap<u64, bool>,
     /// Lines the user opened or folded, by the `step_key` (`turns.rs`) of `Line::id`.
     pub line_open: std::collections::HashMap<u64, bool>,
     /// Turns the user opened or folded, by the [`Item::key`] of their user message. Forgotten when
@@ -730,9 +752,11 @@ impl TimelineState {
         })
     }
 
+    /// The approval that Enter and Esc answer. No key answers whether a project's own settings are
+    /// loaded.
     pub fn pending_approval(&self) -> Option<&ApprovalItem> {
         self.items.iter().rev().find_map(|i| match i {
-            Item::Approval(a) if a.resolved.is_none() => Some(a),
+            Item::Approval(a) if a.resolved.is_none() && a.tool_name != PROJECT_ASK => Some(a),
             _ => None,
         })
     }
@@ -1112,7 +1136,7 @@ impl TimelineState {
                 _ => return false,
             };
             kids.iter()
-                .any(|k| (since..until).contains(&k.at) && text.contains(k.id))
+                .any(|k| k.row.is_some() && (since..until).contains(&k.at) && text.contains(k.id))
         };
         range.filter_map(move |ix| match &self.items[ix] {
             Item::Tool(t) if !self.asked(ix) && (t.ok == Some(false) || !on_card(t)) => {
@@ -1232,7 +1256,8 @@ impl BunshnApp {
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
         self.work = self.work_below();
-        let kids = self.kid_cards();
+        let reported = latest(&self.tl);
+        let kids = self.kid_cards(&reported);
         let mut rows = self.tl.rows(&self.turns);
         // Its card stands where the error does. After a start of the app, or while the harness
         // waits by itself, there is none.
@@ -1304,6 +1329,7 @@ impl BunshnApp {
         }
         self.tl_rows = rows;
         laid.names = self.names();
+        laid.reported = reported;
         self.tl_laid = laid;
     }
 
@@ -1321,7 +1347,13 @@ impl BunshnApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .on_scroll(cx.listener(|app, _, _, _| app.aloud_scrolled()))
+            .on_scroll(cx.listener(|app, _, _, cx| {
+                app.aloud_scrolled();
+                app.asked.hold.held.set(false);
+                app.asked.cards.borrow_mut().scrolled = true;
+                // It is about the next frame, also where there was nothing left to scroll.
+                cx.notify();
+            }))
             .children(self.render_find(cx))
             .child(
                 list(
@@ -1336,7 +1368,7 @@ impl BunshnApp {
                 .pb_2(),
             )
             .child(visible_images.finish(self.linked_images.clone()))
-            .child(self.note_ask())
+            .child(self.note_ask(cx))
             .into_any_element()
     }
 
@@ -1386,30 +1418,51 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::User(a, n) => match items.get(a.ix) {
-                Some(Item::Msg {
-                    text, at, prepared, ..
-                }) => match ChildReport::parse(text) {
-                    Some(report) => self.render_report(
-                        format!("report-{:?}-{}", self.selected, a.key),
-                        Some(a.key),
-                        report,
-                        prepared,
-                        *at,
-                        self.turns.get(n).is_some_and(|t| t.reverted),
-                        cx,
-                    ),
-                    None => self.render_user_msg(a, n as u32, text, *at, self.turns.get(n), cx),
-                },
+                Some(item) if let Some(report) = item.report() => {
+                    let el = self.render_report(item, report, self.is_latest(report, a), false, cx);
+                    match self.turns.get(n).is_some_and(|t| t.reverted) {
+                        true => div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.))
+                            .child(div().w_full().child(el))
+                            .child(crate::diff::reverted_tag(&pal))
+                            .into_any_element(),
+                        false => el,
+                    }
+                }
+                Some(Item::Msg { text, at, .. }) => {
+                    self.render_user_msg(a, n as u32, text, *at, self.turns.get(n), cx)
+                }
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
+                // It was sent into the turn that ran.
+                Some(item) if let Some(report) = item.report() => {
+                    self.render_report(item, report, self.is_latest(report, a), false, cx)
+                }
                 Some(Item::Msg {
                     role: Role::User,
                     text,
                     at,
                     ..
                 }) => self.render_steered_msg(a, text, *at, cx),
-                Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
+                Some(Item::Approval(ap)) => {
+                    let card = self.render_approval(ap, self.selected_thread(), cx);
+                    let waits = ap.resolved.is_none();
+                    // The one that Esc answers.
+                    let next = self.tl.pending_approval().is_some_and(|p| p.id == ap.id);
+                    div()
+                        .relative()
+                        .on_key_down(cx.listener(move |app, _, _, _| app.asked.on_card = next))
+                        .child(card)
+                        .children(waits.then(|| self.note_card(&ap.id, false)))
+                        .into_any_element()
+                }
+                Some(Item::Msg {
+                    passed: Some(p), ..
+                }) => p.render(a.key, &pal),
                 // A child thread's report: a heading line, then its reply.
                 Some(Item::Msg {
                     role: Role::System,
@@ -1541,6 +1594,7 @@ impl BunshnApp {
             },
             Row::Error => self.render_turn_error(cx),
             Row::Worker(key, edge) => self.render_worker(key, edge, cx),
+            Row::Asking(key) => self.render_asking(key, cx),
             Row::Older(key, n, open) => self.render_older(key, n, open, cx),
             Row::Beside(key) => self.render_beside(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
@@ -1769,7 +1823,7 @@ mod tests {
             id,
             at,
             title,
-            beside: false,
+            row: Some(Row::Worker(hash(id), Edge::default())),
         }
     }
 
@@ -2112,7 +2166,7 @@ mod tests {
                     Row::Failed(_) => "failed".into(),
                     Row::Waiting => "waiting".into(),
                     Row::Setup => "setup".into(),
-                    Row::Worker(k, _) | Row::Beside(k) => {
+                    Row::Worker(k, _) | Row::Asking(k) | Row::Beside(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }

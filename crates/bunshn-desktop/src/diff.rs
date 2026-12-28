@@ -3,13 +3,11 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::Path;
-use std::rc::Rc;
 
 use bunshn_client::review::Comment;
 use bunshn_protocol::{
-    ChildReport, DiffLine, DiffLineKind, DiffScope, FileDiff, FileStatus, Hunk, Request, Response,
-    ThreadId, ThreadStatus, TurnId, TurnInfo,
+    DiffLine, DiffLineKind, DiffScope, FileDiff, FileStatus, Hunk, Request, Response, ThreadId,
+    ThreadStatus, TurnId, TurnInfo,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size, WindowExt as _,
@@ -21,10 +19,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::glyph;
 use crate::composer::Opt;
 use crate::files::in_folder;
-use crate::image_gallery::MessageCache;
 use crate::picker::leaf;
 use crate::{BunshnApp, Choice};
 
@@ -313,7 +309,7 @@ fn folder_row(name: SharedString, pal: &theme::Palette) -> Div {
     div().w_full().pb(px(2.)).child(row)
 }
 
-fn reverted_tag(pal: &theme::Palette) -> Div {
+pub(crate) fn reverted_tag(pal: &theme::Palette) -> Div {
     div()
         .flex_none()
         .px(px(6.))
@@ -1605,99 +1601,6 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// A sub-thread's report, which came as a prompt: one line that opens to its reply.
-    /// `state` names its fold.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_report(
-        &self,
-        state: String,
-        // Its message in the chat, where find looks.
-        key: Option<u64>,
-        report: ChildReport<'_>,
-        prepared: &MessageCache,
-        at: i64,
-        reverted: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let group = SharedString::from(state.clone());
-        let open = self.tl.group_open.get(&state).copied().unwrap_or(false);
-        let toggle = state.clone();
-        let folds = report.reply.is_some();
-        let kid = self.threads.iter().find(|t| t.id.0 == report.id);
-        let header = div()
-            .id(SharedString::from(state.clone()))
-            .group(group.clone())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .when(folds, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.tl.group_open.insert(toggle.clone(), !open);
-                        cx.notify();
-                    }))
-                    .child(glyph(
-                        if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        theme::glyph::MD,
-                        pal.muted_fg,
-                    ))
-            })
-            .child(if report.ok {
-                glyph("circle-check", theme::glyph::MD, pal.success_fg)
-            } else {
-                glyph("circle-x", theme::glyph::MD, pal.error_fg)
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(report.heading()),
-            )
-            .children(kid.map(|t| {
-                let go = t.id.clone();
-                Button::new(SharedString::from(format!("{state}-open")))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon("maximize-2"))
-                    .tooltip("Open sub-thread")
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.open_thread(go.clone(), window, cx)
-                    }))
-            }))
-            .child(div().flex_1())
-            .when(reverted, |d| d.child(reverted_tag(&pal)))
-            .when(self.settings.show_timestamps, |d| {
-                d.child(crate::timeline::hover_time(at, group, &pal))
-            });
-        let body = report.reply.filter(|_| open).map(|body| {
-            let workspace = self.image_workspace().map(Rc::<Path>::from);
-            let message = prepared.prepare(body, workspace.as_ref(), false);
-            let id = format!("{state}-body");
-            let text = self.rich_text(id.clone(), message.markdown(body), &pal, cx);
-            if let Some(key) = key {
-                self.mark_message(&id, key, message.markdown(body), cx);
-            }
-            div().pl(px(20.)).child(text)
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(header)
-            .children(body)
-            .into_any_element()
-    }
-
     /// A message that steered a running turn: there is nothing to edit or fork from.
     pub(crate) fn render_steered_msg(
         &self,
@@ -1803,11 +1706,13 @@ impl BunshnApp {
         if files.is_empty() {
             return line.into_any_element();
         }
+        let thread = self.selected.clone();
+        let sent = thread.map(|id| self.render_sent_files(&id, &files, cx));
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(self.render_sent_files(&files, cx))
+            .children(sent)
             .child(line)
             .into_any_element()
     }

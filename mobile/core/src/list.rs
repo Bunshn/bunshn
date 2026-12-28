@@ -1,10 +1,13 @@
 //! The thread list, by the rules of the desktop's sidebar (`bunshn-desktop` `sidebar.rs`): keep
-//! the two the same.
+//! the two the same. Which sub-threads show is `bunshn_client::listed`.
 
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use bunshn_client::asks::waits;
+use bunshn_client::listed::{Listed, has_row};
 use bunshn_client::words::deleted_with;
+use bunshn_client::workers::is_worker;
 use bunshn_protocol::{MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent};
 
 use crate::model::State;
@@ -20,8 +23,14 @@ pub enum ListRow<'a> {
         thread: &'a Thread,
         /// How many threads it sits under.
         depth: u32,
-        /// Threads under it that are left out, as none of them is busy.
+        /// Threads under it that are left out, as none of them has news.
         folded: u32,
+    },
+    /// Under the threads that a thread `of` has listed: how many more are finished.
+    Finished {
+        of: &'a Thread,
+        depth: u32,
+        count: u32,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -91,9 +100,22 @@ impl<'a> Forest<'a> {
         self.under(t).into_iter().map(|k| 1 + self.below(k)).sum()
     }
 
-    fn tree(&self, thread: &'a Thread, depth: u32, out: &mut Vec<ListRow<'a>>) {
-        let kids = self.under(thread);
-        let open = kids.iter().any(|k| self.busy(k));
+    /// `listed`: what shows under a thread. Without it, all do while one of them is busy.
+    fn tree(
+        &self,
+        thread: &'a Thread,
+        depth: u32,
+        listed: Option<&Listed>,
+        out: &mut Vec<ListRow<'a>>,
+    ) {
+        let mut kids = self.under(thread);
+        let open = match listed {
+            Some(l) => {
+                kids.retain(|k| l.shows(k));
+                !kids.is_empty()
+            }
+            None => kids.iter().any(|k| self.busy(k)),
+        };
         let folded = if open { 0 } else { self.below(thread) };
         out.push(ListRow::Thread {
             thread,
@@ -101,17 +123,24 @@ impl<'a> Forest<'a> {
             folded,
         });
         if open {
-            kids.into_iter().for_each(|k| self.tree(k, depth + 1, out));
+            let kids = kids.into_iter();
+            kids.for_each(|k| self.tree(k, depth + 1, listed, out));
+        }
+        let listed = listed.filter(|_| open && has_row(thread, depth == 0));
+        let count = listed.map_or(0, |l| l.finished(&thread.id) as u32);
+        if count > 0 {
+            let (of, depth) = (thread, depth + 1);
+            out.push(ListRow::Finished { of, depth, count });
         }
     }
 }
 
 impl State {
     /// The threads that keep their place at the top, the new ones that are not sent yet, then the
-    /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
-    /// otherwise only counted. With `by_project`, all of that for each project that has threads.
+    /// rest, newest first. Under a thread are the sub-threads that `Listed` shows and how many more are
+    /// finished; without any that shows, they are only counted. With `by_project`, all of that for each project that has threads.
     /// Settled threads leave the list, unless they or one under them ask something, or one under
-    /// them is not settled. They and then the
+    /// them is not settled. They, but for those under a thread that is listed, and then the
     /// archived ones come last, only with `settled` and `archived`: without it, their heading says
     /// that there are any.
     pub fn list(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListRow<'_>> {
@@ -122,7 +151,24 @@ impl State {
             stays(t) || all.desc(t).into_iter().any(stays)
         };
         let (kept, done): (Vec<_>, Vec<_>) = all.0.iter().copied().partition(open);
-        let forest = Forest(kept);
+        let listed = Listed::new(&self.threads, self.open_thread().map(|t| &t.id));
+        // Those that work for a thread of the list are in its Work list, or show while they are open.
+        let mut kids = HashMap::<_, Vec<&Thread>>::new();
+        for t in done.iter().filter(|t| is_worker(t)) {
+            kids.entry(t.parent_id.as_ref()).or_default().push(t);
+        }
+        let mut next: Vec<&ThreadId> = kept.iter().map(|t| &t.id).collect();
+        let mut below = HashSet::new();
+        while let Some(up) = next.pop() {
+            let its = kids.remove(&Some(up)).unwrap_or_default();
+            next.extend(its.iter().map(|t| &t.id));
+            below.extend(its.iter().map(|t| &t.id));
+        }
+        let (back, done): (Vec<_>, Vec<_>) =
+            (done.into_iter()).partition(|t| below.contains(&t.id));
+        let shown = back.into_iter().filter(|t| listed.shows(t));
+        let forest = Forest(kept.into_iter().chain(shown).collect());
+        let listed = Some(&listed);
         let roots = forest.roots();
         let new = |u: &&Unsent| {
             !matches!(u.to, MessageTo::Thread(_) | MessageTo::Answer(..))
@@ -141,16 +187,19 @@ impl State {
             let stays = |t: &&&Thread| main(t) || t.projectless() || t.pinned_at.is_some();
             let rest = first.split_off(first.iter().take_while(stays).count());
             let mut rows = Vec::new();
-            first.iter().for_each(|t| forest.tree(t, 0, &mut rows));
+            first
+                .iter()
+                .for_each(|t| forest.tree(t, 0, listed, &mut rows));
             let mine = |u: &&&Unsent| self.project_of(&u.to).is_some_and(its);
             rows.extend(unsent.iter().filter(mine).map(|u| ListRow::Unsent(u)));
-            rest.iter().for_each(|t| forest.tree(t, 0, &mut rows));
+            rest.iter()
+                .for_each(|t| forest.tree(t, 0, listed, &mut rows));
             rows
         };
         let mut rows = Vec::new();
         if by_project {
             let global = roots.iter().filter(|t| t.projectless());
-            global.for_each(|t| forest.tree(t, 0, &mut rows));
+            global.for_each(|t| forest.tree(t, 0, listed, &mut rows));
             for p in &self.projects {
                 let its = part(Some(p));
                 if !its.is_empty() {
@@ -173,7 +222,7 @@ impl State {
             rows.push(head);
             if shown {
                 let roots = its.roots().into_iter();
-                roots.for_each(|t| its.tree(t, 0, &mut rows));
+                roots.for_each(|t| its.tree(t, 0, None, &mut rows));
             }
         }
         rows
@@ -217,21 +266,11 @@ impl State {
     }
 }
 
-/// How long ago `ms` was, in one unit; both in Unix milliseconds.
-pub fn age(ms: i64, now: i64) -> String {
-    let s = ((now - ms) / 1000).max(0);
-    match s {
-        0..=59 => "now".to_owned(),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        86_400..=604_799 => format!("{}d", s / 86_400),
-        _ => format!("{}w", s / 604_800),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{ChildOf, Event, ORCHESTRATOR_PROJECT, Snapshot, Workspace};
+    use bunshn_protocol::{
+        ChildOf, Event, ORCHESTRATOR_PROJECT, Snapshot, ThreadOrigin, Workspace,
+    };
 
     use super::*;
     use crate::model::tests::{project, thread, tid};
@@ -247,6 +286,9 @@ mod tests {
             ListRow::Unsent(u) => format!("({})", u.text),
             ListRow::Settled => "[settled]".to_owned(),
             ListRow::Archived => "[archived]".to_owned(),
+            ListRow::Finished { depth, count, .. } => {
+                format!("{}{count} finished", "  ".repeat(depth as usize))
+            }
             ListRow::Thread {
                 thread,
                 depth,
@@ -287,9 +329,15 @@ mod tests {
         }
     }
 
+    /// One that an agent started.
     fn under(parent: &str, t: Thread) -> Thread {
         let parent_id = Some(tid(parent));
-        Thread { parent_id, ..t }
+        let origin = Some(ThreadOrigin::Agent);
+        Thread {
+            parent_id,
+            origin,
+            ..t
+        }
     }
 
     #[test]
@@ -367,12 +415,28 @@ mod tests {
         ];
         let mut s = state(vec![project("p", "P")], threads);
         assert_eq!(lines(&s, false), ["a +3", "left", "[archived]"]);
-        // One of them needs the user: all of them show, down to it.
+        // One of them needs the user: it shows with what is above it, and the others are counted.
         let mut asks = under("a1", thread("deep", "p", 1));
         asks.status = ThreadStatus::NeedsYou;
         s.apply_event(Event::ThreadUpdated(asks));
-        let open = ["a", "  a2", "  a1", "    deep", "left", "[archived]"];
+        let open = [
+            "a",
+            "  a1",
+            "    deep",
+            "  1 finished",
+            "left",
+            "[archived]",
+        ];
         assert_eq!(lines(&s, false), open);
+        // One with a reply that is not read shows too, until it is settled.
+        let mut new = under("a", thread("a2", "p", 3));
+        new.unread_at = Some(3);
+        s.apply_event(Event::ThreadUpdated(new.clone()));
+        assert_eq!(lines(&s, false)[1..4], ["  a2", "  a1", "    deep"]);
+        s.apply_event(Event::ThreadUpdated(settled(new)));
+        assert_eq!(lines(&s, false), open);
+        // Its place is that row, not the settled ones at the end.
+        assert_eq!(words(s.list(false, true, false)), open);
     }
 
     #[test]
@@ -424,7 +488,7 @@ mod tests {
         // A project with only settled threads has no heading.
         let grouped = ["[P]", "here", "[settled]", "[archived]"];
         assert_eq!(lines(&s, true), grouped);
-        let viewed = ["here", "[settled]", "done", "kid", "only", "[archived]"];
+        let viewed = ["here", "[settled]", "done", "only", "[archived]"];
         assert_eq!(all(&s), viewed);
         // Reopened.
         s.apply_event(Event::ThreadUpdated(thread("only", "q", 6)));
@@ -445,11 +509,20 @@ mod tests {
                 settled(under("a", thread("a2", "p", 3))),
             ],
         );
-        assert_eq!(lines(&s, false), ["a +2", "[settled]"]);
-        assert_eq!(
-            words(s.list(false, true, false)),
-            ["a +2", "[settled]", "a2"]
+        assert_eq!(lines(&s, false), ["a +2"]);
+    }
+
+    #[test]
+    fn a_settled_fork_has_its_place_at_the_end() {
+        let mut fork = settled(under("a", thread("fork", "p", 2)));
+        fork.origin = Some(ThreadOrigin::Fork);
+        let kid = settled(under("fork", thread("kid", "p", 1)));
+        let s = state(
+            vec![project("p", "P")],
+            vec![thread("a", "p", 9), fork, kid],
         );
+        let all = words(s.list(false, true, false));
+        assert_eq!(all, ["a", "[settled]", "fork +1"]);
     }
 
     #[test]
@@ -494,14 +567,5 @@ mod tests {
         let project = |id| s.menu(&tid(id)).unwrap().project;
         assert_eq!(project("main").as_deref(), Some("p"));
         assert_eq!((project("orchestrator"), project("top")), (None, None));
-    }
-
-    #[test]
-    fn ages_have_one_unit() {
-        let minute = 60_000;
-        let ages = [0, 59 * minute, 60 * minute, 1440 * minute, 20_160 * minute];
-        assert_eq!(ages.map(|a| age(0, a)), ["now", "59m", "1h", "1d", "2w"]);
-        // The two clocks may differ a little.
-        assert_eq!(age(minute, 0), "now");
     }
 }

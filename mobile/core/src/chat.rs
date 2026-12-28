@@ -1,11 +1,13 @@
 //! What the chat screen draws.
 
 use bunshn_client::unsent::answers_in;
-use bunshn_client::words::{Permit, Text, TextKind, may_always, permit, shorten};
+use bunshn_client::words::{
+    PROJECT_ASK, Permit, Text, TextKind, may_always, may_load, permit, shorten,
+};
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
     Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
-    ThreadId, ThreadOrigin, TurnInfo, Workspace,
+    ThreadOrigin, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -13,6 +15,7 @@ use crate::log::{Log, Place, Row};
 use crate::memory::MemoInfo;
 use crate::model::{self, State};
 use crate::places::Spot;
+use crate::reports::{ReportCard, WholeReport, newest, report_key};
 use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::turns;
@@ -75,20 +78,23 @@ pub enum Item {
     Note {
         text: String,
     },
+    /// An answer that the main agent passed on to a sub-thread, in one line.
+    PassedOn {
+        text: String,
+        /// The sub-thread, if it is still there.
+        thread_id: Option<String>,
+    },
     /// What an agent did with a note of the memory.
     Memo {
         memo: MemoInfo,
     },
-    /// A sub-thread's report, which came as a prompt: folded to `heading`, it opens to `text`
-    /// (Markdown, "" when there is no reply).
+    /// A sub-thread's report, which came as a prompt.
     Report {
-        heading: String,
-        ok: bool,
-        text: String,
-        images: Vec<String>,
-        files: Vec<String>,
-        /// The sub-thread, if it is still there.
-        thread_id: Option<String>,
+        card: ReportCard,
+    },
+    /// Right under the card of a report that is open.
+    ReportBody {
+        body: WholeReport,
     },
     /// "Worked for 6m 12s": opens and folds its turn (`Core::fold`).
     Turn {
@@ -152,6 +158,8 @@ pub enum Item {
         /// "Running · 12 min · its last line", "Line 12", "Scratchpad · 2 of 4 tasks done".
         line: String,
         is: CommandIs,
+        /// An agent is writing it now.
+        written: bool,
     },
     /// What was started one after another: sub-threads, helpers and commands.
     Workers {
@@ -206,6 +214,11 @@ pub struct Ask {
     pub lines: Vec<AskLine>,
     /// Whether the yes can be for good (`Answer::Always`).
     pub always: bool,
+    /// It is whether a project's own settings are loaded: the answers have other names, and a no
+    /// sends the prompt all the same.
+    pub settings: bool,
+    /// Whether those can be loaded at all.
+    pub loads: bool,
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
@@ -347,12 +360,20 @@ pub enum TaskState {
     Done,
 }
 
+/// It has a card of its own, with an amber edge.
+fn asks(rows: &[Worker]) -> bool {
+    let questions = |a: &Ask| !a.questions.is_empty();
+    rows.iter().any(|w| w.ask.as_ref().is_some_and(questions))
+}
+
 /// Adds `next`; workers in a row share a frame.
 fn push(items: &mut Vec<Shown>, mut next: Shown) {
     if let Some(last) = items.last_mut()
         && last.undone == next.undone
         && let Item::Workers { rows } = &mut last.item
         && let Item::Workers { rows: more } = &mut next.item
+        && !asks(rows)
+        && !asks(more)
     {
         rows.append(more);
         return;
@@ -400,23 +421,30 @@ impl Inner {
             idle,
             sought: at.row,
             numbers: turns::numbers(log),
+            reports: newest(log),
         };
         let mut items = Vec::new();
         let stretches = log.stretches();
         for (i, turn) in stretches.iter().enumerate() {
             let first = log.rows.get(turn.rows.start);
-            if let Some(row @ Row::User(_)) = first
+            let at = (turn.rows.start, turn.n);
+            if let Some(Row::User(text)) = first
+                && let Some(report) = ChildReport::parse(text)
+            {
+                let undone = log.turn(turn.n).is_some_and(|t| t.reverted);
+                for its in self.state.report(&report, at, log, &its.reports) {
+                    push(&mut items, Shown { undone, ..its });
+                }
+            } else if let Some(row @ Row::User(_)) = first
                 && let Some(item) = self.state.item(row, log)
             {
                 let info = log.turn(turn.n);
                 let undone = info.is_some_and(|t| t.reverted);
-                // What a sub-thread reports was not said by the user.
-                let said = matches!(item, Item::User { .. }) && idle;
                 let shown = Shown {
                     key: its.numbered(its.numbers[turn.rows.start]),
                     item,
                     undone,
-                    said: said.then(|| Said {
+                    said: idle.then(|| Said {
                         nth: turn.n as u32 - 1,
                         edit: !part && info.is_some_and(|t| t.has_checkpoint && !t.reverted),
                     }),
@@ -426,14 +454,7 @@ impl Inner {
             let rest = self.turn(&its, turn, i + 1 == stretches.len());
             rest.into_iter().for_each(|next| push(&mut items, next));
         }
-        let mut last = |key, item| {
-            items.push(Shown {
-                key,
-                item,
-                undone: false,
-                said: None,
-            });
-        };
+        let mut last = |key, item| items.push(Shown::plain(key, item));
         if let Some(u) = starting.filter(|_| !part) {
             let item = Item::User {
                 text: u.text.clone(),
@@ -445,7 +466,13 @@ impl Inner {
             last("again".to_owned(), Item::Again);
         }
         fold(&mut items);
-        let spot = at.row.map(|i| its.numbered(its.numbers[i]));
+        let spot = at.row.map(|i| match &log.rows[i] {
+            Row::User(text) if ChildReport::parse(text).is_some() => {
+                let users = log.rows[..=i].iter().filter(|r| matches!(r, Row::User(_)));
+                report_key(log.users_before + users.count())
+            }
+            _ => its.numbered(its.numbers[i]),
+        });
         let spot = spot.filter(|key| items.iter().any(|i| i.key == *key));
         let project = self.state.project_of(to);
         let mut projects = self.state.projects.iter();
@@ -557,25 +584,10 @@ impl State {
     /// A row of the open chat, unless something else on screen shows it.
     pub fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
-            Row::User(text) | Row::Steer(text) => match ChildReport::parse(text) {
-                Some(report) => {
-                    let reply = model::blocks(report.reply.unwrap_or_default());
-                    let r = model::refs(&reply.join("\n\n"));
-                    let id = ThreadId(report.id.to_owned());
-                    Item::Report {
-                        heading: report.heading(),
-                        ok: report.ok,
-                        text: r.text,
-                        images: r.images,
-                        files: r.files,
-                        thread_id: self.thread(&id).map(|t| t.id.0.clone()),
-                    }
-                }
-                None => {
-                    let (files, text) = attach::sent_files(text);
-                    Item::User { text, files }
-                }
-            },
+            Row::User(text) | Row::Steer(text) => {
+                let (files, text) = attach::sent_files(text);
+                Item::User { text, files }
+            }
             Row::Assistant(text) => match model::html(text) {
                 Some(src) => Item::Html {
                     src: src.to_owned(),
@@ -592,6 +604,10 @@ impl State {
             },
             Row::Diagram { src, .. } => Item::Diagram { src: src.clone() },
             Row::Note(text) => Item::Note { text: text.clone() },
+            Row::PassedOn { to, line } => Item::PassedOn {
+                text: line.clone(),
+                thread_id: self.thread(to).map(|t| t.id.0.clone()),
+            },
             Row::Memo(id) => {
                 let open = self.open.as_ref().and_then(|to| self.project_of(to));
                 let project = self.projects.iter().find(|p| Some(&p.id) == open);
@@ -641,6 +657,34 @@ impl State {
     }
 }
 
+impl Shown {
+    pub fn plain(key: String, item: Item) -> Self {
+        Shown {
+            key,
+            item,
+            undone: false,
+            said: None,
+        }
+    }
+}
+
+impl Question {
+    /// As the agent asked it.
+    pub fn asked(&self) -> bunshn_protocol::Question {
+        let option = |o: &Choice| bunshn_protocol::QuestionOption {
+            label: o.label.clone(),
+            description: o.about.clone(),
+        };
+        bunshn_protocol::Question {
+            header: String::new(),
+            question: self.text.clone(),
+            options: self.options.iter().map(option).collect(),
+            multi_select: self.multi,
+            allow_other: self.other,
+        }
+    }
+}
+
 impl Ask {
     pub fn fill(&mut self, begun: Vec<HalfAnswer>) {
         if self.questions.is_empty() {
@@ -675,6 +719,8 @@ impl Ask {
             id: a.approval_id.0.clone(),
             lines: lines(&permit, at.root()),
             title,
+            settings: a.tool_name == PROJECT_ASK,
+            loads: may_load(&a.input_json),
             always: may_always(&a.tool_name, &a.input_json, false),
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
@@ -820,6 +866,12 @@ mod tests {
         let card = json!({"always_allow": "Exactly this"});
         assert!(!ask("the project's /x", "", card).always);
         assert!(ask("Bash", "", json!({"command": "ls"})).always);
+        let of = |tool| ask(tool, "", json!({"always_allow": "x", "Project": "shop"}));
+        assert!(of(PROJECT_ASK).settings && !of(PROJECT_ASK).always);
+        assert_eq!(of(PROJECT_ASK).title, "Load the settings of shop?");
+        assert!(!of("the project's /x").settings);
+        assert!(of(PROJECT_ASK).loads);
+        assert!(!ask(PROJECT_ASK, "", json!({"cannot_load": "x"})).loads);
     }
 
     /// The title and the lines, names in brackets.

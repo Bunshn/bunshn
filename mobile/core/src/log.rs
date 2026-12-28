@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bunshn_client::find::{self, Term};
+use bunshn_client::reports::passed_line;
 use bunshn_client::turn::Did;
 use bunshn_client::words::{
     Described, UNFINISHED, describe, error_text, exit_code, is_report, looked_up, one_line,
@@ -13,8 +14,8 @@ use bunshn_client::words::{
 };
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard,
-    PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId, Timeline, ToolCall, TurnId,
-    TurnInfo, Usage, Workspace,
+    PassedOn, PlanEntry, PlanStatus, Project, Role, STEERED, Thread, ThreadId, Timeline, ToolCall,
+    TurnId, TurnInfo, Usage, Workspace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,11 @@ pub enum Row {
     },
     /// A server note.
     Note(String),
+    /// The main agent gave a sub-thread an answer for the user.
+    PassedOn {
+        to: ThreadId,
+        line: String,
+    },
     /// What an agent did with a note of the memory: `Log::memos` has its card.
     Memo(i64),
     Step(Step),
@@ -316,6 +322,10 @@ pub struct Log {
     pub current: bool,
     /// From what this phone keeps (`kept`): text only.
     pub kept: bool,
+    /// Its last reply is enough or asked for (`Load::Reply`): to be opened it needs its page.
+    pub brief: bool,
+    /// `rows` are the last reply only.
+    pub short: bool,
     /// Those of `asks` that come from there: they do not say all that a yes would allow.
     old_asks: HashSet<ApprovalId>,
     /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.
@@ -357,6 +367,28 @@ impl Log {
             folds,
             turns: std::mem::take(&mut self.turns),
             current: true,
+            ..Default::default()
+        };
+    }
+
+    /// The last reply, for its card. It does not take the place of more.
+    pub fn load_reply(&mut self, t: Timeline, more: bool, users_before: u32, at: &Place) {
+        if self.rows.is_empty() || self.short {
+            self.load(t, more, users_before, at);
+            self.short = true;
+        } else if let Some(m) = t.messages.last() {
+            self.reply.clone_from(&m.text);
+            self.current = true;
+        }
+        self.brief = true;
+    }
+
+    /// Its rows are to be read again; what the computer does not say stays.
+    pub fn unload(&mut self) {
+        *self = Log {
+            failed: self.failed.take(),
+            errors: std::mem::take(&mut self.errors),
+            turns: std::mem::take(&mut self.turns),
             ..Default::default()
         };
     }
@@ -426,9 +458,11 @@ impl Log {
         let its = |i: &usize| self.times.get(*i).is_some_and(|t| t.1 == id);
         let mut all = (0..self.rows.len()).filter(its);
         let has = |i: &usize| match &self.rows[*i] {
-            Row::User(text) | Row::Steer(text) | Row::Assistant(text) | Row::Note(text) => {
-                !find::marks(text, terms).is_empty()
-            }
+            Row::User(text)
+            | Row::Steer(text)
+            | Row::Assistant(text)
+            | Row::Note(text)
+            | Row::PassedOn { line: text, .. } => !find::marks(text, terms).is_empty(),
             Row::Diagram { src, .. } => !find::marks(src, terms).is_empty(),
             _ => false,
         };
@@ -497,8 +531,9 @@ impl Log {
                 if role == Role::User {
                     self.reply.clear();
                 }
-                let memo = memo(message_id.as_deref(), &self.memos);
-                let new = memo.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
+                let id = message_id.as_deref();
+                let card = memo(id, &self.memos).or_else(|| passed(role, id, &text));
+                let new = card.map_or_else(|| message(role, text, steers, at), |m| vec![m]);
                 self.rows.extend(new);
             }
             // A new one comes right before its message.
@@ -681,6 +716,18 @@ impl Log {
         self.live
             .as_ref()
             .map_or(Vec::new(), |(_, text)| blocks(text))
+    }
+
+    /// When the message in row `i`, which began the `n`-th turn, came: by the computer's clock.
+    pub fn said_when(&self, i: usize, n: usize) -> Option<i64> {
+        let dated = self.times.get(i).map(|t| t.0).filter(|at| *at != LIVE);
+        let began = || self.turn(n).map(|t| t.started_at);
+        dated.or_else(began).filter(|at| *at > 0)
+    }
+
+    /// The last reply of the latest turn.
+    pub fn reply(&self) -> &str {
+        &self.reply
     }
 
     /// Where the latest turn begins, as far as it is loaded.
@@ -922,8 +969,9 @@ fn rows(t: &Timeline, kids: &[(i64, &Thread)], at: &Place) -> Vec<((i64, i64), R
     steps(0, &mut add);
     for m in &t.messages {
         let steers = steers(m.message_id.as_deref());
-        let memo = memo(m.message_id.as_deref(), &t.notes);
-        let new = memo.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
+        let id = m.message_id.as_deref();
+        let card = memo(id, &t.notes).or_else(|| passed(m.role, id, &m.text));
+        let new = card.map_or_else(|| message(m.role, m.text.clone(), steers, at), |m| vec![m]);
         add(m.created_at, m.id, new);
         steps(m.id, &mut add);
     }
@@ -941,6 +989,15 @@ fn memo(message_id: Option<&str>, cards: &[NoteCard]) -> Option<Row> {
     let id = message_id?.strip_prefix(NOTE)?.parse().ok()?;
     let there = cards.iter().any(|c| c.id == id);
     there.then_some(Row::Memo(id))
+}
+
+/// The line for a message that says what the main agent passed on.
+fn passed(role: Role, message_id: Option<&str>, text: &str) -> Option<Row> {
+    let passed = PassedOn::parse(role, message_id, text)?;
+    Some(Row::PassedOn {
+        to: ThreadId(passed.thread.to_owned()),
+        line: passed_line(&passed),
+    })
 }
 
 /// Whether a message of the user with this id steered a turn instead of starting one.
@@ -1024,6 +1081,7 @@ pub mod tests {
                 Row::User(t) | Row::Steer(t) | Row::Assistant(t) => t.clone(),
                 Row::Diagram { .. } => "diagram".to_owned(),
                 Row::Note(t) => format!("note: {t}"),
+                Row::PassedOn { line, .. } => format!("passed on: {line}"),
                 Row::Memo(id) => format!("memo: {id}"),
                 Row::Step(s) if s.on_card => format!("({})", s.words()),
                 Row::Step(s) => s.words(),
