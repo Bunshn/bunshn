@@ -758,10 +758,14 @@ impl MarkdownPlugin for Math {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use gpui_kit::component::text::markdown_ast::Node;
-    use gpui_kit::{SharedString, TestAppContext};
+    use gpui_kit::{
+        Context, IntoElement, Render, SharedString, TestAppContext, VisualTestContext, Window,
+    };
 
     use super::{
         Ask, Cache, FLIGHT, Kept, Key, LATE, MAX_BITMAP, MAX_KEPT, MAX_SOURCE, Outcome, Picture,
@@ -849,6 +853,19 @@ mod tests {
         ("    $x$", &[]),
         // What RaTeX cannot read.
         ("$\\frac{a}{$ and $\\notacommand{x}$", &[]),
+        // A regular expression: `^` in the word before the opening dollar sign.
+        ("^a$|^b$", &[]),
+        ("s/^x$/^y$/", &[]),
+        ("^[a-z]+$, ^[0-9]+$", &[]),
+        ("^foo$ or ^bar$", &[]),
+        // A path whose folder is a TeX command.
+        ("$HOME\\to$x", &[]),
+        ("$dir\\log$name", &[]),
+        ("$root\\max$x", &[]),
+        ("$x \\to$ and $a \\to b$", &["x \\to", "a \\to b"]),
+        // Two dollar signs that are no formula.
+        ("$$HOME/$$USER", &[]),
+        ("pid $$ and $$", &[]),
         // Wrong, and left so: rare.
         ("costs $5/$ x", &["5/"]),
         ("$FOO-$", &["FOO-"]),
@@ -1124,6 +1141,92 @@ mod tests {
         assert!(!drawing && waiting == 0);
         assert!(kept <= MAX_KEPT);
         assert_eq!(frame(cx, &all[..fit()]), fit());
+    }
+
+    /// A window that shows formulas. It counts its draws and the pictures in the last one, and
+    /// each draw takes `slow`.
+    struct Shown {
+        texs: Rc<RefCell<Vec<SharedString>>>,
+        draws: Rc<Cell<usize>>,
+        pictures: Rc<Cell<usize>>,
+        slow: Duration,
+    }
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            cx.default_global::<Kept>().skew += self.slow;
+            self.draws.set(self.draws.get() + 1);
+            assert!(self.draws.get() < 1500, "the window is drawn without end");
+            let has = |tex: &&SharedString| picture(tex, false, gpui_kit::black(), cx).is_some();
+            let pictures = self.texs.borrow().iter().filter(has).count();
+            self.pictures.set(pictures);
+            gpui_kit::div()
+        }
+    }
+
+    fn window(
+        cx: &mut TestAppContext,
+        texs: Vec<SharedString>,
+        slow: Duration,
+    ) -> (Shown, &mut VisualTestContext) {
+        let shown = Shown {
+            texs: Rc::new(RefCell::new(texs)),
+            draws: Rc::default(),
+            pictures: Rc::default(),
+            slow,
+        };
+        let view = Shown {
+            texs: shown.texs.clone(),
+            draws: shown.draws.clone(),
+            pictures: shown.pictures.clone(),
+            slow,
+        };
+        let (_, cx) = cx.add_window_view(|_, _| view);
+        (shown, cx)
+    }
+
+    /// Time passes until nothing is drawn any more, and (`woken`) nothing waits to be tried
+    /// again. Nobody draws the window but the program.
+    fn rest(cx: &mut TestAppContext, woken: bool) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            let busy = cx.update(|cx| {
+                let kept = cx.default_global::<Kept>();
+                kept.drawing || (woken && kept.waking)
+            });
+            if !busy {
+                return;
+            }
+            later(cx, SWEEP);
+        }
+        panic!("it does not come to rest");
+    }
+
+    #[gpui_kit::test]
+    fn a_picture_appears_by_itself(cx: &mut TestAppContext) {
+        let (first, second) = (big(0, fit()), big(500, 2));
+        let (shown, cx) = window(cx, [first.clone(), second.clone()].concat(), Duration::ZERO);
+        rest(cx, false);
+        // What fits is on show, though nothing but the pictures being ready drew the window.
+        assert_eq!(shown.pictures.get(), first.len());
+        // The first are gone from it, as after scrolling, and nothing draws it. The second,
+        // which found no room, are tried again by themselves.
+        *shown.texs.borrow_mut() = second.clone();
+        rest(cx, true);
+        assert_eq!(shown.pictures.get(), second.len());
+    }
+
+    #[gpui_kit::test]
+    fn very_many_formulas_come_to_rest(cx: &mut TestAppContext) {
+        // 76 KB of message, in a window that takes its time to draw. One pass over those
+        // without room took longer than `RETRY`, so the first were due again.
+        let (shown, cx) = window(cx, big(0, 3000), Duration::from_millis(100));
+        rest(cx, true);
+        assert_eq!(shown.pictures.get(), fit());
+        let draws = shown.draws.get();
+        later(cx, RETRY * 5);
+        cx.run_until_parked();
+        assert_eq!(shown.draws.get(), draws, "drawn again at rest");
     }
 
     fn chunk_key(tex: &str) -> Key {
