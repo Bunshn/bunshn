@@ -325,6 +325,20 @@ requests), a question card shows the options: radio buttons, check boxes for mul
 an "Other" field where allowed. Submit (or Enter with an empty composer) answers; Decline
 denies.
 
+**A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
+would run as you, without asking. So before the first prompt a card shows what they do. No key
+answers it.
+
+| Button | Result |
+|---|---|
+| Trust | loads exactly this content in this project, for good; only on the computer Bunshn runs on |
+| Load once | loads it in this thread and its sub-threads, until the server restarts |
+| Go on without | sends your prompt without the project's settings, tool servers, skills, commands and agents |
+
+When the files change you are asked again. The card does not cover the scripts that a hook starts.
+Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
+alone.
+
 ## The chat
 
 - Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,

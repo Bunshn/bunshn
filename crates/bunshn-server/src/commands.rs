@@ -120,6 +120,12 @@ impl Commands {
         list.failed = Some(why);
     }
 
+    /// What `p` may list has changed.
+    pub fn forget(&self, p: Provider) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|(of, _), _| *of != crate::defaults::key(p));
+    }
+
     /// One lock per harness and folder, held while probing, so requests that miss the cache
     /// together start one harness, not one each.
     pub fn gate(&self, p: Provider, dir: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -139,16 +145,18 @@ pub fn is_clear(prompt: &str) -> bool {
     prompt.trim() == CLEAR
 }
 
-/// Ask the harness for its list in `dir`.
+/// Ask the harness for its list in `dir`. `open`: the user trusts what is there
+/// (`project_trust.rs`).
 pub async fn probe(
     p: Provider,
     bin: &OsString,
     dir: &str,
+    open: bool,
     codex: &crate::codex::CodexAdapter,
 ) -> anyhow::Result<Listing> {
     match p {
         Provider::ClaudeCode => {
-            let mut list = claude(bin, dir).await?;
+            let mut list = claude(bin, dir, open).await?;
             let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
             let home = set.map_or_else(|| crate::shared::home().join(".claude"), Into::into);
             claude_paths(&mut list.skills, Path::new(dir), &home);
@@ -224,8 +232,9 @@ pub fn mentions(text: &str, sigil: char) -> Vec<(usize, usize, String)> {
 }
 
 /// Claude Code: `initialize`'s `commands` (slash commands and skills), `agents` and `models`.
-/// Without the folder's hooks and MCP servers: nobody has asked for those to run.
-pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
+/// Without hooks and MCP servers: nobody has asked for those to run. Unless `open` without anything
+/// of the project.
+pub async fn claude(bin: &OsString, dir: &str, open: bool) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args([
         "-p",
@@ -239,6 +248,9 @@ pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
         r#"{"disableAllHooks":true}"#,
     ])
     .stdin(Stdio::piped());
+    if !open {
+        cmd.args(crate::project_trust::CLOSED);
+    }
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
@@ -500,7 +512,7 @@ mod real {
             ),
             Err(e) => println!("{name}: {e:#}"),
         };
-        show("claude", super::claude(&"claude".into(), dir).await);
+        show("claude", super::claude(&"claude".into(), dir, false).await);
         show("grok", super::grok(&"grok".into(), dir).await);
         show("opencode", super::opencode(&"opencode".into(), dir).await);
         show("antigravity", super::antigravity(&"agy".into(), dir).await);

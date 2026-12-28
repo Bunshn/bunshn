@@ -157,7 +157,7 @@ pub fn look(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
 }
 
 /// The folders whose `.claude` Claude reads, and some more.
-fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
+pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let real = places.cwd.canonicalize().ok();
     for cwd in [Some(places.cwd.clone()), real].into_iter().flatten() {
@@ -194,7 +194,7 @@ fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
 }
 
 /// The main checkout, if `dir` is a worktree of it.
-fn main_checkout(dir: &Path) -> Option<PathBuf> {
+pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let link = std::fs::read_to_string(dir.join(".git")).ok()?;
     let git = dir.join(link.trim().strip_prefix("gitdir:")?.trim());
     let common = std::fs::read_to_string(git.join("commondir")).ok()?;
@@ -413,14 +413,14 @@ impl Search {
     }
 }
 
-fn gone(e: &io::Error) -> bool {
+pub fn gone(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
 }
 
-fn read_file(file: &Path, max: u64) -> io::Result<Vec<u8>> {
+pub fn read_file(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     // Opening a pipe would wait for ever.
     if !std::fs::metadata(file)?.is_file() {
         return Err(io::Error::other("it is not a file"));
@@ -472,7 +472,7 @@ fn all_text(files: &[(String, Vec<u8>)]) -> bool {
     files.iter().all(|(_, b)| std::str::from_utf8(b).is_ok())
 }
 
-fn hash_of(main: &[u8], rest: &[(String, Vec<u8>)]) -> String {
+pub fn hash_of(main: &[u8], rest: &[(String, Vec<u8>)]) -> String {
     let mut h = Sha256::new();
     let mut add = |part: &[u8]| {
         // Its length first, so that nothing can move from one part to the next.
@@ -488,7 +488,7 @@ fn hash_of(main: &[u8], rest: &[(String, Vec<u8>)]) -> String {
 }
 
 /// `path` without the mark that Windows gives a resolved one.
-fn shown(path: &Path) -> String {
+pub fn shown(path: &Path) -> String {
     let path = path.to_string_lossy();
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
 }
@@ -586,7 +586,7 @@ fn plain(value: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -615,7 +615,7 @@ mod tests {
     }
 
     /// A folder link that needs no rights on Windows.
-    fn link(at: &Path, to: &Path) {
+    pub(crate) fn link(at: &Path, to: &Path) {
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(to, at).unwrap();

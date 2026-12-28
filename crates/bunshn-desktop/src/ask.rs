@@ -533,4 +533,34 @@ mod tests {
         }
         assert_eq!(answered, cases[4..], "only without a dialog");
     }
+
+    /// Whether a project's own settings are loaded is answered with a click alone.
+    #[gpui_kit::test]
+    fn no_key_loads_a_projects_settings(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        for (tool, by_key) in [("Bash", true), (bunshn_client::words::PROJECT_ASK, false)] {
+            for key in ["enter", "escape"] {
+                let (app, asked, cx) = waiting((tool, r#"{"command":"ls"}"#), cx);
+                app.update_in(cx, |app, window, cx| {
+                    app.input.update(cx, |i, cx| i.focus(window, cx));
+                    assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+                });
+                draw(cx);
+                app.update(cx, |app, _| {
+                    let since = Instant::now().checked_sub(super::SEEN * 2).unwrap();
+                    if let Some((card, _)) = app.asked.card.get() {
+                        app.asked.card.set(Some((card, since)));
+                    }
+                });
+                cx.simulate_keystrokes(key);
+                cx.run_until_parked();
+                let mut answered = false;
+                while let Ok(cmd) = asked.try_recv() {
+                    answered |= matches!(cmd.req, Request::AnswerApproval { .. });
+                    std::mem::forget(cmd.reply);
+                }
+                assert_eq!(answered, by_key, "{tool} {key}");
+            }
+        }
+    }
 }

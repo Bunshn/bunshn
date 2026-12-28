@@ -93,7 +93,10 @@ pub fn args(
                 "",
                 "--strict-mcp-config",
                 "--no-session-persistence",
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::project_trust::CLOSED)
+            {
                 push(s);
             }
             push("--output-format");

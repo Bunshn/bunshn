@@ -6677,6 +6677,12 @@ mod tests {
         assert!(edit("a.txt").allow);
         assert!(!edit("a.txt\n+ y").allow);
         assert!(!told("Zoom\nin", serde_json::json!({"level": "2"})).allow);
+        // A no would send the prompt: only the app says so.
+        let settings = told(
+            bunshn_client::words::PROJECT_ASK,
+            serde_json::json!({"Project": "x"}),
+        );
+        assert!(!settings.allow && !settings.deny);
         // Nor what puts a text in the place of all that a file has: that is not shown.
         for text in ["x", "", "\n", " "] {
             let input = serde_json::json!({"file_path": "a.txt", "content": text});

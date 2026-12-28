@@ -23,6 +23,7 @@ use tokio::{
 use crate::{
     acp_adapter::{approval_json, input_json},
     checkpoint::fail_turn,
+    project_trust,
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
@@ -168,6 +169,8 @@ struct Session {
     goal: bool,
     /// Started to suggest the next prompt after a reply.
     suggests: bool,
+    /// Started with the project's own settings, which the user said yes to.
+    open: bool,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
@@ -218,6 +221,11 @@ pub fn mcp_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::Pat
     data_dir.join("mcp").join(format!("{}.json", thread.0))
 }
 
+/// Where the thread's agent reads the project's instructions that it does not find by itself.
+pub fn instructions_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::PathBuf {
+    data_dir.join("mcp").join(format!("{}.md", thread.0))
+}
+
 #[derive(Clone)]
 pub struct ClaudeAdapter(Arc<Inner>);
 
@@ -239,6 +247,34 @@ impl ClaudeAdapter {
         }))
     }
 
+    /// Whether a Claude for `ctx` may have the project's settings: only with the user's yes to
+    /// exactly what is there now.
+    fn may_open(&self, ctx: &ThreadCtx) -> bool {
+        let places = self.skill_places(&ctx.cwd, ctx.extra_folders());
+        !ctx.closed
+            && project_trust::read(&places).is_some_and(|found| {
+                lock(&self.0.store).project_answer(&ctx.thread, &found.id) == Some(true)
+            })
+    }
+
+    /// Keep the project's settings out of `cmd`, but not its instructions.
+    fn close(&self, cmd: &mut Command, ctx: &ThreadCtx) {
+        cmd.args(project_trust::CLOSED)
+            .args(["--add-dir", &ctx.cwd])
+            .env(project_trust::WITH_CLAUDE_MD, "1");
+        let places = self.skill_places(&ctx.cwd, Vec::new());
+        let file = instructions_file(lock(&self.0.store).data_dir(), &ctx.thread.id);
+        let written = std::fs::create_dir_all(file.parent().expect("has parent"))
+            .and_then(|()| std::fs::write(&file, project_trust::instructions(&places)));
+        match written {
+            Ok(()) => {
+                cmd.arg("--append-system-prompt-file").arg(&file);
+            }
+            Err(e) => eprintln!("claude: writing the project's instructions: {e}"),
+        }
+    }
+
+    /// The one place where a Claude for a thread starts.
     fn spawn(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let mut cmd = Command::new(&self.0.bin);
         cmd.args([
@@ -278,6 +314,10 @@ impl ClaudeAdapter {
         }
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
+        }
+        let open = self.may_open(ctx);
+        if !open {
+            self.close(&mut cmd, ctx);
         }
         let folders = ctx.extra_folders();
         for f in &folders {
@@ -373,6 +413,7 @@ impl ClaudeAdapter {
             resumed: ctx.session_id.is_some(),
             goal: ctx.goal.is_some(),
             suggests,
+            open,
             stdin: tx,
             tree: crate::job::contain(&child),
             stderr_tail: Arc::default(),
@@ -1592,6 +1633,7 @@ impl ProviderAdapter for ClaudeAdapter {
             None => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
         };
         let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
+        let open = self.may_open(&ctx);
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
@@ -1612,6 +1654,8 @@ impl ProviderAdapter for ClaudeAdapter {
                     // Not worth what it runs in the background, which would end with it.
                     && (s.suggests == self.wants_suggestions(&ctx)
                         || !s.state().background.is_empty())
+                    // To load more can wait for that too, to load less cannot.
+                    && (s.open == open || (open && self.works_on(&thread_id, &s)))
                     && !s.goal
                     && ctx.goal.is_none() =>
             {

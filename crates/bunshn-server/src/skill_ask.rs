@@ -35,19 +35,22 @@ const NAME_MAX: usize = 80;
 
 /// A turn whose prompt waits for the user's yes.
 pub struct Asked {
-    ctx: ThreadCtx,
-    turn_id: TurnId,
-    text: String,
+    pub ctx: ThreadCtx,
+    pub turn_id: TurnId,
+    pub text: String,
     /// What a yes allows for this prompt, with what was allowed before ([`Found::id`]).
-    once: Vec<String>,
+    pub once: Vec<String>,
     /// What "always" allows for good ([`Found::hash`]).
-    always: Vec<String>,
+    pub always: Vec<String>,
+    /// The question is about the project's settings (`project_trust::Found::id`), not a skill. A
+    /// no then sends the prompt without them.
+    pub project: Option<String>,
 }
 
 pub type Asks = Mutex<HashMap<ApprovalId, Asked>>;
 
 /// Kept free on the card for what stands beside [`describe`].
-const CARD_REST: usize = 4 * 1024;
+pub const CARD_REST: usize = 4 * 1024;
 
 /// What the card says about them, beside the name, and whether that is all of it. If the other
 /// files do not fit, they are only named.
@@ -91,7 +94,8 @@ impl Core {
         text: &str,
         once: &[String],
     ) -> bool {
-        if ctx.thread.provider != Provider::ClaudeCode {
+        // Closed, it has none of the project's skills.
+        if ctx.thread.provider != Provider::ClaudeCode || ctx.closed {
             return false;
         }
         let thread = &ctx.thread.id;
@@ -147,8 +151,6 @@ impl Core {
         name: &str,
         found: Vec<Found>,
     ) {
-        let thread = &ctx.thread.id;
-        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let name: String = name.chars().take(NAME_MAX).collect();
         let (mut card, whole) = describe(&found);
         let always: Vec<String> = found.iter().filter_map(|f| f.hash.clone()).collect();
@@ -159,28 +161,7 @@ impl Core {
         }
         let wants = found.iter().flat_map(|f| f.wants.iter());
         let wants: Vec<&str> = wants.map(String::as_str).collect();
-        let asked = Event::ApprovalRequested {
-            thread_id: thread.clone(),
-            approval_id: approval_id.clone(),
-            tool_name: format!("{SKILL_ASK}{name}"),
-            input_summary: format!("/{name}: {}", wants.join("; ")),
-            input_json: approval_json(&card),
-            call_id: None,
-        };
-        // Held until the question is out: Stop finds the turn here or in `starting`.
-        let mut asks = lock(&self.skill_asks);
-        let stopped = lock(&self.starting).remove(thread) == Some(true);
-        let shown = !stopped && {
-            let needs = Some(ThreadStatus::NeedsYou);
-            let shown = lock(&self.store).emit(thread, needs, vec![asked]);
-            shown
-                .inspect_err(|e| eprintln!("asking about a skill: {}", e.message))
-                .is_ok()
-        };
-        if !shown {
-            drop(asks);
-            return self.end_before_start(ctx, turn_id.clone());
-        }
+        let summary = format!("/{name}: {}", wants.join("; "));
         let ids = found.iter().map(Found::id);
         let asked = Asked {
             ctx: ctx.clone(),
@@ -188,17 +169,53 @@ impl Core {
             text: text.to_owned(),
             once: once.iter().cloned().chain(ids).collect(),
             always,
+            project: None,
         };
+        self.put_question(asked, format!("{SKILL_ASK}{name}"), summary, &card);
+    }
+
+    /// Show the card, and keep the turn until it is answered.
+    pub(crate) fn put_question(
+        &self,
+        asked: Asked,
+        tool_name: String,
+        input_summary: String,
+        card: &Value,
+    ) {
+        let thread = &asked.ctx.thread.id;
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let question = Event::ApprovalRequested {
+            thread_id: thread.clone(),
+            approval_id: approval_id.clone(),
+            tool_name,
+            input_summary,
+            input_json: approval_json(card),
+            call_id: None,
+        };
+        // Held until the question is out: Stop finds the turn here or in `starting`.
+        let mut asks = lock(&self.skill_asks);
+        let stopped = lock(&self.starting).remove(thread) == Some(true);
+        let shown = !stopped && {
+            let needs = Some(ThreadStatus::NeedsYou);
+            let shown = lock(&self.store).emit(thread, needs, vec![question]);
+            shown
+                .inspect_err(|e| eprintln!("asking the user first: {}", e.message))
+                .is_ok()
+        };
+        if !shown {
+            drop(asks);
+            return self.end_before_start(&asked.ctx, asked.turn_id);
+        }
         asks.insert(approval_id, asked);
     }
 
-    /// Whether `req` would trust a skill for good.
+    /// Whether `req` would trust a skill or a project's settings for good.
     pub(crate) fn trusts_a_skill(&self, req: &Request) -> bool {
         matches!(req, Request::AnswerApproval { approval_id, decision: ApprovalDecision::AllowAlways, .. }
             if lock(&self.skill_asks).contains_key(approval_id))
     }
 
-    /// The user's answer. `None`: it is not about a skill.
+    /// The user's answer. `None`: it is about neither a skill nor a project's settings.
     pub(crate) async fn answer_skill(
         &self,
         approval_id: &ApprovalId,
@@ -207,28 +224,39 @@ impl Core {
         let asked = {
             let mut asks = lock(&self.skill_asks);
             let asked = asks.remove(approval_id)?;
-            if decision != ApprovalDecision::Deny {
+            if decision != ApprovalDecision::Deny || asked.project.is_some() {
                 lock(&self.starting).insert(asked.ctx.thread.id.clone(), false);
             }
             asked
         };
         let thread = asked.ctx.thread.id.clone();
-        if decision == ApprovalDecision::Deny {
+        if decision == ApprovalDecision::Deny && asked.project.is_none() {
             lock(&self.store).goal_stays(&thread);
             self.end_asked(approval_id, asked);
             return Some(Ok(thread));
         }
-        let decision = match asked.always.is_empty() {
-            true => ApprovalDecision::AllowOnce,
-            false => decision,
+        let decision = match decision {
+            ApprovalDecision::AllowAlways if asked.always.is_empty() => ApprovalDecision::AllowOnce,
+            decision => decision,
         };
         let fresh = {
             let mut store = lock(&self.store);
-            if decision == ApprovalDecision::AllowAlways {
-                let project = &asked.ctx.thread.project_id;
-                if let Err(e) = store.trust_skills(project, &asked.always) {
-                    eprintln!("trusting a skill: {}", e.message);
+            let always = decision == ApprovalDecision::AllowAlways;
+            let project = &asked.ctx.thread.project_id;
+            let trusted = match &asked.project {
+                Some(id) => {
+                    let loads = decision != ApprovalDecision::Deny;
+                    store.answer_project(&asked.ctx.thread, id, loads);
+                    match always {
+                        true => store.trust_project(project, id),
+                        false => Ok(()),
+                    }
                 }
+                None if always => store.trust_skills(project, &asked.always),
+                None => Ok(()),
+            };
+            if let Err(e) = trusted {
+                eprintln!("trusting it for good: {}", e.message);
             }
             let resolved = Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
@@ -238,6 +266,10 @@ impl Core {
             store.emit_answer(&thread, ThreadStatus::Working, vec![resolved]);
             store.ctx(&thread)
         };
+        if asked.project.is_some() && decision == ApprovalDecision::AllowAlways {
+            // Claude listed them without the project's.
+            self.commands.forget(Provider::ClaudeCode);
+        }
         // The user may have chosen another mode or model meanwhile.
         let ctx = match fresh {
             Ok(fresh) => ThreadCtx {

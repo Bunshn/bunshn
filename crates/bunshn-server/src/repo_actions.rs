@@ -312,7 +312,8 @@ impl Store {
         })
     }
 
-    /// `Request::ForgetActionsTrust`: every version asks again.
+    /// `Request::ForgetActionsTrust`: every version asks again, and so do the settings that the
+    /// project has for Claude.
     pub fn forget_trust(&mut self, project: &ProjectId) -> Result<Response, ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
@@ -320,10 +321,16 @@ impl Store {
                 [&project.0],
             )
             .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM project_trust WHERE project_id = ?1",
+                [&project.0],
+            )
+            .map_err(internal)?;
             let project_id = project.clone();
-            append(tx, events, Event::SharedActionsChanged { project_id })?;
-            Ok(Response::Ok)
-        })
+            append(tx, events, Event::SharedActionsChanged { project_id })
+        })?;
+        self.project_answers.retain(|(of, ..), _| of != project);
+        Ok(Response::Ok)
     }
 }
 
