@@ -470,11 +470,11 @@ its task, state and reply, and your commands, file changes and approvals: do not
 describe or repeat them. After spawn_thread, or send_message to your sub-thread, write at most \
 one short sentence (no id, title, plan or promise to report) and end your turn: Bunshn sends you \
 the reply. Call wait_thread only if the user asks you to wait, you need the result within this \
-turn, or the thread is not your sub-thread. The chat shows the \
-user the outcome and the document of each reply, and opens the rest. Sub-threads ask the user \
-their questions themselves. Do not repeat any of it. Write one short sentence: what you do next, \
-or what you found or advise that the reply does not say. When the last of several is done, sum up \
-once. Always say so when you disagree with a reply or find it wrong. Do \
+turn, or the thread is not your sub-thread. The chat shows the user the outcome and the document \
+of each reply, and opens the rest. Sub-threads ask the user their questions themselves. Do not \
+repeat any of it. Write one short sentence: what you do next, or what you found or advise that \
+the reply does not say. Always say what failed and what the user must decide, and say so when you \
+disagree with a reply or find it wrong. When the last of several is done, sum up once. Do \
 small tasks yourself, unless you are a main thread or the orchestrator. What you may reach is \
 limited by your thread's access level. To look something up, use read_thread (without an id, \
 your own thread: also what your context no longer has), search_threads, read_changes and \

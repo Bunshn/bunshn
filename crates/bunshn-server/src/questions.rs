@@ -60,7 +60,8 @@ questions.]\n\n";
 /// With each report: the instructions alone are forgotten.
 const REPORT_HINT: &str = "[Bunshn: The user sees this report's outcome, document and answers. \
 Do not repeat them. Write one short sentence: what you do next, or what you found or advise that \
-it does not say. Say so if you disagree with it or find it wrong.]\n\n";
+it does not say. Always say what failed and what the user must decide, and say so if you disagree \
+with it or find it wrong.]\n\n";
 const DOCUMENT_HINT: &str = "[Bunshn: If your result is a document, call show for it once, before \
 you end your turn.]\n\n";
 const SETTLED: &str = "[Bunshn: The answers settle the questions. They do not allow work that was \

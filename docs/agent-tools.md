@@ -79,7 +79,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 ### After a report
 
-The apps show the outcome, the document and the answers of a sub-thread's report. So an agent is told, in the instructions and in front of each report, to add one short sentence and to repeat nothing, but to say so when it disagrees. Sub-threads are told to call `show` for a result that is a document.
+The apps show the outcome, the document and the answers of a sub-thread's report. So an agent is told, in the instructions and in front of each report, to add one short sentence and to repeat nothing, but to say what failed and what the user must decide, and to say so when it disagrees. Sub-threads are told to call `show` for a result that is a document.
 
 ### Look-ups
 
