@@ -19,12 +19,15 @@ pub const SIZE: u64 = 334_238_096;
 /// Said in place of what cannot be read.
 pub const CODE: &str = "There is a code block here.";
 pub const DIAGRAM: &str = "There is a diagram here.";
-/// A long paragraph is spoken in parts of about this length: speaking one takes a quarter as
-/// long as hearing it, and the first must not take long.
-const PART: usize = 300;
-/// The very first part, which the user waits for.
+/// A sentence shorter than this is spoken with the next: it would be over before the next one
+/// is ready.
+const SHORT: usize = 40;
+/// The very first sentence, which the user waits for, is cut at a pause if it is longer.
 const FIRST: usize = 120;
-
+/// A full stop after these ends no sentence.
+const ABBREVIATIONS: [&str; 12] = [
+    "e.g.", "i.e.", "cf.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "approx.", "fig.",
+];
 /// A paragraph, heading, list, table or code block of a reply.
 #[derive(Debug, PartialEq)]
 pub struct Paragraph {
@@ -88,10 +91,7 @@ pub fn paragraphs(markdown: &str, diagram: impl Fn(&str) -> bool) -> Vec<Paragra
     for (range, name) in blocks {
         let say = match name {
             Some(name) => vec![name.to_owned()],
-            None => parts(
-                &spoken(&markdown[range.clone()]),
-                if out.is_empty() { FIRST } else { PART },
-            ),
+            None => sentences(&spoken(&markdown[range.clone()]), out.is_empty()),
         };
         // Two skipped blocks in a row say so once.
         let again = name.is_some() && out.last().is_some_and(|p| p.say == say);
@@ -149,34 +149,86 @@ pub fn plain(markdown: &str) -> String {
     out.trim().to_owned()
 }
 
-/// `text` in parts of `PART` characters or less that end with a sentence, the first of `first` if
-/// it has one so short. Only a sentence that is too long for a `Speak` is cut at a word.
-fn parts(text: &str, first: usize) -> Vec<String> {
-    let mut sentences = vec![String::new()];
-    for word in text.split_inclusive(char::is_whitespace) {
-        let last = sentences.last_mut().expect("never empty");
+/// Plain `text` in sentences, one `Speak` each. `first` says that it is the start of a reply.
+/// Rough on purpose: a wrong cut is a pause in an odd place.
+pub fn sentences(text: &str, first: bool) -> Vec<String> {
+    let mut found = vec![String::new()];
+    let mut words = text.split_inclusive(char::is_whitespace).peekable();
+    while let Some(word) = words.next() {
+        let last = found.last_mut().expect("never empty");
         if last.chars().count() + word.chars().count() > MAX_SPEAK_CHARS {
             // A word can be longer still.
-            sentences.push(word.chars().take(MAX_SPEAK_CHARS).collect());
+            found.push(word.chars().take(MAX_SPEAK_CHARS).collect());
             continue;
         }
+        // "1." at the start of a line numbers a list.
+        let number =
+            last.trim().is_empty() && word.trim().trim_end_matches('.').parse::<u32>().is_ok();
         last.push_str(word);
-        if word.ends_with('\n') || word.trim_end().ends_with(['.', '?', '!', ':']) {
-            sentences.push(String::new());
+        // A line break ends one too, unless the sentence was only wrapped.
+        let next = words.peek().copied();
+        let goes_on = next.is_some_and(|n| n.starts_with(char::is_lowercase));
+        if (word.ends_with('\n') && !goes_on) || (!number && !goes_on && ends(word)) {
+            found.push(String::new());
         }
     }
+    // A line or an emoji has no sound.
+    found.retain(|s| s.chars().any(char::is_alphanumeric));
+    if first && let Some(cut) = found.first().and_then(|s| pause(s)) {
+        let rest = found[0].split_off(cut);
+        found.insert(1, rest);
+    }
     let mut out: Vec<String> = Vec::new();
-    for s in sentences {
-        let most = if out.len() < 2 { first } else { PART };
+    for s in found {
+        // The very first is kept short: the user waits for it.
+        let most = if first && out.len() == 1 {
+            FIRST
+        } else {
+            MAX_SPEAK_CHARS
+        };
         match out.last_mut() {
-            Some(last) if last.chars().count() + s.chars().count() <= most => last.push_str(&s),
+            Some(last)
+                if last.trim().chars().count() < SHORT
+                    && last.chars().count() + s.chars().count() <= most =>
+            {
+                last.push_str(&s)
+            }
             _ => out.push(s),
         }
     }
-    let kept = out.iter().map(|s| s.trim());
-    // A line or an emoji has no sound.
-    let kept = kept.filter(|s| s.chars().any(char::is_alphanumeric));
-    kept.map(str::to_owned).collect()
+    out.iter().map(|s| s.trim().to_owned()).collect()
+}
+
+/// Whether a sentence ends with `word`. The caller knows that "etc. and so on" goes on.
+fn ends(word: &str) -> bool {
+    let word = word
+        .trim_end()
+        .trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
+    if !word.ends_with(['.', '?', '!']) {
+        return false;
+    }
+    let word = word.trim_start_matches(['(', '[', '"', '\'', '\u{201c}', '\u{2018}']);
+    let initial = word.len() == 2 && word.starts_with(|c: char| c.is_ascii_uppercase());
+    let short = ABBREVIATIONS.iter().any(|a| word.eq_ignore_ascii_case(a));
+    !(initial || short)
+}
+
+/// Where a long sentence has its last pause that keeps the start within `FIRST`.
+fn pause(sentence: &str) -> Option<usize> {
+    if sentence.chars().count() <= FIRST {
+        return None;
+    }
+    let head = sentence
+        .char_indices()
+        .nth(FIRST)
+        .map_or(sentence.len(), |(i, _)| i);
+    let head = &sentence[..head];
+    let at = [", ", "; ", ": "]
+        .iter()
+        .filter_map(|p| head.rfind(p))
+        .max()?
+        + 2;
+    (at > SHORT).then_some(at)
 }
 
 /// Whether the English voice can read `text`: false only for what is clearly another language.
@@ -213,7 +265,7 @@ pub fn english(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CODE, DIAGRAM, FIRST, PART, english, paragraphs, parts};
+    use super::{CODE, DIAGRAM, FIRST, english, paragraphs, sentences};
 
     fn read(md: &str) -> Vec<(&str, String)> {
         let all = paragraphs(md, |info| info == "mermaid");
@@ -235,7 +287,7 @@ mod tests {
                 "It was stale, see the file.\nTwo lines.",
                 CODE,
                 DIAGRAM,
-                "one\ntwo\n\nThere is a code block here.\nafter it",
+                "one\ntwo\nThere is a code block here.\nafter it",
                 "End.",
             ]
         );
@@ -249,20 +301,46 @@ mod tests {
     }
 
     #[test]
-    fn long_paragraphs_are_spoken_in_parts() {
-        let sentence = "This one has a few words in it. ";
-        let long = parts(&sentence.repeat(40), FIRST);
-        assert!(long[0].len() <= FIRST && long[1].len() > FIRST);
-        assert!(long.len() > 3);
-        assert!(long.iter().all(|p| p.len() <= PART && p.ends_with("it.")));
-        assert_eq!(long.join(" "), sentence.repeat(40).trim());
-        let one = parts(&"word ".repeat(1000), FIRST);
+    fn a_paragraph_is_spoken_sentence_by_sentence() {
+        let one = "The reconnect bug came from a timer that was never cancelled.";
+        let two = "Does the fix keep a single timer per connection now?";
+        let three = "It does, and every test of it passes on both of them!";
+        let text = format!("{one} {two}\n{three}");
+        assert_eq!(sentences(&text, false), [one, two, three]);
+        // Abbreviations, initials, numbers, versions and list numbers do not end one.
+        for whole in [
+            "It reads many of them, e.g. Rust and TOML files, i.e. what we have.",
+            "Ask Dr. Smith or J. Doe about version 2.5 of main.rs, etc. and so on.",
+            "1. Open the settings and pick another voice from the list there.",
+        ] {
+            assert_eq!(sentences(whole, false), [whole]);
+        }
+        // A short sentence goes with the next one.
+        let next = "Nothing else was changed in this one.";
+        assert_eq!(
+            sentences(&format!("Done. {next}"), false),
+            [format!("Done. {next}")]
+        );
+        // At the start of a reply a long sentence is cut at a pause, and only there.
+        let long = "Every client starts with a budget of three retries, and the server counts \
+                    them down one by one while the connection stays open, until none is left.";
+        let cut = sentences(long, true);
+        assert_eq!(cut.len(), 2);
         assert!(
-            one.iter()
+            cut[0].len() <= FIRST && cut[0].ends_with("retries,"),
+            "{cut:?}"
+        );
+        assert_eq!(sentences(long, false), [long]);
+        // Too long for one `Speak`.
+        let words = sentences(&"word ".repeat(1000), false);
+        assert!(
+            words
+                .iter()
                 .all(|p| p.chars().count() <= bunshn_protocol::MAX_SPEAK_CHARS)
         );
-        assert_eq!(one.join(" "), "word ".repeat(1000).trim());
-        assert_eq!(parts(&"ü".repeat(5000), FIRST)[0].chars().count(), 2000);
+        assert_eq!(words.join(" "), "word ".repeat(1000).trim());
+        assert_eq!(sentences(&"ü".repeat(5000), true)[0].chars().count(), 2000);
+        assert!(sentences("---\n🎉", true).is_empty());
     }
 
     #[test]

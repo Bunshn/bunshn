@@ -360,3 +360,22 @@ press, loading the model included. While the next part is made the server uses a
 in between, and paused, nothing (app and server 0.00 s in 5 s; 0.00 and 0.00 s in 5 s when idle).
 Playing: app 0.03 s of CPU in 5 s. Working set: server 15 MB before, 363 MB after the first parts;
 app 102 → 107 MB. An unoptimised build takes 8.6 s to the first sound.
+
+### 2026-12-28: read aloud sentence by sentence
+
+Release `bunshn-speak`, `bf_emma`, one process for each row, Ryzen 7 9800X3D that was also
+running builds: the best of several runs, so compare rows loosely. "First sound" is loading the
+model and dictionaries plus the first request, in a process that had spoken one word.
+
+| Request | First sound, model not loaded / loaded | Speech per second of work | Peak working set |
+|---|---|---|---|
+| before: 2 short sentences (82 characters) | 1.9 s / 1.0 s | 5.3 s | 542 MB |
+| before: 2,000 characters in one | 22 s / 21 s | 5.3 s | 1,003 MB |
+| now: first sentence of those (96 characters) | about 2.1 s / 1.3 s | about 4 s | 542 MB |
+| now: a first sentence of 19 characters | 1.4 s / 0.5 s | about 3.8 s | 542 MB |
+| now: 2,000 characters in one | (clients no longer send it) 33 s for all | 3.7 s | 542 MB |
+
+542 MB is reached while the model loads; speaking stays below it now, whatever the length.
+Splitting costs speed: each sentence is padded and paced by itself, so the same 2,000 characters
+are 119 s of speech (112 s before) after the silence between sentences is trimmed (131 s
+untrimmed), and one long request takes about a third longer in all.
