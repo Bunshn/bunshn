@@ -26,7 +26,7 @@ use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{approval_json, changes_input, input_json, resolve_program, truncate},
     checkpoint::fail_turn,
-    provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
+    provider::{Before, Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -2137,7 +2137,7 @@ impl ProviderAdapter for CodexAdapter {
         left
     }
 
-    async fn end_unused(&self, before: i64) {
+    async fn end_unused(&self, before: Before<'_>) {
         let mut slot = self.0.proc.lock().await;
         let Some(p) = slot.clone() else { return };
         let open: Vec<ThreadId> = lock(&self.0.runs)
@@ -2146,19 +2146,38 @@ impl ProviderAdapter for CodexAdapter {
             .map(|(id, _)| id.clone())
             .collect();
         for id in open {
-            if lock(&self.0.store).quiet(&id, before, 0).is_some() {
+            if lock(&self.0.store)
+                .quiet(&id, before(Some(&id)), 0)
+                .is_some()
+            {
                 self.forget(Some(&p), &id);
             }
         }
         // The process itself goes with its last thread. Its shells do not count: Codex tells when
         // a command ends, and keeps a PowerShell for itself.
         if lock(&p.loaded).is_empty()
-            && p.used.load(Ordering::Relaxed) <= before
+            && p.used.load(Ordering::Relaxed) <= before(None)
             && !p.rpc.tree().left_running(0, false)
         {
             p.rpc.kill();
             *slot = None;
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let open: Vec<ThreadId> = lock(&self.0.runs)
+            .iter()
+            .filter(|(_, r)| r.codex_thread.is_some() && r.left.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let store = lock(&self.0.store);
+        let now = now_ms();
+        let idle = open.into_iter().filter_map(|id| {
+            store.quiet(&id, now, 0)?;
+            let updated = store.ctx(&id).map(|c| c.thread.updated_at);
+            Some((id, updated.unwrap_or_default()))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {

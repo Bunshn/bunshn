@@ -770,6 +770,11 @@ fn main() {
                 r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"scheduledFor":0}}"#,
             )),
             t if t.contains("[command then]") => fake.command_then(),
+            // A background command ends after the reply, and Claude is yet to react.
+            t if t.contains("[told]") => {
+                fake.emit(&fixture("text_turn"));
+                fake.emit(&[r#"{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command completed"}"#.to_owned()]);
+            }
             t if t.contains("[commands]") => fake.commands(),
             t if t.contains("[command]") => fake.emit(&text_turn_with(
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
