@@ -244,7 +244,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 | Terminal (M6) | `bunshn-server/src/terminal.rs`, `bunshn-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
 | Harness detection | `bunshn-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
 | Desktop UX | `chrome.rs`, `shell.rs`, `sidebar.rs`, `composer.rs`, `diff.rs`, `prefs.rs`, `timeline.rs` | Frameless window, settings pages (all built), split diff, sidebar naming, plan card kept in place in history (`Timeline.plan_after_message_id`), no idle redraws. |
-| Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` and `gpui-pre-linux` in `vendor/`). |
+| Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows`, `gpui-pre-linux` and `gpui-pre-macos` in `vendor/`). |
 | Since 0.3.0 | `bunshn-server/src/{automation,store,workspace,claude,codex}.rs`, `bunshn-protocol/tests/golden.rs`, `bunshn-desktop/src/{timeline,delete,notify,modelpick,cards}.rs` | Protocol v3, prompt queue, agent questions, reasoning stream, delete thread / remove project, child worktrees, PR state polling, tray notifications, paged and virtualised chat timeline. |
 
 ### Where the risk is (look here hardest)
@@ -266,7 +266,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture, zoom and notifications are Windows-only.
+- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture and notifications are Windows-only.
 - OpenCode over HTTP shows no plan card (it has no todo event). Question cards are not yet checked against real Claude.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 

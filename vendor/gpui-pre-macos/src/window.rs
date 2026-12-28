@@ -1,8 +1,10 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource,
+    events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
+    zoom::{self, lights_top, to_gpui, to_points},
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -39,14 +41,14 @@ use objc2::{
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
+    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -367,9 +369,10 @@ extern "C" fn window_state_unarchiver_restoration_options(
 
 pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -> Point<Pixels> {
     point(
-        px(position.x as f32),
+        // Bunshn patch: zoom.
+        px(to_gpui(position.x)),
         // macOS screen coordinates are relative to bottom left
-        window_height - px(position.y as f32),
+        window_height - px(to_gpui(position.y)),
     )
 }
 
@@ -749,8 +752,12 @@ impl MacWindowState {
                 let button_padding = Pixels::from(
                     minimize_frame.origin.x - close_frame.origin.x - close_frame.size.width,
                 );
-                let container_height =
-                    button_height + traffic_light_position.y + traffic_light_position.y;
+                // Bunshn patch: zoom.
+                let top = Pixels::from(lights_top(
+                    traffic_light_position.y.to_f64(),
+                    button_height.to_f64(),
+                ));
+                let container_height = button_height + top + top;
 
                 let mut titlebar_frame = titlebar_container.frame();
                 titlebar_frame.size.height = container_height.to_f64();
@@ -762,16 +769,14 @@ impl MacWindowState {
                 titlebar_container.setFrame(titlebar_frame);
                 buttons.close.setFrameOrigin(NSPoint::new(
                     traffic_light_position.x.to_f64(),
-                    traffic_light_position.y.to_f64(),
+                    top.to_f64(),
                 ));
-                buttons.minimize.setFrameOrigin(NSPoint::new(
-                    minimize_x.to_f64(),
-                    traffic_light_position.y.to_f64(),
-                ));
-                buttons.zoom.setFrameOrigin(NSPoint::new(
-                    zoom_x.to_f64(),
-                    traffic_light_position.y.to_f64(),
-                ));
+                buttons
+                    .minimize
+                    .setFrameOrigin(NSPoint::new(minimize_x.to_f64(), top.to_f64()));
+                buttons
+                    .zoom
+                    .setFrameOrigin(NSPoint::new(zoom_x.to_f64(), top.to_f64()));
 
                 titlebar_container.updateTrackingAreas();
                 buttons.close.updateTrackingAreas();
@@ -921,7 +926,8 @@ impl MacWindowState {
             size(width.into(), height.into())
         }
 
-        let bounds = self.bounds();
+        // Bunshn patch: both in points.
+        let bounds = self.native_bounds();
         let screen_frame = self
             .native_window()
             .screen()
@@ -947,7 +953,7 @@ impl MacWindowState {
         } else {
             let screen = self.native_window().screen()?;
             let screen_frame = screen.frame();
-            let bounds = self.bounds();
+            let bounds = self.native_bounds();
 
             self.simple_fullscreen_state = Some(SimpleFullscreenState {
                 frame: self.native_window().frame(),
@@ -960,6 +966,11 @@ impl MacWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
+        zoomed(self.native_bounds())
+    }
+
+    /// Bunshn patch: in points, as the ones that are kept (the zoom can change meanwhile).
+    fn native_bounds(&self) -> Bounds<Pixels> {
         let mut window_frame = self.native_window().frame();
         let Some(screen) = self.native_window().screen() else {
             return Bounds::new(point(px(0.), px(0.)), gpui::DEFAULT_WINDOW_SIZE);
@@ -983,6 +994,11 @@ impl MacWindowState {
     }
 
     fn content_size(&self) -> Size<Pixels> {
+        self.native_content_size().map(|v| px(to_gpui(v.to_f64())))
+    }
+
+    /// Bunshn patch: in points.
+    fn native_content_size(&self) -> Size<Pixels> {
         let NSSize { width, height } = self
             .native_window()
             .contentView()
@@ -991,14 +1007,15 @@ impl MacWindowState {
     }
 
     fn scale_factor(&self) -> f32 {
-        get_scale_factor(self.native_window)
+        // Bunshn patch: zoom.
+        get_scale_factor(self.native_window) * zoom::zoom()
     }
 
     fn window_bounds(&self) -> WindowBounds {
         if self.is_fullscreen() {
-            WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
+            WindowBounds::Fullscreen(zoomed(self.fullscreen_restore_bounds))
         } else if let Some(state) = &self.simple_fullscreen_state {
-            WindowBounds::Windowed(state.bounds)
+            WindowBounds::Windowed(zoomed(state.bounds))
         } else {
             WindowBounds::Windowed(self.bounds())
         }
@@ -1536,8 +1553,8 @@ impl PlatformWindow for MacWindow {
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, setContentSize: NSSize {
-                        width: size.width.as_f32() as f64,
-                        height: size.height.as_f32() as f64,
+                        width: to_points(size.width.as_f32()),
+                        height: to_points(size.height.as_f32()),
                     }];
                 })
             })
@@ -3302,7 +3319,7 @@ extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
 extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.fullscreen_restore_bounds = lock.bounds();
+    lock.fullscreen_restore_bounds = lock.native_bounds();
     lock.is_exiting_fullscreen = false;
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
@@ -3371,11 +3388,49 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
+/// Bunshn patch: from points.
+fn zoomed(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    bounds.map(|v| px(to_gpui(v.to_f64())))
+}
+
+/// Bunshn patch: sets the zoom, on the main thread. Every open window, on the screen or not, takes
+/// it right after, as GPUI may be in an update now; it keeps its size and place on the screen.
+pub fn set_zoom(zoom: f32) {
+    zoom::store(zoom);
+    let Some(main_thread) = crate::main_thread_marker() else {
+        return;
+    };
+    for window in NSApplication::sharedApplication(main_thread).windows() {
+        let window: *mut AnyObject = Retained::as_ptr(&window).cast_mut().cast();
+        // SAFETY: AppKit's list holds the window, and one of GPUI's has the state's ivar.
+        let state = unsafe {
+            if !is_gpui_window(window) {
+                continue;
+            }
+            window_state_if_set(&*window)
+        };
+        let Some(state) = state else { continue };
+        let (executor, closed) = {
+            let lock = state.lock();
+            (lock.foreground_executor.clone(), lock.closed.clone())
+        };
+        executor
+            .spawn(async move {
+                if_window_not_closed(closed, || {
+                    state.lock().move_traffic_light();
+                    update_window_scale_factor(&state);
+                })
+            })
+            .detach();
+    }
+}
+
 // Update the window scale factor and drawable size, and call the resize callback if any.
 fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
-    let scale_factor = lock.scale_factor();
-    let size = lock.content_size();
+    // Bunshn patch: the layer is the screen's, whatever the zoom.
+    let scale_factor = get_scale_factor(lock.native_window);
+    let size = lock.native_content_size();
     let drawable_size = size.to_device_pixels(scale_factor);
     let layer = lock.renderer.layer_ptr().cast::<AnyObject>();
     if !layer.is_null() {
@@ -3588,7 +3643,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }
 
-    let scale_factor = lock.scale_factor();
+    let scale_factor = get_scale_factor(lock.native_window);
     let drawable_size = new_size.to_device_pixels(scale_factor);
     lock.renderer.update_drawable_size(drawable_size);
 
@@ -3742,14 +3797,15 @@ extern "C" fn first_rect_for_character_range(
         |bounds| {
             NSRect::new(
                 NSPoint::new(
-                    frame.origin.x + bounds.origin.x.as_f32() as f64,
+                    // Bunshn patch: zoom.
+                    frame.origin.x + to_points(bounds.origin.x.as_f32()),
                     frame.origin.y + frame.size.height
-                        - bounds.origin.y.as_f32() as f64
-                        - bounds.size.height.as_f32() as f64,
+                        - to_points(bounds.origin.y.as_f32())
+                        - to_points(bounds.size.height.as_f32()),
                 ),
                 NSSize::new(
-                    bounds.size.width.as_f32() as f64,
-                    bounds.size.height.as_f32() as f64,
+                    to_points(bounds.size.width.as_f32()),
+                    to_points(bounds.size.height.as_f32()),
                 ),
             )
         },
@@ -3928,7 +3984,7 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
     let window_x = position.x - frame.origin.x;
     let window_y = frame.size.height - (position.y - frame.origin.y);
 
-    point(px(window_x as f32), px(window_y as f32))
+    point(px(to_gpui(window_x)), px(to_gpui(window_y)))
 }
 
 fn is_drag_from_this_window(this: &AnyObject, dragging_info: *mut AnyObject) -> bool {
