@@ -55,6 +55,7 @@ use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
@@ -96,6 +97,8 @@ pub trait Listener: Send + Sync {
     /// By how many minutes the phone's clock is ahead of UTC at `at`, Unix milliseconds. Asked
     /// while the core is locked.
     fn offset(&self, at: i64) -> i32;
+    /// Whether the phone is on a network where data costs nothing.
+    fn unmetered(&self) -> bool;
 }
 
 /// A computer the phone is paired with.
@@ -308,6 +311,8 @@ type Reply = Result<Response, ProtoError>;
 enum Pending {
     /// With the last event that was heard when it was asked for.
     Timeline(ThreadId, u64),
+    /// The same for the last reply of a settled sub-thread (`Load::Reply`).
+    LastReply(ThreadId, u64),
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
@@ -390,6 +395,8 @@ struct Inner {
     /// The chats whose text this connection was told to send, and the terminals whose output; `None`
     /// before it was.
     followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
+    /// The chats whose working line shows what works below.
+    work_open: bunshn_client::workers::Opened,
     /// The open chat is on the screen.
     looking: bool,
     /// Counts the places that agents have shown.
@@ -454,6 +461,7 @@ impl Inner {
 
     fn open(&mut self, to: MessageTo) {
         self.state.show(to);
+        self.work_open.leave();
         self.error.clear();
         self.load(false);
         self.read();
@@ -476,7 +484,8 @@ impl Inner {
 
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
     /// a time without connection, `again` those that missed something. What this phone keeps of
-    /// them is there at once.
+    /// them is there at once. Of a settled sub-thread that is its last reply, until it is opened
+    /// or works again. Those deeper down show only while they work or ask.
     fn load(&mut self, again: bool) {
         self.learn_model();
         self.see_places();
@@ -485,11 +494,19 @@ impl Inner {
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
+        let top = self.state.thread(&open);
+        let deeper = top.map(|t| busy_deeper(t, &self.state.threads));
+        let kids = kids.chain(deeper.into_iter().flatten());
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        let more = self.unload(&open);
         ids.insert(0, open);
         ids.retain(|id| match self.state.logs.get(id) {
+            _ if more && self.state.is_open(id) => true,
             // Streaming text is not sent again.
-            Some(log) => again && !(log.current && self.state.idle(id)),
+            Some(log) => {
+                let more = log.brief && self.state.load(id) == Load::Page;
+                again && !(log.current && self.state.idle(id)) || more && !self.asks_chat(id)
+            }
             None => true,
         });
         // From now on they hear what happens.
@@ -504,7 +521,6 @@ impl Inner {
         if !self.online() || self.kept.catching {
             return;
         }
-        // A card shows its whole latest turn, so a sub-thread's page is as long.
         for thread_id in ids {
             self.ask_chat(thread_id);
         }
@@ -1352,6 +1368,26 @@ fn on_net(
                             log.load(timeline, more, users_before, at);
                         });
                     }
+                    (
+                        Pending::LastReply(thread, heard),
+                        Ok(Response::TimelinePage {
+                            timeline,
+                            more,
+                            users_before,
+                        }),
+                    ) => {
+                        // Its page may be here by now.
+                        let waits = me.state.logs.get(&thread).is_some_and(|log| log.brief);
+                        if waits && !Load::Reply.is_enough(&timeline) {
+                            me.ask_page(thread, Load::Page);
+                        } else if waits {
+                            let page = kept::Page::new(&timeline, more, users_before).brief();
+                            me.keep(thread.clone(), heard, page);
+                            me.state.on_log(&thread, |log, at| {
+                                log.load_reply(timeline, more, users_before, at);
+                            });
+                        }
+                    }
                     (what @ (Pending::Keep(..) | Pending::KeepTurns(..)), reply) => {
                         me.kept_reply(what, reply);
                     }
@@ -1767,6 +1803,7 @@ impl Core {
     pub fn reading(&self, on: bool) {
         let mut me = lock(&self.inner);
         me.looking = on;
+        me.work_open.leave();
         me.read();
     }
 
@@ -2027,6 +2064,7 @@ impl Core {
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
         me.state.back();
+        me.work_open.leave();
         me.error.clear();
         me.load(false);
         draw_new_diagrams(&mut me, &self.inner, &self.listener);
@@ -2729,6 +2767,8 @@ mod tests {
         Mutex<Vec<Alert>>,
         // How often what shows outside the app has changed.
         Mutex<u32>,
+        // It is on Wi-Fi.
+        Mutex<bool>,
     );
 
     impl Listener for Told {
@@ -2749,6 +2789,9 @@ mod tests {
         }
         fn offset(&self, _: i64) -> i32 {
             120
+        }
+        fn unmetered(&self) -> bool {
+            *self.6.lock().unwrap()
         }
     }
 
@@ -7408,6 +7451,58 @@ mod tests {
     }
 
     #[test]
+    fn a_working_line_stays_open_for_its_chat() {
+        let phone = busy();
+        let room = || phone.core.working_line().map(|l| l.room);
+        phone.core.fold_work();
+        phone.core.leave();
+        phone.core.open("kid".into());
+        assert_eq!(room(), Some(None), "nothing works below it");
+        phone.core.leave();
+        phone.core.open("a".into());
+        assert!(matches!(room(), Some(Some(1..))));
+    }
+
+    #[test]
+    fn the_room_of_workers_that_are_over_goes_with_the_last() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let names = ["k1", "k2", "k3", "k4", "k5", "k6"];
+        let stand =
+            |names: &[&str], status| names.iter().for_each(|k| phone.hear(kid(k, "a", status)));
+        let room = || phone.core.working_line().and_then(|l| l.room);
+        use ThreadStatus::{Idle, Working};
+        phone.core.fold_work();
+        // The chat works on without them, or is idle itself: then it has no working line at all.
+        for own in [Working, Idle] {
+            phone.status(own);
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            stand(&names[1..], Idle);
+            assert_eq!(room(), Some(6), "nothing moves while one works");
+            stand(&names, Idle);
+            assert_eq!(room(), None);
+            stand(&names[..1], Working);
+            assert_eq!(room(), Some(1), "{own:?}");
+        }
+        // They end while the user is in another chat, or the phone in a pocket.
+        for away in [true, false] {
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            match away {
+                true => phone.core.leave(),
+                false => phone.core.reading(false),
+            }
+            stand(&names[1..], Idle);
+            match away {
+                true => phone.core.open("a".into()),
+                false => phone.core.reading(true),
+            }
+            assert_eq!(room(), Some(1), "{away}");
+        }
+    }
+
+    #[test]
     fn what_works_below_shares_a_frame_and_a_list() {
         let phone = busy();
         let rows = |all: Vec<Worker>| -> Vec<String> {
@@ -7435,6 +7530,27 @@ mod tests {
         assert_eq!((&*headline, going), ("3 at work", 3));
         assert_eq!(all, [kid, command, helper]);
         assert!(phone.core.step("h".into()).is_some());
+        // The working line has the same, once it is opened; another chat's stays closed.
+        let line = || phone.core.working_line().unwrap();
+        let shown = || {
+            (
+                line().folds,
+                line().room,
+                rows(line().rows.into_iter().map(|r| r.worker).collect()),
+            )
+        };
+        assert_eq!(shown(), (true, None, vec![]));
+        phone.core.fold_work();
+        assert_eq!(
+            shown(),
+            (
+                true,
+                Some(3),
+                vec![kid.to_owned(), command.to_owned(), helper.to_owned()]
+            )
+        );
+        phone.core.fold_work();
+        assert_eq!(shown(), (true, None, vec![]));
         // What it lost touch with, it does not call running.
         phone.hear(gone());
         assert!(

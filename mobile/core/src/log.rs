@@ -316,6 +316,10 @@ pub struct Log {
     pub current: bool,
     /// From what this phone keeps (`kept`): text only.
     pub kept: bool,
+    /// Its last reply is enough or asked for (`Load::Reply`): to be opened it needs its page.
+    pub brief: bool,
+    /// `rows` are the last reply only.
+    pub short: bool,
     /// Those of `asks` that come from there: they do not say all that a yes would allow.
     old_asks: HashSet<ApprovalId>,
     /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.
@@ -357,6 +361,28 @@ impl Log {
             folds,
             turns: std::mem::take(&mut self.turns),
             current: true,
+            ..Default::default()
+        };
+    }
+
+    /// The last reply, for its card. It does not take the place of more.
+    pub fn load_reply(&mut self, t: Timeline, more: bool, users_before: u32, at: &Place) {
+        if self.rows.is_empty() || self.short {
+            self.load(t, more, users_before, at);
+            self.short = true;
+        } else if let Some(m) = t.messages.last() {
+            self.reply.clone_from(&m.text);
+            self.current = true;
+        }
+        self.brief = true;
+    }
+
+    /// Its rows are to be read again; what the computer does not say stays.
+    pub fn unload(&mut self) {
+        *self = Log {
+            failed: self.failed.take(),
+            errors: std::mem::take(&mut self.errors),
+            turns: std::mem::take(&mut self.turns),
             ..Default::default()
         };
     }

@@ -273,7 +273,7 @@ impl Model {
 
 /// Concurrency over time: per bucket, agents working by harness and threads waiting on you.
 pub(crate) struct Load {
-    pub working: Vec<[u16; 4]>,
+    pub working: Vec<[u16; PROVIDERS.len()]>,
     pub waiting: Vec<u16>,
 }
 
@@ -286,7 +286,7 @@ pub(crate) fn load(
     n: usize,
 ) -> Load {
     let mut out = Load {
-        working: vec![[0; 4]; n],
+        working: vec![[0; PROVIDERS.len()]; n],
         waiting: vec![0; n],
     };
     let step = (t1 - t0).max(1) as f64 / n as f64;
@@ -316,7 +316,7 @@ pub(crate) fn load(
     // Nothing is known about the future.
     if now < t1 {
         for b in bucket(now) + 1..n {
-            out.working[b] = [0; 4];
+            out.working[b] = [0; PROVIDERS.len()];
             out.waiting[b] = 0;
         }
     }
@@ -2418,7 +2418,7 @@ mod tests {
     use super::*;
     use bunshn_protocol::{TurnId, TurnInfo, Wait};
 
-    fn turn(start: i64, end: Option<i64>) -> TurnInfo {
+    pub(super) fn turn(start: i64, end: Option<i64>) -> TurnInfo {
         TurnInfo {
             turn_id: TurnId("t".into()),
             thread_id: ThreadId("a".into()),
@@ -2451,17 +2451,17 @@ mod tests {
         };
         let acts = [(Provider::ClaudeCode, &a), (Provider::Codex, &b)];
         let l = load(&acts, 0, 100, 80, 10);
-        assert_eq!(l.working[1], [1, 1, 0, 0]);
-        assert_eq!(l.working[4], [1, 0, 0, 0]);
+        assert_eq!(l.working[1], [1, 1, 0, 0, 0]);
+        assert_eq!(l.working[4], [1, 0, 0, 0, 0]);
         assert_eq!(l.waiting[2], 1);
         assert_eq!(l.waiting[5], 0);
         // A running turn runs to now and no further.
-        assert_eq!(l.working[8], [1, 0, 0, 0]);
-        assert_eq!(l.working[9], [0, 0, 0, 0]);
+        assert_eq!(l.working[8], [1, 0, 0, 0, 0]);
+        assert_eq!(l.working[9], [0, 0, 0, 0, 0]);
         // Zoomed in, turns outside the window do not pile up at its edges.
         let z = load(&acts, 0, 25, 80, 5);
-        assert_eq!(z.working[4], [1, 1, 0, 0]);
-        assert_eq!(z.working[0], [1, 0, 0, 0]);
+        assert_eq!(z.working[4], [1, 1, 0, 0, 0]);
+        assert_eq!(z.working[0], [1, 0, 0, 0, 0]);
         // The server's clock can be ahead of this one.
         let ahead = ThreadActivity {
             thread_id: ThreadId("a".into()),
@@ -2472,7 +2472,7 @@ mod tests {
             }],
         };
         let l = load(&[(Provider::ClaudeCode, &ahead)], 0, 100, 60, 10);
-        assert!(l.working.iter().all(|b| *b == [0; 4]));
+        assert!(l.working.iter().all(|b| *b == [0; PROVIDERS.len()]));
     }
 
     #[core::prelude::v1::test]
@@ -2498,5 +2498,44 @@ mod tests {
         assert_eq!(clamp_window(-5 * MIN, 10 * MIN, fit), (0, 10 * MIN));
         // A window kept from a longer period than the one shown now.
         assert_eq!(clamp_window(10 * MIN, 180 * MIN, fit), fit);
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use super::{MIN, now_ms};
+    use bunshn_protocol::{Provider, ThreadActivity, ThreadId};
+
+    fn draws(cx: &mut gpui_kit::TestAppContext, provider: Provider) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update(cx, |app, cx| {
+            app.projects = vec![crate::drawn::project("p", "t1")];
+            let mut t = crate::drawn::working(1);
+            t.provider = provider;
+            app.threads = vec![t];
+            let now = now_ms();
+            let act = ThreadActivity {
+                thread_id: ThreadId("t1".into()),
+                turns: vec![super::tests::turn(now - 10 * MIN, None)],
+                waits: vec![],
+            };
+            app.overview
+                .data
+                .insert(app.envs[0].cfg.id.clone(), vec![act]);
+            app.overview.version += 1;
+            app.view = crate::View::Overview;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn overview_draws_with_claude(cx: &mut gpui_kit::TestAppContext) {
+        draws(cx, Provider::ClaudeCode);
+    }
+
+    #[gpui_kit::test]
+    fn overview_draws_with_antigravity(cx: &mut gpui_kit::TestAppContext) {
+        draws(cx, Provider::Antigravity);
     }
 }

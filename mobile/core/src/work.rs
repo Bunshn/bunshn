@@ -114,6 +114,11 @@ pub struct WorkingLine {
     /// "3m 10s", "in 1h 20m".
     pub time: String,
     pub below: Vec<WorkCount>,
+    /// `Core::fold_work` shows what works below, a line each, or hides it.
+    pub folds: bool,
+    /// For how many of `rows` there is room; `None` if they are hidden.
+    pub room: Option<u32>,
+    pub rows: Vec<WorkRow>,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -319,7 +324,7 @@ impl State {
     }
 
     /// The working line of the open chat. `starting`: its first message is on its way.
-    fn line_now(&self, on: bool, starting: bool, at: shared::At) -> Option<WorkingLine> {
+    fn line_now(&self, on: bool, starting: bool, at: shared::At) -> Option<(WorkingLine, Work)> {
         let none = ThreadId(String::new());
         let top = self.open_thread();
         let status = match top {
@@ -362,7 +367,7 @@ impl State {
             since: Some(log.since).filter(|at| *at > 0),
         };
         let l = shared::line(id, now, &work, at)?;
-        Some(WorkingLine {
+        let line = WorkingLine {
             mark: match l.mark {
                 Mark::Works => LineMark::Works,
                 Mark::NeedsYou => LineMark::NeedsYou,
@@ -380,7 +385,11 @@ impl State {
                     text: kind.count(n),
                 })
                 .collect(),
-        })
+            folds: work.lines().next().is_some(),
+            room: None,
+            rows: Vec::new(),
+        };
+        Some((line, work))
     }
 
     /// A thread has this goal, or none any more. Only what its line says is kept.
@@ -428,6 +437,13 @@ impl Inner {
     }
 }
 
+fn row(depth: usize, w: shared::Worker) -> WorkRow {
+    WorkRow {
+        depth: depth as u32,
+        worker: w.into(),
+    }
+}
+
 /// "3m 05s" since then.
 #[uniffi::export]
 pub fn time_since(at: i64) -> String {
@@ -439,10 +455,28 @@ impl Core {
     /// What the open chat does now, `None` when nothing works. Its time goes on by itself.
     pub fn working_line(&self) -> Option<WorkingLine> {
         let at = |at| crate::automations::at(at, now_ms(), &|at| self.listener.offset(at));
-        let me = lock(&self.inner);
-        let mut line = me.state.line_now(me.online(), me.starts(), &at)?;
+        let mut me = lock(&self.inner);
+        let now = me.state.line_now(me.online(), me.starts(), &at);
+        let open = me.state.open_thread().map(|t| t.id.clone());
+        let lines = now.as_ref().map_or(0, |(_, work)| work.lines().count());
+        // Also of none: what is over leaves no room for the next.
+        let room = open.and_then(|id| me.work_open.room(&id, lines));
+        let (mut line, work) = now?;
         line.allowed = me.allowed_now();
+        if let Some(room) = room.filter(|_| line.folds) {
+            line.room = Some(room as u32);
+            line.rows = (work.lines()).map(|(d, w)| row(d, w.clone())).collect();
+        }
         Some(line)
+    }
+
+    /// Show what works below the open chat in its working line, or hide it. It stays so for this
+    /// chat until the app ends.
+    pub fn fold_work(&self) {
+        let mut me = lock(&self.inner);
+        if let Some(id) = me.state.open_thread().map(|t| t.id.clone()) {
+            me.work_open.toggle(&id);
+        }
     }
 
     /// All that works below the open chat, and what did.
@@ -455,10 +489,7 @@ impl Core {
             going: work.going as u32,
             more: (work.rows.len() - shown) as u32,
             rows: (work.rows.into_iter().take(shown))
-                .map(|(depth, w)| WorkRow {
-                    depth: depth as u32,
-                    worker: w.into(),
-                })
+                .map(|(depth, w)| row(depth, w))
                 .collect(),
         }
     }
