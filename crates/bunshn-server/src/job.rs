@@ -5,21 +5,28 @@
 //! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
 //! command that a harness gives a group of its own is not in it.
 //!
-//! What runs in a tree runs at [`PRIORITY`], so agents do not starve the rest of the machine.
+//! What runs in a tree runs at the priority set (`set_priority`), so agents do not starve the rest of the machine.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use bunshn_protocol::AgentPriority;
 
 use crate::store::now_ms;
 
-/// The CPU priority of a tree's processes.
-#[allow(dead_code)] // Only one is in use until this is a setting.
-#[derive(Clone, Copy)]
-pub enum Priority {
-    Normal,
-    BelowNormal,
-    Idle,
+/// The CPU priority of the processes of trees made from now on (`set_priority`).
+static PRIORITY: AtomicU8 = AtomicU8::new(AgentPriority::BelowNormal as u8);
+
+pub fn set_priority(priority: AgentPriority) {
+    PRIORITY.store(priority as u8, Ordering::Relaxed);
 }
 
-/// The one place the priority is read from.
-const PRIORITY: Priority = Priority::BelowNormal;
+fn priority() -> AgentPriority {
+    match PRIORITY.load(Ordering::Relaxed) {
+        0 => AgentPriority::Normal,
+        2 => AgentPriority::Low,
+        _ => AgentPriority::BelowNormal,
+    }
+}
 
 /// The most memory a tree's processes may commit together, in bytes. Windows only.
 #[cfg(windows)]
@@ -50,10 +57,10 @@ pub fn prepare(cmd: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
         cmd.process_group(0);
-        let nice = match PRIORITY {
-            Priority::Normal => 0,
-            Priority::BelowNormal => 10,
-            Priority::Idle => 19,
+        let nice = match priority() {
+            AgentPriority::Normal => 0,
+            AgentPriority::BelowNormal => 10,
+            AgentPriority::Low => 19,
         };
         // SAFETY: `nice` may be called between fork and exec. A failure leaves the priority.
         unsafe {
@@ -141,10 +148,10 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
             if !keep {
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             }
-            let class = match PRIORITY {
-                Priority::Normal => None,
-                Priority::BelowNormal => Some(BELOW_NORMAL_PRIORITY_CLASS),
-                Priority::Idle => Some(IDLE_PRIORITY_CLASS),
+            let class = match priority() {
+                AgentPriority::Normal => None,
+                AgentPriority::BelowNormal => Some(BELOW_NORMAL_PRIORITY_CLASS),
+                AgentPriority::Low => Some(IDLE_PRIORITY_CLASS),
             };
             if let Some(class) = class {
                 info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
@@ -521,7 +528,7 @@ mod tests {
         assert!(soon(&|| super::started(below).is_none()).await);
     }
 
-    /// What an agent starts runs at `PRIORITY` too, so it does not starve the machine.
+    /// What an agent starts runs at the set priority too, so it does not starve the machine.
     #[tokio::test]
     async fn what_an_agent_starts_runs_below_normal() {
         use tokio::io::AsyncWriteExt as _;

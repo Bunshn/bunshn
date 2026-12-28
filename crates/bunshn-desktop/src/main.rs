@@ -404,6 +404,8 @@ struct BunshnApp {
     quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
     /// What the other computers' servers said about their updates.
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
+    /// The agent limits of each connected computer whose server has them.
+    agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
 }
 
 fn choice(
@@ -709,6 +711,7 @@ impl BunshnApp {
             #[cfg(any(target_os = "macos", test))]
             quit_asked: Default::default(),
             server_updates: Default::default(),
+            agent_limits: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -1569,6 +1572,8 @@ impl BunshnApp {
         }
         match ev {
             NetEvent::Version(v) => {
+                // A server that has them says so again.
+                self.agent_limits.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                 }
@@ -1670,6 +1675,10 @@ impl BunshnApp {
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
+                self.agent_limits.insert(env_id, limits);
+                cx.notify();
+            }
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
                     self.updates.asked = Some(std::time::Instant::now());

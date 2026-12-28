@@ -1449,6 +1449,12 @@ impl Core {
                 self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
                     .await
             }
+            req @ Request::SetAgentLimits { .. } => {
+                let mut store = lock(&self.store);
+                let res = store.handle(req);
+                job::set_priority(store.agent_limits().priority);
+                res
+            }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
             Request::MergeIntoParent { thread_id } => self
                 .merge_into_parent(thread_id, None)
@@ -1973,6 +1979,7 @@ impl Server {
         let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
         let store = Arc::new(Mutex::new(Store::open(&db)?));
         lock(&store).stop_grace = config.timeouts.stop_grace;
+        job::set_priority(lock(&store).agent_limits().priority);
         // Before anything is accepted, so no thread or upload appears meanwhile. A database made
         // just now knows no thread, also when the one before it was lost: nothing goes then.
         if had_db {
@@ -2393,6 +2400,9 @@ async fn serve_connection(
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
+    let limits = lock(&core.store).agent_limits();
+    let limits = ServerMsg::Ephemeral(EphemeralEvent::AgentLimits(limits));
+    write_frame(&mut send, &limits).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2591,7 +2601,8 @@ impl Follows {
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::PlanLimitsChanged(_)
-            | EphemeralEvent::VoiceProgress(_) => true,
+            | EphemeralEvent::VoiceProgress(_)
+            | EphemeralEvent::AgentLimits(_) => true,
         }
     }
 }

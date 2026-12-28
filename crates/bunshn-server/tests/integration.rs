@@ -98,10 +98,11 @@ async fn call(
 async fn recv_events(rx: &mut ClientRx, n: usize) -> Vec<(u64, Event)> {
     let mut out = Vec::new();
     while out.len() < n {
-        let ServerMsg::Event { seq, event } = rx.recv().await.unwrap() else {
-            panic!("not an event")
-        };
-        out.push((seq, event));
+        match rx.recv().await.unwrap() {
+            ServerMsg::Event { seq, event } => out.push((seq, event)),
+            ServerMsg::Ephemeral(_) => {}
+            other => panic!("not an event: {other:?}"),
+        }
     }
     out
 }

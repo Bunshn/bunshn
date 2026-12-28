@@ -2,7 +2,7 @@
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_client::turn::Detail;
-use bunshn_protocol::{Request, Response};
+use bunshn_protocol::{AgentLimits, AgentPriority, Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -141,6 +141,8 @@ pub struct PrefSelects {
     forges: Vec<bunshn_protocol::Forge>,
     /// Asked since the Git page was last opened.
     git_asked: bool,
+    /// Agent limits were asked for since the Advanced page was last opened.
+    limits_asked: bool,
     /// The same of the Providers page.
     pub(crate) suggests_asked: bool,
     /// The computer the Git page is about.
@@ -401,6 +403,7 @@ impl PrefSelects {
             git: None,
             forges: Vec::new(),
             git_asked: false,
+            limits_asked: false,
             suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
@@ -570,6 +573,7 @@ impl BunshnApp {
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.prefs.git_asked = false;
+        self.prefs.limits_asked = false;
         self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         self.prefs.memory.asked = false;
@@ -643,6 +647,7 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
+                    app.prefs.limits_asked = false;
                     app.prefs.memory.asked = false;
                     app.prefs.suggests_asked = false;
                     match p {
@@ -698,7 +703,7 @@ impl BunshnApp {
             Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
-            Page::Advanced => self.page_advanced(&pal, cx),
+            Page::Advanced => self.page_advanced(&pal, window, cx),
         };
         let reset = (self.page == Page::Keybindings)
             .then(|| self.render_reset_keys(cx))
@@ -1018,7 +1023,149 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn page_advanced(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// Ask `env` for its agent limits, or to change them.
+    fn agent_limits_ask(
+        &self,
+        env: &EnvId,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = env.clone();
+        let done = move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
+            use gpui_kit::component::notification::Notification;
+            match reply {
+                Some(Ok(Response::AgentLimits(limits))) => {
+                    app.agent_limits.insert(id, limits);
+                    cx.notify();
+                }
+                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                _ => {}
+            }
+        };
+        self.request_to(env, req, window, cx, done);
+    }
+
+    /// The limits on agents, for each connected computer whose server has them.
+    fn agent_cards(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let known: Vec<_> = self
+            .envs
+            .iter()
+            .filter(|e| e.connected())
+            .filter_map(|e| Some((e, *self.agent_limits.get(&e.cfg.id)?)))
+            .map(|(e, limits)| (e.cfg.id.clone(), e.cfg.name.clone(), limits))
+            .collect();
+        // Another desktop may have changed them.
+        if !std::mem::replace(&mut self.prefs.limits_asked, true) {
+            for (env, ..) in &known {
+                self.agent_limits_ask(env, Request::GetAgentLimits, window, cx);
+            }
+        }
+        let many = self.envs.len() > 1;
+        known
+            .into_iter()
+            .enumerate()
+            .map(|(i, (env, name, limits))| {
+                let title = match many {
+                    true => format!("Agents on {name}"),
+                    false => "Agents".to_owned(),
+                };
+                let rows = self.agent_rows(pal, i, &env, limits, cx);
+                div()
+                    .child(heading(&title, pal))
+                    .child(card(pal, rows))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn agent_rows(
+        &self,
+        pal: &Palette,
+        card: usize,
+        env: &EnvId,
+        limits: AgentLimits,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let change = |sub_thread_minutes, other_minutes, warm, priority| Request::SetAgentLimits {
+            sub_thread_minutes,
+            other_minutes,
+            warm,
+            priority,
+        };
+        let radios = |id: &'static str,
+                      labels: &[&'static str],
+                      selected: Option<usize>,
+                      request: Box<dyn Fn(usize) -> Request>| {
+            let env = env.clone();
+            labels
+                .iter()
+                .enumerate()
+                .fold(RadioGroup::horizontal((id, card)), |g, (i, l)| {
+                    g.child(Radio::new((id, card * 16 + i)).label(*l))
+                })
+                .selected_index(selected)
+                .on_click(cx.listener(move |app, ix: &usize, window, cx| {
+                    app.agent_limits_ask(&env, request(*ix), window, cx);
+                }))
+        };
+        let at = |all: &[u32], value| all.iter().position(|v| *v == value);
+        const SUB: [u32; 4] = [1, 5, 15, 30];
+        const OTHER: [u32; 4] = [5, 15, 30, 60];
+        const WARM: [u32; 5] = [0, 2, 4, 8, 16];
+        const PRIORITY: [AgentPriority; 3] = [
+            AgentPriority::Normal,
+            AgentPriority::BelowNormal,
+            AgentPriority::Low,
+        ];
+        let sub = radios(
+            "sub-idle",
+            &["1 min", "5 min", "15 min", "30 min"],
+            at(&SUB, limits.sub_thread_minutes),
+            Box::new(move |i| change(Some(SUB[i]), None, None, None)),
+        );
+        let other = radios(
+            "other-idle",
+            &["5 min", "15 min", "30 min", "60 min"],
+            at(&OTHER, limits.other_minutes),
+            Box::new(move |i| change(None, Some(OTHER[i]), None, None)),
+        );
+        let warm = radios(
+            "warm",
+            &["0", "2", "4", "8", "16"],
+            at(&WARM, limits.warm),
+            Box::new(move |i| change(None, None, Some(WARM[i]), None)),
+        );
+        let priority = radios(
+            "priority",
+            &["Normal", "Below normal", "Low"],
+            PRIORITY.iter().position(|p| *p == limits.priority),
+            Box::new(move |i| change(None, None, None, Some(PRIORITY[i]))),
+        );
+        vec![
+            row(pal, "End idle sub-thread agents after", None, sub),
+            row(pal, "End other idle agents after", None, other),
+            row(pal, "Idle agents kept warm", None, warm),
+            row(
+                pal,
+                "Agent CPU priority",
+                Some("Applies to agents started after the change"),
+                priority,
+            ),
+        ]
+    }
+
+    fn page_advanced(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = |t: String| {
             div()
                 .max_w(px(360.))
@@ -1115,7 +1262,9 @@ impl BunshnApp {
                     });
                 }),
         );
+        let agents = self.agent_cards(pal, window, cx);
         div()
+            .children(agents)
             .child(heading("About", pal))
             .child(card(pal, about))
             .child(heading("Files", pal))
@@ -2206,6 +2355,37 @@ mod tests {
         assert_eq!(said, 1, "where it was asked for");
         let first = says(crate::settings::Settings::default().group);
         assert_eq!(shown(cx), (first.clone(), first));
+    }
+
+    /// An older server ends the connection on a request it does not know.
+    #[gpui_kit::test]
+    fn agent_limits_are_asked_only_of_a_server_that_has_them(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.open_settings(Page::Advanced, cx);
+        });
+        let there = settings(cx);
+        let asks = || {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter(|c| matches!(c.req, Request::GetAgentLimits))
+                .count()
+        };
+        assert_eq!(asks(), 0);
+        app.update(cx, |app, cx| {
+            let limits = bunshn_protocol::AgentLimits {
+                sub_thread_minutes: 5,
+                other_minutes: 15,
+                warm: 4,
+                priority: bunshn_protocol::AgentPriority::BelowNormal,
+            };
+            app.agent_limits.insert(app.envs[0].cfg.id.clone(), limits);
+            app.show_page(Page::Advanced, cx);
+        });
+        there.run_until_parked();
+        assert_eq!(asks(), 1);
     }
 
     /// Only a changed switch waits for the next start.

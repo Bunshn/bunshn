@@ -818,7 +818,7 @@ impl Core {
 impl Core {
     /// The limits in force: the one place they are read from.
     fn idle_limits(&self) -> IdleLimits {
-        IdleLimits::default()
+        lock(&self.store).idle_limits()
     }
 
     /// Stop the agents that have been idle too long for their thread, then those over the cap.
