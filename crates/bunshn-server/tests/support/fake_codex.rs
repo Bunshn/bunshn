@@ -17,7 +17,8 @@
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
 //! concerns. A goal (`thread/goal/set`) begins a turn of its own for every round, as Codex 0.180
-//! does (`Fake::rounds`); `[own goal]` has the model set one itself.
+//! does (`Fake::rounds`); `[own goal]` has the model set one itself, `[unseen goal]` begins a round
+//! after the turn, of a goal that was never told.
 //! With a file `hang-start` there, that thread is never opened.
 
 use std::{collections::HashMap, fs, path::PathBuf};
@@ -156,6 +157,12 @@ impl Fake {
                 let Some(m) = self.next_within(std::time::Duration::from_millis(50)) else {
                     continue;
                 };
+                if m["method"] == "turn/interrupt" && m["params"]["turnId"] != turn {
+                    log(cwd, "another turn interrupted");
+                    send(&json!({"id": m["id"], "error": {"code": -32600,
+                        "message": "expected another active turn id"}}));
+                    continue;
+                }
                 if m["method"] == "turn/interrupt" {
                     log(cwd, "goal interrupted");
                     self.reply(&m["id"], json!({}));
@@ -325,7 +332,6 @@ impl Fake {
                 } else {
                     ("delete", "thread/deleted")
                 };
-                self.reply(&m["id"], json!({}));
                 let mut ended = Vec::new();
                 for (k, a) in &mut self.agents {
                     if k == id || a.above.as_deref() == Some(id) && !a.archived {
@@ -334,6 +340,8 @@ impl Fake {
                         ended.push(k.clone());
                     }
                 }
+                // After the log, which a test reads once the client has the answer.
+                self.reply(&m["id"], json!({}));
                 for k in ended {
                     send(&json!({"method": news, "params": {"threadId": k}}));
                     if !archive {
@@ -511,6 +519,16 @@ fn main() {
                     fake.goals.insert(thread.clone(), own);
                     fake.goal_news(&thread);
                     fake.rounds(&thread, &turn, &cwd, "");
+                    continue;
+                }
+                if text.contains("[unseen goal]") {
+                    // A round begins that the client knows nothing of: its turn is over.
+                    fake.play("text_turn", &thread, &turn, &cwd);
+                    let goal = json!({"objective": "unseen", "status": "active", "tokensUsed": 0});
+                    fake.goals.insert(thread.clone(), goal);
+                    fake.next += 1;
+                    let turn = format!("turn_fake{}", fake.next);
+                    fake.rounds(&thread, &turn, &cwd, "[hold 1]");
                     continue;
                 }
                 if text.contains("[agent ") {

@@ -188,6 +188,14 @@ struct Rounds {
     between: bool,
 }
 
+/// Take the goal from the Codex thread `codex` before its turn is stopped, or Codex begins the next
+/// round. The turn is stopped also when there is no answer.
+async fn clear_first(rpc: &AcpProcess, codex: &str) {
+    let clear = json!({"threadId": codex, "origin": "user"});
+    let clear = rpc.request("thread/goal/clear", clear);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), clear).await;
+}
+
 /// Codex begins the next round of a goal at once. Later than this it does not.
 const NEXT_ROUND: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -709,13 +717,19 @@ impl CodexAdapter {
             return false;
         }
         drop(store);
-        let turn = self.run(thread_id, |r| {
+        let (turn, stopped) = self.run(thread_id, |r| {
             r.codex_turn = None;
             if let Some(g) = &mut r.goal {
                 g.between = true;
             }
-            r.turn.clone()
+            (r.turn.clone(), r.interrupting)
         });
+        if stopped {
+            // Stopped since the store began the next round: [`Self::interrupt`] asked Codex to stop
+            // the one that has just ended. The next is stopped as it begins.
+            self.finish(thread_id, "interrupted", None);
+            return true;
+        }
         let (this, thread_id) = (self.clone(), thread_id.clone());
         tokio::spawn(async move {
             tokio::time::sleep(NEXT_ROUND).await;
@@ -750,8 +764,12 @@ impl CodexAdapter {
         });
         if !known {
             // Only a goal has Codex begin by itself, and none is at work.
-            let (rpc, p) = (rpc.clone(), json!({"threadId": codex, "turnId": id}));
-            tokio::spawn(async move { drop(rpc.request("turn/interrupt", p).await) });
+            let rpc = rpc.clone();
+            tokio::spawn(async move {
+                clear_first(&rpc, &codex).await;
+                let p = json!({"threadId": codex, "turnId": id});
+                drop(rpc.request("turn/interrupt", p).await);
+            });
         } else if last {
             let (this, thread_id) = (self.clone(), thread_id.clone());
             tokio::spawn(async move {
@@ -2125,12 +2143,11 @@ impl ProviderAdapter for CodexAdapter {
             self.finish(thread_id, "interrupted", None);
             return Ok(());
         }
-        if goal && let Some(p) = self.0.proc.lock().await.clone() {
-            // First, or Codex begins the next round.
-            let codex = self.run(thread_id, |r| r.codex_thread.clone());
-            let clear = json!({"threadId": codex, "origin": "user"});
-            let clear = p.rpc.request("thread/goal/clear", clear);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), clear).await;
+        if goal
+            && let Some(p) = self.0.proc.lock().await.clone()
+            && let Some(codex) = self.run(thread_id, |r| r.codex_thread.clone())
+        {
+            clear_first(&p.rpc, &codex).await;
         }
         if let Some((thread, turn)) = known
             && let Some(p) = self.0.proc.lock().await.clone()

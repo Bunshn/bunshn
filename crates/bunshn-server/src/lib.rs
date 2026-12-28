@@ -542,6 +542,11 @@ impl Core {
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         self.cancel_resume(thread_id);
         lock(&self.store).goal_stays(thread_id);
+        self.end_turn(thread_id).await
+    }
+
+    /// [`Self::stop_turn`], but a goal that was changed goes on after it.
+    async fn end_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         if self.drop_skill_ask(thread_id) {
             return Ok(());
         }
