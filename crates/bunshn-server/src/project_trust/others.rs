@@ -206,10 +206,7 @@ impl Reading {
                     let mut bases = vec![dir.to_owned(), repository(dir).to_owned()];
                     bases.dedup();
                     bases.extend(folders(&file));
-                    for base in bases {
-                        let found = self.follow(&file, &base, &to, place, does);
-                        files.extend(found.into_iter().flat_map(|(_, files)| files));
-                    }
+                    files.extend(self.follow_from(&file, &bases, &to, place, does));
                 }
             }
             self.antigravity_agents(files, dir, place, does);
@@ -240,6 +237,9 @@ impl Reading {
             let Some(at) = self.in_project(&file, dir, &to, place) else {
                 continue;
             };
+            if !at.exists() && self.leads_out(dir, &to) {
+                self.not_clear(&file, &not_inside(&to));
+            }
             self.antigravity(&at, place, &format!("personal folder {to}/"), own);
         }
     }
@@ -287,10 +287,7 @@ impl Reading {
                         Some(to) => (vec![dir.to_owned(), repository(dir).to_owned()], to),
                         None => (folders(&file), &*to),
                     };
-                    for base in bases {
-                        let found = self.follow(&file, &base, to, place, does);
-                        open.extend(found.into_iter().flat_map(|(_, files)| files));
-                    }
+                    open.extend(self.follow_from(&file, &bases, to, place, does));
                 }
             }
         }
@@ -331,12 +328,40 @@ impl Reading {
             named(&v, &names, &mut files);
             for to in files {
                 let does = "Codex takes this file for its settings";
-                for base in folders(&file) {
-                    let found = self.follow(&file, &base, &to, place, does);
-                    open.extend(found.into_iter().flat_map(|(_, files)| files));
-                }
+                open.extend(self.follow_from(&file, &folders(&file), &to, place, does));
             }
         }
+    }
+
+    /// [`Self::follow`] from each of `bases`: the files that were not covered before.
+    fn follow_from(
+        &mut self,
+        file: &Path,
+        bases: &[PathBuf],
+        to: &str,
+        place: &str,
+        does: &str,
+    ) -> Vec<PathBuf> {
+        let (mut files, mut found) = (Vec::new(), false);
+        for base in bases {
+            // `None`: that was said.
+            let at = self.follow(file, base, to, place, does);
+            found |= at.as_ref().is_none_or(|(at, _)| at.exists());
+            files.extend(at.into_iter().flat_map(|(_, files)| files));
+        }
+        if !found && bases.iter().any(|base| self.leads_out(base, to)) {
+            self.not_clear(file, &not_inside(to));
+        }
+        files
+    }
+
+    /// Whether `to`, where nothing is, leads out of the project from a `base` that is in it: the
+    /// nearest folder that is there is outside.
+    fn leads_out(&self, base: &Path, to: &str) -> bool {
+        let inside = |p: &Path| inside(self.root.as_ref(), p);
+        let at = plain(&base.join(to));
+        let near = at.ancestors().find(|p| fs::metadata(p).is_ok());
+        inside(base) && !near.is_some_and(inside)
     }
 
     /// Cover what `file` names with `to`, counted from `base`. Where it is, if it is in the project,
@@ -395,14 +420,16 @@ impl Reading {
         if real(&at) == real(&plain) && inside(self.root.as_ref(), &at) {
             return Some(at);
         }
-        self.not_clear(file, &format!("{} is not clearly in the project", word(to)));
+        self.not_clear(file, &not_inside(to));
         let ids = [real(&at), real(&plain)];
         if !self.named.seen.contains(&ids[0]) && self.named.outside < OUTSIDE_MAX {
             self.named.outside += 1;
             let stamps = format!("{}{}", stamp(&at), stamp(&plain));
             let role = format!("{place}outside {to}");
             self.covered.push((role, stamps.into_bytes()));
-            self.named.seen.extend(ids);
+            // What is in the project can still be named clearly, and is then covered and shown.
+            let outside = |p: &PathBuf| !inside(self.root.as_ref(), p);
+            self.named.seen.extend(ids.into_iter().filter(outside));
         }
         None
     }
@@ -610,6 +637,10 @@ fn folders(file: &Path) -> Vec<PathBuf> {
     let mut all: Vec<_> = all.iter().filter_map(|f| f.parent()).collect();
     all.dedup_by_key(|dir| shown(dir));
     all.into_iter().map(Path::to_path_buf).collect()
+}
+
+fn not_inside(to: &str) -> String {
+    format!("{} is not clearly in the project", word(to))
 }
 
 /// The top of the repository that `dir` is in, else `dir` itself.
@@ -998,6 +1029,21 @@ mod tests {
         assert!(before != Some(one.id.clone()) && one.id != two.id, "{file}");
     }
 
+    /// A yes is for once, and nothing of the user's is shown. The card.
+    fn outside(found: &Found, to: &str) -> String {
+        let shown = found.describe("p").0.to_string();
+        assert!(!found.lasts && !shown.contains("SECRET"), "{to}: {shown}");
+        shown
+    }
+
+    /// `//x` is another computer on Windows, which is not looked at, and else a path like `/x`.
+    fn why_outside(to: &str) -> &'static str {
+        match cfg!(windows) && to.starts_with("//") {
+            true => "Bunshn cannot tell where",
+            false => "is not clearly in the project",
+        }
+    }
+
     /// Its own text can have it run what it says, as `// turbo-all` does.
     #[test]
     fn every_workflow_is_covered() {
@@ -1033,10 +1079,17 @@ mod tests {
             }
             // Elsewhere or not to be told: for once, and what is there is not shown.
             write(&root, "out/.agents/hooks.json", "SECRET-1");
-            for to in ["../out", "~/x", "{home}/x", "$X/y", "//192.0.2.1/x"] {
-                let found = set(to);
-                let shown = found.describe("p").0.to_string();
-                assert!(!found.lasts && !shown.contains("SECRET"), "{to}: {shown}");
+            for to in ["../out", "~/x", "{home}/x", "$X/y"] {
+                outside(&set(to), to);
+            }
+            for to in ["//192.0.2.1/x", "/192.0.2.1/x", "../none"] {
+                let shown = outside(&set(to), to);
+                assert!(shown.contains(why_outside(to)), "{to}: {shown}");
+            }
+            if cfg!(unix) {
+                // Such a path is one of this computer there.
+                let to = format!("/{}/out", root.display());
+                outside(&set(&to), &to);
             }
             let before = set("../out").id;
             write(&root, "out/.agents/hooks.json", "SECRET-22");
@@ -1083,11 +1136,20 @@ mod tests {
         covered(&dir, "shared/b.md");
 
         write(&root, "out.toml", "SECRET-1");
-        for to in ["../../out.toml", "~/a.toml", "//192.0.2.1/a.toml"] {
+        for to in ["../../out.toml", "~/a.toml"] {
             write(&dir, ".codex/config.toml", &names(to));
-            let found = at(&dir).unwrap();
-            let shown = found.describe("p").0.to_string();
-            assert!(!found.lasts && !shown.contains("SECRET"), "{to}: {shown}");
+            outside(&at(&dir).unwrap(), to);
+        }
+        for to in ["//192.0.2.1/a.toml", "/192.0.2.1/a.toml", "../../none.toml"] {
+            write(&dir, ".codex/config.toml", &names(to));
+            let shown = outside(&at(&dir).unwrap(), to);
+            assert!(shown.contains(why_outside(to)), "{to}: {shown}");
+        }
+        if cfg!(unix) {
+            // Such a path is one of this computer there.
+            let to = format!("/{}/out.toml", root.display());
+            write(&dir, ".codex/config.toml", &names(&to));
+            outside(&at(&dir).unwrap(), &to);
         }
         write(&dir, ".codex/config.toml", "{}");
         assert!(!at(&dir).unwrap().lasts, "not understood");
@@ -1179,7 +1241,18 @@ mod tests {
         write(&dir, "real/deep/a.md", &agent("plugins: ../tools"));
         fs::create_dir_all(dir.join(".agents")).unwrap();
         file_link(&dir.join(".agents/agents"), &dir.join("real/deep"));
-        covered(&dir, "real/tools/hooks.json");
+        if cfg!(windows) {
+            covered(&dir, "real/tools/hooks.json");
+        } else {
+            // There `link/../tools` is beside the folder that the link leads to, but beside the
+            // link for who goes by the words: covered, and only for once.
+            write(&dir, "real/tools/hooks.json", "MARK-1");
+            let one = at(&dir).unwrap();
+            let shown = one.describe("p").0.to_string();
+            assert!(!one.lasts && shown.contains("MARK-1"), "{shown}");
+            write(&dir, "real/tools/hooks.json", "MARK-2");
+            assert_ne!(at(&dir).unwrap().id, one.id);
+        }
         let dir = temp_dir("others-lists-link");
         write(
             &dir,
