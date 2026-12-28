@@ -479,7 +479,9 @@ impl Core {
         {
             return Ok(());
         }
-        if self.asks_about_skill(&ctx, &turn_id, &text, &once).await {
+        // Boxed: asking a harness is a large future, and `run_turn` stands deep in others.
+        let dollar = Box::pin(self.dollar_skills(&ctx, &text)).await;
+        if (self.asks_about_skill(&ctx, &turn_id, &text, &once, &dollar)).await {
             return Ok(());
         }
         if lock(&self.starting).get(&thread_id) == Some(&true) {
@@ -502,8 +504,15 @@ impl Core {
         // Every prompt but a compact or a slash command carries the delegate rule and the
         // project's steering: the tool server's instructions alone did not make a real agent
         // delegate. A reminder of the rule is enough for an agent that has it in those.
-        let text = if compact || command {
+        let named = skills::sentence(&dollar);
+        let text = if compact {
             text
+        } else if command {
+            // Behind it: the command has to stay first.
+            match named {
+                Some(named) => format!("{text}\n\n{named}"),
+                None => text,
+            }
         } else {
             let mut before = notes::in_front(&self.store, &ctx, &turn_id).await;
             let mut store = lock(&self.store);
@@ -525,7 +534,8 @@ impl Core {
                 before +=
                     &format!("[Bunshn: The user's steering for this project:\n{steering}]\n\n");
             }
-            before + &ctx.before + &text
+            let named = named.map(|n| format!("{n}\n\n")).unwrap_or_default();
+            before + &ctx.before + &named + &text
         };
         let provider = ctx.thread.provider;
         match provider {
@@ -1106,6 +1116,10 @@ impl Core {
                         Default::default()
                     });
                 let mut list = listed.commands;
+                let takes = provider == Provider::OpenCode && self.opencode.takes_skills();
+                if !takes && provider != Provider::Codex {
+                    commands::add_dollar(provider, &listed.skills, &mut list);
+                }
                 commands::add_own(provider, &mut list);
                 Ok(Response::Commands(list))
             }

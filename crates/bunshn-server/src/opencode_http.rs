@@ -284,7 +284,7 @@ fn subagent(s: &Session, st: &St) -> Option<String> {
 /// `@subagent` and `$skill` mentions go along as attachments, as the TUI sends them.
 async fn prompt_body(s: &Session, ctx: &ThreadCtx, sid: &str, text: String) -> (String, Value) {
     let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
-    let (path, mut body) = text_body(s, sid, text).await;
+    let (path, mut body) = text_body(s, sid, text, &ctx.asked).await;
     if !images.is_empty() && path.ends_with("/prompt") {
         let file = |i: &crate::attachments::Image| {
             let data = crate::http::base64(&i.bytes);
@@ -296,7 +296,7 @@ async fn prompt_body(s: &Session, ctx: &ThreadCtx, sid: &str, text: String) -> (
 }
 
 /// [`prompt_body`] without the images.
-async fn text_body(s: &Session, sid: &str, text: String) -> (String, Value) {
+async fn text_body(s: &Session, sid: &str, text: String, asked: &str) -> (String, Value) {
     let list = async |path: &str, key: &str| -> Vec<String> {
         let v = s.call("GET", path, None).await.unwrap_or_default();
         v["data"]
@@ -347,14 +347,41 @@ async fn text_body(s: &Session, sid: &str, text: String) -> (String, Value) {
     if !agents.is_empty() {
         body["agents"] = json!(agents);
     }
-    if text.contains('$') {
-        let skills = attach('$', &list("/api/skill", "id").await, "id");
+    // Only what the prompt itself names: not what Bunshn puts before it.
+    let named = crate::skills::mentioned(asked);
+    if !named.is_empty() {
+        let known = list("/api/skill", "id").await;
+        let skills = skill_parts(&text, asked, named, &known);
         if !skills.is_empty() {
             body["skills"] = json!(skills);
         }
     }
     body["text"] = json!(text);
     (path, body)
+}
+
+/// The attachments for the skills that the prompt `asked` names, with their places in `text`,
+/// which is it with something before it, or the end of it (`/command rest`).
+fn skill_parts(
+    text: &str,
+    asked: &str,
+    named: Vec<(usize, usize, String)>,
+    known: &[String],
+) -> Vec<Value> {
+    let chars = |s: &str| s.chars().count() as isize;
+    let after = text.rfind(asked).map(|at| chars(&text[..at]));
+    let Some(shift) = after.or_else(|| asked.strip_suffix(text).map(|cut| -chars(cut))) else {
+        return Vec::new();
+    };
+    let at = |i: usize| usize::try_from(i as isize + shift).ok();
+    named
+        .into_iter()
+        .filter(|(_, _, name)| known.contains(name))
+        .filter_map(|(start, end, name)| {
+            let mention = json!({"start": at(start)?, "end": at(end)?, "text": format!("${name}")});
+            Some(json!({"id": name, "mention": mention}))
+        })
+        .collect()
 }
 
 /// `GET /api/plugin` lists every plugin and none is still loading.
@@ -1037,7 +1064,8 @@ impl OpenCodeHttp {
                 None => text,
             };
             let sid = s.sid();
-            let (path, body) = text_body(&s, &sid, text).await;
+            let asked = text.clone();
+            let (path, body) = text_body(&s, &sid, text, &asked).await;
             if let Err(e) = s.call("POST", &path, Some(&body)).await {
                 this.finish_turn(&s, "failed", Some(format!("{e:#}")));
             }
@@ -1793,6 +1821,24 @@ impl ProviderAdapter for OpenCodeHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skill_is_attached_where_it_stands() {
+        let parts = |text: &str, asked: &str| {
+            let named = crate::skills::mentioned(asked);
+            let known = ["pdf".to_owned()];
+            let parts = skill_parts(text, asked, named, &known).into_iter();
+            parts
+                .map(|p| (p["mention"]["start"].as_u64(), p["mention"]["end"].as_u64()))
+                .collect::<Vec<_>>()
+        };
+        let at = |start, end| vec![(Some(start), Some(end))];
+        assert_eq!(parts("é $pdf $no", "é $pdf $no"), at(2, 6));
+        // Behind what Bunshn says, which names nothing, and behind a command.
+        assert_eq!(parts("[$pdf]\n\n$pdf", "$pdf"), at(8, 12));
+        assert_eq!(parts("with $pdf", "/go with $pdf"), at(5, 9));
+        assert!(parts("something else", "$pdf").is_empty());
+    }
 
     #[test]
     fn agents_models_and_variants() {

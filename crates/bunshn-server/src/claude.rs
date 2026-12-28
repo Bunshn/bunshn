@@ -253,7 +253,7 @@ impl ClaudeAdapter {
 
     /// Whether a Claude for `ctx` may have the project's settings: only with the user's yes to
     /// exactly what is there now.
-    fn may_open(&self, ctx: &ThreadCtx) -> bool {
+    pub(crate) fn may_open(&self, ctx: &ThreadCtx) -> bool {
         let places = self.skill_places(&ctx.cwd, ctx.extra_folders());
         !ctx.closed
             && project_trust::read(&places).is_some_and(|found| {

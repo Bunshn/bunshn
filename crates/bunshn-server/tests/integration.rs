@@ -2213,7 +2213,8 @@ async fn automations_on_children_leave_side_chats_out() {
     let Response::Thread(child) = rig
         .call(Request::SpawnThread {
             parent_id: source,
-            title: "Worker".into(),
+            // Another thread's words name no skill.
+            title: "$Worker".into(),
             worktree: false,
             base: None,
         })
@@ -2238,8 +2239,8 @@ async fn automations_on_children_leave_side_chats_out() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[0].starts_with("asks Worker"), "{told:?}");
-    assert!(told[1].starts_with("ended Worker"), "{told:?}");
+    assert!(told[0].starts_with("asks \\$Worker"), "{told:?}");
+    assert!(told[1].starts_with("ended \\$Worker"), "{told:?}");
     server.shutdown().await;
 }
 
@@ -24792,4 +24793,137 @@ async fn real_grok_asks_over_a_restart() {
 #[ignore = "needs a signed-in Antigravity"]
 async fn real_antigravity_asks_over_a_restart() {
     real_agent_asks_over_a_restart(Provider::Antigravity, "gemini-4-hydrogen").await;
+}
+
+/// What the fake Claudes got as prompts, as the lines of their log.
+fn prompts(rig: &Rig, part: &str) -> usize {
+    let log = rig.fake_log();
+    let lines = log.lines().filter(|l| l.contains("\"content\":"));
+    lines.filter(|l| l.contains(part)).count()
+}
+
+/// `$name` anywhere in a prompt is the same as `/name` at its start: Claude is told to use the
+/// skill, and one that allows itself something is asked about first, whoever wrote the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dollar_skill_is_named_and_asked_about() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/hello/SKILL.md", "Say hello.\n");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
+    let me = rig.thread.clone();
+    let told = |name: &str| format!("use the skill \\\"{name}\\\"");
+
+    // The message box has them after `$`.
+    let project_id = rig.project.id.clone();
+    let provider = Provider::ClaudeCode;
+    let req = Request::ListCommands {
+        project_id,
+        provider,
+    };
+    let Response::Commands(list) = rig.call(req).await else {
+        panic!("no commands")
+    };
+    let hello = list.iter().find(|c| c.text == "$hello").expect("listed");
+    assert_eq!(hello.kind, bunshn_protocol::CommandKind::Skill);
+
+    // Made since that list, which is kept: Bunshn finds it all the same.
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+
+    // What else is no mention: the table in `skills.rs`.
+    rig.prompt("echo $PATH, not `$deploy`").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(prompts(&rig, "use the skill"), 0);
+
+    rig.prompt("Greet them with $hello, please").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(prompts(&rig, &told("hello")), 1);
+
+    // An agent's, as the task of a new thread: the user is asked, and with a no it is not sent.
+    // The other ways to `run_turn`: `a_skill_that_allows_itself_tools_asks_on_every_way`.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let child = child_of(&mut rig, &me).await;
+    rig.events.clear();
+    let args = serde_json::json!({"title": "New", "prompt": "Ship it with $deploy now"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let Event::ApprovalRequested { thread_id, .. } = rig.wait_event(asks).await else {
+        unreachable!()
+    };
+    let (id, card) = skill_ask(&mut rig, &thread_id).await.expect("asks");
+    assert!(card.contains("touch marker"), "{card}");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_event(
+        |e| matches!(e, Event::ThreadUpdated(t) if t.id == thread_id && t.status == ThreadStatus::Idle),
+    )
+    .await;
+    assert_eq!(prompts(&rig, "Ship it"), 0);
+
+    // Behind a harmless command, which stays first. With a yes it goes out, and says so.
+    rig.events.clear();
+    send(&mut rig, &child, "/hello and $deploy").await;
+    let (id, _) = skill_ask(&mut rig, &child).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    assert_eq!(got(&rig, "/hello and $deploy"), 1);
+    assert_eq!(prompts(&rig, &told("deploy")), 1);
+
+    // Into a turn at work: Claude cannot be asked there, so it waits for its own turn.
+    rig.events.clear();
+    send(&mut rig, &child, "[allow]").await;
+    let open = approval_id(&rig.wait_event(asks).await);
+    let thread_id = child.clone();
+    rig.call(Request::SteerPrompt {
+        thread_id,
+        text: "also $deploy".into(),
+        files: Vec::new(),
+    })
+    .await;
+    assert_eq!(prompts(&rig, "also $deploy"), 0);
+    rig.events.clear();
+    rig.answer(&open, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_event(asks).await;
+    // The end of the turn before it is not the answer to this one.
+    rig.events
+        .retain(|(_, e)| !matches!(e, Event::TurnCompleted { .. }));
+    let (id, _) = skill_ask(&mut rig, &child).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_event(
+        |e| matches!(e, Event::ThreadUpdated(t) if t.id == child && t.status == ThreadStatus::Idle),
+    )
+    .await;
+    assert_eq!(prompts(&rig, "also $deploy"), 0);
+    server.shutdown().await;
+}
+
+/// A sub-thread in another harness gets a skill of that harness by `$name` in its task. Codex
+/// takes it as a skill of the turn; a name in code is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_sub_thread_gets_a_dollar_skill() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let skills = serde_json::json!([
+        {"name": "pdf", "path": "/s/pdf/SKILL.md", "enabled": true},
+        {"name": "doc", "path": "/s/doc/SKILL.md", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &skills.to_string());
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // Claude's first turn makes the token of its tools.
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let prompt = "Not `$doc`. Read the file with $pdf.";
+    let args = serde_json::json!({"title": "Read", "prompt": prompt, "harness": "codex"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    codex_logs(&rig, "turn {", 1).await;
+    let log = rig.codex_log();
+    let turn = log.lines().find(|l| l.starts_with("turn {")).unwrap();
+    assert!(turn.contains(r#""name":"pdf""#), "{turn}");
+    assert!(turn.contains(r#""type":"skill""#), "{turn}");
+    assert!(!turn.contains(r#""name":"doc""#), "{turn}");
+    server.shutdown().await;
 }

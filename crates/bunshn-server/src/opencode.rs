@@ -91,6 +91,11 @@ pub enum OpenCode {
 }
 
 impl OpenCode {
+    /// Whether it takes `$name` along with a prompt as a skill.
+    pub fn takes_skills(&self) -> bool {
+        matches!(self, Self::Http(_))
+    }
+
     /// The server of some thread, if one runs.
     pub fn running(&self) -> Option<crate::http::Endpoint> {
         match self {

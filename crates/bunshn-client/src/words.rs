@@ -1355,6 +1355,13 @@ pub fn describe(
             )
         }
         // The plan card shows the entries.
+        "skill" => (
+            "sparkles",
+            "Used skill",
+            "Using skill",
+            field(&v, &["skill", "name"]).unwrap_or(summary).to_owned(),
+            None,
+        ),
         "todowrite" => (
             "list-checks",
             "Updated",
@@ -1531,6 +1538,22 @@ pub const REWRITE_CONCISE: &str = "Rewrite this dictated text to be concise and 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The step of a skill, as Claude and OpenCode report it.
+    #[test]
+    fn a_skill_in_use_has_its_own_step() {
+        let id = |id: &str| id.to_owned();
+        for (name, input) in [
+            ("Skill", r#"{"skill": "pdf"}"#),
+            ("skill", r#"{"name": "pdf"}"#),
+        ] {
+            let d = describe(name, "", input, "", &id);
+            assert_eq!(
+                (d.icon, d.verb, d.verb_run, d.target.as_str()),
+                ("sparkles", "Used skill", "Using skill", "pdf")
+            );
+        }
+    }
 
     #[test]
     fn token_counts() {

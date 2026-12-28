@@ -316,10 +316,14 @@ impl Core {
         if let Some(t) = from {
             let reply = lock(&self.store).last_reply_message(&t.id);
             let reply = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX));
+            // Another thread's words: they name no skill.
             prompt = prompt
-                .replace("{title}", &t.title)
+                .replace("{title}", &crate::skills::quote(&t.title))
                 .replace("{thread_id}", &t.id.0)
-                .replace("{result}", &reply.unwrap_or_default());
+                .replace(
+                    "{result}",
+                    &crate::skills::quote(&reply.unwrap_or_default()),
+                );
         }
         let target = match &a.target {
             AutomationTarget::Thread(id) => id.clone(),
@@ -410,9 +414,20 @@ impl Core {
             (ctx, working)
         };
         let command = text.starts_with('/');
-        if working && !command {
+        let dollar = match working && !command {
+            true => Box::pin(self.dollar_skills(&ctx, &text)).await,
+            false => Vec::new(),
+        };
+        // Claude cannot be asked about a skill in the middle of a turn: that waits for its own.
+        let asks =
+            ctx.thread.provider == bunshn_protocol::Provider::ClaudeCode && !dollar.is_empty();
+        if working && !command && !asks {
             ctx.asked = text.clone();
-            if self.steer_turn(&ctx, &text).await {
+            let sent = match crate::skills::sentence(&dollar) {
+                Some(named) => format!("{named}\n\n{text}"),
+                None => text.clone(),
+            };
+            if self.steer_turn(&ctx, &sent).await {
                 return lock(&self.store).steered(thread, &text);
             }
         }

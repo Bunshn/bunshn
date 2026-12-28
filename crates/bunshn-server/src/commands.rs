@@ -88,6 +88,13 @@ pub fn add_own(p: Provider, list: &mut Vec<CommandInfo>) {
     }
 }
 
+/// `$name` for the message box, where the harness's own list has none.
+pub fn add_dollar(p: Provider, skills: &[Skill], list: &mut Vec<CommandInfo>) {
+    let named = skills.iter().filter(|s| skills::by_dollar(p, s));
+    let named = named.map(|s| item(CommandKind::Skill, "$", &s.name, s.about.as_deref()));
+    list.extend(named);
+}
+
 #[derive(Default)]
 pub struct Commands(
     Mutex<Cache>,

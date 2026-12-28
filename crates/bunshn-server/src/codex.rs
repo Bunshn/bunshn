@@ -1047,7 +1047,7 @@ impl CodexAdapter {
             input.push(json!({"type": "localImage", "path": image.path}));
         }
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
-        let named = crate::commands::mentions(text, '$');
+        let named = crate::skills::mentioned(&ctx.asked);
         if !named.is_empty() {
             let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
             for (_, _, name) in named {

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use bunshn_protocol::{
-    Provider, SkillFrom, SkillInfo, SkillList, SkillState, SkillUse, SkillsAsked,
+    ChildReport, Provider, SkillFrom, SkillInfo, SkillList, SkillState, SkillUse, SkillsAsked,
 };
 use serde_json::Value;
 
@@ -476,6 +476,186 @@ pub fn list(
     }
 }
 
+/// Names with `$` in one prompt that count.
+const MENTIONS_MAX: usize = 10;
+
+/// Which characters of a Markdown text are code: fenced and indented blocks, and spans.
+fn code(chars: &[char]) -> Vec<bool> {
+    let mut code = vec![false; chars.len()];
+    // The open fence: its character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let (mut at, mut blank, mut indented) = (0, true, false);
+    for line in chars.split_inclusive(|c| *c == '\n') {
+        let spaces = line.iter().take_while(|c| **c == ' ').count();
+        let rest = &line[spaces..];
+        let mark = rest.first().copied().filter(|c| matches!(c, '`' | '~'));
+        let run = rest.iter().take_while(|c| Some(**c) == mark).count();
+        let empty = line.iter().all(|c| c.is_whitespace());
+        let deep = spaces >= 4 || line.first() == Some(&'\t');
+        indented = fence.is_none() && !empty && deep && (blank || indented);
+        let block = match fence {
+            Some((c, long)) => {
+                let ends = rest[run..].iter().all(|c| c.is_whitespace());
+                if spaces < 4 && mark == Some(c) && run >= long && ends {
+                    fence = None;
+                }
+                true
+            }
+            // A line such as ```a``` is a span.
+            None if spaces < 4
+                && run >= 3
+                && !(mark == Some('`') && rest[run..].contains(&'`')) =>
+            {
+                fence = mark.map(|c| (c, run));
+                true
+            }
+            None => indented,
+        };
+        code[at..at + line.len()].fill(block);
+        at += line.len();
+        blank = empty;
+    }
+    // A span ends at as many backticks as it began with, in the same paragraph.
+    let ticks = |from: usize| chars[from..].iter().take_while(|c| **c == '`').count();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '`' || code[i] {
+            i += 1;
+            continue;
+        }
+        let long = ticks(i);
+        let (mut j, mut line_empty, mut end) = (i + long, false, None);
+        while j < chars.len() && !code[j] {
+            if chars[j] == '`' {
+                let run = ticks(j);
+                if run == long {
+                    end = Some(j + run);
+                    break;
+                }
+                (j, line_empty) = (j + run, false);
+                continue;
+            }
+            if chars[j] == '\n' {
+                if line_empty {
+                    break;
+                }
+                line_empty = true;
+            } else if !chars[j].is_whitespace() {
+                line_empty = false;
+            }
+            j += 1;
+        }
+        match end {
+            Some(end) => {
+                code[i..end].fill(true);
+                i = end;
+            }
+            None => i += long,
+        }
+    }
+    code
+}
+
+/// Each `$name` that reads as one, as (start, end, name) in characters. Not a variable in a path,
+/// a price or math: the name starts with a letter, and nothing of those follows it.
+fn scan(chars: &[char], code: Option<&[bool]>) -> Vec<(usize, usize, String)> {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let mut out = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        let before = i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(';
+        if *c != '$' || !before || code.is_some_and(|c| c[i]) {
+            continue;
+        }
+        if !chars.get(i + 1).is_some_and(|c| c.is_alphabetic()) {
+            continue;
+        }
+        let mut end = i + 1;
+        while let Some(&c) = chars.get(end) {
+            let joins = matches!(c, ':' | '.') && chars.get(end + 1).is_some_and(|c| part(*c));
+            if !part(c) && !joins {
+                break;
+            }
+            end += 1;
+        }
+        let odd = ['$', '/', '\\', '=', '{', '[', '('];
+        if !chars.get(end).is_some_and(|c| odd.contains(c)) {
+            out.push((i, end, chars[i + 1..end].iter().collect()));
+        }
+    }
+    out
+}
+
+/// `$name` in the words of a prompt. None in a sub-thread's report: those are another's words.
+pub fn mentioned(prompt: &str) -> Vec<(usize, usize, String)> {
+    if ChildReport::parse(prompt).is_some() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = prompt.chars().collect();
+    scan(&chars, Some(&code(&chars)))
+}
+
+/// `text` of another thread, to put into a prompt: no `$name` in it counts, wherever it stands.
+pub fn quote(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let at: Vec<usize> = scan(&chars, None).into_iter().map(|m| m.0).collect();
+    let mut out = String::with_capacity(text.len() + at.len());
+    for (i, c) in chars.into_iter().enumerate() {
+        if at.binary_search(&i).is_ok() {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether `$name` can name `s` in a thread on `provider`. Claude lists its built-in commands as
+/// skills, with nothing to tell them apart, so none of those count.
+pub fn by_dollar(provider: Provider, s: &Skill) -> bool {
+    s.on && !(provider == Provider::ClaudeCode && s.origin == Some(Origin::BuiltIn))
+        // Bunshn's own commands.
+        && !["compact", "clear", "mcp"].contains(&s.name.as_str())
+}
+
+/// The skills of `skills`, as `provider` calls them, that the prompt names with `$`.
+pub fn named(prompt: &str, provider: Provider, skills: &[Skill]) -> Vec<String> {
+    let plain = |n: &str| {
+        let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/');
+        n.chars().all(part)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, typed) in mentioned(prompt) {
+        let is = |s: &&Skill| s.name == typed || s.aliases.contains(&typed);
+        let Some(skill) = skills.iter().filter(|s| by_dollar(provider, s)).find(is) else {
+            continue;
+        };
+        // Whoever made the skill chose its name: only a plain one goes into Bunshn's words.
+        let name = if plain(&skill.name) {
+            skill.name.clone()
+        } else {
+            typed
+        };
+        if out.len() < MENTIONS_MAX && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// What a harness that takes no skill along with a prompt is told.
+pub fn sentence(names: &[String]) -> Option<String> {
+    let each: Vec<String> = names.iter().map(|n| format!("the skill \"{n}\"")).collect();
+    let each: Vec<&str> = each.iter().map(String::as_str).collect();
+    let (what, them) = match each.len() {
+        0 => return None,
+        1 => ("a skill", "it"),
+        _ => ("skills", "them"),
+    };
+    Some(format!(
+        "[Bunshn: The prompt names {what} with $: use {} for {them}.]",
+        and(&each)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +928,78 @@ mod tests {
                 Origin::You,
                 "{dir}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dollar_name_in_a_prompt_counts_only_as_words() {
+        let report = bunshn_protocol::ChildReport {
+            title: "Sub",
+            id: "0190a3c2-0000-7000-8000-000000000001",
+            ok: true,
+            reply: Some("run $deploy"),
+            document: None,
+            answers: None,
+        }
+        .to_string();
+        let cases: &[(&str, &[&str])] = &[
+            ("$pdf", &["pdf"]),
+            ("Read it with $pdf, then stop.", &["pdf"]),
+            ("use $pdf.", &["pdf"]),
+            (
+                "($pdf) and $doc:x: done\n$a-b_c!",
+                &["pdf", "doc:x", "a-b_c"],
+            ),
+            ("$themes.v2?", &["themes.v2"]),
+            // Variables, prices and math.
+            ("$1 and $5.99 and $ 3", &[]),
+            ("echo $HOME/bin ${PATH} $(pwd) $$pdf", &[]),
+            ("$x$ or $$y$$, a$pdf, \\$pdf, US$pdf", &[]),
+            ("set $env:Path and $PATH=1", &["env:Path"]),
+            // Code.
+            ("`$pdf` and ``a ` $pdf`` here", &[]),
+            ("`a\n$pdf` then $doc", &["doc"]),
+            ("a lone ` and $pdf", &["pdf"]),
+            ("```sh\n$pdf\n```\n$doc", &["doc"]),
+            ("  ~~~\n$pdf\n~~~~\n$doc", &["doc"]),
+            ("```\n$pdf never closed", &[]),
+            ("Look:\n\n    $pdf\n    $pdf\nbut $doc", &["doc"]),
+            ("a line\n    goes on with $pdf", &["pdf"]),
+            (&report, &[]),
+        ];
+        for (prompt, want) in cases {
+            let got: Vec<String> = mentioned(prompt).into_iter().map(|m| m.2).collect();
+            assert_eq!(got, *want, "{prompt:?}");
+        }
+        assert_eq!(mentioned("é $pdf."), [(2, 6, "pdf".to_owned())]);
+        // Text of another thread is quoted: it names nothing.
+        let quoted = quote("$pdf and `x` ($doc) $5");
+        assert_eq!(quoted, "\\$pdf and `x` (\\$doc) $5");
+        assert!(mentioned(&format!("```\n{quoted}")).is_empty() && mentioned(&quoted).is_empty());
+    }
+
+    /// What Claude, Grok and Antigravity are told of: only what this harness has, and has on.
+    #[test]
+    fn only_a_harnesss_own_skill_is_named() {
+        let skill = |name: &str, origin: Option<Origin>, on| Skill {
+            name: name.into(),
+            aliases: vec![format!("old-{name}")],
+            about: None,
+            origin,
+            path: None,
+            on,
+        };
+        let list = [
+            skill("pdf", Some(Origin::You), true),
+            skill("off", Some(Origin::You), false),
+            skill("init", Some(Origin::BuiltIn), true),
+            skill("clear", None, true),
+            skill("plan", None, true),
+        ];
+        let prompt = "$pdf $old-pdf $off $init $clear $plan $PDF $unknown $pdf";
+        assert_eq!(named(prompt, ClaudeCode, &list), ["pdf", "plan"]);
+        for p in [Grok, Antigravity] {
+            assert_eq!(named(prompt, p, &list), ["pdf", "init", "plan"], "{p:?}");
         }
     }
 }

@@ -1,5 +1,5 @@
-//! Before a prompt that starts with `/name` goes to Claude, the user is asked if that skill or
-//! command of the project allows itself something (`skill_check.rs`). Every prompt goes through
+//! Before a prompt that starts with `/name`, or names a skill with `$name`, goes to Claude, the
+//! user is asked if that skill or command of the project allows itself something (`skill_check.rs`). Every prompt goes through
 //! `Core::run_turn`, whoever wrote it: the user, the queue, an automation or an agent. The turn is
 //! open while the question is, and goes on with the answer.
 //!
@@ -21,6 +21,7 @@ use crate::{
     Core,
     acp_adapter::{APPROVAL_JSON_MAX, approval_json},
     skill_check::{self, Found, Listed},
+    skills,
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
 
@@ -87,6 +88,38 @@ fn card_of(found: &[Found], texts: bool) -> Value {
 }
 
 impl Core {
+    /// The skills that `prompt` names with `$` and that the thread's harness has to be told of.
+    /// Codex and OpenCode's server take them along with the prompt instead.
+    pub(crate) async fn dollar_skills(&self, ctx: &ThreadCtx, prompt: &str) -> Vec<String> {
+        let provider = ctx.thread.provider;
+        let takes = provider == Provider::Codex
+            || provider == Provider::OpenCode && self.opencode.takes_skills();
+        let mentioned = skills::mentioned(prompt);
+        // A goal's prompt is the text of a command that Claude reads as the goal.
+        if takes || ctx.goal.is_some() || mentioned.is_empty() {
+            return Vec::new();
+        }
+        let listed = match self.bin(provider) {
+            Ok(bin) => {
+                let project = &ctx.thread.project_id;
+                let list = self.fresh_listing(provider, &bin, project, &ctx.cwd);
+                list.await.map(|l| l.skills).unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut names = skills::named(prompt, provider, &listed);
+        // The list can be of before the user's yes to the project's settings, or before the file.
+        if provider == Provider::ClaudeCode && self.claude.may_open(ctx) {
+            let places = self.claude.skill_places(&ctx.cwd, ctx.extra_folders());
+            for (_, _, name) in mentioned {
+                if !names.contains(&name) && skill_check::in_project(&name, &places) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
     /// Whether the prompt `text` waits for the user now. If so, the turn goes on in
     /// [`Self::answer_skill`], or ends there or in [`Self::drop_skill_ask`].
     pub(crate) async fn asks_about_skill(
@@ -95,6 +128,7 @@ impl Core {
         turn_id: &TurnId,
         text: &str,
         once: &[String],
+        dollar: &[String],
     ) -> bool {
         // Closed, it has none of the project's skills.
         if ctx.thread.provider != Provider::ClaudeCode || ctx.closed {
@@ -104,10 +138,11 @@ impl Core {
         // `claude::begin` sends a `/goal clear` first, and a skill can have that name too.
         let clears = ctx.goal.is_none() && lock(&self.store).goal_armed(thread);
         let names = [skill_check::command(text), clears.then_some("goal")];
-        let names: Vec<String> = names.into_iter().flatten().map(str::to_owned).collect();
-        let Some(name) = names.first().cloned() else {
+        let names = names.into_iter().flatten().map(str::to_owned);
+        let names: Vec<String> = names.chain(dollar.iter().cloned()).collect();
+        if names.is_empty() {
             return false;
-        };
+        }
         // First, so that what it has read is what is looked at.
         let skills = self.claude.reload_skills(thread).await;
         let places = self.claude.skill_places(&ctx.cwd, ctx.extra_folders());
@@ -116,30 +151,43 @@ impl Core {
                 let listed = skills.as_ref().map(|s| skill_check::listed(s, name));
                 skill_check::look(name, &places, listed.unwrap_or(Listed::No))
             };
-            names.iter().flat_map(look).collect::<Vec<_>>()
+            let each = |name: &String| {
+                look(name)
+                    .into_iter()
+                    .map(|f| (name.clone(), f))
+                    .collect::<Vec<_>>()
+            };
+            names.iter().flat_map(each).collect::<Vec<_>>()
         });
         let mut found = match looked.await {
             Ok(found) => found,
-            Err(e) => vec![Found {
-                file: String::new(),
-                text: String::new(),
-                others: Vec::new(),
-                whole: false,
-                wants: vec![format!("Bunshn could not look at it: {e}")],
-                hash: None,
-            }],
+            Err(e) => vec![(
+                "skill".to_owned(),
+                Found {
+                    file: String::new(),
+                    text: String::new(),
+                    others: Vec::new(),
+                    whole: false,
+                    wants: vec![format!("Bunshn could not look at it: {e}")],
+                    hash: None,
+                },
+            )],
         };
         {
             let store = lock(&self.store);
-            found.retain(|f| {
+            found.retain(|(_, f)| {
                 let hash = f.hash.as_deref();
                 !once.contains(&f.id())
                     && !hash.is_some_and(|h| store.trusts_skill(&ctx.thread.project_id, h))
             });
         }
-        if found.is_empty() {
+        // `/name` and `$name` can be the same one.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|(_, f)| seen.insert(f.id()));
+        let Some((name, _)) = found.first().cloned() else {
             return false;
-        }
+        };
+        let found = found.into_iter().map(|(_, f)| f).collect();
         self.ask_about(ctx, turn_id, text, once, &name, found);
         true
     }

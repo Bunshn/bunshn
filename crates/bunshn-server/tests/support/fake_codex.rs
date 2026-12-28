@@ -463,6 +463,16 @@ fn main() {
                 }
                 fake.open(&id, thread, p);
             }
+            "skills/list" => {
+                // The rows of the folder's own file.
+                let cwd = PathBuf::from(p["cwds"][0].as_str().unwrap_or("."));
+                let rows = std::fs::read_to_string(cwd.join("fake-codex-skills.json"));
+                let rows: serde_json::Value = rows
+                    .ok()
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_else(|| json!([]));
+                send(&json!({"id": id, "result": {"data": [{"skills": rows}]}}));
+            }
             "thread/resume" => {
                 let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
                 let cwd = p["cwd"].as_str().unwrap_or(".");
