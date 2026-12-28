@@ -1003,9 +1003,9 @@ impl BunshnApp {
                             .icon(icon("plus"))
                             .label("Add environment")
                             .small()
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.open_add_env(window, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_add_env(window, cx);
+                            })),
                     ),
             )
             .child(card(pal, rows))
