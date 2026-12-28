@@ -681,7 +681,8 @@ mod tests {
     }
 
     fn sub(name: &str, parent: &str, status: ThreadStatus, at: i64) -> Worker {
-        let t = thread(name, parent, status);
+        let mut t = thread(name, parent, status);
+        t.created_at = at;
         let turn = Turn {
             began: Some(at),
             ended: (status == ThreadStatus::Idle).then_some(at + 5_000),
@@ -862,6 +863,29 @@ mod tests {
         // A circle ends.
         let round = vec![sub("a", "b", Working, 1), sub("b", "a", Working, 1)];
         assert_eq!(titles(&Work::new(&id("a"), round)), ["b", "  a"]);
+    }
+
+    #[test]
+    fn a_line_keeps_its_place_when_its_worker_asks_or_begins_a_turn() {
+        use ThreadStatus::{NeedsYou, Working};
+        let mut all = vec![
+            sub("a", "top", Working, 10),
+            sub("b", "top", Working, 20),
+            sub("a1", "a", Working, 30),
+            sub("a2", "a", Working, 40),
+        ];
+        let order = ["a", "  a1", "  a2", "b"];
+        assert_eq!(titles(&Work::new(&id("top"), all.clone())), order);
+        for (i, name, under) in [(0, "a", "top"), (2, "a1", "a")] {
+            let mut asks = sub(name, under, NeedsYou, all[i].began.unwrap());
+            asks.began = Some(500);
+            all[i] = asks;
+        }
+        assert_eq!(titles(&Work::new(&id("top"), all.clone())), order);
+        // Two that began together do not swap when the app hears of them in another order.
+        let two = |names: [&str; 2]| names.map(|n| sub(n, "top", Working, 7)).to_vec();
+        let [one, other] = [["x", "y"], ["y", "x"]].map(|n| titles(&Work::new(&id("top"), two(n))));
+        assert_eq!(one, other);
     }
 
     #[test]

@@ -7421,6 +7421,45 @@ mod tests {
     }
 
     #[test]
+    fn the_room_of_workers_that_are_over_goes_with_the_last() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let names = ["k1", "k2", "k3", "k4", "k5", "k6"];
+        let stand =
+            |names: &[&str], status| names.iter().for_each(|k| phone.hear(kid(k, "a", status)));
+        let room = || phone.core.working_line().and_then(|l| l.room);
+        use ThreadStatus::{Idle, Working};
+        phone.core.fold_work();
+        // The chat works on without them, or is idle itself: then it has no working line at all.
+        for own in [Working, Idle] {
+            phone.status(own);
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            stand(&names[1..], Idle);
+            assert_eq!(room(), Some(6), "nothing moves while one works");
+            stand(&names, Idle);
+            assert_eq!(room(), None);
+            stand(&names[..1], Working);
+            assert_eq!(room(), Some(1), "{own:?}");
+        }
+        // They end while the user is in another chat, or the phone in a pocket.
+        for away in [true, false] {
+            stand(&names, Working);
+            assert_eq!(room(), Some(6));
+            match away {
+                true => phone.core.leave(),
+                false => phone.core.reading(false),
+            }
+            stand(&names[1..], Idle);
+            match away {
+                true => phone.core.open("a".into()),
+                false => phone.core.reading(true),
+            }
+            assert_eq!(room(), Some(1), "{away}");
+        }
+    }
+
+    #[test]
     fn what_works_below_shares_a_frame_and_a_list() {
         let phone = busy();
         let rows = |all: Vec<Worker>| -> Vec<String> {

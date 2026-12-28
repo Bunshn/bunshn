@@ -1003,6 +1003,111 @@ mod tests {
         });
     }
 
+    /// The chat "t1" with sub-threads 2 to `last` at work, its line open.
+    fn opened(
+        cx: &mut TestAppContext,
+        last: i64,
+    ) -> (gpui_kit::Entity<BunshnApp>, &mut VisualTestContext) {
+        let (app, cx) = app(cx);
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1), working(20)];
+            app.threads.extend((2..=last).map(|n| Thread {
+                parent_id: Some(ThreadId("t1".into())),
+                origin: Some(ThreadOrigin::Agent),
+                created_at: n,
+                ..working(n)
+            }));
+            app.selected = Some(ThreadId("t1".into()));
+            app.toggle_lines(cx);
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    /// These threads work or are over from now on.
+    fn stand(
+        app: &gpui_kit::Entity<BunshnApp>,
+        cx: &mut VisualTestContext,
+        status: ThreadStatus,
+        which: std::ops::RangeInclusive<i64>,
+    ) {
+        app.update(cx, |app, cx| {
+            let ids: Vec<_> = which.map(|n| ThreadId(format!("t{n}"))).collect();
+            let its = app.threads.iter_mut().filter(|t| ids.contains(&t.id));
+            its.for_each(|t| t.status = status);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn height(cx: &mut VisualTestContext) -> Option<f32> {
+        let lines = cx.debug_bounds("working-lines");
+        lines.map(|b| b.size.height.as_f32())
+    }
+
+    #[gpui_kit::test]
+    fn the_room_of_workers_that_are_over_goes_with_the_last(cx: &mut TestAppContext) {
+        use ThreadStatus::{Idle, Working};
+        let (app, cx) = opened(cx, 7);
+        let one = Some(super::LINE_H);
+        assert!(height(cx) > one);
+        // The chat works on without them, or is idle itself: then it has no working line at all.
+        for own in [Working, Idle] {
+            stand(&app, cx, Working, 2..=7);
+            stand(&app, cx, own, 1..=1);
+            assert!(height(cx) > one, "{own:?}");
+            stand(&app, cx, Idle, 2..=7);
+            assert_eq!(cx.debug_bounds("working").is_some(), own == Working);
+            stand(&app, cx, Working, 2..=2);
+            assert_eq!(height(cx), one, "{own:?}");
+        }
+        // They end while the user is in another chat.
+        stand(&app, cx, Working, 1..=7);
+        let look = |cx: &mut VisualTestContext, chat: &str| {
+            app.update(cx, |app, cx| {
+                app.selected = Some(ThreadId(chat.into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        look(cx, "t20");
+        stand(&app, cx, Idle, 3..=7);
+        look(cx, "t1");
+        assert_eq!(height(cx), one);
+    }
+
+    #[gpui_kit::test]
+    fn no_line_moves_under_the_pointer(cx: &mut TestAppContext) {
+        use ThreadStatus::{Idle, Working};
+        let (app, cx) = opened(cx, 5);
+        stand(&app, cx, Idle, 5..=5);
+        let three = cx.debug_bounds("line-Thread 3").unwrap();
+        let away = cx.debug_bounds("working").unwrap().center();
+        cx.simulate_mouse_move(three.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        // One above it ends, and another begins.
+        stand(&app, cx, Idle, 2..=2);
+        stand(&app, cx, Working, 5..=5);
+        assert_eq!(cx.debug_bounds("line-Thread 3"), Some(three));
+        // Even when nothing works any more, a click there opens what it says.
+        stand(&app, cx, Idle, 2..=5);
+        assert_eq!(cx.debug_bounds("line-Thread 3"), Some(three));
+        stand(&app, cx, Working, 3..=5);
+        cx.simulate_mouse_move(away, None, Modifiers::default());
+        cx.run_until_parked();
+        let titles = |app: &BunshnApp| -> Vec<String> {
+            app.work.lines().map(|(_, w)| w.title.clone()).collect()
+        };
+        app.update(cx, |app, _| {
+            assert_eq!(titles(app), ["Thread 3", "Thread 4", "Thread 5"]);
+        });
+        let [three, four] = ["line-Thread 3", "line-Thread 4"].map(|l| cx.debug_bounds(l).unwrap());
+        assert!(three.origin.y < four.origin.y);
+        assert_eq!(cx.debug_bounds("line-Thread 2"), None);
+    }
+
     #[gpui_kit::test]
     fn how_a_sub_thread_ended_is_not_guessed(cx: &mut TestAppContext) {
         let (app, cx) = app(cx);
