@@ -301,6 +301,8 @@ impl BunshnApp {
                         shift: false,
                         secondary,
                     } = ev
+                        // Else it is meant for what is shown large.
+                        && !app.viewer_over(window.window_handle())
                     {
                         app.send_typed(&to, *secondary, window, cx);
                     }

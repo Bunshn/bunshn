@@ -25,7 +25,7 @@ const HELD: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(crate) struct Asked {
     /// The card in view that waits for an answer, and since when it is.
-    card: Rc<Cell<Option<(u64, Instant)>>>,
+    pub(crate) card: Rc<Cell<Option<(u64, Instant)>>>,
     /// The last time Enter went down.
     enter: Option<Instant>,
 }
@@ -479,8 +479,80 @@ mod tests {
         draw(cx);
         assert_eq!(answered(&asked), 0);
         assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+        std::thread::sleep(super::SEEN + Duration::from_millis(20));
         press("escape", cx);
         assert_eq!(answered(&asked), 1);
+    }
+
+    /// Nobody has seen a card that came behind a picture: its time starts when the picture closes.
+    #[gpui_kit::test]
+    fn a_card_that_came_behind_a_picture_is_new_after_it(cx: &mut TestAppContext) {
+        let answers = ["escape", "enter"].map(|key| {
+            let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+            let card = app.update_in(cx, |app, window, cx| {
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                let card = app.tl.items.pop().expect("the card");
+                app.sync_timeline(false);
+                cx.notify();
+                card
+            });
+            draw(cx);
+            picture(&app, cx);
+            app.update(cx, |app, cx| {
+                app.tl.items.push(card);
+                app.sync_timeline(false);
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+            std::thread::sleep(
+                super::SEEN.max(bunshn_client::asks::QUIET) + Duration::from_millis(20),
+            );
+            press("escape", cx);
+            assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+            press(key, cx);
+            answered(&asked)
+        });
+        assert_eq!(answers, [0, 0], "Esc, Enter");
+    }
+
+    /// The keyboard went to a box behind the picture, and Enter came before the next frame.
+    #[gpui_kit::test]
+    fn enter_sends_nothing_from_a_box_behind_a_picture(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        let kid = bunshn_protocol::ThreadId("t2".into());
+        app.update_in(cx, |app, window, cx| {
+            let mut t = crate::drawn::working(2);
+            t.parent_id = Some(bunshn_protocol::ThreadId("t1".into()));
+            app.threads.push(t);
+            app.open_kid_panel(kid.clone(), window, cx);
+        });
+        draw(cx);
+        let boxes = app.read_with(cx, |app, _| {
+            [app.input.clone(), app.kids.inputs[&kid].clone()]
+        });
+        for (at, input) in boxes.into_iter().enumerate() {
+            for covered in [true, false] {
+                app.update_in(cx, |_, window, cx| {
+                    input.update(cx, |i, cx| i.set_value("hello", window, cx));
+                });
+                if covered {
+                    picture(&app, cx);
+                }
+                cx.update(|window, cx| {
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+                });
+                cx.run_until_parked();
+                let left = input.read_with(cx, |i, _| i.value().to_string());
+                assert_eq!(left.trim() == "hello", covered, "box {at}: {left:?}");
+                if covered {
+                    assert_eq!(answered(&asked), 0);
+                }
+                app.update(cx, |app, cx| app.close_viewer(cx));
+                draw(cx);
+            }
+        }
     }
 
     /// A picture, larger than the window, shown over the main one.

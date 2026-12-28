@@ -56,6 +56,8 @@ impl BunshnApp {
 
     pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.viewer.take() else { return };
+        // A card behind it was in view for nobody.
+        self.asked.card.set(None);
         match v.shows {
             Shows::Diagram(drawing) => self.free_drawing(drawing, cx),
             Shows::Picture(_) => self.linked_images.update(cx, |cache, _| cache.pin(None)),
