@@ -13,8 +13,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, AutomationTarget, ChildReport, EphemeralEvent, ErrorCode, Event, ProtoError,
-    Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
+    Automation, AutomationTarget, ChildReport, Document, EphemeralEvent, ErrorCode, Event,
+    ProtoError, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -645,9 +645,10 @@ impl Core {
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
-        let (reply, files) = {
+        let (reply, files, shown) = {
             let st = lock(&self.store);
-            (st.last_reply_message(&child.id), st.files_said(turn))
+            let reply = st.last_reply_message(&child.id);
+            (reply, st.files_said(turn), st.document(turn))
         };
         let clipped = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX) + &files_line(files));
         let text = ChildReport {
@@ -655,6 +656,8 @@ impl Core {
             id: &child.id.0,
             ok,
             reply: clipped.as_deref(),
+            document: shown.as_ref().and_then(named),
+            answers: None,
         }
         .to_string();
         if let Err(e) = self.deliver(parent, text).await {
@@ -715,6 +718,17 @@ impl Core {
         for a in due {
             self.run_automation(a, None).await;
         }
+    }
+}
+
+/// `shown` as a report names it, on one line.
+fn named(shown: &ShownPlace) -> Option<Document<'_>> {
+    match shown {
+        ShownPlace::File { path, .. } => {
+            (!path.contains(['\n', '\r'])).then_some(Document::File(path))
+        }
+        ShownPlace::Page(n) => Some(Document::Page(*n)),
+        _ => None,
     }
 }
 

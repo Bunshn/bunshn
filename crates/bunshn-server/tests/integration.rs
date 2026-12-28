@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ClientInfo, ClientMsg,
-    ConflictFile, ConflictPart, DiffLineKind, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
-    FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, Keep, LimitState, LimitStop,
-    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
-    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
-    Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate,
-    SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
-    UpdateMethod, Workspace, Written,
+    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ChildReport, ClientInfo,
+    ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
+    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
+    Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo,
+    MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState,
+    Project, ProjectId, Provider, Rebased, Request, Response, Role, STEERED, ScratchPage,
+    ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId,
+    ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -10691,6 +10691,62 @@ async fn an_ordinary_parents_agent_gets_the_reply_of_its_sub_thread() {
             if *thread_id == parent && text.starts_with("[Bunshn] Child thread \u{201c}Worker"))
     })
     .await;
+    server.shutdown().await;
+}
+
+/// The report of `thread` to `parent` that is in the chat, as the apps read it.
+async fn report_in(rig: &mut Rig, parent: &ThreadId) -> String {
+    let its = |e: &Event| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+        if thread_id == parent && ChildReport::parse(text).is_some())
+    };
+    let Event::MessageAppended { text, .. } = rig.wait_event(its).await else {
+        unreachable!()
+    };
+    text
+}
+
+/// The document of a report is what its turn showed last, not what one before it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_names_the_document_that_was_shown_last() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    for name in ["one.md", "two.md"] {
+        std::fs::write(dir.join(name), "# Plan").unwrap();
+    }
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let args = json!({"title": "Worker", "prompt": "[steer]"});
+    let child = mcp.tool("spawn_thread", args).await.unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    let mut shows = Mcp::start(&data, &mcp_token(&data, &child));
+    for place in [
+        json!({"file": "one.md"}),
+        json!({"file": "two.md", "line": 1}),
+        json!({"diff": true}),
+    ] {
+        shows.tool("show", place).await.unwrap();
+    }
+    rig.events.clear();
+    rig.call(Request::SteerPrompt {
+        thread_id: child.clone(),
+        text: "[text]".into(),
+        files: Vec::new(),
+    })
+    .await;
+    let text = report_in(&mut rig, &parent).await;
+    let report = ChildReport::parse(&text).unwrap();
+    assert_eq!(report.document, Some(Document::File("two.md")), "{text}");
+    assert!(!report.reply.unwrap().contains("two.md"));
+    // Its next turn shows nothing.
+    rig.events.clear();
+    let args = json!({"thread_id": child.0, "text": "[text]"});
+    mcp.tool("send_message", args).await.unwrap();
+    let text = report_in(&mut rig, &parent).await;
+    assert_eq!(ChildReport::parse(&text).unwrap().document, None);
     server.shutdown().await;
 }
 

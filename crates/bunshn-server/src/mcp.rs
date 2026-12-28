@@ -1332,6 +1332,7 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
         (None, None) => return Err("missing file, diff, page or command".into()),
         _ => return Err("show one place at a time".into()),
     };
+    st.shown(caller, &place).map_err(|e| e.message)?;
     let shown = EphemeralEvent::Shown {
         thread_id: caller.clone(),
         place,

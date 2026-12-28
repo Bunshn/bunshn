@@ -18,9 +18,9 @@ use bunshn_protocol::{
     LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT,
     MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge,
     PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup, ProtoError,
-    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, Snapshot,
-    Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall,
-    TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage, ShownPlace,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -388,6 +388,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
     // 1 while a sub-thread's turn has ended and its parent is still to be told; 0 once settled.
     ("turns", "report_due", "INTEGER"),
+    // The document its agent showed last in that turn, as a `ShownPlace` in JSON.
+    ("turns", "shown", "TEXT"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `handoff::Pending` as JSON while the agent has yet to get the conversation.
@@ -1296,6 +1298,34 @@ impl Store {
                 |r| Ok(TurnId(r.get(0)?)),
             )
             .ok()
+    }
+
+    /// The agent of `thread` shows `place`. A document is named in the report of its turn.
+    pub fn shown(&self, thread: &ThreadId, place: &ShownPlace) -> Result<(), ProtoError> {
+        if !matches!(place, ShownPlace::File { .. } | ShownPlace::Page(_)) {
+            return Ok(());
+        }
+        let Some(turn) = self.open_turn(thread) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(place).map_err(internal)?;
+        self.db
+            .execute(
+                "UPDATE turns SET shown = ?2 WHERE turn_id = ?1",
+                [&turn.0, &json],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// The document that was shown last in `turn`.
+    pub fn document(&self, turn: &TurnId) -> Option<ShownPlace> {
+        let shown = self.db.query_row(
+            "SELECT shown FROM turns WHERE turn_id = ?1",
+            [&turn.0],
+            |r| r.get::<_, Option<String>>(0),
+        );
+        serde_json::from_str(&shown.ok()??).ok()
     }
 
     /// Append a system note to a thread's timeline.
@@ -6110,8 +6140,8 @@ pub(crate) fn record(
                 crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
             }
             tx.execute(
-                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
-                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
+                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND origin IS NOT ?3",
+                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Side)],
             )
             .map_err(internal)?;
         }
@@ -6320,12 +6350,15 @@ mod tests {
             panic!("project")
         };
         let t = p.default_thread_id;
-        let fork = s
-            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
-            .unwrap();
-        let Response::Thread(kid) = fork else {
-            panic!("thread")
+        let mut child = |origin| {
+            let child = s.child_thread(&t, origin, "Kid".into(), None, None, false);
+            let Ok(Response::Thread(kid)) = child else {
+                panic!("thread")
+            };
+            kid
         };
+        let kid = child(ThreadOrigin::Agent);
+        let side = child(ThreadOrigin::Side);
         let unread = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.unread_at;
         let run = |s: &mut Store, t: &ThreadId| {
             let (_, turn) = s.begin_turn(t, "go").unwrap();
@@ -6343,15 +6376,17 @@ mod tests {
         };
         run(&mut s, &t);
         run(&mut s, &kid.id);
+        run(&mut s, &side.id);
         assert!(unread(&s, &t).is_some());
-        // A sub-thread reports to its parent.
-        assert_eq!(unread(&s, &kid.id), None);
+        // The user sees the replies of a side chat as they come.
+        assert_eq!(unread(&s, &side.id), None);
         // Also after a restart.
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let mut events = s.attach(None).unwrap().live;
         let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
         assert!(listed.iter().any(|x| x.id == t && x.unread_at.is_some()));
+        assert!(unread(&s, &kid.id).is_some());
         for _ in 0..2 {
             let thread_id = t.clone();
             s.handle(Request::MarkRead { thread_id }).unwrap();
@@ -6362,8 +6397,10 @@ mod tests {
         assert!(matches!(said, Event::ThreadUpdated(x) if x.id == t && x.unread_at.is_none()));
         assert!(events.try_recv().is_err());
         run(&mut s, &t);
-        s.begin_turn(&t, "more").unwrap();
-        assert_eq!(unread(&s, &t), None);
+        for id in [&t, &kid.id] {
+            s.begin_turn(id, "more").unwrap();
+            assert_eq!(unread(&s, id), None);
+        }
     }
 
     #[test]

@@ -345,8 +345,7 @@ pub struct Thread {
     /// v16).
     pub handoff: Option<HandoffReason>,
     /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
-    /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
-    /// report to their parent (appended, v18).
+    /// milliseconds. A new turn clears it. Always `None` for side chats (appended, v18).
     pub unread_at: Option<i64>,
 }
 
