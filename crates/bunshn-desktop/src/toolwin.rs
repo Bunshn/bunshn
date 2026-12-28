@@ -397,6 +397,7 @@ impl BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))

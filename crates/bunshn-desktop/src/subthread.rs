@@ -1,10 +1,11 @@
 //! Sub-threads in their parent's chat: where their rows go (`workers.rs` draws them), what they
 //! ask there, and the chat of one in the side panel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
+use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
@@ -29,6 +30,8 @@ use crate::{BunshnApp, TIMELINE_PAGE};
 pub(crate) struct Kids {
     /// Each child's loaded chat, kept current by its events.
     pub tl: HashMap<ThreadId, TimelineState>,
+    /// Of these `tl` has the last reply only, or that is asked for (`Load::Reply`).
+    pub brief: HashSet<ThreadId>,
     /// Each child's turns: how many, and when the latest ran.
     pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
     /// The sub-thread shown in the side panel.
@@ -44,6 +47,7 @@ impl Default for Kids {
     fn default() -> Self {
         Self {
             tl: HashMap::new(),
+            brief: HashSet::new(),
             turns: HashMap::new(),
             panel: None,
             inputs: HashMap::new(),
@@ -168,49 +172,81 @@ impl BunshnApp {
         kids
     }
 
-    /// Ask for the chat of each sub-thread that has none yet.
+    /// Ask for the chat of each sub-thread as far as it is needed and not here yet: of a settled
+    /// one its last reply, until it is opened or works again. Those deeper down show only on the
+    /// working line and in the Work card, while they work or ask.
     // shortcut: a sub-thread shows its newest page only; page back like the main chat if people
     // read long sub-threads in the panel.
     pub(crate) fn load_kids(&mut self, cx: &mut Context<Self>) {
-        let missing: Vec<ThreadId> = self
-            .kid_threads()
-            .iter()
-            .map(|t| t.id.clone())
-            .filter(|id| !self.kids.tl.contains_key(id))
-            .collect();
-        for id in missing {
-            // A placeholder, so the page is asked for once.
-            self.kids.tl.insert(id.clone(), TimelineState::default());
-            self.request(
-                Request::GetTimelinePage {
-                    thread_id: id.clone(),
-                    before: None,
-                    limit: TIMELINE_PAGE,
-                },
-                cx,
-                move |app, reply, cx| match reply {
-                    Some(Ok(Response::TimelinePage {
-                        timeline,
-                        more,
-                        users_before,
-                    })) if app.kids.tl.contains_key(&id) => {
-                        let tl = TimelineState::from_page(timeline, more, users_before);
-                        app.kids.tl.insert(id.clone(), tl);
-                        app.sync_kid_list();
-                        app.load_kid_turns(id, cx);
-                        cx.notify();
-                    }
-                    // Without the placeholder, the next `load_kids` asks again.
-                    Some(Err(_)) => {
-                        app.kids.tl.remove(&id);
-                        app.sync_kid_list();
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            );
+        let due = |t: &Thread| {
+            let has = match self.kids.brief.contains(&t.id) {
+                true => Load::Reply,
+                false => Load::Page,
+            };
+            let has = self.kids.tl.contains_key(&t.id).then_some(has);
+            let load = Load::due(t, self.kids.panel.as_ref() == Some(&t.id), has)?;
+            Some((t.id.clone(), load))
+        };
+        let top = self.selected_thread();
+        let deeper = top.map(|t| busy_deeper(t, &self.threads));
+        let all = self.kid_threads().into_iter();
+        let all = all.chain(deeper.into_iter().flatten());
+        let all: Vec<_> = all.filter_map(due).collect();
+        for (id, load) in all {
+            self.load_kid(id, load, cx);
         }
         self.sync_kid_list();
+    }
+
+    fn load_kid(&mut self, id: ThreadId, load: Load, cx: &mut Context<Self>) {
+        // A placeholder, so it is asked for once. A reply that is here shows until the page is.
+        self.kids.tl.entry(id.clone()).or_default();
+        match load {
+            Load::Reply => self.kids.brief.insert(id.clone()),
+            Load::Page => self.kids.brief.remove(&id),
+        };
+        let req = Request::GetTimelinePage {
+            thread_id: id.clone(),
+            before: None,
+            limit: load.limit(TIMELINE_PAGE),
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            // More may have been asked for since.
+            let waits = app.kids.brief.contains(&id) == (load == Load::Reply);
+            if !waits || !app.kids.tl.contains_key(&id) {
+                return;
+            }
+            match reply {
+                Some(Ok(Response::TimelinePage { timeline, .. })) if !load.is_enough(&timeline) => {
+                    app.load_kid(id, Load::Page, cx);
+                }
+                Some(Ok(Response::TimelinePage {
+                    timeline,
+                    more,
+                    users_before,
+                })) => {
+                    let mut tl = TimelineState::from_page(timeline, more, users_before);
+                    let old = app.kids.tl.remove(&id);
+                    // The page does not say it, and its turns are known already.
+                    tl.turn_error = old.and_then(|old| old.turn_error);
+                    app.kids.tl.insert(id.clone(), tl);
+                    if app.kids.panel.as_ref() == Some(&id) {
+                        // Its rows are not those of the reply alone.
+                        app.kids.list.reset(0);
+                    }
+                    app.sync_kid_list();
+                    app.load_kid_turns(id, cx);
+                    cx.notify();
+                }
+                // Without the placeholder, the next `load_kids` asks again.
+                Some(Err(_)) => {
+                    app.kids.tl.remove(&id);
+                    app.sync_kid_list();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
     }
 
     /// A sub-thread's turns, also saying whether the last one went wrong before its events
@@ -297,6 +333,8 @@ impl BunshnApp {
                         shift: false,
                         secondary,
                     } = ev
+                        // Else it is meant for what is shown large.
+                        && !app.viewer_over(window.window_handle())
                     {
                         app.send_typed(&to, *secondary, window, cx);
                     }
@@ -307,7 +345,7 @@ impl BunshnApp {
         }
         self.kids.panel = Some(id);
         self.kids.list.reset(0);
-        self.sync_kid_list();
+        self.load_kids(cx);
         self.kids.list.set_follow_mode(FollowMode::Tail);
         self.set_panel_tab(PanelTab::Thread, window, cx);
     }
@@ -467,7 +505,7 @@ impl BunshnApp {
                     .items_end()
                     .gap(px(4.))
                     .when(!files.is_empty(), |d| {
-                        d.child(self.render_sent_files(&files, cx))
+                        d.child(self.render_sent_files(&t.id, &files, cx))
                     })
                     .when(!text.is_empty(), |d| {
                         d.child(

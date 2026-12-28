@@ -7,6 +7,7 @@
 
 mod frame;
 mod limit;
+mod passed;
 mod report;
 mod version;
 
@@ -15,7 +16,8 @@ pub use frame::{
     read_payload, response_id, welcome_protocol, write_frame,
 };
 pub use limit::Refusal;
-pub use report::{ChildReport, Document, answers as report_answers, answers_in};
+pub use passed::{PASSED_ON, PassedOn};
+pub use report::{ChildReport, Document, answers as report_answers, answers_in, not_ours};
 pub use version::Version;
 
 use serde::{Deserialize, Serialize};

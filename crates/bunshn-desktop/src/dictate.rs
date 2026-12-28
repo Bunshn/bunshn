@@ -151,7 +151,7 @@ impl BunshnApp {
             self.toggle_dictation(window, cx);
         }
         self.stop_reading(cx);
-        if matches!(self.preview, Some(crate::preview::Preview::Html)) {
+        if self.preview {
             self.close_preview(window, cx);
         }
     }

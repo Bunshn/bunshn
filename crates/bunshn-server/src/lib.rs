@@ -86,6 +86,7 @@ use bunshn_protocol::{
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
 use provider::ProviderAdapter;
+use questions::Whose;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use store::{Store, bad, internal, lock};
 use tokio::sync::{
@@ -167,9 +168,8 @@ impl Default for Timeouts {
 enum IfRestarting {
     /// Queued at the back; `user`: the user wrote it.
     Queue { user: bool },
-    /// It came from the queue: back to its place. With it, whether it answers a question
-    /// (`Store::pop_prompt`).
-    PutBack(bunshn_protocol::QueuedPrompt, bool),
+    /// It came from the queue (`Store::pop_prompt`): back to its place.
+    PutBack(bunshn_protocol::QueuedPrompt, store::Queued),
     /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
     /// stands.
     Resume,
@@ -334,9 +334,18 @@ impl Core {
             IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
             IfRestarting::Goal { .. } => true,
         };
-        let answer = matches!(keep, IfRestarting::PutBack(_, true));
-        // Their own message, and no answer to this thread's agent: `Store::pass_on`.
-        let own_words = user && !answer && !matches!(keep, IfRestarting::Goal { .. });
+        let queued = match &keep {
+            IfRestarting::PutBack(_, queued) => Some(*queued),
+            _ => None,
+        };
+        let answer = queued.is_some_and(|q| q.answer);
+        let from = match (user, answer) {
+            _ if matches!(keep, IfRestarting::Goal { .. }) => Whose::Other,
+            (true, false) => Whose::User(queued.map_or_else(store::now_ms, |q| q.written)),
+            (true, true) => Whose::Card,
+            (false, true) => Whose::MainAgent,
+            (false, false) => Whose::Other,
+        };
         let mut text = text;
         if !matches!(keep, IfRestarting::Goal { .. })
             && let Some(word) = bunshn_client::goals::command(&text)
@@ -389,7 +398,7 @@ impl Core {
             if store.restarting || store.setup_waits(&thread_id) {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
-                    IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
+                    IfRestarting::PutBack(prompt, queued) => store.requeue(&prompt, queued),
                     IfRestarting::Resume => Ok(()),
                     // From the queue it would go on without its goal.
                     IfRestarting::GoOn { goal: false } => {
@@ -430,10 +439,10 @@ impl Core {
                 }
                 begun.0.goal = run;
             }
-            if own_words {
-                store.user_began(&begun.1)?;
+            if let Whose::User(written) = from {
+                store.user_began(&begun.1, written)?;
             }
-            begun.0.before = store.about_questions(&begun.0.thread, &text, own_words, answer);
+            begun.0.before = store.about_questions(&begun.0.thread, &text, from);
             // Under the store lock: whoever sees the thread working finds it here.
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
@@ -778,7 +787,7 @@ impl Core {
                 }
                 let _held = attachments::hold(&files).map_err(bad)?;
                 let (full, made) = self.attach(&thread_id, &files, &text)?;
-                let done = self.steer(&thread_id, full, true).await;
+                let done = self.steer(&thread_id, full, true, store::now_ms()).await;
                 let data_dir = lock(&self.store).data_dir().to_path_buf();
                 if done.is_err() {
                     attachments::give_back(&data_dir, &thread_id, &made);
@@ -786,10 +795,12 @@ impl Core {
                 done.map(|()| Response::Ok)
             }
             Request::SendQueuedNow { thread_id, id } => {
-                let p = lock(&self.store).take_queued(&thread_id, id)?;
-                let sent = self.steer(&thread_id, p.text.clone(), p.user).await;
+                let (p, queued) = lock(&self.store).take_queued(&thread_id, id)?;
+                let sent = self
+                    .steer(&thread_id, p.text.clone(), p.user, queued.written)
+                    .await;
                 if sent.is_err() {
-                    lock(&self.store).requeue(&p, false)?;
+                    lock(&self.store).requeue(&p, queued)?;
                 }
                 sent.map(|()| Response::Ok)
             }
@@ -1457,7 +1468,13 @@ impl Core {
                 res
             }
             other => {
-                let archiving = matches!(other, Request::ArchiveThread { archived: true, .. });
+                let archiving = match &other {
+                    Request::ArchiveThread {
+                        thread_id,
+                        archived: true,
+                    } => lock(&self.store).subtree(thread_id)?,
+                    _ => Vec::new(),
+                };
                 // A thread that gets another harness; the agent it had must not stay.
                 let switched = match &other {
                     Request::SetThreadProvider {
@@ -1489,7 +1506,9 @@ impl Core {
                     }
                     _ => {}
                 }
-                if archiving && res.is_ok() {
+                if !archiving.is_empty() && res.is_ok() {
+                    let gone: Vec<_> = archiving.into_iter().map(ThreadId).collect();
+                    self.report_left(&gone).await;
                     self.end_archived_sessions().await;
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
@@ -1629,12 +1648,18 @@ impl Core {
             self.shared.close(id);
             self.end_session(id).await;
         }
+        let refused = lock(&self.store).refuse_all(&doomed.ids);
+        if let Err(e) = refused {
+            lock(&self.store).release_doomed(&doomed);
+            return Err(e);
+        }
+        let told = self.report_left(&doomed.ids).await;
         let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
         for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;
         }
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        let done = tokio::task::spawn_blocking(move || {
             let (cp, data_dir, root, prefix) = {
                 let s = lock(&store);
                 (
@@ -1689,7 +1714,13 @@ impl Core {
             Ok(Response::Ok)
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)
+        .flatten();
+        // One in the same checkout could not begin a turn until now.
+        for parent in told {
+            self.go_on(&parent).await;
+        }
+        done
     }
 
     /// Stop the agent processes and shells of archived threads: each agent holds hundreds of MB.
@@ -2918,13 +2949,13 @@ mod tests {
             let thread = p.default_thread_id;
             st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
             st.queue_prompt(&thread, "mine", true).unwrap();
-            let (popped, _) = st.pop_prompt(&thread, false).unwrap().unwrap();
+            let popped = st.pop_prompt(&thread, false).unwrap().unwrap();
             // The update starts between the queue being read and the prompt being sent.
             st.restarting = true;
             (thread, popped)
         };
-        let text = popped.text.clone();
-        let keep = IfRestarting::PutBack(popped, false);
+        let text = popped.0.text.clone();
+        let keep = IfRestarting::PutBack(popped.0, popped.1);
         server.core.start_prompt(thread, text, keep).await.unwrap();
         let queue: Vec<(String, bool)> = {
             let st = lock(&server.core.store);

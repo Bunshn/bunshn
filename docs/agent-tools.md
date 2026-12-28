@@ -69,14 +69,17 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 `questions.rs`. A sub-thread calls `ask_user`, writes its reply and ends its turn. Then the questions open as a request of the thread, which needs the user, and wait in the store, also over a restart; no agent has to stay open. Codex's own questions at the end of a turn go the same way, also in a main thread. A turn that fails or is stopped asks nothing.
 
-- **They close** with the user's answers (next prompt of the thread, "question: answer"), a decline, a message of the user's to the thread, or an answer passed on. Whatever agents and automations send waits in the queue.
+- **They close** with the user's answers (next prompt of the thread, "question: answer"), a decline, a message of the user's to the thread, an answer passed on, or the user archiving or deleting the thread, which declines them (an agent cannot archive a thread that asks). Whatever agents and automations send waits in the queue, and so does what the user had queued there before the question (`prompt_queue.written`), unless they send it now.
 - **The parent** gets no report while they are open. The report of the turn after the answers says "The user answered:" with each question; after a decline the report goes at once, with "The user did not answer:". `wait_thread` gives the same as `answers`.
-- **Passing on:** `send_message` with `answer: true` closes them as "Answered in the chat". Only an agent above the thread, and only in a turn that the user's own message began after the questions came (`turns.by_user`); a report, another agent, an automation, "Go on" and a goal begin none such. It never answers a request for permission, nor a question of a running turn. With each message of the user's the agent is told which sub-threads wait and what they ask.
-- **An answer is no go-ahead:** the sub-thread and the main agent are told so with it. What Bunshn says there, and that sub-threads ask with `ask_user`, goes in front of the prompt and is not stored in the chat.
+- **Passing on:** `send_message` with `answer: true`. Only an agent above the thread, and only in a turn that began with the user's own message, written after the questions came (`turns.user_wrote_at`, not when the turn began); a report, another agent, an automation, "Go on" and a goal begin none such. It never answers a request for permission, nor a question of a running turn. With each message of the user's the agent is told which sub-threads wait and what they ask.
+- **Passed on is not confirmed:** the server cannot check that it is what the user wrote, so it says so everywhere. The sub-thread's prompt begins "Passed on by the main agent: " (`PASSED_ON`), its agent is told that the user did not confirm it, the report has it under "Not confirmed by the user:", and the main chat gets a system message with the thread, the questions and the text (`bunshn_protocol::PassedOn`, by its `message_id`).
+- **Nobody else says what the user answered:** in what agents and automations send, lines like those of a report or an answer, or that begin with "[Bunshn", are marked as quotes (`not_ours`).
+- **What a card shows** is on one line, with hidden and direction-changing characters written out, and limited in length and number.
+- **An answer is never a go-ahead:** the sub-thread and the main agent are told so with it. What Bunshn says there, and that sub-threads ask with `ask_user`, goes in front of the prompt and is not stored in the chat.
 
 ### After a report
 
-The apps show the outcome, the document and the answers of a sub-thread's report. So an agent is told, in the instructions and in front of each report, to add one short sentence and to repeat nothing, but to say so when it disagrees. Sub-threads are told to call `show` for a result that is a document.
+The apps show the outcome, the document and the answers of a sub-thread's report. So an agent is told, in the instructions and in front of each report, to add one short sentence and to repeat nothing, but to say what failed and what the user must decide, and to say so when it disagrees. Sub-threads are told to call `show` for a result that is a document.
 
 ### Look-ups
 

@@ -219,6 +219,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 13. Chat content
 
 - [ ] A ```` ```mermaid ```` fence in a reply renders as a diagram (a ```` ```plantuml ```` one stays code); a broken one shows the error and the source. Maximise (or click) opens the viewer: zoom, 1:1, drag, copy source, Esc closes.
+- [ ] A click on a picture in a reply, on one you sent and on one in a Markdown file shows it large: wheel, drag, double-click, `+`/`-`/`0`. Esc closes it and does not answer a waiting approval.
 - [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tab with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.

@@ -1812,6 +1812,7 @@ impl BunshnApp {
         });
         // A page looks like a reply in the chat.
         self.chat_row()
+            .debug_selector(|| "file-page".into())
             .flex_1()
             .min_h_0()
             .px_0()

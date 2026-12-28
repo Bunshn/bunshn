@@ -99,6 +99,7 @@ mod turns;
 mod unsent;
 mod update;
 mod updater;
+mod viewer;
 mod window_place;
 mod windows;
 mod workers;
@@ -202,6 +203,10 @@ struct BunshnApp {
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
+    /// Where the working line shows it, a line each.
+    work_open: bunshn_client::workers::Opened,
+    /// The lines under the pointer, of this chat.
+    work_held: Option<(ThreadId, workers::Lines)>,
     below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
@@ -349,12 +354,14 @@ struct BunshnApp {
     scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
-    /// A diagram maximised over the window.
-    viewer: Option<diagram::Viewer>,
+    /// A diagram or a picture shown large over a window.
+    viewer: Option<viewer::Viewer>,
+    /// What had the keyboard before the last press of the mouse.
+    pressed_from: Option<FocusHandle>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
-    /// The content open in the Preview tab.
-    preview: Option<preview::Preview>,
+    /// The Preview tab has a page.
+    preview: bool,
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
@@ -434,6 +441,8 @@ impl BunshnApp {
                 this.limits_look(cx);
             }
             match ev {
+                // Meant for what is shown large.
+                InputEvent::PressEnter { .. } if this.viewer_over(window.window_handle()) => {}
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
@@ -664,8 +673,9 @@ impl BunshnApp {
             scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
+            pressed_from: None,
             html: Default::default(),
-            preview: None,
+            preview: false,
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
@@ -730,6 +740,8 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
+            work_open: Default::default(),
+            work_held: None,
             below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
@@ -1205,9 +1217,10 @@ impl BunshnApp {
         };
         self.loading = true;
         self.kids.tl.clear();
+        self.kids.brief.clear();
         self.kids.turns.clear();
-        self.load_kids(cx);
-        self.look_at_brought(&id, cx);
+        let open = id.clone();
+        // Before all else, so that the chat does not wait for its sub-threads.
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1236,6 +1249,8 @@ impl BunshnApp {
                 cx.notify();
             },
         );
+        self.load_kids(cx);
+        self.look_at_brought(&open, cx);
     }
 
     /// Fetch the page before the oldest loaded message and put it on top.
@@ -2130,6 +2145,9 @@ impl Render for BunshnApp {
             self.sync_timeline(v.status == ThreadStatus::Working);
             self.asks_came(cx);
         }
+        if max || in_overview {
+            self.leave_lines();
+        }
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
@@ -2269,6 +2287,7 @@ impl Render for BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
@@ -2391,7 +2410,13 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
-        if !cmd.for_every_window() && !self.in_main_window(window) {
+        let every = cmd.for_every_window();
+        // Behind it nobody sees what the key does.
+        if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
+            return;
+        }
+        if !every && !self.in_main_window(window) {
+            self.close_viewer_in(self.main, cx);
             return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
         }
         match cmd {
@@ -2644,7 +2669,10 @@ fn main() {
             return;
         }
         let bt = std::backtrace::Backtrace::force_capture();
-        let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+        let version = env!("CARGO_PKG_VERSION");
+        let text = format!("{at} {version} panic: {info}\n{bt}\n");
+        let _ = append_log(&log, &text, 1 << 20);
         default_hook(info);
     }));
     let note = |text: &str| {

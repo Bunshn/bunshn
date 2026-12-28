@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
@@ -52,6 +56,7 @@ import uniffi.bunshn_mobile_core.LineMark
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Task
 import uniffi.bunshn_mobile_core.TaskState
+import uniffi.bunshn_mobile_core.WorkRow
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
 import uniffi.bunshn_mobile_core.WorkerState
@@ -224,9 +229,10 @@ fun BesideLine(app: App, item: Item.Beside, online: Boolean) = Column {
 /** Above the message box: what the chat does now and what works below it, and under that the plan.
  * With `asked` a request has its own row there, and the plan gives way. */
 @Composable
-fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: () -> Unit, onWork: () -> Unit) = key(chat.key) {
+fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: () -> Unit, onWork: () -> Unit, onOpen: (Worker) -> Unit) = key(chat.key) {
     val core = app.core
-    val line by produceState(core.workingLine(), version) {
+    var folded by remember { mutableIntStateOf(0) }
+    val line by produceState(core.workingLine(), version, folded) {
         value = core.workingLine()
         while (value != null) {
             delay(1000)
@@ -243,8 +249,21 @@ fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: ()
     ) {
         Column {
             now?.let {
-                val opens = waits || it.below.isNotEmpty() || it.mark == LineMark.WAITS
-                Now(it, if (opens) (if (waits) onRequest else onWork) else null)
+                val fold: () -> Unit = {
+                    core.foldWork()
+                    folded++
+                }
+                it.room?.let { room ->
+                    Lines(it.rows, room.toInt(), onOpen)
+                    HorizontalDivider(color = colours.outlineVariant)
+                }
+                val opens = when {
+                    waits -> onRequest
+                    it.folds -> fold
+                    it.below.isNotEmpty() || it.mark == LineMark.WAITS -> onWork
+                    else -> null
+                }
+                Now(it, opens, fold, onWork)
             }
             if (now != null && plan) HorizontalDivider(Modifier.padding(start = 42.dp), color = colours.outlineVariant)
             if (plan) Plan(chat.tasks)
@@ -252,17 +271,60 @@ fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: ()
     }
 }
 
+/** What works below, a line each, with room for so many: it keeps that while some end, or the chat would move. */
 @Composable
-private fun Now(line: WorkingLine, onOpen: (() -> Unit)?) {
+private fun Lines(rows: List<WorkRow>, room: Int, onOpen: (Worker) -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    // The keyboard takes its part of the window.
+    val free = with(LocalDensity.current) {
+        (LocalWindowInfo.current.containerSize.height - WindowInsets.ime.getBottom(this)).toDp()
+    }
+    Column(Modifier.fillMaxWidth().height(minOf(LINE * room, free * 0.3f)).verticalScroll(rememberScrollState())) {
+        for (row in rows) key(row.worker.key) {
+            val worker = row.worker
+            Row(
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpen(worker) }.height(LINE)
+                    .padding(start = 12.dp + 20.dp * row.depth.toInt().coerceAtMost(4), end = 12.dp),
+                Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(worker.kind.icon()), null, Modifier.size(18.dp))
+                Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                    Text(
+                        worker.title, fontWeight = FontWeight.Medium,
+                        fontFamily = if (worker.kind == WorkerKind.COMMAND) LocalCodeFont.current else null,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (worker.line.isNotEmpty()) Text(
+                        worker.line, Modifier.weight(1f), muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (worker.time.isNotEmpty()) Text(worker.time, color = muted, style = small, maxLines = 1)
+                StateMark(worker.state, worker.asking)
+            }
+        }
+    }
+}
+
+private val LINE = 40.dp
+
+/** `onFold` is for the chevron, `onWork` for the button at the end; both only if something works below. */
+@Composable
+private fun Now(line: WorkingLine, onOpen: (() -> Unit)?, onFold: () -> Unit, onWork: () -> Unit) {
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
     val body = MaterialTheme.typography.bodyMedium
     val small = MaterialTheme.typography.bodySmall
-    val what = if (line.mark == LineMark.NEEDS_YOU) "Show the request" else "Show the work"
+    val open = line.room != null
+    val what = when {
+        line.mark == LineMark.NEEDS_YOU -> "Show the request"
+        open -> "Hide the work"
+        else -> "Show the work"
+    }
     Row(
         Modifier.fillMaxWidth().then(if (onOpen != null) Modifier.clickable(onClickLabel = what, onClick = onOpen) else Modifier)
-            .padding(12.dp, 9.dp),
-        Arrangement.spacedBy(12.dp),
+            .padding(12.dp, if (line.folds) 0.dp else 9.dp),
+        Arrangement.spacedBy(12.dp), if (line.below.isEmpty()) Alignment.CenterVertically else Alignment.Top,
     ) {
         Box(Modifier.size(18.dp, 20.dp), Alignment.Center) {
             when (line.mark) {
@@ -289,8 +351,16 @@ private fun Now(line: WorkingLine, onOpen: (() -> Unit)?) {
                         Text(its.text, color = muted, style = small, maxLines = 1)
                     }
                 }
-                Icon(painterResource(R.drawable.chevron_up), null, Modifier.size(16.dp), tint = muted)
             }
+        }
+        if (line.folds) Row(Modifier.align(Alignment.CenterVertically)) {
+            val button = @Composable { icon: Int, says: String, onClick: () -> Unit ->
+                Box(Modifier.size(48.dp).clickable(onClickLabel = says, role = Role.Button, onClick = onClick), Alignment.Center) {
+                    Icon(painterResource(icon), says, Modifier.size(17.dp), tint = muted)
+                }
+            }
+            button(if (open) R.drawable.chevron_down else R.drawable.chevron_up, if (open) "Fold" else "Unfold", onFold)
+            button(R.drawable.list_tree, "All work", onWork)
         }
     }
 }

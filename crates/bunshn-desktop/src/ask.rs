@@ -27,7 +27,7 @@ const HELD: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(crate) struct Asked {
     /// The card in view that waits for an answer, and since when it is.
-    card: Rc<Cell<Option<(u64, Instant)>>>,
+    pub(crate) card: Rc<Cell<Option<(u64, Instant)>>>,
     /// The last time Enter went down.
     enter: Option<Instant>,
     /// Which of its questions each request shows.
@@ -91,12 +91,12 @@ impl BunshnApp {
         .size_0()
     }
 
-    /// Whether a key may answer the approval that waits. Not while a dialog is open: that can come
-    /// with the keyboard still in the message box, and the key is meant for it.
+    /// Whether a key may answer the approval that waits. Not while a dialog or a picture is open:
+    /// that can come with the keyboard still in the message box, and the key is meant for it.
     pub(crate) fn ask_seen(&self, window: &mut Window, cx: &mut App) -> bool {
         self.ask_row().is_some_and(|(row, key)| {
             shows(&self.tl_list, row) && seen(self.asked.card.get(), key, Instant::now())
-        }) && !window.has_active_dialog(cx)
+        }) && !self.covered(window, cx)
     }
 
     /// Enter in the message box. It allows the approval that waits (or goes on to the next question
@@ -473,6 +473,251 @@ mod tests {
                         assert!(answers.contains(&d), "{d:?} of {answers:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Esc closes a picture shown large and answers nothing; the next one is for the card again.
+    #[gpui_kit::test]
+    fn no_key_reaches_the_card_behind_a_picture(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+        });
+        picture(&app, cx);
+        for key in ["enter", "space"] {
+            press(key, cx);
+            assert!(app.read_with(cx, |app, _| app.viewer.is_some()), "{key}");
+        }
+        press("escape", cx);
+        draw(cx);
+        assert_eq!(answered(&asked), 0);
+        assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+        std::thread::sleep(super::SEEN + Duration::from_millis(20));
+        press("escape", cx);
+        assert_eq!(answered(&asked), 1);
+    }
+
+    /// Nobody has seen a card that came behind a picture: its time starts when the picture closes.
+    #[gpui_kit::test]
+    fn a_card_that_came_behind_a_picture_is_new_after_it(cx: &mut TestAppContext) {
+        let answers = ["escape", "enter"].map(|key| {
+            let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+            let card = app.update_in(cx, |app, window, cx| {
+                app.input.update(cx, |i, cx| i.focus(window, cx));
+                let card = app.tl.items.pop().expect("the card");
+                app.sync_timeline(false);
+                cx.notify();
+                card
+            });
+            draw(cx);
+            picture(&app, cx);
+            app.update(cx, |app, cx| {
+                app.tl.items.push(card);
+                app.sync_timeline(false);
+                cx.notify();
+            });
+            draw(cx);
+            draw(cx);
+            std::thread::sleep(
+                super::SEEN.max(bunshn_client::asks::QUIET) + Duration::from_millis(20),
+            );
+            press("escape", cx);
+            assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
+            press(key, cx);
+            answered(&asked)
+        });
+        assert_eq!(answers, [0, 0], "Esc, Enter");
+    }
+
+    /// The keyboard went to a box behind the picture, and Enter came before the next frame.
+    #[gpui_kit::test]
+    fn enter_sends_nothing_from_a_box_behind_a_picture(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        let kid = bunshn_protocol::ThreadId("t2".into());
+        app.update_in(cx, |app, window, cx| {
+            let mut t = crate::drawn::working(2);
+            t.parent_id = Some(bunshn_protocol::ThreadId("t1".into()));
+            app.threads.push(t);
+            app.open_kid_panel(kid.clone(), window, cx);
+        });
+        draw(cx);
+        let boxes = app.read_with(cx, |app, _| {
+            [app.input.clone(), app.kids.inputs[&kid].clone()]
+        });
+        for (at, input) in boxes.into_iter().enumerate() {
+            for covered in [true, false] {
+                app.update_in(cx, |_, window, cx| {
+                    input.update(cx, |i, cx| i.set_value("hello", window, cx));
+                });
+                if covered {
+                    picture(&app, cx);
+                }
+                cx.update(|window, cx| {
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+                });
+                cx.run_until_parked();
+                let left = input.read_with(cx, |i, _| i.value().to_string());
+                assert_eq!(left.trim() == "hello", covered, "box {at}: {left:?}");
+                if covered {
+                    assert_eq!(answered(&asked), 0);
+                }
+                app.update(cx, |app, cx| app.close_viewer(cx));
+                draw(cx);
+            }
+        }
+    }
+
+    /// A picture, larger than the window, shown over the main one.
+    fn picture(app: &Entity<crate::BunshnApp>, cx: &mut VisualTestContext) {
+        app.update_in(cx, |app, window, cx| {
+            app.note_press(window, cx);
+            let source = crate::linked_image::Source::Web("https://a.test/a.png".parse().unwrap());
+            app.linked_images.update(cx, |cache, _| {
+                if cache.state(&source).is_none() {
+                    cache.put(source.clone(), 3000, 2000)
+                }
+            });
+            app.open_picture(source, window, cx);
+        });
+        draw(cx);
+    }
+
+    /// Down and up: a button takes Enter and Space only then.
+    fn press(key: &'static str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    }
+
+    /// How many answers, or messages, went to the server.
+    fn answered(asked: &async_channel::Receiver<crate::net::Cmd>) -> usize {
+        let all = std::iter::from_fn(|| asked.try_recv().ok());
+        let answer = |c: &crate::net::Cmd| {
+            matches!(
+                c.req,
+                Request::AnswerApproval { .. }
+                    | Request::AnswerQuestion { .. }
+                    | Request::AllowWithKeys { .. }
+                    | Request::SendPrompt { .. }
+            )
+        };
+        let all: Vec<_> = all.collect();
+        let n = all.iter().filter(|c| answer(c)).count();
+        all.into_iter().for_each(|c| std::mem::forget(c.reply));
+        n
+    }
+
+    /// The button with the percentage goes when it is pressed, and the keyboard was on it.
+    #[gpui_kit::test]
+    fn a_button_that_goes_leaves_the_keyboard_in_the_viewer(cx: &mut TestAppContext) {
+        for tabs in 1..=12 {
+            let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+            picture(&app, cx);
+            press("+", cx);
+            draw(cx);
+            assert!(cx.debug_bounds("image-fit").is_some());
+            // Copy, download, close, and this one.
+            for _ in 0..4 {
+                press("tab", cx);
+                draw(cx);
+            }
+            press("enter", cx);
+            draw(cx);
+            assert!(cx.debug_bounds("image-fit").is_none(), "it was pressed");
+            for _ in 0..tabs {
+                press("tab", cx);
+                draw(cx);
+            }
+            press("enter", cx);
+            assert_eq!(answered(&asked), 0, "after {tabs}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_allow_while_a_picture_is_open(cx: &mut TestAppContext) {
+        any_keys(("Bash", r#"{"command":"ls"}"#), cx);
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_send_a_key_while_a_picture_is_open(cx: &mut TestAppContext) {
+        let keys = r#"{"name":"x","source":"npx x","keys":["API_KEY"]}"#;
+        any_keys(("bunshn__add_mcp_server", keys), cx);
+    }
+
+    #[gpui_kit::test]
+    fn no_keys_pick_while_a_picture_is_open(cx: &mut TestAppContext) {
+        any_keys(("AskUserQuestion", "{}"), cx);
+    }
+
+    /// Whatever has the keyboard, and whatever is pressed, nothing is answered.
+    fn any_keys(ask: (&str, &str), cx: &mut TestAppContext) {
+        use crate::timeline::Item;
+        let (app, asked, cx) = waiting(ask, cx);
+        if ask.0 == "AskUserQuestion" {
+            app.update_in(cx, |app, window, cx| {
+                app.tl.apply(bunshn_protocol::Event::QuestionAsked {
+                    thread_id: bunshn_protocol::ThreadId("t1".into()),
+                    approval_id: ApprovalId("a".into()),
+                    questions: vec![bunshn_protocol::Question {
+                        header: String::new(),
+                        question: "Which?".into(),
+                        options: vec![bunshn_protocol::QuestionOption {
+                            label: "One".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: true,
+                        allow_other: true,
+                    }],
+                });
+                app.ensure_question_inputs(window, cx);
+                cx.notify();
+            });
+            draw(cx);
+        }
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        // The same presses each time, in no order.
+        let mut seed = 7_u32;
+        for step in 0..240 {
+            if app.read_with(cx, |app, _| app.viewer.is_none()) {
+                picture(&app, cx);
+            }
+            // Now and then the keyboard is behind it, before it is drawn again: in the message
+            // box, the card's field, or up to all of the card's buttons.
+            if step % 3 == 0 {
+                app.update_in(cx, |app, window, cx| match step / 3 % 4 {
+                    0 => app.input.update(cx, |i, cx| i.focus(window, cx)),
+                    1 => window.focus(&app.chat_focus, cx),
+                    2 => match app.tl.items.last() {
+                        Some(Item::Approval(a)) if !a.keys.is_empty() => {
+                            a.keys[0].1.clone().update(cx, |i, cx| i.focus(window, cx))
+                        }
+                        _ => window.focus(&app.focus, cx),
+                    },
+                    _ => {
+                        app.input.update(cx, |i, cx| i.focus(window, cx));
+                        for _ in 0..step / 12 % 6 {
+                            window.focus_prev(cx);
+                        }
+                    }
+                });
+            }
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let key = ["tab", "enter", "space", "escape", "shift-tab", "enter"]
+                [(seed >> 16) as usize % 6];
+            press(key, cx);
+            assert_eq!(answered(&asked), 0, "{key} at {step}, {}", ask.0);
+            let picked = app.read_with(cx, |app, _| match app.tl.items.last() {
+                Some(Item::Approval(a)) => a.picks.iter().any(|p| !p.is_empty()),
+                _ => false,
+            });
+            assert!(!picked, "{key} at {step}");
+            if seed & 0x10000 == 0 {
+                draw(cx);
             }
         }
     }
