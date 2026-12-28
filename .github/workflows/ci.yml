@@ -145,7 +145,7 @@ jobs:
         run: echo "::warning title=Re-run::This is attempt $GITHUB_RUN_ATTEMPT. A check that failed before and passes now is flaky until shown otherwise."
       - run: |
           jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
-            .changes.outputs as $o | (if $o.packages == "" then "false" else "true" end) as $crates
+            .changes.outputs as $o | (if ($o.packages // "") == "" then "false" else "true" end) as $crates
             | .changes.result == "success" and .deps.result == "success"
             and (.lint | ran($crates)) and (.test | ran($crates)) and (.install | ran($o.install)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
