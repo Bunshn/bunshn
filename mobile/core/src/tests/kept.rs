@@ -933,3 +933,302 @@ fn automations_stay_without_the_computer_and_when_it_is_back() {
     phone.event(12, Event::AutomationSaved(daily("y")));
     assert_eq!(names(), ["x", "y"]);
 }
+
+/// "a" is over the settled "k", with a page of `limit` messages for each.
+fn family(phone: &Phone) {
+    let mut list = snapshot(&["a", "k", "w"]);
+    for t in &mut list.threads[1..] {
+        t.parent_id = Some(tid("a"));
+        t.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+    }
+    list.threads[1].settled_at = Some(1);
+    phone.at(10, 10);
+    phone.hear(NetMsg::Online(Some(list), vec![]));
+}
+
+/// The chat pages asked for since, each answered with one message that says how long it is.
+fn pages(phone: &Phone, role: Role) -> Vec<(String, u32)> {
+    pages_at(phone, role, 1)
+}
+
+/// The same, where the newest message of each chat is the `n`-th.
+fn pages_at(phone: &Phone, role: Role, n: i64) -> Vec<(String, u32)> {
+    let mut asked = Vec::new();
+    while let Ok((id, req)) = phone.requests.try_recv() {
+        let reply = match req {
+            Request::GetTimelinePage {
+                thread_id, limit, ..
+            } => {
+                let text = match n {
+                    1 => format!("{} {limit}", thread_id.0),
+                    _ => format!("{} {limit} no. {n}", thread_id.0),
+                };
+                asked.push((thread_id.0, limit));
+                page(vec![msg(n, role, &text)])
+            }
+            Request::GetTurns { .. } => Response::Turns(vec![TurnInfo {
+                started_at: 5,
+                finished_at: Some(9),
+                ..log::tests::turn(Some(true), false)
+            }]),
+            _ => Response::Ok,
+        };
+        phone.hear(NetMsg::Response(id, Ok(reply)));
+    }
+    asked
+}
+
+fn card(phone: &Phone, id: &str) -> crate::work::Worker {
+    let me = lock(&phone.core.inner);
+    me.state.kid_worker(&tid(id)).unwrap()
+}
+
+#[test]
+fn a_settled_sub_thread_loads_its_reply_and_its_page_when_it_is_opened() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    let asked = pages(&phone, Role::Assistant);
+    let (whole, reply) = (|id: &str| (id.to_owned(), PAGE), ("k".to_owned(), 1));
+    assert_eq!(asked, [whole("a"), reply, whole("w")]);
+    let k = card(&phone, "k");
+    assert_eq!((&*k.line, k.state), ("k 1", crate::work::WorkerState::Done));
+    phone.core.open("k".into());
+    assert_eq!(pages(&phone, Role::Assistant), [whole("k")]);
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+    phone.core.leave();
+    phone.core.open("k".into());
+    assert!(pages(&phone, Role::Assistant).is_empty(), "it is here");
+}
+
+#[test]
+fn a_settled_sub_thread_that_works_again_loads_its_page_once() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    pages(&phone, Role::Assistant);
+    phone.event(
+        11,
+        Event::ThreadUpdated(Thread {
+            parent_id: Some(tid("a")),
+            status: ThreadStatus::Working,
+            ..thread("k", "p", 9)
+        }),
+    );
+    phone.event(12, Event::ThreadUpdated(thread("c", "p", 9)));
+    assert_eq!(pages(&phone, Role::Assistant), [("k".to_owned(), PAGE)]);
+}
+
+#[test]
+fn a_settled_sub_thread_whose_last_message_is_no_reply_loads_its_page() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    let asked = pages(&phone, Role::System);
+    let its: Vec<_> = asked.iter().filter(|(id, _)| id == "k").collect();
+    assert_eq!(its, [&("k".to_owned(), 1), &("k".to_owned(), PAGE)]);
+}
+
+#[test]
+fn a_kept_reply_is_enough_for_the_card_but_not_to_open_it() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    pages(&phone, Role::Assistant);
+    let phone = start(phone.stop());
+    phone.at(10, 10);
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.core.open("a".into());
+    phone.settled();
+    assert!(pages(&phone, Role::Assistant).is_empty(), "nothing is new");
+    assert_eq!(card(&phone, "k").line, "k 1");
+    phone.core.open("k".into());
+    assert_eq!(pages(&phone, Role::Assistant), [("k".to_owned(), PAGE)]);
+    // A page that is kept is not put away for the reply alone.
+    phone.core.leave();
+    lock(&phone.core.inner).kept_online(true);
+    phone.core.open("a".into());
+    phone.settled();
+    pages(&phone, Role::Assistant);
+    let phone = start(phone.stop());
+    phone.hear(gone());
+    phone.core.open("k".into());
+    phone.settled();
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+}
+
+/// All of "k" is on the disk, and its card was looked at since the app began.
+fn k_is_kept() -> Phone {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("k".into());
+    pages(&phone, Role::Assistant);
+    start(phone.stop())
+}
+
+#[test]
+fn an_old_copy_on_the_phone_does_not_stand_for_the_new_chat() {
+    let phone = k_is_kept();
+    // Too much has happened to say what: all that is kept may be old.
+    family(&phone);
+    phone.core.open("a".into());
+    // What is kept is there before the computer answers.
+    phone.settled();
+    pages_at(&phone, Role::Assistant, 2);
+    assert_eq!(card(&phone, "k").line, "k 1 no. 2");
+    phone.core.open("k".into());
+    phone.settled();
+    assert_eq!(
+        pages_at(&phone, Role::Assistant, 2),
+        [("k".to_owned(), PAGE)]
+    );
+    assert_eq!(phone.says(), [format!("k {PAGE} no. 2")]);
+}
+
+#[test]
+fn a_chat_that_is_kept_whole_opens_whole_without_the_computer() {
+    let phone = k_is_kept();
+    family(&phone);
+    phone.core.open("a".into());
+    // The computer answers before the storage does, or after.
+    pages(&phone, Role::Assistant);
+    phone.settled();
+    pages(&phone, Role::Assistant);
+    assert_eq!(card(&phone, "k").line.split(' ').next(), Some("k"));
+    phone.hear(gone());
+    phone.core.open("k".into());
+    phone.settled();
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+}
+
+/// On Wi-Fi the timer goes off until nothing more is asked for. What was, in order.
+fn in_the_background(phone: &Phone) -> Vec<String> {
+    let mut all = Vec::new();
+    for _ in 0..20 {
+        let me = lock(&phone.core.inner);
+        let conn = me.conn;
+        drop(me);
+        let fetch = crate::kept::Back::Fetch;
+        let told: Arc<dyn Listener> = phone.told.clone();
+        crate::kept::back(&phone.core.inner, &told, conn, fetch);
+        let me = lock(&phone.core.inner);
+        let keeps = |p: &&Pending| matches!(p, Pending::Keep(..));
+        assert!(me.pending.values().filter(keeps).count() <= 1);
+        drop(me);
+        let asked = pages(phone, Role::Assistant);
+        assert!(asked.iter().all(|(_, limit)| *limit == PAGE));
+        all.extend(asked.into_iter().map(|(id, _)| id));
+    }
+    all
+}
+
+/// "a" over five settled ones, of which "k3" was last at work.
+fn settled_family(phone: &Phone) {
+    let mut list = snapshot(&["a", "k1", "k2", "k3", "k4", "k5"]);
+    for (t, at) in list.threads[1..].iter_mut().zip([3, 4, 9, 2, 1]) {
+        t.parent_id = Some(tid("a"));
+        t.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+        (t.settled_at, t.updated_at) = (Some(1), at);
+    }
+    phone.at(10, 10);
+    phone.hear(NetMsg::Online(Some(list), vec![]));
+}
+
+#[test]
+fn all_of_the_settled_ones_comes_in_the_background_on_wi_fi_only() {
+    let phone = start(folder());
+    settled_family(&phone);
+    phone.core.open("a".into());
+    // Nothing is fetched beside what the user waits for.
+    *phone.told.6.lock().unwrap() = true;
+    let conn = lock(&phone.core.inner).conn;
+    let told: Arc<dyn Listener> = phone.told.clone();
+    let fetch = crate::kept::Back::Fetch;
+    crate::kept::back(&phone.core.inner, &told, conn, fetch);
+    *phone.told.6.lock().unwrap() = false;
+    let asked = pages(&phone, Role::Assistant);
+    assert_eq!(asked.iter().filter(|(_, n)| *n == PAGE).count(), 1);
+    assert!(in_the_background(&phone).is_empty(), "it would cost");
+    *phone.told.6.lock().unwrap() = true;
+    assert_eq!(in_the_background(&phone), ["k3", "k2", "k1", "k4", "k5"]);
+    assert_eq!(card(&phone, "k3").line, "k3 1", "the card stays light");
+    phone.hear(gone());
+    phone.core.open("k5".into());
+    phone.settled();
+    assert_eq!(phone.says(), [format!("k5 {PAGE}")]);
+}
+
+#[test]
+fn what_is_kept_and_did_not_change_is_not_fetched_again() {
+    let phone = start(folder());
+    settled_family(&phone);
+    *phone.told.6.lock().unwrap() = true;
+    phone.core.open("a".into());
+    pages(&phone, Role::Assistant);
+    assert_eq!(in_the_background(&phone).len(), 5);
+    // Away for so long that nobody says what happened.
+    let phone = start(phone.stop());
+    *phone.told.6.lock().unwrap() = true;
+    settled_family(&phone);
+    phone.core.open("a".into());
+    phone.settled();
+    pages(&phone, Role::Assistant);
+    assert!(in_the_background(&phone).is_empty(), "each ends the same");
+    lock(&phone.core.inner).kept_online(true);
+    phone.core.open("a".into());
+    phone.settled();
+    pages_at(&phone, Role::Assistant, 2);
+    assert_eq!(in_the_background(&phone).len(), 5, "each says more");
+}
+
+#[test]
+fn a_chat_in_memory_stays_whole_when_its_reply_comes() {
+    let phone = start(folder());
+    phone.core.keep_chats(false);
+    family(&phone);
+    phone.core.open("a".into());
+    phone.core.open("k".into());
+    pages(&phone, Role::Assistant);
+    phone.core.leave();
+    // The connection comes back.
+    phone.hear(gone());
+    family(&phone);
+    lock(&phone.core.inner).load(true);
+    pages_at(&phone, Role::Assistant, 2);
+    assert_eq!(card(&phone, "k").line, "k 1 no. 2");
+    phone.hear(gone());
+    phone.core.open("k".into());
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+}
+
+#[test]
+fn a_store_full_of_older_chats_still_takes_a_settled_one_whole() {
+    let day = 24 * 60 * 60 * 1000;
+    // Read before the settled one, or after it.
+    for (read_at, whole) in [(-day, true), (day, false)] {
+        let dir = read(&["b"]).stop();
+        edit_list(&dir, |list| {
+            list["chats"]["b"]["size"] = 15_800_000.into();
+            list["chats"]["b"]["read"] = (now_ms() + read_at).into();
+        });
+        let phone = start(dir);
+        *phone.told.6.lock().unwrap() = true;
+        let mut list = snapshot(&["b", "a", "k"]);
+        let k = &mut list.threads[2];
+        k.parent_id = Some(tid("a"));
+        k.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+        k.settled_at = Some(1);
+        phone.at(10, 10);
+        phone.hear(NetMsg::Online(Some(list), vec![]));
+        phone.core.open("a".into());
+        pages(&phone, Role::Assistant);
+        let asked = in_the_background(&phone);
+        assert_eq!(asked.contains(&"k".to_owned()), whole);
+        assert!(phone.files().contains(&"t-b.json".to_owned()));
+        phone.hear(gone());
+        phone.core.open("k".into());
+        phone.settled();
+        let limit = if whole { PAGE } else { 1 };
+        assert_eq!(phone.says(), [format!("k {limit}")]);
+    }
+}

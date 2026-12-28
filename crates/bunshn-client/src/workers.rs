@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_protocol::{
-    Goal, GoalStatus, LimitStop, Project, Provider, Run, Thread, ThreadId, ThreadOrigin,
-    ThreadStatus, Workspace,
+    Goal, GoalStatus, LimitStop, Project, Provider, Role, Run, Thread, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, Workspace,
 };
 use serde_json::Value;
 
@@ -161,6 +161,47 @@ pub fn under<'a>(top: &'a Thread, threads: &'a [Thread]) -> Vec<(&'a Thread, &'a
         at += 1;
     }
     out
+}
+
+/// How much of a sub-thread's chat the app has, or needs, while a chat above it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Load {
+    /// The newest message only. With the turns that is all a card shows of a settled one: its
+    /// state, time, place and reply.
+    Reply,
+    /// The newest page.
+    Page,
+}
+
+impl Load {
+    /// What a sub-thread needs. `opened`: the user looks at its own chat.
+    pub fn of(t: &Thread, opened: bool) -> Self {
+        match t.settled_at.is_some() && t.status == ThreadStatus::Idle && !opened {
+            true => Load::Reply,
+            false => Load::Page,
+        }
+    }
+
+    /// What to ask for now, if that is more than the app `has` or has asked for.
+    pub fn due(t: &Thread, opened: bool, has: Option<Self>) -> Option<Self> {
+        let needs = Self::of(t, opened);
+        (has < Some(needs)).then_some(needs)
+    }
+
+    /// The `limit` of its `GetTimelinePage`, where a page has so many messages.
+    pub fn limit(self, page: u32) -> u32 {
+        match self {
+            Load::Reply => 1,
+            Load::Page => page,
+        }
+    }
+
+    /// Whether `t`, which was asked for with [`Self::limit`], has what the card shows. If not,
+    /// the page is needed after all: a note came after the reply, say.
+    pub fn is_enough(self, t: &Timeline) -> bool {
+        let last = t.messages.last();
+        self == Load::Page || last.is_some_and(|m| m.role == Role::Assistant)
+    }
 }
 
 /// How many sub-threads work below each thread, at any depth; those without any are left out.
@@ -678,6 +719,80 @@ mod tests {
             tools: None,
             handoff: None,
         }
+    }
+
+    fn settled(name: &str, parent: &str) -> Thread {
+        Thread {
+            settled_at: Some(1),
+            ..thread(name, parent, ThreadStatus::Idle)
+        }
+    }
+
+    #[test]
+    fn a_settled_sub_thread_loads_its_reply_until_more_is_needed() {
+        let (reply, page) = (Some(Load::Reply), Some(Load::Page));
+        let mut t = settled("a", "top");
+        assert_eq!(Load::due(&t, false, None), reply);
+        assert_eq!(Load::due(&t, false, reply), None, "asked for once");
+        // The user opens it.
+        assert_eq!(Load::due(&t, true, reply), page);
+        assert_eq!(Load::due(&t, true, None), page);
+        assert_eq!(Load::due(&t, true, page), None);
+        assert_eq!(Load::due(&t, false, page), None, "what is here stays");
+        // It asks, or a new message has it work again: before or after it is unsettled.
+        for status in [ThreadStatus::Working, ThreadStatus::NeedsYou] {
+            t.status = status;
+            assert_eq!(Load::due(&t, false, reply), page);
+        }
+        t.settled_at = None;
+        assert_eq!(Load::due(&t, false, reply), page);
+    }
+
+    #[test]
+    fn a_sub_thread_that_is_not_settled_loads_its_page() {
+        use ThreadStatus::*;
+        for status in [Working, NeedsYou, Idle] {
+            let t = thread("a", "top", status);
+            assert_eq!(Load::due(&t, false, None), Some(Load::Page));
+        }
+    }
+
+    #[test]
+    fn nested_sub_threads_load_each_by_its_own_state() {
+        let all = [
+            thread("top", "", ThreadStatus::Idle),
+            settled("a", "top"),
+            thread("a1", "a", ThreadStatus::Working),
+            thread("b", "top", ThreadStatus::Working),
+            settled("b1", "b"),
+        ];
+        let its = under(&all[0], &all).into_iter();
+        let its: Vec<_> = its.map(|(t, _)| (&*t.id.0, Load::of(t, false))).collect();
+        let (reply, page) = (Load::Reply, Load::Page);
+        assert_eq!(
+            its,
+            [("a", reply), ("b", page), ("a1", page), ("b1", reply)]
+        );
+    }
+
+    #[test]
+    fn a_page_without_the_reply_is_not_enough_for_a_card() {
+        let says = |role| Timeline {
+            messages: vec![bunshn_protocol::Message {
+                id: 1,
+                thread_id: id("a"),
+                role,
+                text: "x".into(),
+                created_at: 1,
+                message_id: None,
+            }],
+            ..Timeline::default()
+        };
+        assert!(Load::Reply.is_enough(&says(Role::Assistant)));
+        assert!(!Load::Reply.is_enough(&says(Role::System)));
+        assert!(!Load::Reply.is_enough(&says(Role::User)));
+        // There is no more to ask for.
+        assert!(Load::Page.is_enough(&Timeline::default()));
     }
 
     fn sub(name: &str, parent: &str, status: ThreadStatus, at: i64) -> Worker {

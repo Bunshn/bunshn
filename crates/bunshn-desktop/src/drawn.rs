@@ -619,6 +619,133 @@ fn a_sub_thread_that_failed_to_load_is_asked_for_again(cx: &mut TestAppContext) 
     assert!(sent.try_recv().is_ok());
 }
 
+/// The chat pages asked for: whose, and how many messages.
+fn pages_asked(sent: &async_channel::Receiver<crate::net::Cmd>) -> Vec<(String, u32)> {
+    let all = std::iter::from_fn(|| sent.try_recv().ok());
+    let page = |c: crate::net::Cmd| match c.req {
+        bunshn_protocol::Request::GetTimelinePage {
+            thread_id, limit, ..
+        } => Some((thread_id.0, limit)),
+        _ => None,
+    };
+    all.filter_map(page).collect()
+}
+
+#[gpui_kit::test]
+fn the_open_chat_comes_first_and_settled_sub_threads_only_when_needed(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    let page = |id: &str| (id.to_owned(), crate::TIMELINE_PAGE);
+    let reply = |id: &str| (id.to_owned(), 1);
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = (1..=5).map(working).collect();
+        for t in &mut app.threads[1..] {
+            t.parent_id = Some(ThreadId("t1".into()));
+        }
+        for t in &mut app.threads[2..] {
+            (t.status, t.settled_at) = (ThreadStatus::Idle, Some(1));
+        }
+        app.select(ThreadId("t1".into()), window, cx);
+    });
+    assert_eq!(
+        pages_asked(&sent),
+        [
+            page("t1"),
+            page("t2"),
+            reply("t3"),
+            reply("t4"),
+            reply("t5")
+        ]
+    );
+    // One is opened beside its parent, and one works again.
+    app.update_in(cx, |app, window, cx| {
+        app.open_kid_panel(ThreadId("t3".into()), window, cx);
+    });
+    assert_eq!(pages_asked(&sent), [page("t3")]);
+    app.update_in(cx, |app, window, cx| {
+        let mut t = app.threads[3].clone();
+        (t.status, t.settled_at) = (ThreadStatus::Working, None);
+        let ev = bunshn_protocol::Event::ThreadUpdated(t);
+        let env = app.envs[0].cfg.id.clone();
+        app.apply(env, crate::net::NetEvent::Event(ev), window, cx);
+        app.load_kids(cx);
+    });
+    assert_eq!(pages_asked(&sent), [page("t4")], "once, and no other");
+}
+
+#[gpui_kit::test]
+fn the_card_of_a_settled_sub_thread_has_its_reply_and_when_it_ran(cx: &mut TestAppContext) {
+    use bunshn_protocol::{Message, Request, Response, Role, Timeline, TurnId, TurnInfo};
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    let id = ThreadId("t2".into());
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1), working(2)];
+        let t = &mut app.threads[1];
+        t.parent_id = Some(ThreadId("t1".into()));
+        (t.status, t.settled_at) = (ThreadStatus::Idle, Some(1));
+        app.selected = Some(ThreadId("t1".into()));
+        app.load_kids(cx);
+    });
+    let turn = |n: i64| TurnInfo {
+        turn_id: TurnId(n.to_string()),
+        thread_id: id.clone(),
+        started_at: n * 1000,
+        finished_at: Some(n * 1000 + 500),
+        ok: Some(true),
+        has_checkpoint: false,
+        reverted: false,
+        files_changed: 0,
+        additions: 0,
+        deletions: 0,
+        usage: None,
+    };
+    // A note came last, so its page is asked for after all.
+    for (role, limit) in [(Role::System, 1), (Role::Assistant, crate::TIMELINE_PAGE)] {
+        let c = sent.try_recv().unwrap();
+        let its = matches!(&c.req, Request::GetTimelinePage { limit: l, .. } if *l == limit);
+        assert!(its, "{:?}", c.req);
+        let message = Message {
+            id: 9,
+            thread_id: id.clone(),
+            role,
+            text: "Built it.".into(),
+            created_at: 9,
+            message_id: None,
+        };
+        let timeline = Timeline {
+            messages: vec![message],
+            ..Timeline::default()
+        };
+        let page = Response::TimelinePage {
+            timeline,
+            more: true,
+            users_before: 2,
+        };
+        c.reply.try_send(Ok(page)).unwrap();
+        cx.run_until_parked();
+    }
+    let c = sent.try_recv().unwrap();
+    assert!(matches!(c.req, Request::GetTurns { .. }));
+    let turns = Response::Turns(vec![turn(1), turn(2)]);
+    c.reply.try_send(Ok(turns)).unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.kid_cards()[0].at, 2000);
+        let work = app.work_below();
+        let w = &work.rows[0].1;
+        assert_eq!(w.state, bunshn_client::workers::State::Done);
+        assert_eq!((w.began, w.ended), (Some(2000), Some(2500)));
+        assert_eq!(w.line, "Built it.");
+    });
+}
+
 #[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
