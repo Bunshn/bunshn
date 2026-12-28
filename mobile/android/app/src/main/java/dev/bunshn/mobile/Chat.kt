@@ -235,6 +235,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                         sent += 1
                     },
                     onWork = { work = true },
+                    onWorker = open,
                 )
             }
         },

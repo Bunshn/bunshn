@@ -1373,10 +1373,9 @@ mod tests {
         rig.serve(cx);
         rig.draw(cx);
         let card = |rig: &Rig, cx: &mut VisualTestContext| {
-            rig.app.read_with(cx, |app, cx| {
-                let open = app.below.open.as_ref().unwrap();
-                open.tl.first_approval().unwrap().half(cx)
-            })
+            // The one on show: that of its loaded chat, before the copy that the strip has.
+            rig.app
+                .update(cx, |app, cx| app.question_mut(&ask(1)).unwrap().half(cx))
         };
         assert_eq!(card(&rig, cx), [half("small")]);
         let pick = |rig: &Rig, label: &str, cx: &mut VisualTestContext| {
@@ -1403,6 +1402,75 @@ mod tests {
         // Over, nothing more of it is kept.
         rig.event(resolved(3, 1), cx);
         assert_eq!(pick(&rig, "small", cx), None);
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_is_typed_on_when_its_chat_arrives(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.asks[1].questions = vec![Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+        }];
+        rig.serve(cx);
+        rig.app
+            .update(cx, |app, cx| app.show_ask((id(3), Some(ask(1))), cx));
+        rig.serve(cx);
+        // Only the strip has the request yet.
+        rig.app.update(cx, |app, _| {
+            assert!(app.kids.tl.remove(&id(3)).is_some());
+        });
+        rig.draw(cx);
+        let field = |rig: &Rig, cx: &mut VisualTestContext| {
+            rig.app.update(cx, |app, _| {
+                let a = app.question_mut(&ask(1)).unwrap();
+                a.other[0].clone().unwrap()
+            })
+        };
+        let typed = field(&rig, cx);
+        cx.update(|window, cx| typed.update(cx, |i, cx| i.focus(window, cx)));
+        rig.draw(cx);
+        cx.simulate_input("smll");
+        cx.simulate_keystrokes("left left");
+        rig.app.update(cx, |app, cx| app.load_kids(cx));
+        rig.serve(cx);
+        rig.draw(cx);
+        rig.app.read_with(cx, |app, _| {
+            assert!(app.kids.tl[&id(3)].first_approval().is_some());
+        });
+        cx.simulate_input("a");
+        let value = field(&rig, cx).read_with(cx, |i, _| i.value().to_string());
+        assert_eq!(value, "small");
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_request_over_the_lines_ends_their_hold(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.toggle_lines(cx));
+        rig.draw(cx);
+        let four = cx.debug_bounds("line-Thread 4").unwrap();
+        cx.simulate_mouse_move(four.center(), None, Default::default());
+        rig.app
+            .read_with(cx, |app, _| assert!(app.work_held.is_some()));
+        rig.app
+            .update(cx, |app, cx| app.show_ask((id(3), Some(ask(1))), cx));
+        rig.serve(cx);
+        rig.draw(cx);
+        assert_eq!(cx.debug_bounds("line-Thread 4"), None);
+        cx.simulate_mouse_move(gpui_kit::Point::default(), None, Default::default());
+        rig.event(resolved(4, 2), cx);
+        rig.app.update(cx, |app, cx| {
+            app.threads[3].status = ThreadStatus::Idle;
+            app.close_ask(cx);
+        });
+        rig.draw(cx);
+        assert!(cx.debug_bounds("line-Thread 3").is_some());
+        assert_eq!(cx.debug_bounds("line-Thread 4"), None);
         rig.end(cx);
     }
 

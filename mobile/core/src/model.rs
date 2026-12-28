@@ -8,6 +8,7 @@ use std::time::Instant;
 use bunshn_client::aloud::{CODE, DIAGRAM, plain};
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
+use bunshn_client::workers::Load;
 use bunshn_protocol::{
     ApprovalId, Automation, ChildOf, EphemeralEvent, Event, Goal, HalfAnswer, LimitStop,
     MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider, QueuedPrompt, Snapshot, Thread,
@@ -242,6 +243,12 @@ impl State {
                 log.place(&t.id, when.max(t.created_at));
             }
         }
+    }
+
+    /// How much of its chat is needed.
+    pub fn load(&self, id: &ThreadId) -> Load {
+        let open = self.is_open(id);
+        self.thread(id).map_or(Load::Page, |t| Load::of(t, open))
     }
 
     /// A thread among the others.
