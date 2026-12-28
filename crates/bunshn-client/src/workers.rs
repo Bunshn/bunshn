@@ -11,6 +11,7 @@ use bunshn_protocol::{
 use serde_json::Value;
 
 use crate::goals;
+use crate::reports::age;
 use crate::words::{Described, field, one_line, own_tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -114,8 +115,16 @@ impl Worker {
         out
     }
 
-    /// How long it has worked; empty if that is not known.
+    /// How long it has worked, or how long ago that was over; empty if that is not known.
     pub fn time(&self, now: i64) -> String {
+        match self.state.over() {
+            true => self.ended.map_or(String::new(), |at| age(at, now)),
+            false => self.worked(now),
+        }
+    }
+
+    /// How long it has worked, or did; empty if that is not known.
+    pub fn worked(&self, now: i64) -> String {
         let end = match self.state.over() {
             true => self.ended,
             false => Some(now),
@@ -958,17 +967,18 @@ mod tests {
 
     #[test]
     fn each_kind_says_how_it_stands() {
-        let look = |w: &Worker| (w.about(), w.state, w.line.clone(), w.time(70_000));
+        let look = |w: &Worker| (w.about(), w.state, w.line.clone(), w.time(200_000));
         let of = |code| look(&command(&id("top"), &run(1, code), "npm run dev".into()));
         let all = |a: &str, s, l: &str, t: &str| (a.to_owned(), s, l.to_owned(), t.to_owned());
-        assert_eq!(of(None), all("Command", State::Working, "ready", "1m 09s"));
-        let ended = |s, l| all("Command", s, l, "1m 00s");
+        assert_eq!(of(None), all("Command", State::Working, "ready", "3m 19s"));
+        let ended = |s, l| all("Command", s, l, "2m");
         assert_eq!(of(Some(Some(0))), ended(State::Done, "ready"));
         assert_eq!(of(Some(Some(2))), ended(State::Failed, "Exit 2"));
         assert_eq!(of(Some(None)), ended(State::Stopped, "Stopped"));
 
         let found = helps("Check", Some(true), "## 4 crates\nmore", 1);
-        let done = all("Helper", State::Done, "4 crates", "1m 12s");
+        let done = all("Helper", State::Done, "4 crates", "2m");
+        assert_eq!(found.worked(200_000), "1m 12s");
         assert_eq!((found.title.as_str(), look(&found)), ("Check", done));
         assert_eq!(helps("x", Some(false), "", 1).line, "No reply");
         // No helper outlives its turn.

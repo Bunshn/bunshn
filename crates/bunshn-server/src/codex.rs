@@ -24,9 +24,7 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming},
-    acp_adapter::{
-        INPUT_JSON_MAX, approval_json, changes_input, input_json, resolve_program, truncate,
-    },
+    acp_adapter::{approval_json, changes_input, input_json, resolve_program, truncate},
     checkpoint::fail_turn,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
@@ -159,8 +157,6 @@ struct Run {
     questions: HashMap<ApprovalId, Vec<String>>,
     /// This turn's async questions (`agentMessage.questions`), asked once the turn ends.
     asked: Vec<Question>,
-    /// The async question left open after its turn ended; its answer is the next prompt.
-    waiting: Option<(ApprovalId, Vec<Question>)>,
     usage: Option<Usage>,
     error: Option<String>,
     /// A usage limit is why it fails.
@@ -938,17 +934,16 @@ impl CodexAdapter {
                 false,
             ));
         }
-        let asked = std::mem::take(&mut r.asked);
-        let mut status = ThreadStatus::Idle;
-        if ok && !asked.is_empty() {
-            let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
-            r.waiting = Some((approval_id.clone(), asked.clone()));
-            lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
-            let json = serde_json::to_string(&asked).unwrap_or_default();
-            events.extend(question_events(thread_id, approval_id, asked, &json, None));
-            status = ThreadStatus::NeedsYou;
-        }
+        let mut asked = std::mem::take(&mut r.asked);
+        asked.truncate(crate::questions::MOST);
         drop(runs);
+        // The user gets them once the turn is over (`questions.rs`).
+        if ok
+            && !asked.is_empty()
+            && let Err(e) = lock(&self.0.store).ask(thread_id, asked, crate::questions::MOST)
+        {
+            eprintln!("codex: its questions: {}", e.message);
+        }
         if !open.is_empty() {
             let this = self.clone();
             tokio::spawn(async move {
@@ -963,7 +958,7 @@ impl CodexAdapter {
         if goal {
             self.end_goal(thread_id, false);
         }
-        self.emit(thread_id, Some(status), events);
+        self.emit(thread_id, Some(ThreadStatus::Idle), events);
     }
 
     /// The app-server exited: every turn it was running fails, and the next turn starts a
@@ -1647,19 +1642,19 @@ impl CodexAdapter {
         drop(runs);
         lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
         let (json, call_id) = (p["questions"].to_string(), p["itemId"].as_str());
-        events.extend(question_events(
+        events.extend(crate::questions::events_of(
             thread_id,
             approval_id,
             questions,
             &json,
+            "request_user_input",
             call_id,
         ));
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
         true
     }
 
-    /// Answer a question approval. An async question (asked after its turn ended) returns
-    /// the thread and the prompt that carries the answers; the caller sends it.
+    /// Answer the questions of a turn that waits for it.
     pub async fn answer_question(
         &self,
         approval_id: &ApprovalId,
@@ -1667,39 +1662,6 @@ impl CodexAdapter {
     ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         self.resolve(approval_id, ApprovalDecision::AllowOnce, Some(answers))
             .await
-    }
-
-    /// The thread has an open async question: its turn is over, and it waits for the user.
-    pub fn asks(&self, thread_id: &ThreadId) -> bool {
-        let runs = lock(&self.0.runs);
-        runs.get(thread_id).is_some_and(|r| r.waiting.is_some())
-    }
-
-    /// The thread whose open async question this is.
-    pub fn asker(&self, approval_id: &ApprovalId) -> Option<ThreadId> {
-        let runs = lock(&self.0.runs);
-        let its = |r: &Run| r.waiting.as_ref().is_some_and(|(id, _)| id == approval_id);
-        runs.iter().find(|(_, r)| its(r)).map(|(id, _)| id.clone())
-    }
-
-    /// Close the thread's open async question (the user wrote a prompt instead).
-    pub fn dismiss_question(&self, thread_id: &ThreadId) {
-        let Some((approval_id, _)) = lock(&self.0.runs)
-            .get_mut(thread_id)
-            .and_then(|r| r.waiting.take())
-        else {
-            return;
-        };
-        lock(&self.0.approvals).remove(&approval_id);
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::ApprovalResolved {
-                approval_id,
-                decision: ApprovalDecision::Deny,
-                thread_id: thread_id.clone(),
-            }],
-        );
     }
 
     async fn resolve(
@@ -1712,20 +1674,6 @@ impl CodexAdapter {
             .get(approval_id)
             .cloned()
             .ok_or_else(|| bad("no such pending approval"))?;
-        let waiting = self.run(&thread_id, |r| r.waiting.take_if(|(a, _)| a == approval_id));
-        if let Some((_, questions)) = waiting {
-            lock(&self.0.approvals).remove(approval_id);
-            self.emit(
-                &thread_id,
-                Some(ThreadStatus::Idle),
-                vec![Event::ApprovalResolved {
-                    approval_id: approval_id.clone(),
-                    decision,
-                    thread_id: thread_id.clone(),
-                }],
-            );
-            return Ok(answers.map(|a| (thread_id, async_answer(&questions, &a))));
-        }
         if answers.is_some() && !self.run(&thread_id, |r| r.questions.contains_key(approval_id)) {
             return Err(bad("this approval is not a question"));
         }
@@ -1772,32 +1720,6 @@ impl CodexAdapter {
     }
 }
 
-/// `ApprovalRequested` then `QuestionAsked` for a question approval.
-fn question_events(
-    thread_id: &ThreadId,
-    approval_id: ApprovalId,
-    questions: Vec<Question>,
-    input_json: &str,
-    call_id: Option<&str>,
-) -> [Event; 2] {
-    let first = questions.first().map(|q| q.question.as_str()).unwrap_or("");
-    [
-        Event::ApprovalRequested {
-            thread_id: thread_id.clone(),
-            approval_id: approval_id.clone(),
-            tool_name: "request_user_input".to_owned(),
-            input_summary: first.lines().next().unwrap_or_default().to_owned(),
-            input_json: truncate(input_json, INPUT_JSON_MAX),
-            call_id: call_id.map(str::to_owned),
-        },
-        Event::QuestionAsked {
-            thread_id: thread_id.clone(),
-            approval_id,
-            questions,
-        },
-    ]
-}
-
 /// A final `agentMessage`'s async questions (`delivery: "async"`, `questions: [{title,
 /// options: [string] | null}]`): how Codex asks in a normal turn. The turn ends with them;
 /// the answer is the next prompt, so free text is always allowed.
@@ -1823,17 +1745,6 @@ fn parse_async_questions(item: &Value) -> Vec<Question> {
             allow_other: true,
         })
         .collect()
-}
-
-/// The prompt that answers async questions: "question: answer" per answered question.
-fn async_answer(questions: &[Question], answers: &[Vec<String>]) -> String {
-    questions
-        .iter()
-        .zip(answers)
-        .filter(|(_, a)| !a.is_empty())
-        .map(|(q, a)| format!("{}: {}", q.question, a.join(", ")))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// `requestUserInput` params `{questions: [{id, header, question, isOther, options:

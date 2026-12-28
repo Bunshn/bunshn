@@ -7,6 +7,7 @@
 
 mod frame;
 mod limit;
+mod passed;
 mod report;
 mod version;
 
@@ -15,7 +16,8 @@ pub use frame::{
     read_payload, response_id, welcome_protocol, write_frame,
 };
 pub use limit::Refusal;
-pub use report::ChildReport;
+pub use passed::{PASSED_ON, PassedOn};
+pub use report::{ChildReport, Document, answers as report_answers, answers_in, not_ours};
 pub use version::Version;
 
 use serde::{Deserialize, Serialize};
@@ -345,8 +347,7 @@ pub struct Thread {
     /// v16).
     pub handoff: Option<HandoffReason>,
     /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
-    /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
-    /// report to their parent (appended, v18).
+    /// milliseconds. A new turn clears it. Always `None` for side chats (appended, v18).
     pub unread_at: Option<i64>,
 }
 

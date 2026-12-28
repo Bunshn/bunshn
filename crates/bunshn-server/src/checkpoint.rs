@@ -1460,8 +1460,9 @@ fn finish_turn(
     ) {
         eprintln!("checkpoint: recording turn: {}", e.message);
     }
-    // After a usage limit it may go on by itself (`Core::turn_ended`).
-    if s.limit_stop(thread_id).is_none() {
+    // After a usage limit it may go on by itself (`Core::turn_ended`); with questions open, it is
+    // not over before the user has dealt with them (`Core::declined`).
+    if s.limit_stop(thread_id).is_none() && !s.asks(thread_id) {
         s.report_to_parent(thread_id, ok);
     }
     drop(s);

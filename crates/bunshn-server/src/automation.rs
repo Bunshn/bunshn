@@ -13,8 +13,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, AutomationTarget, ChildReport, EphemeralEvent, ErrorCode, Event, ProtoError,
-    Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
+    Automation, AutomationTarget, ChildReport, Document, EphemeralEvent, ErrorCode, Event,
+    ProtoError, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -170,19 +170,30 @@ impl Core {
         }
     }
 
-    /// Send `text` to `thread` now if it is idle, else queue it for when its turn ends.
-    /// Whether it was sent now, and the thread's automatic prompts so far with this one.
+    /// Send `text`, which an agent or an automation wrote, to `thread` now if it is idle, else
+    /// queue it for when its turn ends. Nothing in it passes for Bunshn's words or the user's
+    /// answer. Whether it was sent now, and the thread's automatic prompts so far with this one.
     pub(crate) async fn deliver(
+        &self,
+        thread: &ThreadId,
+        text: String,
+    ) -> Result<(bool, u32), ProtoError> {
+        // Whoever reads the chat would take it for the user's.
+        if text.trim() == crate::resume::GO_ON {
+            return Err(bad("only the user has a thread go on in these words"));
+        }
+        let text = bunshn_protocol::not_ours(&text).into_owned();
+        self.deliver_as_is(thread, text).await
+    }
+
+    /// As [`Self::deliver`], for what Bunshn wrote itself.
+    async fn deliver_as_is(
         &self,
         thread: &ThreadId,
         text: String,
     ) -> Result<(bool, u32), ProtoError> {
         if bunshn_client::goals::command(&text).is_some() {
             return Err(bad("only the user gives a thread a goal"));
-        }
-        // Whoever reads the chat would take it for the user's.
-        if text.trim() == crate::resume::GO_ON {
-            return Err(bad("only the user has a thread go on in these words"));
         }
         let (idle, count) = {
             let st = lock(&self.store);
@@ -303,7 +314,7 @@ impl Core {
             let mut st = lock(&self.store);
             let held = st.queue_held(thread);
             st.user_wrote(thread)?;
-            (st.ctx(thread)?.thread.status == ThreadStatus::Idle, held)
+            (st.free(&st.ctx(thread)?.thread), held)
         };
         // Idle with prompts held after a failure: this one goes now, like `SendPrompt`, and
         // the held ones wait for its turn to end well.
@@ -324,7 +335,7 @@ impl Core {
             let mut st = lock(&self.store);
             st.queue_prompt(thread, &text, true)?;
             // A turn that ended before the insert left the queue to us.
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+            st.free(&st.ctx(thread)?.thread)
         };
         if idle && !held {
             self.send_queued(thread).await;
@@ -333,55 +344,28 @@ impl Core {
         Ok(())
     }
 
-    /// The user's answer to a question that has just closed: sent now. Another prompt may have begun a
-    /// turn since: then it goes next.
-    pub(crate) async fn send_or_queue(
-        &self,
-        thread: &ThreadId,
-        text: String,
-    ) -> Result<(), ProtoError> {
-        lock(&self.store).user_wrote(thread)?;
-        // It begins with the words of the agent that asked.
-        let text = match bunshn_client::goals::command(&text) {
-            Some(_) => format!("Answer: {text}"),
-            None => text,
-        };
-        match self.send_prompt(thread.clone(), text.clone()).await {
-            Err(e) if e.code == ErrorCode::BadRequest => {}
-            sent => return sent,
-        }
-        let idle = {
-            let mut st = lock(&self.store);
-            st.queue_answer(thread, &text)?;
-            // A turn that ended before the insert left the queue to us.
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle
-        };
-        if idle {
-            self.send_queued(thread).await;
-        }
-        Ok(())
-    }
-
     /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
     /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next. In
     /// Bunshn's own goal loop it goes along with the next round.
-    /// `user`: they wrote it themselves.
+    /// `user`: they wrote it themselves, at `written`.
     pub(crate) async fn steer(
         &self,
         thread: &ThreadId,
         text: String,
         user: bool,
+        written: i64,
     ) -> Result<(), ProtoError> {
-        let (mut ctx, restarting) = {
+        let (mut ctx, working) = {
             let mut st = lock(&self.store);
             if user {
                 st.user_wrote(thread)?;
             } else {
                 st.user_sent_on(thread)?;
             }
-            (st.ctx(thread)?, st.restarting)
+            let ctx = st.ctx(thread)?;
+            let working = !st.free(&ctx.thread) && !st.restarting;
+            (ctx, working)
         };
-        let working = ctx.thread.status != ThreadStatus::Idle && !restarting;
         let command = text.starts_with('/');
         if working && !command {
             ctx.asked = text.clone();
@@ -391,9 +375,13 @@ impl Core {
         }
         let (idle, heard) = {
             let mut st = lock(&self.store);
-            st.queue_first(thread, &text, user)?;
+            st.queue_first(thread, &text, user, written)?;
             // A turn that ended before the insert left the queue to us.
-            let idle = st.ctx(thread)?.thread.status == ThreadStatus::Idle;
+            let idle = st.free(&st.ctx(thread)?.thread);
+            // Also one from before the question: the user sends it instead of an answer.
+            if idle && user {
+                st.set_aside(thread)?;
+            }
             (idle, !idle && !command && st.goal_hears(thread)?)
         };
         if idle {
@@ -418,13 +406,17 @@ impl Core {
                 return;
             }
             // While the agent asks the user something, only the user's own prompts go.
-            let asks = self.codex.asks(thread_id);
-            let (next, answer) = match lock(&self.store).pop_prompt(thread_id, asks) {
+            let popped = {
+                let mut st = lock(&self.store);
+                let asks = st.asks(thread_id);
+                st.pop_prompt(thread_id, asks)
+            };
+            let (next, queued) = match popped {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            let keep = IfRestarting::PutBack(next.clone(), answer);
+            let keep = IfRestarting::PutBack(next.clone(), queued);
             match self
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)
                 .await
@@ -442,7 +434,7 @@ impl Core {
                 // Still busy (a user prompt won the race): keep it at the front.
                 Err(e) => {
                     eprintln!("automation: queued prompt not sent yet: {}", e.message);
-                    if let Err(e) = lock(&self.store).requeue(&next, answer) {
+                    if let Err(e) = lock(&self.store).requeue(&next, queued) {
                         eprintln!("automation: queued prompt lost: {}", e.message);
                     }
                     self.claude.make_way(thread_id);
@@ -457,12 +449,7 @@ impl Core {
     pub(crate) async fn resync(&self) {
         let ids = lock(&self.store).queued_threads().unwrap_or_default();
         for id in ids {
-            let idle = lock(&self.store)
-                .ctx(&id)
-                .is_ok_and(|c| c.thread.status == ThreadStatus::Idle);
-            if idle {
-                self.send_queued(&id).await;
-            }
+            self.go_on(&id).await;
         }
     }
 
@@ -512,7 +499,10 @@ impl Core {
         let Some(t) = threads.iter().find(|t| &t.id == thread_id) else {
             return;
         };
-        self.report_turn(&threads, t, turn_id, ok, more).await;
+        // Its questions are for the user: the parent hears of them with the answers.
+        if !lock(&self.store).asks(thread_id) {
+            self.report_turn(&threads, t, turn_id, ok, more).await;
+        }
         for a in autos.into_iter().filter(|a| a.enabled) {
             let Trigger::TurnEnded {
                 source,
@@ -529,6 +519,65 @@ impl Core {
         }
     }
 
+    /// The user declined the questions of `thread`: what waited for that goes now.
+    async fn declined(self: &Arc<Self>, thread: &ThreadId) {
+        let (due, threads, more) = {
+            let mut st = lock(&self.store);
+            let due = st.held_report(thread);
+            if due.is_some() {
+                st.report_to_parent(thread, true);
+            }
+            let threads = st.threads().unwrap_or_default();
+            (due, threads, st.more_asked(thread))
+        };
+        self.go_on(thread).await;
+        if let (Some(turn), Some(t)) = (due, threads.iter().find(|t| &t.id == thread)) {
+            self.report_turn(&threads, t, &turn, true, more).await;
+        }
+    }
+
+    /// `gone` were archived or are being deleted: the reports that waited for the user's answers
+    /// go to the parents that stay. Which those are.
+    pub(crate) async fn report_left(&self, gone: &[ThreadId]) -> Vec<ThreadId> {
+        let mut told = Vec::new();
+        for id in gone {
+            let (due, threads) = {
+                let st = lock(&self.store);
+                (st.held_report(id), st.threads().unwrap_or_default())
+            };
+            let (Some(turn), Some(t)) = (due, threads.iter().find(|t| &t.id == id)) else {
+                continue;
+            };
+            let parent = t.parent_id.as_ref().filter(|p| !gone.contains(p));
+            if parent.is_some() {
+                lock(&self.store).report_to_parent(id, true);
+            }
+            match self.hears(&threads, t).filter(|(p, _)| !gone.contains(p)) {
+                Some((parent, owed)) => {
+                    self.report(&parent, t, &turn, true, owed, false).await;
+                    told.push(parent);
+                }
+                None => {
+                    lock(&self.store).claim_report(&turn);
+                }
+            }
+        }
+        told
+    }
+
+    /// The parent whose agent gets the reports of `t`, and whether it is owed them. A parent gets
+    /// them whatever its switch says if it asked (`Store::owe_reply`) or is told to hand work on.
+    fn hears(&self, threads: &[Thread], t: &Thread) -> Option<(ThreadId, bool)> {
+        let (Some(pid), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) = (&t.parent_id, t.origin)
+        else {
+            return None;
+        };
+        let parent = threads.iter().find(|p| &p.id == pid)?;
+        let st = lock(&self.store);
+        let owed = crate::mcp::delegate_rule(&st, pid).is_some() || st.owes_reply(&t.id);
+        (owed || parent.auto_continue).then(|| (pid.clone(), owed))
+    }
+
     /// The reports a restart kept from their parents.
     async fn report_due(self: &Arc<Self>) {
         let (due, threads) = {
@@ -539,8 +588,12 @@ impl Core {
             )
         };
         for (id, turn, ok) in due {
-            // Cancelled, it is told then.
-            if lock(&self.store).resume_planned(&id) {
+            // Cancelled, it is told then; with questions, once the user has dealt with them.
+            let waits = {
+                let st = lock(&self.store);
+                st.resume_planned(&id) || st.asks(&id)
+            };
+            if waits {
                 continue;
             }
             if let Some(t) = threads.iter().find(|t| t.id == id) {
@@ -560,17 +613,8 @@ impl Core {
     ) {
         let thread_id = &t.id;
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
-        // blocked in `wait_thread` on it (it gets the reply there). A parent gets it whatever its
-        // switch says if it asked (`Store::owe_reply`) or is told to hand work on.
-        if let (Some(pid), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
-            (&t.parent_id, t.origin)
-            && let Some(parent) = threads.iter().find(|p| &p.id == pid)
-            && let owed = {
-                let st = lock(&self.store);
-                crate::mcp::delegate_rule(&st, pid).is_some() || st.owes_reply(thread_id)
-            }
-            && (owed || parent.auto_continue)
-        {
+        // blocked in `wait_thread` on it (it gets the reply there).
+        if let Some((pid, owed)) = self.hears(threads, t) {
             // Claude replies again once its background work is done: that reply is the report.
             // Not with another turn open already (a queued prompt): that one has its own report.
             if ok
@@ -578,7 +622,6 @@ impl Core {
                 && lock(&self.store).open_turn(thread_id).is_none()
             {
                 let (core, t, turn) = (self.clone(), t.clone(), turn_id.clone());
-                let pid = pid.clone();
                 tokio::spawn(async move {
                     if core.background_over(&t.id, &turn).await {
                         core.report(&pid, &t, &turn, ok, owed, more).await;
@@ -588,7 +631,7 @@ impl Core {
                     }
                 });
             } else {
-                self.report(pid, t, turn_id, ok, owed, more).await;
+                self.report(&pid, t, turn_id, ok, owed, more).await;
             }
         } else {
             lock(&self.store).claim_report(turn_id);
@@ -645,9 +688,14 @@ impl Core {
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
-        let (reply, files) = {
+        let (reply, files, shown, answers) = {
             let st = lock(&self.store);
-            (st.last_reply_message(&child.id), st.files_said(turn))
+            let reply = st.last_reply_message(&child.id);
+            let (answers, asked_in) = st.answers_for(&child.id, turn);
+            // It works on the document that it showed as it asked.
+            let shown = std::iter::once(turn).chain(asked_in.iter().rev());
+            let shown = shown.filter_map(|t| st.document(t)).next();
+            (reply, st.files_said(turn), shown, answers)
         };
         let clipped = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX) + &files_line(files));
         let text = ChildReport {
@@ -655,9 +703,11 @@ impl Core {
             id: &child.id.0,
             ok,
             reply: clipped.as_deref(),
+            document: shown.as_ref().and_then(named),
+            answers: answers.as_deref(),
         }
         .to_string();
-        if let Err(e) = self.deliver(parent, text).await {
+        if let Err(e) = self.deliver_as_is(parent, text).await {
             eprintln!("auto-continue: {}", e.message);
             // Nothing else would tell the user that the report is gone.
             if owed {
@@ -715,6 +765,17 @@ impl Core {
         for a in due {
             self.run_automation(a, None).await;
         }
+    }
+}
+
+/// `shown` as a report names it, on one line.
+fn named(shown: &ShownPlace) -> Option<Document<'_>> {
+    match shown {
+        ShownPlace::File { path, .. } => {
+            (!path.contains(['\n', '\r'])).then_some(Document::File(path))
+        }
+        ShownPlace::Page(n) => Some(Document::Page(*n)),
+        _ => None,
     }
 }
 
@@ -880,6 +941,9 @@ pub async fn run(core: Arc<Core>) {
                     }
                     Event::ApprovalRequested { thread_id, .. } => {
                         tokio::spawn(async move { core.needs_approval(&thread_id).await });
+                    }
+                    Event::ApprovalResolved { thread_id, .. } => {
+                        tokio::spawn(async move { core.declined(&thread_id).await });
                     }
                     _ => {}
                 }

@@ -36,7 +36,7 @@ OpenCode is shown over HTTP. Over ACP (`opencode acp`) it shares Grok's cells fo
 | Bunshn MCP tools | `--mcp-config` file | `thread/start.config` | config `mcp` | `mcpServers` | `mcpServers` |
 | Deny message reaches agent | yes | as the next message | sent (`message`); unverified whether the model sees it | as the next message (plan review: at once) | as the next message |
 | Turn after deny | continues | continues | ends (shown as completed) | ends (shown as completed) | continues or ends cleanly (`end_turn`) |
-| Questions | `AskUserQuestion` | `requestUserInput`; async questions after the turn | none | none | none |
+| Questions (all: Bunshn's `ask_user` in sub-threads) | `AskUserQuestion` | `requestUserInput`; async questions after the turn | none | none | none |
 | Plans | `TodoWrite`; plan approval via `ExitPlanMode` | `turn/plan/updated` | none | ACP `plan`; `_x.ai/exit_plan_mode` approval | plan artifact in `plan` mode |
 | Reasoning | thinking summaries | reasoning deltas (unverified live) | reasoning deltas (unverified live) | `agent_thought_chunk` | `agent_thought_chunk` (if emitted) |
 | Usage and cost | per turn; cost from cumulative total | tokens only, cost 0 | tokens and cost per step | `_meta.usage`, cost in ticks | tokens only (`usage`), cost 0 |

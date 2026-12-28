@@ -274,6 +274,7 @@ impl Core {
         let ctx = match fresh {
             Ok(fresh) => ThreadCtx {
                 asked: asked.ctx.asked,
+                before: asked.ctx.before,
                 rewind_note: asked.ctx.rewind_note,
                 goal: asked.ctx.goal,
                 ..fresh

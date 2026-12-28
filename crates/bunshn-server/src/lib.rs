@@ -42,6 +42,7 @@ pub mod port;
 mod project_trust;
 mod provider;
 mod pull;
+mod questions;
 mod rebase;
 mod repo_actions;
 mod resume;
@@ -86,6 +87,7 @@ use bunshn_protocol::{
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
 use provider::ProviderAdapter;
+use questions::Whose;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use store::{Store, bad, internal, lock};
 use tokio::sync::{
@@ -167,9 +169,8 @@ impl Default for Timeouts {
 enum IfRestarting {
     /// Queued at the back; `user`: the user wrote it.
     Queue { user: bool },
-    /// It came from the queue: back to its place. With it, whether it answers a question
-    /// (`Store::pop_prompt`).
-    PutBack(bunshn_protocol::QueuedPrompt, bool),
+    /// It came from the queue (`Store::pop_prompt`): back to its place.
+    PutBack(bunshn_protocol::QueuedPrompt, store::Queued),
     /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
     /// stands.
     Resume,
@@ -326,13 +327,25 @@ impl Core {
                 return Err(crate::store::bad("there is nothing to compact yet"));
             }
         }
-        // A prompt of the user answers (and closes) Codex's open async question. No other may: it
-        // waits in the queue.
+        // A prompt of the user closes the questions that wait (`Store::begin`). No other may: it
+        // waits in the queue. An answer comes from there too, once they are closed.
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
             IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
             IfRestarting::Goal { .. } => true,
+        };
+        let queued = match &keep {
+            IfRestarting::PutBack(_, queued) => Some(*queued),
+            _ => None,
+        };
+        let answer = queued.is_some_and(|q| q.answer);
+        let from = match (user, answer) {
+            _ if matches!(keep, IfRestarting::Goal { .. }) => Whose::Other,
+            (true, false) => Whose::User(queued.map_or_else(store::now_ms, |q| q.written)),
+            (true, true) => Whose::Card,
+            (false, true) => Whose::MainAgent,
+            (false, false) => Whose::Other,
         };
         let mut text = text;
         if !matches!(keep, IfRestarting::Goal { .. })
@@ -340,9 +353,12 @@ impl Core {
         {
             // Only what a user wrote as a message of their own is a command. From anybody else, and
             // in the answer to an agent's question, Claude would take it for one, without a cap.
-            if user && !matches!(keep, IfRestarting::PutBack(_, true)) {
-                if lock(&self.store).ctx(&thread_id)?.thread.status != ThreadStatus::Idle {
-                    return Err(bad("a turn is already in progress"));
+            if user && !answer {
+                {
+                    let st = lock(&self.store);
+                    if !st.free(&st.ctx(&thread_id)?.thread) {
+                        return Err(bad("a turn is already in progress"));
+                    }
                 }
                 let queued = matches!(keep, IfRestarting::PutBack(..));
                 return match Box::pin(self.goal_word(&thread_id, word, &text)).await {
@@ -356,16 +372,14 @@ impl Core {
             }
             text = format!("[Bunshn] Not a command:\n{text}");
         }
-        if user {
-            self.codex.dismiss_question(&thread_id);
-        } else if self.codex.asks(&thread_id) {
-            return Err(bad("the agent waits for the user's answer"));
-        }
-        if commands::is_clear(&text) {
+        if commands::is_clear(&text) && (user || !lock(&self.store).asks(&thread_id)) {
             return self.clear_context(&thread_id, &text).await;
         }
         let (ctx, turn_id) = {
             let mut store = lock(&self.store);
+            if !user && store.asks(&thread_id) {
+                return Err(bad("the agent waits for the user's answer"));
+            }
             // Kept for the server that starts after the update.
             if matches!(keep, IfRestarting::Resume) {
                 if store.restarting {
@@ -385,7 +399,7 @@ impl Core {
             if store.restarting || store.setup_waits(&thread_id) {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
-                    IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
+                    IfRestarting::PutBack(prompt, queued) => store.requeue(&prompt, queued),
                     IfRestarting::Resume => Ok(()),
                     // From the queue it would go on without its goal.
                     IfRestarting::GoOn { goal: false } => {
@@ -426,6 +440,10 @@ impl Core {
                 }
                 begun.0.goal = run;
             }
+            if let Whose::User(written) = from {
+                store.user_began(&begun.1, written)?;
+            }
+            begun.0.before = store.about_questions(&begun.0.thread, &text, from);
             // Under the store lock: whoever sees the thread working finds it here.
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
@@ -502,7 +520,7 @@ impl Core {
                 before +=
                     &format!("[Bunshn: The user's steering for this project:\n{steering}]\n\n");
             }
-            before + &text
+            before + &ctx.before + &text
         };
         let provider = ctx.thread.provider;
         match provider {
@@ -581,8 +599,11 @@ impl Core {
         thread_id: &bunshn_protocol::ThreadId,
         text: &str,
     ) -> Result<(), ProtoError> {
-        if lock(&self.store).ctx(thread_id)?.thread.status != bunshn_protocol::ThreadStatus::Idle {
-            return Err(bad("a turn is already in progress"));
+        {
+            let st = lock(&self.store);
+            if !st.free(&st.ctx(thread_id)?.thread) {
+                return Err(bad("a turn is already in progress"));
+            }
         }
         // First, so the old agent cannot store its session id again.
         self.end_session(thread_id).await;
@@ -773,7 +794,7 @@ impl Core {
                 }
                 let _held = attachments::hold(&files).map_err(bad)?;
                 let (full, made) = self.attach(&thread_id, &files, &text)?;
-                let done = self.steer(&thread_id, full, true).await;
+                let done = self.steer(&thread_id, full, true, store::now_ms()).await;
                 let data_dir = lock(&self.store).data_dir().to_path_buf();
                 if done.is_err() {
                     attachments::give_back(&data_dir, &thread_id, &made);
@@ -781,10 +802,12 @@ impl Core {
                 done.map(|()| Response::Ok)
             }
             Request::SendQueuedNow { thread_id, id } => {
-                let p = lock(&self.store).take_queued(&thread_id, id)?;
-                let sent = self.steer(&thread_id, p.text.clone(), p.user).await;
+                let (p, queued) = lock(&self.store).take_queued(&thread_id, id)?;
+                let sent = self
+                    .steer(&thread_id, p.text.clone(), p.user, queued.written)
+                    .await;
                 if sent.is_err() {
-                    lock(&self.store).requeue(&p, false)?;
+                    lock(&self.store).requeue(&p, queued)?;
                 }
                 sent.map(|()| Response::Ok)
             }
@@ -905,6 +928,12 @@ impl Core {
             } => {
                 let deny = decision == bunshn_protocol::ApprovalDecision::Deny;
                 let message = message.filter(|m| deny && !m.trim().is_empty());
+                let asker = lock(&self.store).asker(&approval_id);
+                if let Some(thread_id) = asker {
+                    self.decline_waiting(&thread_id, &approval_id, decision, message)
+                        .await?;
+                    return Ok(Response::Ok);
+                }
                 let runs = self.terminals.runs.clone();
                 let (id, why) = (approval_id.clone(), message.clone());
                 if let Some(told) = self.shared.answer(&id, decision, why.clone(), Vec::new()) {
@@ -926,16 +955,9 @@ impl Core {
                         .answer_approval(&approval_id, decision, message)
                         .await?
                 } else if self.codex.has_approval(&approval_id) {
-                    let asked = self.codex.asker(&approval_id);
-                    let left = self
-                        .codex
+                    self.codex
                         .answer_approval(&approval_id, decision, message)
-                        .await?;
-                    // No turn will end to send what waited for the answer.
-                    if let (Some(thread_id), None) = (asked, &left) {
-                        self.send_queued(&thread_id).await;
-                    }
-                    left
+                        .await?
                 } else if self.grok.has_approval(&approval_id) {
                     self.grok
                         .answer_approval(&approval_id, decision, message)
@@ -965,17 +987,17 @@ impl Core {
                 })?;
                 Ok(Response::Ok)
             }
-            // Only Claude and Codex ask questions.
+            // In a running turn only Claude and Codex ask.
             Request::AnswerQuestion {
                 approval_id,
                 answers,
             } => {
-                if self.codex.has_approval(&approval_id) {
-                    if let Some((thread_id, text)) =
-                        self.codex.answer_question(&approval_id, answers).await?
-                    {
-                        self.send_or_queue(&thread_id, text).await?;
-                    }
+                let asker = lock(&self.store).asker(&approval_id);
+                if let Some(thread_id) = asker {
+                    self.answer_waiting(&thread_id, &approval_id, &answers)
+                        .await?;
+                } else if self.codex.has_approval(&approval_id) {
+                    self.codex.answer_question(&approval_id, answers).await?;
                 } else {
                     self.claude.answer_question(&approval_id, answers)?;
                 }
@@ -1467,7 +1489,13 @@ impl Core {
                 res
             }
             other => {
-                let archiving = matches!(other, Request::ArchiveThread { archived: true, .. });
+                let archiving = match &other {
+                    Request::ArchiveThread {
+                        thread_id,
+                        archived: true,
+                    } => lock(&self.store).subtree(thread_id)?,
+                    _ => Vec::new(),
+                };
                 // A thread that gets another harness; the agent it had must not stay.
                 let switched = match &other {
                     Request::SetThreadProvider {
@@ -1499,7 +1527,9 @@ impl Core {
                     }
                     _ => {}
                 }
-                if archiving && res.is_ok() {
+                if !archiving.is_empty() && res.is_ok() {
+                    let gone: Vec<_> = archiving.into_iter().map(ThreadId).collect();
+                    self.report_left(&gone).await;
                     self.end_archived_sessions().await;
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
@@ -1647,12 +1677,18 @@ impl Core {
             self.shared.close(id);
             self.end_session(id).await;
         }
+        let refused = lock(&self.store).refuse_all(&doomed.ids);
+        if let Err(e) = refused {
+            lock(&self.store).release_doomed(&doomed);
+            return Err(e);
+        }
+        let told = self.report_left(&doomed.ids).await;
         let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
         for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;
         }
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        let done = tokio::task::spawn_blocking(move || {
             let (cp, data_dir, root, prefix) = {
                 let s = lock(&store);
                 (
@@ -1708,7 +1744,13 @@ impl Core {
             Ok(Response::Ok)
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)
+        .flatten();
+        // One in the same checkout could not begin a turn until now.
+        for parent in told {
+            self.go_on(&parent).await;
+        }
+        done
     }
 
     /// Stop the agent processes and shells of archived threads: each agent holds hundreds of MB.
@@ -2937,13 +2979,13 @@ mod tests {
             let thread = p.default_thread_id;
             st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
             st.queue_prompt(&thread, "mine", true).unwrap();
-            let (popped, _) = st.pop_prompt(&thread, false).unwrap().unwrap();
+            let popped = st.pop_prompt(&thread, false).unwrap().unwrap();
             // The update starts between the queue being read and the prompt being sent.
             st.restarting = true;
             (thread, popped)
         };
-        let text = popped.text.clone();
-        let keep = IfRestarting::PutBack(popped, false);
+        let text = popped.0.text.clone();
+        let keep = IfRestarting::PutBack(popped.0, popped.1);
         server.core.start_prompt(thread, text, keep).await.unwrap();
         let queue: Vec<(String, bool)> = {
             let st = lock(&server.core.store);
@@ -2958,67 +3000,6 @@ mod tests {
             queue,
             [("[Bunshn] report".into(), false), ("mine".into(), true)]
         );
-        server.shutdown().await;
-    }
-
-    /// An agent's message began a turn between the user's answer closing a question of Codex and
-    /// being sent.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_answer_that_finds_a_turn_goes_next() {
-        let dir = temp::temp_dir("answer-queued");
-        let none = Some(dir.join("no-agent"));
-        let server = Server::start(Config {
-            data_dir: dir.join("data"),
-            addr: "127.0.0.1:0".parse().unwrap(),
-            claude_bin: none.clone(),
-            claude_home: None,
-            opencode_bin: none.clone(),
-            opencode_acp: true,
-            codex_bin: none.clone(),
-            grok_bin: none.clone(),
-            antigravity_bin: none.clone(),
-            github_api: Some(String::new()),
-            forge_clients: Vec::new(),
-            mcp_bin: none.clone(),
-            lsp_bin: none,
-            timeouts: Default::default(),
-        })
-        .await
-        .unwrap();
-        let thread = {
-            let mut st = lock(&server.core.store);
-            let path = dir.to_string_lossy().into_owned();
-            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
-                panic!("project")
-            };
-            let thread = p.default_thread_id;
-            st.begin_turn(&thread, "from an agent").unwrap();
-            st.queue_prompt(&thread, "another", false).unwrap();
-            st.queue_prompt(&thread, "for later", true).unwrap();
-            thread
-        };
-        let answer = "Which?: Blue".to_owned();
-        server.core.send_or_queue(&thread, answer).await.unwrap();
-        {
-            let mut st = lock(&server.core.store);
-            // The turn that came first fails: what the user queued is held, but not the answer.
-            st.hold_queue(&thread, true).unwrap();
-            let (next, answer) = st.pop_prompt(&thread, false).unwrap().unwrap();
-            assert_eq!((&*next.text, next.user), ("Which?: Blue", true));
-            // Not sent after all, it is still that.
-            st.requeue(&next, answer).unwrap();
-            assert!(st.has_queued(&thread));
-            let mut order = Vec::new();
-            while let Some((p, _)) = st.pop_prompt(&thread, false).unwrap() {
-                order.push(p.text);
-            }
-            assert_eq!(order, ["Which?: Blue", "another"]);
-            assert!(st.queue_held(&thread) && !st.has_queued(&thread));
-        }
-        // An answer is something the user wrote: what was held may go after it.
-        let again = "Which?: Red".to_owned();
-        server.core.send_or_queue(&thread, again).await.unwrap();
-        assert!(!lock(&server.core.store).queue_held(&thread));
         server.shutdown().await;
     }
 

@@ -842,6 +842,7 @@ mod tests {
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
             reply: Some("a **needle**"),
+            ..Default::default()
         };
         let sent = bunshn_protocol::with_attachments(&["/d/needle.png".into()], "a needle");
         let all = vec![
