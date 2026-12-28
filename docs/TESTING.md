@@ -384,3 +384,4 @@ Half precision (fp16) was tried and left out: loaded as `DType::F16`, the first 
 (`dtype mismatch in cat, lhs: F16, rhs: F32`), and the convolution, LSTM and normalisation
 kernels are written for f32. Using it needs those ported or the weights widened on every use,
 and this CPU has no fp16 arithmetic (AVX512-FP16), so it would not be faster.
+
