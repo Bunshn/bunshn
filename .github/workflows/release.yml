@@ -39,7 +39,7 @@ jobs:
       desktop: ${{ steps.desktop.outputs.desktop }}
       mobile: ${{ steps.mobile.outputs.mobile }}
     steps:
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -68,7 +68,7 @@ jobs:
     strategy:
       matrix:
         # An old Ubuntu: a Linux build needs the glibc of its build machine or a newer one.
-        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2404]
+        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2204]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # One per system: the legs of a matrix share the job's outputs.
@@ -347,7 +347,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: useblacksmith/checkout@v1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
