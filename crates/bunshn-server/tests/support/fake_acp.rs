@@ -174,6 +174,13 @@ fn main() {
         "env: {}",
         std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default()
     ));
+    let closed = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let closed =
+        closed("OPENCODE_CONFIG_PROJECT_DISABLE") && closed("OPENCODE_DISABLE_PROJECT_CONFIG");
+    log(&format!(
+        "project: {}",
+        if closed { "closed" } else { "open" }
+    ));
     let handshake: Value = serde_json::from_str(
         &fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))

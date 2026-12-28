@@ -125,7 +125,7 @@ impl Commands {
     /// Taken before one looks what `p` may list; [`Self::store_new`] and [`Withdrawn::unless`] then
     /// know if that changed since.
     pub fn withdrawn(&self, p: Provider) -> Withdrawn {
-        Withdrawn((p == Provider::ClaudeCode).then(|| self.2.subscribe()))
+        Withdrawn((p != Provider::Grok).then(|| self.2.subscribe()))
     }
 
     /// Keep what `p` answered, or that it did not, unless what it may list has changed since
@@ -157,6 +157,14 @@ impl Commands {
             self.2.send_replace(());
         }
         self.forget_lists(p);
+    }
+
+    /// The user's word on a project's settings has changed, for every harness that has them.
+    pub fn forget_projects(&self) {
+        self.forget(Provider::ClaudeCode);
+        for p in [Provider::OpenCode, Provider::Codex, Provider::Antigravity] {
+            self.forget_lists(p);
+        }
     }
 
     fn forget_lists(&self, p: Provider) {
@@ -218,13 +226,15 @@ pub async fn probe(
             claude_paths(&mut list.skills, Path::new(dir), &home);
             Ok(list)
         }
-        Provider::OpenCode => opencode(bin, dir).await,
+        Provider::OpenCode => opencode(bin, dir, open).await,
         Provider::Codex => {
             let list = codex.skills(dir).await?;
             let commands = parse_codex(&list).into_iter().map(|(c, _)| c).collect();
             Ok(Listing::new(commands, skills::codex(&list)))
         }
         Provider::Grok => grok(bin, dir).await,
+        // It would run what is there, and has no way not to.
+        Provider::Antigravity if !open => Ok(Listing::new(Vec::new(), Some(Vec::new()))),
         Provider::Antigravity => antigravity(bin, dir).await,
     }
 }
@@ -402,9 +412,10 @@ pub fn parse_codex(res: &Value) -> Vec<(CommandInfo, String)> {
 
 /// OpenCode: a short-lived `opencode serve` in the folder; `/api/command` as `/name`,
 /// `/api/skill` as `$id`, subagents from `/api/agent` as `@name` (plugins load first).
-pub async fn opencode(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
+/// Unless `open` without anything of the project.
+pub async fn opencode(bin: &OsString, dir: &str, open: bool) -> anyhow::Result<Listing> {
     let dir_h = crate::http::encode(dir);
-    crate::defaults::with_opencode(bin, Path::new(dir), async |ep| {
+    crate::defaults::with_opencode(bin, Path::new(dir), open, async |ep| {
         let get = async |path: &str| {
             ep.request("GET", path, None, &[("x-opencode-directory", &dir_h)])
                 .await
@@ -570,7 +581,10 @@ mod real {
         };
         show("claude", super::claude(&"claude".into(), dir, false).await);
         show("grok", super::grok(&"grok".into(), dir).await);
-        show("opencode", super::opencode(&"opencode".into(), dir).await);
+        show(
+            "opencode",
+            super::opencode(&"opencode".into(), dir, false).await,
+        );
         show("antigravity", super::antigravity(&"agy".into(), dir).await);
     }
 }

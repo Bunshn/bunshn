@@ -231,7 +231,12 @@ pub fn parts(says: &[&Value]) -> Vec<(String, bool)> {
                         _ => return,
                     }
                 }
-                out.push((path.to_string_lossy().replace('\\', "/"), sure));
+                let path = path.to_string_lossy();
+                let path = match cfg!(windows) {
+                    true => path.replace('\\', "/"),
+                    false => path.into_owned(),
+                };
+                out.push((path, sure));
             }
             Value::Array(all) => all.iter().for_each(|v| named(v, sure, out)),
             Value::Object(all) => all.values().for_each(|v| named(v, false, out)),
