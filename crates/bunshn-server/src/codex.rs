@@ -328,8 +328,12 @@ impl CodexAdapter {
         &self,
         cwd: &str,
     ) -> anyhow::Result<Vec<(bunshn_protocol::CommandInfo, String)>> {
-        let list = self.ask("skills/list", json!({"cwds": [cwd]})).await?;
-        Ok(crate::commands::parse_codex(&list))
+        Ok(crate::commands::parse_codex(&self.skills(cwd).await?))
+    }
+
+    /// `skills/list` for `cwd` as it is.
+    pub async fn skills(&self, cwd: &str) -> anyhow::Result<Value> {
+        self.ask("skills/list", json!({"cwds": [cwd]})).await
     }
 
     /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.

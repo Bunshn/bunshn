@@ -783,6 +783,15 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true},
         }),
+        // Not free: it starts harnesses in the caller's folder, and those run what is there (hooks
+        // of Claude, plugins of OpenCode), which the caller may have written.
+        json!({
+            "name": "find_skill",
+            "description": "Find out whether a skill exists for your project, in any harness (Claude Code, Codex, OpenCode, Grok, Antigravity): where it is from, what it is for, and whether you can use it. Use it when the user names a skill that you do not have. It asks the harnesses themselves, says which did not answer, and can take some seconds.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "The skill's name or a part of it. Leave out to get all names."},
+            }},
+        }),
         json!({
             "name": "delete_automation",
             "description": "Delete an automation by id.",
@@ -1747,6 +1756,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             };
             let found = tokio::task::spawn_blocking(look).await;
             found.map_err(|e| e.to_string())?.map(Value::String)
+        }
+        "find_skill" => {
+            let cwd = lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd;
+            let answers = core.skills(&cwd).await;
+            let query = args["query"].as_str().unwrap_or_default();
+            let found = crate::skills::find(&answers, scope.me.provider, query);
+            Ok(Value::String(found))
         }
         "spawn_thread" => {
             let prompt = arg_str(args, "prompt")?.to_owned();

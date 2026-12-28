@@ -618,6 +618,16 @@ fn main() {
         while let Some(req) = fake.wait_for("control_request") {
             if req["request"]["subtype"] == "initialize" {
                 let id = req["request_id"].as_str().unwrap_or_default();
+                // With the project's own skills, as Claude lists them.
+                let dirs = fs::read_dir(".claude/skills")
+                    .into_iter()
+                    .flatten()
+                    .flatten();
+                let own: String = dirs
+                    .map(|d| d.file_name().to_string_lossy().into_owned())
+                    .map(|name| format!(r#"{{"name":"{name}","source":"project"}},"#))
+                    .collect();
+                let own = format!("\"commands\":[{own}");
                 let lines: Vec<String> = fixture("initialize")
                     .iter()
                     .map(|l| {
@@ -625,6 +635,7 @@ fn main() {
                             "\"request_id\":\"init\"",
                             &format!("\"request_id\":\"{id}\""),
                         )
+                        .replace("\"commands\":[", &own)
                     })
                     .collect();
                 fake.emit(&lines);

@@ -43,6 +43,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `memory_write` | Saves a note, or replaces one: that needs the `version` the agent read |
 | `memory_delete` | Deletes a note; the user can undo it |
 | `show` | Shows the user one place beside the chat: a `file` of the workspace, at a `line`; with `diff: true`, what this turn changed, once it has ended; a scratchpad `page`; or the terminal of a `command` |
+| `find_skill` | Whether a skill exists for the caller's folder, in any harness: origin, description, who lists it, whether the caller can use it, and which harness did not answer and why (`skills.rs`, `commands.rs`). Without `query` the names only. It follows the thread's permission mode and is not for side chats: it starts harnesses in the caller's folder, and Claude's hooks and OpenCode's plugins there run with them |
 | `run_command` | Runs a command on a terminal that the user can watch, type in and stop ([Commands](#commands)). Returns its number and, after `wait_seconds` (default 10, at most 600), how it is and its last lines |
 | `read_command` | How a command is and its last lines, at once or after `wait_seconds`; without `id`, the list |
 | `stop_command` | Ends a command and all that it started |

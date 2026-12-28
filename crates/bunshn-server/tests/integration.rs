@@ -7328,6 +7328,48 @@ fn mcp_token(data: &Path, thread: &ThreadId) -> String {
         .to_owned()
 }
 
+/// The thread's own worktree counts, and who did not answer is named, also when asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_finds_the_skills_of_its_own_folder() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = Server::start(Config {
+        opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-agy")),
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let (tree, _) = rig.worktree(&thread, None).await;
+    let own = tree.join(".claude/skills/deploy");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("SKILL.md"), "x").unwrap();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &thread));
+    mcp.rpc("initialize", json!({})).await;
+    let found = mcp.say("find_skill", json!({"query": "deploy"})).await;
+    assert!(
+        found.contains("- deploy: from this project. In: Claude Code. Usable in this thread: yes."),
+        "{found}"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            mcp.say("find_skill", json!({"query": "unslop"})).await,
+            "No skill called \"unslop\". Asked Claude Code for this project. \
+             Codex did not answer: not installed. OpenCode did not answer: not installed. \
+             Grok Build did not answer: not installed. Antigravity did not answer: not installed."
+        );
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_stay_inside_their_access_scope() {
     let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));

@@ -243,7 +243,7 @@ impl Kept {
 
 /// Whether `c` cannot be seen, or changes the order of what is seen: the user says yes to what they
 /// see, and the agent reads all of it.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'

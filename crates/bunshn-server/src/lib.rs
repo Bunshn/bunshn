@@ -49,6 +49,7 @@ mod runs;
 mod search;
 mod setup;
 mod shared;
+mod skills;
 mod speak;
 mod stash;
 pub mod stdio;
@@ -1486,24 +1487,60 @@ impl Core {
             if stale {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 tokio::spawn(async move {
-                    if let Ok(c) = commands::probe(provider, &bin, &dir, &codex).await {
-                        cache.store(provider, &dir, c);
+                    match commands::probe(provider, &bin, &dir, &codex).await {
+                        Ok(c) => cache.store(provider, &dir, c),
+                        Err(e) => cache.store_failed(provider, &dir, commands::why(&e)),
                     }
                 });
             }
             return Ok(c);
         }
-        let gate = self.commands.gate(provider, &dir);
+        let list = self.fresh_listing(provider, &bin, &dir).await;
+        list.map_err(internal_err)
+    }
+
+    /// [`Self::listing`], but never an old list: it waits for the new one.
+    async fn fresh_listing(
+        &self,
+        provider: Provider,
+        bin: &std::ffi::OsString,
+        dir: &str,
+    ) -> anyhow::Result<commands::Listing> {
+        let gate = self.commands.gate(provider, dir);
         let _probing = gate.lock().await;
-        if let Some((c, _)) = self.commands.cached(provider, &dir) {
+        if let Some((c, false)) = self.commands.cached(provider, dir) {
             return Ok(c);
         }
-        let res = commands::probe(provider, &bin, &dir, &self.codex).await;
-        // A failure is cached as empty too, so waiters and repeat asks don't probe again
-        // until the background refresh retries it.
-        self.commands
-            .store(provider, &dir, res.as_ref().cloned().unwrap_or_default());
-        res.map_err(internal_err)
+        let res = commands::probe(provider, bin, dir, &self.codex).await;
+        match &res {
+            Ok(c) => self.commands.store(provider, dir, c.clone()),
+            // Kept too, so waiters and repeat asks don't probe again until it is old.
+            Err(e) => self.commands.store_failed(provider, dir, commands::why(e)),
+        }
+        res
+    }
+
+    /// The skills of every harness in `dir`, or why it does not say.
+    async fn skills(&self, dir: &str) -> [(Provider, skills::Answer); 5] {
+        let ask = async |p: Provider| {
+            let list = match self.bin(p) {
+                Ok(bin) => self.fresh_listing(p, &bin, dir).await,
+                Err(e) => Err(anyhow::anyhow!(e.message)),
+            };
+            let answer = match list {
+                Ok(l) => l.failed.map_or(Ok(l.skills), Err),
+                Err(e) => Err(commands::why(&e)),
+            };
+            (p, answer)
+        };
+        tokio::join!(
+            ask(Provider::ClaudeCode),
+            ask(Provider::Codex),
+            ask(Provider::OpenCode),
+            ask(Provider::Grok),
+            ask(Provider::Antigravity),
+        )
+        .into()
     }
 
     /// The executable the server runs for `provider`.
