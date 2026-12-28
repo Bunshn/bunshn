@@ -266,6 +266,18 @@ pub fn true_main_checkout(dir: &Path) -> Option<PathBuf> {
     (itself && gits).then(|| common.parent().map(Path::to_path_buf))?
 }
 
+/// Git's folders of the repositories that `dir` is in, the nearest first. All worktrees of one have
+/// the same.
+pub fn repositories(dir: &Path) -> Vec<PathBuf> {
+    let real = dir.real_path().unwrap_or_else(|_| dir.to_path_buf());
+    let of = |dir: &Path| {
+        let git = dir.join(".git");
+        let common = git_folders(dir).map(|(_, common)| common);
+        common.or_else(|| git.real_path().ok())
+    };
+    real.ancestors().filter_map(of).collect()
+}
+
 /// The folder that what is shown of `dir` has to be in, without links: `dir` itself, or the main
 /// checkout that it is in, if that one knows of `cwd`.
 pub fn root_of(cwd: &Path, dir: &Path) -> Option<PathBuf> {

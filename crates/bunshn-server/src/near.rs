@@ -6,7 +6,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -60,12 +60,11 @@ pub fn opened<T>(dirs: impl IntoIterator<Item = PathBuf>, f: impl FnOnce() -> T)
 
 /// Where the link at `path` or on the way there leads, if that is not followed.
 pub fn away(path: &Path) -> Option<String> {
-    // Elsewhere nobody signs in by looking.
-    let real = cfg!(windows).then(|| resolve(&flat(path), 0))?;
-    real.err().map(|e| e.to)
+    check(path).err().map(|e| e.to)
 }
 
-/// `path` as Windows takes it: `..` goes by the words, before any link.
+/// `path` as Windows takes it: `..` goes by the words, before any link, and dots and spaces at the
+/// end of a name are left out. It would no longer do either once links are out of the path.
 fn flat(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -76,10 +75,18 @@ fn flat(path: &Path) -> PathBuf {
             }
             // Above the root is the root.
             Component::ParentDir if out.has_root() => {}
+            Component::Normal(name) => out.push(ended(name)),
             part => out.push(part),
         }
     }
     out
+}
+
+/// `name` without the dots and spaces at its end.
+fn ended(name: &OsStr) -> &OsStr {
+    // Any other name stays as it is, also one that is no text.
+    let text = name.to_str().map(|n| n.trim_end_matches(['.', ' ']));
+    text.filter(|n| !n.is_empty()).map_or(name, OsStr::new)
 }
 
 /// `path` without links.
@@ -164,11 +171,19 @@ fn is_remote(_: &str) -> bool {
     false
 }
 
-/// `path`, if nothing on the way leads away.
-fn check(path: &Path) -> io::Result<&Path> {
-    match away(path) {
-        None => Ok(path),
-        Some(to) => Err(io::Error::other(Away { to })),
+/// `path` without links, if none leads away. Only this is opened, and never `path` itself: Windows
+/// could take that for another one than was looked at here.
+fn check(path: &Path) -> Result<PathBuf, Away> {
+    match cfg!(windows) {
+        true => resolve(&flat(path), 0),
+        // Elsewhere nobody signs in by looking.
+        false => Ok(path.to_path_buf()),
+    }
+}
+
+impl From<Away> for io::Error {
+    fn from(away: Away) -> Self {
+        Self::other(away)
     }
 }
 
@@ -178,15 +193,43 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<fs::Metadata> {
 
 /// Of a link itself, wherever that leads.
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<fs::Metadata> {
-    let path = flat(path.as_ref());
-    if let Some(dir) = path.parent() {
-        check(dir)?;
+    let path = path.as_ref();
+    if !cfg!(windows) {
+        return fs::symlink_metadata(path);
     }
-    fs::symlink_metadata(path)
+    let path = flat(path);
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => fs::symlink_metadata(check(dir)?.join(name)),
+        _ => fs::symlink_metadata(path),
+    }
 }
 
-pub fn read_dir(path: impl AsRef<Path>) -> io::Result<fs::ReadDir> {
-    fs::read_dir(check(path.as_ref())?)
+/// What is in a folder, under the path that this was asked for by.
+pub struct Entry {
+    path: PathBuf,
+    entry: fs::DirEntry,
+}
+
+impl Entry {
+    pub fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+    pub fn file_name(&self) -> OsString {
+        self.entry.file_name()
+    }
+    pub fn file_type(&self) -> io::Result<fs::FileType> {
+        self.entry.file_type()
+    }
+}
+
+pub fn read_dir(path: impl AsRef<Path>) -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
+    let dir = path.as_ref().to_path_buf();
+    let list = fs::read_dir(check(&dir)?)?;
+    Ok(list.map(move |entry| {
+        let entry = entry?;
+        let path = dir.join(entry.file_name());
+        Ok(Entry { path, entry })
+    }))
 }
 
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
@@ -274,7 +317,7 @@ mod tests {
             assert!(away(&at).unwrap().contains("no-such-share"), "{out}");
             for e in [
                 metadata(&at).unwrap_err(),
-                read_dir(&at).unwrap_err(),
+                read_dir(&at).err().unwrap(),
                 open(&at).unwrap_err(),
                 at.real_path().unwrap_err(),
             ] {
@@ -286,6 +329,50 @@ mod tests {
         assert!(symlink_metadata(dir.join("a/out")).is_ok());
         assert!(symlink_metadata(dir.join("a/out/f")).is_err());
         assert!(metadata(dir.join("circle/x")).is_err());
+        // Windows leaves out a dot or a space at the end of a name, but not in the form that a
+        // path has once links are out of it.
+        fs::create_dir_all(dir.join("p/real")).unwrap();
+        fs::write(dir.join("p/real/x.js"), "text").unwrap();
+        symlink_dir(r"\\localhost\no-such-share\x", dir.join("p/lnk")).unwrap();
+        crate::skill_check::tests::link(&dir.join("j"), &dir.join("p"));
+        for top in ["p", "j"] {
+            let top = dir.join(top);
+            opened([top.clone()], || {
+                for name in [
+                    "./lnk./x.js",
+                    "lnk /x.js",
+                    "lnk. ./x.js",
+                    "lnk.",
+                    "lnk::$INDEX_ALLOCATION/x.js",
+                    "real/../lnk./x.js",
+                ] {
+                    let e = metadata(top.join(name)).unwrap_err();
+                    assert!(
+                        !e.to_string().contains("os error 67"),
+                        "{top:?} {name}: {e}"
+                    );
+                    let e = open(top.join(name)).unwrap_err();
+                    assert!(
+                        !e.to_string().contains("os error 67"),
+                        "{top:?} {name}: {e}"
+                    );
+                    let e = read_dir(top.join(name)).err().unwrap();
+                    assert!(
+                        !e.to_string().contains("os error 67"),
+                        "{top:?} {name}: {e}"
+                    );
+                    if !name.contains(':') {
+                        assert!(away(&top.join(name)).is_some(), "{top:?} {name}");
+                    }
+                }
+                // What is here is found as Windows does.
+                let text = read_to_string(top.join("real./x.js."));
+                assert_eq!(text.unwrap(), "text", "{top:?}");
+                let list = read_dir(top.join("real")).unwrap();
+                let list: Vec<_> = list.map(|e| e.unwrap().path()).collect();
+                assert_eq!(list, [top.join("real").join("x.js")]);
+            });
+        }
         // The user has opened a folder behind it.
         opened([dir.join("chain/p")], || {
             assert_eq!(away(&dir.join("chain/p/f")), None);

@@ -24,7 +24,8 @@ use crate::{
     skill_ask::{Asked, CARD_REST},
     skill_check::{
         MANIFEST, NOT_SHOWN, Places, all_text, escaped, gone, hash_of, head, inside, inside_as,
-        label, main_checkout, read_file, rest_of, root_of, roots, shown, true_main_checkout,
+        label, main_checkout, read_file, repositories, rest_of, root_of, roots, shown,
+        true_main_checkout,
     },
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
@@ -125,6 +126,17 @@ fn find(places: &Places) -> Option<Found> {
     // In the user's home it is the user's own, which always loads.
     let own = |claude: &Path| places.own.iter().any(|own| same(own, claude));
     reading.root = root_of(&places.cwd, &places.cwd);
+    let dirs = [places.cwd.clone()].into_iter();
+    let dirs: Vec<_> = dirs
+        .chain(places.folders.iter().map(PathBuf::from))
+        .collect();
+    // Around the nearest one there can be the user's.
+    let repos = dirs
+        .iter()
+        .filter_map(|dir| repositories(dir).into_iter().next());
+    let repos = repos.collect();
+    let dirs = dirs.iter().filter_map(|dir| dir.real_path().ok()).collect();
+    reading.project = (dirs, repos);
     if !own(&claude) {
         reading.file(&claude.join("settings.json"), "", Kind::Settings);
     }
@@ -224,6 +236,8 @@ struct Reading {
     secret: Option<String>,
     /// That is the user's own: all of it is covered, so a yes to it can be for good.
     own: bool,
+    /// The folders of the project without links, and the repositories of these.
+    project: (Vec<PathBuf>, Vec<PathBuf>),
     /// What the settings of the other harnesses name (`others.rs`).
     named: others::Named,
 }
@@ -477,23 +491,43 @@ impl Reading {
                 );
                 continue;
             };
+            let settings = read_file(&own.join("settings.json"), READ_MAX).ok();
+            let settings = settings.and_then(|b| parse(&b)).unwrap_or_default();
             let paths = self.enabled.iter();
             let paths =
                 paths.filter_map(|name| Some((name, marketplaces::local(&known[name]["source"])?)));
             let root = places.cwd.real_path().ok();
-            self.markets.extend(paths.map(|(name, path)| {
+            let markets = paths.map(|(name, path)| {
                 // Where the user has it is not the project's to know.
-                let own = !marketplaces::elsewhere(&path)
+                let shown = !marketplaces::elsewhere(&path)
                     && inside(root.as_ref(), &places.cwd.join(&path));
-                let named = || format!("your own marketplace {}", escaped(name.as_ref()));
+                let own = !shown
+                    && self.enabled_by.is_none()
+                    && marketplaces::added(&settings, name, &path)
+                    && !self.of_the_project(Path::new(&path));
+                let whose = if own { "your own " } else { "" };
+                let named = || format!("{whose}marketplace {}", escaped(name.as_ref()));
                 Market {
                     folder: places.cwd.clone(),
                     path,
-                    secret: self.enabled_by.clone().or((!own).then(named)),
-                    own: !own && self.enabled_by.is_none(),
+                    secret: self.enabled_by.clone().or((!shown).then(named)),
+                    own,
                 }
-            }));
+            });
+            let markets: Vec<_> = markets.collect();
+            self.markets.extend(markets);
         }
+    }
+
+    /// Whether `path` is in the project or in a worktree of its repository, wherever links lead: who
+    /// writes the one can write the other.
+    fn of_the_project(&self, path: &Path) -> bool {
+        let Ok(real) = path.real_path() else {
+            return true;
+        };
+        let (dirs, repos) = &self.project;
+        dirs.iter().any(|dir| real.starts_with(dir))
+            || repositories(&real).iter().any(|r| repos.contains(r))
     }
 
     /// Nothing is loaded, because of `what`.
@@ -618,6 +652,10 @@ impl Reading {
         let (dir, place, of) = (&p.dir, p.place, &p.of);
         self.root = market_root(&work[work.len() - 1], place == MAIN);
         let whole = |dir: &Path| work.iter().any(|w| holds(dir, w));
+        if self.own && whole(dir) {
+            // Below only what Claude loads by itself is covered.
+            (self.own, self.unclear) = (false, true);
+        }
         if !whole(dir) {
             return match rest_of(dir, dir) {
                 Ok(files) => {
@@ -718,7 +756,18 @@ impl Reading {
         let shows = |name: &str| inside_as(self.root.as_ref(), dir, name);
         let shows: Vec<_> = files.iter().map(|(name, _)| shows(name)).collect();
         // A link can lead back into the project, and that is not the user's own.
-        self.unclear |= self.own && shows.contains(&true);
+        if self.own {
+            let real = |(name, _): &(String, Vec<u8>)| {
+                let real = dir.join(name).real_path().ok()?;
+                real.parent().map(Path::to_path_buf)
+            };
+            // Many files are in one folder.
+            let dirs: Option<std::collections::BTreeSet<_>> = files.iter().map(real).collect();
+            let theirs = |dirs: std::collections::BTreeSet<PathBuf>| {
+                dirs.iter().any(|dir| self.of_the_project(dir))
+            };
+            self.unclear |= dirs.is_none_or(theirs);
+        }
         if shows.contains(&false) {
             // Also what was said of it has its text.
             self.unclear |= !self.own;
@@ -2019,6 +2068,8 @@ mod tests {
             "home/plugins/known_marketplaces.json",
             known.to_string(),
         );
+        let added = json!({"extraKnownMarketplaces": known}).to_string();
+        write(&root, "home/settings.json", added);
         let mut all = places(&dir);
         all.own = vec![root.join("home")];
         let found = read(&all).unwrap();
@@ -2072,6 +2123,128 @@ mod tests {
         let shown = found.describe("p").0.to_string();
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(!found.lasts);
+    }
+
+    /// Claude notes a project's marketplace like one that the user has added. Only the user's own
+    /// settings tell them apart, and no project's folder is the user's.
+    #[test]
+    fn only_what_the_user_has_added_is_their_own() {
+        let source =
+            |path: &Path| json!({"corp": {"source": {"source": "directory", "path": path}}});
+        let plugin = r#"{"plugins": [{"name": "x", "source": "./x"}]}"#;
+        let set = |marketplace: &Path| {
+            let root = temp_dir("trust-own-home");
+            write(
+                &root,
+                "plugins/known_marketplaces.json",
+                source(marketplace).to_string(),
+            );
+            root
+        };
+        let add = |home: &Path, path: &Path| {
+            let added = json!({"extraKnownMarketplaces": source(path)});
+            write(home, "settings.json", added.to_string());
+        };
+        let root = temp_dir("trust-own");
+        // A repository with a worktree, another project, and a folder of the user's.
+        let dir = root.join("p");
+        let git = dir.join(".git/worktrees/w");
+        write(&git, "commondir", "../..");
+        write(
+            &git,
+            "gitdir",
+            root.join("w/.git").to_string_lossy().as_bytes(),
+        );
+        write(&root, "w/.git", format!("gitdir: {}", git.display()));
+        fs::create_dir_all(root.join("other/.git")).unwrap();
+        write(
+            &dir,
+            ".claude/settings.json",
+            r#"{"enabledPlugins": {"x@corp": true}}"#,
+        );
+        for at in ["mine", "other/mk", "w/mk", "p/mk"] {
+            write(&root, &format!("{at}/{}", marketplaces::LIST), plugin);
+            write(&root, &format!("{at}/x/hooks/hooks.json"), HOOK);
+        }
+        let look = |cwd: &Path, home: &Path| {
+            let mut all = places(cwd);
+            all.own = vec![home.to_owned()];
+            read(&all).unwrap()
+        };
+        let own = |found: &Found| {
+            let said = found.describe("p").0.to_string();
+            said.contains("You added it to Claude")
+        };
+        // Load once has Claude note it, then the project's settings no longer name it.
+        for at in ["mine", "other/mk", "w/mk"] {
+            let at = root.join(at);
+            let home = set(&at);
+            let found = look(&dir, &home);
+            assert!(!found.lasts && !found.blocked && !own(&found), "{at:?}");
+            // The user has another one of that name.
+            add(&home, &root.join("p/mk"));
+            let found = look(&dir, &home);
+            assert!(!found.lasts && !own(&found), "{at:?}");
+        }
+        let home = set(&root.join("mine"));
+        add(&home, &root.join("mine"));
+        let found = look(&dir, &home);
+        assert!(found.lasts && own(&found));
+        // In a worktree of the same repository, from either.
+        let home = set(&root.join("w/mk"));
+        add(&home, &root.join("w/mk"));
+        let found = look(&dir, &home);
+        assert!(!found.lasts && !own(&found));
+        let home = set(&root.join("p/mk"));
+        add(&home, &root.join("p/mk"));
+        write(
+            &root,
+            "w/.claude/settings.json",
+            r#"{"enabledPlugins": {"x@corp": true}}"#,
+        );
+        let found = look(&root.join("w"), &home);
+        assert!(!found.lasts && !own(&found));
+        // The project itself is shown as ever.
+        let found = look(&dir, &home);
+        assert!(found.lasts && !own(&found));
+        // A link into a worktree: the marketplace itself, or something in it.
+        let link = crate::skill_check::tests::link;
+        link(&root.join("to"), &root.join("w/mk"));
+        let home = set(&root.join("to"));
+        add(&home, &root.join("to"));
+        let found = look(&dir, &home);
+        assert!(!found.lasts && !own(&found));
+        link(&root.join("mine/x/more"), &root.join("w/mk"));
+        let home = set(&root.join("mine"));
+        add(&home, &root.join("mine"));
+        assert!(!look(&dir, &home).lasts);
+    }
+
+    /// Of a plugin around the project only a part is covered.
+    #[test]
+    fn an_own_plugin_around_the_project_is_for_once() {
+        let root = temp_dir("trust-own-around");
+        let dir = root.join("x/deep/p");
+        let known = json!({"corp": {"source": {"source": "directory", "path": root}}});
+        write(
+            &root,
+            "home/plugins/known_marketplaces.json",
+            known.to_string(),
+        );
+        let added = json!({"extraKnownMarketplaces": known}).to_string();
+        write(&root, "home/settings.json", added);
+        write(
+            &root,
+            marketplaces::LIST,
+            r#"{"plugins": [{"name": "x", "source": "./x"}]}"#,
+        );
+        write(&root, "x/hooks/hooks.json", HOOK);
+        let enabled = r#"{"enabledPlugins": {"x@corp": true}}"#;
+        write(&dir, ".claude/settings.json", enabled);
+        let mut all = places(&dir);
+        all.own = vec![root.join("home")];
+        let found = read(&all).unwrap();
+        assert!(!found.lasts && !found.blocked);
     }
 
     /// A worktree says itself which checkout it is of, so that one has to say so too.

@@ -79,6 +79,17 @@ pub fn paths(settings: &Value) -> Vec<String> {
     paths.filter_map(|(_, m)| local(&m["source"])).collect()
 }
 
+/// Whether the user's `settings` have the marketplace `name` at `path`. Claude notes one of a
+/// project elsewhere, but not here.
+pub fn added(settings: &Value, name: &str, path: &str) -> bool {
+    let at = local(&settings["extraKnownMarketplaces"][name]["source"]);
+    let real = |p: &str| {
+        let sure = !elsewhere(p) && Path::new(p).is_absolute();
+        sure.then(|| Path::new(p).real_path().ok())?
+    };
+    at.is_some_and(|at| real(&at).is_some_and(|at| real(path) == Some(at)))
+}
+
 /// The marketplaces that the plugins which some settings turn on are of.
 pub fn enabled(settings: &Value) -> Vec<String> {
     let all = settings["enabledPlugins"].as_object();
