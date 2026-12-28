@@ -316,6 +316,8 @@ pub struct Log {
     pub current: bool,
     /// From what this phone keeps (`kept`): text only.
     pub kept: bool,
+    /// The last reply only, or that is asked for (`Load::Reply`).
+    pub brief: bool,
     /// Those of `asks` that come from there: they do not say all that a yes would allow.
     old_asks: HashSet<ApprovalId>,
     /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.

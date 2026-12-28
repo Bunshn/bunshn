@@ -933,3 +933,118 @@ fn automations_stay_without_the_computer_and_when_it_is_back() {
     phone.event(12, Event::AutomationSaved(daily("y")));
     assert_eq!(names(), ["x", "y"]);
 }
+
+/// "a" is over the settled "k", with a page of `limit` messages for each.
+fn family(phone: &Phone) {
+    let mut list = snapshot(&["a", "k", "w"]);
+    for t in &mut list.threads[1..] {
+        t.parent_id = Some(tid("a"));
+        t.origin = Some(bunshn_protocol::ThreadOrigin::Agent);
+    }
+    list.threads[1].settled_at = Some(1);
+    phone.at(10, 10);
+    phone.hear(NetMsg::Online(Some(list), vec![]));
+}
+
+/// The chat pages asked for since, each answered with one message that says how long it is.
+fn pages(phone: &Phone, role: Role) -> Vec<(String, u32)> {
+    let mut asked = Vec::new();
+    while let Ok((id, req)) = phone.requests.try_recv() {
+        let reply = match req {
+            Request::GetTimelinePage {
+                thread_id, limit, ..
+            } => {
+                let text = format!("{} {limit}", thread_id.0);
+                asked.push((thread_id.0, limit));
+                page(vec![msg(1, role, &text)])
+            }
+            Request::GetTurns { .. } => Response::Turns(vec![TurnInfo {
+                started_at: 5,
+                finished_at: Some(9),
+                ..log::tests::turn(Some(true), false)
+            }]),
+            _ => Response::Ok,
+        };
+        phone.hear(NetMsg::Response(id, Ok(reply)));
+    }
+    asked
+}
+
+fn card(phone: &Phone, id: &str) -> crate::work::Worker {
+    let me = lock(&phone.core.inner);
+    me.state.kid_worker(&tid(id)).unwrap()
+}
+
+#[test]
+fn a_settled_sub_thread_loads_its_reply_and_its_page_when_it_is_opened() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    let asked = pages(&phone, Role::Assistant);
+    let (whole, reply) = (|id: &str| (id.to_owned(), PAGE), ("k".to_owned(), 1));
+    assert_eq!(asked, [whole("a"), reply, whole("w")]);
+    let k = card(&phone, "k");
+    assert_eq!((&*k.line, k.state), ("k 1", crate::work::WorkerState::Done));
+    phone.core.open("k".into());
+    assert_eq!(pages(&phone, Role::Assistant), [whole("k")]);
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+    phone.core.leave();
+    phone.core.open("k".into());
+    assert!(pages(&phone, Role::Assistant).is_empty(), "it is here");
+}
+
+#[test]
+fn a_settled_sub_thread_that_works_again_loads_its_page_once() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    pages(&phone, Role::Assistant);
+    phone.event(
+        11,
+        Event::ThreadUpdated(Thread {
+            parent_id: Some(tid("a")),
+            status: ThreadStatus::Working,
+            ..thread("k", "p", 9)
+        }),
+    );
+    phone.event(12, Event::ThreadUpdated(thread("c", "p", 9)));
+    assert_eq!(pages(&phone, Role::Assistant), [("k".to_owned(), PAGE)]);
+}
+
+#[test]
+fn a_settled_sub_thread_whose_last_message_is_no_reply_loads_its_page() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    let asked = pages(&phone, Role::System);
+    let its: Vec<_> = asked.iter().filter(|(id, _)| id == "k").collect();
+    assert_eq!(its, [&("k".to_owned(), 1), &("k".to_owned(), PAGE)]);
+}
+
+#[test]
+fn a_kept_reply_is_enough_for_the_card_but_not_to_open_it() {
+    let phone = start(folder());
+    family(&phone);
+    phone.core.open("a".into());
+    pages(&phone, Role::Assistant);
+    let phone = start(phone.stop());
+    phone.at(10, 10);
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.core.open("a".into());
+    phone.settled();
+    assert!(pages(&phone, Role::Assistant).is_empty(), "nothing is new");
+    assert_eq!(card(&phone, "k").line, "k 1");
+    phone.core.open("k".into());
+    assert_eq!(pages(&phone, Role::Assistant), [("k".to_owned(), PAGE)]);
+    // A page that is kept is not put away for the reply alone.
+    phone.core.leave();
+    lock(&phone.core.inner).kept_online(true);
+    phone.core.open("a".into());
+    phone.settled();
+    pages(&phone, Role::Assistant);
+    let phone = start(phone.stop());
+    phone.hear(gone());
+    phone.core.open("k".into());
+    phone.settled();
+    assert_eq!(phone.says(), [format!("k {PAGE}")]);
+}

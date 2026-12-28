@@ -55,6 +55,7 @@ use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
+use bunshn_client::workers::Load;
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
@@ -308,6 +309,8 @@ type Reply = Result<Response, ProtoError>;
 enum Pending {
     /// With the last event that was heard when it was asked for.
     Timeline(ThreadId, u64),
+    /// The same for the last reply of a settled sub-thread (`Load::Reply`).
+    LastReply(ThreadId, u64),
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
@@ -476,7 +479,8 @@ impl Inner {
 
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
     /// a time without connection, `again` those that missed something. What this phone keeps of
-    /// them is there at once.
+    /// them is there at once. Of a settled sub-thread that is its last reply, until it is opened
+    /// or works again.
     fn load(&mut self, again: bool) {
         self.learn_model();
         self.see_places();
@@ -489,7 +493,10 @@ impl Inner {
         ids.insert(0, open);
         ids.retain(|id| match self.state.logs.get(id) {
             // Streaming text is not sent again.
-            Some(log) => again && !(log.current && self.state.idle(id)),
+            Some(log) => {
+                let more = log.brief && self.state.load(id) == Load::Page;
+                again && !(log.current && self.state.idle(id)) || more && !self.asks_chat(id)
+            }
             None => true,
         });
         // From now on they hear what happens.
@@ -504,7 +511,6 @@ impl Inner {
         if !self.online() || self.kept.catching {
             return;
         }
-        // A card shows its whole latest turn, so a sub-thread's page is as long.
         for thread_id in ids {
             self.ask_chat(thread_id);
         }
@@ -1351,6 +1357,27 @@ fn on_net(
                         me.state.on_log(&thread, |log, at| {
                             log.load(timeline, more, users_before, at);
                         });
+                    }
+                    (
+                        Pending::LastReply(thread, heard),
+                        Ok(Response::TimelinePage {
+                            timeline,
+                            more,
+                            users_before,
+                        }),
+                    ) => {
+                        // Its page may be here by now.
+                        let waits = me.state.logs.get(&thread).is_some_and(|log| log.brief);
+                        if waits && !Load::Reply.is_enough(&timeline) {
+                            me.ask_page(thread, Load::Page);
+                        } else if waits {
+                            let page = kept::Page::new(&timeline, more, users_before).brief();
+                            me.keep(thread.clone(), heard, page);
+                            me.state.on_log(&thread, |log, at| {
+                                log.load(timeline, more, users_before, at);
+                                log.brief = true;
+                            });
+                        }
                     }
                     (what @ (Pending::Keep(..) | Pending::KeepTurns(..)), reply) => {
                         me.kept_reply(what, reply);

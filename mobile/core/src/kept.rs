@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use bunshn_client::workers::Load;
 use bunshn_protocol::{
     Automation, Event, Goal, LimitStop, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response,
     ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, ToolCall, TurnInfo, Unsent,
@@ -54,6 +55,9 @@ pub struct Page {
     /// Of the steps, by call: their changes and output are not kept.
     #[serde(default)]
     numbers: HashMap<String, Numbers>,
+    /// The last reply only (`Load::Reply`).
+    #[serde(default)]
+    brief: bool,
 }
 
 impl Page {
@@ -79,6 +83,14 @@ impl Page {
             users_before,
             turns: Vec::new(),
             numbers,
+            brief: false,
+        }
+    }
+
+    pub fn brief(self) -> Self {
+        Page {
+            brief: true,
+            ..self
         }
     }
 
@@ -87,6 +99,7 @@ impl Page {
         log.number(&self.numbers);
         log.turns(&self.turns);
         log.keep();
+        log.brief = self.brief;
     }
 }
 
@@ -136,6 +149,9 @@ struct Entry {
     /// When the user last opened it, or it was first kept.
     read: i64,
     size: usize,
+    /// Its last reply only.
+    #[serde(default)]
+    brief: bool,
 }
 
 /// `list.json`.
@@ -393,6 +409,7 @@ impl Kept {
             at: now,
             read: now,
             size: json.len(),
+            brief: false,
         };
         self.pads.insert(id, entry);
         self.disk.run(move || put(&file, &json));
@@ -410,6 +427,10 @@ impl Kept {
 
     /// A page that was asked for when `heard` was the last event.
     fn put(&mut self, id: ThreadId, heard: u64, page: &Page) {
+        // An older page of it still says more, to be read without the computer.
+        if page.brief && self.chats.get(&id).is_some_and(|e| !e.brief) {
+            return;
+        }
         let Some(file) = chat_file(&self.home(), &id).filter(|_| self.keeps()) else {
             return;
         };
@@ -425,6 +446,7 @@ impl Kept {
             at: now,
             read: self.chats.get(&id).map_or(now, |e| e.read),
             size: json.len(),
+            brief: page.brief,
         };
         self.chats.insert(id, entry);
         self.blank = false;
@@ -749,7 +771,8 @@ impl Inner {
             (None, _) => self.kept.drop_chat(&id),
             _ => {}
         }
-        let current = self.state.logs.get(&id).is_some_and(|log| log.current);
+        let enough = |log: &Log| !log.brief || self.state.load(&id) == Load::Reply;
+        let current = (self.state.logs.get(&id)).is_some_and(|log| log.current && enough(log));
         if !current && self.online() && !self.kept.catching && !self.asks_chat(&id) {
             self.ask_chat(id);
         }
@@ -772,16 +795,34 @@ impl Inner {
         }
     }
 
-    fn asks_chat(&self, id: &ThreadId) -> bool {
-        let its = |p: &Pending| matches!(p, Pending::Timeline(of, _) if of == id);
+    /// As much of a chat as is needed is on its way.
+    pub fn asks_chat(&self, id: &ThreadId) -> bool {
+        let brief = self.state.load(id) == Load::Reply;
+        let its = |p: &Pending| match p {
+            Pending::Timeline(of, _) => of == id,
+            Pending::LastReply(of, _) => brief && of == id,
+            _ => false,
+        };
         self.pending.values().any(its)
     }
 
-    /// Ask for the newest page of a chat, and its turns.
+    /// Ask for as much of a chat as is needed, and its turns.
     pub fn ask_chat(&mut self, id: ThreadId) {
-        let what = Pending::Timeline(id.clone(), self.kept.heard);
-        self.request(newest(&id), what);
+        self.ask_page(id.clone(), self.state.load(&id));
         self.ask_turns(id);
+    }
+
+    pub fn ask_page(&mut self, id: ThreadId, load: Load) {
+        let heard = self.kept.heard;
+        let req = newest(&id, load);
+        let what = match load {
+            Load::Page => Pending::Timeline(id, heard),
+            Load::Reply => {
+                self.state.on_log(&id, |log, _| log.brief = true);
+                Pending::LastReply(id, heard)
+            }
+        };
+        self.request(req, what);
     }
 
     /// The newest page of a thread is here: keep it, once its turns are here too.
@@ -827,7 +868,7 @@ impl Inner {
         while let Some(id) = self.kept.due.pop() {
             if self.state.thread(&id).is_some() {
                 let what = Pending::Keep(id.clone(), self.kept.heard);
-                return self.request(newest(&id), what);
+                return self.request(newest(&id, Load::Page), what);
             }
         }
         self.kept.now = false;
@@ -1045,11 +1086,11 @@ pub fn delete_chats(me: &mut Inner, dir: &Path, computer: &str) {
     me.kept.disk.run(move || _ = fs::remove_dir_all(chats));
 }
 
-fn newest(id: &ThreadId) -> Request {
+fn newest(id: &ThreadId, load: Load) -> Request {
     Request::GetTimelinePage {
         thread_id: id.clone(),
         before: None,
-        limit: PAGE,
+        limit: load.limit(PAGE),
     }
 }
 
