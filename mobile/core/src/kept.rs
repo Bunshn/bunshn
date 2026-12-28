@@ -14,7 +14,8 @@ use std::{
 use bunshn_client::workers::Load;
 use bunshn_protocol::{
     Automation, Event, Goal, LimitStop, PROTOCOL_VERSION, Project, QueuedPrompt, Request, Response,
-    ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, ToolCall, TurnInfo, Unsent,
+    Role, STEERED, ScratchPage, Thread, ThreadId, ThreadStatus, Timeline, ToolCall, TurnInfo,
+    Unsent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +45,10 @@ const INPUT: usize = 1000;
 /// ended: what the turn changed comes a moment later.
 const LIST_WAIT: u64 = 60;
 const CHAT_WAIT: u64 = 3;
+/// Seconds between two chats that are only fetched to be there without the computer.
+const MORE_WAIT: u64 = 1;
+/// Bytes that stay free of `CHATS_MOST` then: they are not to push out others.
+const MORE_ROOM: usize = 500_000;
 
 /// The last page of a thread, text only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,12 +99,39 @@ impl Page {
         }
     }
 
+    /// The last reply of it, for a card: the rest stays on the disk. All, if that is not enough.
+    fn cut(mut self) -> Self {
+        let t = &mut self.timeline;
+        if self.brief || !Load::Reply.is_enough(t) {
+            return self;
+        }
+        let gone = t.messages.drain(..t.messages.len() - 1);
+        let begins = |m: &bunshn_protocol::Message| {
+            m.role == Role::User && m.message_id.as_deref() != Some(STEERED)
+        };
+        for m in gone {
+            self.more = true;
+            self.users_before += u32::from(begins(&m));
+        }
+        let last = t.messages[0].id;
+        t.tool_calls.retain(|c| c.after_message_id == last);
+        self.brief()
+    }
+
+    /// Its last message, and how many steps came after that. Of a thread that rests, two pages
+    /// that end the same are as new.
+    fn end(&self) -> (i64, usize) {
+        let last = self.timeline.messages.last().map_or(0, |m| m.id);
+        let calls = self.timeline.tool_calls.iter();
+        (last, calls.filter(|c| c.after_message_id == last).count())
+    }
+
     pub fn open(self, log: &mut Log, at: &Place) {
         log.load(self.timeline, self.more, self.users_before, at);
         log.number(&self.numbers);
         log.turns(&self.turns);
         log.keep();
-        log.brief = self.brief;
+        (log.brief, log.short) = (self.brief, self.brief);
     }
 }
 
@@ -152,6 +184,9 @@ struct Entry {
     /// Its last reply only.
     #[serde(default)]
     brief: bool,
+    /// `Page::end`.
+    #[serde(default)]
+    end: (i64, usize),
 }
 
 /// `list.json`.
@@ -310,6 +345,9 @@ pub struct Kept {
     /// To be fetched, and whether it is time.
     due: Vec<ThreadId>,
     now: bool,
+    /// Those of which only the last reply is kept, or nothing new: to be fetched when there is
+    /// time and it costs nothing.
+    more: HashSet<ThreadId>,
     /// A timer runs until they are fetched, or the list is written.
     fetching: bool,
     writing: bool,
@@ -410,6 +448,7 @@ impl Kept {
             read: now,
             size: json.len(),
             brief: false,
+            end: (0, 0),
         };
         self.pads.insert(id, entry);
         self.disk.run(move || put(&file, &json));
@@ -427,8 +466,13 @@ impl Kept {
 
     /// A page that was asked for when `heard` was the last event.
     fn put(&mut self, id: ThreadId, heard: u64, page: &Page) {
+        let stale = self.touched.get(&id).is_some_and(|t| *t > heard);
         // An older page of it still says more, to be read without the computer.
-        if page.brief && self.chats.get(&id).is_some_and(|e| !e.brief) {
+        if let Some(e) = self.chats.get_mut(&id).filter(|e| page.brief && !e.brief) {
+            if e.end == page.end() && e.end.0 > 0 {
+                (e.stale, e.at) = (stale, now_ms());
+                self.write_soon();
+            }
             return;
         }
         let Some(file) = chat_file(&self.home(), &id).filter(|_| self.keeps()) else {
@@ -442,11 +486,12 @@ impl Kept {
         }
         let now = now_ms();
         let entry = Entry {
-            stale: self.touched.get(&id).is_some_and(|t| *t > heard),
+            stale,
             at: now,
             read: self.chats.get(&id).map_or(now, |e| e.read),
             size: json.len(),
             brief: page.brief,
+            end: page.end(),
         };
         self.chats.insert(id, entry);
         self.blank = false;
@@ -478,6 +523,7 @@ impl Kept {
         self.chats.clear();
         self.pads.clear();
         self.due.clear();
+        self.more.clear();
         self.blank = true;
     }
 
@@ -590,7 +636,8 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     }
 }
 
-fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what: Back) {
+pub fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what: Back) {
+    let free = matches!(what, Back::Fetch) && listener.unmetered();
     let mut guard = lock(inner);
     let me = &mut *guard;
     if me.conn != conn {
@@ -619,6 +666,9 @@ fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what
         Back::Fetch => {
             (me.kept.fetching, me.kept.now) = (false, true);
             me.fetch_next();
+            if free {
+                me.fetch_more();
+            }
         }
         Back::Write => {
             me.kept.writing = false;
@@ -759,10 +809,19 @@ impl Inner {
         // Something newer may be there by now.
         let waits = log.rows.is_empty() && !log.current;
         let entry = self.kept.chats.get(&id).cloned();
+        let card = self.state.load(&id) == Load::Reply;
+        if card && entry.as_ref().is_some_and(|e| e.brief) {
+            self.kept.more.insert(id.clone());
+            self.fetch_soon();
+        }
         match (page, entry) {
             (Some(p), Some(e)) if waits => {
+                let p = if card { p.cut() } else { *p };
                 self.state.on_log(&id, |log, at| {
+                    // The reply that is on its way is still to come in.
+                    let asked = log.brief;
                     p.open(log, at);
+                    log.brief |= asked;
                     log.current = !e.stale;
                     log.saved = if e.stale { e.at } else { 0 };
                 });
@@ -776,6 +835,21 @@ impl Inner {
         if !current && self.online() && !self.kept.catching && !self.asks_chat(&id) {
             self.ask_chat(id);
         }
+    }
+
+    /// A chat is opened of which only the last reply is needed until now: true if it is to be read
+    /// from what this phone keeps, as that has more of it, or is newer.
+    pub fn unload(&mut self, id: &ThreadId) -> bool {
+        let kept = self.kept.chats.get(id).filter(|e| !e.brief);
+        let log = self.state.logs.get_mut(id).filter(|log| log.brief);
+        let (Some(e), Some(log)) = (kept, log) else {
+            return false;
+        };
+        let better = log.short || !e.stale;
+        if better {
+            log.unload();
+        }
+        better
     }
 
     /// The chat is not on this phone, and the computer is away.
@@ -850,12 +924,53 @@ impl Inner {
                 // It may be gone by now.
                 if self.state.thread(&id).is_some() {
                     page.turns = turns;
-                    self.kept.put(id, heard, &page);
+                    self.kept.put(id.clone(), heard, &page);
+                    let whole = |e: &Entry| !e.brief && !e.stale;
+                    if page.brief && !self.kept.chats.get(&id).is_some_and(whole) {
+                        self.kept.more.insert(id);
+                    }
                 }
             }
             // It is fetched again after the next turn.
             _ => {}
         }
+        self.kept.now &= !self.kept.due.is_empty();
+        self.fetch_soon();
+    }
+
+    /// Fetch the chat of `more` that was last at work, so that all of it is there without the
+    /// computer. One at a time, and none while one is on its way to the screen.
+    fn fetch_more(&mut self) {
+        if self.kept.now || self.kept.more.is_empty() || !self.online() || self.kept.catching {
+            return;
+        }
+        let busy = |p: &Pending| {
+            matches!(
+                p,
+                Pending::Timeline(..)
+                    | Pending::LastReply(..)
+                    | Pending::Earlier(..)
+                    | Pending::Around(..)
+                    | Pending::Later(..)
+                    | Pending::Found(..)
+                    | Pending::Keep(..)
+                    | Pending::KeepTurns(..)
+            )
+        };
+        if self.pending.values().any(busy) {
+            return self.fetch_soon();
+        }
+        let chats = self.kept.chats.values().chain(self.kept.pads.values());
+        let size: usize = chats.map(|e| e.size).sum();
+        let all = self.state.threads.iter();
+        let last = all.filter(|t| self.kept.more.contains(&t.id));
+        let last = last.max_by_key(|t| t.updated_at).map(|t| t.id.clone());
+        let Some(id) = last.filter(|_| size + MORE_ROOM < CHATS_MOST) else {
+            return self.kept.more.clear();
+        };
+        self.kept.more.remove(&id);
+        let what = Pending::Keep(id.clone(), self.kept.heard);
+        self.request(newest(&id, Load::Page), what);
     }
 
     /// Fetch the next chat that is due: one at a time, so that other requests get their turn.
@@ -915,8 +1030,13 @@ impl Inner {
 
     fn fetch_soon(&mut self) {
         let kept = &mut self.kept;
-        if !kept.due.is_empty() && !kept.now && !std::mem::replace(&mut kept.fetching, true) {
-            kept.later(CHAT_WAIT, Back::Fetch);
+        let wait = match (kept.due.is_empty(), kept.more.is_empty()) {
+            (false, _) => CHAT_WAIT,
+            (_, false) => MORE_WAIT,
+            _ => return,
+        };
+        if !kept.now && !std::mem::replace(&mut kept.fetching, true) {
+            kept.later(wait, Back::Fetch);
         }
     }
 

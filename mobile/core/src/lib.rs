@@ -97,6 +97,8 @@ pub trait Listener: Send + Sync {
     /// By how many minutes the phone's clock is ahead of UTC at `at`, Unix milliseconds. Asked
     /// while the core is locked.
     fn offset(&self, at: i64) -> i32;
+    /// Whether the phone is on a network where data costs nothing.
+    fn unmetered(&self) -> bool;
 }
 
 /// A computer the phone is paired with.
@@ -490,8 +492,10 @@ impl Inner {
         };
         let kids = self.state.place(&open).kids().into_iter();
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        let more = self.unload(&open);
         ids.insert(0, open);
         ids.retain(|id| match self.state.logs.get(id) {
+            _ if more && self.state.is_open(id) => true,
             // Streaming text is not sent again.
             Some(log) => {
                 let more = log.brief && self.state.load(id) == Load::Page;
@@ -1374,8 +1378,7 @@ fn on_net(
                             let page = kept::Page::new(&timeline, more, users_before).brief();
                             me.keep(thread.clone(), heard, page);
                             me.state.on_log(&thread, |log, at| {
-                                log.load(timeline, more, users_before, at);
-                                log.brief = true;
+                                log.load_reply(timeline, more, users_before, at);
                             });
                         }
                     }
@@ -2756,6 +2759,8 @@ mod tests {
         Mutex<Vec<Alert>>,
         // How often what shows outside the app has changed.
         Mutex<u32>,
+        // It is on Wi-Fi.
+        Mutex<bool>,
     );
 
     impl Listener for Told {
@@ -2776,6 +2781,9 @@ mod tests {
         }
         fn offset(&self, _: i64) -> i32 {
             120
+        }
+        fn unmetered(&self) -> bool {
+            *self.6.lock().unwrap()
         }
     }
 
