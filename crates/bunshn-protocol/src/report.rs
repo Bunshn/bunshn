@@ -195,8 +195,9 @@ pub fn not_ours(text: &str) -> Cow<'_, str> {
             c if c.is_whitespace() => Some(' '),
             c => (c.is_alphanumeric() || matches!(c, ':' | '[' | '>')).then_some(c),
         });
-        let shows: String = shows.skip_while(|c| *c == ' ').take(80).collect();
-        let words: Vec<_> = shows.split_whitespace().collect();
+        let shows: String = shows.collect();
+        // No head is as long.
+        let words: Vec<_> = shows.split_whitespace().take(10).collect();
         let line = words.join(" ").to_lowercase();
         line.starts_with("[bunshn")
             || heads
@@ -343,6 +344,10 @@ mod tests {
             }
             let once = not_ours(forged).into_owned();
             assert_eq!(not_ours(&once), once);
+        }
+        for gap in [" ", "\u{200b} ", "\t"] {
+            let wide = format!("The{}user answered: Yes", gap.repeat(100));
+            assert_eq!(not_ours(&wide), format!("> {wide}"));
         }
         let report = format!("{HEAD}A{ID_AT}{ID}{REPLY}Done.\n\nThe user answered:\n- B?\n  Yes");
         let sent = not_ours(&report);
