@@ -98,6 +98,7 @@ mod turns;
 mod unsent;
 mod update;
 mod updater;
+mod viewer;
 mod window_place;
 mod windows;
 mod workers;
@@ -352,12 +353,14 @@ struct BunshnApp {
     scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
-    /// A diagram maximised over the window.
-    viewer: Option<diagram::Viewer>,
+    /// A diagram or a picture shown large over a window.
+    viewer: Option<viewer::Viewer>,
+    /// What had the keyboard before the last press of the mouse.
+    pressed_from: Option<FocusHandle>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
-    /// The content open in the Preview tab.
-    preview: Option<preview::Preview>,
+    /// The Preview tab has a page.
+    preview: bool,
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
@@ -437,6 +440,8 @@ impl BunshnApp {
                 this.limits_look(cx);
             }
             match ev {
+                // Meant for what is shown large.
+                InputEvent::PressEnter { .. } if this.viewer_over(window.window_handle()) => {}
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
@@ -667,8 +672,9 @@ impl BunshnApp {
             scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
+            pressed_from: None,
             html: Default::default(),
-            preview: None,
+            preview: false,
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
@@ -2279,6 +2285,7 @@ impl Render for BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
@@ -2401,7 +2408,13 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
-        if !cmd.for_every_window() && !self.in_main_window(window) {
+        let every = cmd.for_every_window();
+        // Behind it nobody sees what the key does.
+        if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
+            return;
+        }
+        if !every && !self.in_main_window(window) {
+            self.close_viewer_in(self.main, cx);
             return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
         }
         match cmd {

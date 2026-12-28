@@ -337,6 +337,8 @@ impl BunshnApp {
                         shift: false,
                         secondary,
                     } = ev
+                        // Else it is meant for what is shown large.
+                        && !app.viewer_over(window.window_handle())
                     {
                         app.send_typed(&to, *secondary, window, cx);
                     }
@@ -512,7 +514,7 @@ impl BunshnApp {
                     .items_end()
                     .gap(px(4.))
                     .when(!files.is_empty(), |d| {
-                        d.child(self.render_sent_files(&files, cx))
+                        d.child(self.render_sent_files(&t.id, &files, cx))
                     })
                     .when(!text.is_empty(), |d| {
                         d.child(

@@ -118,8 +118,8 @@ fn has_pictures(text: &str) -> bool {
     text.contains("![") || text.contains("<img")
 }
 
-/// Give pictures in prose that are not `drawn` a clickable label, or only their words where a
-/// link already holds them.
+/// Make each picture in prose a link to itself, so a click opens it. One that is not `drawn` gets
+/// a label in its place, or only its words where a link already holds it.
 pub(crate) fn label_pictures<'a>(text: &'a str, drawn: impl Fn(&str) -> bool) -> Cow<'a, str> {
     if !has_pictures(text) {
         return text.into();
@@ -165,13 +165,18 @@ pub(crate) fn label_pictures<'a>(text: &'a str, drawn: impl Fn(&str) -> bool) ->
             }
             _ => continue,
         };
-        if drawn(url) {
-            continue;
-        }
         let Some(position) = node.position() else {
             continue;
         };
         let start = position.start.offset;
+        if drawn(url) {
+            if !linked {
+                let whole = start..position.end.offset;
+                let link = format!("[{}](<{}>)", &text[whole.clone()], in_link(url));
+                edits.push((whole, link));
+            }
+            continue;
+        }
         if linked {
             let words = if alt.is_empty() { "Image" } else { alt };
             let words = words.replace(['[', ']'], "");
@@ -187,6 +192,18 @@ pub(crate) fn label_pictures<'a>(text: &'a str, drawn: impl Fn(&str) -> bool) ->
         labelled.to_mut().replace_range(range, &label);
     }
     labelled
+}
+
+/// `url` as it can stand between `<` and `>`, also in a table.
+fn in_link(url: &str) -> String {
+    let mut out = String::new();
+    for c in url.chars() {
+        match c {
+            '\\' | '<' | '>' | '&' | '|' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The same for `<img>` tags in the raw HTML at `html`: what to put in place of each.
@@ -209,18 +226,22 @@ fn label_tags(
             let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
             rest[1..].split(quote).next()
         };
-        let Some(url) = value(" src=").filter(|url| !drawn(url)) else {
+        let Some(url) = value(" src=") else {
             continue;
         };
         let words = value(" alt=").filter(|alt| !alt.is_empty());
         // Inside a link when the last one that started before it has not ended.
         let linked = linked || text[..start].rfind("<a ") > text[..start].rfind("</a>");
-        let label = if linked {
-            words.unwrap_or("Image").to_owned()
-        } else {
-            let words = words.unwrap_or("Load image");
-            format!("<a href=\"{}\">{words}</a>", url.replace('"', "%22"))
+        let words = match (drawn(url), linked) {
+            (true, true) => continue,
+            (true, false) => tag,
+            (false, true) => {
+                edits.push((start..end, words.unwrap_or("Image").to_owned()));
+                continue;
+            }
+            (false, false) => words.unwrap_or("Load image"),
         };
+        let label = format!("<a href=\"{}\">{words}</a>", url.replace('"', "%22"));
         edits.push((start..end, label));
     }
     edits
@@ -441,9 +462,9 @@ impl BunshnApp {
             .small()
             .ghost()
             .icon(icon("maximize-2"))
-            .tooltip("Open in Preview")
+            .tooltip("Maximise")
             .on_click(cx.listener(move |app, _, window, cx| {
-                app.open_image_preview(expand_source.clone(), window, cx);
+                app.open_picture(expand_source.clone(), window, cx);
             }));
         let mut actions = div()
             .absolute()
@@ -457,15 +478,25 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .bg(pal.popover)
+            // A press on a button is not one on the picture.
+            .occlude()
             .child(expand);
         let state = self.linked_images.read(cx).state(&tile.source);
         let show_actions = state.is_some() || !tile.source.requires_click();
         let body = match state {
             Some(State::Ready { image, .. }) => {
                 actions = actions.children(image_actions(image, cx));
-                contained_image(image.rendered.clone())
+                let source = tile.source.clone();
+                div()
+                    .id("picture")
+                    .debug_selector(|| "tile".into())
                     .w_full()
                     .h(px(TILE_HEIGHT - 2.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_picture(source.clone(), window, cx);
+                    }))
+                    .child(contained_image(image.rendered.clone()))
                     .into_any_element()
             }
             _ => {
@@ -523,9 +554,9 @@ impl BunshnApp {
                             Button::new("load-preview-image")
                                 .small()
                                 .ghost()
-                                .label("Open in Preview")
+                                .label("Open image")
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.open_image_preview(source.clone(), window, cx);
+                                    app.open_picture(source.clone(), window, cx);
                                 })),
                         )
                     }
@@ -535,6 +566,7 @@ impl BunshnApp {
         };
         div()
             .id(("linked-image", index))
+            .debug_selector(|| "linked-image".into())
             .relative()
             .h(px(TILE_HEIGHT))
             .min_w_0()
@@ -585,7 +617,7 @@ mod tests {
             label_pictures(text, drawn),
             concat!(
                 "See [remote](https://example.com/a.png) or [Load image][remote], ",
-                "alongside ![local](local.png) and `![code](https://example.com/b.png)`.\n\n",
+                "alongside [![local](local.png)](<local.png>) and `![code](https://example.com/b.png)`.\n\n",
                 "[remote]: https://example.com/c.png"
             ),
         );
@@ -602,13 +634,22 @@ mod tests {
             ),
             (
                 "<p align=\"center\">\n<a href=\"https://a.test\"><img src=\"https://a.test/a.png\" alt=\"Site\"></a>\n<img width=\"9\" src='https://a.test/b.png'>\n<img src=\"c.png\" alt=\"Drawn\"></p>",
-                "<p align=\"center\">\n<a href=\"https://a.test\">Site</a>\n<a href=\"https://a.test/b.png\">Load image</a>\n<img src=\"c.png\" alt=\"Drawn\"></p>",
+                "<p align=\"center\">\n<a href=\"https://a.test\">Site</a>\n<a href=\"https://a.test/b.png\">Load image</a>\n<a href=\"c.png\"><img src=\"c.png\" alt=\"Drawn\"></a></p>",
             ),
             (
                 "Text <img src=\"https://a.test/a.png\" alt=\"in line\"> and `<img src=\"https://a.test/a.png\">`",
                 "Text <a href=\"https://a.test/a.png\">in line</a> and `<img src=\"https://a.test/a.png\">`",
             ),
             ("<img", "<img"),
+            // One that is drawn opens itself, unless it is a link already.
+            (
+                "![a](<x (1).png> \"T\") [![b](b.png)](https://a.test)",
+                "[![a](<x (1).png> \"T\")](<x (1).png>) [![b](b.png)](https://a.test)",
+            ),
+            (
+                "![a][r]\n\n[r]: a\\\\b&c.png",
+                "[![a][r]](<a%5Cb%26c.png>)\n\n[r]: a\\\\b&c.png",
+            ),
         ] {
             assert_eq!(label_pictures(text, drawn), seen);
         }
