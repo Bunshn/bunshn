@@ -4,7 +4,7 @@
 use bunshn_client::unsent;
 use bunshn_client::words::{
     Described, LookedUp, Permit, Quoted, Text, TextKind, bunshn_call, describe, ended_verb,
-    looked_up, own_tool, permit, scratch_page, shorten, shown_place, step_run, visible,
+    looked_up, may_always, own_tool, permit, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
@@ -600,6 +600,11 @@ impl BunshnApp {
             }
             _ => "Until this thread's harness session ends or the server restarts",
         };
+        let own = thread.is_some_and(|t| {
+            let env = self.env_of_project(&t.project_id);
+            matches!(env.cfg.kind, crate::env::Kind::Local)
+        });
+        let lasts = may_always(&a.tool_name, &a.input_json, own);
         let always = Button::new("always")
             .outline()
             .disabled(!live)
@@ -651,7 +656,7 @@ impl BunshnApp {
                 .pt(px(10.))
                 .child(allow)
                 // A key is not for always.
-                .children(p.keys.is_empty().then_some(always))
+                .children((p.keys.is_empty() && lasts).then_some(always))
                 .child(div().flex_1())
                 .child(deny),
         }

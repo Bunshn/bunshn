@@ -1,7 +1,7 @@
 //! What the chat screen draws.
 
 use bunshn_client::unsent::answers_in;
-use bunshn_client::words::{Permit, Text, TextKind, permit, shorten};
+use bunshn_client::words::{Permit, Text, TextKind, may_always, permit, shorten};
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
     Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
@@ -204,6 +204,8 @@ pub struct Ask {
     /// shortcut: read again with each change of the chat, about 50 ms for the longest one (1 MB); a
     /// call of its own once such long ones are common.
     pub lines: Vec<AskLine>,
+    /// Whether the yes can be for good (`Answer::Always`).
+    pub always: bool,
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
@@ -673,6 +675,7 @@ impl Ask {
             id: a.approval_id.0.clone(),
             lines: lines(&permit, at.root()),
             title,
+            always: may_always(&a.tool_name, &a.input_json, false),
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
             instead: String::new(),
@@ -810,6 +813,13 @@ mod tests {
             threads: &[thread("t", "p", 0)],
         };
         Ask::new(&a, &at)
+    }
+
+    #[test]
+    fn a_skill_is_allowed_once_from_here() {
+        let card = json!({"always_allow": "Exactly this"});
+        assert!(!ask("the project's /x", "", card).always);
+        assert!(ask("Bash", "", json!({"command": "ls"})).always);
     }
 
     /// The title and the lines, names in brackets.

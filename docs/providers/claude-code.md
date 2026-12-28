@@ -95,6 +95,8 @@ After a deny the tool result is `{"is_error":true,"content":"<message>"}` and th
 
 **Plans:** a `TodoWrite` tool call also gives `PlanUpdated`. Plan mode is `--permission-mode plan`; Claude's `ExitPlanMode` tool arrives as an ordinary `can_use_tool` approval.
 
+**Skills** (tested with 2.1.358): a prompt whose very first character is `/` runs that skill or command, with its `allowed-tools`, hooks and `` !`command` `` lines, without a question in every permission mode, also in a folder nobody trusts. A project's one takes the place of `/compact` and `/goal`. Skills come from `.claude/skills` and `.claude/commands` of the folder, those above it, `--add-dir` folders and, for a worktree without any, the main checkout; those of a folder below once Claude has worked there. A running Claude can still have the text from before a change for seconds: the control request `reload_skills` has it read them again (0.2 s) and answers `{skills: [{name, aliases?, description, source}]}`. If the agent starts one itself, or a timer does, the `Skill` tool asks. A skill's folder with a `.claude-plugin` in it is a plugin, in a folder that the user trusts: what it brings is `/plugin:name`, the plugin's name being the one in `plugin.json`, else the folder's, and also `/name` for a `name` in the settings of its file (naming tested with `--plugin-dir`).
+
 ## Interrupt
 
 stdin:

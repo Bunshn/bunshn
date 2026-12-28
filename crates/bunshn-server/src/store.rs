@@ -765,6 +765,7 @@ impl Store {
         crate::resume::set_up(&db)?;
         crate::setup::set_up(&db)?;
         db.execute_batch(crate::repo_actions::SCHEMA)?;
+        db.execute_batch(crate::skill_ask::SCHEMA)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -4552,6 +4553,8 @@ impl Store {
                 tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM actions_trust WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM skills_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])

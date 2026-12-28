@@ -31,7 +31,7 @@ use crate::{
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 /// An approval carries its input whole, since the user says yes to all of it. This is far more
 /// than an agent writes in one call, and fits a frame; the card says when it was not enough.
-const APPROVAL_JSON_MAX: usize = 1024 * 1024;
+pub(crate) const APPROVAL_JSON_MAX: usize = 1024 * 1024;
 /// How long an agent may take to end a cancelled turn before its process is killed.
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 

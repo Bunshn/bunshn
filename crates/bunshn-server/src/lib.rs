@@ -49,6 +49,8 @@ mod runs;
 mod search;
 mod setup;
 mod shared;
+mod skill_ask;
+mod skill_check;
 mod skills;
 mod speak;
 mod stash;
@@ -206,6 +208,8 @@ struct Core {
     timeouts: Timeouts,
     /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
+    /// Turns whose prompt waits for the user's yes to a skill.
+    skill_asks: skill_ask::Asks,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     plans: plan::Plans,
@@ -359,7 +363,7 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (mut ctx, turn_id) = {
+        let (ctx, turn_id) = {
             let mut store = lock(&self.store);
             // Kept for the server that starts after the update.
             if matches!(keep, IfRestarting::Resume) {
@@ -425,16 +429,34 @@ impl Core {
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
         };
+        self.run_turn(ctx, turn_id, text, Vec::new()).await
+    }
+
+    /// Hand the prompt of a turn that has begun to the harness. The one way there is: what has to
+    /// be asked before stands here. `once`: what the user allowed for this prompt.
+    async fn run_turn(
+        &self,
+        mut ctx: store::ThreadCtx,
+        turn_id: bunshn_protocol::TurnId,
+        text: String,
+        once: Vec<String>,
+    ) -> Result<(), ProtoError> {
+        let thread_id = ctx.thread.id.clone();
+        let compact = provider::is_compact(&text);
+        let text = match &ctx.goal {
+            Some(run) => run.prompt(ctx.thread.provider),
+            None => text,
+        };
         self.snapshot_before(&ctx, &turn_id).await;
+        // After the snapshot, which can take long: a file could change meanwhile.
+        if self.asks_about_skill(&ctx, &turn_id, &text, &once).await {
+            return Ok(());
+        }
         if lock(&self.starting).get(&thread_id) == Some(&true) {
             lock(&self.starting).remove(&thread_id);
             self.end_before_start(&ctx, turn_id);
             return Ok(());
         }
-        let text = match &ctx.goal {
-            Some(run) => run.prompt(ctx.thread.provider),
-            None => text,
-        };
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
         ctx.asked = text.clone();
@@ -513,6 +535,9 @@ impl Core {
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         self.cancel_resume(thread_id);
         lock(&self.store).goal_stays(thread_id);
+        if self.drop_skill_ask(thread_id) {
+            return Ok(());
+        }
         let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
         if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
             *stopped = true;
@@ -881,6 +906,13 @@ impl Core {
                 let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
                 if let Some(told) = own.await.map_err(internal)? {
                     return told.map(|()| Response::Ok);
+                }
+                if let Some(told) = self.answer_skill(&approval_id, decision).await {
+                    let thread_id = told?;
+                    if let Some(text) = message {
+                        self.queue_user_prompt(&thread_id, text).await?;
+                    }
+                    return Ok(Response::Ok);
                 }
                 let left = if self.opencode.has_approval(&approval_id) {
                     self.opencode
@@ -1730,6 +1762,7 @@ impl Core {
 
     /// Stop the thread's agent, whichever harness it is of. The next turn starts a new one.
     async fn end_session(&self, id: &bunshn_protocol::ThreadId) {
+        self.drop_skill_ask(id);
         self.claude.end_session(id).await;
         self.opencode.end_session(id).await;
         self.codex.end_session(id).await;
@@ -1956,6 +1989,7 @@ impl Server {
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             timeouts: config.timeouts,
             starting: Default::default(),
+            skill_asks: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             plans: Default::default(),
@@ -2296,8 +2330,16 @@ async fn serve_connection(
                     return Ok(());
                 };
                 let own = matches!(who, Who::Local);
-                if !own && trusts(&req) {
-                    let why = "only Bunshn on the server's own computer can trust commands";
+                let why = if own {
+                    None
+                } else if trusts(&req) {
+                    Some("only Bunshn on the server's own computer can trust commands")
+                } else if core.trusts_a_skill(&req) {
+                    Some("only Bunshn on the server's own computer can always allow a skill; here you can allow it once")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
                     let result = Err(store::bad(why));
                     write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
                     continue;
