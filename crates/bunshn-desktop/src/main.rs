@@ -2642,7 +2642,10 @@ fn main() {
             return;
         }
         let bt = std::backtrace::Backtrace::force_capture();
-        let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+        let version = env!("CARGO_PKG_VERSION");
+        let text = format!("{at} {version} panic: {info}\n{bt}\n");
+        let _ = append_log(&log, &text, 1 << 20);
         default_hook(info);
     }));
     let note = |text: &str| {
