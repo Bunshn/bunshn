@@ -446,6 +446,8 @@ mod tests {
         cx.update(|cx| find(name, cx).is_some())
     }
 
+    // A Mac window has the red button of the system instead: packaging/macos/start-test.sh presses it.
+    #[cfg(not(target_os = "macos"))]
     #[gpui_kit::test]
     fn the_close_button_closes_the_window_it_is_in(cx: &mut TestAppContext) {
         start(Places::new(), cx);

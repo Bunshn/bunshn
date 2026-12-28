@@ -55,9 +55,11 @@ served() {
     done
 }
 # The list the job got with its token, on a free port of this Mac; the files still come from GitHub.
+# It says its port through a pipe once it listens: `read` waits for that, and no longer if it ends.
 serve_list() {
-    [ -s "$out/releases.json" ] || return 1
-    python3 - "$out" "https://github.com/$GITHUB_REPOSITORY/releases" 2> "$out/feed.log" << 'PY' &
+    [ -s "$out/releases.json" ] && mkfifo "$out/feed.port" || return 1
+    python3 - "$out" "https://github.com/$GITHUB_REPOSITORY/releases" \
+        > "$out/feed.port" 2> "$out/feed.log" << 'PY' &
 import http.server, pathlib, sys
 out, github = pathlib.Path(sys.argv[1]), sys.argv[2]
 releases = (out / "releases.json").read_bytes()
@@ -75,11 +77,11 @@ class Feed(http.server.BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 server = http.server.HTTPServer(("127.0.0.1", 0), Feed)
-(out / "feed.port").write_text(str(server.server_port))
+print(server.server_port, flush=True)
 server.serve_forever()
 PY
     web=$!
-    within 20 test -s "$out/feed.port"
+    read -r -t 60 port < "$out/feed.port"
 }
 start() { open -n "$app" --args --data-dir "$out/data"; }
 # Its server ends by itself.
@@ -128,7 +130,7 @@ if ! within 60 ready && ! file part && ! file package; then
     # The Macs of GitHub share addresses.
     if limited; then
         if serve_list; then
-            BUNSHN_UPDATE_FEED="http://127.0.0.1:$(cat "$out/feed.port")"
+            BUNSHN_UPDATE_FEED="http://127.0.0.1:$port"
             export BUNSHN_UPDATE_FEED
             echo "::warning::GitHub's limit for the address of this Mac is used up, so $old gets the list of releases from this job"
         else
