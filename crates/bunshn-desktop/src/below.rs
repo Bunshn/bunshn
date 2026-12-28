@@ -11,7 +11,7 @@ use bunshn_protocol::{
     ThreadId, Unsent,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
@@ -611,7 +611,7 @@ impl BunshnApp {
         let id = id.clone();
         cx.subscribe_at(&say, window, move |app, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev
-                && !window.has_active_dialog(cx)
+                && !app.covered(window, cx)
             {
                 app.deny_below(id.clone(), window, cx);
             }

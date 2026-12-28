@@ -19,7 +19,7 @@ use crate::BunshnApp;
 use crate::linked_image::free;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette};
-use crate::viewer::Shows;
+use crate::viewer::{Shows, TOOLBAR, TOP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -809,7 +809,7 @@ impl BunshnApp {
         let size = window.viewport_size();
         // Window margins, toolbar and body padding.
         let aw = (size.width.as_f32() - 48. - 32.).max(100.);
-        let ah = (size.height.as_f32() - 48. - 44. - 32.).max(100.);
+        let ah = (size.height.as_f32() - TOP - 24. - TOOLBAR - 32.).max(100.);
         (aw / v.w).min(ah / v.h).clamp(ZOOM_MIN, ZOOM_MAX)
     }
 

@@ -436,6 +436,8 @@ impl BunshnApp {
                 this.limits_look(cx);
             }
             match ev {
+                // Meant for what is shown large.
+                InputEvent::PressEnter { .. } if this.viewer_over(window.window_handle()) => {}
                 InputEvent::PressEnter {
                     shift: false,
                     secondary: false,
@@ -2394,15 +2396,14 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
-        if !cmd.for_every_window() && !self.in_main_window(window) {
-            return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
+        let every = cmd.for_every_window();
+        // Behind it nobody sees what the key does.
+        if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
+            return;
         }
-        if !cmd.for_every_window() {
-            // Behind it nobody sees what the key does.
-            if self.viewer_over(window.window_handle()) {
-                return;
-            }
+        if !every && !self.in_main_window(window) {
             self.close_viewer_in(self.main, cx);
+            return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
         }
         match cmd {
             Key::NewThread => self.new_draft_here(window, cx),

@@ -2,12 +2,17 @@
 //! closes, so no key reaches what waits behind it.
 
 use gpui_kit::component::{
-    ActiveTheme as _, FocusTrapElement as _, Sizable as _,
+    ActiveTheme as _, FocusTrapElement as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::*;
 
+use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, diagram::Drawing, image_view::ImageView, sidebar::icon, theme};
+
+/// From the window's top to the toolbar, and the toolbar's height.
+pub(crate) const TOP: f32 = 6.;
+pub(crate) const TOOLBAR: f32 = 44.;
 
 pub(crate) enum Shows {
     Diagram(Drawing),
@@ -84,6 +89,24 @@ impl BunshnApp {
         its
     }
 
+    /// Whether something lies over this window that a key pressed now is meant for: a dialog, or
+    /// what is shown large. No key answers a request behind it.
+    pub(crate) fn covered(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.viewer_over(window.window_handle()) || window.has_active_dialog(cx)
+    }
+
+    /// The keyboard comes back to the viewer, as when the button that had it is gone. A dialog
+    /// over the viewer keeps it.
+    fn hold_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = window.window_handle();
+        if let Some(v) = self.viewer.as_ref().filter(|v| v.window == here)
+            && !v.focus.contains_focused(window, cx)
+            && !window.has_active_dialog(cx)
+        {
+            window.focus(&v.focus, cx);
+        }
+    }
+
     fn viewer_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         if ev.keystroke.key == "escape" {
@@ -100,12 +123,13 @@ impl BunshnApp {
     ) -> Option<AnyElement> {
         let here = window.window_handle();
         let v = self.viewer.as_ref().filter(|v| v.window == here)?;
+        cx.defer_at(window, Self::hold_keyboard);
         let pal = theme::palette(cx);
         let toolbar = div()
             .flex()
             .items_center()
             .gap(px(4.))
-            .h(px(44.))
+            .h(px(TOOLBAR))
             .px(px(12.))
             .border_b_1()
             .border_color(pal.border)
@@ -130,9 +154,16 @@ impl BunshnApp {
                 .inset_0()
                 .occlude()
                 .p(px(24.))
+                // Its buttons end above the first notification.
+                .pt(px(TOP))
                 .bg(hsla(0., 0., 0., dim))
                 .on_key_down(cx.listener(Self::viewer_key))
-                .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx)))
+                // It has the keyboard, so Enter and Space click it too.
+                .on_click(cx.listener(|app, ev: &ClickEvent, _, cx| {
+                    if !ev.is_keyboard() {
+                        app.close_viewer(cx)
+                    }
+                }))
                 .child(
                     div()
                         .id("viewer-card")
@@ -146,7 +177,10 @@ impl BunshnApp {
                         .overflow_hidden()
                         // Clicks inside stay inside (the scrim closes).
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(toolbar.child(close))
+                        .child(
+                            toolbar
+                                .child(div().debug_selector(|| "viewer-close".into()).child(close)),
+                        )
                         .child(body),
                 )
                 .focus_trap("viewer-trap", &v.focus)
@@ -419,6 +453,80 @@ mod tests {
             at.unwrap()
         };
         all.into_iter().map(of).collect()
+    }
+
+    #[gpui_kit::test]
+    fn commands_do_nothing_behind_it_and_one_from_elsewhere_closes_it(cx: &mut TestAppContext) {
+        use crate::keymap::Cmd::{MoveTool, Palette};
+        let (app, asked, cx) = chat(true, cx);
+        app.update_in(cx, |app, window, cx| {
+            app.pick_tab(PanelTab::Files, window, cx);
+            app.pick_tab(PanelTab::Diff, window, cx);
+            app.run(MoveTool, window, cx);
+        });
+        draw(cx);
+        let tool = app.read_with(cx, |app, cx| app.window_of(PanelTab::Diff, cx).unwrap());
+        app.update_in(cx, |app, window, cx| {
+            assert!(app.window_of(PanelTab::Diff, cx) != Some(app.main));
+            app.open_picture(web(), window, cx);
+            app.run(MoveTool, window, cx);
+        });
+        draw(cx);
+        app.read_with(cx, |app, cx| {
+            assert!(app.window_of(PanelTab::Files, cx) == Some(app.main));
+            assert!(app.viewer_over(app.main));
+        });
+        // From the tool's window, the palette of the main one.
+        let run = |cx: &mut VisualTestContext| {
+            tool.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.run(Palette, window, cx));
+            })
+            .unwrap();
+            draw(cx);
+        };
+        run(cx);
+        app.read_with(cx, |app, _| {
+            assert!(app.viewer.is_none() && app.palette.is_some())
+        });
+        app.update_in(cx, |app, window, cx| app.close_palette(window, cx));
+        // Over the tool's own window it stays, and so does the main one.
+        tool.update(cx, |_, window, cx| {
+            window.activate_window();
+            app.update(cx, |app, cx| app.open_picture(web(), window, cx));
+        })
+        .unwrap();
+        draw(cx);
+        let before = keyboards(cx);
+        run(cx);
+        assert_eq!(keyboards(cx), before);
+        app.read_with(cx, |app, _| {
+            assert!(app.viewer_over(tool) && app.palette.is_none())
+        });
+        // The keyboard comes back to it in this window too.
+        tool.update(cx, |_, window, cx| {
+            let behind = app.read(cx).panel_focus.clone();
+            window.focus(&behind, cx);
+        })
+        .unwrap();
+        let there = VisualTestContext::from_window(tool, &cx.cx.clone()).into_mut();
+        draw(there);
+        draw(there);
+        app.update_in(there, |app, window, cx| {
+            let v = app.viewer.as_ref().unwrap();
+            assert!(v.focus.contains_focused(window, cx));
+        });
+        end(&asked);
+    }
+
+    #[gpui_kit::test]
+    fn no_notification_covers_its_buttons(cx: &mut TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+        let (_app, asked, cx) = chat(true, cx);
+        click("tile", cx);
+        let buttons = cx.debug_bounds("viewer-close").expect("a button");
+        let first = cx.update(|_, cx| cx.theme().notification.margins.top);
+        assert!(buttons.bottom() <= first, "{buttons:?} {first:?}");
+        end(&asked);
     }
 
     #[gpui_kit::test]
