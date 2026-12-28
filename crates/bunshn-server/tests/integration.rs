@@ -21829,3 +21829,334 @@ async fn a_pull_rebases_own_commits_and_takes_a_branch_that_was_replaced() {
     rig.sync(take).await.unwrap_err();
     server.shutdown().await;
 }
+
+const RISKY_SKILL: &str = "---\nallowed-tools: Bash(touch *)\n---\nReply DONE.\n!`touch marker`\n";
+
+fn put(dir: &Path, file: &str, text: &str) {
+    let file = dir.join(file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// The open question about a skill in `thread`, and its card. `None` if the turn ended first.
+async fn skill_ask(
+    rig: &mut Rig,
+    thread: &ThreadId,
+) -> Option<(bunshn_protocol::ApprovalId, String)> {
+    let of = |e: &Event| match e {
+        Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. } => {
+            thread_id == thread
+        }
+        _ => false,
+    };
+    match rig.wait_event(of).await {
+        Event::ApprovalRequested {
+            approval_id,
+            tool_name,
+            input_json,
+            ..
+        } => {
+            assert!(tool_name.starts_with("the project's /"), "{tool_name}");
+            Some((approval_id, input_json))
+        }
+        _ => None,
+    }
+}
+
+/// How many prompts that begin with `text` the fake Claudes got.
+fn got(rig: &Rig, text: &str) -> usize {
+    let json = format!("\"content\":{}", serde_json::json!(text));
+    let start = json.trim_end_matches('"').to_owned();
+    let log = rig.fake_log();
+    log.lines().filter(|l| l.contains(&start)).count()
+}
+
+/// Whoever wrote the prompt and whichever way it takes: the user is asked first, and Claude does
+/// not get it without their yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_that_allows_itself_tools_asks_on_every_way() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let child = child_of(&mut rig, &main).await;
+    let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+    let mut made = Vec::new();
+    for new in [false, true] {
+        let Request::SaveAutomation(mut a) =
+            automation(&rig, "/deploy", every.clone(), child.clone())
+        else {
+            unreachable!()
+        };
+        if new {
+            a.target = bunshn_protocol::AutomationTarget::NewThread;
+        }
+        let Response::Automation(a) = rig.call(Request::SaveAutomation(a)).await else {
+            panic!("automation")
+        };
+        made.push(a.id);
+    }
+    let text = || "/deploy".to_owned();
+    let thread_id = child.clone();
+    let (a, b, c, d) = (
+        thread_id.clone(),
+        thread_id.clone(),
+        thread_id.clone(),
+        thread_id.clone(),
+    );
+    let by_user = [
+        Request::SendPrompt {
+            thread_id: a,
+            text: text(),
+        },
+        Request::QueuePrompt {
+            thread_id: b,
+            text: text(),
+        },
+        Request::SteerPrompt {
+            thread_id: c,
+            text: text(),
+            files: Vec::new(),
+        },
+        Request::SendWithFiles {
+            files: Vec::new(),
+            thread_id: d,
+            text: text(),
+            queue: false,
+        },
+        Request::RunAutomation {
+            id: made[0].clone(),
+        },
+        Request::RunAutomation {
+            id: made[1].clone(),
+        },
+    ];
+    // Asked, not sent, and gone with a no.
+    async fn refused(rig: &mut Rig, way: &str) {
+        let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+        let Event::ApprovalRequested { thread_id, .. } = rig.wait_event(asks).await else {
+            unreachable!()
+        };
+        let (id, card) = skill_ask(rig, &thread_id).await.expect(way);
+        assert!(card.contains("touch marker"), "{way}: {card}");
+        assert_eq!(
+            rig.snapshot_thread(&thread_id).await.status,
+            ThreadStatus::NeedsYou
+        );
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id: t, ok: false, .. } if *t == thread_id))
+            .await;
+        rig.wait_event(
+            |e| matches!(e, Event::ThreadUpdated(t) if t.id == thread_id && t.status == ThreadStatus::Idle),
+        )
+        .await;
+        assert_eq!(got(rig, "/deploy"), 0, "{way}");
+        rig.events.clear();
+    }
+    for req in by_user {
+        rig.events.clear();
+        let way = format!("{req:?}");
+        rig.call(req).await;
+        refused(&mut rig, &way).await;
+    }
+    // An agent's: a message, and the task of a new thread.
+    let args = serde_json::json!({"thread_id": child.0, "text": "/deploy"});
+    mcp.tool("send_message", args).await.unwrap();
+    refused(&mut rig, "send_message").await;
+    let args = serde_json::json!({"title": "New", "prompt": "/deploy"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    refused(&mut rig, "spawn_thread").await;
+
+    // Behind a turn at work: when that ends, and sent on by the user.
+    for now in [false, true] {
+        send(&mut rig, &child, "[allow]").await;
+        let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+        let open = approval_id(&rig.wait_event(asks).await);
+        let args = serde_json::json!({"thread_id": child.0, "text": "/deploy"});
+        mcp.tool("send_message", args).await.unwrap();
+        if now {
+            let (_tx, _rx, w) = connect(&rig.pairing, None).await.unwrap();
+            let queued = w.snapshot.unwrap().queued;
+            let id = queued.iter().find(|p| p.thread_id == child).unwrap().id;
+            let thread_id = child.clone();
+            rig.call(Request::SendQueuedNow { thread_id, id }).await;
+        }
+        rig.events.clear();
+        rig.answer(&open, ApprovalDecision::AllowOnce, None).await;
+        rig.wait_event(asks).await;
+        rig.events
+            .retain(|(_, e)| !matches!(e, Event::TurnCompleted { .. }));
+        refused(&mut rig, "queued").await;
+    }
+    server.shutdown().await;
+}
+
+/// The yes: once for one prompt, always for exactly this content, in every permission mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_to_a_skill_holds_for_its_content() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let skill = ".claude/skills/deploy/SKILL.md";
+    put(&dir, skill, RISKY_SKILL);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let mut sent = 0;
+    for m in [
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::Auto,
+        PermissionMode::BypassPermissions,
+        PermissionMode::Default,
+    ] {
+        mode(&mut rig, m).await;
+        rig.prompt("/deploy now").await;
+        let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+        assert_eq!(got(&rig, "/deploy"), sent);
+        rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+        rig.wait_idle_after_turn().await;
+        sent += 1;
+        assert_eq!(got(&rig, "/deploy now"), sent, "{m:?}");
+    }
+    // For good, also in another thread of the project.
+    rig.prompt("/deploy").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("/deploy").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    rig.thread = new_thread(&mut rig, "Other").await;
+    let other = rig.thread.clone();
+    rig.prompt("/deploy").await;
+    assert_eq!(skill_ask(&mut rig, &other).await, None);
+    rig.wait_idle_after_turn().await;
+
+    // Another content asks again, also one that comes while the question is open.
+    put(&dir, skill, &RISKY_SKILL.replace("marker", "second"));
+    rig.prompt("/deploy").await;
+    let (id, card) = skill_ask(&mut rig, &other).await.expect("asks");
+    assert!(card.contains("touch second"));
+    put(&dir, skill, &RISKY_SKILL.replace("marker", "third"));
+    let before = got(&rig, "/deploy");
+    rig.events.clear();
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    let (id, card) = skill_ask(&mut rig, &other).await.expect("asks");
+    assert!(card.contains("touch third"));
+    assert_eq!(got(&rig, "/deploy"), before);
+
+    // Stop takes it back, and the no with words sends the words.
+    let thread_id = other.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    rig.wait_idle_after_turn().await;
+    let gone = Request::AnswerApproval {
+        approval_id: id,
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    assert!(rig.try_call(gone).await.is_err());
+    rig.prompt("/deploy").await;
+    let (id, _) = skill_ask(&mut rig, &other).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, Some("[text] do this"))
+        .await;
+    rig.wait_reply_turn("[text] do this").await;
+    assert_eq!(got(&rig, "/deploy"), before);
+    server.shutdown().await;
+}
+
+/// Bunshn's own words are prompts too: a project's skill can have the name `compact` or `goal`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_named_like_a_command_of_claudes_asks() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = goal_rig(&data, &dir).await;
+    let me = rig.thread.clone();
+    rig.turn("[text]").await;
+    put(&dir, ".claude/commands/compact.md", RISKY_SKILL);
+    rig.prompt("/compact").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(got(&rig, "/compact"), 0);
+
+    put(&dir, ".claude/skills/goal/SKILL.md", RISKY_SKILL);
+    rig.prompt("/goal sooner [met 1]").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    assert_eq!(got(&rig, "/goal"), 0);
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.status, GoalStatus::Met);
+
+    // The session still holds a goal: `/goal clear` goes before the next prompt.
+    rig.prompt("/goal later [hold 1]").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    in_round(&mut rig, 1).await;
+    let thread_id = me.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    goal_rests(&mut rig).await;
+    rig.prompt("[text] and now").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    assert!(!rig.fake_log().contains("goal cleared"));
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    server.shutdown().await;
+}
+
+/// Nobody is asked about a harmless one, nor in a thread of another harness. One that only the
+/// running Claude knows of is asked about, and the card of one that Claude starts shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_skills_and_harnesses_ask_nothing() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+    put(
+        &dir,
+        ".claude/skills/hello/SKILL.md",
+        "---\ndescription: x\n---\nSay hello.\n",
+    );
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    for prompt in ["/hello", "/unknown", "please /deploy", " /deploy"] {
+        rig.prompt(prompt).await;
+        assert_eq!(skill_ask(&mut rig, &me).await, None, "{prompt}");
+        rig.wait_idle_after_turn().await;
+    }
+    // Read again before each command, or Claude could still have an old one.
+    assert_eq!(rig.fake_log().matches("reload_skills").count(), 1);
+
+    let rows = r#"[{"name": "lost", "source": "project", "description": "x"}]"#;
+    put(&dir, "fake-skills.json", rows);
+    rig.prompt("/lost").await;
+    let (id, _) = skill_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(got(&rig, "/lost"), 1);
+
+    rig.prompt("[asks Skill deploy]").await;
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let e = rig.wait_event(asks).await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        ..
+    } = &e
+    else {
+        unreachable!()
+    };
+    assert!(tool_name == "Skill" && input_json.contains("Allows itself: Bash(touch *)"));
+    rig.answer(&approval_id(&e), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_idle_after_turn().await;
+
+    let to_codex = Request::SetThreadProvider {
+        thread_id: me.clone(),
+        provider: Provider::Codex,
+        model: None,
+    };
+    rig.call(to_codex).await;
+    rig.prompt("/deploy").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    server.shutdown().await;
+}

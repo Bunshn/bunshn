@@ -151,6 +151,15 @@ impl Fake {
                         {"name": "bad", "status": "failed", "error": "Connection closed"}]}}});
                 self.emit(&[done.to_string()]);
             }
+            if v["request"]["subtype"] == "reload_skills" {
+                log("reload_skills");
+                // As Claude 2.1.358 answers; `fake-skills.json` has its rows.
+                let rows = fs::read_to_string("fake-skills.json").unwrap_or("[]".into());
+                let rows: Value = serde_json::from_str(&rows).unwrap();
+                let done = json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": v["request_id"], "response": {"skills": rows}}});
+                self.emit(&[done.to_string()]);
+            }
             if v["request"]["subtype"] == "interrupt"
                 && let Some(stopped) = self.agent.take()
             {
@@ -261,7 +270,7 @@ impl Fake {
         self.approve(fixture(name));
     }
 
-    /// `[asks TOOL]`: an approval of that tool.
+    /// `[asks TOOL]`: an approval of that tool; `[asks Skill NAME]` of that skill.
     fn asks(&mut self, prompt: &str) {
         let (_, tool) = prompt.split_once("[asks ").unwrap();
         let tool = tool.split(']').next().unwrap();
@@ -272,6 +281,10 @@ impl Fake {
         {
             let mut v: Value = serde_json::from_str(l).unwrap();
             v["request"]["tool_name"] = json!(tool);
+            if let Some(skill) = tool.strip_prefix("Skill ") {
+                v["request"]["tool_name"] = json!("Skill");
+                v["request"]["input"] = json!({"skill": skill});
+            }
             *l = v.to_string();
         }
         self.approve(lines);

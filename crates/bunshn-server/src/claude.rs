@@ -26,6 +26,7 @@ use crate::{
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
+    skill_check::{self, Listed, Places},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -36,6 +37,9 @@ pub fn resolve_bin() -> OsString {
 }
 
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// It takes 0.2 s.
+const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct Pending {
     request_id: String,
@@ -429,6 +433,38 @@ impl ClaudeAdapter {
             .map_err(|_| anyhow::anyhow!("Claude did not say which tools it has"))?
             .map_err(|_| anyhow::anyhow!("Claude stopped"))?;
         Ok(parse_tool_servers(&answer["response"]))
+    }
+
+    /// Where a Claude in `cwd` finds the project's skills.
+    pub fn skill_places(&self, cwd: &str, folders: Vec<String>) -> Places {
+        Places {
+            cwd: cwd.into(),
+            folders,
+            own: vec![self.0.home.clone(), crate::shared::home().join(".claude")],
+        }
+    }
+
+    /// Have the thread's running Claude read its skills from disk again, and get its list of them.
+    /// Else it could run one as it was before a change. `None`: none runs, or it did not answer
+    /// (an older one) and was ended: the next one reads them as it starts.
+    pub async fn reload_skills(&self, thread_id: &ThreadId) -> Option<Value> {
+        let (tx, answer) = oneshot::channel();
+        {
+            let threads = lock(&self.0.threads);
+            let s = threads.get(thread_id)?.session.as_ref()?;
+            let id = format!("bunshn-skills-{}", uuid::Uuid::new_v4());
+            s.state().asks.insert(id.clone(), tx);
+            s.send(json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": "reload_skills"}}));
+        }
+        let answer = tokio::time::timeout(RELOAD_TIMEOUT, answer).await;
+        if let Ok(Ok(mut r)) = answer
+            && r["response"]["skills"].is_array()
+        {
+            return Some(r["response"]["skills"].take());
+        }
+        self.end_session(thread_id).await;
+        None
     }
 
     /// `get_usage` of a Claude that runs for some thread; `None` when none does. It costs
@@ -1159,7 +1195,7 @@ impl ClaudeAdapter {
             thread_id: s.thread_id.clone(),
             approval_id: approval_id.clone(),
             input_summary: summarize(&tool_name, &input),
-            input_json: approval_json(&input),
+            input_json: approval_json(&self.with_skill(s, &tool_name, &input)),
             tool_name,
             call_id: req["tool_use_id"].as_str().map(str::to_owned),
         }];
@@ -1171,6 +1207,21 @@ impl ClaudeAdapter {
             });
         }
         self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+
+    /// The input of a call that waits for the user, for the card: of a skill that Claude starts by
+    /// itself also what that allows itself.
+    fn with_skill(&self, s: &Session, tool_name: &str, input: &Value) -> Value {
+        let mut card = input.clone();
+        if let ("Skill", Some(name)) = (tool_name, input["skill"].as_str()) {
+            let places = self.skill_places(&s.cwd, s.folders.clone());
+            let found = skill_check::look(name.trim_start_matches('/'), &places, Listed::No);
+            let more = crate::skill_ask::describe(&found);
+            if let (Some(card), Value::Object(more)) = (card.as_object_mut(), more) {
+                card.extend(more);
+            }
+        }
+        card
     }
 
     /// Answer an `AskUserQuestion` approval: allow it with the answers in its input.
