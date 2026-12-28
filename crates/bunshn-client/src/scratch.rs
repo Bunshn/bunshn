@@ -100,11 +100,12 @@ impl Page {
 /// Where `new` differs from `old`: lines of both.
 pub(crate) fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
     // Two long texts with nothing in common take long; what is found by then is still right,
-    // only coarser.
-    let end = Instant::now() + Duration::from_millis(100);
+    // only coarser. Short ones never do: a busy computer is not to make a clash of them.
+    let long = old.len() + new.len() > 2000;
+    let end = long.then(|| Instant::now() + Duration::from_millis(100));
     // Not `capture_diff_slices`: the line numbers it gives can be wrong (similar 2.7.0).
     let mut found = Replace::new(Capture::new());
-    let Ok(()) = diff_slices_deadline(Algorithm::Myers, &mut found, old, new, Some(end));
+    let Ok(()) = diff_slices_deadline(Algorithm::Myers, &mut found, old, new, end);
     let ops = found.into_inner().into_ops().into_iter();
     ops.filter(|op| op.tag() != DiffTag::Equal)
         .map(|op| (op.old_range(), op.new_range()))
