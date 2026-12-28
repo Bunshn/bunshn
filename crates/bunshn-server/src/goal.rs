@@ -19,7 +19,7 @@
 use bunshn_client::goals::{Word, minutes, money, round_ms, rounds, stops_at, time, worked_ms};
 use bunshn_protocol::{
     Event, GOAL_NOTE, Goal, GoalCap, GoalRound, GoalStatus, PermissionMode, ProtoError, Provider,
-    Response, Role, ThreadId, ThreadOrigin, ThreadStatus, TurnId, Usage,
+    Response, Role, ThreadId, ThreadOrigin, TurnId, Usage,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -776,8 +776,10 @@ impl Store {
             };
             let now = now_ms();
             close_round(tx, events, &mut h, reason, now)?;
+            let asks = crate::questions::asked_now(tx, thread)?;
             let stop = match () {
                 _ if h.ending.is_some() => h.ending,
+                _ if asks => Some(GoalStatus::Paused),
                 _ if h.again => Some(GoalStatus::Paused),
                 _ if h.full() => Some(GoalStatus::Capped),
                 _ if h.stuck() => Some(GoalStatus::Stuck),
@@ -925,7 +927,7 @@ impl Core {
             }
             return Ok(Response::Ok);
         }
-        if ctx.thread.status != ThreadStatus::Idle {
+        if !lock(&self.store).free(&ctx.thread) {
             return Err(bad("a turn is already in progress"));
         }
         // With what else waits for the thread's worktree (`setup.rs`).
@@ -1034,7 +1036,7 @@ impl Core {
                     let mut st = lock(&self.store);
                     let ctx = st.ctx(thread)?;
                     can(&ctx)?;
-                    let waits = ctx.thread.status != ThreadStatus::Idle || st.restarting;
+                    let waits = !st.free(&ctx.thread) || st.restarting;
                     if waits {
                         st.user_wrote(thread)?;
                         st.queue_prompt(thread, whole, true)?;
@@ -1077,7 +1079,7 @@ impl Core {
         }
         {
             let mut st = lock(&self.store);
-            if !st.goal_again(thread) {
+            if st.asks(thread) || !st.goal_again(thread) {
                 st.goal_stays(thread);
                 return false;
             }
@@ -1098,7 +1100,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::Request;
+    use bunshn_protocol::{Request, ThreadStatus};
 
     use super::*;
 

@@ -14,6 +14,10 @@ use bunshn_protocol::{
 /// approve what nobody has read.
 pub const QUIET: Duration = Duration::from_secs(1);
 
+/// The tool named on a request that holds questions asked as a turn ended: it outlives that turn,
+/// and the ones the agent begins by itself.
+pub const ASKED_AFTER: &str = "ask_user";
+
 pub fn waits(t: &Thread) -> bool {
     t.status == ThreadStatus::NeedsYou
 }
@@ -278,6 +282,7 @@ impl Reading {
             // A turn that is stopped denies what it still asks first.
             Event::TurnCompleted { thread_id, ok, .. }
                 if *thread_id == self.thread
+                    && (self.ask.as_ref()).is_none_or(|a| a.tool_name != ASKED_AFTER)
                     && (was.is_none() || was == Some(Over::Denied) && !ok) =>
             {
                 self.over = Some(Over::Moot);
@@ -479,6 +484,18 @@ mod tests {
             ok,
             error: None,
             usage: None,
+        }
+    }
+
+    /// The agent begins a turn by itself while its questions wait: they are not over with it.
+    #[test]
+    fn questions_outlive_the_turns_after_them() {
+        for (tool, over) in [("Bash", true), (ASKED_AFTER, false)] {
+            let mut r = Reading::new((id("t"), Some(ApprovalId(OLD.into()))), Instant::now());
+            let mut asked = ask(OLD);
+            asked.tool_name = tool.into();
+            r.loaded(&[asked], Instant::now());
+            assert_eq!(r.hear(&ended(true)), over, "{tool}");
         }
     }
 

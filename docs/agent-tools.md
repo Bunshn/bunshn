@@ -27,7 +27,8 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `read_changes` | The files a thread changed, or the turn that `message` is in; with `file` its diff |
 | `get_attachment` | Copies a `file` attached to a `message` into the caller's own attachments and gives the path |
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
-| `send_message` | Sends a prompt to a thread, or queues it while that thread is busy. From the 20th automatic prompt on, `automatic_prompts` in the result says how close the thread is to the [loop guard](#guardrails) |
+| `ask_user` | Sub-threads only: 1 to 4 questions for the user, each with 2 to 4 options. Returns at once; the user gets them when the turn is over ([Questions](#questions)) |
+| `send_message` | Sends a prompt to a thread, or queues it while that thread is busy or waits for the user's answer. `answer: true` passes on what the user has just said ([Questions](#questions)). From the 20th automatic prompt on, `automatic_prompts` in the result says how close the thread is to the [loop guard](#guardrails) |
 | `interrupt_thread` | Stops the thread's current turn |
 | `merge_thread` | `git merge`, without git hooks, of a sub-thread's worktree branch into the branch checked out in its parent's checkout (`MergeIntoParent`). The thread must be one the caller can prompt, so never its own; a caller that is the parent may merge during its own turn. Answers `merged` (commit, files changed), `nothing_to_merge` or `conflicts` (the files; nothing is merged, and the child is to merge the parent's branch into its own first) |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
@@ -62,7 +63,16 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
-Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
+Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `ask_user`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
+
+### Questions
+
+`questions.rs`. A sub-thread calls `ask_user`, writes its reply and ends its turn. Then the questions open as a request of the thread, which needs the user, and wait in the store, also over a restart; no agent has to stay open. Codex's own questions at the end of a turn go the same way, also in a main thread. A turn that fails or is stopped asks nothing.
+
+- **They close** with the user's answers (next prompt of the thread, "question: answer"), a decline, a message of the user's to the thread, or an answer passed on. Whatever agents and automations send waits in the queue.
+- **The parent** gets no report while they are open. The report of the turn after the answers says "The user answered:" with each question; after a decline the report goes at once, with "The user did not answer:". `wait_thread` gives the same as `answers`.
+- **Passing on:** `send_message` with `answer: true` closes them as "Answered in the chat". Only an agent above the thread, and only in a turn that the user's own message began after the questions came (`turns.by_user`); a report, another agent, an automation, "Go on" and a goal begin none such. It never answers a request for permission, nor a question of a running turn. With each message of the user's the agent is told which sub-threads wait and what they ask.
+- **An answer is no go-ahead:** the sub-thread and the main agent are told so with it. What Bunshn says there, and that sub-threads ask with `ask_user`, goes in front of the prompt and is not stored in the chat.
 
 ### Look-ups
 

@@ -10722,6 +10722,11 @@ async fn a_report_names_the_document_that_was_shown_last() {
     let args = json!({"title": "Worker", "prompt": "[steer]"});
     let child = mcp.tool("spawn_thread", args).await.unwrap();
     let child = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    // Before that it could not be steered.
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::Assistant, .. } if *thread_id == child)
+    })
+    .await;
     let mut shows = Mcp::start(&data, &mcp_token(&data, &child));
     for place in [
         json!({"file": "one.md"}),
@@ -22411,4 +22416,448 @@ async fn the_card_of_a_skill_shows_its_scripts() {
         rig.wait_idle_after_turn().await;
     }
     server.shutdown().await;
+}
+
+/// The Bunshn tools of `thread`'s agent, whatever its harness.
+fn tools_of(data: &Path, thread: &ThreadId) -> Mcp {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let sql = "SELECT substr(key, 5) FROM config WHERE key LIKE 'mcp:%' AND value = ?1";
+    let token: String = db.query_row(sql, [&thread.0], |r| r.get(0)).unwrap();
+    Mcp::start(data, &token)
+}
+
+fn one_question(question: &str) -> serde_json::Value {
+    let options = serde_json::json!([
+        {"label": "Guests", "description": "Recommended. Nobody has to sign up"},
+        {"label": "Accounts"},
+    ]);
+    serde_json::json!({"question": question, "options": options})
+}
+
+/// `parent`'s agent (`main`) has a new sub-thread of `provider` work, and that one asks
+/// `questions` before its turn is over. Its id, and the request that the user gets.
+async fn a_child_asks(
+    data: &Path,
+    rig: &mut Rig,
+    main: &mut Mcp,
+    provider: Provider,
+    questions: &[&str],
+) -> (ThreadId, bunshn_protocol::ApprovalId) {
+    let parent = rig.thread.clone();
+    let child = child_of(rig, &parent).await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: child.clone(),
+        provider,
+        model: None,
+    })
+    .await;
+    rig.events.clear();
+    // A turn that waits for one permission, and then ends well.
+    let work = match provider {
+        Provider::OpenCode => "[write]",
+        Provider::Codex => "[deny]",
+        _ => "[allow]",
+    };
+    let work = serde_json::json!({"thread_id": child.0, "text": work});
+    main.tool("send_message", work).await.unwrap();
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let mut kid = tools_of(data, &child);
+    let list = kid.rpc("tools/list", serde_json::json!({})).await;
+    assert!(list.to_string().contains(r#""name":"ask_user""#));
+    let all: Vec<_> = questions.iter().map(|q| one_question(q)).collect();
+    let args = serde_json::json!({"questions": all});
+    let said = kid.say("ask_user", args).await;
+    assert!(said.contains("end your turn"), "{provider:?}: {said}");
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::QuestionAsked { .. }))
+    );
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    let its =
+        |e: &Event| matches!(e, Event::QuestionAsked { thread_id, .. } if *thread_id == child);
+    let Event::QuestionAsked { approval_id, .. } = rig.wait_event(its).await else {
+        unreachable!()
+    };
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t) if t.id == child && t.status == ThreadStatus::NeedsYou)
+    })
+    .await;
+    (child, approval_id)
+}
+
+async fn reports_in(rig: &mut Rig, parent: &ThreadId) -> Vec<String> {
+    let mut all = prompts_of(rig, parent).await;
+    all.retain(|t| ChildReport::parse(t).is_some());
+    all
+}
+
+/// The lines in the chat of `parent` that say a sub-thread finished.
+async fn finished_in(rig: &mut Rig, parent: &ThreadId) -> usize {
+    let own = std::mem::replace(&mut rig.thread, parent.clone());
+    let all = rig.timeline().await.messages;
+    rig.thread = own;
+    let its = |m: &&bunshn_protocol::Message| {
+        m.role == Role::System && m.text.contains("\u{201d} finished")
+    };
+    all.iter().filter(its).count()
+}
+
+/// In every harness: the questions come once the turn is over, wait over a restart with half an
+/// answer, and bring the sub-thread on. Its parent hears of it only then, with the answers.
+async fn asks_and_goes_on(provider: Provider) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let config = || Config {
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    };
+    let server = Server::start(config()).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    let mut main = tools_of(&data, &parent);
+    let no = serde_json::json!({"questions": [one_question("Who?")]});
+    assert!(main.tool("ask_user", no).await.is_err(), "a main thread");
+    let two = ["Who can order?", "Keep the old page?"];
+    let (child, approval) = a_child_asks(&data, &mut rig, &mut main, provider, &two).await;
+    rig.settle().await;
+    assert!(reports_in(&mut rig, &parent).await.is_empty());
+    assert_eq!(finished_in(&mut rig, &parent).await, 0, "it waits");
+    rig.thread = child.clone();
+    let to = MessageTo::Answer(child.clone(), approval.clone());
+    let half = bunshn_protocol::HalfAnswer {
+        picks: vec!["Guests".into()],
+        typed: String::new(),
+    };
+    let half = bunshn_client::unsent::answer(to.clone(), &[half]);
+    rig.call(Request::SetUnsent(half)).await;
+    server.shutdown().await;
+
+    let server = Server::start(config()).await.unwrap();
+    let (_, _, welcome) = connect(server.pairing(), None).await.unwrap();
+    assert!(welcome.unsent.iter().any(|u| u.to == to), "{provider:?}");
+    let mut rig = Rig::new_existing(server.pairing(), &dir, child.clone()).await;
+    assert_eq!(
+        rig.snapshot_thread(&child).await.status,
+        ThreadStatus::NeedsYou
+    );
+    let asks = rig.timeline().await.approvals;
+    assert_eq!(asks.len(), 1);
+    assert_eq!(
+        (&asks[0].approval_id, asks[0].questions.len()),
+        (&approval, 2)
+    );
+    assert!(reports_in(&mut rig, &parent).await.is_empty());
+    let answers = Request::AnswerQuestion {
+        approval_id: approval.clone(),
+        answers: vec![vec!["Guests".into()], vec!["No, remove it".into()]],
+    };
+    assert_eq!(rig.call(answers.clone()).await, Response::Ok);
+    assert!(rig.try_call(answers).await.is_err(), "only once");
+    let text = report_in(&mut rig, &parent).await;
+    let report = ChildReport::parse(&text).unwrap();
+    let told = bunshn_protocol::answers_in(report.answers.expect("answers")).unwrap();
+    let want = [
+        ("Who can order?", Some("Guests")),
+        ("Keep the old page?", Some("No, remove it")),
+    ];
+    assert_eq!(told, want, "{provider:?}");
+    let said = prompts_of(&mut rig, &child).await;
+    let answer = "Who can order?: Guests\nKeep the old page?: No, remove it";
+    assert_eq!(said.last().unwrap(), answer);
+    // What Bunshn says beside it is for the agents alone.
+    if provider == Provider::ClaudeCode {
+        let log = rig.fake_log();
+        assert!(log.contains("They do not allow work"), "{log}");
+        assert!(log.contains("call ask_user (of the bunshn tools"));
+    }
+    assert_eq!(reports_in(&mut rig, &parent).await.len(), 1);
+    assert_eq!(finished_in(&mut rig, &parent).await, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_asks_and_goes_on_claude() {
+    asks_and_goes_on(Provider::ClaudeCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_asks_and_goes_on_codex() {
+    asks_and_goes_on(Provider::Codex).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_asks_and_goes_on_opencode() {
+    asks_and_goes_on(Provider::OpenCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_asks_and_goes_on_grok() {
+    asks_and_goes_on(Provider::Grok).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_asks_and_goes_on_antigravity() {
+    asks_and_goes_on(Provider::Antigravity).await;
+}
+
+/// The main agent may bring the user's words, straight after they wrote them, and nobody else's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_in_the_main_chat_reaches_the_thread_that_asked() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    let mut main = tools_of(&data, &parent);
+    let claude = Provider::ClaudeCode;
+    let (one, _) = a_child_asks(&data, &mut rig, &mut main, claude, &["Who can order?"]).await;
+    rig.thread = parent.clone();
+    let (_, card) = a_child_asks(&data, &mut rig, &mut main, claude, &["Which page?"]).await;
+    rig.thread = parent.clone();
+    let pass = |to: &ThreadId, text: &str| json!({"thread_id": to.0, "text": text, "answer": true});
+    let waits = |e: &Event| matches!(e, Event::ApprovalResolved { approval_id, .. } if *approval_id == card);
+    // An agent's own message waits, and closes nothing.
+    let sent = main
+        .tool(
+            "send_message",
+            json!({"thread_id": one.0, "text": "guests, I think"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "queued");
+    assert!(sent["waits_for"].is_string());
+    assert!(
+        main.tool("send_message", pass(&one, "Guests"))
+            .await
+            .is_err()
+    );
+    // Nor in a turn that an automation began, whose own prompt closes none either.
+    for (target, prompt) in [(&one, "guests"), (&parent, "[steer] not the user")] {
+        let every = bunshn_protocol::Trigger::Every { minutes: 60 };
+        let a = automation(&rig, prompt, every, target.clone());
+        let Response::Automation(a) = rig.call(a).await else {
+            panic!("expected automation")
+        };
+        rig.call(Request::RunAutomation { id: a.id }).await;
+    }
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::Assistant, .. } if *thread_id == parent)
+    })
+    .await;
+    let refused = main.tool("send_message", pass(&one, "Guests")).await;
+    assert!(refused.unwrap_err().contains("the user's own message"));
+    let thread_id = parent.clone();
+    rig.call(Request::SteerPrompt {
+        thread_id,
+        text: "go on".into(),
+        files: Vec::new(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    // The user's own message, and what goes with it to the agent alone.
+    rig.prompt("[steer] yes to guests").await;
+    rig.wait_reply("pong").await;
+    let log = rig.fake_log();
+    for part in [
+        "wait for the user's answer",
+        "Who can order?",
+        "Which page?",
+    ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    assert!(
+        !prompts_of(&mut rig, &parent)
+            .await
+            .join("\n")
+            .contains("Which page?")
+    );
+    let done = main.tool("send_message", pass(&one, "Yes to guests")).await;
+    assert_eq!(done.unwrap()["delivery"], "answered");
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == one && text == "Yes to guests")
+    })
+    .await;
+    assert!(
+        main.tool("send_message", pass(&one, "again"))
+            .await
+            .is_err()
+    );
+    rig.thread = one.clone();
+    let tl = rig.timeline().await;
+    assert!(tl.approvals.is_empty());
+    assert!(tl.messages.iter().any(|m| m.text == "Answered in the chat"));
+    assert_eq!(rig.count(waits), 0, "the other one still asks");
+    // A permission waits for the user, whoever says yes.
+    let third = child_of(&mut rig, &parent).await;
+    send(&mut rig, &third, "[allow]").await;
+    let its =
+        |e: &Event| matches!(e, Event::ApprovalRequested { thread_id, .. } if *thread_id == third);
+    rig.wait_event(its).await;
+    assert!(
+        main.tool("send_message", pass(&third, "Yes"))
+            .await
+            .is_err()
+    );
+    server.shutdown().await;
+}
+
+/// Declined: what waited for the answer goes, and the parent hears what the user did not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_question_is_reported_at_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    let mut main = tools_of(&data, &parent);
+    let claude = Provider::ClaudeCode;
+    let (child, card) = a_child_asks(&data, &mut rig, &mut main, claude, &["Which page?"]).await;
+    let yes = Request::AnswerApproval {
+        approval_id: card.clone(),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    assert!(rig.try_call(yes).await.is_err());
+    // An answer from another device closes it here too.
+    let mut phone = Rig::new_existing(server.pairing(), &dir, child.clone()).await;
+    phone.answer(&card, ApprovalDecision::Deny, None).await;
+    let text = report_in(&mut rig, &parent).await;
+    let answers = ChildReport::parse(&text).unwrap().answers.unwrap();
+    assert_eq!(answers, "The user did not answer:\n- Which page?");
+    assert_eq!(finished_in(&mut rig, &parent).await, 1);
+    assert_eq!(rig.snapshot_thread(&child).await.status, ThreadStatus::Idle);
+    server.shutdown().await;
+}
+
+/// A server process of its own on `data`, on a free port that is named to it.
+async fn server_process(data: &Path) -> (tokio::process::Child, Pairing) {
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let _ = std::fs::remove_file(data.join("pairing.json"));
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .arg("--data-dir")
+        .arg(data)
+        .args(["--addr", &addr])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if let Ok(p) = bunshn_client::load_pairing(data)
+            && connect(&p, None).await.is_ok()
+        {
+            eprintln!("server {:?} on {addr}", child.id());
+            return (child, p);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no server");
+}
+
+/// A sub-thread asks, the server is killed and started again, and the answer brings it on.
+async fn real_agent_asks_over_a_restart(provider: Provider, model: &str) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (mut server, pairing) = server_process(&data).await;
+    let mut rig = Rig::new(&pairing, &dir).await;
+    let parent = rig.thread.clone();
+    let child = child_of(&mut rig, &parent).await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: child.clone(),
+        provider,
+        model: Some(model.into()),
+    })
+    .await;
+    rig.call(Request::SetAutoContinue {
+        thread_id: parent.clone(),
+        on: true,
+    })
+    .await;
+    rig.thread = child.clone();
+    rig.prompt(
+        "I want a greeting for the door of my shop, Corner Books. Ask me two things first: whether \
+         it is formal or friendly, and whether it names the shop. Once you know both, reply with the greeting in \
+         one line and nothing else. Write no files.",
+    )
+    .await;
+    let asked = rig
+        .wait_event(|e| {
+            matches!(
+                e,
+                Event::QuestionAsked { .. } | Event::TurnCompleted { ok: false, .. }
+            )
+        })
+        .await;
+    let Event::QuestionAsked {
+        approval_id,
+        questions,
+        ..
+    } = asked
+    else {
+        panic!("{asked:?}")
+    };
+    eprintln!("asked: {questions:#?}\nreply: {}", rig.said());
+    server.kill().await.unwrap();
+    drop(rig);
+
+    let (mut server, pairing) = server_process(&data).await;
+    let mut rig = Rig::new_existing(&pairing, &dir, child.clone()).await;
+    let open = rig.timeline().await.approvals;
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        (&open[0].approval_id, &open[0].questions),
+        (&approval_id, &questions)
+    );
+    let answers = questions.iter().map(|q| vec![q.options[0].label.clone()]);
+    let answers = answers.collect();
+    rig.call(Request::AnswerQuestion {
+        approval_id,
+        answers,
+    })
+    .await;
+    let text = report_in(&mut rig, &parent).await;
+    eprintln!("report: {text}");
+    let report = ChildReport::parse(&text).unwrap();
+    let told = bunshn_protocol::answers_in(report.answers.unwrap()).unwrap();
+    assert!(told.len() == questions.len() && told.iter().all(|(_, a)| a.is_some()));
+    turn_of(&mut rig, &parent).await;
+    eprintln!("main agent: {}", rig.said());
+    server.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a signed-in Claude Code"]
+async fn real_claude_asks_over_a_restart() {
+    real_agent_asks_over_a_restart(Provider::ClaudeCode, "haiku").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a signed-in Codex"]
+async fn real_codex_asks_over_a_restart() {
+    real_agent_asks_over_a_restart(Provider::Codex, "gpt-6-luna").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a signed-in OpenCode"]
+async fn real_opencode_asks_over_a_restart() {
+    real_agent_asks_over_a_restart(Provider::OpenCode, "opencode-go/glm-5.3-flash").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a signed-in Grok"]
+async fn real_grok_asks_over_a_restart() {
+    real_agent_asks_over_a_restart(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a signed-in Antigravity"]
+async fn real_antigravity_asks_over_a_restart() {
+    real_agent_asks_over_a_restart(Provider::Antigravity, "gemini-4-hydrogen").await;
 }

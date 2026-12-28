@@ -9,8 +9,8 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    EphemeralEvent, PROTOCOL_VERSION, ServerMsg, ThreadId, ThreadStatus, UpdateAsk, UpdateState,
-    UpdateStep, write_frame,
+    EphemeralEvent, PROTOCOL_VERSION, ServerMsg, ThreadId, UpdateAsk, UpdateState, UpdateStep,
+    write_frame,
 };
 use bunshn_update::{Folder, Got, Hold, Source, Version};
 
@@ -148,7 +148,7 @@ fn commit(state: &Mutex<State>, store: &Mutex<Store>, id: u64) -> Option<bool> {
     let mut store = lock(store);
     let idle = store
         .threads()
-        .is_ok_and(|t| t.iter().all(|t| t.status == ThreadStatus::Idle));
+        .is_ok_and(|t| t.iter().all(|t| store.free(t)));
     if !job.now && !idle {
         return Some(false);
     }
@@ -210,7 +210,14 @@ impl Updates {
 impl Core {
     /// What a restart would end.
     fn at_work(&self) -> Work {
-        let threads = lock(&self.store).threads().unwrap_or_default();
+        let (threads, working) = {
+            let st = lock(&self.store);
+            let threads = st.threads().unwrap_or_default();
+            // Questions that wait are kept.
+            let working = threads.iter().filter(|t| !st.free(t)).cloned();
+            let working: Vec<_> = working.collect();
+            (threads, working)
+        };
         let name = |id: &ThreadId| {
             let title = threads.iter().find(|t| t.id == *id).map(|t| &*t.title);
             match title.filter(|t| !t.is_empty()) {
@@ -220,8 +227,11 @@ impl Core {
         };
         let timers = self.claude.timers();
         let mut holds = Vec::new();
-        let working = threads.iter().filter(|t| t.status != ThreadStatus::Idle);
-        holds.extend(working.map(|t| format!("{} is working", name(&t.id))));
+        holds.extend(
+            working
+                .iter()
+                .map(|t| format!("{} is working", name(&t.id))),
+        );
         let wakeups = timers.wakeups.iter();
         holds.extend(wakeups.map(|id| format!("{} waits for a wakeup", name(id))));
         for (id, command) in self.terminals.runs.going() {

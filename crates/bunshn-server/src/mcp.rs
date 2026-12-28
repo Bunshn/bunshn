@@ -39,7 +39,7 @@ pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
 /// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 32] = [
+pub const FREE_TOOLS: [&str; 33] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -61,6 +61,7 @@ pub const FREE_TOOLS: [&str; 32] = [
     "scratchpad_write",
     "scratchpad_edit",
     "show",
+    "ask_user",
     "run_command",
     "read_command",
     "stop_command",
@@ -73,6 +74,9 @@ pub const FREE_TOOLS: [&str; 32] = [
     "memory_write",
     "memory_delete",
 ];
+
+/// How a sub-thread asks the user something (`questions.rs`).
+const ASK_USER: &str = "ask_user";
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
@@ -595,6 +599,10 @@ fn may_use(line: &[Thread], tool: &str) -> bool {
     if side(me) {
         return SIDE_TOOLS.contains(&tool);
     }
+    // Every other thread is the one that the user reads.
+    if tool == ASK_USER && !bunshn_client::workers::is_worker(me) {
+        return false;
+    }
     // The pages of the scratchpad are those of the thread that the side chat is about.
     let writes = matches!(tool, "scratchpad_write" | "scratchpad_edit");
     permits(me.tools.as_deref(), tool) && !(writes && line.iter().any(side))
@@ -737,10 +745,25 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "send_message",
-            "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends. A thread takes 25 automatic prompts (from agents, automations and reports) until the user writes in it or in a thread above it; from 20 on, automatic_prompts in the result says how many it has had.",
+            "description": "Send a prompt to a thread. If it is busy, or waits for the user's answer, the prompt is queued and sent after that. A thread takes 25 automatic prompts (from agents, automations and reports) until the user writes in it or in a thread above it; from 20 on, automatic_prompts in the result says how many it has had.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id, "text": {"type": "string"},
+                "answer": {"type": "boolean", "description": "text is the user's answer to the questions that the sub-thread waits with, in the user's words. Only in a turn that the user's own message began, and only what they said there."},
             }, "required": ["thread_id", "text"]},
+        }),
+        json!({
+            "name": ASK_USER,
+            "description": "Ask the user 1 to 4 questions that you need answered to go on. The user sees them when your turn is over: after the call write your reply and end your turn. The answers come to you as your next message, however long that takes. Ask only what the user has to decide, never for a permission, a key or a password.",
+            "inputSchema": {"type": "object", "properties": {
+                "questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
+                    "question": {"type": "string", "description": "One question, clear without your reply."},
+                    "options": {"type": "array", "minItems": 2, "maxItems": 4, "description": "The one you recommend first, its description beginning with \"Recommended\". The user can also write an answer of their own: do not add \"Other\".", "items": {"type": "object", "properties": {
+                        "label": {"type": "string", "description": "The answer in a few words."},
+                        "description": {"type": "string", "description": "What it means for the user."},
+                    }, "required": ["label"]}},
+                }, "required": ["question", "options"]}},
+            }, "required": ["questions"]},
+            "annotations": {"readOnlyHint": true},
         }),
         json!({
             "name": "interrupt_thread",
@@ -1915,9 +1938,25 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "settled": settled}))
         }
+        ASK_USER => {
+            let questions = crate::questions::parse(args)?;
+            lock(&core.store)
+                .ask(caller, questions, crate::questions::MAX_QUESTIONS)
+                .map_err(|e| e.message)?;
+            Ok(json!(
+                "The user gets your questions when your turn is over. Write your reply now, \
+                 without the questions, and end your turn. The answers are your next message."
+            ))
+        }
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
+            if args["answer"].as_bool() == Some(true) {
+                core.pass_on(caller, &t, &text)
+                    .await
+                    .map_err(|e| e.message)?;
+                return Ok(json!({"thread_id": t.0, "delivery": "answered"}));
+            }
             {
                 let st = lock(&core.store);
                 st.owe_reply(caller, &t).map_err(|e| e.message)?;
@@ -1926,6 +1965,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
             let mut out =
                 json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
+            if !sent && lock(&core.store).asks(&t) {
+                out["waits_for"] = json!("the user's answer to its questions");
+            }
             if count >= WARN_AUTO_TURNS {
                 out["automatic_prompts"] = json!(format!(
                     "{count} of {MAX_AUTO_TURNS} automatic prompts since the user last wrote in \
@@ -2212,19 +2254,26 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
                 let st = lock(&core.store);
                 (st.last_finished_turn(thread), st.last_reply_message(thread))
             };
-            if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
+            if let (ThreadStatus::Idle, Some(turn)) = (status, turn.clone()) {
                 core.auto.collect(by, thread, turn);
             }
             let reply = reply.map(|m| crate::lookup::reply(&core.store, thread, m));
             if let Some(text) = &reply {
                 keep_web(&lock(&core.store), caller, text)?;
             }
-            return Ok(json!({
+            let mut out = json!({
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
                 "last_reply": reply,
-            }));
+            });
+            let st = lock(&core.store);
+            if st.asks(thread) {
+                out["waits_for"] = json!("the user's answer to its questions");
+            } else if let Some(answers) = turn.and_then(|turn| st.answers_for(thread, &turn).0) {
+                out["answers"] = json!(answers);
+            }
+            return Ok(out);
         }
         // Wake on anything about the thread, or re-check every few seconds.
         let next = tokio::time::timeout_at(
@@ -2422,7 +2471,8 @@ mod side_tests {
 
     /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
     /// change anything, or reach beyond the side chat?
-    const NOT_ASIDE: [&str; 9] = [
+    const NOT_ASIDE: [&str; 10] = [
+        "ask_user",
         "scratchpad_write",
         "scratchpad_edit",
         "run_command",
