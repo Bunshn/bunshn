@@ -81,7 +81,7 @@ print(server.server_port, flush=True)
 server.serve_forever()
 PY
     web=$!
-    read -r -t 60 port < "$out/feed.port"
+    read -r -t 60 port < "$out/feed.port" && [[ $port =~ ^[0-9]+$ ]]
 }
 start() { open -n "$app" --args --data-dir "$out/data"; }
 # Its server ends by itself.
