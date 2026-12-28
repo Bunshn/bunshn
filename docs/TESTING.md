@@ -155,7 +155,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. No step says "Waiting on…", "Starting sub-thread…" or "Updated the plan" beside the card that shows the same. The cards stay above the reply while it streams in.
 - [ ] Click a card: the sub-thread opens in a side panel tab. A message typed there goes to it (a chip while it is busy) and the reply streams in. What it asks moves to the panel; its card keeps one line. A draft stays with its sub-thread, also after a look at another thread.
 - [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
-- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens it, and its agent starts a sub-thread for a piece of work.
+- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens an empty new thread beside it, and its agent starts a sub-thread for a piece of work.
 - [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
 - [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.

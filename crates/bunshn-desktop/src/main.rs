@@ -1023,14 +1023,6 @@ impl BunshnApp {
         );
     }
 
-    /// In one-main-thread mode a new thread is a sub-thread of the project's main thread.
-    pub(crate) fn main_parent(&self, project: &ProjectId) -> Option<ChildOf> {
-        self.projects
-            .iter()
-            .find(|p| &p.id == project && p.single_thread)
-            .map(|p| ChildOf::Spawn(p.default_thread_id.clone()))
-    }
-
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
         self.fire(
             Request::SettleThread {

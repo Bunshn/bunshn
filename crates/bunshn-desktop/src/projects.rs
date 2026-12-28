@@ -302,7 +302,7 @@ impl BunshnApp {
                 pal,
                 "One main thread",
                 Some(
-                    "Keeps a single pinned thread; its agent starts a sub-thread for each piece of work, and New thread opens it",
+                    "Keeps its main thread pinned; the agent there starts a sub-thread for each piece of work",
                 ),
                 single,
             ))
@@ -341,15 +341,7 @@ impl BunshnApp {
             .children(self.brought_settings(pal, p, cx))
             .children(self.trust_settings(pal, p, cx))
             .children(self.copy_settings(pal, p, cx))
-            // One main thread decides it.
-            .when(!p.single_thread, |d| {
-                d.child(row(
-                    pal,
-                    "New thread opens",
-                    new_key.as_deref(),
-                    opens,
-                ))
-            })
+            .child(row(pal, "New thread opens", new_key.as_deref(), opens))
             .child(row(
                 pal,
                 "Update from the base with",
