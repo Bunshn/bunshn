@@ -65,6 +65,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Window zoom (`zoom.rs`): the patched GPUI macOS backend (vendor/README.md).
+gpui-pre-macos = "=0.3.15"
 # Hides one window (mac.rs); already in the lock file through gpui.
 raw-window-handle = "0.6"
 

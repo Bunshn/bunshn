@@ -36,10 +36,11 @@ opt-level = 3
 [profile.dev.package.gemm-f32]
 opt-level = 3
 
-# Window zoom (Ctrl +/-): GPUI's Windows and Linux backends with a zoom factor multiplied into
-# their DPI scale. See vendor/README.md.
+# Window zoom (Ctrl +/-): GPUI's Windows, Linux and macOS backends with a zoom factor
+# multiplied into their DPI scale. See vendor/README.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # The `dirs` that GPUI's font loader uses on Linux and macOS, without option-ext (MPL-2.0).
 dirs = { path = "vendor/dirs" }
