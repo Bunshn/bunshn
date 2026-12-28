@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bunshn_client::asks::Tree;
 use bunshn_client::find;
+use bunshn_client::workers::is_worker;
 use bunshn_protocol::{
     ChildOf, MessageTo, PrInfo, Project, ProjectId, Snippet, Thread, ThreadId, ThreadStatus,
     Unsent, Workspace,
@@ -103,6 +104,8 @@ struct ThreadRow {
     archived: bool,
     /// The global orchestrator.
     orchestrator: bool,
+    /// A sub-thread whose latest reply nobody has read.
+    news: bool,
 }
 
 impl ThreadRow {
@@ -337,6 +340,7 @@ impl Emit<'_> {
             settled: t.settled_at.is_some(),
             archived: t.archived,
             orchestrator: t.projectless() && t.parent_id.is_none(),
+            news: t.unread_at.is_some() && is_worker(t),
         })));
         if collapsed {
             return;
@@ -1387,10 +1391,10 @@ impl BunshnApp {
                     .min_w_0()
                     .truncate()
                     .text_color(fg)
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
+                    .font_weight(match (t.news, selected) {
+                        (true, _) => FontWeight::BOLD,
+                        (_, true) => FontWeight::MEDIUM,
+                        _ => FontWeight::NORMAL,
                     })
                     .child(display_title(t)),
             )

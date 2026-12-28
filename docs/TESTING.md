@@ -80,7 +80,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] `/btw` and a question while a turn runs: a side chat opens beside the chat and answers; the turn goes on and the parent gets no report.
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
 - [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
-- [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
+- [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. several questions come one at a time, with **Next** and **Back**. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
 - [ ] Codex (when subscribed): a question asked during a turn is answered in place and the turn continues; a question in the final message appears when the turn ends, and the answer goes out as the next prompt.
 
 ### 2. Changes, diff and rewind

@@ -71,6 +71,7 @@ mod providers;
 mod pull;
 mod rebase;
 mod remote;
+mod reports;
 mod review;
 mod runs;
 mod scratchpad;
@@ -2141,9 +2142,12 @@ impl Render for BunshnApp {
             self.sync_find(cx);
             self.aloud_sync();
             self.follow_read();
+            self.hold_still(window);
             self.sync_timeline(v.status == ThreadStatus::Working);
+            self.asks_came(cx);
         }
         if max || in_overview {
+            self.asked.cards.borrow_mut().hidden();
             self.leave_lines();
         }
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
@@ -2289,6 +2293,7 @@ impl Render for BunshnApp {
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
+            .capture_key_down(cx.listener(|app, _, _, _| app.asked.on_card = false))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {
                     return;
@@ -2310,8 +2315,10 @@ impl Render for BunshnApp {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
-                    // Only from the chat: Esc elsewhere (editor, diff, terminal, root) is not a deny.
-                    && (app.chat_focus.contains_focused(window, cx)
+                    // Only from its card, the chat itself or the message box: Esc elsewhere (editor,
+                    // diff, terminal, root, the card of a sub-thread) is not a deny.
+                    && (app.asked.on_card
+                        || app.chat_focus.is_focused(window)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                     && !ev.is_held
                     && app.ask_seen(window, cx)

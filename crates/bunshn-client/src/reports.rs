@@ -33,6 +33,13 @@ pub fn outcome(report: &ChildReport) -> Outcome {
     }
 }
 
+/// The reply of a report as an open card shows it: without the count of changed files that is zero.
+pub fn body(reply: &str) -> &str {
+    let none = reply.strip_suffix("Files changed in this turn: 0");
+    none.filter(|r| r.is_empty() || r.ends_with('\n'))
+        .map_or(reply, str::trim_end)
+}
+
 /// The first line of prose of a reply, and the question it ends on.
 fn said(reply: &str) -> (String, Option<String>) {
     let (mut code, mut heading, mut first, mut last) = (false, "", "", "");
@@ -163,6 +170,19 @@ mod tests {
         // Not a block of code, but a sentence that begins with some.
         assert_eq!(replied("`next` is merged."), is("next is merged.", None));
         assert_eq!(replied(""), is("", None));
+    }
+
+    #[test]
+    fn a_reply_says_nothing_of_no_changed_files() {
+        assert_eq!(body("Ready.\n\nFiles changed in this turn: 0"), "Ready.");
+        assert_eq!(body("Files changed in this turn: 0"), "");
+        for kept in [
+            "Ready.\n\nFiles changed in this turn: 10",
+            "Files changed in this turn: 0\n\nReady.",
+            "It said Files changed in this turn: 0",
+        ] {
+            assert_eq!(body(kept), kept);
+        }
     }
 
     #[test]

@@ -322,8 +322,13 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
-an "Other" field where allowed. Submit (or Enter with an empty composer) answers; Decline
-denies.
+an "Other" field where allowed. Several questions come one at a time: Next goes on, Back returns.
+Submit on the last one sends them all (Enter with an empty composer does the same as the button);
+Decline denies.
+
+**Sub-threads.** What a sub-thread reports is a card in the chat above it: its outcome, how long ago,
+and the document it made. Click it to read the whole reply there, or the document to open it beside
+the chat. A bold title is one you have not read. If it asks you something, answer on its card.
 
 **A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
 would run as you, without asking. So before the first prompt a card shows what they do. No key

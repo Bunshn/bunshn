@@ -648,7 +648,7 @@ mod tests {
 
     /// The app with the threads t1 (open), t2 and t3, a sub-thread of t2.
     fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
-        let (app, cx) = drawn::app(cx);
+        let (app, cx) = drawn::main_window(cx);
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));

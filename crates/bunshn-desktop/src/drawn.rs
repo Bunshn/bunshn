@@ -771,7 +771,7 @@ fn the_card_of_a_settled_sub_thread_has_its_reply_and_when_it_ran(cx: &mut TestA
     c.reply.try_send(Ok(turns)).unwrap();
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
-        assert_eq!(app.kid_cards()[0].at, 2000);
+        assert_eq!(app.kid_cards(&Default::default())[0].at, 2000);
         let work = app.work_below();
         let w = &work.rows[0].1;
         assert_eq!(w.state, bunshn_client::workers::State::Done);
