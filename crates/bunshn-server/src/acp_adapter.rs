@@ -1660,7 +1660,9 @@ impl ProviderAdapter for AcpAdapter {
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
         if let Some(s) = session {
+            let ending = s.proc().tree().ending();
             s.proc().kill();
+            ending.gone(crate::job::EXIT_WAIT).await;
         }
     }
 

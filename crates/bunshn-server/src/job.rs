@@ -200,7 +200,61 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
     }
 }
 
+/// How long ending an agent waits for its processes to exit.
+pub const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The processes of a tree, to wait for once it has been ended. Windows only: elsewhere an open
+/// folder does not keep anyone from deleting it.
+pub struct Ending {
+    #[cfg(windows)]
+    processes: Vec<std::os::windows::io::OwnedHandle>,
+}
+
+impl Ending {
+    /// Wait, up to `limit`, until they have exited and so let go of their files and folders.
+    pub async fn gone(self, limit: std::time::Duration) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let wait = move || {
+                let until = std::time::Instant::now() + limit;
+                for p in self.processes {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    // SAFETY: a process handle we own.
+                    unsafe { WaitForSingleObject(p.as_raw_handle(), left.as_millis() as u32) };
+                }
+            };
+            let _ = tokio::task::spawn_blocking(wait).await;
+        }
+        #[cfg(not(windows))]
+        let _ = limit;
+    }
+}
+
 impl Tree {
+    /// Take hold of the processes of the tree, before it is ended.
+    pub fn ending(&self) -> Ending {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let ids = self.pids().into_iter().chain([self.root]);
+            let processes = ids.filter_map(|id| {
+                // SAFETY: a plain Win32 call; the handle is owned from here on.
+                unsafe {
+                    let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+                    (!p.is_null()).then(|| OwnedHandle::from_raw_handle(p))
+                }
+            });
+            Ending {
+                processes: processes.collect(),
+            }
+        }
+        #[cfg(not(windows))]
+        Ending {}
+    }
+
     /// End every process in the tree now.
     pub fn kill(&self) {
         #[cfg(windows)]

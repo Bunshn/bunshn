@@ -460,6 +460,7 @@ impl Core {
                     .await?;
                 // Whatever runs in the directory holds it open, and Windows will not delete it.
                 self.terminals.close(&thread_id);
+                self.shared.close(&thread_id);
                 self.lsp.close_root(Path::new(&path)).await;
                 self.end_session(&thread_id).await;
                 // While the old folder is still there.
@@ -922,7 +923,7 @@ fn check_removable(
     if shared {
         return Err(bad("another thread works in this worktree"));
     }
-    if !force && Path::new(&ctx.cwd).exists() {
+    if !force && Path::new(&ctx.cwd).join(".git").exists() {
         let status = git::status(Path::new(&ctx.cwd), true).map_err(git_err)?;
         if !status.dirty_files.is_empty() {
             return Err(bad(format!(

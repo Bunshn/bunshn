@@ -644,7 +644,9 @@ fn to_worktree(
         // This made the worktree and its branch a moment ago, and nobody works there yet. A
         // branch that has a commit all the same stays.
         let as_made = git::still_at(&project, branch, &tip);
-        if let Err(e) = git::remove_worktree(&project, &path, branch, as_made, true) {
+        if let Err(e) =
+            git::remove_worktree_within(git::REMOVE_BRIEF, &project, &path, branch, as_made, true)
+        {
             eprintln!("move: {} is left behind: {e:#}", path.display());
         }
         let _ = lock(p.store).put_moving(&m, None);
@@ -871,7 +873,7 @@ fn remove(store: &Shared, m: &Moving) -> Result<()> {
     if !lock(store).threads().map_err(plain)?.iter().any(used) {
         let (project, path) = (Path::new(&m.project), Path::new(&m.path));
         save_commits(store, m)?;
-        git::remove_worktree(project, path, &m.branch, false, false)?;
+        git::remove_worktree_within(git::REMOVE_BRIEF, project, path, &m.branch, false, false)?;
     }
     lock(store).put_moving(m, None).map_err(plain)
 }
@@ -906,7 +908,8 @@ fn clear_up(store: &Shared, m: &Moving) -> Result<()> {
     // One that is being made is locked.
     let _ = git::run_git(project, &["worktree", "unlock", &m.path], LOCAL);
     let as_made = git::still_at(project, &m.branch, &m.tip);
-    git::remove_worktree(project, path, &m.branch, as_made, true).map(drop)
+    git::remove_worktree_within(git::REMOVE_BRIEF, project, path, &m.branch, as_made, true)
+        .map(drop)
 }
 
 /// Take a worktree away that no thread got to. What is in it are copies; should somebody have
@@ -921,7 +924,7 @@ fn unmake(store: &Shared, m: &Moving) -> Result<()> {
             bail!("{} was changed since, and stays", m.path);
         }
     }
-    git::remove_worktree(project, path, &m.branch, true, false).map(drop)
+    git::remove_worktree_within(git::REMOVE_BRIEF, project, path, &m.branch, true, false).map(drop)
 }
 
 fn go_on(store: &Shared, m: &Moving) -> Result<()> {
