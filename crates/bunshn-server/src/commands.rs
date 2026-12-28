@@ -53,7 +53,7 @@ impl Listing {
 pub fn why(e: &anyhow::Error) -> String {
     let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
     if io.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        "not installed".into()
+        bunshn_protocol::NOT_INSTALLED.into()
     } else if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>()) {
         "it took too long".into()
     } else {
@@ -149,6 +149,12 @@ impl Commands {
         {
             self.forget_lists(p);
         }
+    }
+
+    /// The user asks what is there now.
+    pub fn forget_dir(&self, dir: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|(_, of), _| of != dir);
     }
 
     /// What `p` may list has changed: also a list that is on its way does not count.

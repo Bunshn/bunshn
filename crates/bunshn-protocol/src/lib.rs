@@ -23,7 +23,7 @@ pub use version::Version;
 use serde::{Deserialize, Serialize};
 
 /// No release speaks 24.
-pub const PROTOCOL_VERSION: u32 = 40;
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -584,6 +584,63 @@ pub struct HarnessInfo {
     pub path: String,
     /// From `--version`; `None` when it is not installed or did not answer.
     pub version: Option<String>,
+}
+
+/// `SkillsAsked::failed` of a harness that the server's computer does not have.
+pub const NOT_INSTALLED: &str = "not installed";
+
+/// The skills the harnesses have in one folder (see `Request::ListSkills`). Names and descriptions
+/// are written by whoever made the skill.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillList {
+    /// By name. The same file in two harnesses is one entry, the same name in two places two.
+    pub skills: Vec<SkillInfo>,
+    pub asked: Vec<SkillsAsked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsAsked {
+    pub provider: Provider,
+    /// Why it did not answer.
+    pub failed: Option<String>,
+    /// It has not answered yet.
+    pub waiting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub about: Option<String>,
+    pub from: SkillFrom,
+    /// Its `SKILL.md`, on the server's computer.
+    pub path: Option<String>,
+    /// The harnesses that list it.
+    pub uses: Vec<SkillUse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUse {
+    pub provider: Provider,
+    pub state: SkillState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillFrom {
+    Project,
+    You,
+    Plugin(String),
+    BuiltIn,
+    Shared,
+    /// The harness does not say.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillState {
+    On,
+    Off,
+    /// For the user's yes.
+    Waits,
 }
 
 /// A model a harness offers (see `Request::ListModels`). `id` is what `Thread.model` holds.
@@ -2529,6 +2586,13 @@ pub enum Request {
         to: MoveTo,
         stash: bool,
     },
+    /// The skills of every harness for a project's folder (appended, v41). Responds `Skills` within
+    /// a second or so; while a harness in `SkillList::asked` is `waiting`, ask again for the rest.
+    ListSkills {
+        project_id: ProjectId,
+        /// Do not use the kept lists.
+        again: bool,
+    },
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3141,6 +3205,7 @@ impl Request {
             | Request::CancelVoiceDownload
             | Request::RemoveVoice
             | Request::ListCommands { .. }
+            | Request::ListSkills { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::RemoveProjectStashed { .. }
@@ -3337,6 +3402,8 @@ pub enum Response {
     Conflicted(ConflictFile),
     /// Appended, v40.
     MovePreview(MovePreview),
+    /// Appended, v41.
+    Skills(SkillList),
 }
 
 /// What one file of a project offers as actions.

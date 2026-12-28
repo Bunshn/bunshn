@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use bunshn_protocol::Provider;
+use bunshn_protocol::{
+    Provider, SkillFrom, SkillInfo, SkillList, SkillState, SkillUse, SkillsAsked,
+};
 use serde_json::Value;
 
 use crate::store::provider_name;
@@ -404,6 +406,55 @@ pub fn find(answers: &[(Provider, Answer)], me: Provider, query: &str) -> String
     out
 }
 
+/// Skills in one `SkillList`, and characters of a path in it: it has to fit a frame.
+const LIST_MAX: usize = 3000;
+const PATH_MAX: usize = 1000;
+
+/// The same list for a person (Settings > Skills). `waiting`: who has not answered yet.
+pub fn list(answers: &[(Provider, Answer)], waiting: &[Provider]) -> SkillList {
+    let mut skills: Vec<SkillInfo> = join(answers)
+        .into_iter()
+        .map(|e| {
+            let mut uses: Vec<SkillUse> = Vec::new();
+            for (provider, on) in e.uses {
+                if !uses.iter().any(|u| u.provider == provider) {
+                    let state = if on { SkillState::On } else { SkillState::Off };
+                    uses.push(SkillUse { provider, state });
+                }
+            }
+            let about = e.skill.about.as_deref().map(|a| clean(a, ABOUT_MAX));
+            SkillInfo {
+                name: clean(&e.skill.name, NAME_MAX),
+                about: about.filter(|a| !a.is_empty()),
+                from: match e.skill.origin {
+                    Some(Origin::Project) => SkillFrom::Project,
+                    Some(Origin::You | Origin::Synced) => SkillFrom::You,
+                    Some(Origin::Plugin(p)) => SkillFrom::Plugin(clean(&p, NAME_MAX)),
+                    Some(Origin::BuiltIn) => SkillFrom::BuiltIn,
+                    None => SkillFrom::Unknown,
+                },
+                path: e.skill.path.filter(|p| p.len() <= PATH_MAX),
+                uses,
+            }
+        })
+        .collect();
+    skills.sort_by_cached_key(|s| s.name.to_lowercase());
+    skills.truncate(LIST_MAX);
+    let asked = answers.iter().map(|(provider, answer)| {
+        let waiting = waiting.contains(provider);
+        let why = answer.as_ref().err().filter(|_| !waiting);
+        SkillsAsked {
+            provider: *provider,
+            failed: why.map(|w| clean(w, NAME_MAX * 2)),
+            waiting,
+        }
+    });
+    SkillList {
+        skills,
+        asked: asked.collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +540,26 @@ mod tests {
         assert!(said.contains("Usable in this thread: no, Codex does not list it."));
         let said = find(&saved(), Antigravity, "blender-export");
         assert!(said.contains("not known, as Antigravity did not answer"));
+    }
+
+    #[test]
+    fn the_page_gets_the_same_list() {
+        let got = list(&saved(), &[Grok]);
+        let of = |name: &'static str| got.skills.iter().filter(move |s| s.name == name);
+        let shared = of("blender-export").next().unwrap();
+        assert_eq!(shared.from, SkillFrom::You);
+        let on = |provider| SkillUse {
+            provider,
+            state: SkillState::On,
+        };
+        assert_eq!(shared.uses, [on(ClaudeCode), on(OpenCode)]);
+        assert_eq!(of("simplify").count(), 2);
+        assert_eq!(of("horror").next().unwrap().uses[0].state, SkillState::Off);
+        let names: Vec<_> = got.skills.iter().map(|s| s.name.to_lowercase()).collect();
+        assert!(names.is_sorted(), "{names:?}");
+        let who = |p| got.asked.iter().find(|a| a.provider == p).unwrap();
+        assert!(who(Grok).waiting && who(Grok).failed.is_none());
+        assert_eq!(who(Antigravity).failed.as_deref(), Some("not installed"));
     }
 
     #[test]

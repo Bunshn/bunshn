@@ -7372,6 +7372,63 @@ async fn an_agent_finds_the_skills_of_its_own_folder() {
     server.shutdown().await;
 }
 
+/// Settings > Skills: the same skills as `find_skill`, for the project's folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_lists_the_skills_of_a_project() {
+    use bunshn_protocol::{SkillFrom, SkillState, SkillUse};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = Server::start(Config {
+        opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-agy")),
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let own = dir.join(".claude/skills/deploy");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("SKILL.md"), "x").unwrap();
+    trust_settings(&mut rig).await;
+    let project_id = rig.project.id.clone();
+    let mut ask = async |again: bool| {
+        loop {
+            let project_id = project_id.clone();
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                return list;
+            }
+        }
+    };
+    let list = ask(false).await;
+    let deploy = list.skills.iter().find(|s| s.name == "deploy").unwrap();
+    assert_eq!(deploy.from, SkillFrom::Project);
+    let on = SkillUse {
+        provider: Provider::ClaudeCode,
+        state: SkillState::On,
+    };
+    assert_eq!(deploy.uses, [on]);
+    assert!(deploy.path.as_deref().unwrap().ends_with("SKILL.md"));
+    assert_eq!(list.asked.len(), 5);
+    let gone = list.asked.iter().filter(|a| a.failed.is_some());
+    assert_eq!(gone.count(), 4);
+    // A kept list serves until one asks for a new one.
+    std::fs::remove_file(own.join("SKILL.md")).unwrap();
+    let path = |l: &bunshn_protocol::SkillList| {
+        let deploy = l.skills.iter().find(|s| s.name == "deploy");
+        deploy.and_then(|s| s.path.clone())
+    };
+    assert!(path(&ask(false).await).is_some());
+    assert_eq!(path(&ask(true).await), None);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_stay_inside_their_access_scope() {
     let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));

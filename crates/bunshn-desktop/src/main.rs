@@ -84,6 +84,7 @@ mod settings_window;
 mod setup;
 mod shell;
 mod sidebar;
+mod skills;
 mod subthread;
 mod suggest;
 mod takeover;

@@ -40,6 +40,7 @@ pub enum Page {
     Memory,
     Providers,
     Tools,
+    Skills,
     Voice,
     Notifications,
     Keybindings,
@@ -49,13 +50,14 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 12] = [
+    const ALL: [Page; 13] = [
         Page::General,
         Page::Appearance,
         Page::Projects,
         Page::Memory,
         Page::Providers,
         Page::Tools,
+        Page::Skills,
         Page::Voice,
         Page::Notifications,
         Page::Keybindings,
@@ -72,6 +74,7 @@ impl Page {
             Page::Memory => "Memory",
             Page::Providers => "Providers",
             Page::Tools => "Tools",
+            Page::Skills => "Skills",
             Page::Voice => "Voice",
             Page::Notifications => "Notifications",
             Page::Keybindings => "Keybindings",
@@ -89,6 +92,7 @@ impl Page {
             Page::Memory => "notebook-pen",
             Page::Providers => "plug",
             Page::Tools => "wrench",
+            Page::Skills => "sparkles",
             Page::Voice => "mic",
             Page::Notifications => "bell",
             Page::Keybindings => "keyboard",
@@ -146,6 +150,7 @@ pub struct PrefSelects {
     /// The computer the Git page is about.
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
+    pub(crate) skills: crate::skills::SkillsPage,
     pub(crate) memory: crate::memory::MemoryPage,
     /// The search of the model pickers on these pages.
     pub(crate) pick: Entity<InputState>,
@@ -404,6 +409,7 @@ impl PrefSelects {
             suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
+            skills: crate::skills::SkillsPage::new(window, cx),
             memory: crate::memory::MemoryPage::new(window, cx),
             pick: crate::modelpick::search(window, cx),
         }
@@ -573,6 +579,7 @@ impl BunshnApp {
         self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         self.prefs.memory.asked = false;
+        self.prefs.skills.asked = false;
         match page {
             Page::Environments => self.look_at_servers(cx),
             Page::Voice => self.voice_look(cx),
@@ -644,6 +651,7 @@ impl BunshnApp {
                     app.page = p;
                     app.prefs.git_asked = false;
                     app.prefs.memory.asked = false;
+                    app.prefs.skills.asked = false;
                     app.prefs.suggests_asked = false;
                     match p {
                         Page::Environments => app.look_at_servers(cx),
@@ -693,6 +701,7 @@ impl BunshnApp {
             Page::Memory => self.page_memory(&pal, window, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
+            Page::Skills => self.page_skills(&pal, window, cx),
             Page::Voice => self.page_voice(&pal, cx),
             Page::Notifications => self.page_notifications(&pal, cx),
             Page::Keybindings => self.page_keys(&pal, cx),
