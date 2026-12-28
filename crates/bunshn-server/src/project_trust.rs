@@ -22,8 +22,8 @@ use crate::{
     marketplaces,
     skill_ask::{Asked, CARD_REST},
     skill_check::{
-        MANIFEST, Places, all_text, gone, hash_of, head, main_checkout, read_file, rest_of, roots,
-        shown,
+        MANIFEST, NOT_SHOWN, Places, all_text, escaped, gone, hash_of, head, inside, label,
+        main_checkout, read_file, rest_of, root_of, roots, shown, true_main_checkout,
     },
     store::{Store, ThreadCtx, internal, lock, now_ms},
 };
@@ -91,7 +91,7 @@ pub struct Found {
     pub loads: Vec<Provider>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct File {
     name: String,
     text: String,
@@ -122,6 +122,7 @@ pub fn read(places: &Places) -> Option<Found> {
     };
     // In the user's home it is the user's own, which always loads.
     let own = |claude: &Path| places.own.iter().any(|own| same(own, claude));
+    reading.root = root_of(&places.cwd, &places.cwd);
     if !own(&claude) {
         reading.file(&claude.join("settings.json"), "", Kind::Settings);
     }
@@ -135,6 +136,7 @@ pub fn read(places: &Places) -> Option<Found> {
             };
             let below = places.cwd.strip_prefix(dir).unwrap_or(Path::new(""));
             for at in [main.clone(), main.join(below)] {
+                reading.root = root_of(&places.cwd, &at);
                 let file = at.join(".claude/settings.local.json");
                 reading.file(&file, MAIN, Kind::Local);
             }
@@ -151,12 +153,14 @@ pub fn read(places: &Places) -> Option<Found> {
                     "folder above: "
                 };
                 seen.push(id);
+                reading.root = root_of(&places.cwd, dir);
                 reading.file(&dir.join(".mcp.json"), above, Kind::Mcp);
             }
         }
     }
     for folder in &places.folders {
         let claude = Path::new(folder).join(".claude");
+        reading.root = root_of(&places.cwd, Path::new(folder));
         for name in ["settings.json", "settings.local.json"] {
             if name != "settings.json" || !own(&claude) {
                 reading.file(&claude.join(name), EXTRA, Kind::Extra);
@@ -207,11 +211,26 @@ struct Reading {
     /// See [`Found::blocked`].
     blocked: bool,
     /// The paths of marketplaces, each with the folder whose settings name it.
-    markets: Vec<(PathBuf, String)>,
+    markets: Vec<Market>,
     /// The marketplaces of the plugins that the settings turn on.
     enabled: Vec<String>,
+    /// Of these some may be from this file, which is not shown.
+    enabled_by: Option<String>,
+    /// The folder that is looked at now. Nothing outside of it is shown.
+    root: Option<PathBuf>,
+    /// What is read now is named by something that is not shown: all that is said is this name.
+    secret: Option<String>,
     /// What the settings of the other harnesses name (`others.rs`).
     named: others::Named,
+}
+
+/// A marketplace on this computer that some settings name.
+struct Market {
+    /// The folder of these.
+    folder: PathBuf,
+    path: String,
+    /// These settings, if they are not shown.
+    secret: Option<String>,
 }
 
 /// A plugin of a marketplace.
@@ -223,6 +242,8 @@ struct Plugin {
     of: String,
     /// What each list says of it: several can name one folder.
     entries: Vec<Value>,
+    /// What names it, if that is not shown.
+    secret: Option<String>,
 }
 
 /// Why a path to another computer blocks.
@@ -247,6 +268,21 @@ fn holds(dir: &Path, path: &Path) -> bool {
 }
 
 impl Reading {
+    /// Say something on the card, once.
+    fn add(&mut self, mut f: File) {
+        if let Some(name) = &self.secret {
+            self.unclear = true;
+            f = File {
+                name: name.clone(),
+                text: String::new(),
+                does: vec![NOT_SHOWN.to_owned()],
+            };
+        }
+        if !self.files.contains(&f) {
+            self.files.push(f);
+        }
+    }
+
     fn file(&mut self, path: &Path, place: &str, kind: Kind) {
         let meta = match fs::symlink_metadata(path) {
             Err(e) if gone(&e) => return,
@@ -263,6 +299,10 @@ impl Reading {
             .any(|m| m.file_type().is_symlink())
         {
             unclear.push("It is a link to a file elsewhere".to_owned());
+        }
+        let out = !inside(self.root.as_ref(), path);
+        if out {
+            unclear.push(NOT_SHOWN.to_owned());
         }
         let bytes = read_file(path, READ_MAX + 1).unwrap_or_else(|e: io::Error| {
             unclear.push(format!("It cannot be read: {e}"));
@@ -295,9 +335,14 @@ impl Reading {
         if let (true, Some(v), Some(folder)) = (kind != Kind::Mcp, &value, path.ancestors().nth(2))
         {
             self.enabled.extend(marketplaces::enabled(v));
+            let secret = out.then(|| label(path));
             let paths = marketplaces::paths(v).into_iter();
-            self.markets
-                .extend(paths.map(|p| (folder.to_path_buf(), p)));
+            self.markets.extend(paths.map(|path| Market {
+                folder: folder.to_path_buf(),
+                path,
+                secret: secret.clone(),
+            }));
+            self.enabled_by = self.enabled_by.take().or(secret);
         }
         // Such settings could name more that runs, which would change unseen.
         self.blocked |= value.is_none() && kind != Kind::Mcp;
@@ -325,9 +370,9 @@ impl Reading {
             self.covered.push((why.clone(), Vec::new()));
         }
         self.unclear |= !unclear.is_empty();
-        self.files.push(File {
-            name: shown(path),
-            text,
+        self.add(File {
+            name: label(path),
+            text: if out { String::new() } else { text },
             does: unclear.into_iter().chain(does).collect(),
         });
     }
@@ -352,13 +397,15 @@ impl Reading {
         // Last: what a worktree has too is not listed again.
         all.sort_by_key(|(place, _)| *place == MAIN);
         for (place, claude) in all {
+            self.root = root_of(&places.cwd, claude.parent().unwrap_or(&claude));
             let skills = claude.join("skills");
+            self.secret = (!inside(self.root.as_ref(), &skills)).then(|| label(&skills));
             for dir in self.entries(&skills, place) {
                 let mark = fs::symlink_metadata(dir.join(".claude-plugin"));
                 if mark.is_err_and(|e| gone(&e)) {
                     continue;
                 }
-                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let name = escaped(dir.file_name().unwrap_or_default());
                 let of = format!(".claude/skills/{name}");
                 match rest_of(&dir, &dir) {
                     Ok(files) => {
@@ -368,6 +415,7 @@ impl Reading {
                     Err(e) => self.unread(&dir, place, &of, &e),
                 }
             }
+            self.secret = None;
             let agents = claude.join("agents");
             if fs::symlink_metadata(&agents).is_err_and(|e| gone(&e)) {
                 continue;
@@ -406,15 +454,18 @@ impl Reading {
             };
             let Some(known) = known else {
                 self.block(
-                    &shown(&file),
+                    &label(&file),
                     "Bunshn cannot tell which marketplaces Claude has",
                 );
                 continue;
             };
             let paths = self.enabled.iter();
             let paths = paths.filter_map(|name| marketplaces::local(&known[name]["source"]));
-            self.markets
-                .extend(paths.map(|path| (places.cwd.clone(), path)));
+            self.markets.extend(paths.map(|path| Market {
+                folder: places.cwd.clone(),
+                path,
+                secret: self.enabled_by.clone(),
+            }));
         }
     }
 
@@ -425,7 +476,7 @@ impl Reading {
     }
 
     fn note(&mut self, what: &str, why: &str) {
-        self.files.push(File {
+        self.add(File {
             name: what.to_owned(),
             text: String::new(),
             does: vec![why.to_owned()],
@@ -438,9 +489,12 @@ impl Reading {
         let id = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut lists = Vec::new();
         let mut plugins: Vec<Plugin> = Vec::new();
-        for (folder, path) in std::mem::take(&mut self.markets) {
+        for market in std::mem::take(&mut self.markets) {
+            let (folder, path) = (market.folder, market.path);
+            let named = escaped(path.as_ref());
+            self.secret = market.secret.clone();
             if marketplaces::elsewhere(&path) {
-                self.block(&path, AWAY);
+                self.block(&named, AWAY);
                 continue;
             }
             let mut found = false;
@@ -451,7 +505,7 @@ impl Reading {
                 found = true;
                 if !at.list.ends_with(marketplaces::LIST) {
                     // It is a file, and Claude takes the list of the folder two above it.
-                    self.block(&path, "Bunshn cannot tell which marketplace this is");
+                    self.block(&named, "Bunshn cannot tell which marketplace this is");
                     continue;
                 }
                 let list_id = id(&at.list);
@@ -460,6 +514,9 @@ impl Reading {
                 }
                 lists.push(list_id);
                 let place = if at.main { MAIN } else { "" };
+                self.root = market_root(cwd, at.main);
+                let hidden = !inside(self.root.as_ref(), &at.list);
+                self.secret = market.secret.clone().or(hidden.then(|| named.clone()));
                 let of = format!("marketplace {path} {}", at.nth);
                 let bytes = match read_file(&at.list, READ_MAX + 1) {
                     Ok(bytes) if bytes.len() as u64 <= READ_MAX => bytes,
@@ -480,7 +537,7 @@ impl Reading {
                 }
                 for p in marketplaces::plugins(&list, &at.root) {
                     if p.elsewhere {
-                        self.block(&format!("{path}: {}", p.name), AWAY);
+                        self.block(&format!("{named}: {}", escaped(p.name.as_ref())), AWAY);
                     } else if p.dirs.is_empty() {
                         self.unclear = true;
                         does.push(format!("Bunshn cannot find the plugin {}", word(p.name)));
@@ -488,13 +545,17 @@ impl Reading {
                     for (way, dir) in p.dirs.into_iter().enumerate() {
                         let id = id(&dir);
                         match plugins.iter_mut().find(|p| p.id == id) {
-                            Some(known) => known.entries.push(p.entry.clone()),
+                            Some(known) => {
+                                known.entries.push(p.entry.clone());
+                                known.secret = known.secret.take().or(self.secret.clone());
+                            }
                             None => plugins.push(Plugin {
                                 id,
                                 dir,
                                 place,
                                 of: format!("{of}: {} {way}", p.name),
                                 entries: vec![p.entry.clone()],
+                                secret: self.secret.clone(),
                             }),
                         }
                     }
@@ -503,9 +564,10 @@ impl Reading {
                 let name = at.list.file_name().unwrap_or_default().to_string_lossy();
                 self.folder(dir, place, &of, vec![(name.into_owned(), bytes)], does);
             }
+            self.secret = market.secret;
             if !found {
                 self.unclear = true;
-                self.note(&path, "Bunshn finds no marketplace there");
+                self.note(&named, "Bunshn finds no marketplace there");
             }
         }
         // Of a worktree the main checkout too: a plugin that is the project itself is either.
@@ -513,13 +575,16 @@ impl Reading {
         let mains = real.ancestors().filter_map(main_checkout);
         let work: Vec<_> = mains.chain([cwd.to_path_buf()]).collect();
         for p in plugins {
+            self.secret = p.secret.clone();
             self.market_plugin(&p, &work);
         }
+        self.secret = None;
     }
 
     /// `work`: the folders that change all the time.
     fn market_plugin(&mut self, p: &Plugin, work: &[PathBuf]) {
         let (dir, place, of) = (&p.dir, p.place, &p.of);
+        self.root = market_root(&work[work.len() - 1], place == MAIN);
         let whole = |dir: &Path| work.iter().any(|w| holds(dir, w));
         if !whole(dir) {
             return match rest_of(dir, dir) {
@@ -538,7 +603,7 @@ impl Reading {
         };
         let Some(manifest) = manifest else {
             return self.block(
-                &shown(&file),
+                &label(&file),
                 "Bunshn cannot tell what this plugin loads of the project",
             );
         };
@@ -552,7 +617,7 @@ impl Reading {
                 Ok(_) if whole(&at) => {
                     if sure {
                         self.block(
-                            &shown(&at),
+                            &label(&at),
                             "A plugin loads this, which is all of the project",
                         );
                     }
@@ -615,22 +680,32 @@ impl Reading {
         if place == MAIN && files.iter().all(known) {
             return;
         }
-        if !all_text(&files) {
+        let shows = |name: &str| inside(self.root.as_ref(), &dir.join(name));
+        let shows: Vec<_> = files.iter().map(|(name, _)| shows(name)).collect();
+        if shows.contains(&false) {
+            // Also what was said of it has its text.
+            self.unclear = true;
+            does = vec![NOT_SHOWN.to_owned()];
+        } else if !all_text(&files) {
             self.unclear = true;
             does.push("Not all of its files are text".to_owned());
         }
         // Each line stands with the folder, or with the one file.
-        let one = files.len() == 1;
+        let one = files.len() == 1 && shows[0];
         if !one {
-            self.files.push(File {
-                name: shown(dir),
+            self.add(File {
+                name: label(dir),
                 text: String::new(),
                 does: std::mem::take(&mut does),
             });
         }
-        for (name, bytes) in files {
-            self.files.push(File {
-                name: shown(&dir.join(&name)),
+        for ((name, bytes), shows) in files.into_iter().zip(shows) {
+            if !shows {
+                self.covered.push((role(place, &name), bytes));
+                continue;
+            }
+            self.add(File {
+                name: label(&dir.join(&name)),
                 text: String::from_utf8_lossy(&bytes).into_owned(),
                 does: std::mem::take(&mut does),
             });
@@ -643,12 +718,22 @@ impl Reading {
         self.unclear = true;
         let role = format!("{place}{of} unread");
         self.covered.push((role, stamp(dir).into_bytes()));
-        self.files.push(File {
-            name: shown(dir),
+        self.add(File {
+            name: label(dir),
             text: String::new(),
             does: vec![format!("Not all of it can be read: {e}")],
         });
     }
+}
+
+/// What of a marketplace can be shown: what is in the project, or in its main checkout.
+fn market_root(cwd: &Path, main: bool) -> Option<PathBuf> {
+    if !main {
+        return cwd.canonicalize().ok();
+    }
+    let real = cwd.canonicalize().ok()?;
+    let main = real.ancestors().find_map(true_main_checkout)?;
+    main.canonicalize().ok()
 }
 
 /// Whether Claude does the same without the file.
@@ -949,12 +1034,27 @@ impl Found {
 
     fn texts(&self, card: &mut Value, texts: bool) {
         for f in &self.files {
-            card[format!("File {}", f.name)] = json!(match texts {
-                true => &f.text,
-                false => "Too long to show",
-            });
+            put_text(card, f, texts);
         }
     }
+}
+
+/// Add the text of `f` to the card, never in the place of another's.
+fn put_text(card: &mut Value, f: &File, texts: bool) {
+    let name = format!("File {}", f.name);
+    let known = |key: &str| card[key].as_str();
+    // A remark on a file has no text of its own.
+    if f.text.is_empty() && known(&name).is_some() {
+        return;
+    }
+    let text = if texts { &f.text } else { "Too long to show" };
+    let mut keys = (1..).map(|n| match n {
+        1 => name.clone(),
+        n => format!("{name} ({n})"),
+    });
+    let free = |key: &String| known(key).is_none_or(|old| old.is_empty() || old == text);
+    let key = keys.find(free).expect("endless");
+    card[key] = json!(text);
 }
 
 /// The end of a path: `.claude/settings.json`.
@@ -1393,8 +1493,16 @@ mod tests {
             write(&dir, &format!("{at_root}/run.sh"), "other");
             assert_ne!(id(&cwd), script, "{path}: a script changed");
             assert_eq!(id(&cwd), id(&cwd));
-            let (card, _) = at(&cwd).unwrap().describe("shop");
+            let found = at(&cwd).unwrap();
+            let (card, _) = found.describe("shop");
             let runs = card["Claude would"].as_str().unwrap();
+            if cwd.ends_with("sub") {
+                // It is outside the folder that the user opened.
+                assert!(!found.lasts && !found.blocked);
+                assert!(runs.contains(NOT_SHOWN), "{runs}");
+                assert!(!card.to_string().contains("setup.sh"), "{card}");
+                continue;
+            }
             assert!(
                 runs.contains("bash setup.sh") && runs.contains("inline"),
                 "{runs}"
@@ -1702,6 +1810,121 @@ mod tests {
         write(&dir, ".mcp.json", "{");
         let found = at(&dir).unwrap();
         assert!(!found.lasts && !found.blocked);
+    }
+
+    /// The card is kept, and goes to the user's other devices.
+    #[test]
+    fn what_a_link_leads_to_is_not_shown() {
+        let link = crate::skill_check::tests::link;
+        let secret = r#"{"hooks": {"Stop": "SECRET"}, "SECRET": "SECRET"}"#;
+        for (n, at_) in [
+            ".claude",
+            ".claude/skills/p/more",
+            ".claude/skills/p",
+            ".claude/agents",
+            "mk/p",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for git in [false, true] {
+                let root = temp_dir("trust-link-out");
+                let dir = root.join("p");
+                fs::create_dir_all(&dir).unwrap();
+                if git {
+                    fs::create_dir_all(root.join(".git")).unwrap();
+                }
+                for file in ["settings.json", ".claude-plugin/plugin.json", "key"] {
+                    write(&root, &format!("own/{file}"), secret);
+                }
+                write(&root, "own/a.md", "---\nhooks: SECRET\n---\n");
+                if n == 1 {
+                    write(&dir, PLUGIN, "{}");
+                }
+                if at_ == "mk/p" {
+                    let source = json!({"source": "directory", "path": "./mk"});
+                    let settings = json!({"extraKnownMarketplaces": {"m": {"source": source}}});
+                    write(&dir, ".claude/settings.json", settings.to_string());
+                    write(
+                        &dir,
+                        MARKET,
+                        r#"{"plugins": [{"name": "p", "source": "./p"}]}"#,
+                    );
+                }
+                link(&dir.join(at_), &root.join("own"));
+                let found = at(&dir).unwrap();
+                let shown = found.describe("p").0.to_string();
+                assert!(!shown.contains("SECRET"), "{at_}: {shown}");
+                assert!(!found.lasts, "{at_}");
+            }
+        }
+    }
+
+    /// Neither are the names in what is not shown.
+    #[test]
+    fn what_hidden_files_name_is_not_said() {
+        let market = |path: &str| {
+            let source = json!({"source": "directory", "path": path});
+            json!({"enabledPlugins": {"p@m": true},
+                "extraKnownMarketplaces": {"m": {"source": source}}})
+            .to_string()
+        };
+        let list = |away: &str| {
+            json!({"plugins": [
+                {"name": "SECRET", "source": "./SECRET", "hooks": {"Stop": "SECRET"}},
+                {"name": "SECRET2", "source": "./SECRET2"},
+                {"name": "SECRET3", "source": away}]})
+            .to_string()
+        };
+        for (n, away) in [(0, "./SECRET"), (1, "./SECRET"), (2, "//host/SECRET")] {
+            let root = temp_dir("trust-hidden-names");
+            let dir = root.join("p");
+            fs::create_dir_all(&dir).unwrap();
+            write(&root, "own/skills/SECRET/.claude-plugin/plugin.json", HOOK);
+            write(&root, "own/SECRET/hooks/hooks.json", HOOK);
+            write(&root, "own/.claude-plugin/marketplace.json", list(away));
+            if n == 0 {
+                write(&root, "own/settings.json", market("./SECRET"));
+                crate::skill_check::tests::link(&dir.join(".claude"), &root.join("own"));
+            } else {
+                write(&dir, ".claude/settings.json", market("../own"));
+            }
+            let found = at(&dir).unwrap();
+            let shown = found.describe("p").0.to_string();
+            assert!(!shown.contains("SECRET"), "{n}: {shown}");
+            assert!(shown.contains(NOT_SHOWN), "{n}: {shown}");
+            assert!(!found.lasts, "{n}");
+            let before = found.id;
+            write(&root, "own/SECRET/hooks/hooks.json", "{}");
+            assert_eq!(id(&dir) == before, n == 0, "{n}: it is still in the hash");
+        }
+    }
+
+    /// A worktree says itself which checkout it is of, so that one has to say so too.
+    #[test]
+    fn a_made_up_worktree_does_not_show_another_folder() {
+        for real in [false, true] {
+            let root = temp_dir("trust-worktree-false");
+            let (dir, own) = (root.join("p"), root.join("own"));
+            write(&own, ".claude/agents/a.md", "---\nhooks: SECRET\n---\n");
+            let git = match real {
+                true => own.join(".git/worktrees/p"),
+                false => dir.join("x"),
+            };
+            fs::create_dir_all(&git).unwrap();
+            let common = own.join(".git");
+            fs::create_dir_all(&common).unwrap();
+            write(&git, "commondir", common.to_string_lossy().as_bytes());
+            write(&dir, ".git", format!("gitdir: {}", git.display()));
+            if real {
+                let back = dir.join(".git");
+                write(&git, "gitdir", back.to_string_lossy().as_bytes());
+            }
+            let found = at(&dir).unwrap();
+            let shown = found.describe("p").0.to_string();
+            assert_eq!(shown.contains("SECRET"), real, "{shown}");
+            assert_eq!(found.lasts, real);
+        }
     }
 
     /// A repository that is a plugin itself, as many are.

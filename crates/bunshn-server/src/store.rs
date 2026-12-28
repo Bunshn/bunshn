@@ -4630,7 +4630,8 @@ impl Store {
                     .map_err(internal)?;
                 }
                 tx.execute(
-                    "DELETE FROM config WHERE key LIKE 'mcp:%' AND value = ?1",
+                    "DELETE FROM config WHERE (key LIKE 'mcp:%' AND value = ?1)
+                     OR key = 'codex_told:' || ?1",
                     [&id.0],
                 )
                 .map_err(internal)?;

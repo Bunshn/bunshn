@@ -12,6 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::skill_check::plain as plain_text;
 
 /// Has OpenCode leave out all that is the project's. The first wins over the second, which is all
 /// that older versions know.
@@ -39,10 +40,11 @@ pub(super) struct Named {
 
 const OPENCODE_FILES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 const ANTIGRAVITY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
-/// Of those the parts that are only text, and the one where only `.md` files are: there are
-/// workflows in JSON and Python too.
+/// Of those the parts that are only text. Workflows are not: there are some in JSON and Python, and
+/// one in Markdown can say that its commands run without a question.
 const ANTIGRAVITY_TEXTS: [&str; 2] = ["skills", "rules"];
-const ANTIGRAVITY_WORKFLOWS: &str = "workflows";
+/// What an agent of it can take from other places.
+const ANTIGRAVITY_PARTS: [&str; 5] = ["skills", "plugins", "rules", "agents", "hooks"];
 /// Its lists that can name folders elsewhere with something that runs.
 const ANTIGRAVITY_LISTS: [&str; 3] = ["plugins.json", "agents.json", "workflows.json"];
 
@@ -113,6 +115,7 @@ impl Reading {
         let claudes = std::mem::take(&mut self.files);
 
         for (place, dir) in &dirs {
+            self.root = root_of(&places.cwd, dir);
             for name in OPENCODE_FILES {
                 self.opencode_config(&dir.join(name), place, name);
             }
@@ -137,6 +140,7 @@ impl Reading {
 
         // Last: what a worktree has too is not listed again.
         for (place, dir) in dirs.iter().chain(&in_main(&places.cwd)) {
+            self.root = root_of(&places.cwd, dir);
             let folder = dir.join(".codex");
             if theirs(&folder) {
                 let does = "Takes its settings and starts its tool servers. Its hooks need your \
@@ -151,6 +155,7 @@ impl Reading {
 
         let extra = places.folders.iter().map(|f| (EXTRA, PathBuf::from(f)));
         for (place, dir) in dirs.into_iter().chain(extra) {
+            self.root = root_of(&places.cwd, &dir);
             self.antigravity(&dir, place, "", &own);
             let folder = dir.join(".gemini");
             if theirs(&folder) {
@@ -174,17 +179,12 @@ impl Reading {
                 continue;
             }
             let does = "Runs its hooks, plugins and workflows and starts its tool servers";
-            self.whole(
-                &folder,
-                place,
-                &format!("{of}{name}"),
-                does,
-                &ANTIGRAVITY_TEXTS,
-            );
+            let of = format!("{of}{name}");
+            let mut files = self.whole(&folder, place, &of, does, &ANTIGRAVITY_TEXTS);
             for list in ANTIGRAVITY_LISTS {
                 let file = folder.join(list);
                 // `whole` has said so if it cannot be read.
-                let Ok(bytes) = read_file(&file, READ_MAX) else {
+                let Some(bytes) = self.own_file(&file) else {
                     continue;
                 };
                 let Some(v) = parse(&bytes) else {
@@ -202,21 +202,22 @@ impl Reading {
                 named(entries, &|k| k.eq_ignore_ascii_case("path"), &mut paths);
                 for to in paths {
                     // Which it counts from depends on whose list it is.
-                    let root = root_of(dir);
-                    let mut bases = vec![dir, &*folder, &*root];
+                    let mut bases = vec![dir, &*folder, repository(dir)];
                     bases.dedup();
                     for base in bases {
-                        self.follow(&file, base, &to, place, does);
+                        let found = self.follow(&file, base, &to, place, does);
+                        files.extend(found.into_iter().flat_map(|(_, files)| files));
                     }
                 }
             }
+            self.antigravity_agents(files, dir, place, does);
         }
     }
 
     /// `.gemini/config.json` of `dir` can name a folder with more of it for each user.
     fn antigravity_personal(&mut self, dir: &Path, place: &str, own: &[PathBuf]) {
         let file = dir.join(".gemini/config.json");
-        let Ok(bytes) = read_file(&file, READ_MAX) else {
+        let Some(bytes) = self.own_file(&file) else {
             return;
         };
         let Some(v) = parse(&bytes).filter(Value::is_object) else {
@@ -241,6 +242,65 @@ impl Reading {
         }
     }
 
+    /// Cover what the agents among `files` name, and those that these name. A plugin's own list of
+    /// what it has is in `files` too; it should not lead out of its folder.
+    fn antigravity_agents(&mut self, files: Vec<PathBuf>, dir: &Path, place: &str, does: &str) {
+        let mut open = files;
+        while let Some(file) = open.pop() {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let name = name.to_lowercase();
+            if !name.ends_with(".md") && name != "plugin.json" {
+                continue;
+            }
+            let Some(bytes) = self.own_file(&file) else {
+                continue;
+            };
+            if name == "plugin.json" {
+                let mut texts = Vec::new();
+                strings(&parse(&bytes).unwrap_or_default(), &mut texts);
+                let up = |t: &String| {
+                    t.starts_with(['/', '\\', '~']) || t.split(['/', '\\']).any(|p| p == "..")
+                };
+                if let Some(to) = texts.iter().find(|t| up(t)) {
+                    let why = format!("Bunshn cannot tell where {} is", word(to));
+                    self.not_clear(&file, &why);
+                }
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let (keys, clear) = head(&text);
+            let late = keys.is_empty() && text.trim_start().starts_with("---");
+            if !clear || late {
+                self.not_clear(&file, "Bunshn cannot tell what its settings name");
+            }
+            let part = |k: &str| ANTIGRAVITY_PARTS.iter().any(|p| k.eq_ignore_ascii_case(p));
+            for (_, value) in keys.iter().filter(|(k, _)| part(k)) {
+                let Some(all) = list(value) else {
+                    self.not_clear(&file, "Bunshn cannot tell what its settings name");
+                    continue;
+                };
+                for to in all {
+                    let base = file.parent().unwrap_or(dir);
+                    let (bases, to) = match to.strip_prefix("//") {
+                        // From the top of the repository.
+                        Some(to) => (vec![dir, repository(dir)], to),
+                        None => (vec![base], &*to),
+                    };
+                    for base in bases {
+                        let found = self.follow(&file, base, to, place, does);
+                        open.extend(found.into_iter().flat_map(|(_, files)| files));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The text of a settings file, to look for what it names. Not of one outside the project: what
+    /// it names would be said on the card. `whole` or `single` has said that it is not covered.
+    fn own_file(&self, file: &Path) -> Option<Vec<u8>> {
+        inside(self.root.as_ref(), file).then(|| read_file(file, READ_MAX).ok())?
+    }
+
     /// Cover the files that the settings in Codex's `folder` name, and those that these name.
     fn codex_files(&mut self, folder: &Path, place: &str) {
         // `whole` has said so if it cannot be read.
@@ -256,7 +316,9 @@ impl Reading {
                 continue;
             }
             seen.push(id);
-            let text = read_file(&file, READ_MAX).unwrap_or_default();
+            let Some(text) = self.own_file(&file) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&text);
             let Ok(v) = toml::from_str::<Value>(&text) else {
                 self.not_clear(&file, "Bunshn cannot tell which files it names");
@@ -269,12 +331,14 @@ impl Reading {
             for to in files {
                 let base = file.parent().unwrap_or(folder);
                 let does = "Codex takes this file for its settings";
-                open.extend(self.follow(&file, base, &to, place, does));
+                let found = self.follow(&file, base, &to, place, does);
+                open.extend(found.into_iter().flat_map(|(_, files)| files));
             }
         }
     }
 
-    /// Cover what `file` names with `to`, counted from `base`. Where it is, if it is in the project.
+    /// Cover what `file` names with `to`, counted from `base`. Where it is, if it is in the project,
+    /// and the files there that were not covered before.
     fn follow(
         &mut self,
         file: &Path,
@@ -282,11 +346,11 @@ impl Reading {
         to: &str,
         place: &str,
         does: &str,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, Vec<PathBuf>)> {
         let at = self.in_project(file, base, to, place)?;
         let id = real(&at);
         if self.named.seen.contains(&id) {
-            return Some(at);
+            return Some((at, Vec::new()));
         }
         let covered = self.covered.iter().map(|(_, b)| b.len()).sum::<usize>();
         if covered > NAMED_BYTES {
@@ -294,15 +358,16 @@ impl Reading {
             return None;
         }
         let of = format!("named {to}");
-        if at.is_dir() {
-            self.whole(&at, place, &of, does, &[]);
+        let files = if at.is_dir() {
+            self.whole(&at, place, &of, does, &[])
         } else {
-            self.single(&at, place, &of, vec![does.to_owned()]);
-        }
+            let there = self.single(&at, place, &of, vec![does.to_owned()]);
+            there.into_iter().map(|_| at.clone()).collect()
+        };
         if at.exists() {
             self.named.seen.push(id);
         }
-        Some(at)
+        Some((at, files))
     }
 
     /// Where `to` leads from `base`. What is outside the project is not shown, as it can be
@@ -325,8 +390,7 @@ impl Reading {
             // Once it is there it is asked about.
             return Some(at);
         }
-        let root = root_of(base);
-        if real(&at) == real(&plain) && holds(&root, &at) {
+        if real(&at) == real(&plain) && inside(self.root.as_ref(), &at) {
             return Some(at);
         }
         self.not_clear(file, &format!("{} is not clearly in the project", word(to)));
@@ -341,17 +405,6 @@ impl Reading {
         None
     }
 
-    /// `at` leads out of the project by a link. It can be anything of the user's, so the card does
-    /// not have it, and a yes is only for once.
-    fn not_shown(&mut self, at: &Path, place: &str, of: &str) {
-        self.not_clear(
-            at,
-            "It has a link to something outside the project, or too many files. It is not shown here",
-        );
-        let role = format!("{place}{of} linked");
-        self.covered.push((role, stamp(at).into_bytes()));
-    }
-
     /// Give `p` the files read since the last time. Whether there were any.
     fn took(&mut self, p: Provider, out: &mut Vec<(Provider, File)>) -> bool {
         let files = std::mem::take(&mut self.files);
@@ -360,39 +413,40 @@ impl Reading {
         any
     }
 
-    /// Cover all that is in `dir` but for its entries `texts`, and with these the `.md` files of
-    /// [`ANTIGRAVITY_WORKFLOWS`].
-    fn whole(&mut self, dir: &Path, place: &str, of: &str, does: &str, texts: &[&str]) {
+    /// Cover all that is in `dir` but for its entries `texts`. Its files.
+    fn whole(
+        &mut self,
+        dir: &Path,
+        place: &str,
+        of: &str,
+        does: &str,
+        texts: &[&str],
+    ) -> Vec<PathBuf> {
         if fs::symlink_metadata(dir).is_err_and(|e| gone(&e)) {
-            return;
-        }
-        if leads_out(dir) {
-            return self.not_shown(dir, place, of);
+            return Vec::new();
         }
         // Each entry for itself, so that many skills do not hide the rest.
         let list = fs::read_dir(dir).and_then(|l| l.collect::<io::Result<Vec<_>>>());
         let mut list = match list {
             Ok(list) => list.into_iter().map(|e| e.path()).collect::<Vec<_>>(),
-            Err(e) => return self.unread(dir, place, of, &e),
+            Err(e) => {
+                self.unread(dir, place, of, &e);
+                return Vec::new();
+            }
         };
         list.sort();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for path in list {
             if files.iter().map(|(_, b)| b.len()).sum::<usize>() > NAMED_BYTES {
                 let e = io::Error::other("there are too many, or they are too large");
-                return self.unread(dir, place, of, &e);
+                self.unread(dir, place, of, &e);
+                return Vec::new();
             }
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = escaped(path.file_name().unwrap_or_default());
             if texts.iter().any(|t| name.eq_ignore_ascii_case(t)) {
                 continue;
             }
             let read = match path.is_dir() {
-                true if !texts.is_empty() => {
-                    let workflows = name.eq_ignore_ascii_case(ANTIGRAVITY_WORKFLOWS);
-                    let text = |n: &str| workflows && n.to_lowercase().ends_with(".md");
-                    let all = rest_of(&path, &path);
-                    all.map(|all| all.into_iter().filter(|(n, _)| !text(n)).collect())
-                }
                 true => rest_of(&path, &path),
                 false => read_file(&path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
                     n if n > READ_MAX => Err(io::Error::other("it is too large")),
@@ -407,21 +461,22 @@ impl Reading {
                     };
                     (name, bytes)
                 })),
-                Err(e) => return self.unread(dir, place, of, &e),
+                Err(e) => {
+                    self.unread(dir, place, of, &e);
+                    return Vec::new();
+                }
             }
         }
+        let paths = files.iter().map(|(name, _)| dir.join(name)).collect();
         if !files.is_empty() {
             self.folder(dir, place, of, files, vec![does.to_owned()]);
         }
+        paths
     }
 
     /// Cover the one file `path`. Its bytes, if it is there.
     fn single(&mut self, path: &Path, place: &str, of: &str, does: Vec<String>) -> Option<Vec<u8>> {
         if fs::symlink_metadata(path).is_err_and(|e| gone(&e)) {
-            return None;
-        }
-        if leads_out(path) {
-            self.not_shown(path, place, of);
             return None;
         }
         let read = read_file(path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
@@ -431,8 +486,8 @@ impl Reading {
         match read {
             Ok(bytes) => {
                 let dir = path.parent().unwrap_or(path);
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let file = vec![(name.into_owned(), bytes.clone())];
+                let name = escaped(path.file_name().unwrap_or_default());
+                let file = vec![(name, bytes.clone())];
                 self.folder(dir, place, of, file, does);
                 Some(bytes)
             }
@@ -464,11 +519,11 @@ impl Reading {
     /// Something of `path` cannot be shown: a yes is only for once.
     fn not_clear(&mut self, path: &Path, why: &str) {
         self.unclear = true;
-        let name = shown(path);
+        let name = label(path);
         match self.files.iter_mut().find(|f| f.name == name) {
             Some(known) if known.does.iter().any(|d| d == why) => {}
             Some(known) => known.does.push(why.to_owned()),
-            None => self.files.push(File {
+            None => self.add(File {
                 name,
                 text: String::new(),
                 does: vec![why.to_owned()],
@@ -478,10 +533,8 @@ impl Reading {
 
     /// Cover the plugins in the project that the settings in `path` name.
     fn opencode_plugins(&mut self, path: &Path, place: &str) {
-        let bytes = match read_file(path, READ_MAX) {
-            Ok(bytes) => bytes,
-            // `single` or `whole` has said so.
-            Err(_) => return,
+        let Some(bytes) = self.own_file(path) else {
+            return;
         };
         let Some(v) = parse(&bytes) else {
             let why = "It has comments or is not JSON, so Bunshn cannot look for its plugins";
@@ -516,39 +569,12 @@ impl Reading {
             }
             let does = "OpenCode runs it when it starts";
             let found = self.follow(path, base, at, place, does);
-            if found.is_some_and(|at| !at.exists()) {
+            if found.is_some_and(|(at, _)| !at.exists()) {
                 let why = format!("Bunshn does not find its plugin {}", word(&name));
                 self.not_clear(path, &why);
             }
         }
     }
-}
-
-/// Whether something in `path`, or it itself, is a link out of the project.
-fn leads_out(path: &Path) -> bool {
-    let root = real(&root_of(path));
-    let out = |p: &Path| !real(p).starts_with(&root);
-    if out(path) {
-        return true;
-    }
-    let (mut open, mut seen) = (vec![(path.to_path_buf(), 0)], 0);
-    while let Some((at, depth)) = open.pop() {
-        for e in fs::read_dir(&at).into_iter().flatten().flatten() {
-            let path = e.path();
-            if e.file_type().is_ok_and(|t| t.is_symlink()) && out(&path) {
-                return true;
-            }
-            seen += 1;
-            // Then it is too much to be read, too.
-            if seen > STAMP_MAX || depth > STAMP_DEPTH {
-                return true;
-            }
-            if path.is_dir() {
-                open.push((path, depth + 1));
-            }
-        }
-    }
-    false
 }
 
 /// `path` without its `..`, by the words alone.
@@ -574,12 +600,35 @@ fn any_case<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
 }
 
 /// The top of the repository that `dir` is in, else `dir` itself.
-fn root_of(dir: &Path) -> PathBuf {
-    let root = dir.ancestors().find(|d| d.join(".git").exists());
-    let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    let settings = name.starts_with('.') || ANTIGRAVITY_DIRS.contains(&&*name);
-    let itself = if settings { dir.parent() } else { None };
-    root.or(itself).unwrap_or(dir).to_path_buf()
+fn repository(dir: &Path) -> &Path {
+    let mut dirs = dir.ancestors();
+    dirs.find(|d| d.join(".git").exists()).unwrap_or(dir)
+}
+
+/// The texts of a list in the settings of an agent, or the one text that is there. `None`: it is
+/// something else, or not to be told.
+fn list(value: &str) -> Option<Vec<String>> {
+    let text = |t: &str| {
+        let t = plain_text(t.trim())?;
+        (!t.contains(": ") && !t.ends_with(':')).then(|| t.to_owned())
+    };
+    let value = value.trim();
+    if let Some(inner) = value.strip_prefix('[') {
+        let inner = inner.split(" #").next()?.trim_end().strip_suffix(']')?;
+        let all = inner.split(',').map(str::trim).filter(|t| !t.is_empty());
+        return all.map(text).collect();
+    }
+    let lines = value.lines().map(str::trim);
+    let mut lines = lines
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .peekable();
+    match lines.peek() {
+        None => Some(Vec::new()),
+        Some(first) if first.starts_with("- ") => {
+            lines.map(|l| text(l.strip_prefix("- ")?)).collect()
+        }
+        Some(_) => text(value).map(|t| vec![t]),
+    }
 }
 
 /// The texts in `v` whose key is one of `which`, however deep.
@@ -616,11 +665,6 @@ fn name(p: Provider) -> &'static str {
         Provider::Grok => "Grok",
         Provider::Antigravity => "Antigravity",
     }
-}
-
-/// A file's name can have line breaks, which must not look like more lines of the card.
-fn one_line(name: &str) -> String {
-    name.replace(['\n', '\r'], " ")
 }
 
 /// The names of `all`, as in "A, B and C".
@@ -661,8 +705,7 @@ impl Found {
         }
         for p in &others {
             let files = self.others.iter().filter(|(of, _)| of == p);
-            let does = files
-                .flat_map(|(_, f)| f.does.iter().map(|d| format!("{}: {d}", one_line(&f.name))));
+            let does = files.flat_map(|(_, f)| f.does.iter().map(|d| format!("{}: {d}", f.name)));
             let does: Vec<_> = does.collect();
             card[format!("{} would", name(*p))] = json!(match does.is_empty() {
                 true => "Load the project's skills".to_owned(),
@@ -684,7 +727,7 @@ impl Found {
             }
         }
         if self.blocked {
-            know += &format!("{} ask for themselves.", names(&others));
+            know += &format!("You are asked separately about {}.", names(&others));
         } else {
             if claude {
                 know += "It is the same for the others, but for what is said here.\n";
@@ -733,15 +776,7 @@ impl Found {
         }
         card["Good to know"] = json!(know);
         for (_, f) in &self.others {
-            let name = format!("File {}", one_line(&f.name));
-            // A remark on a file has no text of its own.
-            if f.text.is_empty() && !card[&name].is_null() {
-                continue;
-            }
-            card[name] = json!(match texts {
-                true => &f.text,
-                false => "Too long to show",
-            });
+            put_text(&mut card, f, texts);
         }
         card
     }
@@ -950,12 +985,12 @@ mod tests {
         assert!(before != Some(one.id.clone()) && one.id != two.id, "{file}");
     }
 
+    /// Its own text can have it run what it says, as `// turbo-all` does.
     #[test]
-    fn a_workflow_that_is_not_only_text_is_covered() {
-        for file in ["workflow.json", "deep/run.py", "a.md.py"] {
+    fn every_workflow_is_covered() {
+        for file in ["workflow.json", "deep/run.py", "a.md", "deep/B.MD"] {
             let dir = temp_dir("others-workflow");
-            write(&dir, ".agents/workflows/a.md", "text");
-            write(&dir, ".agents/workflows/deep/B.MD", "text");
+            write(&dir, ".agents/rules/a.md", "text");
             assert!(at(&dir).is_none());
             covered(&dir, &format!(".agents/workflows/{file}"));
             assert_eq!(at(&dir).unwrap().loads, [Provider::Antigravity]);
@@ -1043,6 +1078,133 @@ mod tests {
         }
         write(&dir, ".codex/config.toml", "{}");
         assert!(!at(&dir).unwrap().lasts, "not understood");
+    }
+
+    #[test]
+    fn what_antigravitys_agents_name_is_covered() {
+        let agent = |list: &str| format!("---\nname: a\n{list}\n---\nWork.\n");
+        for (file, list, named) in [
+            (
+                ".agents/agents/a.md",
+                "plugins:\n  - ../../tools/h",
+                "tools/h/hooks.json",
+            ),
+            (
+                ".agents/agents/a/agent.md",
+                "hooks: [x, '../../../tools/h.json']",
+                "tools/h.json",
+            ),
+            (
+                ".agents/agents/a.md",
+                "Hooks: //tools/h",
+                "tools/h/hooks.json",
+            ),
+            (
+                ".agents/plugins/p/agents/a.md",
+                "agents:\n- h/b.md # mine",
+                ".agents/plugins/p/agents/h/b.md",
+            ),
+            (
+                "_agents/agents/a.md",
+                "plugins:\n  - \"//tools/h\"",
+                "tools/h/deep/run.sh",
+            ),
+        ] {
+            let dir = temp_dir("others-agents-name");
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            write(&dir, file, &agent(list));
+            covered(&dir, named);
+        }
+        // One that is named names another.
+        let dir = temp_dir("others-agents-name");
+        write(&dir, ".agents/agents/a.md", &agent("agents: [//more/b.md]"));
+        write(&dir, "more/b.md", &agent("plugins: [../tools]"));
+        covered(&dir, "tools/hooks.json");
+
+        for list in [
+            "plugins: [//../out]",
+            "hooks: [../../../out]",
+            "hooks: [~/x]",
+            "plugins:\n  - path: x",
+            "plugins: &a [x]",
+            "\"plug\\x69ns\": [x]",
+        ] {
+            let root = temp_dir("others-agents-out");
+            let dir = root.join("p");
+            write(&root, "out/hooks.json", "SECRET");
+            write(&dir, ".agents/agents/a.md", &agent(list));
+            let found = at(&dir).unwrap();
+            let shown = found.describe("p").0.to_string();
+            assert!(!found.lasts && !shown.contains("SECRET"), "{list}: {shown}");
+        }
+    }
+
+    /// The project is the folder that is open, not the repository around it, and not a file.
+    #[test]
+    fn a_repository_above_does_not_make_it_the_projects() {
+        for git in [true, false] {
+            for (at_, to) in [("opencode.json", "own/key"), (".agents/x", "own")] {
+                let root = temp_dir("others-above");
+                let dir = root.join("p");
+                fs::create_dir_all(&dir).unwrap();
+                if git {
+                    fs::create_dir_all(root.join(".git")).unwrap();
+                }
+                write(&root, "own/key", "SECRET");
+                if !file_link(&dir.join(at_), &root.join(to)) {
+                    continue;
+                }
+                let found = at(&dir).unwrap();
+                let shown = found.describe("p").0.to_string();
+                assert!(!found.lasts && !shown.contains("SECRET"), "{at_}: {shown}");
+            }
+        }
+    }
+
+    /// Whether it could be made: a link to a file needs a right on Windows.
+    fn file_link(at: &Path, to: &Path) -> bool {
+        if to.is_dir() {
+            crate::skill_check::tests::link(at, to);
+            return true;
+        }
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(to, at);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(to, at);
+        if made.is_err() {
+            eprintln!("no right to make a link to a file: not tried");
+        }
+        made.is_ok()
+    }
+
+    #[test]
+    fn no_file_hides_another_on_the_card() {
+        #[cfg(windows)]
+        let names = {
+            use std::os::windows::ffi::OsStringExt as _;
+            [0xd800, 0xd801].map(|c| std::ffi::OsString::from_wide(&[c, 46, 106, 115]))
+        };
+        #[cfg(unix)]
+        let names = ["a\nb.js", "a b.js"].map(std::ffi::OsString::from);
+        let dir = temp_dir("others-names");
+        let plugins = dir.join(".opencode/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        for (n, name) in names.iter().enumerate() {
+            fs::write(plugins.join(name), format!("MARK-{n}")).unwrap();
+        }
+        let found = at(&dir).unwrap();
+        let shown = found.describe("p").0.to_string();
+        let both = shown.contains("MARK-0") && shown.contains("MARK-1");
+        assert!(both || !found.lasts, "{shown}");
+        let names: Vec<_> = found.others.iter().map(|(_, f)| &f.name).collect();
+        let mut once = names.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), names.len(), "{names:?}");
+        assert!(
+            names.iter().all(|n| !n.contains(['\n', '\u{fffd}'])),
+            "{names:?}"
+        );
     }
 
     #[test]

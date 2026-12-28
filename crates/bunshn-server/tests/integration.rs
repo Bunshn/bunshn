@@ -22955,6 +22955,74 @@ async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
     server.shutdown().await;
 }
 
+/// The same while Codex resumes one, after a restart of Bunshn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_that_was_stopped_while_resuming_is_ended() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    drop(rig);
+    server.shutdown().await;
+
+    put(&dir, "hold-resume", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "resume thr_", 1).await;
+    let thread_id = me.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    assert!(!rig.codex_log().contains("ended thr_"));
+    std::fs::remove_file(dir.join("hold-resume")).unwrap();
+    codex_logs(&rig, "ended thr_", 1).await;
+    // The conversation goes on, with the yes that still holds.
+    rig.turn("[text]").await;
+    codex_logs(&rig, "resume thr_", 2).await;
+    assert_eq!(others_opened(&dir).last(), Some(&true));
+    server.shutdown().await;
+}
+
+/// Up to 32 KiB of the project's instructions, which a resumed conversation still has.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_is_told_the_projects_instructions_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, "AGENTS.md", "MARK-AGENTS");
+    let mut me = None;
+    for n in 0..3 {
+        let server = start_fake(&data).await;
+        let mut rig = match me.clone() {
+            Some(me) => Rig::new_existing(server.pairing(), &dir, me).await,
+            None => {
+                let mut rig = Rig::new(server.pairing(), &dir).await;
+                switch(&mut rig, Provider::Codex).await;
+                rig
+            }
+        };
+        me = Some(rig.thread.clone());
+        rig.turn("[text]").await;
+        put(&dir, "AGENTS.md", &format!("MARK-AGENTS {n}"));
+        rig.turn("[text]").await;
+        let told = || rig.codex_log().matches("inject ").count();
+        assert_eq!(told(), 1, "{n}: {}", rig.codex_log());
+        if n == 2 {
+            // What is compacted away is told again.
+            rig.turn("/compact").await;
+            rig.turn("[text]").await;
+            assert_eq!(rig.codex_log().matches("inject ").count(), 2);
+        }
+        drop(rig);
+        server.shutdown().await;
+    }
+}
+
 /// The list of tool servers opens the thread too. Two would be started, and one forgotten.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_thread_is_started_once() {
@@ -23009,6 +23077,7 @@ async fn claudes_broken_settings_do_not_stop_the_others() {
             let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
             assert_eq!(card.contains(r#""cannot_load":"#), n == 0, "{card}");
             assert_eq!(card.contains("Claude does not load"), n == 1, "{card}");
+            assert!(!card.contains("ask for themselves"), "{card}");
             assert!(!card.contains("always_allow"));
             rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
         }

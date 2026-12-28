@@ -146,8 +146,6 @@ struct Run {
     /// The yes to the project's settings (`project_trust::Look::open`) that a Codex thread has, and
     /// which one. Stays until that is unloaded, also when Bunshn has closed it.
     open: Option<(String, String)>,
-    /// The Codex thread that was given the project's instructions, and these. Until it compacts.
-    told: Option<(String, String)>,
     /// Held while Codex opens the thread, or two would be started and one forgotten.
     opening: Arc<tokio::sync::Mutex<()>>,
     turn: Option<TurnId>,
@@ -646,6 +644,11 @@ impl CodexAdapter {
         if self.run(&ctx.thread.id, |r| r.open.is_some()) {
             return;
         }
+        // Once for a Codex thread, which keeps it when it is resumed. They can be long.
+        let key = told_key(&ctx.thread.id);
+        if lock(&self.0.store).config(&key).as_deref() == Some(codex_thread) {
+            return;
+        }
         let names = ["AGENTS.override.md", "AGENTS.md"];
         let cwd = std::path::Path::new(&ctx.cwd);
         let Some(text) = project_trust::agents_md(cwd, &names) else {
@@ -656,16 +659,16 @@ impl CodexAdapter {
             "# AGENTS.md instructions for {}\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>",
             ctx.cwd
         );
-        let now = Some((codex_thread.to_owned(), text));
-        if self.run(&ctx.thread.id, |r| r.told == now) {
-            return;
-        }
-        let text = now.as_ref().map(|(_, text)| text);
         let item = json!({"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}]});
         let p = json!({"threadId": codex_thread, "items": [item]});
         match self.ask("thread/inject_items", p).await {
-            Ok(_) => self.run(&ctx.thread.id, |r| r.told = now),
+            Ok(_) => {
+                let told = lock(&self.0.store).set_config(&key, Some(codex_thread));
+                if let Err(e) = told {
+                    eprintln!("codex: noting that it has the instructions: {}", e.message);
+                }
+            }
             Err(e) => eprintln!("codex: the project's instructions: {e}"),
         }
     }
@@ -1621,6 +1624,7 @@ impl CodexAdapter {
         let mut delta = None;
         // A request was withdrawn and none is left, while the turn goes on.
         let mut goes_on = false;
+        let mut compacts = false;
         // The tokens that the goal's round used, and whether it used a tool.
         let mut used = (0, false);
         match method {
@@ -1632,7 +1636,7 @@ impl CodexAdapter {
                 if let Some(u) = &mut r.usage {
                     u.context_used = None;
                 }
-                r.told = None;
+                compacts = true;
                 events.push(compacted(thread_id));
             }
             "item/agentMessage/delta" => {
@@ -1781,6 +1785,9 @@ impl CodexAdapter {
             _ => {}
         }
         drop(runs);
+        if compacts && let Err(e) = lock(&self.0.store).set_config(&told_key(thread_id), None) {
+            eprintln!("codex: the instructions are gone: {}", e.message);
+        }
         if used != (0, false) {
             lock(&self.0.store).goal_progress(thread_id, used.0, used.1);
         }
@@ -2094,6 +2101,11 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         }
     })
     .collect()
+}
+
+/// Where the store has which Codex thread was given the project's instructions. Until it compacts.
+fn told_key(thread: &ThreadId) -> String {
+    format!("codex_told:{}", thread.0)
 }
 
 /// The Codex threads that the process has loaded.

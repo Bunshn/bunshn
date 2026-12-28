@@ -20,7 +20,7 @@
 //! does (`Fake::rounds`); `[own goal]` has the model set one itself, `[unseen goal]` begins a round
 //! after the turn, of a goal that was never told.
 //! With a file `hang-start` there, that thread is never opened, with `slow-start` a new one late,
-//! and with `hold-start` once that file is gone.
+//! and with `hold-start` once that file is gone. `hold-resume` is the same for one that is resumed.
 
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -474,6 +474,9 @@ fn main() {
                 }
                 let holds = fake.goals.contains_key(&thread);
                 log(cwd, &format!("resume {thread} {p}{}", if holds { " LOOSE" } else { "" }));
+                while PathBuf::from(cwd).join("hold-resume").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 fake.open(&id, thread, p);
             }
             "turn/start" => {
