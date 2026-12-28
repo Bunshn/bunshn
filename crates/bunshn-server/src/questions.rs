@@ -54,6 +54,12 @@ const NAMED_MAX: usize = 600;
 const ASK_HINT: &str = "[Bunshn: To ask the user something, call ask_user (of the bunshn tools, \
 not a question tool of your own) before you end your turn. Do not end with a list of \
 questions.]\n\n";
+/// With each report: the instructions alone are forgotten.
+const REPORT_HINT: &str = "[Bunshn: The user sees this report's outcome, document and answers. \
+Do not repeat them. Write one short sentence: what you do next, or what you found or advise that \
+it does not say. Say so if you disagree with it or find it wrong.]\n\n";
+const DOCUMENT_HINT: &str = "[Bunshn: If your result is a document, call show for it once, before \
+you end your turn.]\n\n";
 const SETTLED: &str = "[Bunshn: The user's answers settle the questions. They do not allow work \
 that was not asked for, unless a question plainly asked whether to start it.]\n\n";
 pub const IN_CHAT: &str = "Answered in the chat";
@@ -575,8 +581,13 @@ impl Store {
             return if answer { SETTLED } else { "" }.to_owned();
         }
         let mut out = String::new();
-        let report = ChildReport::parse(text).and_then(|r| r.answers);
-        let told = report.and_then(bunshn_protocol::answers_in);
+        let report = ChildReport::parse(text);
+        if report.is_some() {
+            out += REPORT_HINT;
+        }
+        let told = report
+            .and_then(|r| r.answers)
+            .and_then(bunshn_protocol::answers_in);
         if answer || told.is_some_and(|all| all.iter().any(|(_, a)| a.is_some())) {
             out += SETTLED;
         }
@@ -585,6 +596,7 @@ impl Store {
         }
         if is_worker(thread) {
             out += ASK_HINT;
+            out += DOCUMENT_HINT;
         }
         out
     }

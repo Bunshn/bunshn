@@ -74,6 +74,10 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 - **Passing on:** `send_message` with `answer: true` closes them as "Answered in the chat". Only an agent above the thread, and only in a turn that the user's own message began after the questions came (`turns.by_user`); a report, another agent, an automation, "Go on" and a goal begin none such. It never answers a request for permission, nor a question of a running turn. With each message of the user's the agent is told which sub-threads wait and what they ask.
 - **An answer is no go-ahead:** the sub-thread and the main agent are told so with it. What Bunshn says there, and that sub-threads ask with `ask_user`, goes in front of the prompt and is not stored in the chat.
 
+### After a report
+
+The apps show the outcome, the document and the answers of a sub-thread's report. So an agent is told, in the instructions and in front of each report, to add one short sentence and to repeat nothing, but to say so when it disagrees. Sub-threads are told to call `show` for a result that is a document.
+
 ### Look-ups
 
 `lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`; they are taken out of a tool's output and of its one-line summary before the 4 KB and 160 characters of them are stored (`Store::shorten`).

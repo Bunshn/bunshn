@@ -22572,6 +22572,11 @@ async fn asks_and_goes_on(provider: Provider) {
     assert_eq!(said.last().unwrap(), answer);
     // What Bunshn says beside it is for the agents alone.
     if provider == Provider::ClaudeCode {
+        turn_of(&mut rig, &parent).await;
+        assert!(rig.fake_log().contains("Do not repeat them."));
+        assert!(rig.fake_log().contains("call show for it once"));
+        let shown = prompts_of(&mut rig, &parent).await.join(" ");
+        assert!(!shown.contains("Do not repeat them."));
         let log = rig.fake_log();
         assert!(log.contains("They do not allow work"), "{log}");
         assert!(log.contains("call ask_user (of the bunshn tools"));
