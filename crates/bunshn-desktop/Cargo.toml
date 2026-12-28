@@ -39,6 +39,17 @@ url = "2"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # Reads an SVG's links before it is drawn (diagram.rs); already in the lock file through gpui.
 roxmltree = "0.21"
+# Math in Markdown (math.rs): pure Rust, KaTeX's syntax. All MIT; the embedded KaTeX fonts are OFL
+# (scripts/release-notices.ps1). No mhchem.
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+# To tell whether KaTeX's fonts have a glyph (math.rs); all three are in the lock file through
+# ratex-svg and gpui.
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 # Window zoom (`zoom.rs`): the patched GPUI Windows backend (vendor/README.md).

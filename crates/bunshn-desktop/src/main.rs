@@ -50,6 +50,7 @@ mod linked_image;
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
+mod math;
 mod memory;
 mod menus;
 mod modelpick;

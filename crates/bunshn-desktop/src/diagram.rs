@@ -410,13 +410,16 @@ fn closed(mut svg: String) -> Result<String, String> {
 
 /// The diagram as SVG.
 fn svg(kind: Kind, src: &str, colours: &Colours) -> Result<String, String> {
+    caught(|| to_svg(kind, src, colours).and_then(closed))
+        .unwrap_or_else(|| Err("the renderer crashed on this diagram".into()))
+}
+
+/// Runs a renderer that may panic on bad input. `None`: it did.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
     CATCHING.with(|c| c.set(true));
-    let r = std::panic::catch_unwind(|| to_svg(kind, src, colours).and_then(closed));
+    let r = std::panic::catch_unwind(f);
     CATCHING.with(|c| c.set(false));
-    match r {
-        Ok(r) => r,
-        Err(_) => Err("the renderer crashed on this diagram".into()),
-    }
+    r.ok()
 }
 
 /// Renders and rasterises a diagram, at 2x so it stays sharp on high-DPI screens unless that
