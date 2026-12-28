@@ -7,7 +7,7 @@
 //! prompting each other cannot loop for ever.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -32,9 +32,52 @@ pub const WARN_AUTO_TURNS: u32 = 20;
 /// Claude is briefly idle between the end of a command and its reply to it.
 const HELD_POLL: Duration = Duration::from_millis(500);
 const HELD_QUIET: u32 = 4;
-/// How long an agent nobody uses stays.
-const UNUSED: Duration = Duration::from_secs(30 * 60);
+/// How long a shared tool server nobody uses stays.
+const UNUSED_TOOLS: Duration = Duration::from_secs(30 * 60);
 const REPORT_MAX: usize = 8000;
+
+/// How long, and how many, agents nobody uses stay.
+#[derive(Clone, Copy, Debug)]
+pub struct IdleLimits {
+    /// Of a settled thread. Zero: it goes at the next tick.
+    pub settled: Duration,
+    /// Of a thread with a parent.
+    pub sub_thread: Duration,
+    /// Of any other thread.
+    pub other: Duration,
+    /// Idle agents kept at most; the least recently used go first.
+    pub warm: usize,
+}
+
+impl Default for IdleLimits {
+    fn default() -> Self {
+        Self {
+            settled: Duration::ZERO,
+            sub_thread: Duration::from_secs(5 * 60),
+            other: Duration::from_secs(15 * 60),
+            warm: 4,
+        }
+    }
+}
+
+impl IdleLimits {
+    /// The time (Unix ms) since which the agent of `thread` must be unused to be stopped.
+    fn before(&self, thread: Option<&Thread>, now: i64) -> i64 {
+        let stays = match thread {
+            Some(t) if t.settled_at.is_some() => self.settled,
+            Some(t) if t.parent_id.is_some() => self.sub_thread,
+            _ => self.other,
+        };
+        now - stays.as_millis() as i64
+    }
+
+    /// The threads in `idle` (with when each was last used) whose agents are more than are kept.
+    fn over_cap(&self, mut idle: Vec<(ThreadId, i64)>) -> HashSet<ThreadId> {
+        idle.sort_by_key(|(_, used)| *used);
+        let over = idle.len().saturating_sub(self.warm);
+        idle.into_iter().take(over).map(|(id, _)| id).collect()
+    }
+}
 
 /// Runner state kept on `Core`. Queued prompts and automatic-turn counts live in the store,
 /// so they survive a restart.
@@ -763,9 +806,38 @@ impl Core {
             .filter(|a| a.enabled && a.next_run.is_some_and(|n| n <= now))
             .collect();
         self.code.drop_unused(crate::code::IDLE);
-        self.end_unused(now - UNUSED.as_millis() as i64).await;
+        self.end_idle_agents(now).await;
+        self.shared
+            .end_unused(now - UNUSED_TOOLS.as_millis() as i64);
         for a in due {
             self.run_automation(a, None).await;
+        }
+    }
+}
+
+impl Core {
+    /// The limits in force: the one place they are read from.
+    fn idle_limits(&self) -> IdleLimits {
+        IdleLimits::default()
+    }
+
+    /// Stop the agents that have been idle too long for their thread, then those over the cap.
+    async fn end_idle_agents(&self, now: i64) {
+        let limits = self.idle_limits();
+        let threads = lock(&self.store).threads().unwrap_or_default();
+        let threads: HashMap<&ThreadId, &Thread> = threads.iter().map(|t| (&t.id, t)).collect();
+        let before =
+            |id: Option<&ThreadId>| limits.before(id.and_then(|id| threads.get(id).copied()), now);
+        self.end_unused(&before).await;
+        let over = limits.over_cap(self.idle_agents().await);
+        if !over.is_empty() {
+            // The adapters look again: one may have been taken into use meanwhile.
+            let now = crate::store::now_ms();
+            let before = |id: Option<&ThreadId>| match id {
+                Some(id) if over.contains(id) => now,
+                _ => i64::MIN,
+            };
+            self.end_unused(&before).await;
         }
     }
 }
@@ -977,6 +1049,34 @@ mod tests {
         assert!(!hits("side", "parent", true));
         assert!(!hits("side-fork", "parent", true) && !hits("side-of-child", "parent", true));
         assert!(hits("side-fork", "side-fork", false));
+    }
+
+    #[test]
+    fn a_thread_keeps_its_idle_agent_as_long_as_its_place_says() {
+        let limits = IdleLimits::default();
+        let threads = crate::limits::tests::family();
+        let mut t = threads.iter().find(|t| t.id.0 == "child").unwrap().clone();
+        let now = 10_000_000;
+        let stays = |t: Option<&Thread>| now - limits.before(t, now);
+        assert_eq!(stays(Some(&t)), 5 * 60_000);
+        t.settled_at = Some(1);
+        assert_eq!(stays(Some(&t)), 0);
+        (t.settled_at, t.parent_id) = (None, None);
+        assert_eq!(stays(Some(&t)), 15 * 60_000);
+        assert_eq!(stays(None), 15 * 60_000);
+    }
+
+    #[test]
+    fn over_the_cap_the_least_recently_used_go() {
+        let limits = IdleLimits::default();
+        let idle = |used: &[i64]| {
+            let id = |u: &i64| (ThreadId(u.to_string()), *u);
+            used.iter().map(id).collect::<Vec<_>>()
+        };
+        assert!(limits.over_cap(idle(&[4, 3, 2, 1])).is_empty());
+        let over = limits.over_cap(idle(&[5, 1, 6, 3, 2, 4]));
+        let ids = ["1", "2"].map(|id| ThreadId(id.into()));
+        assert_eq!(over, HashSet::from(ids));
     }
 
     #[test]
