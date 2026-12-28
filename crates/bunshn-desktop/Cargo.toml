@@ -45,6 +45,11 @@ ratex-parser = { version = "0.1.16", default-features = false }
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
 ratex-types = "0.1.16"
+# To tell whether KaTeX's fonts have a glyph (math.rs); all three are in the lock file through
+# ratex-svg and gpui.
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 # Window zoom (`zoom.rs`): the patched GPUI Windows backend (vendor/README.md).

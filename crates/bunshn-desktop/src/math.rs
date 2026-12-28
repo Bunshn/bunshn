@@ -17,6 +17,7 @@ use gpui_kit::component::text::{
     markdown_ast,
 };
 use gpui_kit::*;
+use ratex_font::FontId;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_svg::{SvgOptions, render_to_svg};
 use ratex_types::color::Color;
@@ -87,12 +88,20 @@ fn reads_as_math(before: &str, raw: &str, after: &str) -> bool {
         return false;
     };
     let touches = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
-    let inner = inner.trim_matches(' ');
     if !touches(inner.chars().next()) || !touches(inner.chars().next_back()) {
         return false;
     }
-    let _ = before;
-    !after.starts_with(|c: char| c.is_ascii_digit())
+    // "5$-10$", "A$AP and Ke$ha".
+    if before.ends_with(|c: char| c.is_alphanumeric()) {
+        return false;
+    }
+    // "$5 and $10", "$HOME/$USER", "$foo=$bar", "${a}$(b)".
+    if after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '{' | '(')) {
+        return false;
+    }
+    // "$1,000 vs 900$": a number, then plain words.
+    let word = |w: &str| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic());
+    !(inner.starts_with(|c: char| c.is_ascii_digit()) && inner.split_whitespace().any(word))
 }
 
 /// Whether a `$$` block has its closing line. While a reply arrives it has none, and every
@@ -111,7 +120,7 @@ fn claim<'a>(node: &'a markdown_ast::Node, source: &str, block: bool) -> Option<
     let place = node.position()?;
     let raw = source.get(place.start.offset..place.end.offset)?;
     let tex = match node {
-        markdown_ast::Node::Math(m) if block => (closed(raw) || true).then_some(m.value.trim())?,
+        markdown_ast::Node::Math(m) if block => closed(raw).then_some(m.value.trim())?,
         markdown_ast::Node::InlineMath(m) if !block => {
             let before = source.get(..place.start.offset)?;
             let after = source.get(place.end.offset..)?;
@@ -155,14 +164,11 @@ pub(crate) fn formula(tex: &str, display: bool, colour: [u8; 3]) -> Result<Formu
         let (pw, ph) = (units.0 * sharp, units.1 * sharp);
         pw <= MAX_SIDE && ph <= MAX_SIDE && pw.ceil() * ph.ceil() * 4. <= MAX_BITMAP as f32
     };
-    let _ = fits;
-    let sharp = SHARP;
-    // RaTeX gives these to a font of the system, which it loads whole and keeps.
-    let foreign = |item: &DisplayItem| {
-        matches!(item, DisplayItem::GlyphPath { font, .. }
-            if font.starts_with("CJK-") || font.starts_with("Emoji-"))
-    };
-    if false && list.items.iter().any(foreign) {
+    let sharp = [SHARP, SHARP / 2.]
+        .into_iter()
+        .find(|s| fits(*s))
+        .ok_or(Refused::TooLarge)?;
+    if !own_glyphs(&list.items) {
         return Err(Refused::Glyph);
     }
     let svg = render_to_svg(
@@ -176,7 +182,7 @@ pub(crate) fn formula(tex: &str, display: bool, colour: [u8; 3]) -> Result<Formu
     );
     // A glyph RaTeX found no outline for is left as text, or as a picture from an emoji font:
     // the SVG renderer would look through the system's fonts for it.
-    if false && (svg.contains("<text") || svg.contains("<image")) {
+    if svg.contains("<text") || svg.contains("<image") {
         return Err(Refused::Glyph);
     }
     Ok(Formula {
@@ -186,7 +192,32 @@ pub(crate) fn formula(tex: &str, display: bool, colour: [u8; 3]) -> Result<Formu
         baseline: ((list.height * EM + PAD) / EM) as f32,
         px: (units.0 * sharp, units.1 * sharp),
         // The SVG gives its size in pt, 4/3 px each, and GPUI rasterises at twice its scale.
-        scale: 1.,
+        scale: sharp * 0.75 / SMOOTH_SVG_SCALE_FACTOR,
+    })
+}
+
+/// Whether KaTeX's fonts have every glyph of the formula. For one they lack RaTeX loads a font
+/// of the system, whole, and keeps it.
+fn own_glyphs(items: &[DisplayItem]) -> bool {
+    let mut fonts = HashMap::new();
+    items.iter().all(|item| {
+        let DisplayItem::GlyphPath {
+            font, char_code, ..
+        } = item
+        else {
+            return true;
+        };
+        let Some(id) = FontId::parse(font) else {
+            return false;
+        };
+        let bytes = fonts
+            .entry(id)
+            .or_insert_with(|| ratex_katex_fonts::ttf_bytes(&format!("KaTeX_{font}.ttf")));
+        let ch = ratex_font::katex_ttf_glyph_char(id, *char_code);
+        bytes
+            .as_deref()
+            .and_then(|b| ttf_parser::Face::parse(b, 0).ok())
+            .is_some_and(|face| face.glyph_index(ch).is_some())
     })
 }
 
@@ -199,19 +230,14 @@ struct Picture {
 }
 
 /// Lays out and rasterises a formula. For a background thread; `None`: it stays text.
-fn draw(
-    tex: &str,
-    display: bool,
-    colour: [u8; 3],
-    svgs: &SvgRenderer,
-) -> Option<(Picture, usize)> {
+fn draw(tex: &str, display: bool, colour: [u8; 3], svgs: &SvgRenderer) -> Option<(Picture, usize)> {
     crate::diagram::caught(std::panic::AssertUnwindSafe(|| {
         let f = formula(tex, display, colour).ok()?;
         let image = svgs.render_single_frame(f.svg.as_bytes(), f.scale).ok()?;
         let size = image.size(0);
         let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4;
         // What was promised before it was drawn.
-        (bytes <= MAX_BITMAP || true).then_some((
+        (bytes <= MAX_BITMAP).then_some((
             Picture {
                 image,
                 w: f.w,
@@ -286,15 +312,7 @@ impl<T: Clone> Cache<T> {
             return out;
         }
         let need = drawn.as_ref().map_or(0, |d| d.1);
-        if self.map.len() >= 300 {
-            for (_, e) in self.map.extract_if(|k, _| *k != key) {
-                self.bytes -= e.bytes;
-                if let Slot::Ready(p) = e.slot {
-                    out.push(p);
-                }
-            }
-        }
-        if false {
+        if self.bytes + need > MAX_KEPT || self.map.len() > MAX_ENTRIES {
             let mut old: Vec<(Instant, Key)> = self
                 .map
                 .iter()
@@ -315,7 +333,7 @@ impl<T: Clone> Cache<T> {
             }
         }
         let (slot, bytes) = match drawn {
-            Some((p, bytes)) if self.bytes + bytes <= MAX_KEPT || true => (Slot::Ready(p), bytes),
+            Some((p, bytes)) if self.bytes + bytes <= MAX_KEPT => (Slot::Ready(p), bytes),
             Some((p, _)) => {
                 out.push(p);
                 (Slot::No, 0)
@@ -532,7 +550,10 @@ mod tests {
     #[test]
     fn math_in_a_line_is_read() {
         assert_eq!(inline("so $x^2$ and $E = mc^2$."), ["x^2", "E = mc^2"]);
-        assert_eq!(inline("($a+b$), $\\alpha$, $n$-th"), ["a+b", r"\alpha", "n"]);
+        assert_eq!(
+            inline("($a+b$), $\\alpha$, $n$-th"),
+            ["a+b", r"\alpha", "n"]
+        );
         assert_eq!(inline("$2 + 2 = 4$"), ["2 + 2 = 4"]);
         assert_eq!(inline("**bold $x_1$**"), ["x_1"]);
     }
@@ -573,7 +594,10 @@ mod tests {
         assert!(!valid(r"\frac{a}{"));
         assert!(!valid(r"\notacommand{x}"));
         assert!(!valid(&"x".repeat(MAX_SOURCE + 1)));
-        assert_eq!(inline(r"$\frac{a}{$ and $\notacommand{x}$"), [] as [&str; 0]);
+        assert_eq!(
+            inline(r"$\frac{a}{$ and $\notacommand{x}$"),
+            [] as [&str; 0]
+        );
         assert_eq!(
             formula(r"\frac{a}{", false, [0, 0, 0]).err(),
             Some(Refused::Unread)
@@ -656,6 +680,28 @@ mod tests {
         assert!(formula(r"\mu + \text{price}", false, [0, 0, 0]).is_ok());
     }
 
+    #[test]
+    fn ordinary_formulas_need_no_other_font() {
+        for tex in [
+            r"\frac{-b \pm \sqrt{b^2-4ac}}{2a}",
+            r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}",
+            r"\sum_{i=1}^{n} i^2 \prod_{k} a_k \lim_{x \to 0} \frac{\sin x}{x}",
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix} \begin{cases} 1 & x > 0 \\ 0 & \text{otherwise} \end{cases}",
+            r"\mathbb{R} \mathcal{L} \mathfrak{g} \mathbf{x} \mathrm{d} \mathsf{A} \mathtt{b} \mathscr{F} \boldsymbol{\beta}",
+            r"\vec{v} \hat{x} \bar{y} \tilde{z} \dot{q} \overline{AB} \underbrace{a+b}_{n} \overbrace{c}^{m}",
+            r"\left( \frac{a}{b} \right) \left\{ \left[ \Bigg| \frac{\frac{a}{b}}{\frac{c}{d}} \Bigg| \right] \right\}",
+            r"\sqrt[3]{x} \binom{n}{k} x' f'' \leq \geq \neq \approx \equiv \sim \propto \ll \gg",
+            r"\alpha \beta \gamma \Gamma \Delta \Omega \varepsilon \vartheta \hbar \ell \partial \nabla \infty",
+            r"\forall \exists \in \notin \subset \subseteq \cup \cap \emptyset \land \lor \neg",
+            r"\to \rightarrow \Rightarrow \iff \mapsto \leftarrow \uparrow \times \cdot \div \oplus \otimes",
+            r"\text{if } x > 0,\ \text{it's a-b (c)!} \quad 50\% \ \$5 \ \& \ \ldots \cdots \dagger \angle \triangle",
+            r"\oint \iint \bigcup \bigcap \bigoplus \coprod \langle x \rangle \lfloor y \rfloor \lceil z \rceil \| w \|",
+        ] {
+            let f = formula(tex, true, [0, 0, 0]);
+            assert!(f.is_ok(), "{tex}: {:?}", f.err());
+        }
+    }
+
     #[gpui_kit::test]
     fn the_bitmap_is_as_big_as_promised(cx: &mut TestAppContext) {
         let svgs = cx.update(|cx| cx.svg_renderer());
@@ -728,7 +774,10 @@ mod tests {
         assert_eq!(freed.len(), 10, "{freed:?}");
         assert!(freed.iter().all(|n| *n < 300));
         assert!(cache.bytes <= MAX_KEPT);
-        assert!(matches!(cache.get(&key(309), later), Some(Slot::Ready(309))));
+        assert!(matches!(
+            cache.get(&key(309), later),
+            Some(Slot::Ready(309))
+        ));
         // One that was dropped while it was drawn is not kept.
         let mut cache: Cache<usize> = Cache::default();
         assert_eq!(cache.finish(key(1), Some((1, each)), start), [1]);
