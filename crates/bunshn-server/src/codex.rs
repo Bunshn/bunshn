@@ -143,8 +143,9 @@ struct Run {
     /// Generation of the process running the current turn.
     generation: u64,
     codex_thread: Option<String>,
-    /// `project_trust::Look::open` that Codex opened it with.
-    open: Option<String>,
+    /// The yes to the project's settings (`project_trust::Look::open`) that a Codex thread has, and
+    /// which one. Stays until that is unloaded, also when Bunshn has closed it.
+    open: Option<(String, String)>,
     turn: Option<TurnId>,
     codex_turn: Option<String>,
     interrupting: bool,
@@ -278,7 +279,7 @@ impl CodexAdapter {
                 continue;
             }
             if self.run(&id, |r| r.turn.is_none() && !r.starting) {
-                self.end_session(&id).await;
+                self.end_opened(&id).await;
                 continue;
             }
             let _ = self.interrupt(&id).await;
@@ -286,11 +287,55 @@ impl CodexAdapter {
             tokio::spawn(async move {
                 // By then the turn is over, or given up.
                 tokio::time::sleep(grace + Duration::from_secs(1)).await;
-                if this.run(&id, |r| r.open.is_some() && r.turn.is_none() && !r.starting) {
-                    this.end_session(&id).await;
+                if this.run(&id, |r| r.turn.is_none() && !r.starting) {
+                    this.end_opened(&id).await;
                 }
             });
         }
+    }
+
+    /// End the thread's Codex thread that has the project's settings.
+    async fn end_opened(&self, thread_id: &ThreadId) {
+        // Locked: a turn that starts meanwhile must not find the thread still open.
+        let slot = self.0.proc.lock().await;
+        let Some((_, codex)) = self.run(thread_id, |r| r.open.clone()) else {
+            return;
+        };
+        self.forget(None, thread_id);
+        if let Some(p) = slot.as_ref().filter(|p| !p.rpc.is_closed())
+            && let Err(e) = self.unload(p, thread_id, &codex).await
+        {
+            // All threads are in this process, but the user took their yes back.
+            eprintln!("codex: {e}; ending the process");
+            p.rpc.kill();
+        }
+        self.run(thread_id, |r| r.open = None);
+    }
+
+    /// Have Codex end its thread `id` and the agents below it, with their tool servers. One that
+    /// only nobody listens to stays for long; one that is archived ends at once.
+    async fn unload(&self, proc: &Proc, thread_id: &ThreadId, id: &str) -> anyhow::Result<()> {
+        self.end_wider(&proc.rpc, thread_id, None).await?;
+        let ending = async {
+            let p = json!({"threadId": id});
+            let archived = proc.rpc.request("thread/archive", p.clone()).await;
+            if loaded(&proc.rpc).await?.contains(id) {
+                return Err(format!("it goes on: {archived:?}"));
+            }
+            lock(&proc.loaded).remove(id);
+            // Else it was gone already.
+            if archived.is_ok() {
+                let back = proc.rpc.request("thread/unarchive", p).await;
+                back.map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        let ended = tokio::time::timeout(ASK_TIMEOUT, ending).await;
+        ended
+            .unwrap_or_else(|_| Err("no answer".to_owned()))
+            .map_err(|e| {
+                anyhow::anyhow!("a thread with the project's settings could not be ended: {e}")
+            })
     }
 
     /// The running app-server, started (and initialised) if there is none. The start goes on when
@@ -409,21 +454,50 @@ impl CodexAdapter {
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
-        let open = project_trust::look(&self.0.store, ctx).await.open;
-        // Open already: nothing to work out, or to ask Codex for.
-        if let Some(id) = &ctx.session_id
-            && ctx.session_dir == ctx.cwd
-            && lock(&proc.loaded).contains(id)
-        {
-            if self.run(&ctx.thread.id, |r| r.open == open) {
-                return Ok(id.clone());
+        let mut ctx = ctx.clone();
+        // A thread with limits has only Bunshn's tool servers. Codex does not say which ones the
+        // project would bring, so that they could be switched off.
+        let limited = ctx.thread.tools.is_some();
+        let look = async |ctx: &ThreadCtx| match limited {
+            true => None,
+            false => project_trust::look(&self.0.store, ctx).await.open,
+        };
+        let mut open = look(&ctx).await;
+        loop {
+            let id = self.open_with(proc, &ctx, open.clone()).await?;
+            // The yes can be taken back while Codex starts it. After this `end_open` finds it.
+            let now = look(&ctx).await;
+            if now == open {
+                return Ok(id);
             }
-            // Codex reads the settings only as it opens a thread that it does not have.
-            lock(&proc.loaded).remove(id);
-            let _ = proc
-                .rpc
-                .request("thread/unsubscribe", json!({"threadId": id}))
-                .await;
+            open = now;
+            ctx.session_dir = ctx.cwd.clone();
+            ctx.session_id = Some(id);
+        }
+    }
+
+    async fn open_with(
+        &self,
+        proc: &Proc,
+        ctx: &ThreadCtx,
+        open: Option<String>,
+    ) -> anyhow::Result<String> {
+        let had = self.run(&ctx.thread.id, |r| r.open.clone());
+        let same = had.as_ref().map(|(yes, _)| yes) == open.as_ref();
+        let here = ctx.session_id.as_ref();
+        let here = here.filter(|id| lock(&proc.loaded).contains(*id));
+        if let Some(id) = here
+            && ctx.session_dir == ctx.cwd
+            && same
+        {
+            // Open already: nothing to work out, or to ask Codex for.
+            return Ok(id.clone());
+        }
+        // Codex reads the settings only as it opens a thread that it does not have.
+        let old = had.as_ref().map(|(_, id)| id).or(here);
+        if let Some(id) = old.filter(|_| !same) {
+            self.unload(proc, &ctx.thread.id, id).await?;
+            self.run(&ctx.thread.id, |r| r.open = None);
         }
         let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
@@ -437,7 +511,10 @@ impl CodexAdapter {
             p["config"] = spec.codex_config();
             if !spec.shared.is_empty() {
                 // Codex refuses to start a thread that switches off a server it does not know.
-                let read = json!({"cwd": ctx.cwd});
+                let read = match open.is_some() {
+                    true => json!({"cwd": ctx.cwd}),
+                    false => json!({}),
+                };
                 let known = proc
                     .rpc
                     .request("config/read", read)
@@ -465,10 +542,8 @@ impl CodexAdapter {
             p["developerInstructions"] = json!(own + &text);
         }
         if let Some(tools) = ctx.thread.tools.as_deref() {
-            let read = proc
-                .rpc
-                .request("config/read", json!({"cwd": ctx.cwd}))
-                .await;
+            // Without the project's, which it does not know.
+            let read = proc.rpc.request("config/read", json!({})).await;
             let read = read.map_err(|e| anyhow::anyhow!("config/read: {e}"))?;
             // Of the MCP servers only Bunshn's, which knows the limits.
             for own in read["config"]["mcp_servers"]
@@ -492,6 +567,10 @@ impl CodexAdapter {
             let mut r = p.clone();
             r["threadId"] = json!(id);
             r["excludeTurns"] = json!(true);
+            // Before the answer, for which nobody may wait any more.
+            if let Some(yes) = &open {
+                self.run(&ctx.thread.id, |r| r.open = Some((yes.clone(), id.clone())));
+            }
             match proc.rpc.request("thread/resume", r).await {
                 Ok(_) => {
                     self.opened(proc, ctx, id, open);
@@ -519,7 +598,9 @@ impl CodexAdapter {
     }
 
     fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str, open: Option<String>) {
-        self.run(&ctx.thread.id, |r| r.open = open);
+        self.run(&ctx.thread.id, |r| {
+            r.open = open.map(|yes| (yes, id.to_owned()))
+        });
         lock(&proc.loaded).insert(id.to_owned());
         lock(&self.0.own).insert(id.to_owned());
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, id, &ctx.cwd) {
@@ -535,7 +616,7 @@ impl CodexAdapter {
             if lock(&self.0.store).goal_armed(&thread_id) {
                 self.disarm(&proc, &ctx).await?;
             }
-            self.end_wider(&proc.rpc, &thread_id, mode_of(&ctx.thread))
+            self.end_wider(&proc.rpc, &thread_id, Some(mode_of(&ctx.thread)))
                 .await?;
             let id = self.open_thread(&proc, &ctx).await?;
             anyhow::Ok((proc, id))
@@ -1109,18 +1190,18 @@ impl CodexAdapter {
         ctx.map_or(PermissionMode::Plan, |c| mode_of(&c.thread))
     }
 
-    /// End the thread's agents that may do more than `mode` lets it.
+    /// End the thread's agents that may do more than `mode` lets it; without one, all of them.
     async fn end_wider(
         &self,
         rpc: &Arc<AcpProcess>,
         thread_id: &ThreadId,
-        mode: PermissionMode,
+        mode: Option<PermissionMode>,
     ) -> anyhow::Result<()> {
         let ending = self.run(thread_id, |r| r.ending.clone());
         let _one = ending.lock().await;
         let mut wider: Vec<String> = lock(&self.0.agents)
             .iter_mut()
-            .filter(|(_, a)| a.thread == *thread_id && a.rank > mode.rank())
+            .filter(|(_, a)| a.thread == *thread_id && mode.is_none_or(|m| a.rank > m.rank()))
             .map(|(id, a)| {
                 a.archived = false;
                 id.clone()
@@ -1163,7 +1244,7 @@ impl CodexAdapter {
         match failed {
             // They end with their process.
             Some(e) if !rpc.is_closed() => anyhow::bail!(
-                "a sub-agent still has the access of an earlier permission mode and could not be stopped: {e}"
+                "a sub-agent still has the access it was started with and could not be stopped: {e}"
             ),
             _ => Ok(()),
         }
@@ -1228,7 +1309,7 @@ impl CodexAdapter {
                 return;
             };
             let mode = this.mode_now(&id);
-            if let Err(e) = this.end_wider(&p.rpc, &id, mode).await {
+            if let Err(e) = this.end_wider(&p.rpc, &id, Some(mode)).await {
                 let _ = lock(&this.0.store).note(&id, format!("Permission mode: {e}"));
             }
         });

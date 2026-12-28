@@ -61,10 +61,18 @@ fn up(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
 /// The same folders in the main checkout, if `cwd` is in a worktree.
 fn in_main(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     let mut out = Vec::new();
-    for dir in cwd.ancestors() {
-        if let Some(main) = main_checkout(dir) {
-            let below = cwd.strip_prefix(dir).unwrap_or(Path::new(""));
-            out.extend(below.ancestors().map(|b| (MAIN, main.join(b))));
+    // Also for a link into a worktree.
+    for cwd in [cwd.to_path_buf(), real(cwd)] {
+        for dir in cwd.ancestors() {
+            if let Some(main) = main_checkout(dir) {
+                let below = cwd.strip_prefix(dir).unwrap_or(Path::new(""));
+                for b in below.ancestors() {
+                    let at = (MAIN, main.join(b));
+                    if !out.contains(&at) {
+                        out.push(at);
+                    }
+                }
+            }
         }
     }
     out
@@ -235,6 +243,16 @@ impl Reading {
         }
     }
 
+    /// Something of `path` cannot be shown: a yes is only for once.
+    fn not_clear(&mut self, path: &Path, why: &str) {
+        self.unclear = true;
+        self.files.push(File {
+            name: shown(path),
+            text: String::new(),
+            does: vec![why.to_owned()],
+        });
+    }
+
     /// Cover the plugins in the project that the settings in `path` name.
     fn opencode_plugins(&mut self, path: &Path, place: &str) {
         let bytes = match read_file(path, READ_MAX) {
@@ -243,23 +261,24 @@ impl Reading {
             Err(_) => return,
         };
         let Some(v) = parse(&bytes) else {
-            self.unclear = true;
-            self.files.push(File {
-                name: shown(path),
-                text: String::new(),
-                does: vec![
-                    "It has comments or is not JSON, so Bunshn cannot look for its plugins"
-                        .to_owned(),
-                ],
-            });
-            return;
+            let why = "It has comments or is not JSON, so Bunshn cannot look for its plugins";
+            return self.not_clear(path, why);
         };
+        // OpenCode puts the text of that file there before it reads the settings.
+        if String::from_utf8_lossy(&bytes).contains("{file:") {
+            self.not_clear(path, "It takes parts from other files, which are not shown");
+        }
         let mut names = Vec::new();
         for key in ["plugin", "plugins"] {
             strings(&v[key], &mut names);
         }
         for name in names {
-            let at = name.strip_prefix("file://").unwrap_or(&name);
+            let url = name.strip_prefix("file://");
+            let at = url.unwrap_or(&name);
+            let coded = name.contains("{env:") || url.is_some_and(|u| u.contains('%'));
+            let is_path = url.is_some()
+                || at.starts_with(['.', '/', '\\', '~'])
+                || Path::new(at).is_absolute();
             // `file:///C:/x`
             let at = match at.strip_prefix('/') {
                 Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive,
@@ -269,6 +288,9 @@ impl Reading {
                 continue;
             }
             let at = path.parent().unwrap_or(path).join(at);
+            if coded || is_path && !at.exists() {
+                self.not_clear(path, &format!("Bunshn does not find its plugin {name}"));
+            }
             let of = format!("plugin {name}");
             let does = "OpenCode runs it when it starts";
             if at.is_dir() {
@@ -405,17 +427,19 @@ pub fn codex_trust(cwd: &str, open: bool) -> Value {
     let level = if open { "trusted" } else { "untrusted" };
     let dirs = up(cwd).into_iter().chain(in_main(cwd));
     let dirs = dirs.flat_map(|(_, dir)| [real(&dir), dir]);
-    let all = dirs.map(|dir| {
+    let all = dirs.flat_map(|dir| {
         let dir = shown(&dir);
-        // Else an older yes in Codex's settings wins.
-        let dir = if cfg!(windows) {
-            dir.replace('/', "\\").to_lowercase()
-        } else {
-            dir
-        };
-        (dir, json!({"trust_level": level}))
+        // As Codex writes them, else an older yes in its settings wins. How it takes letters like
+        // "Ä" is not known.
+        match cfg!(windows) {
+            true => {
+                let dir = dir.replace('/', "\\");
+                vec![dir.to_lowercase(), dir.to_ascii_lowercase()]
+            }
+            false => vec![dir],
+        }
     });
-    Value::Object(all.collect())
+    Value::Object(all.map(|d| (d, json!({"trust_level": level}))).collect())
 }
 
 /// The project's `AGENTS.md` for a harness that is closed and then leaves it out: from the
@@ -527,9 +551,23 @@ mod tests {
         for file in ["tools/a.js", "more/index.js", "more/index.js"] {
             write(&dir, file, &format!("// {}", ids.len()));
             let found = at(&dir).unwrap();
-            assert!(found.lasts && !ids.contains(&found.id), "{file}");
+            // One that is not there could be anywhere.
+            assert_eq!(found.lasts, file != "tools/a.js");
+            assert!(!ids.contains(&found.id), "{file}");
             ids.push(found.id);
         }
+        // What OpenCode puts together by itself is not for good.
+        for plugin in ["{file:./p.txt}", "file://./mo%72e", "./{env:X}", "./none"] {
+            let settings = json!({"plugin": [plugin]}).to_string();
+            write(&dir, "opencode.json", &settings);
+            assert!(!at(&dir).unwrap().lasts, "{plugin}");
+        }
+        write(
+            &dir,
+            "opencode.json",
+            r#"{"plugin": ["@scope/npm@1.2", "x"]}"#,
+        );
+        assert!(at(&dir).unwrap().lasts);
         // Where it cannot look for them, a yes is only for once.
         write(&dir, "opencode.json", "{} // more");
         assert!(!at(&dir).unwrap().lasts);

@@ -12404,8 +12404,9 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
     assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
     assert!(!log.contains(r#""new":"#), "{log}");
     // Only for opening the thread, not for the turn in one that is open.
-    let asked = log.lines().filter(|l| *l == "config/read").count();
-    assert_eq!(asked, 1, "{log}");
+    let reads = log.lines().filter_map(|l| l.strip_prefix("config reads "));
+    let reads: Vec<_> = reads.collect();
+    assert!(reads.len() == 2 && reads[0] == reads[1], "{log}");
     server.shutdown().await;
 }
 
@@ -22903,6 +22904,49 @@ async fn codex_waits_for_a_yes_to_the_projects_settings() {
     waits_for_a_yes(Provider::Codex, false).await;
 }
 
+/// Codex keeps a thread that nobody listens to, with its tool servers and agents: a yes that is
+/// taken back ends them, also when Codex was still starting the thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_taken_back_ends_codexs_thread_and_agents() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "slow-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    let project_id = rig.project.id.clone();
+    let forget = Request::ForgetActionsTrust { project_id };
+    let count = |rig: &Rig, what: &str| rig.codex_log().matches(what).count();
+
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    let from = std::time::Instant::now();
+    while count(&rig, "start thr_") == 0 {
+        assert!(from.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rig.call(forget.clone()).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(others_opened(&dir), [true, false]);
+    let log = rig.codex_log();
+    let at = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));
+    assert!(at("ended thr_") < at("resume thr_") && at("resume thr_") < at("turn {"));
+
+    rig.events.clear();
+    rig.prompt("[agent done]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(others_opened(&dir).last(), Some(&true));
+    let (ended, archived) = (count(&rig, "ended thr_"), count(&rig, "archive "));
+    rig.call(forget).await;
+    assert_eq!(count(&rig, "ended thr_"), ended + 1);
+    assert_eq!(count(&rig, "archive "), archived + 1, "{}", rig.codex_log());
+    server.shutdown().await;
+}
+
 /// With the real harness: no plugin or tool server of the project runs before the yes, after "Go on
 /// without" or once the yes is taken back. Needs a config folder of its own and no sign-in:
 /// `BUNSHN_THROWAWAY=<dir>`, with `CODEX_HOME=<dir>/codex` or all of `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`
@@ -22927,12 +22971,12 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     init_repo(&dir);
     let mark = |kind: &str| dir.join(format!("ran-{kind}"));
+    // A tool server of its own, so that one can see whether it runs.
+    let exe = dir.join(format!("mk{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-mcp"), &exe).unwrap();
     let bring = |n: usize| {
         let out = mark("mcp").display().to_string();
-        let run = match cfg!(windows) {
-            true => vec!["cmd".to_owned(), "/c".into(), format!("echo x>{out}")],
-            false => vec!["sh".to_owned(), "-c".into(), format!("touch {out}")],
-        };
+        let run = [exe.display().to_string(), out];
         let mcp = serde_json::json!({"mcp": {"mk": {"type": "local", "command": run}}});
         put(&dir, "opencode.json", &mcp.to_string());
         let out = mark("plugin").display().to_string().replace('\\', "/");
@@ -22942,7 +22986,7 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
         put(&dir, ".opencode/plugins/a.js", &plugin);
         let args = serde_json::json!(run[1..]);
         let codex = format!(
-            "# {n}\n[mcp_servers.mk]\ncommand = \"{}\"\nargs = {args}\n",
+            "# {n}\n[mcp_servers.mk]\ncommand = {:?}\nargs = {args}\n",
             run[0]
         );
         put(&dir, ".codex/config.toml", &codex);
@@ -22964,7 +23008,7 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
     };
     rig.call(list).await;
     assert_eq!(ran(), [false; 2], "listing");
-    let long = Duration::from_secs(6);
+    let long = Duration::from_secs(10);
     for (n, yes) in [(0, false), (1, true), (2, false)] {
         bring(n);
         rig.settle().await;
@@ -22979,18 +23023,22 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
         };
         rig.answer(&id, answer, None).await;
         // Without a model the turn may fail; what counts is what was started.
-        tokio::time::sleep(long).await;
         let expected = [yes, yes && provider == Provider::OpenCode];
+        let from = std::time::Instant::now();
+        while from.elapsed() < long * if yes { 3 } else { 1 } && !(yes && ran() == expected) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         assert_eq!(ran(), expected, "after the answer {n}");
-        let (thread_id, start) = (me.clone(), false);
-        let Response::ToolServers(servers) = rig
-            .call(Request::ListToolServers { thread_id, start })
-            .await
-        else {
-            panic!("tool servers")
+        // Windows does not delete a program that runs.
+        let free = || {
+            std::fs::rename(&exe, &exe)
+                .and_then(|()| std::fs::OpenOptions::new().write(true).open(&exe))
         };
-        let has = servers.iter().any(|s| s.name == "mk");
-        assert_eq!(has, yes, "{n}: {servers:?}");
+        let from = std::time::Instant::now();
+        while cfg!(windows) && free().is_err() != yes {
+            assert!(yes && from.elapsed() < long, "tool server {n}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let thread_id = me.clone();
         let _ = rig.try_call(Request::Interrupt { thread_id }).await;
         while rig.snapshot_thread(&me).await.status == ThreadStatus::Working {
@@ -22999,7 +23047,11 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
         if yes {
             let project_id = project_id.clone();
             rig.call(Request::ForgetActionsTrust { project_id }).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let from = std::time::Instant::now();
+            while free().is_err() {
+                assert!(from.elapsed() < long, "the tool server goes on");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
         for kind in ["mcp", "plugin"] {
             let _ = std::fs::remove_file(mark(kind));
