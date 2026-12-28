@@ -22967,6 +22967,7 @@ async fn real_harness_waits_for_a_yes(provider: Provider) {
     let long = Duration::from_secs(6);
     for (n, yes) in [(0, false), (1, true), (2, false)] {
         bring(n);
+        rig.settle().await;
         rig.events.clear();
         rig.prompt("hi").await;
         let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
