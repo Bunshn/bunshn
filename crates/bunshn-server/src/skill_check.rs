@@ -62,6 +62,8 @@ pub struct Found {
     pub text: String,
     /// The other files in its folder: name and text.
     pub others: Vec<(String, String)>,
+    /// Whether each of its files is text, so that nothing in them is left out here.
+    pub whole: bool,
     /// What it wants, in words.
     pub wants: Vec<String>,
     /// The SHA-256 of all of its content. `None` if not all of it could be read or shown: a yes
@@ -75,6 +77,7 @@ impl Found {
             file: shown(file),
             text: String::new(),
             others: Vec::new(),
+            whole: false,
             wants: vec![why.into()],
             hash: None,
         }
@@ -282,6 +285,7 @@ impl Search {
         }
         self.matched = true;
         self.found.push(Found {
+            whole: all_text(&files),
             file: shown(dir),
             text: main.unwrap_or_default(),
             hash: Some(hash_of(b"", &files)),
@@ -369,10 +373,11 @@ impl Search {
         if wants.is_empty() {
             return;
         }
-        let (mut others, mut hash) = (Vec::new(), None);
+        let (mut others, mut hash, mut whole) = (Vec::new(), None, false);
         match folder.map_or_else(|| Ok(Vec::new()), |dir| rest_of(dir, file)) {
             Ok(rest) => {
                 hash = (!long).then(|| hash_of(&bytes, &rest));
+                whole = !long && std::str::from_utf8(&bytes).is_ok() && all_text(&rest);
                 others = rest.into_iter().map(as_text).collect();
             }
             Err(e) => wants.push(format!("Not all of its files can be read: {e}")),
@@ -381,6 +386,7 @@ impl Search {
             file: shown(file),
             text: text.into_owned(),
             others,
+            whole,
             wants,
             hash,
         });
@@ -459,9 +465,11 @@ fn rest_of(dir: &Path, main: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
 
 /// A file as the user is shown it.
 fn as_text((name, bytes): (String, Vec<u8>)) -> (String, String) {
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|e| format!("(not text, {} bytes)", e.as_bytes().len()));
-    (name, text)
+    (name, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn all_text(files: &[(String, Vec<u8>)]) -> bool {
+    files.iter().all(|(_, b)| std::str::from_utf8(b).is_ok())
 }
 
 fn hash_of(main: &[u8], rest: &[(String, Vec<u8>)]) -> String {
@@ -838,12 +846,17 @@ mod tests {
         let distinct: std::collections::HashSet<_> = all.into_iter().collect();
         assert_eq!(distinct.len(), 5);
         // The card has the other files.
-        std::fs::write(dir.join(".claude/skills/x/z.bin"), [0xff, 0]).unwrap();
-        let shown = [("scripts/b.sh", "echo 2"), ("z.bin", "(not text, 2 bytes)")];
-        assert_eq!(
-            look("x", &places(&dir), Listed::No)[0].others,
-            shown.map(|(name, text)| (name.to_owned(), text.to_owned()))
-        );
+        let found = || look("x", &places(&dir), Listed::No).remove(0);
+        assert!(found().whole);
+        std::fs::write(dir.join(".claude/skills/x/z.sh"), b"a\xff").unwrap();
+        let shown = [("scripts/b.sh", "echo 2"), ("z.sh", "a\u{fffd}")];
+        let shown = shown.map(|(name, text)| (name.to_owned(), text.to_owned()));
+        assert_eq!((found().others, found().whole), (shown.to_vec(), false));
+        // The skill's own file is no different.
+        std::fs::remove_file(dir.join(".claude/skills/x/z.sh")).unwrap();
+        let odd = [RISKY.as_bytes(), b"\xff"].concat();
+        std::fs::write(dir.join(".claude/skills/x/SKILL.md"), odd).unwrap();
+        assert!(!found().whole);
     }
 
     #[test]

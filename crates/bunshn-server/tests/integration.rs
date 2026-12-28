@@ -22292,11 +22292,21 @@ async fn the_card_of_a_skill_shows_its_scripts() {
     rig.wait_idle_after_turn().await;
 
     let long = "echo long\n".repeat(150_000);
-    put(&dir, ".claude/skills/deploy/scripts/a.sh", &long);
-    for _ in 0..2 {
+    // One byte that is no text could hide what the rest does.
+    let odd = b"echo odd \xff".to_vec();
+    let script = dir.join(".claude/skills/deploy/scripts/a.sh");
+    for bytes in [
+        long.clone().into_bytes(),
+        long.into_bytes(),
+        odd.clone(),
+        odd,
+    ] {
+        let long = bytes.len() > 100;
+        std::fs::write(&script, bytes).unwrap();
         rig.prompt("/deploy").await;
         let (id, card) = skill_ask(&mut rig, &me).await.expect("asks");
         assert!(!card.contains("\"always_allow\":") && card.contains("touch marker"));
+        assert!(long || card.contains("echo odd \u{fffd}"), "{card}");
         rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
         rig.wait_idle_after_turn().await;
     }

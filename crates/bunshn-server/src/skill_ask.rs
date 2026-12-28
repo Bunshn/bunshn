@@ -118,6 +118,7 @@ impl Core {
                 file: String::new(),
                 text: String::new(),
                 others: Vec::new(),
+                whole: false,
                 wants: vec![format!("Bunshn could not look at it: {e}")],
                 hash: None,
             }],
@@ -151,6 +152,7 @@ impl Core {
         let name: String = name.chars().take(NAME_MAX).collect();
         let (mut card, whole) = describe(&found);
         let always: Vec<String> = found.iter().filter_map(|f| f.hash.clone()).collect();
+        let whole = whole && found.iter().all(|f| f.whole);
         let always = if whole { always } else { Vec::new() };
         if !always.is_empty() {
             card["always_allow"] = json!("Exactly this content, in this project");
@@ -312,6 +314,7 @@ mod tests {
             file: "C:/p/.claude/skills/x/SKILL.md".into(),
             text: "---\nallowed-tools: Bash\n---\nPush\u{202e}.".into(),
             others: vec![("run.sh".into(), "echo\u{200b} 1\nexit".into())],
+            whole: true,
             wants: vec!["Allows itself: Bash".into()],
             hash: None,
         };
