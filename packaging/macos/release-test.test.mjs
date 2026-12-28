@@ -24,6 +24,7 @@ esac`,
   curl: `[[ "$*" != *127.0.0.1* ]] || PATH=\${PATH#*:} exec curl "$@"
 [[ "$*" != */releases/download/* ]] || { [ ! -e "$S/no-files" ]; exit; }
 printf "HTTP/2 200\\r\\nx-ratelimit-remaining: %s\\r\\n" "$(cat "$S/left")"`,
+  python3: 'if [ -e "$S/no-port" ]; then echo "no port"; else PATH=${PATH#*:} exec python3 "$@"; fi',
   ditto: `programs="$HOME/Applications/Bunshn.app/Contents/MacOS"
 mkdir -p "$programs"
 echo 0.5.0-dev.1 > "$S/version"
@@ -55,7 +56,8 @@ hangs) ;;
 esac`,
 };
 
-// `lacks`: "no-list", the job got no list of releases; "no-files", GitHub refuses the files.
+// `lacks`: "no-list", the job got no list of releases; "no-files", GitHub refuses the files;
+// "no-port", the server of the list says something else than its port.
 async function run(starts, left, ...lacks) {
   const S = fs.mkdtempSync(join(tmpdir(), "bunshn-release-test-"));
   try {
@@ -103,10 +105,12 @@ describe("release-test.sh", { skip, concurrency: true }, () => {
   });
 
   test("with the limit used up and no list either, nothing is said about the update", async () => {
-    const { status, said } = await run([LIMIT, LIMIT], 0, "no-list");
-    assert.equal(status, 0, said);
-    assert.match(said, /::warning::Update not tested: .*limit/);
-    assert.doesNotMatch(said, /Updated from/);
+    for (const lacks of ["no-list", "no-port"]) {
+      const { status, said } = await run([LIMIT, LIMIT], 0, lacks);
+      assert.equal(status, 0, said);
+      assert.match(said, /::warning::Update not tested: .*limit/);
+      assert.doesNotMatch(said, /Updated from/);
+    }
   });
 
   test("a second start that hangs fails, whatever the first one said", async () => {
