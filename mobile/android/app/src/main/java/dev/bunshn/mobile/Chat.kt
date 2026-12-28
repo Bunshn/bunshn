@@ -597,7 +597,7 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
     else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
     else if (ask.settings) {
         if (!over) Actions {
-            Primary("Load once", online) { app.core.answer(ask.id, Answer.ONCE) }
+            if (ask.loads) Primary("Load once", online) { app.core.answer(ask.id, Answer.ONCE) }
             Quiet("Go on without", online) { app.core.answer(ask.id, Answer.NO) }
         }
     } else Instead(app, ask, online, over) {

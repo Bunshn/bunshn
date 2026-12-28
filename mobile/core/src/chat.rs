@@ -1,7 +1,9 @@
 //! What the chat screen draws.
 
 use bunshn_client::unsent::answers_in;
-use bunshn_client::words::{PROJECT_ASK, Permit, Text, TextKind, may_always, permit, shorten};
+use bunshn_client::words::{
+    PROJECT_ASK, Permit, Text, TextKind, may_always, may_load, permit, shorten,
+};
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
     Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
@@ -209,6 +211,8 @@ pub struct Ask {
     /// It is whether a project's own settings are loaded: the answers have other names, and a no
     /// sends the prompt all the same.
     pub settings: bool,
+    /// Whether those can be loaded at all.
+    pub loads: bool,
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
@@ -679,6 +683,7 @@ impl Ask {
             lines: lines(&permit, at.root()),
             title,
             settings: a.tool_name == PROJECT_ASK,
+            loads: may_load(&a.input_json),
             always: may_always(&a.tool_name, &a.input_json, false),
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
@@ -828,6 +833,8 @@ mod tests {
         assert!(of(PROJECT_ASK).settings && !of(PROJECT_ASK).always);
         assert_eq!(of(PROJECT_ASK).title, "Load the settings of shop?");
         assert!(!of("the project's /x").settings);
+        assert!(of(PROJECT_ASK).loads);
+        assert!(!ask(PROJECT_ASK, "", json!({"cannot_load": "x"})).loads);
     }
 
     /// The title and the lines, names in brackets.

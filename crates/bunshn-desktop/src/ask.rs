@@ -534,6 +534,18 @@ mod tests {
         assert_eq!(answered, cases[4..], "only without a dialog");
     }
 
+    /// What the server never loads is not offered.
+    #[gpui_kit::test]
+    fn settings_that_cannot_be_loaded_have_no_such_button(cx: &mut TestAppContext) {
+        use bunshn_client::words::PROJECT_ASK;
+        for (json, loads) in [("{}", true), (r#"{"cannot_load":"x"}"#, false)] {
+            let (_, _, cx) = waiting((PROJECT_ASK, json), cx);
+            draw(cx);
+            assert_eq!(cx.debug_bounds("allow-once").is_some(), loads, "{json}");
+            assert!(cx.debug_bounds("deny").is_some());
+        }
+    }
+
     /// Whether a project's own settings are loaded is answered with a click alone.
     #[gpui_kit::test]
     fn no_key_loads_a_projects_settings(cx: &mut TestAppContext) {

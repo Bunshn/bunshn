@@ -1039,6 +1039,14 @@ pub const PROJECT_ASK: &str = "the project's /.claude settings";
 /// What [`PROJECT_ASK`] can be answered with: allow always, allow once and deny.
 pub const PROJECT_ANSWERS: [&str; 3] = ["Trust", "Load once", "Go on without"];
 
+/// On the card of a [`PROJECT_ASK`] that can only be answered with "Go on without", with why.
+pub const CANNOT_LOAD: &str = "cannot_load";
+
+/// Whether [`PROJECT_ASK`] can be answered with "Load once".
+pub fn may_load(input_json: &str) -> bool {
+    !input_json.contains(r#""cannot_load":"#)
+}
+
 /// Whether "Always allow" can be the answer to an approval. `own`: the server runs on this
 /// computer; it takes trust in a skill that stays only from there.
 pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
@@ -1520,6 +1528,8 @@ mod tests {
         // Not all of it was shown.
         assert!(!may_always(skill, r#"{"Text":"\"always_allow\":"}"#, true));
         assert!(!may_always(PROJECT_ASK, card, false) && may_always(PROJECT_ASK, card, true));
+        assert!(may_load(card) && may_load(r#"{"Text":"\"cannot_load\":"}"#));
+        assert!(!may_load(&format!(r#"{{"{CANNOT_LOAD}":"This"}}"#)));
         assert!(!may_always("Skill", "{}", true));
         assert!(may_always("Bash", "{}", false));
     }

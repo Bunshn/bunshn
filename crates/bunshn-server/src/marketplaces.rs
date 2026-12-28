@@ -5,18 +5,22 @@
 //! Claude takes a relative path from the top of the repository, and in a worktree from the top of
 //! the main checkout. Here more places count, so that none is missed.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde_json::Value;
 
-use crate::skill_check::{MANIFEST, main_checkout};
+use crate::skill_check::{MANIFEST, main_checkout, shown};
 
 const FOLDER: &str = ".claude-plugin";
-const LIST: &str = ".claude-plugin/marketplace.json";
+pub const LIST: &str = ".claude-plugin/marketplace.json";
 
 /// What Claude loads of a plugin by itself.
-const PARTS: [&str; 9] = [
+const PARTS: [&str; 13] = [
+    "bin",
     MANIFEST,
+    "SKILL.md",
+    "settings.json",
+    "workflows",
     ".mcp.json",
     ".lsp.json",
     "hooks",
@@ -38,6 +42,33 @@ pub struct Place {
     pub root: PathBuf,
 }
 
+/// Where a source is from when it is not on this computer. Claude goes by this word, whatever else
+/// the source says.
+const AWAY: [&str; 8] = [
+    "github",
+    "git",
+    "git-subdir",
+    "url",
+    "npm",
+    "settings",
+    "hostPattern",
+    "pathPattern",
+];
+
+/// Fields of a plugin that name no file.
+const TEXTS: [&str; 10] = [
+    "source",
+    "name",
+    "displayName",
+    "description",
+    "version",
+    "author",
+    "keywords",
+    "category",
+    "tags",
+    "license",
+];
+
 /// The paths on this computer in `extraKnownMarketplaces` of some settings.
 pub fn paths(settings: &Value) -> Vec<String> {
     let all = settings["extraKnownMarketplaces"].as_object();
@@ -45,21 +76,65 @@ pub fn paths(settings: &Value) -> Vec<String> {
     paths.filter_map(|(_, m)| local(&m["source"])).collect()
 }
 
-/// The path that a source names, if it is not one inside something from the net.
-fn local(source: &Value) -> Option<String> {
-    let away = ["url", "repo", "package"]
-        .iter()
-        .any(|k| !source[k].is_null());
-    let path = source["path"].as_str().or(source.as_str())?;
+/// The marketplaces that the plugins which some settings turn on are of.
+pub fn enabled(settings: &Value) -> Vec<String> {
+    let all = settings["enabledPlugins"].as_object();
+    let on = all.into_iter().flatten().filter(|(_, on)| **on != false);
+    on.filter_map(|(name, _)| Some(name.rsplit_once('@')?.1.to_owned()))
+        .collect()
+}
+
+/// The path that a source names, if it is on this computer.
+pub fn local(source: &Value) -> Option<String> {
+    let away = source["source"].as_str().is_some_and(|s| AWAY.contains(&s));
+    let path = source.as_str().or(source["path"].as_str())?;
     (!away).then(|| path.to_owned())
+}
+
+/// Whether `path` can lead to another computer or to a device: already to look there would do
+/// something.
+pub fn elsewhere(path: &str) -> bool {
+    cfg!(windows) && path.trim_start().replace('/', "\\").starts_with(r"\\")
+}
+
+/// What `path` is from each of `starts`, and the root of its drive for `D:folder`, which is from
+/// the folder that a program has open there.
+fn from(path: &str) -> (PathBuf, Option<PathBuf>) {
+    let at = Path::new(path);
+    if let Ok(below) = at.strip_prefix("~") {
+        return (crate::shared::home().join(below), None);
+    }
+    let mut parts = at.components();
+    match parts.next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) && !at.has_root() => {
+            let drive = format!("{}\\", p.as_os_str().to_string_lossy());
+            (parts.as_path().to_path_buf(), Some(drive.into()))
+        }
+        _ => (at.to_path_buf(), None),
+    }
+}
+
+/// `path` without links, as it was if there is no such place on this computer.
+fn real(path: &Path) -> PathBuf {
+    let real = path.canonicalize().map(|p| PathBuf::from(shown(&p)));
+    real.ok()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Where `path`, in the settings of `folder`, can lead for a Claude in `cwd`. Those of the main
 /// checkout are last.
 pub fn places(path: &str, folder: &Path, cwd: &Path) -> Vec<Place> {
+    let (path, drive) = from(path);
     let (mut here, mut main) = (Vec::new(), Vec::new());
-    for start in [folder, cwd] {
-        let mut dirs = vec![start];
+    // Behind a link the repository is another one.
+    for start in &[
+        folder.to_path_buf(),
+        cwd.to_path_buf(),
+        real(folder),
+        real(cwd),
+    ] {
+        let mut dirs = vec![start.as_path()];
         if let Some(top) = start.ancestors().position(|d| d.join(".git").exists()) {
             dirs = start.ancestors().take(top + 1).collect();
         }
@@ -73,6 +148,8 @@ pub fn places(path: &str, folder: &Path, cwd: &Path) -> Vec<Place> {
             }
         }
     }
+    here.extend(drive.map(|drive| (here.len(), drive)));
+    let path = &path;
     let place = |main: bool| {
         move |(nth, from): (usize, PathBuf)| {
             let at = from.join(path);
@@ -96,47 +173,88 @@ pub fn places(path: &str, folder: &Path, cwd: &Path) -> Vec<Place> {
     here.chain(main.into_iter().map(place(true))).collect()
 }
 
-/// The plugins of `list` that are beside it: name, folder and what the list says of each.
-pub fn plugins<'a>(list: &'a Value, root: &Path) -> Vec<(String, PathBuf, &'a Value)> {
+/// A plugin that is on this computer, by the list of its marketplace.
+pub struct Offered<'a> {
+    pub name: &'a str,
+    /// Where it can be; none if there is no such folder.
+    pub dirs: Vec<PathBuf>,
+    /// See [`elsewhere`]. It was not looked for.
+    pub elsewhere: bool,
+    pub entry: &'a Value,
+}
+
+/// The plugins of `list` that are on this computer.
+pub fn plugins<'a>(list: &'a Value, root: &Path) -> Vec<Offered<'a>> {
     let inner = list["metadata"]["pluginRoot"].as_str();
     let mut out = Vec::new();
     for entry in list["plugins"].as_array().into_iter().flatten() {
         let Some(source) = local(&entry["source"]) else {
             continue;
         };
-        let ways = [Some(root.to_path_buf()), inner.map(|r| root.join(r))];
-        for (way, from) in ways.into_iter().flatten().enumerate() {
-            let dir = from.join(&source);
-            if dir.is_dir() {
-                let name = entry["name"].as_str().unwrap_or("?");
-                out.push((format!("{name} {way}"), dir, entry));
+        let elsewhere = elsewhere(&source) || inner.is_some_and(elsewhere);
+        let mut dirs = Vec::new();
+        if !elsewhere {
+            let mut roots = vec![root.to_path_buf()];
+            if let Some((inner, drive)) = inner.map(from) {
+                roots.extend(drive.map(|d| d.join(&inner)));
+                roots.push(root.join(inner));
             }
+            let (source, drive) = from(&source);
+            roots.extend(drive);
+            dirs.extend(roots.into_iter().map(|r| r.join(&source)));
+            dirs.retain(|d| d.is_dir());
         }
+        out.push(Offered {
+            name: entry["name"].as_str().unwrap_or("?"),
+            dirs,
+            elsewhere,
+            entry,
+        });
     }
     out
 }
 
-/// What Claude loads of a plugin whose folder holds the whole project, by what `says`, its entry
-/// and its manifest, name: the rest is the work itself, and changes all the time.
-pub fn parts(says: &[&Value]) -> Vec<String> {
-    fn named(v: &Value, out: &mut Vec<String>) {
+/// What Claude loads of a plugin whose folder holds the whole project, by what `says`, its entries
+/// and its manifest, name: the rest is the work itself, and changes all the time. With each, whether
+/// it is a part for sure; else it can be an argument of a command too.
+pub fn parts(says: &[&Value]) -> Vec<(String, bool)> {
+    fn named(v: &Value, sure: bool, out: &mut Vec<(String, bool)>) {
         match v {
-            Value::String(s) if s.starts_with("./") => {
-                let path = Path::new(s).components();
-                let path = path.filter(|c| *c != Component::CurDir);
-                let path = path.collect::<PathBuf>().to_string_lossy().into_owned();
-                if !path.is_empty() {
-                    out.push(path.replace('\\', "/"));
+            Value::String(s) if !s.is_empty() => {
+                let mut path = PathBuf::new();
+                for part in Path::new(s).components() {
+                    match part {
+                        Component::CurDir => {}
+                        Component::Normal(part) => path.push(part),
+                        // Claude refuses those that lead out of the folder.
+                        Component::ParentDir if path.pop() => {}
+                        _ => return,
+                    }
                 }
+                out.push((path.to_string_lossy().replace('\\', "/"), sure));
             }
-            Value::Array(all) => all.iter().for_each(|v| named(v, out)),
-            Value::Object(all) => all.values().for_each(|v| named(v, out)),
+            Value::Array(all) => all.iter().for_each(|v| named(v, sure, out)),
+            Value::Object(all) => all.values().for_each(|v| named(v, false, out)),
             _ => {}
         }
     }
-    let mut out = PARTS.map(str::to_owned).to_vec();
-    says.iter().for_each(|v| named(v, &mut out));
-    out.sort();
-    out.dedup();
+    let mut out = PARTS.map(|part| (part.to_owned(), true)).to_vec();
+    for (key, v) in says.iter().filter_map(|v| v.as_object()).flatten() {
+        if !TEXTS.contains(&key.as_str()) {
+            named(v, true, &mut out);
+        }
+        // These name files one step further in.
+        let inner = v.as_object().into_iter().flatten();
+        for (inner, v) in inner {
+            match key.as_str() {
+                "commands" => named(&v["source"], true, &mut out),
+                "experimental" if !TEXTS.contains(&inner.as_str()) => named(v, true, &mut out),
+                _ => {}
+            }
+        }
+    }
+    // The sure one of two first.
+    out.sort_by(|a, b| (&a.0, b.1).cmp(&(&b.0, a.1)));
+    out.dedup_by(|b, a| a.0 == b.0);
     out
 }

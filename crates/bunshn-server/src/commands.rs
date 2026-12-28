@@ -89,6 +89,8 @@ pub fn add_own(p: Provider, list: &mut Vec<CommandInfo>) {
 pub struct Commands(
     Mutex<Cache>,
     Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// Changes when what Claude may list does. See [`Commands::withdrawn`].
+    tokio::sync::watch::Sender<()>,
 );
 
 impl Commands {
@@ -120,8 +122,44 @@ impl Commands {
         list.failed = Some(why);
     }
 
-    /// What `p` may list has changed.
+    /// Taken before one looks what `p` may list; [`Self::store_new`] and [`Withdrawn::unless`] then
+    /// know if that changed since.
+    pub fn withdrawn(&self, p: Provider) -> Withdrawn {
+        Withdrawn((p == Provider::ClaudeCode).then(|| self.2.subscribe()))
+    }
+
+    /// Keep what `p` answered, or that it did not, unless what it may list has changed since
+    /// `since`.
+    pub fn store_new(
+        &self,
+        p: Provider,
+        dir: &str,
+        res: &anyhow::Result<Listing>,
+        since: &Withdrawn,
+    ) {
+        match res {
+            // A change from here on finds it in the list.
+            Ok(c) => self.store(p, dir, c.clone()),
+            Err(e) => self.store_failed(p, dir, why(e)),
+        }
+        if since
+            .0
+            .as_ref()
+            .is_some_and(|s| matches!(s.has_changed(), Ok(true)))
+        {
+            self.forget_lists(p);
+        }
+    }
+
+    /// What `p` may list has changed: also a list that is on its way does not count.
     pub fn forget(&self, p: Provider) {
+        if p == Provider::ClaudeCode {
+            self.2.send_replace(());
+        }
+        self.forget_lists(p);
+    }
+
+    fn forget_lists(&self, p: Provider) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|(of, _), _| *of != crate::defaults::key(p));
     }
@@ -135,6 +173,24 @@ impl Commands {
         map.entry((crate::defaults::key(p), dir.to_owned()))
             .or_default()
             .clone()
+    }
+}
+
+/// See [`Commands::withdrawn`].
+pub struct Withdrawn(Option<tokio::sync::watch::Receiver<()>>);
+
+impl Withdrawn {
+    /// What `probe` gives, or nothing as soon as what may be listed changes: the process that was
+    /// asked then ends.
+    pub async fn unless<T>(&mut self, probe: impl Future<Output = T>) -> Option<T> {
+        let Some(changed) = &mut self.0 else {
+            return Some(probe.await);
+        };
+        tokio::select! {
+            biased;
+            _ = changed.changed() => None,
+            res = probe => Some(res),
+        }
     }
 }
 
@@ -591,6 +647,20 @@ mod tests {
         assert!(kept.cached(p, "d").unwrap().1);
         kept.store(p, "d", Listing::default());
         assert!(!kept.cached(p, "d").unwrap().1);
+    }
+
+    #[test]
+    fn a_list_from_before_a_change_is_not_kept() {
+        let (kept, p) = (Commands::default(), Provider::ClaudeCode);
+        let since = kept.withdrawn(p);
+        kept.store_new(p, "d", &Ok(Listing::default()), &since);
+        assert!(kept.cached(p, "d").is_some());
+        kept.forget(Provider::Grok);
+        assert!(kept.cached(p, "d").is_some());
+        kept.forget(p);
+        kept.store_new(p, "d", &Ok(Listing::default()), &since);
+        kept.store_new(p, "d", &Err(anyhow::anyhow!("x")), &since);
+        assert!(kept.cached(p, "d").is_none());
     }
 
     #[test]

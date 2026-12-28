@@ -214,6 +214,8 @@ struct Inner {
     threads: Mutex<HashMap<ThreadId, ThreadState>>,
     approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
     next_generation: std::sync::atomic::AtomicU64,
+    /// Goes up with each [`ClaudeAdapter::end_open`], under the lock of `threads`.
+    withdrawn: std::sync::atomic::AtomicU64,
 }
 
 /// Where the thread's agent reads how to reach the Bunshn tools.
@@ -244,6 +246,7 @@ impl ClaudeAdapter {
             threads: Mutex::default(),
             approvals: Mutex::default(),
             next_generation: 1.into(),
+            withdrawn: 0.into(),
         }))
     }
 
@@ -255,6 +258,29 @@ impl ClaudeAdapter {
             && project_trust::read(&places).is_some_and(|found| {
                 lock(&self.0.store).project_answer(&ctx.thread, &found.id) == Some(true)
             })
+    }
+
+    /// The threads, and [`Self::may_open`] as it is until they are let go: `end_open` waits for
+    /// them. The project's files are read before, as that can take long.
+    fn threads_and_open(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> (
+        std::sync::MutexGuard<'_, HashMap<ThreadId, ThreadState>>,
+        bool,
+    ) {
+        let count = || {
+            let withdrawn = &self.0.withdrawn;
+            withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        loop {
+            let before = count();
+            let open = self.may_open(ctx);
+            let threads = lock(&self.0.threads);
+            if count() == before {
+                return (threads, open);
+            }
+        }
     }
 
     /// Keep the project's settings out of `cmd`, but not its instructions.
@@ -274,8 +300,9 @@ impl ClaudeAdapter {
         }
     }
 
-    /// The one place where a Claude for a thread starts.
-    fn spawn(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+    /// The one place where a Claude for a thread starts. `open` is from
+    /// [`Self::threads_and_open`], still held.
+    fn spawn(&self, ctx: &ThreadCtx, open: bool) -> anyhow::Result<Arc<Session>> {
         let mut cmd = Command::new(&self.0.bin);
         cmd.args([
             "-p",
@@ -315,7 +342,6 @@ impl ClaudeAdapter {
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
         }
-        let open = self.may_open(ctx);
         if !open {
             self.close(&mut cmd, ctx);
         }
@@ -456,11 +482,18 @@ impl ClaudeAdapter {
     ) -> anyhow::Result<Vec<ToolServer>> {
         let (tx, answer) = oneshot::channel();
         {
+            let runs = |t: &ThreadState| t.session.is_some();
             let mut threads = lock(&self.0.threads);
-            let t = threads.entry(ctx.thread.id.clone()).or_default();
-            if t.session.is_none() && start {
-                t.session = Some(self.spawn(ctx)?);
+            if start && !threads.get(&ctx.thread.id).is_some_and(runs) {
+                drop(threads);
+                let open;
+                (threads, open) = self.threads_and_open(ctx);
+                let t = threads.entry(ctx.thread.id.clone()).or_default();
+                if t.session.is_none() {
+                    t.session = Some(self.spawn(ctx, open)?);
+                }
             }
+            let t = threads.entry(ctx.thread.id.clone()).or_default();
             let Some(s) = &t.session else {
                 return Ok(Vec::new());
             };
@@ -738,7 +771,10 @@ impl ClaudeAdapter {
     /// End every Claude of `project` that has its settings, also at work: the user took their yes
     /// back. The next turn resumes the conversation without them.
     pub fn end_open(&self, project: &ProjectId) {
-        for (id, t) in lock(&self.0.threads).iter_mut() {
+        let mut threads = lock(&self.0.threads);
+        let withdrawn = &self.0.withdrawn;
+        withdrawn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for (id, t) in threads.iter_mut() {
             let ctx = lock(&self.0.store).ctx(id);
             if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
                 continue;
@@ -1513,8 +1549,8 @@ impl ClaudeAdapter {
     /// Start a process for `ctx` and send it the turn.
     fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
         // Held until the turn is open, or `end_open` could miss this one or end it too early.
-        let mut threads = lock(&self.0.threads);
-        match self.spawn(ctx) {
+        let (mut threads, open) = self.threads_and_open(ctx);
+        match self.spawn(ctx, open) {
             Ok(s) => {
                 let t = threads.entry(ctx.thread.id.clone()).or_default();
                 let before = t.session.replace(s.clone());
