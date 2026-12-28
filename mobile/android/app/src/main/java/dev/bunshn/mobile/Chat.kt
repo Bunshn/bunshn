@@ -84,6 +84,9 @@ import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.parseMarkdownFlow
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -94,6 +97,7 @@ import uniffi.bunshn_mobile_core.quietMs
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.AskLine
+import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
@@ -185,7 +189,15 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 // Not downloaded unasked; while it arrives, nothing is read.
                 if (voice is Voice.Missing) app.voiceAsk = true
                 if (voice != Voice.Ready) return@LaunchedEffect
-                for (text in core.speakable()) play(core.speak(text))
+                coroutineScope {
+                    // One sentence ahead of the one that is heard.
+                    val spoken = Channel<Audio>()
+                    launch {
+                        for (text in core.speakable()) spoken.send(core.speak(text))
+                        spoken.close()
+                    }
+                    for (audio in spoken) play(audio)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -355,6 +355,7 @@ impl BunshnApp {
 fn line(pal: &Palette, lead: AnyElement, name: &str, why: Option<String>) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(10.))
         .min_h(px(46.))
@@ -370,7 +371,8 @@ fn line(pal: &Palette, lead: AnyElement, name: &str, why: Option<String>) -> Div
         )
         .child(
             div()
-                .flex_1()
+                .flex_basis(px(140.))
+                .flex_grow(10_000.)
                 .min_w_0()
                 .child(
                     div()

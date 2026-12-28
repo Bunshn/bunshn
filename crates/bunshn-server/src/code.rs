@@ -335,7 +335,10 @@ fn list_files(root: &Path, source: bool) -> Vec<String> {
                     "__pycache__",
                     "venv",
                 ];
-                if !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
+                if !name.starts_with('.')
+                    && !SKIP.contains(&name.as_str())
+                    && !(source && linked_worktree(&e.path()))
+                {
                     stack.push(rel.join(&name));
                 }
             } else if ft.is_file() {
@@ -350,6 +353,16 @@ fn list_files(root: &Path, source: bool) -> Vec<String> {
         }
     }
     out
+}
+
+/// A linked git worktree: a copy of a repository, whose `.git` file points into `worktrees/`.
+fn linked_worktree(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".git")).is_ok_and(|s| {
+        s.strip_prefix("gitdir:").is_some_and(|git| {
+            let parent = Path::new(git.trim()).parent();
+            parent.and_then(Path::file_name) == Some("worktrees".as_ref())
+        })
+    })
 }
 
 fn with_folders(mut files: Vec<String>) -> Vec<String> {
@@ -636,6 +649,36 @@ impl CodeIndex {
         out
     }
 
+    /// `map` of the folder `dir` in `root` alone: nothing else is indexed. Paths, `focus` too,
+    /// stay relative to `root`.
+    pub fn map_under(
+        &self,
+        root: &Path,
+        dir: &str,
+        focus: &[String],
+    ) -> Result<Vec<CodeFile>, String> {
+        let resolve = |rel| crate::files::resolve(root, rel).map_err(|e| format!("{e:#}"));
+        let (top, sub) = (resolve("")?, resolve(dir.trim_end_matches(['/', '\\']))?);
+        let prefix: String = sub
+            .strip_prefix(&top)
+            .map_err(|e| e.to_string())?
+            .components()
+            .map(|c| format!("{}/", c.as_os_str().to_string_lossy()))
+            .collect();
+        let focus: Vec<String> = focus
+            .iter()
+            .filter_map(|f| f.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let mut files = self.map(&sub, &focus);
+        for f in &mut files {
+            f.path.insert_str(0, &prefix);
+            for s in &mut f.symbols {
+                s.path.insert_str(0, &prefix);
+            }
+        }
+        Ok(files)
+    }
+
     /// Every indexed file ranked by importance (PageRank over cross-file references), with its
     /// top-level definitions. `focus` files (and what they reference) rank higher.
     pub fn map(&self, root: &Path, focus: &[String]) -> Vec<CodeFile> {
@@ -823,6 +866,24 @@ mod tests {
         assert_eq!(lock(&idx.spaces).len(), 1);
         idx.drop_unused(Duration::ZERO);
         assert!(lock(&idx.spaces).is_empty());
+    }
+
+    #[test]
+    fn linked_worktrees_are_skipped_unless_asked_for() {
+        let root = crate::temp::temp_dir("code-worktree");
+        for (dir, git) in [("wt", "worktrees"), ("sub", "modules")] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            let link = format!("gitdir: /repo/.git/{git}/{dir}\n");
+            std::fs::write(root.join(dir).join(".git"), link).unwrap();
+            std::fs::write(root.join(dir).join("a.rs"), "fn a() {}\n").unwrap();
+        }
+        assert_eq!(list_files(&root, true), ["sub/a.rs"]);
+        assert_eq!(list_files(&root.join("wt"), true), ["a.rs"]);
+        let idx = CodeIndex::new();
+        let files = idx.map_under(&root, "wt/", &[]).unwrap();
+        assert_eq!(files[0].path, "wt/a.rs");
+        assert_eq!(files[0].symbols[0].path, "wt/a.rs");
+        assert!(idx.map_under(&root, "..", &[]).is_err());
     }
 
     #[test]

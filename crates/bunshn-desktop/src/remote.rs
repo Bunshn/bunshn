@@ -210,17 +210,31 @@ impl BunshnApp {
         });
     }
 
-    pub(crate) fn open_add_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_add_env(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<AddEnvView> {
         let app = cx.entity().downgrade();
         let view = cx.new(|cx| AddEnvView::new(app, self.data_dir.clone(), window, cx));
         let focus = std::cell::Cell::new(true);
         let first = view.read(cx).addr.clone();
+        let form = view.clone();
         window.open_dialog(cx, move |d, window, cx| {
             if focus.replace(false) {
                 first.update(cx, |i, cx| i.focus(window, cx));
             }
-            d.title("Add environment").w(px(520.)).child(view.clone())
+            let enter = view.clone();
+            d.title("Add environment")
+                .w(px(520.))
+                // Enter is the Add button; the form closes itself once added.
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| v.submit(window, cx));
+                    false
+                })
+                .child(view.clone())
         });
+        form
     }
 }
 
@@ -370,7 +384,7 @@ impl BunshnApp {
                                     .label("Add environment")
                                     .when(!any_up, |b| b.primary())
                                     .on_click(cx.listener(|app, _, window, cx| {
-                                        app.open_add_env(window, cx)
+                                        app.open_add_env(window, cx);
                                     })),
                             )
                             .child(
@@ -433,7 +447,7 @@ enum Check {
     Failed(String),
 }
 
-struct AddEnvView {
+pub(crate) struct AddEnvView {
     app: WeakEntity<BunshnApp>,
     data_dir: std::path::PathBuf,
     tab: Tab,
@@ -559,6 +573,24 @@ impl AddEnvView {
             .ok();
         })
         .detach();
+    }
+
+    /// The form has enough for its main button.
+    fn ready(&self, cx: &App) -> bool {
+        match self.tab {
+            Tab::Server => {
+                let addr = Self::value(&self.addr, cx);
+                is_link(&addr) || !addr.is_empty() && !Self::value(&self.token, cx).is_empty()
+            }
+            Tab::Ssh => !Self::value(&self.host, cx).is_empty(),
+        }
+    }
+
+    /// The main button.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.check, Check::Busy) && self.ready(cx) {
+            self.test(true, window, cx);
+        }
     }
 
     /// Connect with the form's settings (and the trusted certificate); on success with `add`,
@@ -925,13 +957,7 @@ impl Render for AddEnvView {
             _ => {}
         }
         let seen = matches!(self.check, Check::Seen(_));
-        let ready = match self.tab {
-            Tab::Server => {
-                link || !Self::value(&self.addr, cx).is_empty()
-                    && !Self::value(&self.token, cx).is_empty()
-            }
-            Tab::Ssh => !Self::value(&self.host, cx).is_empty(),
-        };
+        let ready = self.ready(cx);
         let (primary, secondary): (&'static str, Option<&'static str>) = match self.tab {
             Tab::Server if seen => ("Trust and add", None),
             Tab::Server if link => ("Add", None),
@@ -971,7 +997,7 @@ impl Render for AddEnvView {
                         .label(primary)
                         .loading(busy && secondary.is_none())
                         .disabled(busy || !ready)
-                        .on_click(cx.listener(|v, _, window, cx| v.test(true, window, cx))),
+                        .on_click(cx.listener(|v, _, window, cx| v.submit(window, cx))),
                 ),
         )
     }
@@ -1018,7 +1044,8 @@ mod tests {
 // `gpui_kit::test` cannot be used beside `use gpui_kit::*`.
 #[cfg(test)]
 mod window_tests {
-    use gpui_kit::{AppContext as _, Context, TestAppContext};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AppContext as _, Context, TestAppContext, VisualTestContext};
 
     use super::{AddEnvView, Check, Kind};
     use crate::BunshnApp;
@@ -1102,5 +1129,30 @@ mod window_tests {
             assert_eq!(v.kind(None, cx), Some(server(FP, "pair-x")));
         });
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn enter_does_what_the_add_button_does(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        let view = app.update_in(cx, |app, window, cx| app.open_add_env(window, cx));
+        cx.run_until_parked();
+        let open = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.has_active_dialog(cx))
+        };
+        // Nothing typed: nothing to add, so the form stays.
+        cx.simulate_keystrokes("enter");
+        assert!(open(cx));
+        view.update_in(cx, |v, window, cx| {
+            let link = "bunshn://pair?addr=box:7878&fp=ab12&token=pair-x";
+            v.addr.update(cx, |i, cx| i.set_value(link, window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(open(cx));
+        view.read_with(cx, |v, _| {
+            assert!(matches!(&v.check, Check::Failed(why) if why.contains("64 hex")));
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(!open(cx));
     }
 }
