@@ -120,7 +120,11 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        let (prepare, contain): (fn(&mut Command), fn(&Child) -> crate::job::Tree) = match lsp {
+            true => (crate::job::prepare, crate::job::contain),
+            false => (crate::job::prepare_agent, crate::job::contain_agent),
+        };
+        prepare(&mut cmd);
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -172,7 +176,7 @@ impl AcpProcess {
             pending,
             next_id: 1.into(),
             closed,
-            tree: crate::job::contain(&child),
+            tree: contain(&child),
             child: Mutex::new(child),
             stderr_tail,
         }))

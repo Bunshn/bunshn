@@ -407,7 +407,7 @@ impl ClaudeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        crate::job::prepare_agent(&mut cmd);
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -442,7 +442,7 @@ impl ClaudeAdapter {
             suggests,
             open,
             stdin: tx,
-            tree: crate::job::contain(&child),
+            tree: crate::job::contain_agent(&child),
             stderr_tail: Arc::default(),
             child: Mutex::new(child),
             state: Mutex::new(SessionState {

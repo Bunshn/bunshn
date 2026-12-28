@@ -484,7 +484,7 @@ impl OpenCodeHttp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        crate::job::prepare_agent(&mut cmd);
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
@@ -506,7 +506,7 @@ impl OpenCodeHttp {
                 base64(format!("opencode:{password}").as_bytes())
             ),
             dir: ctx.cwd.replace('\\', "/"),
-            tree: crate::job::contain(&child),
+            tree: crate::job::contain_agent(&child),
             kill: Mutex::new(Some(kill_tx)),
             stderr: tail,
             state: Mutex::new(St {

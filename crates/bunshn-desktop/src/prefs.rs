@@ -1154,7 +1154,7 @@ impl BunshnApp {
             row(
                 pal,
                 "Agent CPU priority",
-                Some("Applies to agents started after the change"),
+                Some("Agents and what they run. Applies to agents started after the change"),
                 priority,
             ),
         ]
