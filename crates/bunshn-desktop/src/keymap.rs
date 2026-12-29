@@ -275,7 +275,8 @@ pub fn bind(own: &Keys, cx: &mut App) {
         })
         .collect();
     cx.clear_key_bindings();
-    cx.bind_keys(base.iter().cloned().chain(bindings));
+    let commit = KeyBinding::new("enter", NoAction, Some(crate::git::COMMIT_CONTEXT));
+    cx.bind_keys(base.iter().cloned().chain(bindings).chain([commit]));
     cx.set_global(Bound { base, active });
 }
 

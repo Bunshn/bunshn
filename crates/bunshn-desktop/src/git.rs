@@ -9,7 +9,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::PopupMenuItem,
     notification::Notification,
     searchable_list::SearchableVec,
@@ -24,7 +24,7 @@ use crate::composer::Opt;
 use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
-use crate::windows::UpdateAt as _;
+use crate::windows::{KeepWindow as _, UpdateAt as _};
 
 pub use bunshn_client::choices::{LOCAL, NEW_WORKTREE};
 
@@ -578,21 +578,27 @@ impl BunshnApp {
 
     /// `takes`: its message gets the keyboard.
     fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
-        let focus = std::cell::Cell::new(takes);
+        // The dialog's own focus: what it has as it is first drawn.
+        let own = std::cell::OnceCell::new();
         let msg = view.read(cx).msg.clone();
         window.open_dialog(cx, move |d, window, cx| {
-            if focus.replace(false) {
-                msg.update(cx, |i, cx| i.focus(window, cx));
-            }
+            let own = own.get_or_init(|| {
+                let own = window.focused(cx);
+                if takes {
+                    msg.update(cx, |i, cx| i.focus(window, cx));
+                }
+                own
+            });
+            let own = own.clone();
             let enter = view.clone();
             d.title("Commit")
                 .w(px(560.))
                 .on_ok(move |_, window, cx| {
-                    enter.update(cx, |v, cx| {
-                        if !v.busy && v.files.iter().any(|p| p.on) {
-                            v.submit(v.can_push, window, cx);
-                        }
-                    });
+                    // Else the close button has the keyboard: the controls of the body take
+                    // Enter themselves (`COMMIT_CONTEXT`).
+                    if window.focused(cx) == own {
+                        enter.update(cx, |v, cx| v.enter(window, cx));
+                    }
                     false
                 })
                 .child(view.clone())
@@ -773,6 +779,10 @@ fn commit_request(thread_id: ThreadId, message: String, files: &[Pick]) -> Optio
     })
 }
 
+/// The key context of the commit dialog's body: there the dialog's Enter is unbound (`keymap.rs`),
+/// so a focused button or checkbox does its own job.
+pub(crate) const COMMIT_CONTEXT: &str = "Commit";
+
 /// Lines of a hunk shown in the commit dialog; the Diff tab has them all.
 const HUNK_LINES: usize = 30;
 
@@ -809,6 +819,18 @@ impl CommitView {
                 .auto_grow(4, 10)
                 .placeholder("Commit message")
         });
+        cx.subscribe_at(&msg, window, |v, _, ev: &InputEvent, window, cx| {
+            if matches!(
+                ev,
+                InputEvent::PressEnter {
+                    secondary: true,
+                    ..
+                }
+            ) {
+                v.enter(window, cx);
+            }
+        })
+        .detach();
         Self {
             app,
             thread_id,
@@ -982,6 +1004,13 @@ impl CommitView {
         );
     }
 
+    /// What Enter does: Commit & push, or Commit where nothing can be pushed.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy && self.files.iter().any(|p| p.on) {
+            self.submit(self.can_push, window, cx);
+        }
+    }
+
     fn submit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         let message = self.msg.read(cx).value().trim().to_owned();
         if message.is_empty() {
@@ -1052,6 +1081,7 @@ impl Render for CommitView {
             files.push(self.render_pick(i, p, &pal, cx));
         }
         div()
+            .key_context(COMMIT_CONTEXT)
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1586,5 +1616,200 @@ mod tests {
         assert_eq!(sync_label(2, 0), "2 ahead");
         assert_eq!(sync_label(0, 3), "3 behind");
         assert_eq!(sync_label(1, 1), "1 ahead · 1 behind");
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use bunshn_protocol::{DirtyFile, DirtyStatus, Request, Response, ThreadId};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, FocusHandle, TestAppContext, VisualTestContext};
+
+    use super::CommitView;
+    use crate::BunshnApp;
+
+    /// The commit dialog of a thread with one changed file, open, the keyboard in its message.
+    /// Also the focus of the dialog itself.
+    #[allow(clippy::type_complexity)]
+    fn commit_dialog(
+        remote: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<CommitView>,
+        impl FnMut(&mut VisualTestContext) -> Vec<&'static str>,
+        FocusHandle,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&Default::default(), cx);
+            crate::keymap::bind(&Default::default(), cx);
+        });
+        let (net, _) = async_channel::unbounded();
+        let mut made = None;
+        // With a `Root`, which holds the dialogs.
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let dir = std::env::temp_dir().join("bunshn-no-such-folder");
+            let app = cx.new(|cx| BunshnApp::new(net, dir, Default::default(), window, cx));
+            made = Some(app.clone());
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        let app = made.unwrap();
+        let here = ThreadId("t1".into());
+        let (cmds, asked) = async_channel::unbounded();
+        let (view, dialog) = app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.projects = vec![crate::drawn::project("p", "t1")];
+            app.threads = vec![crate::drawn::working(1)];
+            app.selected = Some(here.clone());
+            let file = DirtyFile {
+                path: "a".into(),
+                status: DirtyStatus::Modified,
+                staged: false,
+            };
+            let status = bunshn_protocol::GitStatus {
+                branch: Some("feat".into()),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                dirty_files: vec![file],
+                is_worktree: false,
+                remote_url: remote.then(|| "https://example.com/r.git".into()),
+                default_branch: None,
+            };
+            app.git.insert(here.clone(), status);
+            let view = app.commit_view(here.clone(), window, cx).unwrap();
+            BunshnApp::show_commit(view.clone(), true, window, cx);
+            (view, window.focused(cx).unwrap())
+        });
+        // The commits and pushes sent so far; each is answered with success.
+        let sent = move |cx: &mut VisualTestContext| {
+            let mut out = Vec::new();
+            loop {
+                cx.run_until_parked();
+                let Ok(cmd) = asked.try_recv() else {
+                    return out;
+                };
+                match &cmd.req {
+                    Request::Commit { .. } => out.push("commit"),
+                    Request::Push { .. } => out.push("push"),
+                    _ => {}
+                }
+                let _ = cmd.reply.try_send(Ok(Response::Ok));
+            }
+        };
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (view, sent, dialog, cx)
+    }
+
+    fn open(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    fn text(view: &Entity<CommitView>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| view.read(cx).msg.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_the_message_is_a_line_and_with_ctrl_commits(cx: &mut TestAppContext) {
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
+        cx.simulate_keystrokes("secondary-enter");
+        assert!(sent(cx).is_empty() && open(cx));
+        assert!(cx.update(|_, cx| view.read(cx).error.is_some()));
+        cx.simulate_input("m");
+        cx.simulate_keystrokes("enter");
+        assert!(sent(cx).is_empty() && open(cx));
+        assert_eq!(text(&view, cx), "m\n");
+        // No file picked, or busy.
+        for (on, busy) in [(false, false), (true, true)] {
+            view.update(cx, |v, _| (v.files[0].on, v.busy) = (on, busy));
+            cx.simulate_keystrokes("secondary-enter");
+            assert!(sent(cx).is_empty() && open(cx), "on {on} busy {busy}");
+        }
+        view.update(cx, |v, _| v.busy = false);
+        cx.simulate_keystrokes("secondary-enter");
+        assert_eq!(sent(cx), ["commit", "push"]);
+        assert!(!open(cx));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_only_commits_without_a_remote(cx: &mut TestAppContext) {
+        let (_, mut sent, _, cx) = commit_dialog(false, cx);
+        cx.simulate_input("m");
+        cx.simulate_keystrokes("secondary-enter");
+        assert_eq!(sent(cx), ["commit"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_outside_the_message_commits_and_pushes(cx: &mut TestAppContext) {
+        let (_, mut sent, dialog, cx) = commit_dialog(true, cx);
+        cx.simulate_input("m");
+        cx.update(|window, cx| {
+            dialog.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(cx), ["commit", "push"]);
+    }
+
+    /// A whole key press: a focused button clicks when the key comes up.
+    fn press(key: &'static str, cx: &mut VisualTestContext) {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    }
+
+    /// `tabs` moves on from the message: Generate, the file, Cancel, Commit, Commit & push, close.
+    fn enter_on_focused(tabs: usize, cx: &mut TestAppContext) -> (Vec<&'static str>, bool, bool) {
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
+        cx.simulate_input("m");
+        for _ in 0..tabs {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        press("enter", cx);
+        let got = sent(cx);
+        let ticked = cx.update(|_, cx| view.read(cx).files[0].on);
+        (got, open(cx), ticked)
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_file(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(2, cx), (vec![], true, false));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_cancel_cancels(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(3, cx), (vec![], false, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_commit_only_commits(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(4, cx), (vec!["commit"], false, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_commit_and_push(cx: &mut TestAppContext) {
+        assert_eq!(
+            enter_on_focused(5, cx),
+            (vec!["commit", "push"], false, true)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_generate_does_not_commit(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(1, cx), (vec![], true, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_the_close_button_does_not_commit(cx: &mut TestAppContext) {
+        let (got, _, _) = enter_on_focused(6, cx);
+        assert_eq!(got, Vec::<&str>::new());
     }
 }
