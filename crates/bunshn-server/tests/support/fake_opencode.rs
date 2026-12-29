@@ -432,7 +432,10 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         ("GET", ["model"]) => {
             let models = json!({"data": [{"id": "glm-5.3-flash", "providerID": "opencode-go",
                 "name": "GLM-5.3 Flash", "limit": {"context": 1048576},
-                "variants": [{"id": "low"}, {"id": "high"}]}]});
+                "variants": [{"id": "low"}, {"id": "high"}]},
+                {"id": "astra", "providerID": "opencode-go", "name": "Astra",
+                "variants": [{"id": "high"}, {"id": "max"}, {"id": "persistent"}]},
+                {"id": "nano", "providerID": "opencode-go", "name": "Nano", "variants": []}]});
             respond(&mut s, 200, &models).await
         }
         ("POST", ["session"]) => {

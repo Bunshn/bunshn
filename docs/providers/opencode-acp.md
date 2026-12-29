@@ -34,7 +34,7 @@ Result `agentCapabilities`: `loadSession: true`, `promptCapabilities {embeddedCo
 - Bunshn maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default). An unknown model fails the turn with the agent's message.
 - **Modes are OpenCode agents** (upstream `acp/catalog.ts`: primary, non-hidden agents; `session/set_config_option mode` switches the session's agent). Agents are user-configurable and plugins change them, so Bunshn never assumes one exists: it reads the `mode` option from `session/new`/`session/load` (`Request::ListAgents`, which starts a session without a prompt if there is none), the user picks one in the composer (`Request::SetThreadAgent`, stored as `Thread.agent`, cleared on a harness switch), and the pick is set on the next session start. Without a pick, Plan mode selects `plan` if offered, and leaving Plan returns to the first other agent; otherwise the session keeps its default agent.
 - `ListModels` reads the session's `model` option (values and current value).
-- Effort: the `effort` option (category `thought_level`) is set to the offered value nearest Bunshn's level, after the model (`acp_adapter::pick_effort`; with `none`/`high`/`default` offered, Low → `none`, Medium → `default`, High and up → `high`).
+- Effort: the `effort` option (category `thought_level`) is set to the word of Bunshn's level, or of the next lower one offered, else the lowest, after the model (`acp_adapter::pick_effort`; with `none`/`high`/`default` offered, Low → `none`, Medium → `default`, High and up → `high`). `persistent`, the extra mode, is set only while the thread's switch is on. A `#variant` in the model's name is cut off.
 
 ## Permissions
 

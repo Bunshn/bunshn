@@ -61,7 +61,8 @@ pub fn prompt(instruction: &str, text: &str) -> String {
     )
 }
 
-/// Each harness's name for an effort level (clamped to the levels it has).
+/// Each harness's usual name for an effort level, for a model whose levels are not known
+/// (`models::word`).
 pub fn effort_word(p: Provider, e: Effort) -> &'static str {
     match (p, e) {
         (_, Effort::Low) => "low",
@@ -78,7 +79,8 @@ pub fn effort_word(p: Provider, e: Effort) -> &'static str {
 pub fn args(
     p: Provider,
     model: Option<&str>,
-    effort: Option<Effort>,
+    // The harness's own word (`Store::effort_word`).
+    effort: Option<&str>,
     file: &Path,
     out: &Path,
 ) -> Vec<OsString> {
@@ -101,13 +103,16 @@ pub fn args(
             }
             push("--output-format");
             push("text");
+            // Never the extra mode, also where the user's own settings have it on.
+            push("--settings");
+            push(r#"{"ultracode":false}"#);
             if let Some(m) = model {
                 push("--model");
                 push(m);
             }
             if let Some(e) = effort {
                 push("--effort");
-                push(effort_word(p, e));
+                push(e);
             }
         }
         Provider::Codex => {
@@ -142,7 +147,7 @@ pub fn args(
             }
             if let Some(e) = effort {
                 push("-c");
-                push(&format!("model_reasoning_effort=\"{}\"", effort_word(p, e)));
+                push(&format!("model_reasoning_effort=\"{e}\""));
             }
             push("-o");
             push(&out.to_string_lossy());
@@ -153,10 +158,10 @@ pub fn args(
             push("run");
             push("--standalone");
             // `provider/model#variant`; a variant needs a model.
-            if let Some(m) = model {
+            if let Some(m) = model.map(crate::models::plain) {
                 push("-m");
                 match effort {
-                    Some(e) => push(&format!("{m}#{}", effort_word(p, e))),
+                    Some(e) => push(&format!("{m}#{e}")),
                     None => push(m),
                 }
             }
@@ -186,7 +191,7 @@ pub fn args(
             }
             if let Some(e) = effort {
                 push("--reasoning-effort");
-                push(effort_word(p, e));
+                push(e);
             }
         }
         Provider::Antigravity => {
@@ -208,7 +213,7 @@ pub fn args(
             }
             if let Some(e) = effort {
                 push("--effort");
-                push(effort_word(p, e));
+                push(e);
             }
         }
     }
@@ -236,7 +241,7 @@ pub fn run(
     bin: &OsString,
     p: Provider,
     model: Option<&str>,
-    effort: Option<Effort>,
+    effort: Option<&str>,
     instruction: &str,
     text: &str,
 ) -> Result<Response, ProtoError> {
@@ -261,7 +266,7 @@ pub fn one_shot(
     bin: &OsString,
     p: Provider,
     model: Option<&str>,
-    effort: Option<Effort>,
+    effort: Option<&str>,
     full: &str,
     timeout: Duration,
 ) -> Result<String, ProtoError> {
@@ -399,31 +404,43 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let word = |p, e| Some(effort_word(p, e));
         let c = s(args(
             Provider::ClaudeCode,
             Some("haiku"),
-            Some(Effort::Max),
+            word(Provider::ClaudeCode, Effort::Max),
             f,
             o,
         ));
         assert!(c.ends_with("--model haiku --effort max"), "{c}");
-        let x = s(args(Provider::Codex, None, Some(Effort::Max), f, o));
+        let x = s(args(
+            Provider::Codex,
+            None,
+            word(Provider::Codex, Effort::Max),
+            f,
+            o,
+        ));
         assert!(x.contains("model_reasoning_effort=\"xhigh\"") && x.ends_with("-o r.txt -"));
         let oc = s(args(
             Provider::OpenCode,
             Some("a/b"),
-            Some(Effort::XHigh),
+            word(Provider::OpenCode, Effort::XHigh),
             f,
             o,
         ));
         assert_eq!(oc, "run --standalone -m a/b#high");
+        // A model's name carries no variant.
         assert_eq!(
-            s(args(Provider::OpenCode, None, Some(Effort::Low), f, o)),
+            s(args(Provider::OpenCode, Some("a/b#persistent"), None, f, o)),
+            "run --standalone -m a/b"
+        );
+        assert_eq!(
+            s(args(Provider::OpenCode, None, Some("low"), f, o)),
             "run --standalone"
         );
         assert!(c.contains("--tools  --strict-mcp-config"), "{c}");
         assert!(x.contains("--disable shell_tool") && x.contains("--ignore-user-config"));
-        let g = s(args(Provider::Grok, None, Some(Effort::Low), f, o));
+        let g = s(args(Provider::Grok, None, Some("low"), f, o));
         assert!(
             g.starts_with("--tools todo_write --disallowed-tools search_tool,use_tool")
                 && g.ends_with("--prompt-file p.txt --output-format plain --reasoning-effort low"),
@@ -432,7 +449,7 @@ mod tests {
         let a = s(args(
             Provider::Antigravity,
             Some("gemini-4-hydrogen"),
-            Some(Effort::Max),
+            word(Provider::Antigravity, Effort::Max),
             f,
             o,
         ));
@@ -490,7 +507,7 @@ mod tests {
             &bin,
             Provider::Antigravity,
             Some("gemini-4-hydrogen"),
-            Some(Effort::Max),
+            Some("xhigh"),
             prompt,
             Duration::from_secs(90),
         )

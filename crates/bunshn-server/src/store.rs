@@ -49,9 +49,9 @@ pub(crate) const SUMMARY_MAX: usize = 160;
 /// (turn_id, before commit, after commit, reverted)
 pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
-/// A client further behind than this gets a snapshot instead of a replay.
-/// The longest model name that is kept as a project's default.
+/// The longest model name that is kept as a project's default, or gone on with.
 const MAX_MODEL: usize = 256;
+/// A client further behind than this gets a snapshot instead of a replay.
 const MAX_REPLAY: u64 = 5_000;
 /// Harnesses give the time of the same reset with some seconds of difference.
 pub const SAME_RESET: i64 = 5 * 60_000;
@@ -100,6 +100,8 @@ pub struct Store {
     held_projects: std::collections::HashSet<ProjectId>,
     /// The last reading of each harness's plan.
     pub(crate) limits_read: Vec<bunshn_protocol::AccountLimits>,
+    /// What each harness listed (`models.rs`).
+    pub(crate) kept_models: crate::models::Kept,
     /// Suggested prompts that came before the end of their turn was recorded.
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
 }
@@ -832,6 +834,7 @@ impl Store {
             own_claude: Vec::new(),
             held_projects: Default::default(),
             limits_read: Vec::new(),
+            kept_models: Default::default(),
             suggested_early: Default::default(),
         };
         store.recover()?;
@@ -1539,7 +1542,7 @@ impl Store {
                 thread_id,
                 provider,
                 model,
-            } => self.set_provider(thread_id, provider, model),
+            } => self.set_provider(thread_id, provider, model, None),
             Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
             Request::SetThreadAgent { thread_id, agent } => self.set_agent(thread_id, agent),
             Request::SetThreadEffort { thread_id, effort } => self.set_effort(thread_id, effort),
@@ -1795,15 +1798,14 @@ impl Store {
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
             | Request::PreviewHandoff { .. }
+            | Request::HarnessModels { .. }
+            | Request::GoOnWith { .. }
             | Request::Run { .. } => Err(bad("request needs the server core")),
             Request::SetProjectRuns { project_id, runs } => {
                 self.set_project_runs(&project_id, runs)
             }
             Request::SetChildEffort(children) => self.set_child_effort(children),
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
-            Request::HarnessModels { .. } | Request::GoOnWith { .. } => {
-                Err(bad("this server does not support that yet"))
-            }
         }
     }
 
@@ -2561,6 +2563,8 @@ impl Store {
         thread_id: ThreadId,
         provider: Provider,
         model: Option<String>,
+        // For `go_to`: the effort and extra switch it gets too, and the limit that stops it stays.
+        with: Option<(Option<Effort>, bool)>,
     ) -> Result<Response, ProtoError> {
         let ctx = self.ctx(&thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
@@ -2568,7 +2572,20 @@ impl Store {
         }
         crate::limits::fits(provider, ctx.thread.tools.as_deref()).map_err(bad)?;
         if ctx.thread.provider == provider {
-            return self.set_options(thread_id, model, ctx.thread.permission_mode);
+            let Some(with) = with else {
+                return self.set_options(thread_id, model, ctx.thread.permission_mode);
+            };
+            let runs = self.run_defaults()?;
+            let done = self.mutate(|tx, events| {
+                let sql = "UPDATE threads SET model = ?2 WHERE id = ?1";
+                tx.execute(sql, params![thread_id.0, model])
+                    .map_err(internal)?;
+                set_effort_and_extra(tx, &thread_id, with)?;
+                touch(tx, events, &thread_id)?;
+                Ok(Response::Ok)
+            });
+            self.tell_runs(&runs);
+            return done;
         }
         // A side chat on Grok has no list; every other harness holds it to one.
         let reads = ctx.thread.origin == Some(ThreadOrigin::Side)
@@ -2582,13 +2599,15 @@ impl Store {
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
-            tx.execute(
-                "DELETE FROM thread_extra WHERE thread_id = ?1",
-                [&thread_id.0],
-            )
-            .map_err(internal)?;
-            // That limit is the other harness's.
-            crate::resume::clear(tx, events, &thread_id)?;
+            match with {
+                Some(with) => set_effort_and_extra(tx, &thread_id, with)?,
+                None => {
+                    let sql = "DELETE FROM thread_extra WHERE thread_id = ?1";
+                    tx.execute(sql, [&thread_id.0]).map_err(internal)?;
+                    // That limit is the other harness's.
+                    crate::resume::clear(tx, events, &thread_id)?;
+                }
+            }
             if switch.apply(tx, &thread_id).map_err(internal)? {
                 // The chat says it once the agent gets the conversation, or need not.
                 touch(tx, events, &thread_id)?;
@@ -2606,6 +2625,24 @@ impl Store {
         });
         self.tell_runs(&runs);
         done
+    }
+
+    /// The switch of `Request::GoOnWith`, before the prompt that goes on begins, which takes the
+    /// limit away. Either all of `to` is set, or nothing is. True if the harness is another one.
+    pub fn go_to(&mut self, thread_id: &ThreadId, to: &RunsWith) -> Result<bool, ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        check_model(to.model.as_deref())?;
+        self.may_begin(&ctx)?;
+        let changed = ctx.thread.provider != to.provider;
+        let with = Some((to.effort, to.extra));
+        self.set_provider(thread_id.clone(), to.provider, to.model.clone(), with)?;
+        Ok(changed)
+    }
+
+    /// Whether the user turned the harness's extra mode on for the thread.
+    pub fn extra_on(&self, thread_id: &ThreadId) -> bool {
+        let sql = "SELECT 1 FROM thread_extra WHERE thread_id = ?1";
+        self.db.query_row(sql, [&thread_id.0], |_| Ok(())).is_ok()
     }
 
     /// `/clear`: forget the thread's session and how full its context was, and say so.
@@ -2754,14 +2791,8 @@ impl Store {
         self.begin(thread_id, text, true, false)
     }
 
-    fn begin(
-        &mut self,
-        thread_id: &ThreadId,
-        text: &str,
-        resumed: bool,
-        own: bool,
-    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
-        let mut ctx = self.ctx(thread_id)?;
+    /// Why no turn of the thread can begin now.
+    fn may_begin(&self, ctx: &ThreadCtx) -> Result<(), ProtoError> {
         if !self.free(&ctx.thread) {
             return Err(bad("a turn is already in progress"));
         }
@@ -2776,6 +2807,18 @@ impl Store {
         if in_held_checkout {
             return Err(bad("the checkout is being rewound, removed or merged"));
         }
+        Ok(())
+    }
+
+    fn begin(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+        resumed: bool,
+        own: bool,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        let mut ctx = self.ctx(thread_id)?;
+        self.may_begin(&ctx)?;
         if ctx.session_id.is_none() {
             crate::notes::forget(&self.db, thread_id).map_err(internal)?;
             self.no_session(&ctx)?;
@@ -5218,10 +5261,7 @@ impl Store {
         runs: Option<RunsWith>,
     ) -> Result<Response, ProtoError> {
         self.exists("project", &project_id.0)?;
-        let model = runs.as_ref().and_then(|r| r.model.as_deref());
-        if model.is_some_and(|m| m.is_empty() || m.len() > MAX_MODEL) {
-            return Err(bad(format!("a model name has 1 to {MAX_MODEL} bytes")));
-        }
+        check_model(runs.as_ref().and_then(|r| r.model.as_deref()))?;
         let before = self.run_defaults()?;
         match runs {
             Some(runs) => {
@@ -5517,7 +5557,12 @@ impl Store {
             return Err(internal("child_thread returned no thread"));
         };
         if provider.is_some_and(|p| p != child.provider) {
-            self.set_provider(child.id.clone(), provider.unwrap_or(child.provider), model)?;
+            self.set_provider(
+                child.id.clone(),
+                provider.unwrap_or(child.provider),
+                model,
+                None,
+            )?;
         } else if model.is_some() {
             self.set_options(child.id.clone(), model, child.permission_mode)?;
         }
@@ -6544,6 +6589,29 @@ fn queue_changed(
     )
 }
 
+fn check_model(model: Option<&str>) -> Result<(), ProtoError> {
+    if model.is_some_and(|m| m.is_empty() || m.len() > MAX_MODEL) {
+        return Err(bad(format!("a model name has 1 to {MAX_MODEL} bytes")));
+    }
+    Ok(())
+}
+
+fn set_effort_and_extra(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    (effort, extra): (Option<Effort>, bool),
+) -> Result<(), ProtoError> {
+    let sql = "UPDATE threads SET effort = ?2 WHERE id = ?1";
+    tx.execute(sql, params![thread_id.0, effort.map(effort_to_i)])
+        .map_err(internal)?;
+    let sql = match extra {
+        true => "INSERT OR IGNORE INTO thread_extra(thread_id) VALUES (?1)",
+        false => "DELETE FROM thread_extra WHERE thread_id = ?1",
+    };
+    tx.execute(sql, [&thread_id.0]).map_err(internal)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7306,16 +7374,17 @@ mod tests {
             let Ok(Response::Thread(side)) = made else {
                 panic!("thread")
             };
-            s.set_provider(side.id.clone(), Provider::Grok, None)
+            s.set_provider(side.id.clone(), Provider::Grok, None, None)
                 .unwrap();
             assert_eq!(s.ctx(&side.id).unwrap().thread.tools, None);
-            s.set_provider(side.id.clone(), to, None).unwrap();
+            s.set_provider(side.id.clone(), to, None, None).unwrap();
             let now = s.ctx(&side.id).unwrap().thread;
             assert_eq!((now.provider, now.tools), (to, Some(Vec::new())));
         }
         // Another thread keeps what it has.
         let id = p.default_thread_id;
-        s.set_provider(id.clone(), Provider::Codex, None).unwrap();
+        s.set_provider(id.clone(), Provider::Codex, None, None)
+            .unwrap();
         assert_eq!(s.ctx(&id).unwrap().thread.tools, None);
     }
 

@@ -50,7 +50,8 @@ opencode serve --hostname 127.0.0.1 --port 0
 - The location must be in the create body; the header alone gave the wrong directory, and an empty location aborts the run with "shutdown".
 - **Resume and fallback:** a stored id starting `ses` is looked up; if the lookup fails, Bunshn creates a new session (the prompt then has the conversation from Bunshn's log in front, `handoff.rs`). On a resumed session Bunshn switches the agent and model when they differ from what is wanted. **Another folder:** a session goes on working in the folder it was made in, whatever folder the server or the request names. When `data.location.directory` is not the thread's folder, Bunshn sends `POST /api/session/{id}/move {"directory"}` (204, also when the old folder is gone; tried on 2.6.7) and reads the session again. One that still names another folder is not used: new session, with the conversation.
 - Model: `Thread.model` as a model reference; none keeps OpenCode's default. `ListModels` lists enabled models from `/api/model`.
-- Effort is a model variant (`low … max`); Bunshn picks the nearest one the model offers (Low → `low`/`minimal`/`none`, Medium → `medium`/`default`/`low`, High → `high`/`medium`, XHigh → `xhigh`/`high`/`max`, Max → `max`/`xhigh`/`high`). With no model picked, the variant is applied to the session's default model after creation.
+- Effort is a model variant. The scale is `low`/`minimal`/`none`, `medium`/`default`, `high`, `xhigh`, `max` (the first word the model offers); a level it lacks becomes the next lower one, else its lowest. The variant `persistent` is not a level but the extra mode: it is sent while the thread's switch is on. A `#variant` in a model's name is cut off.
+- `HarnessModels`: `/api/model?location[directory]=…` (and `/api/model/default`) of a private server in `<data>/polish`, kept 10 min; a model's `variants` are its levels. With no model picked, the variant is applied to the session's default model after creation.
 - Agents: `ListAgents` lists visible agents, primaries first, subagents marked. The current agent is the picked one, else the session's, else the first primary (OpenCode's own rule). Plan mode with no pick selects `plan` if offered.
 - A subagent pick keeps the primary agent and sends each prompt as `@name text` with an agent attachment for the mention. In tests the subagent answered directly; with a plugin orchestrator, it may call the `subagent` tool instead.
 
@@ -90,7 +91,7 @@ Questions: none (OpenCode has no question request here).
 
 - Defaults (`defaults.rs`): a short-lived `opencode serve` answers `/api/model/default` once providers load. No effort.
 - Completions (`commands.rs`): a short-lived `opencode serve` in the project folder: `/api/command` as `/name`, `/api/skill` as `$id`, subagents from `/api/agent` as `@name`.
-- Dictation rewrite (`polish.rs`): `opencode run --standalone [-m provider/model[#variant]]` with `OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}`, prompt on stdin, run in `<data>/polish`. A variant needs a model; its word is `low`, `medium` or `high`.
+- Dictation rewrite (`polish.rs`): `opencode run --standalone [-m provider/model[#variant]]` with `OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}`, prompt on stdin, run in `<data>/polish`. A variant needs a model; its word is the model's, else `low`, `medium` or `high`. Never `persistent`: a `#variant` in the model's name is cut off.
 
 ## Plan limits
 

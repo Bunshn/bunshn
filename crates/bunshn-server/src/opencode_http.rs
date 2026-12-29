@@ -27,7 +27,6 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::effort_words,
     acp_adapter::{approval_json, changes_input, input_json, pick_mode, summarize},
     checkpoint::fail_turn,
     goalcheck::{self, Judge, Rounds},
@@ -111,6 +110,8 @@ struct Session {
     /// It runs `LIMITED`, for `Thread.tools`.
     limited: bool,
     effort: Option<Effort>,
+    /// The thread's extra switch when it started.
+    extra: bool,
     picked: Option<String>,
     folders: Vec<String>,
     /// `project_trust::Look::open` that it started with.
@@ -178,7 +179,7 @@ pub struct OpenCodeHttp(Arc<Inner>);
 
 /// `provider/model` (Bunshn's id, as `opencode acp` reports it) to OpenCode's model reference.
 fn model_ref(id: &str, variant: Option<&str>) -> Option<Value> {
-    let (provider, model) = id.split_once('/')?;
+    let (provider, model) = crate::models::plain(id).split_once('/')?;
     let mut v = json!({"providerID": provider, "id": model});
     if let Some(var) = variant {
         v["variant"] = json!(var);
@@ -186,13 +187,16 @@ fn model_ref(id: &str, variant: Option<&str>) -> Option<Value> {
     Some(v)
 }
 
-/// The offered variant nearest to `e`.
-fn pick_variant(offered: &[String], e: Effort) -> Option<String> {
-    effort_words(e)
-        .iter()
-        .find(|w| offered.iter().any(|o| o == *w))
-        .map(|w| (*w).to_owned())
+/// The variant to run: the extra mode's if it is on and there is one, else the nearest to `e`.
+fn pick_variant(offered: &[String], e: Option<Effort>, extra: bool) -> Option<String> {
+    let offered: Vec<&str> = offered.iter().map(String::as_str).collect();
+    if extra && offered.contains(&PERSISTENT) {
+        return Some(PERSISTENT.to_owned());
+    }
+    crate::models::pick_word(&offered, e?)
 }
+
+use crate::models::PERSISTENT;
 
 /// The agent of a thread with limits (`Thread.tools`). One of the user's own could have wider
 /// permissions, which OpenCode puts above those of the config.
@@ -542,6 +546,7 @@ impl OpenCodeHttp {
             model: ctx.thread.model.clone(),
             limited: ctx.thread.tools.is_some(),
             effort: ctx.thread.effort,
+            extra: lock(&self.0.store).extra_on(&ctx.thread.id),
             picked: ctx.thread.agent.clone(),
             folders: ctx.extra_folders(),
             open,
@@ -665,8 +670,8 @@ impl OpenCodeHttp {
             ))
         };
         let variant = |model: Option<&str>| {
-            let e = ctx.thread.effort?;
-            pick_variant(&limits.get(model?)?.1, e)
+            let offered = &limits.get(crate::models::plain(model?))?.1;
+            pick_variant(offered, ctx.thread.effort, session.extra)
         };
 
         let opened = match opened {
@@ -689,7 +694,9 @@ impl OpenCodeHttp {
                 }
                 let model = ctx.thread.model.clone().or_else(|| model_now(&o));
                 let var = variant(model.as_deref());
-                if (ctx.thread.model.is_some() || var.is_some())
+                // It would go on in the extra mode that was turned off.
+                let stays = o["model"]["variant"] == PERSISTENT && var.is_none();
+                if (ctx.thread.model.is_some() || var.is_some() || stays)
                     && let Some(r) = model.as_deref().and_then(|m| model_ref(m, var.as_deref()))
                 {
                     let body = json!({"model": r});
@@ -884,10 +891,12 @@ impl OpenCodeHttp {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
         let _starting = start.lock().await;
         let look = project_trust::look(&self.0.store, ctx).await;
+        let extra = lock(&self.0.store).extra_on(&ctx.thread.id);
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
+                && s.extra == extra
                 && s.picked == ctx.thread.agent
                 && s.folders == ctx.extra_folders()
                 && s.dir == ctx.cwd.replace('\\', "/")
@@ -1865,16 +1874,20 @@ mod tests {
         assert_eq!(models[0].id, "go/glm");
         assert_eq!(limits["go/glm"].0, Some(1000));
         assert_eq!(
-            pick_variant(&limits["go/glm"].1, Effort::XHigh).as_deref(),
+            pick_variant(&limits["go/glm"].1, Some(Effort::XHigh), true).as_deref(),
             Some("high")
         );
         assert_eq!(
-            pick_variant(&limits["go/glm"].1, Effort::Medium).as_deref(),
+            pick_variant(&limits["go/glm"].1, Some(Effort::Medium), false).as_deref(),
             Some("low")
         );
         assert_eq!(
             model_ref("openrouter/a/b", Some("high")),
             Some(json!({"providerID": "openrouter", "id": "a/b", "variant": "high"}))
+        );
+        assert_eq!(
+            model_ref("go/glm#persistent", None),
+            Some(json!({"providerID": "go", "id": "glm"}))
         );
     }
 }

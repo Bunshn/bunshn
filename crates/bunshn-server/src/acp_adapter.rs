@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 };
 
@@ -23,6 +23,7 @@ use crate::{
     checkpoint::fail_turn,
     goalcheck::{self, Judge, Rounds},
     limits::only_reads,
+    models::PERSISTENT,
     project_trust::{self, Look},
     provider::{
         Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, plan_mode,
@@ -162,6 +163,8 @@ struct Session {
     thread_id: ThreadId,
     model: Option<String>,
     effort: Option<Effort>,
+    /// The thread's extra switch when it started.
+    extra: bool,
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     folders: Vec<String>,
@@ -240,6 +243,34 @@ impl AcpAdapter {
 
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
         f(lock(&self.0.threads).entry(id.clone()).or_default())
+    }
+
+    /// Whether the session is to run in OpenCode's extra mode; the other harnesses have none.
+    fn extra_of(&self, ctx: &ThreadCtx) -> bool {
+        ctx.thread.provider == Provider::OpenCode && lock(&self.0.store).extra_on(&ctx.thread.id)
+    }
+
+    /// The models of the harness, from a session in `dir` that gets no prompt.
+    pub async fn harness_models(&self, dir: &Path) -> anyhow::Result<crate::models::List> {
+        let spec = &self.0.spec;
+        let mut cmd = Command::new(&spec.bin);
+        cmd.args(&spec.args).current_dir(dir);
+        // Dropped, also when the ask is given up, it ends with all it started.
+        let proc = AcpProcess::spawn(cmd, |_| {})?;
+        proc.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "bunshn", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+        let params = json!({"cwd": dir, "mcpServers": []});
+        let (_, session) = self.new_session(&proc, params).await?;
+        proc.kill();
+        Ok(crate::models::parse_acp(&session))
     }
 
     /// The id of a copy of session `id` in the thread's folder.
@@ -322,6 +353,7 @@ impl AcpAdapter {
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             effort: ctx.thread.effort,
+            extra: self.extra_of(ctx),
             picked: ctx.thread.agent.clone(),
             folders,
             open: look.open,
@@ -474,20 +506,26 @@ impl AcpAdapter {
             // The options as last returned: a model change can change the effort levels offered.
             let mut options = opened;
             if let Some(model) = &ctx.thread.model {
-                options = set("model", model.clone())
+                // OpenCode would take a `#variant` in the name.
+                let model = match ctx.thread.provider {
+                    Provider::OpenCode => crate::models::plain(model),
+                    _ => model,
+                };
+                options = set("model", model.to_owned())
                     .await
                     .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
             }
-            if let Some(e) = ctx.thread.effort {
-                match pick_effort(&options, e) {
-                    Some((id, value)) => {
-                        let req = json!({"sessionId": session_id, "configId": id, "value": value});
-                        if let Err(err) = proc.request("session/set_config_option", req).await {
-                            eprintln!("{}: could not set effort {value}: {err}", spec.name);
-                        }
+            match pick_effort(&options, ctx.thread.effort, session.extra) {
+                Some((id, value)) => {
+                    let req = json!({"sessionId": session_id, "configId": id, "value": value});
+                    if let Err(err) = proc.request("session/set_config_option", req).await {
+                        eprintln!("{}: could not set effort {value}: {err}", spec.name);
                     }
-                    None => eprintln!("{}: the session offers no effort option", spec.name),
                 }
+                None if ctx.thread.effort.is_some() => {
+                    eprintln!("{}: the session offers no such effort", spec.name);
+                }
+                None => {}
             }
             anyhow::Ok(())
         };
@@ -578,10 +616,12 @@ impl AcpAdapter {
         let _starting = start.lock().await;
         let mut look = self.look(ctx).await;
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
+        let extra = self.extra_of(ctx);
         if let Some(s) = existing {
             if s.model == ctx.thread.model
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
+                && s.extra == extra
                 && s.picked == ctx.thread.agent
                 && s.folders == granted(&self.0.spec, ctx)
                 && s.cwd == ctx.cwd
@@ -1265,20 +1305,10 @@ fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
     (models, opt["currentValue"].as_str().map(str::to_owned))
 }
 
-/// The words a harness may use for `e`, best first.
-pub(crate) fn effort_words(e: Effort) -> &'static [&'static str] {
-    match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
-    }
-}
-
 /// The effort option (`thought_level` category: OpenCode `effort`, Grok `reasoning_effort`) and
-/// its offered value nearest to `e`, as `(configId, value)`.
-fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
+/// the value to set, as `(configId, value)`: the extra mode's if `extra` is on and there is one,
+/// else the offered one nearest to `e`. With neither, only to leave the extra mode.
+fn pick_effort(res: &Value, e: Option<Effort>, extra: bool) -> Option<(String, String)> {
     let opt = res["configOptions"]
         .as_array()
         .into_iter()
@@ -1292,9 +1322,18 @@ fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
         .flatten()
         .filter_map(|v| v["value"].as_str())
         .collect();
-    let wanted = effort_words(e);
-    let value = wanted.iter().find(|w| offered.contains(w))?;
-    Some((opt["id"].as_str()?.to_owned(), (*value).to_owned()))
+    let value = if extra && offered.contains(&PERSISTENT) {
+        PERSISTENT.to_owned()
+    } else if let Some(e) = e {
+        crate::models::pick_word(&offered, e)?
+    } else if opt["currentValue"] == PERSISTENT {
+        let mut others = offered.iter().filter(|o| **o != PERSISTENT);
+        let first = others.clone().next();
+        (*others.find(|o| **o == "default").or(first)?).to_owned()
+    } else {
+        return None;
+    };
+    Some((opt["id"].as_str()?.to_owned(), value))
 }
 
 /// The mode to set: the picked agent, else the permission mode's mode when the session offers
@@ -1865,15 +1904,24 @@ mod tests {
     fn effort_choice() {
         let grok = json!({"configOptions": [{"id": "reasoning_effort", "options": [
             {"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}]});
-        let pick = |r: &Value, e| pick_effort(r, e).map(|(_, v)| v);
+        let pick = |r: &Value, e| pick_effort(r, Some(e), false).map(|(_, v)| v);
         assert_eq!(pick(&grok, Effort::Max).as_deref(), Some("xhigh"));
         assert_eq!(pick(&grok, Effort::Low).as_deref(), Some("low"));
         let oc = json!({"configOptions": [{"id": "effort", "category": "thought_level",
             "options": [{"value": "none"}, {"value": "high"}, {"value": "default"}]}]});
         assert_eq!(pick(&oc, Effort::Medium).as_deref(), Some("default"));
         assert_eq!(pick(&oc, Effort::Max).as_deref(), Some("high"));
-        assert_eq!(pick_effort(&oc, Effort::High).unwrap().0, "effort");
-        assert!(pick_effort(&json!({}), Effort::High).is_none());
+        assert_eq!(
+            pick_effort(&oc, Some(Effort::High), false).unwrap().0,
+            "effort"
+        );
+        assert!(pick_effort(&json!({}), Some(Effort::High), false).is_none());
+        let on = json!({"configOptions": [{"id": "effort", "currentValue": "persistent",
+            "options": [{"value": "high"}, {"value": "persistent"}]}]});
+        let set = |e, extra| pick_effort(&on, e, extra).map(|p| p.1);
+        assert_eq!(set(None, true).as_deref(), Some("persistent"));
+        assert_eq!(set(None, false).as_deref(), Some("high"));
+        assert_eq!(set(Some(Effort::Max), false).as_deref(), Some("high"));
     }
 
     #[test]

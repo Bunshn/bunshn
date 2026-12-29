@@ -134,8 +134,11 @@ impl Fake {
                 continue;
             }
             if v["request"]["subtype"] == "get_settings" {
+                // `fake-settings.json` has what it applies.
+                let applied = fs::read_to_string("fake-settings.json").unwrap_or("{}".into());
+                let applied: Value = serde_json::from_str(&applied).unwrap();
                 let done = json!({"type": "control_response", "response": {"subtype": "success",
-                    "request_id": v["request_id"], "response": {}}});
+                    "request_id": v["request_id"], "response": applied}});
                 self.emit(&[done.to_string()]);
                 continue;
             }
@@ -662,6 +665,16 @@ fn main() {
                         .replace("\"commands\":[", &own)
                     })
                     .collect();
+                // `fake-models.json` takes the place of the recorded models.
+                let lines = match fs::read_to_string("fake-models.json") {
+                    Ok(models) => {
+                        let mut v: Value = serde_json::from_str(&lines[0]).unwrap();
+                        v["response"]["response"]["models"] =
+                            serde_json::from_str(&models).unwrap();
+                        vec![v.to_string()]
+                    }
+                    Err(_) => lines,
+                };
                 fake.emit(&lines);
             }
         }

@@ -15,9 +15,10 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, GoalStatus, ModelInfo, PermissionMode,
-    PlanEntry, PlanStatus, ProjectId, ProtoError, Question, QuestionOption, Role, Thread, ThreadId,
-    ThreadStatus, ToolServer, ToolServerState, TurnId, Usage,
+    ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
+    PermissionMode, PlanEntry, PlanStatus, ProjectId, ProtoError, Provider, Question,
+    QuestionOption, Role, Thread, ThreadId, ThreadStatus, ToolServer, ToolServerState, TurnId,
+    Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -463,10 +464,15 @@ impl CodexAdapter {
         self.ask("skills/list", json!({"cwds": [cwd]})).await
     }
 
+    /// `config/read` and `model/list` as they are.
+    pub async fn config_and_models(&self) -> anyhow::Result<(Value, Value)> {
+        let config = self.ask("config/read", json!({})).await?;
+        Ok((config, self.ask("model/list", json!({})).await?))
+    }
+
     /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.
     pub async fn default_model(&self) -> anyhow::Result<crate::defaults::Default> {
-        let config = self.ask("config/read", json!({})).await?;
-        let list = self.ask("model/list", json!({})).await?;
+        let (config, list) = self.config_and_models().await?;
         Ok(crate::defaults::parse_codex(&config, &list))
     }
 
@@ -736,6 +742,35 @@ impl CodexAdapter {
         }
     }
 
+    /// The effort word to send with a turn, if any, and what the thread has to be told once the
+    /// extra mode is off again: Codex keeps the effort of the turn before.
+    fn turn_effort(&self, ctx: &ThreadCtx) -> (Option<String>, Option<String>) {
+        let store = lock(&self.0.store);
+        let model = ctx.thread.model.as_deref();
+        let info = store.listed_model(Provider::Codex, model);
+        let own = ctx.thread.effort;
+        let after = store.config(&after_ultra(&ctx.thread.id));
+        if store.extra_on(&ctx.thread.id)
+            && let Some(m) = info.as_ref().filter(|m| m.extra.is_some())
+        {
+            let default = m.default_effort.unwrap_or(Effort::Medium);
+            let default = crate::models::word(Some(m), Provider::Codex, default);
+            return (Some(crate::models::ULTRA.to_owned()), default);
+        }
+        let word = own.and_then(|e| crate::models::word(info.as_ref(), Provider::Codex, e));
+        (word.or(after), None)
+    }
+
+    fn keep_after_ultra(&self, thread: &ThreadId, word: Option<String>) {
+        let mut store = lock(&self.0.store);
+        let key = after_ultra(thread);
+        if store.config(&key) != word
+            && let Err(e) = store.set_config(&key, word.as_deref())
+        {
+            eprintln!("codex: {}", e.message);
+        }
+    }
+
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         let opened = async {
@@ -830,11 +865,9 @@ impl CodexAdapter {
         if let Some(m) = &ctx.thread.model {
             p["model"] = json!(m);
         }
-        if let Some(e) = ctx.thread.effort {
-            p["effort"] = json!(crate::polish::effort_word(
-                bunshn_protocol::Provider::Codex,
-                e
-            ));
+        let (effort, after) = self.turn_effort(&ctx);
+        if let Some(e) = effort {
+            p["effort"] = json!(e);
         }
         match proc.rpc.request("turn/start", p).await {
             Ok(res) => {
@@ -852,6 +885,8 @@ impl CodexAdapter {
                     r.codex_turn = id.clone();
                     r.interrupting
                 });
+                // After the turn has its name, which a steer needs.
+                self.keep_after_ultra(&ctx.thread.id, after);
                 if late && let Some(id) = id {
                     self.send_interrupt(&proc, &codex_thread, &id);
                 } else if let Some(run) = &ctx.goal {
@@ -2212,6 +2247,11 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
 }
 
 /// Where the store has which Codex thread was given the project's instructions. Until it compacts.
+/// The key of the effort to send once a thread is out of Codex's extra mode.
+fn after_ultra(thread: &ThreadId) -> String {
+    format!("codex_after_ultra:{}", thread.0)
+}
+
 fn told_key(thread: &ThreadId) -> String {
     format!("codex_told:{}", thread.0)
 }

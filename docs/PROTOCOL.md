@@ -187,7 +187,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SetThreadProvider{thread_id, provider, model}` | `Ok` | `ThreadUpdated`; with nothing said yet also `MessageAppended` ("Switched to X"). Otherwise `Thread.handoff` is set: the new agent gets the conversation with the next message (see "Handoff"). Going back before that finds the old session; same provider: as `SetThreadOptions`. Refused while not Idle |
 | `SetThreadAgent{thread_id, agent}` | `Ok` | `ThreadUpdated` |
 | `SetThreadEffort{thread_id, effort}` | `Ok` | `ThreadUpdated` |
-| `SetThreadExtra{thread_id, on}` | `Ok` | `RunDefaults`, if it changed. The harness's own extra mode (`ExtraMode`) for the thread. A new harness turns it off; a fork or sub-thread that the user starts takes the parent's, one that an agent starts never does. Stored; the agents do not get it yet. Send it only after `RunDefaults` (v40) |
+| `SetThreadExtra{thread_id, on}` | `Ok` | `RunDefaults`, if it changed. The harness's own extra mode (`ExtraMode`) for the thread. A new harness turns it off; a fork or sub-thread that the user starts takes the parent's, one that an agent starts never does. Stored; it applies from the next turn. A model that lacks the mode runs with the thread's effort. Send it only after `RunDefaults` (v40) |
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. A goal that works there pauses after its round. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
@@ -407,7 +407,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 |---|---|---|
 | `ListHarnesses` | `Harnesses` | none |
 | `HarnessDefault{provider}` | `DefaultModel{model, effort}` | none |
-| `HarnessModels{provider}` | `HarnessModels(Vec<HarnessModel{id, name, efforts?, default_effort?, extra?}>)` | none. Without a thread: each model, its `EffortLevel{effort, word}`s (none given: the harness does not say; an empty list: it has none), and its `ExtraMode{name, note, replaces_effort}`. Not supported yet: answers with an error. Send it only after `RunDefaults` (v40) |
+| `HarnessModels{provider}` | `HarnessModels(Vec<HarnessModel{id, name, efforts?, default_effort?, extra?}>)` | none. Without a thread: each model, its `EffortLevel{effort, word}`s (none given: the harness does not say; an empty list: it has none), and its `ExtraMode{name, note, replaces_effort}`. Asked in Bunshn's own folder and kept 10 minutes; an error if the harness is missing or does not answer. Grok and Antigravity say the levels of their current model only. Send it only after `RunDefaults` (v40) |
 | `ListModels{thread_id}` | `Models{models, current}` | none |
 | `ListAgents{thread_id}` | `Agents{agents, current}` | none |
 | `ListCommands{project_id, provider}` | `Commands` | none |
@@ -439,7 +439,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ResumeAtReset{thread_id}` | `Ok`; an error unless a usage limit stops the thread and its reset is known | `LimitStopChanged`. The server sends the thread "[Bunshn] Continue where you left off." one minute after the reset, whether or not a client is connected; its queue waits until then and follows (v20) |
 | `CancelResume{thread_id}` | `Ok` | `LimitStopChanged`. The thread stays stopped (v20), and a goal that waited with it is paused: `GoalChanged` |
 | `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v20). Only this and the planned continuation take a goal that the limit stopped along, never a prompt's text |
-| `GoOnWith{thread_id, provider, model?, effort?, extra}` | `Ok` | As `GoOn`, on the harness, model and effort picked. Not supported yet: answers with an error. Send it only after `RunDefaults` (v40) |
+| `GoOnWith{thread_id, provider, model?, effort?, extra}` | `Ok` | As `GoOn`, on the harness, model, effort and extra switch picked, in one step: if it cannot begin, the thread is as it was. Send it only after `RunDefaults` (v40) |
 | `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now whose plan was not taken back, goes on after the reset if that is less than a day away (v20) |
 | `SetGoal{thread_id, text, cap, anyway}` | `Ok`, or `GoalWouldEnd(names)` when it would end what Claude runs in the background (send it again with `anyway`) | `GoalChanged`, then those of `SendPrompt`. Without `cap`: a new goal for an idle thread, with the machine's caps, which starts at once. With `cap`: the one it has gets this text and these caps; the counts go on, and a round that runs starts again. Not in Plan mode or a side chat (v31) |
 | `PauseGoal{thread_id}` | `Ok` | `GoalChanged` and the end of the turn. The goal stays, also one that waits for a usage limit: it no longer goes on with its thread (v31) |

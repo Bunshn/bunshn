@@ -5,9 +5,9 @@ use bunshn_protocol::{
     AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildEffort, ChildOf, ChildReport,
     ClientInfo, ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
     EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
-    Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo,
-    MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState,
-    Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
+    HarnessModel, Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome,
+    MessageTo, MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus,
+    PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
     ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
     ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
 };
@@ -25247,5 +25247,344 @@ async fn a_codex_sub_thread_gets_a_dollar_skill() {
     assert!(turn.contains(r#""name":"pdf""#), "{turn}");
     assert!(turn.contains(r#""type":"skill""#), "{turn}");
     assert!(!turn.contains(r#""name":"doc""#), "{turn}");
+    server.shutdown().await;
+}
+
+// ---- what each harness can run with: models, effort levels and its extra mode ----
+
+async fn listed(rig: &mut Rig, provider: Provider) -> Vec<HarnessModel> {
+    let req = Request::HarnessModels { provider };
+    match rig.call(req).await {
+        Response::HarnessModels(models) => models,
+        other => panic!("expected models, got {other:?}"),
+    }
+}
+
+/// A model's row: its id, its levels as the harness words them, its default, its extra mode.
+fn row(m: &HarnessModel) -> String {
+    let efforts = m.efforts.as_ref().map(|l| {
+        let words: Vec<&str> = l.iter().map(|l| l.word.as_str()).collect();
+        words.join(",")
+    });
+    let extra = m.extra.as_ref().map(|x| (&x.name, x.replaces_effort));
+    format!("{} {efforts:?} {:?} {extra:?}", m.id, m.default_effort)
+}
+
+fn rows(models: &[HarnessModel]) -> Vec<String> {
+    models.iter().map(row).collect()
+}
+
+/// What the fake Claude lists and applies when Bunshn asks it in its own folder.
+fn claude_lists(data: &Path) {
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    let model = |value: &str, resolved: &str, levels: &[&str]| {
+        let mut m = serde_json::json!({"value": value, "resolvedModel": resolved,
+            "displayName": value});
+        if !levels.is_empty() {
+            m["supportsEffort"] = true.into();
+            m["supportedEffortLevels"] = levels.into();
+        }
+        m
+    };
+    let models = serde_json::json!([
+        model("default", "claude-opus-5-5", &all),
+        model("opus", "claude-opus-5-5", &all),
+        model("opus47", "claude-opus-4-7", &all),
+        model("sonnet46", "claude-sonnet-4-6", &["high", "max"]),
+        model("haiku45", "claude-haiku-4-5-20251001", &[]),
+    ]);
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("fake-models.json"), models.to_string()).unwrap();
+    let applied = serde_json::json!({"applied": {"model": "claude-opus-5-5",
+        "ultracodeAvailable": true}});
+    std::fs::write(polish.join("fake-settings.json"), applied.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_harness_lists_its_models_and_the_list_is_kept() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = Server::start(Config {
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    let ultracode = r#"Some(("Ultracode", false))"#;
+    let all = r#"Some("low,medium,high,xhigh,max")"#;
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::ClaudeCode).await),
+        [
+            format!("opus {all} Some(Medium) {ultracode}"),
+            format!("opus47 {all} Some(XHigh) {ultracode}"),
+            r#"sonnet46 Some("high,max") Some(High) None"#.to_owned(),
+            r#"haiku45 Some("") None None"#.to_owned(),
+        ]
+    );
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::Codex).await),
+        [
+            format!("gpt-6-luna {all} Some(Medium) None"),
+            format!(r#"gpt-5.6-terra {all} Some(Medium) Some(("Ultra", true))"#),
+            r#"gpt-5.6-luna Some("high,max") Some(High) None"#.to_owned(),
+        ]
+    );
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::OpenCode).await),
+        [
+            r#"opencode-go/glm-5.3-flash Some("low,high") None None"#,
+            r#"opencode-go/astra Some("high,max") None Some(("Persistent", true))"#,
+            r#"opencode-go/nano Some("") None None"#,
+        ]
+    );
+    // Only the model that the session is on says its levels.
+    let grok = listed(&mut rig, Provider::Grok).await;
+    assert_eq!(
+        rows(&grok[..2]),
+        [
+            r#"grok-4.7 Some("low,medium,high,xhigh") Some(High) None"#,
+            "grok-4.7-build-fast None None None",
+        ]
+    );
+    let agy = listed(&mut rig, Provider::Antigravity).await;
+    assert_eq!(
+        row(&agy[0]),
+        r#"gemini-4-neon Some("low,medium,high,xhigh") Some(High) None"#
+    );
+
+    // Asked once, however often a client asks.
+    listed(&mut rig, Provider::ClaudeCode).await;
+    let log = std::fs::read_to_string(data.join("polish/fake-claude.log")).unwrap();
+    assert_eq!(log.matches("args:").count(), 1, "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_that_does_not_list_is_an_error() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("hang-start"), "").unwrap();
+    let mut config = fake_config(&data, Some(dir.join("no-such-claude")));
+    // Long enough for the process to start and say it hangs, also on a busy computer.
+    config.timeouts.models = Duration::from_secs(10);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for (provider, why) in [
+        (Provider::ClaudeCode, "not installed"),
+        (Provider::Grok, "took too long"),
+    ] {
+        let req = Request::HarnessModels { provider };
+        let e = rig.try_call(req).await.unwrap_err();
+        assert!(e.message.contains(why), "{provider:?}: {}", e.message);
+    }
+    // It was ended with the ask.
+    let log = || std::fs::read_to_string(polish.join("fake-acp.log")).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = log().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(log().len(), before);
+    server.shutdown().await;
+}
+
+async fn run_with(rig: &mut Rig, model: &str, effort: Option<Effort>, extra: bool) {
+    let thread_id = rig.thread.clone();
+    let options = Request::SetThreadOptions {
+        thread_id: thread_id.clone(),
+        model: Some(model.into()),
+        permission_mode: PermissionMode::Default,
+    };
+    rig.call(options).await;
+    let thread_id_ = thread_id.clone();
+    let effort = Request::SetThreadEffort {
+        thread_id: thread_id_,
+        effort,
+    };
+    rig.call(effort).await;
+    let extra = Request::SetThreadExtra {
+        thread_id,
+        on: extra,
+    };
+    rig.call(extra).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_gets_the_models_levels_and_the_mode() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    // How the newest Claude was started.
+    let started = |rig: &Rig| {
+        let log = rig.fake_log();
+        let args = log.lines().rfind(|l| l.starts_with("args:"));
+        args.unwrap().to_owned()
+    };
+    // Off is said too: a project's settings file cannot turn it on.
+    rig.turn("[text]").await;
+    assert!(
+        started(&rig).contains(r#""ultracode":false"#),
+        "{}",
+        started(&rig)
+    );
+    listed(&mut rig, Provider::ClaudeCode).await;
+
+    type Case<'a> = (&'a str, Option<Effort>, bool, Option<&'a str>, bool);
+    let cases: [Case; 6] = [
+        ("haiku45", Some(Effort::High), false, None, false),
+        ("sonnet46", Some(Effort::Low), false, Some("high"), false),
+        (
+            "claude-haiku-4-5-20251001",
+            Some(Effort::Max),
+            true,
+            None,
+            false,
+        ),
+        ("opus", Some(Effort::Low), true, Some("low"), true),
+        ("opus", Some(Effort::Low), false, Some("low"), false),
+        ("opus", Some(Effort::Low), true, Some("low"), true),
+    ];
+    for (model, effort, extra, word, ultra) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("[text]").await;
+        let args = started(&rig);
+        let sent = args
+            .split_once("--effort ")
+            .and_then(|a| a.1.split_whitespace().next());
+        assert_eq!(sent, word, "{model} {effort:?}: {args}");
+        let said = format!(r#""ultracode":{ultra}"#);
+        assert!(args.contains(&said), "{model} {extra}: {args}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_max_and_ultra() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    listed(&mut rig, Provider::Codex).await;
+    type Case<'a> = (&'a str, Option<Effort>, bool, &'a str);
+    let cases: [Case; 6] = [
+        ("gpt-6-luna", Some(Effort::Max), false, "max"),
+        ("gpt-5.6-luna", Some(Effort::Low), false, "high"),
+        ("gpt-5.6-terra", Some(Effort::Low), true, "ultra"),
+        ("gpt-5.6-terra", Some(Effort::Low), false, "low"),
+        // It has no such mode: the switch does nothing.
+        ("gpt-6-luna", Some(Effort::High), true, "high"),
+        ("gpt-5.6-terra", None, true, "ultra"),
+    ];
+    let sent = |rig: &Rig| {
+        let log = rig.codex_log();
+        let turn = log.lines().rfind(|l| l.starts_with("turn "));
+        let turn: serde_json::Value = serde_json::from_str(&turn.unwrap()[5..]).unwrap();
+        turn["effort"].as_str().map(str::to_owned)
+    };
+    for (model, effort, extra, word) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("[text]").await;
+        assert_eq!(
+            sent(&rig).as_deref(),
+            Some(word),
+            "{model} {effort:?} {extra}"
+        );
+    }
+    // Codex keeps the effort of the turn before: off again has to say one.
+    run_with(&mut rig, "gpt-5.6-terra", None, false).await;
+    rig.turn("[text]").await;
+    assert_eq!(sent(&rig).as_deref(), Some("medium"));
+    rig.turn("[text]").await;
+    assert_eq!(sent(&rig), None);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_gets_persistent_and_no_variant_from_a_model_name() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    // The variant of the newest request that names a model.
+    let sent = |rig: &Rig| {
+        let log = http_log(rig);
+        let mut named = log
+            .lines()
+            .filter(|l| l.starts_with("create ") || l.starts_with("model "));
+        let line = named.next_back().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
+        body["model"]["variant"].as_str().map(str::to_owned)
+    };
+    let astra = "opencode-go/astra";
+    type Case<'a> = (&'a str, Option<Effort>, bool, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (astra, Some(Effort::Low), false, Some("high")),
+        (astra, Some(Effort::Max), true, Some("persistent")),
+        (astra, None, false, None),
+        (
+            "opencode-go/glm-5.3-flash",
+            Some(Effort::High),
+            true,
+            Some("high"),
+        ),
+        ("opencode-go/glm-5.3-flash#persistent", None, false, None),
+    ];
+    for (model, effort, extra, variant) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("hello").await;
+        assert_eq!(sent(&rig).as_deref(), variant, "{model} {effort:?} {extra}");
+    }
+    assert!(
+        !http_log(&rig).contains("#persistent"),
+        "{}",
+        http_log(&rig)
+    );
+    server.shutdown().await;
+}
+
+/// The limit card's choice: switched and gone on in one step, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_on_with_switches_and_keeps_the_goal_going() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    let id = rig.thread.clone();
+    let go = |model: String| Request::GoOnWith {
+        thread_id: id.clone(),
+        provider: Provider::Grok,
+        model: Some(model),
+        effort: Some(Effort::High),
+        extra: true,
+    };
+    let before = thread_now(&rig).await;
+    rig.try_call(go("m".repeat(300))).await.unwrap_err();
+    assert_eq!(thread_now(&rig).await, before);
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let count = |sql: &str| -> u32 { db.query_row(sql, [&id.0], |r| r.get(0)).unwrap() };
+    let stops = "SELECT COUNT(*) FROM limit_stops WHERE thread_id = ?1 AND open = 1";
+    let on = "SELECT COUNT(*) FROM thread_extra WHERE thread_id = ?1";
+    assert_eq!((count(stops), count(on)), (1, 0));
+    assert_eq!(
+        goal_of(&rig, &id).await.unwrap().status,
+        GoalStatus::Limited
+    );
+
+    rig.events.clear();
+    assert_eq!(rig.call(go("grok-4.7".into())).await, Response::Ok);
+    goal_goes_on(&mut rig).await;
+    // The new agent counts its own rounds from 1, and its second one fails as `[limit 2]` says.
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.rounds.len(), 4, "{g:?}");
+    let t = thread_now(&rig).await;
+    assert_eq!(
+        (t.provider, t.model.as_deref(), t.effort),
+        (Provider::Grok, Some("grok-4.7"), Some(Effort::High))
+    );
+    assert_eq!((count(stops), count(on)), (0, 1));
     server.shutdown().await;
 }

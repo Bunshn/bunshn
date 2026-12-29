@@ -35,6 +35,7 @@ mod lsp;
 mod marketplaces;
 pub mod mcp;
 mod merge;
+mod models;
 mod moving;
 mod near;
 mod notes;
@@ -161,6 +162,8 @@ pub struct Timeouts {
     pub limits_again: Duration,
     /// How often what is due is looked for.
     pub tick: Duration,
+    /// How long a harness may take to list its models (`Request::HarnessModels`).
+    pub models: Duration,
 }
 
 impl Default for Timeouts {
@@ -171,6 +174,7 @@ impl Default for Timeouts {
             hello: HELLO_TIMEOUT,
             limits_again: Duration::from_secs(10),
             tick: Duration::from_secs(20),
+            models: Duration::from_secs(45),
         }
     }
 }
@@ -187,6 +191,11 @@ enum IfRestarting {
     /// The user has a thread that a usage limit stopped go on now, in Bunshn's words. `goal`: the
     /// limit stopped its goal too, which goes on with it.
     GoOn { goal: bool },
+    /// `GoOn` on what the user picked (`Request::GoOnWith`), which is set as the turn begins.
+    GoOnWith {
+        goal: bool,
+        to: bunshn_protocol::RunsWith,
+    },
     /// It works on the thread's goal, because a user said so (`goal.rs`). `again`: by itself,
     /// since the user changed the goal, unless it was stopped meanwhile.
     Goal { again: bool },
@@ -210,6 +219,8 @@ struct Core {
     antigravity: AcpAdapter,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
+    /// Held while a harness is asked for its models.
+    asking: [tokio::sync::Mutex<()>; 5],
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
@@ -342,7 +353,9 @@ impl Core {
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
-            IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
+            IfRestarting::Resume | IfRestarting::GoOn { .. } | IfRestarting::GoOnWith { .. } => {
+                false
+            }
             IfRestarting::Goal { .. } => true,
         };
         let queued = match &keep {
@@ -385,6 +398,8 @@ impl Core {
         if commands::is_clear(&text) && (user || !lock(&self.store).asks(&thread_id)) {
             return self.clear_context(&thread_id, &text).await;
         }
+        // Its harness changed: the agent it had must not stay.
+        let mut switched = false;
         let (ctx, turn_id) = {
             let mut store = lock(&self.store);
             if !user && store.asks(&thread_id) {
@@ -399,10 +414,13 @@ impl Core {
             }
             // A goal that a usage limit held up goes on with its thread, if it is the user or the
             // user's plan that has it go on. Not by the text: anybody can write that.
-            let by_user = matches!(keep, IfRestarting::Resume | IfRestarting::GoOn { .. });
+            let by_user = matches!(
+                keep,
+                IfRestarting::Resume | IfRestarting::GoOn { .. } | IfRestarting::GoOnWith { .. }
+            );
             let held = match keep {
                 IfRestarting::Resume => store.goal_limited(&thread_id),
-                IfRestarting::GoOn { goal } => goal,
+                IfRestarting::GoOn { goal } | IfRestarting::GoOnWith { goal, .. } => goal,
                 _ => false,
             };
             // The same for one that waits for its worktree (`setup.rs`).
@@ -415,13 +433,18 @@ impl Core {
                     IfRestarting::GoOn { goal: false } => {
                         store.queue_prompt(&thread_id, &text, false)
                     }
-                    IfRestarting::GoOn { .. } | IfRestarting::Goal { .. } => {
-                        Err(bad(match store.restarting {
-                            true => "Bunshn is restarting to update",
-                            false => "the thread waits for its worktree",
-                        }))
-                    }
+                    IfRestarting::GoOn { .. }
+                    | IfRestarting::GoOnWith { .. }
+                    | IfRestarting::Goal { .. } => Err(bad(match store.restarting {
+                        true => "Bunshn is restarting to update",
+                        false => "the thread waits for its worktree",
+                    })),
                 };
+            }
+            // Under the same lock as the turn's begin, and before anything takes the limit away.
+            if let IfRestarting::GoOnWith { to, .. } = &keep {
+                switched = store.go_to(&thread_id, to)?;
+                store.user_sent_on(&thread_id)?;
             }
             let run = match keep {
                 IfRestarting::Goal { again } => {
@@ -458,6 +481,9 @@ impl Core {
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
         };
+        if switched {
+            self.end_session(&thread_id).await;
+        }
         self.run_turn(ctx, turn_id, text, Vec::new()).await
     }
 
@@ -942,6 +968,29 @@ impl Core {
                     .await?;
                 Ok(Response::Ok)
             }
+            Request::GoOnWith {
+                thread_id,
+                provider,
+                model,
+                effort,
+                extra,
+            } => {
+                let goal = lock(&self.store).goal_limited(&thread_id);
+                let to = bunshn_protocol::RunsWith {
+                    provider,
+                    model,
+                    effort,
+                    extra,
+                };
+                let go = resume::GO_ON.to_owned();
+                self.start_prompt(thread_id, go, IfRestarting::GoOnWith { goal, to })
+                    .await?;
+                Ok(Response::Ok)
+            }
+            Request::HarnessModels { provider } => self
+                .harness_models(provider)
+                .await
+                .map(Response::HarnessModels),
             Request::Interrupt { thread_id } => {
                 self.stop_turn(&thread_id).await?;
                 Ok(Response::Ok)
@@ -1150,14 +1199,18 @@ impl Core {
                 text,
             } => {
                 let bin = self.bin(provider)?;
-                let data = lock(&self.store).data_dir().to_path_buf();
+                let (data, effort) = {
+                    let store = lock(&self.store);
+                    let word = |e| store.effort_word(provider, model.as_deref(), e);
+                    (store.data_dir().to_path_buf(), effort.and_then(word))
+                };
                 tokio::task::spawn_blocking(move || {
                     polish::run(
                         &data,
                         &bin,
                         provider,
                         model.as_deref(),
-                        effort,
+                        effort.as_deref(),
                         &instruction,
                         &text,
                     )
@@ -1591,6 +1644,44 @@ impl Core {
                 res
             }
         }
+    }
+
+    /// `Request::HarnessModels`: the kept list, else asked now, one ask at a time per harness.
+    async fn harness_models(
+        &self,
+        provider: Provider,
+    ) -> Result<Vec<bunshn_protocol::HarnessModel>, ProtoError> {
+        if let Some(models) = lock(&self.store).listed(provider) {
+            return Ok(models);
+        }
+        let _asking = self.asking[provider as usize].lock().await;
+        if let Some(models) = lock(&self.store).listed(provider) {
+            return Ok(models);
+        }
+        let bin = self.bin(provider)?;
+        let dir = polish::folder(lock(&self.store).data_dir());
+        let dir = dir.map_err(|e| internal_err(e.into()))?;
+        let ask = async {
+            match provider {
+                Provider::ClaudeCode => models::claude(&bin, &dir).await,
+                Provider::OpenCode => models::opencode(&bin, &dir).await,
+                Provider::Codex => models::codex(&self.codex).await,
+                Provider::Grok => self.grok.harness_models(&dir).await,
+                Provider::Antigravity => self.antigravity.harness_models(&dir).await,
+            }
+        };
+        // Given up, the processes it started end with it.
+        let list = match tokio::time::timeout(self.timeouts.models, ask).await {
+            Ok(list) => list,
+            Err(late) => Err(late.into()),
+        };
+        let list = list.map_err(|e| {
+            let why = commands::why(&e);
+            bad(format!("could not list the models: {why}"))
+        })?;
+        let models = list.models.clone();
+        lock(&self.store).keep_models(provider, list);
+        Ok(models)
     }
 
     /// The folder a project's harnesses are asked in.
@@ -2204,6 +2295,7 @@ impl Server {
             grok: AcpAdapter::new(store.clone(), grok_spec),
             antigravity: AcpAdapter::new(store.clone(), antigravity_spec),
             bins,
+            asking: Default::default(),
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
             ruled: Default::default(),
