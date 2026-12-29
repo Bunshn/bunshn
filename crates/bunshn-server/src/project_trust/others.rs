@@ -123,8 +123,8 @@ pub fn codex_has_project_skills(cwd: &Path) -> bool {
 }
 
 /// Whether Codex loads something from the folder `skills`, or that cannot be told. As 0.180.0
-/// does (tried, `real_codex_is_told_of_no_skill`): a file named `SKILL.md`, in these very letters,
-/// at most 6 folders down, also behind a link to a folder, but in none that starts with a dot.
+/// does (tried): a file named `SKILL.md`, in these very letters, at most 6 folders down, also
+/// behind a link to a folder, but in none that starts with a dot.
 fn holds_a_skill(skills: &Path) -> bool {
     let (mut left, mut todo) = (2000, vec![(skills.to_path_buf(), 0)]);
     while let Some((dir, depth)) = todo.pop() {
@@ -138,6 +138,10 @@ fn holds_a_skill(skills: &Path) -> bool {
                 return true;
             };
             let name = entry.file_name();
+            // A plain file needs no second look, and there can be many.
+            if name != "SKILL.md" && entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             match near::metadata(entry.path()) {
                 Ok(m) if m.is_dir() => {
                     if depth < 6 && !name.to_string_lossy().starts_with('.') {
@@ -1935,6 +1939,32 @@ mod tests {
             write(&dir, &format!("{name}/skills/a2/SKILL.md"), "x");
             assert!(codex_has_project_skills(&sub), "{name}: above");
             assert!(codex_has_project_skills(&dir), "{name}");
+        }
+        // Directly in `skills`, and behind a link to a folder, which `skills` can be itself.
+        let dir = temp_dir("others-has-top");
+        write(&dir, ".agents/skills/SKILL.md", "x");
+        assert!(codex_has_project_skills(&dir));
+        for link in ["linked/.agents/skills/in", "root/.agents/skills"] {
+            let dir = temp_dir("others-has-link");
+            write(&dir, "away/a/SKILL.md", "x");
+            // By its parts: `mklink` takes no `/`.
+            let link: PathBuf = dir.join(link).components().collect();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.join("away"), &link).unwrap();
+            // A junction, which needs no right of its own.
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .args([&link, &dir.join("away")])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let project = dir.join(link.strip_prefix(&dir).unwrap().iter().next().unwrap());
+            assert!(codex_has_project_skills(&project), "{}", link.display());
         }
         // One that cannot be read counts.
         let dir = temp_dir("others-has-unread");
