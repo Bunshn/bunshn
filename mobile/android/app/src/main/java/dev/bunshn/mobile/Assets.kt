@@ -39,6 +39,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -65,9 +66,11 @@ import java.io.ByteArrayOutputStream
 import java.net.URL
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.PadBlock
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.filePage
@@ -206,19 +209,29 @@ private fun download(src: String): ByteArray {
     }
 }
 
-/** The image of `src` (null while loading) and why it failed. */
+/**
+ * The image of `src` (null while loading) and why it failed. A failed one is tried once more each
+ * time the link comes back, and when `tries` goes up.
+ */
 @Composable
-fun image(app: App, src: String, most: Int = 2400): Pair<Bitmap?, String?> {
+fun image(app: App, src: String, most: Int = 2400, tries: Int = 0): Pair<Bitmap?, String?> {
     var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))?.bitmap) }
     var error by remember(src) { mutableStateOf<String?>(null) }
-    LaunchedEffect(src) {
+    LaunchedEffect(src, tries) {
+        error = null
         if (bitmap == null) {
-            try {
-                bitmap = load(app, src, most)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = why(e)
+            while (bitmap == null) {
+                try {
+                    bitmap = load(app, src, most)
+                    error = null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = why(e)
+                    // Both wait for news of the core: nothing is polled.
+                    app.version.first { app.core.link() != Link.Online }
+                    app.version.first { app.core.link() == Link.Online }
+                }
             }
         } else if (old(src, key(src, most))) {
             try {
@@ -268,8 +281,14 @@ fun Offer(what: String, action: String, onClick: () -> Unit) = Frame(Modifier.fi
 /** An image in the chat; a tap zooms it. */
 @Composable
 private fun Drawn(app: App, src: String) {
-    val (bitmap, error) = image(app, src)
-    Frame(Modifier.fillMaxWidth(), onClick = if (bitmap != null) ({ Peek.image = src }) else null) {
+    var tries by remember(src) { mutableIntStateOf(0) }
+    val (bitmap, error) = image(app, src, tries = tries)
+    val tap = when {
+        bitmap != null -> { -> Peek.image = src }
+        error != null -> { -> tries += 1 }
+        else -> null
+    }
+    Frame(Modifier.fillMaxWidth(), onClick = tap) {
         when {
             bitmap != null -> Image(
                 bitmap.asImageBitmap(), name(src), Modifier.fillMaxWidth(),
@@ -363,9 +382,10 @@ fun Titled(title: String, onClose: () -> Unit, content: @Composable () -> Unit) 
 /** Pinch to zoom, drag to pan, double tap for 3x and back. */
 @Composable
 private fun Zoom(app: App, src: String) {
-    val (bitmap, error) = image(app, src)
+    var tries by remember(src) { mutableIntStateOf(0) }
+    val (bitmap, error) = image(app, src, tries = tries)
     if (bitmap == null) {
-        Text(error ?: "Loading…", Modifier.padding(16.dp))
+        Text(error ?: "Loading…", Modifier.clickable(enabled = error != null) { tries++ }.padding(16.dp))
         return
     }
     var scale by remember { mutableFloatStateOf(1f) }
