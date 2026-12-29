@@ -11443,7 +11443,7 @@ fn run_id(said: &str) -> u64 {
 
 /// `said` of a command, read again until it is `there`: on a busy computer a shell takes long.
 async fn read_until(mcp: &mut Mcp, mut said: String, there: impl Fn(&str) -> bool) -> String {
-    // An agent's shell runs below normal priority: with every core busy it takes minutes to start.
+    // With every core busy a shell can take minutes to start.
     let end = std::time::Instant::now() + Duration::from_secs(180);
     while !there(&said) && std::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -11914,7 +11914,7 @@ async fn a_stopped_command_leaves_nothing_running() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        // The shell runs below normal priority: on a busy machine it is slow to start.
+        // On a busy machine the shell is slow to start.
         let limit = Duration::from_secs(180);
         tokio::time::timeout(limit, there).await.expect("it runs");
         assert_eq!(std::fs::remove_file(&out).is_err(), cfg!(windows));
