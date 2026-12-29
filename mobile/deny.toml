@@ -36,6 +36,10 @@ exceptions = [
 # Our own crates (publish = false); their licence is the workspace's.
 ignore = true
 
+[advisories]
+# Of a crate that Bunshn does not name itself there is nothing to do.
+unmaintained = "workspace"
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
