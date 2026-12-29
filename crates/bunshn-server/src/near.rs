@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 /// Why a link is not followed, as the card says it.
@@ -65,7 +65,12 @@ pub fn away(path: &Path) -> Option<String> {
 
 /// `path` as Windows takes it: `..` goes by the words, before any link, and dots and spaces at the
 /// end of a name are left out. It would no longer do either once links are out of the path.
-fn flat(path: &Path) -> PathBuf {
+pub fn flat(path: &Path) -> PathBuf {
+    by_words(path, false)
+}
+
+/// `path` with its names `as_named`, or as [`flat`] says.
+fn by_words(path: &Path, as_named: bool) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -75,11 +80,47 @@ fn flat(path: &Path) -> PathBuf {
             }
             // Above the root is the root.
             Component::ParentDir if out.has_root() => {}
-            Component::Normal(name) => out.push(ended(name)),
+            Component::Normal(name) if !as_named => out.push(ended(name)),
+            // Only in this form does Windows leave the names as they are.
+            Component::Prefix(p) if as_named => match p.kind() {
+                Prefix::Disk(_) => out.push(prefixed(r"\\?\", p.as_os_str())),
+                Prefix::UNC(host, share) => {
+                    out.push(prefixed(
+                        r"\\?\UNC\",
+                        &Path::new(host).join(share).into_os_string(),
+                    ));
+                }
+                _ => out.push(part),
+            },
             part => out.push(part),
         }
     }
     out
+}
+
+fn prefixed(prefix: &str, rest: &OsStr) -> OsString {
+    let mut out = OsString::from(prefix);
+    out.push(rest);
+    out
+}
+
+/// What is wrong with a path that is [`odd`], as the card says it.
+pub const ODD: &str = "a name in it ends in a dot or a space";
+
+/// Whether a name in `path` ends in a dot or a space. Windows leaves that out, but not for a program
+/// that asks it not to: the two then have different files.
+pub fn odd(path: impl AsRef<OsStr>) -> bool {
+    let path = path.as_ref().to_string_lossy();
+    let mut names = path.split(['/', '\\']);
+    cfg!(windows) && names.any(|n| n != "." && n != ".." && n.ends_with(['.', ' ']))
+}
+
+/// `path` without links, its names as they are written.
+fn exact(path: &Path) -> Result<PathBuf, Away> {
+    match odd(path) {
+        true => resolve(&by_words(path, true), 0),
+        false => check(path),
+    }
 }
 
 /// `name` without the dots and spaces at its end.
@@ -137,7 +178,9 @@ fn step(path: &Path, parent: &Path, links: usize) -> Result<PathBuf, Away> {
         let to = to.to_string_lossy().into_owned();
         return Err(Away { to });
     }
-    resolve(&flat(&dir.join(to)), links + 1)
+    // Windows leaves nothing out of the words of a link.
+    let to = dir.join(to);
+    resolve(&by_words(&to, odd(&to)), links + 1)
 }
 
 /// Whether a link to `to` leads to another computer or a device.
@@ -191,6 +234,23 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<fs::Metadata> {
     fs::metadata(check(path.as_ref())?)
 }
 
+/// [`metadata`] of what has the very names in `path`, also [`odd`] ones.
+pub fn exact_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    fs::metadata(exact(path)?)
+}
+
+/// [`away`] for the very names in `path`.
+pub fn exact_away(path: &Path) -> Option<String> {
+    exact(path).err().map(|e| e.to)
+}
+
+/// The paths of what is in a folder, by their very names: only the `exact` ones here open these.
+pub fn exact_dir(path: &Path) -> io::Result<impl Iterator<Item = PathBuf>> {
+    let dir = path.to_path_buf();
+    let list = fs::read_dir(exact(path)?)?;
+    Ok(list.flatten().map(move |e| dir.join(e.file_name())))
+}
+
 /// Of a link itself, wherever that leads.
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<fs::Metadata> {
     let path = path.as_ref();
@@ -229,9 +289,8 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<impl Iterator<Item = io::R
     Ok(list.map(move |entry| {
         let entry = entry?;
         // Windows would open another one by this name, or none.
-        let odd = entry.file_name().to_string_lossy().ends_with(['.', ' ']);
-        if cfg!(windows) && odd {
-            return Err(io::Error::other("a name in it ends in a dot or a space"));
+        if odd(entry.file_name()) {
+            return Err(io::Error::other(ODD));
         }
         let path = dir.join(entry.file_name());
         Ok(Entry { path, entry })
@@ -379,6 +438,20 @@ mod tests {
                 assert_eq!(list, [top.join("real").join("x.js")]);
             });
         }
+        // A link is followed by its very words, also by Windows.
+        let real = dir.canonicalize().unwrap();
+        fs::create_dir(real.join("odd.")).unwrap();
+        fs::write(real.join("odd.").join("f"), "odd").unwrap();
+        fs::create_dir(dir.join("odd")).unwrap();
+        fs::write(dir.join("odd/f"), "even").unwrap();
+        symlink_dir("odd.", dir.join("to-odd")).unwrap();
+        let read = [
+            fs::read_to_string(dir.join("to-odd/f")).unwrap(),
+            read_to_string(dir.join("to-odd/f")).unwrap(),
+        ];
+        fs::remove_file(real.join("odd.").join("f")).unwrap();
+        fs::remove_dir(real.join("odd.")).unwrap();
+        assert_eq!(read, ["odd", "odd"]);
         // The user has opened a folder behind it.
         opened([dir.join("chain/p")], || {
             assert_eq!(away(&dir.join("chain/p/f")), None);
