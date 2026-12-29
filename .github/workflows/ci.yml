@@ -108,6 +108,9 @@ jobs:
           echo "$sum *nextest.tar.gz" | sha256sum -c
           tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin"
       - run: cargo nextest run ${{ needs.changes.outputs.packages }} --profile ci --locked --no-fail-fast ${{ matrix.args }}
+        env:
+          # Linux has 4 CPUs, and its tests mostly wait: more of them run at once.
+          NEXTEST_TEST_THREADS: ${{ runner.os == 'Linux' && '12' || 'num-cpus' }}
       # nextest runs no doc tests. They run once on each system: not in the integration part. Cargo fails
       # where no chosen crate has a library (the desktop alone), so bunshn-protocol is always named.
       - if: ${{ !cancelled() && matrix.part != 'integration' }}
