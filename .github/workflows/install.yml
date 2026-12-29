@@ -12,6 +12,9 @@ on:
       os:
         description: The runners, as a JSON list; all three if empty.
         type: string
+      ref:
+        description: What to check out; empty for the commit of the event.
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # As in release.yml: the runner image has no NSIS.
       - if: runner.os == 'Windows'

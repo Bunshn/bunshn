@@ -1,8 +1,17 @@
 name: CI
-# For a pull request, and from release.yml for a push to main or dev.
+# For a pull request, and from release.yml for a push to main or dev. Both run only what changed
+# (scripts/affected.mjs). Everything runs: by hand, weekly (weekly.yml), and for a pull request with the
+# label `full-ci` (add it, then "Re-run all jobs").
+# A push finds the pull request that tested its tree by this name.
+run-name: "${{ github.event_name == 'pull_request' && format('#{0} @{1} {2}', github.event.number, github.sha, github.event.pull_request.title) || '' }}"
 on:
   pull_request:
+  workflow_dispatch:
   workflow_call:
+    inputs:
+      ref:
+        description: What to check out, for the weekly run; empty for the commit of the event.
+        type: string
 
 permissions:
   contents: read
@@ -13,36 +22,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # What a pull request has to run, and two checks that need no build. A push runs everything: it may
-  # release changes from an earlier run that was cancelled.
+  # What has to run, and two checks that need no build.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      desktop: ${{ steps.paths.outputs.desktop || 'true' }}
-      # On a push, release.yml calls mobile.yml itself.
-      mobile: ${{ steps.paths.outputs.mobile || 'false' }}
+      packages: ${{ steps.affected.outputs.packages }}
+      tests: ${{ steps.affected.outputs.tests }}
+      install: ${{ steps.affected.outputs.install }}
+      mobile: ${{ steps.affected.outputs.mobile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The protocol check reads the last tags.
+          ref: ${{ inputs.ref }}
+          # The protocol check reads the last tags; scripts/affected.mjs earlier commits.
           fetch-depth: 0
           persist-credentials: false
-      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs packaging/release/merged-back.test.mjs packaging/release/stray-tags.test.mjs packaging/release/sign.test.mjs packaging/release/add-macos.test.mjs packaging/release/macos-release.test.mjs
+      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs packaging/release/merged-back.test.mjs packaging/release/stray-tags.test.mjs packaging/release/sign.test.mjs packaging/release/add-macos.test.mjs packaging/release/macos-release.test.mjs scripts/affected.test.mjs
       - run: node packaging/release/protocol.mjs
-      - id: paths
-        if: github.event_name == 'pull_request'
-        # HEAD is the merge of the pull request into its base.
-        run: |
-          files=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
-          grep -qv '^mobile/' <<<"$files" && d=true || d=false
-          grep -qE '^(mobile/|crates/bunshn-(protocol|client)/|\.github/|Cargo\.toml$|rust-toolchain\.toml$)' <<<"$files" && m=true || m=false
-          printf 'desktop=%s\nmobile=%s\n' "$d" "$m" >> "$GITHUB_OUTPUT"
+      - id: affected
+        run: node scripts/affected.mjs | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
 
   # The systems a release is built on (release.yml).
   lint:
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -61,24 +69,22 @@ jobs:
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets --locked -- -D warnings
 
-  # Windows is slow, so its tests are in two jobs: together they run what the one on Linux does.
+  # Windows is slow, so with the server's tests they are in two jobs, which together run what the one on
+  # Linux does.
   test:
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { os: blacksmith-4vcpu-windows-2025, part: unit, args: --lib --bins --examples }
-          - { os: blacksmith-4vcpu-windows-2025, part: integration, args: --test "*" }
-          - { os: blacksmith-4vcpu-ubuntu-2204, part: all }
+      matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -86,22 +92,25 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/dev' && matrix.part != 'integration' }}
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      - run: cargo test --workspace --locked --no-fail-fast ${{ matrix.args }}
+      - run: cargo test ${{ needs.changes.outputs.packages }} --locked --no-fail-fast ${{ matrix.args }}
       # Cargo runs these only without the arguments above, or alone.
       - if: ${{ !cancelled() && matrix.part == 'unit' }}
-        run: cargo test --workspace --locked --no-fail-fast --doc
+        run: cargo test ${{ needs.changes.outputs.packages }} --locked --no-fail-fast --doc
 
   install:
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.install == 'true'
     uses: ./.github/workflows/install.yml
     with:
+      ref: ${{ inputs.ref }}
       os: '["windows-latest", "ubuntu-22.04"]'
 
   mobile:
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
     uses: ./.github/workflows/mobile.yml
+    with:
+      ref: ${{ inputs.ref }}
 
   # Licences and sources (deny.toml), of both workspaces. The git hook checks them too, but not on a Dependabot PR.
   deps:
@@ -113,6 +122,7 @@ jobs:
     steps:
       - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install cargo-deny
         run: |
@@ -135,7 +145,8 @@ jobs:
         run: echo "::warning title=Re-run::This is attempt $GITHUB_RUN_ATTEMPT. A check that failed before and passes now is flaky until shown otherwise."
       - run: |
           jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
-            .changes.outputs as $o | .changes.result == "success" and .deps.result == "success"
-            and (.lint | ran($o.desktop)) and (.test | ran($o.desktop)) and (.install | ran($o.desktop)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
+            .changes.outputs as $o | (if $o.packages == "none" then "false" else "true" end) as $crates
+            | .changes.result == "success" and .deps.result == "success" and ($o.packages // "") != ""
+            and (.lint | ran($crates)) and (.test | ran($crates)) and (.install | ran($o.install)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
