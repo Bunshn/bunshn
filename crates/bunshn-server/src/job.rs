@@ -211,6 +211,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
 }
 
 /// How long [`Ending::gone`] waits.
+#[cfg(windows)]
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The processes of a tree, to wait for once it has been ended. Windows only: elsewhere an open
@@ -698,26 +699,41 @@ mod tests {
     /// A grandchild started through `cmd.exe` dies with the tree.
     #[tokio::test]
     async fn killing_the_tree_ends_grandchildren() {
+        use tokio::io::AsyncWriteExt as _;
+        // The line it waits for keeps the grandchild from starting before the tree is there.
         let mut cmd = tokio::process::Command::new("cmd");
-        cmd.args(["/c", "ping -n 30 127.0.0.1 >nul"])
+        cmd.args(["/c", "set /p go= & ping -n 30 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
         let tree = super::contain(&child);
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let pings = || {
-            let out = std::process::Command::new("tasklist")
-                .args(["/fi", "imagename eq PING.EXE"])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout)
-                .matches("PING.EXE")
-                .count()
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").await.unwrap();
+        // The ping of this tree, not any on the machine: other tests run theirs at the same time.
+        let ping = || {
+            let ids = tree.pids();
+            super::processes()
+                .into_iter()
+                .find(|p| ids.contains(&p.0) && p.2.eq_ignore_ascii_case("PING.EXE"))
+                .map(|p| p.0)
         };
-        let before = pings();
-        assert!(before >= 1);
+        for _ in 0..600 {
+            if ping().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let ping = ping().expect("no ping in the tree");
+        let since = super::started(ping).expect("the ping has no start time");
         tree.kill();
-        let _ = child.wait().await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(pings(), before - 1);
+        // Well before the ping ends by itself, so `cmd` is not waited for.
+        // Its number may be given out again, to a process that started later.
+        for _ in 0..50 {
+            if super::started(ping) != Some(since) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the grandchild still runs");
     }
 }
