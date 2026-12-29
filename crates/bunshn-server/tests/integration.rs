@@ -7822,9 +7822,14 @@ async fn agent_tools_add_and_set_up_projects() {
     let (data, dir, new) = (temp_dir("data"), temp_dir("project"), temp_dir("added"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.prompt("hello [text]").await;
+    // The user names what goes to the projects, so no card.
+    rig.prompt("Use m1 on Codex. Then Claude. [text]").await;
     rig.wait_idle_after_turn().await;
     let me = rig.thread.clone();
+    let effort = Some(bunshn_protocol::Effort::High);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let add = serde_json::json!({"path": new.to_string_lossy(), "one_main_thread": true,
         "harness": "codex", "model": "m1", "effort": "high"});
@@ -7886,9 +7891,14 @@ async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
     let (other, new) = (temp_dir("other"), temp_dir("added"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.prompt("hello [text]").await;
+    rig.prompt("use Antigravity [text]").await;
     rig.wait_idle_after_turn().await;
     let me = rig.thread.clone();
+    // As high as it goes, so no effort of another harness's default asks.
+    let effort = Some(bunshn_protocol::Effort::Max);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
     let path = other.to_string_lossy().into_owned();
     let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
         panic!("project")
@@ -7904,12 +7914,10 @@ async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
     let update = json!({"project": p.id.0, "harness": "antigravity", "one_main_thread": true});
     let add = json!({"path": new.to_string_lossy(), "harness": "antigravity"});
     let named = json!({"name": "Notes", "harness": "antigravity"});
-    let spawn = json!({"project": p.id.0, "harness": "antigravity", "prompt": "x [text]"});
     for (tool, args) in [
         ("update_project", &update),
         ("add_project", &add),
         ("add_project", &named),
-        ("spawn_thread", &spawn),
     ] {
         let said = mcp.tool(tool, args.clone()).await;
         let refused = |e: &String| e.contains("edits files without asking");
@@ -8008,6 +8016,130 @@ async fn agent_tools_remove_a_project_only_after_the_user_says_so() {
 }
 
 /// A child gets the mode, access and tools it is started with, never more than its parent has.
+/// The next card of `thread` for `tool`, and what it shows.
+async fn card(
+    rig: &mut Rig,
+    thread: &ThreadId,
+    tool: &str,
+) -> (bunshn_protocol::ApprovalId, serde_json::Value) {
+    let tool = format!("bunshn__{tool}");
+    let asked = rig
+        .wait_event(|e| {
+            matches!(e, Event::ApprovalRequested { thread_id, tool_name, .. }
+                if thread_id == thread && *tool_name == tool)
+        })
+        .await;
+    let Event::ApprovalRequested {
+        approval_id,
+        input_json,
+        ..
+    } = asked
+    else {
+        unreachable!()
+    };
+    // Read once: the next card is another one.
+    rig.events.clear();
+    (approval_id, serde_json::from_str(&input_json).unwrap())
+}
+
+/// Beyond one's own asks, also in Bypass: exactly what the card shows starts, or nothing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_beyond_ones_own_starts_only_after_a_yes() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let options = |permission_mode| Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode,
+    };
+    let low = Request::SetThreadEffort {
+        thread_id: me.clone(),
+        effort: Some(bunshn_protocol::Effort::Low),
+    };
+    rig.call(low).await;
+    rig.call(options(PermissionMode::BypassPermissions)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let threads = async |mcp: &mut Mcp| {
+        let list = mcp.tool("list_threads", json!({})).await.unwrap();
+        list["threads"].as_array().unwrap().len()
+    };
+    let checkouts = || git_in(&dir, &["worktree", "list"]).lines().count();
+    let asks = json!({"prompt": "the user asked for Codex [text]", "title": "More",
+        "effort": "high", "worktree": true});
+
+    rig.events.clear();
+    let (said, shown) = tokio::join!(mcp.tool("spawn_thread", asks.clone()), async {
+        let (id, shown) = card(&mut rig, &me, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        shown
+    });
+    assert!(said.unwrap_err().contains("the user said no"));
+    assert_eq!(
+        shown["beyond"],
+        json!([{"setting": "effort", "wanted": "high", "own": "low"}])
+    );
+    assert_eq!(shown["task"], "the user asked for Codex [text]");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    // The turn ends while it asks.
+    rig.prompt("[hang]").await;
+    rig.events.clear();
+    let (said, ()) = tokio::join!(mcp.tool("spawn_thread", asks.clone()), async {
+        card(&mut rig, &me, "spawn_thread").await;
+        let thread_id = me.clone();
+        rig.call(Request::Interrupt { thread_id }).await;
+    });
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    // The settings are lowered while it asks: the yes was for something else.
+    rig.call(options(PermissionMode::AcceptEdits)).await;
+    let wider = json!({"prompt": "x [text]", "permission_mode": "bypass", "worktree": true});
+    rig.events.clear();
+    let (said, ()) = tokio::join!(mcp.tool("spawn_thread", wider), async {
+        let (id, _) = card(&mut rig, &me, "spawn_thread").await;
+        rig.call(options(PermissionMode::Plan)).await;
+        rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    });
+    assert!(said.unwrap_err().contains("nothing was started"));
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    rig.call(options(PermissionMode::BypassPermissions)).await;
+    rig.events.clear();
+    let (child, ()) = tokio::join!(mcp.tool("spawn_thread", asks), async {
+        let (id, _) = card(&mut rig, &me, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    });
+    let child = child.unwrap();
+    assert_eq!(child["effort"], "high", "{child}");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (2, 2));
+
+    // The child is measured by what it got. What an agent writes to it is not the user's word.
+    let child = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    let mut its = Mcp::start(&data, &mcp_token(&data, &child));
+    its.tool("wait_thread", json!({"thread_id": me.0}))
+        .await
+        .unwrap_err();
+    let same = json!({"prompt": "x [text]", "effort": "high"});
+    its.tool("spawn_thread", same).await.unwrap();
+    let other = json!({"prompt": "x [text]", "harness": "codex"});
+    rig.events.clear();
+    let (said, shown) = tokio::join!(its.tool("spawn_thread", other), async {
+        let (id, shown) = card(&mut rig, &child, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        shown
+    });
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(shown["beyond"][0]["setting"], "harness", "{shown}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_limit_a_child() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -8026,14 +8158,9 @@ async fn agent_tools_limit_a_child() {
     };
     for (bad, why) in [
         (
-            serde_json::json!({"permission_mode": "bypass"}),
-            "wider permission mode",
-        ),
-        (
             serde_json::json!({"permission_mode": "yolo"}),
             "unknown permission_mode",
         ),
-        (serde_json::json!({"access": "all"}), "wider access"),
         (serde_json::json!({"tools": ["sudo"]}), "unknown tool"),
         (serde_json::json!({"tools": "edit"}), "not a list"),
         (
@@ -8090,9 +8217,6 @@ async fn agent_tools_limit_a_child() {
         .say("run_command", serde_json::json!({"command": "echo x"}))
         .await;
     assert!(said.contains("started without run_command"), "{said}");
-    let more = spawn(serde_json::json!({"tools": ["shell"]}));
-    let err = its.tool("spawn_thread", more).await.unwrap_err();
-    assert!(err.contains("you do not have it"), "{err}");
     let grandchild = its.tool("spawn_thread", spawn(serde_json::json!({}))).await;
     assert_eq!(grandchild.unwrap()["tools"].as_array().unwrap().len(), 2);
     // Nor does a harness that cannot be limited get the thread.
@@ -10309,7 +10433,7 @@ async fn agents_make_no_automation_that_may_do_more_than_they() {
     let list = mcp.tool("list_automations", json!({})).await.unwrap();
     assert_eq!(list["automations"], json!(before));
 
-    // The one made before runs on, and the user's own is not held to anything.
+    // The one made before is refused when it fires, and the user's own is not held to anything.
     let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
     let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
     else {
@@ -10323,16 +10447,24 @@ async fn agents_make_no_automation_that_may_do_more_than_they() {
         .iter()
         .find(|a| a["target"] != format!("thread {}", main.0));
     let old = old.unwrap()["id"].as_str().unwrap().to_owned();
-    for id in [old, users.id] {
-        rig.call(Request::RunAutomation { id }).await;
-        let new = rig
-            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
-            .await;
-        let Event::ThreadCreated(new) = new else {
-            unreachable!()
-        };
-        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
-    }
+    rig.events.clear();
+    rig.call(Request::RunAutomation { id: old.clone() }).await;
+    let refused = rig
+        .wait_event(|e| matches!(e, Event::AutomationSaved(a) if a.id == old))
+        .await;
+    let Event::AutomationSaved(refused) = refused else {
+        unreachable!()
+    };
+    let why = refused.last_error.unwrap_or_default();
+    assert!(why.contains("a wider permission mode"), "{why}");
+    rig.call(Request::RunAutomation { id: users.id }).await;
+    let new = rig
+        .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+        .await;
+    let Event::ThreadCreated(new) = new else {
+        unreachable!()
+    };
+    assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
 
     // Antigravity edits without asking in Default too.
     rig.call(mode(PermissionMode::Default)).await;
@@ -23543,7 +23675,8 @@ async fn a_codex_with_limited_tools_does_not_ask() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.turn("hello [text]").await;
+    // The user names it, so no card.
+    rig.turn("use Codex [text]").await;
     put(&dir, ".codex/config.toml", "# 1");
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
     for (tools, asks) in [
@@ -25235,7 +25368,8 @@ async fn a_codex_sub_thread_gets_a_dollar_skill() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let me = rig.thread.clone();
     // Claude's first turn makes the token of its tools.
-    rig.prompt("[text]").await;
+    // The user names it, so no card.
+    rig.prompt("use Codex [text]").await;
     rig.wait_idle_after_turn().await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let prompt = "Not `$doc`. Read the file with $pdf.";

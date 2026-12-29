@@ -2,7 +2,11 @@
 //! tools (`Thread.tools`). Bunshn's own tools and the shared ones are held back here on the
 //! server, a harness's built-in ones by its adapter.
 
-use bunshn_protocol::{AgentAccess, PermissionMode, ProtoError, Provider, Thread};
+use bunshn_client::choices::nearest_level;
+use bunshn_protocol::{
+    AgentAccess, ChildEffort, Effort, HarnessModel, PermissionMode, ProtoError, Provider, Thread,
+};
+use serde::Serialize;
 
 use crate::store::bad;
 
@@ -135,10 +139,145 @@ impl<'a> Limits<'a> {
 #[derive(Default)]
 pub struct ChildSetup {
     pub provider: Option<Provider>,
+    /// `default`: the harness's default model.
     pub model: Option<String>,
     pub mode: Option<PermissionMode>,
     pub access: Option<AgentAccess>,
     pub tools: Option<Vec<String>>,
+    /// `Some(None)`: the model's default.
+    pub effort: Option<Option<Effort>>,
+    pub extra: bool,
+}
+
+/// One setting of a new thread that goes beyond what the agent has or may give by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Beyond {
+    pub setting: &'static str,
+    pub wanted: String,
+    pub own: String,
+    /// Of `own`, where a setting has an order.
+    #[serde(skip)]
+    pub rank: Option<u8>,
+}
+
+/// Whether the user, who said yes to `shown`, said yes to all of `now`: nothing new, and nothing
+/// that the agent's own has since fallen below.
+pub fn covered(shown: &[Beyond], now: &[Beyond]) -> bool {
+    now.iter().all(|n| {
+        let mut shown = shown.iter();
+        shown.any(|s| {
+            (s.setting, &s.wanted) == (n.setting, &n.wanted)
+                && match (s.rank, n.rank) {
+                    (Some(was), Some(is)) => is >= was,
+                    _ => s.own == n.own,
+                }
+        })
+    })
+}
+
+pub fn effort_word(e: Effort) -> &'static str {
+    match e {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::XHigh => "xhigh",
+        Effort::Max => "max",
+    }
+}
+
+/// What an effort that is not known counts as.
+const UNKNOWN_EFFORT: Effort = Effort::Medium;
+
+/// What runs for `wanted` on `model`; `None`: it has no levels.
+fn on(model: Option<&HarnessModel>, wanted: Effort) -> Option<Effort> {
+    nearest_level(wanted, model.and_then(|m| m.efforts.as_deref()))
+}
+
+fn default_of(model: Option<&HarnessModel>) -> Effort {
+    model
+        .and_then(|m| m.default_effort)
+        .unwrap_or(UNKNOWN_EFFORT)
+}
+
+/// How hard a thread thinks: its own level, and the most it may hand on, which is all there is
+/// while an extra mode replaces its effort.
+pub fn own_effort(
+    effort: Option<Effort>,
+    extra_on: bool,
+    model: Option<&HarnessModel>,
+) -> (Effort, Effort) {
+    let level = match effort {
+        Some(e) => on(model, e).unwrap_or(UNKNOWN_EFFORT),
+        None => default_of(model),
+    };
+    let replaced = extra_on && replaces_effort(model);
+    (level, if replaced { Effort::Max } else { level })
+}
+
+pub fn replaces_effort(model: Option<&HarnessModel>) -> bool {
+    model
+        .and_then(|m| m.extra.as_ref())
+        .is_some_and(|x| x.replaces_effort)
+}
+
+/// A model name that carries an effort or a mode of its own would go round the card.
+pub fn check_model_name(model: &str) -> Result<(), String> {
+    const HIDDEN: [&str; 10] = [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+        "ultracode",
+    ];
+    if model.len() > crate::store::MAX_MODEL {
+        return Err("that model name is too long".into());
+    }
+    let lower = model.to_lowercase();
+    let tail = lower.trim().trim_end_matches([')', ']']);
+    let tail = tail.rsplit([':', '@', '(', '[']).next().unwrap_or_default();
+    let hidden = tail.len() < lower.trim().len() && HIDDEN.contains(&tail.trim());
+    if model.contains('#') || hidden {
+        return Err(
+            "give the model's name alone: effort and extra_mode have parameters of their own"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn lower(a: Effort, b: Effort) -> Effort {
+    if (a as u8) < (b as u8) { a } else { b }
+}
+
+/// What the server knows that a check needs.
+#[derive(Default)]
+pub struct Facts<'a> {
+    pub parent_model: Option<&'a HarnessModel>,
+    /// Of what the child would run on.
+    pub child_model: Option<&'a HarnessModel>,
+    /// The parent's extra mode is on.
+    pub parent_extra: bool,
+    pub children: ChildEffort,
+    /// The child's harness and model are the parent's, or the user said that they want them.
+    pub wanted_model: bool,
+}
+
+/// What a child starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub mode: PermissionMode,
+    pub access: Option<AgentAccess>,
+    pub tools: Option<Vec<String>>,
+    pub effort: Option<Effort>,
+    pub extra: bool,
+    pub beyond: Vec<Beyond>,
 }
 
 /// [`PermissionMode::rank`] by what the harness really does: Antigravity edits files without asking
@@ -168,43 +307,130 @@ pub fn may_switch(
 }
 
 impl ChildSetup {
-    /// Refuse what the parent does not have itself.
-    pub fn check(&self, parent: &Thread, access: AgentAccess) -> Result<(), ProtoError> {
-        if self
-            .mode
-            .is_some_and(|m| m.rank() > parent.permission_mode.rank())
-        {
-            return Err(bad("a child cannot have a wider permission mode than you"));
-        }
+    /// The harness and model the child would run on.
+    pub fn runs(&self, parent: &Thread) -> (Provider, Option<String>) {
         let provider = self.provider.unwrap_or(parent.provider);
-        let mode = self.mode.unwrap_or(parent.permission_mode);
-        if rank(provider, mode) > rank(parent.provider, parent.permission_mode) {
-            return Err(bad(
-                "Antigravity edits files without asking in default mode, which you cannot do: \
-                 start it with permission_mode plan, or use another harness",
-            ));
-        }
-        // The levels are declared from the narrowest to the widest.
-        if self.access.is_some_and(|a| a as u8 > access as u8) {
-            return Err(bad("a child cannot have a wider access than you"));
+        let model = match self.model.as_deref() {
+            Some("default") => None,
+            Some(m) => Some(m.to_owned()),
+            None => parent.model.clone().filter(|_| provider == parent.provider),
+        };
+        (provider, model)
+    }
+
+    /// What the child starts with and where that goes beyond the parent, or why it cannot be.
+    pub fn check(
+        &self,
+        parent: &Thread,
+        access: AgentAccess,
+        facts: &Facts,
+    ) -> Result<Plan, ProtoError> {
+        let (provider, model) = self.runs(parent);
+        if let Some(m) = &self.model {
+            check_model_name(m).map_err(bad)?;
         }
         let own = parent.tools.as_deref();
         for t in self.tools.iter().flatten() {
             if !crate::mcp::is_tool(t) {
                 return Err(bad(format!("unknown tool {t} in tools")));
             }
-            if !permits(own, t) {
-                return Err(bad(format!("a child cannot have {t}: you do not have it")));
-            }
         }
         let tools = self.tools.as_deref().or(own);
-        fits(provider, tools).map_err(bad)
+        fits(provider, tools).map_err(bad)?;
+        let mut beyond = Vec::new();
+        let mut over = |setting, wanted: String, own: String, rank| {
+            beyond.push(Beyond {
+                setting,
+                wanted,
+                own,
+                rank,
+            });
+        };
+        let named = |provider, model: Option<&str>| {
+            let harness = crate::mcp::harness_str(provider);
+            format!("{harness}, {}", model.unwrap_or("default model"))
+        };
+        if !facts.wanted_model {
+            let setting = if provider == parent.provider {
+                "model"
+            } else {
+                "harness"
+            };
+            let mine = named(parent.provider, parent.model.as_deref());
+            over(setting, named(provider, model.as_deref()), mine, None);
+        }
+        let mode = self.mode.unwrap_or(parent.permission_mode);
+        let mine = rank(parent.provider, parent.permission_mode);
+        let mode_word = crate::mcp::mode_str;
+        if mode.rank() > parent.permission_mode.rank() || rank(provider, mode) > mine {
+            let mut wanted = mode_word(mode).to_owned();
+            if mode.rank() <= parent.permission_mode.rank() {
+                wanted += " (Antigravity edits files without asking in default mode)";
+            }
+            let was = mode_word(parent.permission_mode).to_owned();
+            over("permission_mode", wanted, was, Some(mine));
+        }
+        // A child that is given none has `Tree`.
+        let given = self.access.unwrap_or(AgentAccess::Tree);
+        // The levels are declared from the narrowest to the widest.
+        if given as u8 > access as u8 {
+            let word = |a| crate::mcp::access_str(a).to_owned();
+            over("access", word(given), word(access), Some(access as u8));
+        }
+        if self.tools.iter().flatten().any(|t| !permits(own, t)) {
+            let list = |l: Option<&[String]>| l.map_or_else(|| "all".into(), |l| l.join(", "));
+            over("tools", list(tools), list(own), None);
+        }
+        if self.extra {
+            if facts.child_model.is_none_or(|m| m.extra.is_none()) {
+                return Err(bad(
+                    "extra_mode: this model has none, or Bunshn does not know yet that it has one",
+                ));
+            }
+            if tools.is_some() {
+                return Err(bad("extra_mode: not for a child held to a list of tools"));
+            }
+            if !facts.parent_extra {
+                over("extra_mode", "on".into(), "off".into(), Some(0));
+            }
+        }
+        let (level, cap) = own_effort(parent.effort, facts.parent_extra, facts.parent_model);
+        let child = facts.child_model;
+        let effort = on(
+            child,
+            match self.effort {
+                Some(Some(e)) => e,
+                Some(None) => default_of(child),
+                None => match facts.children {
+                    ChildEffort::ModelDefault => lower(default_of(child), cap),
+                    ChildEffort::Parent => level,
+                },
+            },
+        );
+        let replaced = self.extra && replaces_effort(child);
+        let runs = if replaced { Some(Effort::Max) } else { effort };
+        if let Some(runs) = runs.filter(|e| *e as u8 > cap as u8) {
+            let (runs, own) = (effort_word(runs), effort_word(cap));
+            over("effort", runs.into(), own.into(), Some(cap as u8));
+        }
+        Ok(Plan {
+            provider,
+            model,
+            mode,
+            access: self.access,
+            tools: self.tools.clone(),
+            effort,
+            extra: self.extra,
+            beyond,
+        })
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use bunshn_protocol::{ProjectId, ThreadId, ThreadOrigin, ThreadStatus, Workspace};
+    use bunshn_protocol::{
+        EffortLevel, ExtraMode, ProjectId, ThreadId, ThreadOrigin, ThreadStatus, Workspace,
+    };
 
     use super::*;
 
@@ -308,7 +534,9 @@ pub(crate) mod tests {
                 mode,
                 ..ChildSetup::default()
             };
-            setup.check(&parent, AgentAccess::Tree).is_ok()
+            setup
+                .check(&parent, AgentAccess::Tree, &wanted())
+                .is_ok_and(|p| p.beyond.is_empty())
         };
         let agy = Some(Antigravity);
         // In Default, said or inherited, it would edit without asking.
@@ -415,5 +643,324 @@ pub(crate) mod tests {
         assert!(fits(Provider::Grok, None).is_ok());
         assert!(fits(Provider::Antigravity, Some(&[])).is_err());
         assert!(fits(Provider::Antigravity, None).is_ok());
+    }
+
+    fn wanted() -> Facts<'static> {
+        Facts {
+            wanted_model: true,
+            ..Facts::default()
+        }
+    }
+
+    fn model(efforts: &[Effort], default: Option<Effort>, extra: Option<bool>) -> HarnessModel {
+        let level = |e: &Effort| EffortLevel {
+            effort: *e,
+            word: String::new(),
+        };
+        HarnessModel {
+            id: "m".into(),
+            name: "M".into(),
+            efforts: Some(efforts.iter().map(level).collect()),
+            default_effort: default,
+            extra: extra.map(|replaces_effort| ExtraMode {
+                name: "X".into(),
+                note: String::new(),
+                replaces_effort,
+            }),
+        }
+    }
+
+    const ALL: [Effort; 5] = [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ];
+
+    fn said(beyond: &[Beyond]) -> Vec<(&str, &str, &str)> {
+        beyond
+            .iter()
+            .map(|b| (b.setting, b.wanted.as_str(), b.own.as_str()))
+            .collect()
+    }
+
+    /// The design's table of what an agent may ask for.
+    #[test]
+    fn what_a_child_may_ask_for() {
+        use PermissionMode::{BypassPermissions, Plan};
+        let list = |l: &[&str]| Some(l.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
+        let mut parent = family().remove(0);
+        parent.effort = Some(Effort::Medium);
+        parent.tools = list(&["shell", "spawn_thread"]);
+        let all = model(&ALL, Some(Effort::Medium), Some(false));
+        let check = |setup: ChildSetup, wanted_model| {
+            let facts = Facts {
+                parent_model: Some(&all),
+                child_model: Some(&all),
+                wanted_model,
+                ..Facts::default()
+            };
+            setup.check(&parent, AgentAccess::Project, &facts)
+        };
+        let ask = ChildSetup::default;
+        // The same or less starts.
+        for setup in [
+            ask(),
+            ChildSetup {
+                mode: Some(Plan),
+                access: Some(AgentAccess::Tree),
+                tools: list(&["shell"]),
+                effort: Some(Some(Effort::Low)),
+                ..ask()
+            },
+            ChildSetup {
+                effort: Some(None),
+                ..ask()
+            },
+        ] {
+            assert_eq!(said(&check(setup, true).unwrap().beyond), []);
+        }
+        for (setup, want) in [
+            (
+                ChildSetup {
+                    mode: Some(BypassPermissions),
+                    ..ask()
+                },
+                ("permission_mode", "bypass", "default"),
+            ),
+            (
+                ChildSetup {
+                    access: Some(AgentAccess::All),
+                    ..ask()
+                },
+                ("access", "all", "project"),
+            ),
+            (
+                ChildSetup {
+                    tools: list(&["shell", "web"]),
+                    ..ask()
+                },
+                ("tools", "shell, web", "shell, spawn_thread"),
+            ),
+            (
+                ChildSetup {
+                    effort: Some(Some(Effort::High)),
+                    ..ask()
+                },
+                ("effort", "high", "medium"),
+            ),
+        ] {
+            assert_eq!(said(&check(setup, true).unwrap().beyond), [want]);
+        }
+        // Another harness or model that the user did not name.
+        let other = |model: Option<&str>, provider| ChildSetup {
+            provider,
+            model: model.map(str::to_owned),
+            ..ask()
+        };
+        let mut free = parent.clone();
+        free.tools = None;
+        let codex = other(None, Some(Provider::Codex));
+        let facts = Facts::default();
+        let plan = codex.check(&free, AgentAccess::Tree, &facts).unwrap();
+        assert_eq!(
+            said(&plan.beyond),
+            [("harness", "codex, default model", "claude, default model")]
+        );
+        let plan = other(Some("opus"), None).check(&free, AgentAccess::Tree, &facts);
+        let plan = plan.unwrap();
+        assert_eq!(
+            said(&plan.beyond),
+            [("model", "claude, opus", "claude, default model")]
+        );
+        assert_eq!(plan.model.as_deref(), Some("opus"));
+        let named = other(Some("opus"), None).check(&free, AgentAccess::Tree, &wanted());
+        assert_eq!(said(&named.unwrap().beyond), []);
+        // Naming a model does not cover what else goes beyond.
+        let more = ChildSetup {
+            effort: Some(Some(Effort::Max)),
+            ..other(Some("opus"), None)
+        };
+        let more = more.check(&free, AgentAccess::Tree, &wanted()).unwrap();
+        assert_eq!(said(&more.beyond), [("effort", "max", "medium")]);
+        // Refused.
+        for setup in [
+            ChildSetup {
+                tools: list(&["nonsense"]),
+                ..ask()
+            },
+            other(None, Some(Provider::Grok)),
+            other(Some("x#persistent"), None),
+            other(Some("gpt:high"), None),
+            other(Some("gpt (xhigh)"), None),
+            other(Some(&"m".repeat(300)), None),
+        ] {
+            assert!(check(setup, true).is_err());
+        }
+    }
+
+    /// The design's table of what a child gets for harness, model and effort.
+    #[test]
+    fn the_effort_of_a_child() {
+        use ChildEffort::{ModelDefault, Parent};
+        use Effort::{High, Low, Max, Medium, XHigh};
+        let high = model(&ALL, Some(High), None);
+        let replaces = model(&ALL, Some(Medium), Some(true));
+        let two = model(&[High, Max], Some(High), None);
+        let none = model(&[], None, None);
+        let run = |own: Option<Effort>,
+                   on: bool,
+                   mine: Option<&HarnessModel>,
+                   child: Option<&HarnessModel>,
+                   asked: Option<Option<Effort>>,
+                   children| {
+            let mut parent = family().remove(0);
+            parent.effort = own;
+            let setup = ChildSetup {
+                effort: asked,
+                ..ChildSetup::default()
+            };
+            let facts = Facts {
+                parent_model: mine,
+                child_model: child,
+                parent_extra: on,
+                children,
+                wanted_model: true,
+            };
+            let plan = setup.check(&parent, AgentAccess::Tree, &facts).unwrap();
+            let beyond = plan
+                .beyond
+                .first()
+                .map(|b| (b.wanted.clone(), b.own.clone()));
+            (plan.effort, beyond)
+        };
+        let h = Some(&high);
+        let over = |w: &str, o: &str| Some((w.to_owned(), o.to_owned()));
+        // Not named: the model's default, never above the parent's.
+        assert_eq!(
+            run(Some(Low), false, h, h, None, ModelDefault),
+            (Some(Low), None)
+        );
+        assert_eq!(
+            run(Some(Max), false, h, h, None, ModelDefault),
+            (Some(High), None)
+        );
+        assert_eq!(run(Some(Max), false, h, h, None, Parent), (Some(Max), None));
+        // At Default the parent counts by its model's default, and as Medium if unknown.
+        assert_eq!(run(None, false, h, h, None, Parent), (Some(High), None));
+        assert_eq!(
+            run(None, false, None, None, None, ModelDefault),
+            (Some(Medium), None)
+        );
+        assert_eq!(
+            run(None, false, None, h, None, ModelDefault),
+            (Some(Medium), None)
+        );
+        // Named: asks when above.
+        assert_eq!(
+            run(Some(High), false, h, h, Some(Some(Low)), ModelDefault),
+            (Some(Low), None)
+        );
+        assert_eq!(
+            run(Some(Medium), false, h, h, Some(Some(XHigh)), ModelDefault),
+            (Some(XHigh), over("xhigh", "medium"))
+        );
+        assert_eq!(
+            run(Some(Low), false, h, h, Some(None), ModelDefault),
+            (Some(High), over("high", "low"))
+        );
+        assert_eq!(
+            run(Some(Low), false, h, None, Some(None), ModelDefault),
+            (Some(Medium), over("medium", "low"))
+        );
+        // What would really run counts.
+        let t = Some(&two);
+        assert_eq!(
+            run(Some(XHigh), false, h, t, Some(Some(XHigh)), Parent),
+            (Some(High), None)
+        );
+        assert_eq!(
+            run(Some(Low), false, h, t, None, ModelDefault),
+            (Some(High), over("high", "low"))
+        );
+        assert_eq!(
+            run(Some(Low), false, h, Some(&none), Some(Some(Max)), Parent),
+            (None, None)
+        );
+        // An extra mode that replaces the effort counts as Max, for the effort only.
+        let r = Some(&replaces);
+        assert_eq!(
+            run(Some(Low), true, r, h, Some(Some(Max)), ModelDefault),
+            (Some(Max), None)
+        );
+        assert_eq!(run(Some(Low), true, r, h, None, Parent), (Some(Low), None));
+    }
+
+    #[test]
+    fn the_extra_mode_of_a_child() {
+        let mut parent = family().remove(0);
+        parent.effort = Some(Effort::Max);
+        let (with, without) = (model(&ALL, None, Some(false)), model(&ALL, None, None));
+        let replaces = model(&ALL, None, Some(true));
+        let extra = |parent: &Thread, model: Option<&HarnessModel>, on| {
+            let setup = ChildSetup {
+                extra: true,
+                ..ChildSetup::default()
+            };
+            let facts = Facts {
+                child_model: model,
+                parent_extra: on,
+                wanted_model: true,
+                ..Facts::default()
+            };
+            setup.check(parent, AgentAccess::Tree, &facts)
+        };
+        let off = extra(&parent, Some(&with), false).unwrap();
+        assert!(off.extra);
+        assert_eq!(said(&off.beyond), [("extra_mode", "on", "off")]);
+        assert_eq!(said(&extra(&parent, Some(&with), true).unwrap().beyond), []);
+        assert!(extra(&parent, Some(&without), true).is_err());
+        assert!(extra(&parent, None, true).is_err());
+        let mut listed = parent.clone();
+        listed.tools = Some(vec!["shell".into()]);
+        assert!(extra(&listed, Some(&with), true).is_err());
+        // One that runs at the highest effort asks for that too.
+        parent.effort = Some(Effort::Low);
+        let plan = extra(&parent, Some(&replaces), false).unwrap();
+        let want = [("extra_mode", "on", "off"), ("effort", "max", "low")];
+        assert_eq!(said(&plan.beyond), want);
+        // Never unasked.
+        let plan = ChildSetup::default().check(
+            &parent,
+            AgentAccess::Tree,
+            &Facts {
+                child_model: Some(&with),
+                parent_extra: true,
+                ..wanted()
+            },
+        );
+        assert!(!plan.unwrap().extra);
+    }
+
+    #[test]
+    fn a_yes_covers_only_what_was_shown() {
+        let b = |setting, wanted: &str, own: &str, rank| Beyond {
+            setting,
+            wanted: wanted.into(),
+            own: own.into(),
+            rank,
+        };
+        let shown = [
+            b("effort", "max", "medium", Some(1)),
+            b("harness", "codex", "claude", None),
+        ];
+        assert!(covered(&shown, &shown));
+        assert!(covered(&shown, &shown[..1]));
+        assert!(covered(&shown, &[b("effort", "max", "high", Some(2))]));
+        assert!(!covered(&shown, &[b("effort", "max", "low", Some(0))]));
+        assert!(!covered(&shown, &[b("effort", "xhigh", "medium", Some(1))]));
+        assert!(!covered(&shown, &[b("access", "all", "tree", Some(1))]));
+        assert!(!covered(&shown, &[b("harness", "codex", "grok", None)]));
     }
 }

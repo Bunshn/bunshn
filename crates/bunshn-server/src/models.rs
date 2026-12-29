@@ -13,7 +13,11 @@ use bunshn_client::choices::nearest_level;
 use bunshn_protocol::{Effort, EffortLevel, ExtraMode, HarnessModel, Provider};
 use serde_json::Value;
 
-use crate::{defaults::key, store::Store};
+use crate::{
+    defaults::key,
+    stated::{Model, Names},
+    store::Store,
+};
 
 const KEEP: Duration = Duration::from_secs(600);
 /// OpenCode lists nothing until its providers have loaded.
@@ -127,6 +131,58 @@ impl Store {
         let (_, list) = self.kept_models.0.get(key(p))?;
         let plain = model.map(|m| if p == Provider::OpenCode { plain(m) } else { m });
         list.find(plain).cloned()
+    }
+
+    /// Whether the list of `p` was read since the server started.
+    pub fn knows(&self, p: Provider) -> bool {
+        self.kept_models.0.contains_key(key(p))
+    }
+
+    /// Every model of the kept lists, under all its names.
+    pub fn model_names(&self) -> Names {
+        let mut names = Names::default();
+        for p in [
+            Provider::ClaudeCode,
+            Provider::OpenCode,
+            Provider::Codex,
+            Provider::Grok,
+            Provider::Antigravity,
+        ] {
+            let Some((_, list)) = self.kept_models.0.get(key(p)) else {
+                continue;
+            };
+            let also = |m: &HarnessModel| {
+                let its = list.also.iter().filter(|(_, x)| x.id == m.id);
+                let all = its.map(|(name, _)| name.clone()).chain([m.id.clone()]);
+                // "default" is no model's name.
+                all.filter(|n| n != "default").collect::<Vec<_>>()
+            };
+            let mut seen = Vec::new();
+            let listed = list.models.iter().chain(list.also.iter().map(|a| &a.1));
+            for m in listed.chain(list.default.iter()) {
+                if seen.contains(&&m.id) {
+                    continue;
+                }
+                seen.push(&m.id);
+                names.models.push(Model {
+                    harness: p,
+                    ids: also(m),
+                    name: if m.id == "default" {
+                        String::new()
+                    } else {
+                        m.name.clone()
+                    },
+                });
+            }
+            if let Some(first) = list
+                .default
+                .as_ref()
+                .and_then(|d| also(d).into_iter().next())
+            {
+                names.defaults.push((p, first));
+            }
+        }
+        names
     }
 
     /// [`word`] with what is kept.

@@ -30,8 +30,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     automation::{MAX_AUTO_TURNS, WARN_AUTO_TURNS},
-    limits::{BUILT_IN, ChildSetup, Limits, may_switch, permits, upward},
-    store::{Store, lock},
+    limits::{BUILT_IN, ChildSetup, Plan, covered, effort_word, may_switch, permits, upward},
+    store::{MainChange, Store, lock},
 };
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
@@ -695,16 +695,18 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "spawn_thread",
-            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. The user sees it: add at most one short sentence and end your turn; Bunshn sends you its reply when it finishes. Call wait_thread only if the user asks you to wait or you need the result within this turn. The child works in your workspace unless worktree is true.",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. The user sees it: add at most one short sentence and end your turn; Bunshn sends you its reply when it finishes. Call wait_thread only if the user asks you to wait or you need the result within this turn. The child works in your workspace unless worktree is true. A setting beyond your own, and another model or harness that the user did not name themselves, bring up a card that the user must approve; saying that the user asked for it changes nothing.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
                 "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok", "antigravity"], "description": "Default: yours."},
-                "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
+                "model": {"type": "string", "description": "Harness model id or alias, without an effort or variant; \"default\" for the harness default. Left out: yours, or with another harness its default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
-                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks (but Antigravity edits files without asking, so it needs accept_edits or more of you), accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
-                "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. At most yours. Default: tree."},
+                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks (but Antigravity edits files without asking, so it needs accept_edits or more of you), accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. Default: yours."},
+                "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. Default: tree."},
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort; \"default\": the model's own. Left out, it is never more than yours."},
+                "extra_mode": {"type": "boolean", "description": "The harness's own mode of many or long-running agents (Claude: Ultracode, Codex: Ultra, OpenCode: Persistent), where the model has one."},
                 "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok and Antigravity cannot be limited. Default: yours."},
             }, "required": ["prompt"]},
         }),
@@ -800,7 +802,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "when_needs_approval": {"type": "string", "description": "Thread id: fire when it waits for the user's approval."},
                 "include_children": {"type": "boolean", "description": "Also fire for threads below the source."},
                 "only": {"type": "string", "enum": ["success", "failure"], "description": "With when_thread_ends: only turns that succeeded or failed."},
-                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run, with the harness and permission mode of the project's main thread) or a thread id. Neither of those two may have a wider permission mode, access or tools than you: then ask the user to create the automation."},
+                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run, with the harness and permission mode of the project's main thread) or a thread id. No target may do more than you (permission mode, access, tools, effort, extra mode, or a model the user did not name): then ask the user to create the automation."},
             }, "required": ["name", "prompt"]},
         }),
         json!({
@@ -1583,35 +1585,6 @@ impl Scope {
         }
     }
 
-    /// Refuse an automation of the caller whose prompts would go where more is done without the user
-    /// than in its own thread. Only the user makes such a one.
-    fn may_automate(&self, st: &Store, a: &Automation) -> Result<(), String> {
-        let own = Limits::of(&self.me, self.access);
-        let (who, more) = match &a.target {
-            AutomationTarget::Thread(id) if *id != self.me.id => {
-                let t = self.get(&id.0)?;
-                ("that thread has", Limits::of(t, st.access(t)).beyond(&own))
-            }
-            AutomationTarget::NewThread => {
-                let (provider, _, mode) = st.top_setup(&a.project_id).map_err(|e| e.message)?;
-                let new = Limits {
-                    provider,
-                    mode,
-                    access: AgentAccess::default_for(false),
-                    tools: None,
-                };
-                ("a new thread would have", new.beyond(&own))
-            }
-            // Itself, or children, which start with what it has then.
-            AutomationTarget::Thread(_) | AutomationTarget::NewChild(_) => return Ok(()),
-        };
-        more.map_or(Ok(()), |more| {
-            Err(format!(
-                "{who} {more} than you: ask the user to create this automation"
-            ))
-        })
-    }
-
     /// The caller may prompt, interrupt or wait on `id` (never itself).
     pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
@@ -1668,11 +1641,16 @@ const ACCESS: [(&str, AgentAccess); 4] = [
     ("all", AgentAccess::All),
 ];
 
-fn mode_str(mode: PermissionMode) -> &'static str {
+pub(crate) fn mode_str(mode: PermissionMode) -> &'static str {
     MODES
         .iter()
         .find(|(_, m)| *m == mode)
         .map_or("default", |(s, _)| s)
+}
+
+pub(crate) fn access_str(access: AgentAccess) -> &'static str {
+    let found = ACCESS.iter().find(|(_, a)| *a == access);
+    found.map_or("off", |(s, _)| s)
 }
 
 /// An argument that names one of `all`. What is not a name is an error: a child must not get more
@@ -1694,16 +1672,152 @@ fn child_setup(args: &Value) -> Result<ChildSetup, String> {
                 .map_err(|_| "tools is not a list of names".to_owned())?,
         ),
     };
+    let model = args["model"].as_str().map(str::trim);
     Ok(ChildSetup {
         provider: arg_harness(args)?,
-        model: args["model"].as_str().map(str::to_owned),
+        model: model.filter(|m| !m.is_empty()).map(str::to_owned),
+        effort: arg_effort(args)?,
+        extra: match &args["extra_mode"] {
+            Value::Null => false,
+            v => v.as_bool().ok_or("extra_mode is not true or false")?,
+        },
         mode: arg_one_of(args, "permission_mode", &MODES)?,
         access: arg_one_of(args, "access", &ACCESS)?,
         tools,
     })
 }
 
-fn harness_str(p: Provider) -> &'static str {
+/// `Some(None)`: the default.
+fn arg_effort(args: &Value) -> Result<Option<Option<Effort>>, String> {
+    let all = [
+        ("low", Some(Effort::Low)),
+        ("medium", Some(Effort::Medium)),
+        ("high", Some(Effort::High)),
+        ("xhigh", Some(Effort::XHigh)),
+        ("max", Some(Effort::Max)),
+        ("default", None),
+    ];
+    arg_one_of(args, "effort", &all)
+}
+
+/// An agent's prompt must not be one of the harness's commands that change what the thread runs
+/// with.
+pub(crate) fn not_a_setting_command(text: &str) -> Result<(), String> {
+    const COMMANDS: [&str; 6] = [
+        "/model",
+        "/effort",
+        "/config",
+        "/permissions",
+        "/ultracode",
+        "/fast",
+    ];
+    let first = text.split_whitespace().next().unwrap_or_default();
+    match COMMANDS.iter().any(|c| first.eq_ignore_ascii_case(c)) {
+        true => Err(format!("only the user sends {first}")),
+        false => Ok(()),
+    }
+}
+
+/// The most of a task that a card shows, in characters.
+const CARD_TASK: usize = 4_000;
+
+fn short(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}\u{2026}", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// What the card shows of a sub-thread that would start as `plan`, `beyond` aside.
+fn child_card(st: &Store, me: &ThreadId, project: Option<&ProjectId>, plan: &Plan) -> Value {
+    let parent = st.ctx(me).map(|c| c.thread).ok();
+    let project = project.or(parent.as_ref().map(|p| &p.project_id));
+    let projects = st.projects().unwrap_or_default();
+    let name = projects.iter().find(|p| Some(&p.id) == project);
+    let inherited = parent.as_ref().and_then(|p| p.tools.clone());
+    json!({
+        "harness": harness_str(plan.provider),
+        "model": plan.model,
+        "effort": plan.effort.map(effort_word),
+        "extra_mode": plan.extra,
+        "permission_mode": mode_str(plan.mode),
+        "access": access_str(plan.access.unwrap_or(AgentAccess::Tree)),
+        "tools": plan.tools.clone().or(inherited),
+        "project": name.map(|p| &p.name),
+    })
+}
+
+/// The lists of these harnesses, if the server has not read them yet: without them it can tell
+/// less and asks more. One that does not answer is no reason to fail.
+async fn learn(core: &Core, harnesses: [Provider; 2]) {
+    for p in harnesses {
+        let known = lock(&core.store).knows(p);
+        if !known {
+            let _ = core.harness_models(p).await;
+        }
+    }
+}
+
+/// `spawn_thread`: the child starts at once if it is given no more than the caller may give, else
+/// only after the user's yes to exactly what starts.
+async fn spawn(
+    core: &Core,
+    caller: &ThreadId,
+    title: String,
+    prompt: &str,
+    project: Option<ProjectId>,
+    worktree: bool,
+    setup: ChildSetup,
+) -> Result<Thread, String> {
+    let mine = lock(&core.store).ctx(caller).map_err(|e| e.message)?.thread;
+    learn(core, [mine.provider, setup.runs(&mine).0]).await;
+    let (plan, shown, turn) = {
+        let st = lock(&core.store);
+        let plan = st.child_plan(caller, &setup, project.as_ref());
+        let plan = plan.map_err(|e| e.message)?;
+        let shown = child_card(&st, caller, project.as_ref(), &plan);
+        (plan, shown, st.open_turn(caller))
+    };
+    let asked = !plan.beyond.is_empty();
+    if asked {
+        let mut card = shown.clone();
+        card["title"] = json!(short(&title, 200));
+        card["task"] = json!(short(prompt, CARD_TASK));
+        card["beyond"] = json!(plan.beyond);
+        card["worktree"] = json!(worktree);
+        core.shared.confirm(caller, "spawn_thread", &card).await?;
+    }
+    let (store, caller) = (core.store.clone(), caller.clone());
+    tokio::task::spawn_blocking(move || {
+        // In another project the worktree starts from that project's HEAD.
+        let base = match (worktree, &project) {
+            (true, None) => Some(crate::workspace::parent_base(&store, &caller, None)?),
+            _ => None,
+        };
+        let child = {
+            let mut st = lock(&store);
+            let now = st.child_plan(&caller, &setup, project.as_ref())?;
+            let same = child_card(&st, &caller, project.as_ref(), &now) == shown
+                && covered(&plan.beyond, &now.beyond);
+            if !same || asked && st.open_turn(&caller) != turn {
+                return Err(crate::store::bad(
+                    "nothing was started: your turn or your settings changed while the user \
+                     was asked",
+                ));
+            }
+            st.make_child(&caller, title, project, worktree, now)?
+        };
+        if worktree {
+            crate::workspace::child_worktree(&store, &child.id, base.as_deref())?;
+        }
+        Ok::<_, ProtoError>(child)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.message)
+}
+
+pub(crate) fn harness_str(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "claude",
         Provider::OpenCode => "opencode",
@@ -1807,23 +1921,8 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             };
             let worktree = args["worktree"].as_bool().unwrap_or(false);
             let setup = child_setup(args)?;
-            let (store, caller_id) = (core.store.clone(), caller.clone());
-            let child = tokio::task::spawn_blocking(move || {
-                // In another project the worktree starts from that project's HEAD.
-                let base = match (worktree, &project) {
-                    (true, None) => Some(crate::workspace::parent_base(&store, &caller_id, None)?),
-                    _ => None,
-                };
-                let child =
-                    lock(&store).agent_child(&caller_id, title, project, worktree, setup)?;
-                if worktree {
-                    crate::workspace::child_worktree(&store, &child.id, base.as_deref())?;
-                }
-                Ok::<_, ProtoError>(child)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.message)?;
+            not_a_setting_command(&prompt)?;
+            let child = spawn(core, caller, title, &prompt, project, worktree, setup).await?;
             {
                 let st = lock(&core.store);
                 st.owe_reply(caller, &child.id).map_err(|e| e.message)?;
@@ -1838,6 +1937,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 "status": "working",
                 "permission_mode": mode_str(child.permission_mode),
                 "tools": child.tools,
+                "harness": harness_str(child.provider),
+                "model": child.model,
+                "effort": child.effort.map(effort_word),
             }))
         }
         "list_projects" => {
@@ -1867,12 +1969,15 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                         .into(),
                 );
             }
+            let old = match name {
+                "add_project" => None,
+                _ => Some(find_project(core, arg_str(args, "project")?)?),
+            };
+            // Asked before anything is added or changed.
+            settings
+                .ask(core, &scope.me, name, old.as_ref(), args)
+                .await?;
             let id = if name == "add_project" {
-                // Refused before anything is added. A new main thread is a Claude in Default.
-                if let Some(to) = settings.provider {
-                    let was = (Provider::ClaudeCode, PermissionMode::Default);
-                    may_switch(&scope.me, was, to)?;
-                }
                 match (args["path"].as_str(), args["name"].as_str()) {
                     (Some(path), None) => add_project(core, path).await?,
                     (None, Some(name)) => {
@@ -1882,7 +1987,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                     _ => return Err("give either path or name".into()),
                 }
             } else {
-                find_project(core, arg_str(args, "project")?)?
+                old.ok_or("missing project")?
             };
             settings.apply(core, &scope.me, &id).await?;
             let st = lock(&core.store);
@@ -1965,6 +2070,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
+            not_a_setting_command(&text)?;
             if args["answer"].as_bool() == Some(true) {
                 core.pass_on(caller, &t, &text)
                     .await
@@ -2033,7 +2139,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "create_automation" => {
             let a = automation_from(&scope, args)?;
-            scope.may_automate(&lock(&core.store), &a)?;
+            not_a_setting_command(&a.prompt)?;
+            if let AutomationTarget::NewThread = a.target {
+                let setup = lock(&core.store).top_setup(&a.project_id);
+                let (runs, _) = setup.map_err(|e| e.message)?;
+                learn(core, [scope.me.provider, runs.provider]).await;
+            }
+            lock(&core.store).automation_exceeds(&a)?;
             let a = core.save_automation(a).await.map_err(|e| e.message)?;
             Ok(automation_json(&a, &scope.me.id))
         }
@@ -2093,16 +2205,7 @@ impl ProjectSettings {
             Value::Null => None,
             v => Some(v.as_bool().ok_or("one_main_thread is not true or false")?),
         };
-        let effort = match args["effort"].as_str() {
-            None => None,
-            Some("default") => Some(None),
-            Some("low") => Some(Some(Effort::Low)),
-            Some("medium") => Some(Some(Effort::Medium)),
-            Some("high") => Some(Some(Effort::High)),
-            Some("xhigh") => Some(Some(Effort::XHigh)),
-            Some("max") => Some(Some(Effort::Max)),
-            Some(o) => return Err(format!("unknown effort {o}")),
-        };
+        let effort = arg_effort(args)?;
         let model = args["model"].as_str().map(str::trim);
         Ok(Self {
             single_thread,
@@ -2116,15 +2219,97 @@ impl ProjectSettings {
         })
     }
 
-    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
-        let main = {
-            let st = lock(&core.store);
-            let projects = st.projects().map_err(|e| e.message)?;
-            let main = projects.iter().find(|p| &p.id == id);
-            let main = main.and_then(Project::main_thread);
-            let main = main.ok_or("\"No project\" has no settings")?;
-            st.ctx(main).map_err(|e| e.message)?.thread
+    /// The main thread of the project `id`.
+    fn main_thread(st: &Store, id: &ProjectId) -> Result<Thread, String> {
+        let projects = st.projects().map_err(|e| e.message)?;
+        let main = projects.iter().find(|p| &p.id == id);
+        let main = main.and_then(Project::main_thread);
+        let main = main.ok_or("\"No project\" has no settings")?;
+        Ok(st.ctx(main).map_err(|e| e.message)?.thread)
+    }
+
+    /// What the main thread of `id` (`None`: of a project that is yet to be added) would run on,
+    /// and where that goes beyond the agent `me`.
+    fn plan(&self, st: &Store, me: &Thread, id: Option<&ProjectId>) -> Result<Plan, String> {
+        let main = id.map(|id| Self::main_thread(st, id)).transpose()?;
+        let change = MainChange {
+            provider: self.provider,
+            model: self.model.clone(),
+            effort: self.effort,
         };
+        st.main_plan(&me.id, main.as_ref(), &change, id)
+            .map_err(|e| e.message)
+    }
+
+    /// Ask the user, if these settings go beyond what the agent may set by itself.
+    async fn ask(
+        &self,
+        core: &Core,
+        me: &Thread,
+        tool: &str,
+        id: Option<&ProjectId>,
+        args: &Value,
+    ) -> Result<(), String> {
+        if self.provider.is_none() && self.model.is_none() && self.effort.is_none() {
+            return Ok(());
+        }
+        // What is refused is not asked about. A new main thread is a Claude in Default.
+        if let Some(to) = self.provider {
+            let main = id.map(|id| Self::main_thread(&lock(&core.store), id));
+            let was = main
+                .transpose()?
+                .map_or((Provider::ClaudeCode, PermissionMode::Default), |m| {
+                    (m.provider, m.permission_mode)
+                });
+            may_switch(me, was, to)?;
+        }
+        let to = self.provider.unwrap_or(me.provider);
+        learn(core, [me.provider, to]).await;
+        let shown = |st: &Store| -> Result<(Plan, Value), String> {
+            let plan = self.plan(st, me, id)?;
+            let project = match id {
+                Some(id) => {
+                    let projects = st.projects().map_err(|e| e.message)?;
+                    let p = projects.iter().find(|p| &p.id == id);
+                    p.map(|p| p.name.clone())
+                }
+                None => args["path"]
+                    .as_str()
+                    .or(args["name"].as_str())
+                    .map(|p| short(p, 500)),
+            };
+            let card = json!({
+                "project": project,
+                "harness": harness_str(plan.provider),
+                "model": plan.model,
+                "effort": plan.effort.map(effort_word),
+            });
+            Ok((plan, card))
+        };
+        let (plan, card, turn) = {
+            let st = lock(&core.store);
+            let (plan, card) = shown(&st)?;
+            (plan, card, st.open_turn(&me.id))
+        };
+        if plan.beyond.is_empty() {
+            return Ok(());
+        }
+        let mut asked = card.clone();
+        asked["beyond"] = json!(plan.beyond);
+        core.shared.confirm(&me.id, tool, &asked).await?;
+        let st = lock(&core.store);
+        let (now, again) = shown(&st)?;
+        if again != card || !covered(&plan.beyond, &now.beyond) || st.open_turn(&me.id) != turn {
+            return Err(
+                "nothing was changed: your turn or the settings changed while the user was asked"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
+        let main = Self::main_thread(&lock(&core.store), id)?;
         let mut steps = Vec::new();
         // First: only this one is refused while the main thread works, and then nothing changes.
         if self.provider.is_some() || self.model.is_some() {

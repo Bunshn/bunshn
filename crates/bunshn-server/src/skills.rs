@@ -480,7 +480,7 @@ pub fn list(
 const MENTIONS_MAX: usize = 10;
 
 /// Which characters of a Markdown text are code: fenced and indented blocks, and spans.
-fn code(chars: &[char]) -> Vec<bool> {
+pub(crate) fn code(chars: &[char]) -> Vec<bool> {
     let mut code = vec![false; chars.len()];
     // The open fence: its character and length.
     let mut fence: Option<(char, usize)> = None;

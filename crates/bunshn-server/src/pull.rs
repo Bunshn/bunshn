@@ -1113,10 +1113,9 @@ pub fn prepare_fix(
             size: log.len() as u64,
         });
     }
-    Ok(Response::CheckFix {
-        text: fix_message(&d, &failed, files.len()),
-        files,
-    })
+    let text = fix_message(&d, &failed, files.len());
+    lock(store).offered(&text);
+    Ok(Response::CheckFix { text, files })
 }
 
 // ---- merging ----

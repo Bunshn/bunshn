@@ -78,6 +78,7 @@ impl Store {
         if text.is_empty() || !self.wants_suggestion(t) || self.asks(thread) {
             return;
         }
+        self.offered(&text);
         let thread_id = thread.clone();
         if t.status == ThreadStatus::Idle {
             self.ephemeral(EphemeralEvent::PromptSuggested { thread_id, text });

@@ -663,7 +663,8 @@ impl Core {
                 permission_mode: setup.permission_mode,
             });
         }
-        if new && t.effort != setup.effort {
+        // A switch of harness cleared it.
+        if new && (t.effort != setup.effort || t.provider != setup.provider) {
             steps.push(Request::SetThreadEffort {
                 thread_id: thread_id.clone(),
                 effort: setup.effort,

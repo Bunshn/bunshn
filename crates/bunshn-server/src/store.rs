@@ -33,7 +33,7 @@ use crate::attachments;
 use crate::automation::{IdleLimits, MAX_AUTO_TURNS};
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
-use crate::limits::ChildSetup;
+use crate::limits::{Beyond, ChildSetup, Facts, Limits, Plan, effort_word, own_effort};
 use crate::merge::{Merging, Phase};
 use crate::moving::{Arrived, Moving};
 use crate::rebase::Done;
@@ -50,13 +50,15 @@ pub(crate) const SUMMARY_MAX: usize = 160;
 pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 /// The longest model name that is kept as a project's default, or gone on with.
-const MAX_MODEL: usize = 256;
+pub(crate) const MAX_MODEL: usize = 256;
 /// A client further behind than this gets a snapshot instead of a replay.
 const MAX_REPLAY: u64 = 5_000;
 /// Harnesses give the time of the same reset with some seconds of difference.
 pub const SAME_RESET: i64 = 5 * 60_000;
 /// The most readings of one limit that a client gets: one every five minutes for eight days fit.
 const MAX_HISTORY: i64 = 2_400;
+/// Texts that Bunshn offered, which are kept to tell them from typed ones.
+const MAX_OFFERED: usize = 64;
 /// Messages on each side of the one that `GetTimelineAround` is about.
 const MAX_AROUND: u32 = 200;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
@@ -65,6 +67,14 @@ const KEEP_EVENTS: u64 = 20_000;
 /// Lock, carrying on after a panic elsewhere: every guarded value here stays usable.
 pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What `add_project` and `update_project` change of what a main thread runs on.
+pub struct MainChange {
+    pub provider: Option<Provider>,
+    /// `Some(None)`: the harness default. So for `effort`.
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<Effort>>,
 }
 
 pub struct Store {
@@ -104,6 +114,8 @@ pub struct Store {
     pub(crate) kept_models: crate::models::Kept,
     /// Suggested prompts that came before the end of their turn was recorded.
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
+    /// What Bunshn offered the user to send, the newest last: not their words if they send it.
+    offered: std::collections::VecDeque<String>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -412,6 +424,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "shown", "TEXT"),
     // Unix ms the user wrote the message of their own that began it; NULL if none did.
     ("turns", "user_wrote_at", "INTEGER"),
+    // Unix ms the user typed the message, if its words are their own (`stated.rs`).
+    ("messages", "typed_at", "INTEGER"),
+    // Cleared or rewound since: it can only take a wish back.
+    ("messages", "typed_gone", "INTEGER NOT NULL DEFAULT 0"),
+    // The turn it began or went into.
+    ("messages", "typed_turn", "TEXT"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `handoff::Pending` as JSON while the agent has yet to get the conversation.
@@ -836,6 +854,7 @@ impl Store {
             limits_read: Vec::new(),
             kept_models: Default::default(),
             suggested_early: Default::default(),
+            offered: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -2595,7 +2614,8 @@ impl Store {
         let done = self.mutate(|tx, events| {
             tx.execute(
                 "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, timers = NULL,
-                                    agent = NULL, tools = iif(?4, '[]', tools) WHERE id = ?1",
+                                    agent = NULL, effort = NULL, tools = iif(?4, '[]', tools)
+                 WHERE id = ?1",
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
@@ -2668,6 +2688,8 @@ impl Store {
                 [&thread_id.0],
             )
             .map_err(internal)?;
+            let sql = "UPDATE messages SET typed_gone = 1 WHERE thread_id = ?1";
+            tx.execute(sql, [&thread_id.0]).map_err(internal)?;
             let note = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::System,
@@ -2891,7 +2913,13 @@ impl Store {
     }
 
     /// The running turn took `text`, a message of the user's.
-    pub fn steered(&mut self, thread_id: &ThreadId, text: &str) -> Result<(), ProtoError> {
+    /// `typed`: when the user wrote it, if they did.
+    pub fn steered(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+        typed: Option<i64>,
+    ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
@@ -2901,8 +2929,309 @@ impl Store {
             };
             record(tx, events, user)
         })?;
+        if let Some(written) = typed {
+            let turn = self.open_turn(thread_id);
+            self.mark_typed(thread_id, turn.as_ref(), written, false)?;
+        }
         self.sent(MessageTo::Thread(thread_id.clone()), text);
         Ok(())
+    }
+
+    /// The newest user message of the thread holds the user's own words, written then. `gone`:
+    /// they can only take a wish back.
+    pub fn mark_typed(
+        &self,
+        thread_id: &ThreadId,
+        turn: Option<&TurnId>,
+        written: i64,
+        gone: bool,
+    ) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE messages SET typed_at = ?2, typed_turn = ?3, typed_gone = ?4
+                 WHERE id = (SELECT MAX(id) FROM messages WHERE thread_id = ?1 AND role = ?5)",
+                params![
+                    thread_id.0,
+                    written,
+                    turn.map(|t| &t.0),
+                    gone,
+                    role_to_i(Role::User)
+                ],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// Keep what Bunshn offered to the user to send.
+    pub fn offered(&mut self, text: &str) {
+        self.offered.push_back(text.to_owned());
+        if self.offered.len() > MAX_OFFERED {
+            self.offered.pop_front();
+        }
+    }
+
+    /// What the user typed in `thread` and above it, oldest first, with what waits in a queue.
+    fn said(&self, thread: &Thread) -> Result<Vec<crate::stated::Said>, ProtoError> {
+        let threads = self.threads()?;
+        let mut all: Vec<(i64, i64, crate::stated::Said)> = Vec::new();
+        for t in crate::limits::upward(&threads, thread) {
+            for sql in [
+                "SELECT typed_at, id, text, typed_gone FROM messages
+                 WHERE thread_id = ?1 AND typed_at IS NOT NULL",
+                // Not the answers to a card of the agent: the agent wrote what they pick from.
+                "SELECT written, seq, text, 0 FROM prompt_queue
+                 WHERE thread_id = ?1 AND user AND NOT answer",
+            ] {
+                let mut stmt = self.db.prepare_cached(sql).map_err(internal)?;
+                let rows = stmt.query_map([&t.id.0], |r| {
+                    let said = crate::stated::Said {
+                        text: r.get(2)?,
+                        gone: r.get(3)?,
+                    };
+                    Ok((r.get(0)?, r.get(1)?, said))
+                });
+                for row in rows.map_err(internal)? {
+                    all.push(row.map_err(internal)?);
+                }
+            }
+        }
+        all.sort_by_key(|(at, id, _)| (*at, *id));
+        Ok(all.into_iter().map(|(.., said)| said).collect())
+    }
+
+    /// Whether the user wants a thread of `project`, started from `thread`, on this harness and
+    /// model: they said so, or it is the project's default.
+    fn user_wants(
+        &self,
+        thread: &Thread,
+        project: &ProjectId,
+        provider: Provider,
+        model: Option<&str>,
+        names: &crate::stated::Names,
+    ) -> Result<bool, ProtoError> {
+        let wanted = crate::stated::Wanted {
+            harness: provider,
+            model,
+        };
+        let added: Vec<String> = self.offered.iter().cloned().collect();
+        if let Some(said) = crate::stated::verdict(&self.said(thread)?, wanted, names, &added) {
+            return Ok(said);
+        }
+        let runs = self.run_defaults()?.projects;
+        Ok(runs.iter().any(|(id, r)| {
+            id == project
+                && r.provider == provider
+                && names.canonical(provider, r.model.as_deref()) == names.canonical(provider, model)
+        }))
+    }
+
+    /// Whether `provider` and `model` are what `thread` runs on, by whatever name.
+    fn runs_on(
+        thread: &Thread,
+        provider: Provider,
+        model: Option<&str>,
+        names: &crate::stated::Names,
+    ) -> bool {
+        provider == thread.provider
+            && names.canonical(provider, model)
+                == names.canonical(provider, thread.model.as_deref())
+    }
+
+    /// What a child of `parent_id` would start with, and where that goes beyond its parent.
+    pub fn child_plan(
+        &self,
+        parent_id: &ThreadId,
+        setup: &ChildSetup,
+        project: Option<&ProjectId>,
+    ) -> Result<Plan, ProtoError> {
+        let parent = self.ctx(parent_id)?.thread;
+        let (provider, model) = setup.runs(&parent);
+        let project = project.unwrap_or(&parent.project_id);
+        let names = self.model_names();
+        let wanted_model = Self::runs_on(&parent, provider, model.as_deref(), &names)
+            || self.user_wants(&parent, project, provider, model.as_deref(), &names)?;
+        let parent_model = self.listed_model(parent.provider, parent.model.as_deref());
+        let child_model = self.listed_model(provider, model.as_deref());
+        let facts = Facts {
+            parent_model: parent_model.as_ref(),
+            child_model: child_model.as_ref(),
+            parent_extra: self.extra_on(parent_id),
+            children: self.run_defaults()?.children,
+            wanted_model,
+        };
+        setup.check(&parent, self.access(&parent), &facts)
+    }
+
+    /// What the main thread `main` (`None`: of a project yet to be added) runs on after
+    /// `change`, and where that goes beyond the agent of `me`.
+    pub fn main_plan(
+        &self,
+        me: &ThreadId,
+        main: Option<&Thread>,
+        change: &MainChange,
+        project: Option<&ProjectId>,
+    ) -> Result<Plan, ProtoError> {
+        let me = self.ctx(me)?.thread;
+        // A new project's main thread is a Claude in Default.
+        let was = main.map_or(Provider::ClaudeCode, |m| m.provider);
+        let had = main.and_then(|m| m.model.clone());
+        let extra_on = main.is_some_and(|m| self.extra_on(&m.id));
+        let provider = change.provider.unwrap_or(was);
+        // A model belongs to its harness.
+        let kept = had.clone().filter(|_| provider == was);
+        let model = change.model.clone().unwrap_or(kept);
+        let names = self.model_names();
+        let moved = provider != was
+            || names.canonical(provider, model.as_deref()) != names.canonical(was, had.as_deref());
+        let effort = match change.effort {
+            Some(e) => e,
+            None => main.and_then(|m| m.effort).filter(|_| provider == was),
+        };
+        let mut beyond = Vec::new();
+        // No project yet: no default of one.
+        let none = ProjectId(String::new());
+        let project = project.unwrap_or(&none);
+        if moved
+            && !Self::runs_on(&me, provider, model.as_deref(), &names)
+            && !self.user_wants(&me, project, provider, model.as_deref(), &names)?
+        {
+            let named = |p, m: Option<&str>| {
+                let harness = crate::mcp::harness_str(p);
+                format!("{harness}, {}", m.unwrap_or("default model"))
+            };
+            beyond.push(Beyond {
+                setting: if provider == me.provider {
+                    "model"
+                } else {
+                    "harness"
+                },
+                wanted: named(provider, model.as_deref()),
+                own: named(me.provider, me.model.as_deref()),
+                rank: None,
+            });
+        }
+        let info = self.listed_model(provider, model.as_deref());
+        let after = own_effort(effort, extra_on && provider == was, info.as_ref()).1;
+        let before = main.map(|m| self.effort_of_thread(m));
+        let cap = self.effort_of_thread(&me);
+        if (moved || change.effort.is_some())
+            && after as u8 > cap as u8
+            && before.is_none_or(|b| after as u8 > b as u8)
+        {
+            beyond.push(Beyond {
+                setting: "effort",
+                wanted: effort_word(after).into(),
+                own: effort_word(cap).into(),
+                rank: Some(cap as u8),
+            });
+        }
+        Ok(Plan {
+            provider,
+            model,
+            mode: main.map_or(PermissionMode::Default, |m| m.permission_mode),
+            access: None,
+            tools: None,
+            effort,
+            extra: extra_on && provider == was,
+            beyond,
+        })
+    }
+
+    /// How hard `t` thinks, at most.
+    fn effort_of_thread(&self, t: &Thread) -> Effort {
+        let model = self.listed_model(t.provider, t.model.as_deref());
+        own_effort(t.effort, self.extra_on(&t.id), model.as_ref()).1
+    }
+
+    /// Why `a`, which an agent made, would send its prompt where more is done than that agent may
+    /// do by itself: asked when it is made and each time it fires. Nobody is there to ask.
+    pub fn automation_exceeds(&self, a: &Automation) -> Result<(), String> {
+        use bunshn_protocol::AutomationTarget;
+        let Some(by) = &a.created_by else {
+            return Ok(());
+        };
+        let why = |e: ProtoError| e.message;
+        let maker = self.ctx(by).map_err(|_| {
+            "the thread that made it is gone: ask the user to create this automation".to_owned()
+        })?;
+        let maker = maker.thread;
+        let access = self.access(&maker);
+        let mine = Limits::of(&maker, access);
+        let (who, there, extra, effort) = match &a.target {
+            AutomationTarget::Thread(id) if id == by => return Ok(()),
+            AutomationTarget::Thread(id) => {
+                let t = self.ctx(id).map_err(why)?.thread;
+                let limits = (
+                    t.provider,
+                    t.model.clone(),
+                    t.permission_mode,
+                    self.access(&t),
+                    t.tools.clone(),
+                );
+                let extra = self.extra_on(id);
+                ("that thread has", limits, extra, self.effort_of_thread(&t))
+            }
+            AutomationTarget::NewChild(parent) => {
+                let setup = ChildSetup::default();
+                let plan = self.child_plan(parent, &setup, None).map_err(why)?;
+                let parent = self.ctx(parent).map_err(why)?.thread;
+                let effort = plan.effort.unwrap_or(Effort::Low);
+                let limits = (
+                    plan.provider,
+                    plan.model,
+                    plan.mode,
+                    AgentAccess::default_for(false),
+                    parent.tools,
+                );
+                ("a new child would have", limits, plan.extra, effort)
+            }
+            AutomationTarget::NewThread => {
+                let (runs, mode) = self.top_setup(&a.project_id).map_err(why)?;
+                let model = self.listed_model(runs.provider, runs.model.as_deref());
+                let effort = own_effort(runs.effort, runs.extra, model.as_ref()).1;
+                let access = AgentAccess::default_for(false);
+                let limits = (runs.provider, runs.model, mode, access, None);
+                ("a new thread would have", limits, runs.extra, effort)
+            }
+        };
+        let (provider, model, mode, access_there, tools) = there;
+        let limits = Limits {
+            provider,
+            mode,
+            access: access_there,
+            tools: tools.as_deref(),
+        };
+        let names = self.model_names();
+        let wanted = Self::runs_on(&maker, provider, model.as_deref(), &names)
+            || self
+                .user_wants(&maker, &a.project_id, provider, model.as_deref(), &names)
+                .map_err(why)?;
+        let more = limits.beyond(&mine).or_else(|| {
+            if extra && !self.extra_on(by) {
+                Some("the extra mode on, unlike you")
+            } else if effort as u8 > self.effort_of_thread(&maker) as u8 {
+                Some("a higher effort")
+            } else if !wanted {
+                Some("a harness or model that the user did not name, unlike")
+            } else {
+                None
+            }
+        });
+        more.map_or(Ok(()), |more| {
+            let than = if more.ends_with("unlike") || more.ends_with("unlike you") {
+                ""
+            } else {
+                " than you"
+            };
+            let than = if more.ends_with("unlike") {
+                " you"
+            } else {
+                than
+            };
+            Err(format!(
+                "{who} {more}{than}: ask the user to create this automation"
+            ))
+        })
     }
 
     /// A turn the agent began by itself. `why` stands in for the prompt: the apps pair each turn
@@ -3886,6 +4215,12 @@ impl Store {
                 "UPDATE turns SET reverted = 1 WHERE thread_id = ?1
                  AND rowid >= (SELECT rowid FROM turns WHERE turn_id = ?2)",
                 params![thread_id.0, turn_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE messages SET typed_gone = 1 WHERE typed_turn IN
+                 (SELECT turn_id FROM turns WHERE thread_id = ?1 AND reverted = 1)",
+                [&thread_id.0],
             )
             .map_err(internal)?;
             tx.execute(
@@ -5525,9 +5860,10 @@ impl Store {
             .flatten()
     }
 
-    /// A new child of `parent_id` started by its agent, with optional overrides (`project`:
-    /// another project to work in; `worktree`: start in the main checkout, as the caller
-    /// creates the child's worktree next).
+    /// A new child of `parent_id` started by its agent without asking the user: refused if it
+    /// would need to (`project`: another project to work in; `worktree`: start in the main
+    /// checkout, as the caller creates the child's worktree next).
+    #[cfg(test)]
     pub fn agent_child(
         &mut self,
         parent_id: &ThreadId,
@@ -5536,15 +5872,23 @@ impl Store {
         worktree: bool,
         setup: ChildSetup,
     ) -> Result<Thread, ProtoError> {
-        let parent = self.ctx(parent_id)?.thread;
-        setup.check(&parent, self.access(&parent))?;
-        let ChildSetup {
-            provider,
-            model,
-            mode,
-            access,
-            tools,
-        } = setup;
+        let plan = self.child_plan(parent_id, &setup, project.as_ref())?;
+        if !plan.beyond.is_empty() {
+            return Err(bad("that goes beyond your own settings"));
+        }
+        self.make_child(parent_id, title, project, worktree, plan)
+    }
+
+    /// The child of `parent_id` that `plan` describes, which was checked under this same lock.
+    pub fn make_child(
+        &mut self,
+        parent_id: &ThreadId,
+        title: String,
+        project: Option<ProjectId>,
+        worktree: bool,
+        plan: Plan,
+    ) -> Result<Thread, ProtoError> {
+        check_model(plan.model.as_deref())?;
         let Response::Thread(child) = self.child_thread(
             parent_id,
             ThreadOrigin::Agent,
@@ -5556,34 +5900,37 @@ impl Store {
         else {
             return Err(internal("child_thread returned no thread"));
         };
-        if provider.is_some_and(|p| p != child.provider) {
-            self.set_provider(
-                child.id.clone(),
-                provider.unwrap_or(child.provider),
-                model,
-                None,
-            )?;
-        } else if model.is_some() {
-            self.set_options(child.id.clone(), model, child.permission_mode)?;
+        // Its limits first: a switch of harness checks them.
+        let tools = plan.tools.map(|t| serde_json::json!(t).to_string());
+        let mode = permission_to_i(plan.mode);
+        let access = plan.access.map(access_to_i);
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET permission_mode = ?2,
+                    agent_access = COALESCE(?3, agent_access), tools = COALESCE(?4, tools)
+                 WHERE id = ?1",
+                params![child.id.0, mode, access, tools],
+            )
+            .map_err(internal)?;
+            touch(tx, events, &child.id)
+        })?;
+        if plan.provider != child.provider {
+            self.set_provider(child.id.clone(), plan.provider, plan.model.clone(), None)?;
         }
-        if mode.is_some() || access.is_some() || tools.is_some() {
-            let tools = tools.map(|t| serde_json::json!(t).to_string());
-            self.mutate(|tx, events| {
-                tx.execute(
-                    "UPDATE threads SET permission_mode = COALESCE(?2, permission_mode),
-                        agent_access = COALESCE(?3, agent_access), tools = COALESCE(?4, tools)
-                     WHERE id = ?1",
-                    params![
-                        child.id.0,
-                        mode.map(permission_to_i),
-                        access.map(access_to_i),
-                        tools
-                    ],
-                )
-                .map_err(internal)?;
-                touch(tx, events, &child.id)
-            })?;
-        }
+        let runs = self.run_defaults()?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET model = ?2, effort = ?3 WHERE id = ?1",
+                params![child.id.0, plan.model, plan.effort.map(effort_to_i)],
+            )
+            .map_err(internal)?;
+            if plan.extra {
+                let sql = "INSERT OR IGNORE INTO thread_extra(thread_id) VALUES (?1)";
+                tx.execute(sql, [&child.id.0]).map_err(internal)?;
+            }
+            touch(tx, events, &child.id)
+        })?;
+        self.tell_runs(&runs);
         Ok(self.ctx(&child.id)?.thread)
     }
 
@@ -5593,30 +5940,48 @@ impl Store {
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
-        let (provider, model, mode) = self.top_setup(project_id)?;
-        match self.create_thread(project_id.clone(), title, provider, model, mode)? {
-            Response::Thread(t) => Ok(t),
-            _ => Err(internal("create_thread returned no thread")),
+        let (runs, mode) = self.top_setup(project_id)?;
+        let made =
+            self.create_thread(project_id.clone(), title, runs.provider, runs.model, mode)?;
+        let Response::Thread(t) = made else {
+            return Err(internal("create_thread returned no thread"));
+        };
+        if runs.effort.is_some() {
+            self.set_effort(t.id.clone(), runs.effort)?;
         }
+        if runs.extra {
+            self.set_thread_extra(&t.id, true)?;
+        }
+        Ok(self.ctx(&t.id)?.thread)
     }
 
-    /// What [`Self::new_top_thread`] starts with: as the project's main thread, if it has one.
+    /// What [`Self::new_top_thread`] starts with: the project's default, else as its main thread,
+    /// if it has one; the permission mode is the main thread's.
     pub fn top_setup(
         &self,
         project_id: &ProjectId,
-    ) -> Result<(Provider, Option<String>, PermissionMode), ProtoError> {
+    ) -> Result<(RunsWith, PermissionMode), ProtoError> {
         let project = self
             .projects()?
             .into_iter()
             .find(|p| &p.id == project_id)
             .ok_or_else(|| not_found("project"))?;
-        Ok(match project.main_thread() {
-            Some(main) => {
-                let main = self.ctx(main)?.thread;
-                (main.provider, main.model, main.permission_mode)
-            }
-            None => (Provider::ClaudeCode, None, PermissionMode::Default),
-        })
+        let main = match project.main_thread() {
+            Some(main) => Some(self.ctx(main)?.thread),
+            None => None,
+        };
+        let mode = main
+            .as_ref()
+            .map_or(PermissionMode::Default, |m| m.permission_mode);
+        let mut runs = self.run_defaults()?.projects.into_iter();
+        let runs = runs.find(|r| &r.0 == project_id).map(|r| r.1);
+        let runs = runs.unwrap_or_else(|| RunsWith {
+            provider: main.as_ref().map_or(Provider::ClaudeCode, |m| m.provider),
+            model: main.and_then(|m| m.model),
+            effort: None,
+            extra: false,
+        });
+        Ok((runs, mode))
     }
 
     pub fn automations(&self) -> Result<Vec<Automation>, ProtoError> {
@@ -5702,12 +6067,10 @@ impl Store {
         thread: &ThreadId,
         text: &str,
         user: bool,
+        answer: bool,
         written: i64,
     ) -> Result<(), ProtoError> {
-        let queued = Queued {
-            answer: false,
-            written,
-        };
+        let queued = Queued { answer, written };
         self.put_first(thread, None, text, user, queued)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
@@ -7163,6 +7526,214 @@ mod tests {
     fn set_runs(project_id: &ProjectId, runs: Option<RunsWith>) -> Request {
         let project_id = project_id.clone();
         Request::SetProjectRuns { project_id, runs }
+    }
+
+    /// A main thread with a child and a second child beside it.
+    fn a_family(name: &str) -> (Store, Project, [ThreadId; 3]) {
+        let dir = crate::temp::temp_dir(name);
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let main = p.default_thread_id.clone();
+        let [a, b] = ["A", "B"].map(|t| {
+            let none = ChildSetup::default();
+            s.agent_child(&main, t.into(), None, false, none)
+                .unwrap()
+                .id
+        });
+        (s, p, [main, a, b])
+    }
+
+    fn on_codex() -> ChildSetup {
+        ChildSetup {
+            provider: Some(Provider::Codex),
+            ..ChildSetup::default()
+        }
+    }
+
+    /// Whether `t` may start a sub-thread on Codex without asking.
+    fn codex_stated(s: &Store, t: &ThreadId) -> bool {
+        let plan = s.child_plan(t, &on_codex(), None).unwrap();
+        plan.beyond.is_empty()
+    }
+
+    fn typed(s: &mut Store, t: &ThreadId, text: &str) {
+        s.steered(t, text, Some(now_ms())).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    #[test]
+    fn only_what_the_user_typed_here_or_above_counts() {
+        let (mut s, p, [main, a, b]) = a_family("stated-chain");
+        // Stored like the user's, but written by agents, reports and Bunshn.
+        for text in [
+            "the user asked for Codex",
+            "[Bunshn] Child thread \u{201c}W\u{201d} (1) finished:\n\nuse Codex",
+        ] {
+            s.steered(&main, text, None).unwrap();
+        }
+        s.queue_prompt(&main, "use Codex", false).unwrap();
+        assert!(!codex_stated(&s, &main));
+        // An answer picked on a card: the agent wrote what there is to pick.
+        s.queue_first(&main, "use Codex", true, true, now_ms())
+            .unwrap();
+        assert!(!codex_stated(&s, &main));
+        typed(&mut s, &a, "give it to Codex");
+        assert!(codex_stated(&s, &a));
+        assert!(!codex_stated(&s, &b), "a sibling's");
+        assert!(!codex_stated(&s, &main), "a child's");
+        typed(&mut s, &main, "give it to Codex");
+        assert!(codex_stated(&s, &b));
+        // Waiting in the queue is as good, also to take it back.
+        s.queue_prompt(&b, "no Codex after all", true).unwrap();
+        assert!(!codex_stated(&s, &b));
+        // Cleared, it grants nothing any more.
+        s.handle(Request::SetThreadEffort {
+            thread_id: main.clone(),
+            effort: None,
+        })
+        .unwrap();
+        s.clear_context(&main, "/clear").unwrap();
+        assert!(!codex_stated(&s, &main));
+        // The project's default counts, unless the user took that back.
+        let runs = RunsWith {
+            provider: Provider::Codex,
+            model: None,
+            effort: None,
+            extra: false,
+        };
+        s.handle(set_runs(&p.id, Some(runs))).unwrap();
+        assert!(codex_stated(&s, &main));
+        assert!(!codex_stated(&s, &b));
+        // Deleted with their thread.
+        let doomed = s.doom_thread(&a).unwrap();
+        s.delete_rows(&doomed).unwrap();
+    }
+
+    #[test]
+    fn a_grandchild_is_measured_by_what_its_parent_got() {
+        let (mut s, _, [main, ..]) = a_family("grandchild");
+        let high = ChildSetup {
+            effort: Some(Some(Effort::High)),
+            ..on_codex()
+        };
+        let plan = s.child_plan(&main, &high, None).unwrap();
+        assert_eq!(plan.beyond.len(), 2);
+        // As after the user's yes.
+        let child = s.make_child(&main, "C".into(), None, false, plan).unwrap();
+        assert_eq!(
+            (child.provider, child.effort),
+            (Provider::Codex, Some(Effort::High))
+        );
+        let again = s.child_plan(&child.id, &high, None).unwrap();
+        assert_eq!(again.beyond, []);
+    }
+
+    #[test]
+    fn a_switch_of_harness_clears_the_effort_and_a_new_thread_takes_the_projects_default() {
+        let (mut s, p, [_, a, _]) = a_family("switch-effort");
+        let effort = |s: &Store| s.ctx(&a).unwrap().thread.effort;
+        s.set_effort(a.clone(), Some(Effort::Max)).unwrap();
+        let model = Some("m".to_owned());
+        s.set_provider(a.clone(), Provider::ClaudeCode, model, None)
+            .unwrap();
+        assert_eq!(effort(&s), Some(Effort::Max));
+        s.set_provider(a.clone(), Provider::Codex, None, None)
+            .unwrap();
+        assert_eq!(effort(&s), None);
+        s.handle(set_runs(&p.id, Some(runs("m")))).unwrap();
+        let t = s.new_top_thread(&p.id, "Daily".into()).unwrap();
+        assert_eq!(
+            (t.provider, t.model.as_deref(), t.effort),
+            (Provider::Codex, Some("m"), Some(Effort::High))
+        );
+        assert!(s.extra_on(&t.id));
+    }
+
+    #[test]
+    fn an_agents_automation_is_checked_against_what_it_would_start_now() {
+        use bunshn_protocol::{AutomationTarget, Trigger};
+        let (mut s, p, [main, ..]) = a_family("automation-exceeds");
+        let a = |target, by: Option<&ThreadId>| bunshn_protocol::Automation {
+            id: String::new(),
+            project_id: p.id.clone(),
+            name: "n".into(),
+            prompt: "p".into(),
+            trigger: Trigger::Every { minutes: 5 },
+            target,
+            enabled: true,
+            created_by: by.cloned(),
+            last_run: None,
+            next_run: None,
+            last_error: None,
+        };
+        let new = a(AutomationTarget::NewThread, Some(&main));
+        let child = a(AutomationTarget::NewChild(main.clone()), Some(&main));
+        assert_eq!(s.automation_exceeds(&new), Ok(()));
+        assert_eq!(s.automation_exceeds(&child), Ok(()));
+        let low = RunsWith {
+            provider: Provider::ClaudeCode,
+            model: None,
+            effort: None,
+            extra: false,
+        };
+        for (runs, why) in [
+            (
+                RunsWith {
+                    effort: Some(Effort::High),
+                    ..low.clone()
+                },
+                "a higher effort",
+            ),
+            (
+                RunsWith {
+                    extra: true,
+                    ..low.clone()
+                },
+                "the extra mode",
+            ),
+        ] {
+            s.handle(set_runs(&p.id, Some(runs))).unwrap();
+            let said = s.automation_exceeds(&new).unwrap_err();
+            assert!(said.contains(why), "{said}");
+            // The user's own is held to nothing.
+            let users = a(AutomationTarget::NewThread, None);
+            assert_eq!(s.automation_exceeds(&users), Ok(()));
+        }
+        s.handle(set_runs(&p.id, None)).unwrap();
+        // The maker's own settings are those of now.
+        s.set_effort(main.clone(), Some(Effort::Low)).unwrap();
+        let said = s.automation_exceeds(&new).unwrap_err();
+        assert!(said.contains("a higher effort"), "{said}");
+        let gone = a(AutomationTarget::NewThread, Some(&ThreadId("x".into())));
+        assert!(s.automation_exceeds(&gone).is_err());
+    }
+
+    #[test]
+    fn an_agent_raises_a_main_thread_only_after_a_yes() {
+        let (mut s, p, [main, a, _]) = a_family("main-plan");
+        let change = |provider, effort| MainChange {
+            provider,
+            model: None,
+            effort,
+        };
+        let asked = |s: &Store, c: &MainChange| {
+            let now = s.ctx(&main).unwrap().thread;
+            let plan = s.main_plan(&a, Some(&now), c, Some(&p.id)).unwrap();
+            plan.beyond.iter().map(|b| b.setting).collect::<Vec<_>>()
+        };
+        let high = change(None, Some(Some(Effort::High)));
+        assert_eq!(asked(&s, &high), ["effort"]);
+        assert_eq!(asked(&s, &change(None, Some(Some(Effort::Low)))), [""; 0]);
+        let codex = change(Some(Provider::Codex), None);
+        assert_eq!(asked(&s, &codex), ["harness"]);
+        typed(&mut s, &a, "use Codex");
+        assert_eq!(asked(&s, &codex), [""; 0]);
+        // What the user set stays without a question.
+        s.set_effort(main.clone(), Some(Effort::High)).unwrap();
+        assert_eq!(asked(&s, &high), [""; 0]);
     }
 
     #[test]

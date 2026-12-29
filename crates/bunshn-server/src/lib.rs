@@ -62,6 +62,7 @@ mod skill_check;
 mod skills;
 mod speak;
 mod stash;
+mod stated;
 pub mod stdio;
 mod store;
 mod suggest;
@@ -363,6 +364,10 @@ impl Core {
             _ => None,
         };
         let answer = queued.is_some_and(|q| q.answer);
+        let keep_goal = match &keep {
+            IfRestarting::Goal { again } => Some(*again),
+            _ => None,
+        };
         let from = match (user, answer) {
             _ if matches!(keep, IfRestarting::Goal { .. }) => Whose::Other,
             (true, false) => Whose::User(queued.map_or_else(store::now_ms, |q| q.written)),
@@ -475,6 +480,13 @@ impl Core {
             }
             if let Whose::User(written) = from {
                 store.user_began(&begun.1, written)?;
+                if !compact {
+                    store.mark_typed(&thread_id, Some(&begun.1), written, false)?;
+                }
+            }
+            // The goal's words are the user's, but one that goes on again is no new wish.
+            if matches!(keep_goal, Some(false)) && text.starts_with("/goal ") {
+                store.mark_typed(&thread_id, Some(&begun.1), store::now_ms(), true)?;
             }
             begun.0.before = store.about_questions(&begun.0.thread, &text, from);
             // Under the store lock: whoever sees the thread working finds it here.
@@ -845,7 +857,9 @@ impl Core {
                 }
                 let _held = attachments::hold(&files).map_err(bad)?;
                 let (full, made) = self.attach(&thread_id, &files, &text)?;
-                let done = self.steer(&thread_id, full, true, store::now_ms()).await;
+                let done = self
+                    .steer(&thread_id, full, true, false, store::now_ms())
+                    .await;
                 let data_dir = lock(&self.store).data_dir().to_path_buf();
                 if done.is_err() {
                     attachments::give_back(&data_dir, &thread_id, &made);
@@ -855,7 +869,13 @@ impl Core {
             Request::SendQueuedNow { thread_id, id } => {
                 let (p, queued) = lock(&self.store).take_queued(&thread_id, id)?;
                 let sent = self
-                    .steer(&thread_id, p.text.clone(), p.user, queued.written)
+                    .steer(
+                        &thread_id,
+                        p.text.clone(),
+                        p.user,
+                        queued.answer,
+                        queued.written,
+                    )
                     .await;
                 if sent.is_err() {
                     lock(&self.store).requeue(&p, queued)?;
@@ -3207,6 +3227,86 @@ mod tests {
             .query_row("SELECT user FROM prompt_queue", [], |r| r.get(0))
             .unwrap();
         assert!(!user);
+        server.shutdown().await;
+    }
+
+    /// Only what comes by the requests that carry the user's own words counts as said by them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_users_words_are_those_of_their_own_requests() {
+        let dir = temp::temp_dir("typed-words");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            claude_home: None,
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let core = &server.core;
+        let project = {
+            let path = dir.to_string_lossy().into_owned();
+            let made = lock(&core.store).handle(Request::AddProject { path });
+            let Ok(Response::Project(p)) = made else {
+                panic!("project")
+            };
+            p
+        };
+        let text = || "use Codex".to_owned();
+        for way in ["send", "queue", "steer", "agent", "report"] {
+            let thread_id = lock(&core.store)
+                .new_top_thread(&project.id, way.into())
+                .unwrap()
+                .id;
+            let id = thread_id.clone();
+            // The turn fails, as there is no agent; the message is there all the same.
+            let _ = match way {
+                "send" => core
+                    .handle(Request::SendPrompt {
+                        thread_id,
+                        text: text(),
+                    })
+                    .await
+                    .map(drop),
+                "queue" => core
+                    .handle(Request::QueuePrompt {
+                        thread_id,
+                        text: text(),
+                    })
+                    .await
+                    .map(drop),
+                "steer" => core
+                    .handle(Request::SteerPrompt {
+                        thread_id,
+                        text: text(),
+                        files: Vec::new(),
+                    })
+                    .await
+                    .map(drop),
+                "agent" => core.deliver(&thread_id, text()).await.map(drop),
+                _ => core
+                    .deliver(&thread_id, "[Bunshn] use Codex".into())
+                    .await
+                    .map(drop),
+            };
+            let setup = limits::ChildSetup {
+                provider: Some(Provider::Codex),
+                ..Default::default()
+            };
+            let plan = lock(&core.store).child_plan(&id, &setup, None).unwrap();
+            let users = ["send", "queue", "steer"].contains(&way);
+            assert_eq!(plan.beyond.is_empty(), users, "{way}");
+        }
         server.shutdown().await;
     }
 

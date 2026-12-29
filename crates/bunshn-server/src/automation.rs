@@ -325,17 +325,21 @@ impl Core {
                     &crate::skills::quote(&reply.unwrap_or_default()),
                 );
         }
-        let target = match &a.target {
-            AutomationTarget::Thread(id) => id.clone(),
-            AutomationTarget::NewChild(parent) => {
-                lock(&self.store)
-                    .agent_child(parent, a.name.clone(), None, false, Default::default())?
-                    .id
-            }
-            AutomationTarget::NewThread => {
-                lock(&self.store)
-                    .new_top_thread(&a.project_id, a.name.clone())?
-                    .id
+        if a.created_by.is_some() {
+            crate::mcp::not_a_setting_command(&prompt).map_err(bad)?;
+        }
+        let target = {
+            // Under one lock: what was checked is what is made.
+            let mut st = lock(&self.store);
+            st.automation_exceeds(a).map_err(bad)?;
+            match &a.target {
+                AutomationTarget::Thread(id) => id.clone(),
+                AutomationTarget::NewChild(parent) => {
+                    // The user's own automation is not held to what the parent may do.
+                    let plan = st.child_plan(parent, &Default::default(), None)?;
+                    st.make_child(parent, a.name.clone(), None, false, plan)?.id
+                }
+                AutomationTarget::NewThread => st.new_top_thread(&a.project_id, a.name.clone())?.id,
             }
         };
         if let (Some(t), AutomationTarget::NewChild(_) | AutomationTarget::NewThread) =
@@ -400,6 +404,7 @@ impl Core {
         thread: &ThreadId,
         text: String,
         user: bool,
+        answer: bool,
         written: i64,
     ) -> Result<(), ProtoError> {
         let (mut ctx, working) = {
@@ -428,12 +433,13 @@ impl Core {
                 None => text.clone(),
             };
             if self.steer_turn(&ctx, &sent).await {
-                return lock(&self.store).steered(thread, &text);
+                let typed = (user && !answer).then_some(written);
+                return lock(&self.store).steered(thread, &text, typed);
             }
         }
         let (idle, heard) = {
             let mut st = lock(&self.store);
-            st.queue_first(thread, &text, user, written)?;
+            st.queue_first(thread, &text, user, answer, written)?;
             // A turn that ended before the insert left the queue to us.
             let idle = st.free(&st.ctx(thread)?.thread);
             // Also one from before the question: the user sends it instead of an answer.
