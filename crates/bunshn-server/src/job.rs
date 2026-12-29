@@ -211,6 +211,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
 }
 
 /// How long [`Ending::gone`] waits.
+#[cfg(windows)]
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The processes of a tree, to wait for once it has been ended. Windows only: elsewhere an open
