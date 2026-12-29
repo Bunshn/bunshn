@@ -95,15 +95,18 @@ fn reads_only(args: &[&str]) -> bool {
         rest.iter()
             .all(|a| !a.starts_with('-') || known.contains(a))
     };
+    // `:/text` searches every ref, and passes over one whose commit is not here.
+    if args.iter().any(|a| a.contains(":/")) {
+        return false;
+    }
     match args {
         ["rev-parse" | "merge-base", ..] => true,
         ["rev-list", rest @ ..] => only(rest, &["--count", "--reverse", "--not", "--remotes"]),
         ["ls-tree", rest @ ..] => only(rest, &["-r", "-z", "--full-tree", "--name-only", "--"]),
-        // Its formats are open: all but the one that reads the mailmap.
         ["for-each-ref", rest @ ..] => rest.iter().all(|a| {
             !a.starts_with('-')
                 || *a == "--sort=-committerdate"
-                || a.starts_with("--format=") && !a.contains("mailmap")
+                || a.strip_prefix("--format=").is_some_and(plain_format)
         }),
         [
             "cat-file",
@@ -121,6 +124,23 @@ fn reads_only(args: &[&str]) -> bool {
         _ => false,
     }
 }
+/// Whether a `for-each-ref` format has only fields that callers use: others, such as
+/// `upstream:track`, answer differently when a commit is not here.
+fn plain_format(format: &str) -> bool {
+    let fields = [
+        "%(refname)",
+        "%(refname:short)",
+        "%(objectname)",
+        "%(committerdate:unix)",
+        "%(worktreepath)",
+        "%(symref)",
+    ];
+    let rest = fields
+        .iter()
+        .fold(format.to_owned(), |rest, field| rest.replace(field, ""));
+    !rest.contains("%(")
+}
+
 /// `symbolic-ref` with one name and no option that writes: it reads.
 fn reads_symbolic_ref(args: &[&str]) -> bool {
     let [command, rest @ ..] = args else {
@@ -1480,6 +1500,9 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             &["cat-file", "commit", "HEAD", "--use-mailmap"],
             &["cat-file", "-p", "--use-mailmap", "HEAD"],
             &["for-each-ref", "--format=%(authorname:mailmap)"],
+            &["for-each-ref", "--format=%(refname) %(upstream:track)"],
+            &["for-each-ref", "--format=%(ahead-behind:HEAD)"],
+            &["rev-parse", ":/fix"],
             &["diff-tree", "-p", "HEAD"],
             &["update-ref", "-d", "refs/heads/a"],
         ] {
