@@ -10,8 +10,13 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'target-lib.ps1')
 
 if ($Install) {
+    # The main checkout's copy stays when a worktree is removed; an older one there would delete
+    # worktrees' target dirs.
+    $main = (Get-Checkouts).Main
+    $script = Join-Path $main 'scripts/target-cap.ps1'
+    if (-not (Test-Path -LiteralPath (Join-Path $main 'scripts/target-lib.ps1'))) { throw "update $main first: its target-cap.ps1 is the old one" }
     $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source `
-        -Argument "-NoProfile -WindowStyle Hidden -File `"$PSCommandPath`" -CapGB $CapGB"
+        -Argument "-NoProfile -WindowStyle Hidden -File `"$script`" -CapGB $CapGB -IdleHours $IdleHours"
     $trigger = New-ScheduledTaskTrigger -Daily -At 12:00
     $opts = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries
     Register-ScheduledTask -TaskName 'Bunshn target cap' -Action $action -Trigger $trigger -Settings $opts -Force | Out-Null
@@ -38,7 +43,7 @@ $found = foreach ($dir in @($co.Main) + $co.Worktrees + $gone) {
         $kind = if ($dir -eq $co.Main) { 'main' } elseif ($dir -in $gone) { 'gone' } `
             elseif ($dir -in $beside) { 'worktree' } else { 'elsewhere' }
         $m = Measure-Target $t.FullName
-        [pscustomobject]@{ Kind = $kind; Dir = $dir; Path = $t.FullName; GB = $m.GB; Newest = $m.Newest; Links = $m.Links }
+        [pscustomobject]@{ Kind = $kind; Dir = $dir; Path = $t.FullName; GB = $m.GB; Newest = $m.Newest }
     }
 }
 foreach ($f in $found) {
@@ -50,10 +55,18 @@ function Get-Refusal($f) {
     $name = Split-Path $f.Path -Leaf
     if ($f.Kind -notin 'worktree', 'gone') { return "$($f.Kind): never removed" }
     if ((Split-Path $f.Dir) -ne $co.Parent -or $f.Dir -eq $co.Main -or $f.Path -ne (Join-Path $f.Dir $name)) { return 'not beside the main checkout' }
-    if ((Test-Link $f.Dir) -or (Test-Link $f.Path) -or $f.Links) { return 'is or holds a link' }
+    # git may still list a path where another repository now is.
+    if ($f.Kind -eq 'worktree') {
+        $common = git -C $f.Dir rev-parse --path-format=absolute --git-common-dir 2>$null
+        if ($LASTEXITCODE -or [IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath((Join-Path $co.Main '.git'))) { return 'its folder is not a worktree of this repository' }
+    }
+    if ((Test-Link $f.Dir) -or (Test-Link $f.Path)) { return 'is a link' }
+    $m = Measure-Target $f.Path  # again: the listing may be minutes old
+    if ($m.Links) { return 'holds a link' }
+    if ($m.Checkout -or ($co.Worktrees | Where-Object { $_.StartsWith($f.Path + '\', [StringComparison]::OrdinalIgnoreCase) })) { return 'holds a git checkout' }
     if ($name -notlike 'target-trash-*') {
         if (-not (Test-Path -LiteralPath (Join-Path $f.Path 'CACHEDIR.TAG'))) { return 'no CACHEDIR.TAG: not made by cargo' }
-        if ($f.Newest -gt [DateTime]::UtcNow.AddHours(-$IdleHours)) { return "written in the last $IdleHours h" }
+        if ($m.Newest -gt [DateTime]::UtcNow.AddHours(-$IdleHours)) { return "written in the last $IdleHours h" }
     }
     Get-Use $f.Path
 }
@@ -88,5 +101,5 @@ foreach ($f in $left | Sort-Object Newest) {
     if (Remove-Target $f "over the cap, unused since $($f.Newest.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))") { $total -= $f.GB }
 }
 Write-Host ('Worktree target dirs: {0:N1} GB (cap {1} GB){2}' -f $total, $CapGB, ($DryRun ? ', dry run: nothing removed' : ''))
-$mainGB = ($found | Where-Object Kind -eq 'main' | Measure-Object GB -Sum).Sum
+[double]$mainGB = ($found | Where-Object Kind -eq 'main' | Measure-Object GB -Sum).Sum
 Write-Host ('Main checkout: {0:N1} GB, never removed here. To empty it, when no one builds in it: cargo clean' -f $mainGB)

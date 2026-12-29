@@ -1,7 +1,8 @@
 # The full local run: format, clippy, build, then the tests with cargo-nextest and CI's profile,
 # in this checkout's own target/:
-#   pwsh -File scripts/test-all.ps1 [-Package bunshn-server, bunshn-protocol]
+#   pwsh -File scripts/test-all.ps1 [-Package bunshn-server,bunshn-protocol]
 # Needs cargo-nextest (ci.yml `test` pins the version). Fails on a suite whose tests did not run.
+[CmdletBinding(PositionalBinding = $false)]  # a stray word is an error, not silently dropped
 param([string[]]$Package)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -9,7 +10,9 @@ Set-Location $root
 # One inherited from a shell or an old habit would share the dir with another checkout.
 $env:CARGO_TARGET_DIR = Join-Path $root 'target'
 $cargo = Join-Path $HOME ('.cargo/bin/cargo' + ($IsWindows ? '.exe' : ''))  # plain `cargo` may be a broken shim
-$scope = if ($Package) { $Package | ForEach-Object { '-p', $_ } } else { '--workspace' }
+# `pwsh -File` passes a,b as one word.
+$Package = @($Package -split ',' | Where-Object { $_ })
+$scope = @(if ($Package) { $Package | ForEach-Object { '-p', $_ } } else { '--workspace' })
 $clock = [Diagnostics.Stopwatch]::StartNew()
 
 function Step($name, [scriptblock]$run) {

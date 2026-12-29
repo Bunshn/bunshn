@@ -1,6 +1,9 @@
 # Shared by target-cap.ps1 and new-worktree.ps1: which checkouts there are, how big a target dir is,
 # and whether someone is using it.
 
+# From a git hook, these would point at another repository.
+Remove-Item Env:GIT_DIR, Env:GIT_WORK_TREE, Env:GIT_COMMON_DIR -ErrorAction Ignore
+
 function Get-Checkouts {
     $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
     if ($LASTEXITCODE -or -not $common) { throw 'not a git checkout' }
@@ -20,20 +23,22 @@ function Test-Link($path) {
     [bool]((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
 
-# Size, last write and whether it holds a link. Links are not followed.
+# Size, last write, and whether it holds a link or a checkout. Links are not followed.
 function Measure-Target($path) {
-    $bytes = 0L; $links = $false
+    $bytes = 0L; $links = $false; $checkout = $false
     $newest = (Get-Item -LiteralPath $path -Force).LastWriteTimeUtc
     foreach ($i in Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue) {
         if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $links = $true; continue }
+        if ($i.Name -eq '.git') { $checkout = $true }
         if (-not $i.PSIsContainer) { $bytes += $i.Length }
         if ($i.LastWriteTimeUtc -gt $newest) { $newest = $i.LastWriteTimeUtc }
     }
-    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Newest = $newest; Links = $links }
+    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Newest = $newest; Links = $links; Checkout = $checkout }
 }
 
 # Why the target dir is in use, or nothing. A build holds cargo's lock; rustc, build scripts and
-# tests name the dir in their command line.
+# tests name the dir in their command line. A program started through a junction or a subst drive
+# names another path, but Windows lets nobody write to a running one.
 function Get-Use($target) {
     $needle = $target.Replace('/', '\').TrimEnd('\') + '\'
     foreach ($p in Get-CimInstance Win32_Process -ErrorAction Stop) {
@@ -45,7 +50,18 @@ function Get-Use($target) {
         }
     }
     foreach ($lock in Get-ChildItem -LiteralPath $target -Recurse -Depth 3 -File -Force -Filter '.cargo*lock' -ErrorAction SilentlyContinue) {
-        try { [IO.File]::Open($lock.FullName, 'Open', 'ReadWrite', 'None').Dispose() }
-        catch { return "locked $($lock.Name)" }
+        # Opened shared, so that a cargo starting now waits for the lock and does not fail.
+        $file = $null
+        try {
+            $file = [IO.File]::Open($lock.FullName, 'Open', 'ReadWrite', 'ReadWrite, Delete')
+            $file.Lock(0, [long]::MaxValue)
+            $file.Unlock(0, [long]::MaxValue)
+        } catch { return "locked $($lock.Name)" }
+        finally { if ($file) { $file.Dispose() } }
+    }
+    foreach ($bin in Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object Extension -in '.exe', '.dll') {
+        try { [IO.File]::Open($bin.FullName, 'Open', 'ReadWrite', 'ReadWrite, Delete').Dispose() }
+        catch { return "$($bin.Name) is running or open" }
     }
 }

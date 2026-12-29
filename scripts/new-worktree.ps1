@@ -16,8 +16,9 @@ $started = Get-Date
 $co = Get-Checkouts
 $dir = Join-Path $co.Parent "bunshn-wt-$Name"
 if (Test-Path -LiteralPath $dir) { throw "$dir exists" }
+if ($From -and -not (Test-Path -LiteralPath (Join-Path $From 'target/debug'))) { throw "$From has no target/debug" }
 
-git -C $co.Main worktree add -b $Branch $dir $Base
+git -C $co.Main worktree add --no-track -b $Branch $dir $Base
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 # Incremental builds, for this computer's dev builds only: CI has no such file, and the scripts that
@@ -48,6 +49,12 @@ if (-not $NoSeed) {
         foreach ($f in 'CACHEDIR.TAG', '.rustc_info.json') {
             $p = Join-Path $seed $f
             if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p $to }
+        }
+        $use = Get-Use $seed
+        if ($use) {
+            # A build began there during the copy: it may mix old and new files.
+            Write-Warning "dropping the copy: $seed`: $use"
+            Remove-Item -LiteralPath $to -Recurse -Force
         }
         # Cargo judges our own crates by file times, and their programs name the folder they were
         # built in (tests find the fake harnesses so). Newer sources make it build them here.
