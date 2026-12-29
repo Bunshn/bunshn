@@ -2330,7 +2330,8 @@ impl ProviderAdapter for CodexAdapter {
         crate::provider::start(|| false, opened).await
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    /// Its process is shared by all threads and runs in no worktree: nothing to wait for.
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         // A thread of another harness does not wait for a Codex that is starting.
         let open = lock(&self.0.runs)
             .get(thread_id)
@@ -2339,6 +2340,7 @@ impl ProviderAdapter for CodexAdapter {
             let slot = self.0.proc.lock().await;
             self.forget(slot.as_ref(), thread_id);
         }
+        None
     }
 
     fn left_at_work(&self) -> Vec<Left> {

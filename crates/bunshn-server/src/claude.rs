@@ -1819,13 +1819,15 @@ impl ProviderAdapter for ClaudeAdapter {
         Ok(())
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
-        if let Some(s) = session {
+        session.map(|s| {
+            let ending = s.tree.ending();
             s.kill();
-        }
+            ending
+        })
     }
 
     fn left_at_work(&self) -> Vec<Left> {

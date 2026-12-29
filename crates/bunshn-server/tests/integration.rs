@@ -12275,6 +12275,45 @@ async fn threads_share_a_tool() {
     server.shutdown().await;
 }
 
+/// A thread's own copy of a server runs in its worktree, and Windows deletes no folder that a
+/// process runs in: it ends before the worktree goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_goes_with_the_tool_server_that_runs_in_it() {
+    use serde_json::{Value, json};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let (wt, _) = rig.worktree(&me, None).await;
+    share(&mut rig, "good", &data.join("fake-mcp.log")).await;
+    rig.call(Request::SetSharedTool {
+        name: "good".into(),
+        on: true,
+        per_thread: true,
+    })
+    .await;
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let said: Value = serde_json::from_str(&mcp.say("good__echo", json!({})).await).unwrap();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    assert_eq!(real(Path::new(said["cwd"].as_str().unwrap())), real(&wt));
+    let remove = Request::RemoveWorktree {
+        thread_id: me,
+        delete_branch: true,
+        force: true,
+    };
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
+    server.shutdown().await;
+}
+
 /// An agent sets up a server for all: only once the user agrees, and without seeing a secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_sets_up_a_shared_tool() {

@@ -1693,11 +1693,13 @@ impl Core {
     /// branches) and, with no project, their folder, then their rows and checkpoints. The project
     /// folder itself is never touched.
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
+        let mut ending = Vec::new();
         for id in &doomed.ids {
             self.terminals.close(id);
             self.shared.close(id);
-            self.end_session(id).await;
+            ending.extend(self.end_session(id).await);
         }
+        job::Ending::gone(ending).await;
         let refused = lock(&self.store).refuse_all(&doomed.ids);
         if let Err(e) = refused {
             lock(&self.store).release_doomed(&doomed);
@@ -1853,14 +1855,18 @@ impl Core {
         }
     }
 
-    /// Stop the thread's agent, whichever harness it is of. The next turn starts a new one.
-    async fn end_session(&self, id: &bunshn_protocol::ThreadId) {
+    /// Stop the thread's agent, whichever harness it is of. The next turn starts a new one. See
+    /// `ProviderAdapter::end_session` for what is returned.
+    async fn end_session(&self, id: &bunshn_protocol::ThreadId) -> Vec<job::Ending> {
         self.drop_skill_ask(id);
-        self.claude.end_session(id).await;
-        self.opencode.end_session(id).await;
-        self.codex.end_session(id).await;
-        self.grok.end_session(id).await;
-        self.antigravity.end_session(id).await;
+        let ended = [
+            self.claude.end_session(id).await,
+            self.opencode.end_session(id).await,
+            self.codex.end_session(id).await,
+            self.grok.end_session(id).await,
+            self.antigravity.end_session(id).await,
+        ];
+        ended.into_iter().flatten().collect()
     }
 
     /// Take the thread's session, if it has one, along to the project's own folder, where the
