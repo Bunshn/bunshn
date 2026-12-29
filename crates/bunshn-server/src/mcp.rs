@@ -1996,9 +1996,24 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             } else {
                 old.ok_or("missing project")?
             };
-            settings
-                .apply(core, &scope.me, &id, had.as_ref(), planned, args)
-                .await?;
+            let set = settings.apply(core, &scope.me, &id, had.as_ref(), planned, args);
+            if let Err(e) = set.await {
+                if name != "add_project" {
+                    return Err(e);
+                }
+                // A project with other settings than were asked for must not stay.
+                let remove = Request::RemoveProject {
+                    project_id: id.clone(),
+                };
+                return Err(match Box::pin(core.handle(remove)).await {
+                    Ok(_) => format!("no project was added: {e}"),
+                    Err(left) => format!(
+                        "the project was added, but not all of its settings were set ({e}), and \
+                         it could not be removed again: {}",
+                        left.message
+                    ),
+                });
+            }
             let st = lock(&core.store);
             let threads = st.threads().map_err(|e| e.message)?;
             let projects = st.projects().map_err(|e| e.message)?;

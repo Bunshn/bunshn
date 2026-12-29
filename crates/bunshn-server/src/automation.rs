@@ -325,8 +325,9 @@ impl Core {
                     &crate::skills::quote(&reply.unwrap_or_default()),
                 );
         }
-        // Also of the user's own once it holds another thread's words.
-        if a.created_by.is_some() || from.is_some() {
+        // Also of the user's own once another thread's words make it one; not if they wrote it so.
+        let filled = from.is_some() && crate::mcp::not_a_setting_command(&a.prompt).is_ok();
+        if a.created_by.is_some() || filled {
             crate::mcp::not_a_setting_command(&prompt).map_err(bad)?;
         }
         let target = {

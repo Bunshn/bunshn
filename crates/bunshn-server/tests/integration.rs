@@ -7937,6 +7937,31 @@ async fn an_agents_new_project_starts_with_its_own_settings() {
     server.shutdown().await;
 }
 
+/// A project whose settings could not all be set is not left behind with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_project_whose_settings_fail_is_not_added() {
+    use serde_json::json;
+    let (data, dir, new) = (temp_dir("data"), temp_dir("project"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let add = json!({"path": new.to_string_lossy(), "steering": "x".repeat(100_000)});
+    let err = mcp.tool("add_project", add).await.unwrap_err();
+    assert!(err.starts_with("no project was added"), "{err}");
+    let list = mcp.tool("list_projects", json!({})).await.unwrap();
+    let projects = list["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{list}");
+    server.shutdown().await;
+}
+
 /// Going back to the harness that the main thread came from must not bring back its old model.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_switch_back_sets_only_what_was_planned() {
@@ -8006,19 +8031,39 @@ async fn an_automation_passes_on_no_command_that_changes_settings() {
         children: false,
         ok: None,
     };
+    let own = automation(
+        &rig,
+        "/advisor {thread_id}",
+        trigger.clone(),
+        watcher.clone(),
+    );
+    let Response::Automation(own) = rig.call(own).await else {
+        panic!("expected automation")
+    };
     let req = automation(&rig, "{title}", trigger, watcher);
     let Response::Automation(a) = rig.call(req).await else {
         panic!("expected automation")
     };
     rig.prompt("go [text]").await;
-    let ran = rig
-        .wait_event(
-            |e| matches!(e, Event::AutomationSaved(x) if x.id == a.id && x.last_run.is_some()),
-        )
-        .await;
-    let Event::AutomationSaved(ran) = ran else {
-        unreachable!()
-    };
+    let mut left = vec![own.id.clone(), a.id.clone()];
+    let mut ran = None;
+    while !left.is_empty() {
+        let saved = rig
+            .wait_event(|e| {
+                matches!(e, Event::AutomationSaved(x) if left.contains(&x.id) && x.last_run.is_some())
+            })
+            .await;
+        let Event::AutomationSaved(saved) = saved else {
+            unreachable!()
+        };
+        left.retain(|id| *id != saved.id);
+        if saved.id == own.id {
+            assert_eq!(saved.last_error, None);
+        } else {
+            ran = Some(saved);
+        }
+    }
+    let ran = ran.unwrap();
     let said = ran.last_error.as_deref();
     assert!(said.is_some_and(|e| e.contains("only the user")), "{ran:?}");
     server.shutdown().await;

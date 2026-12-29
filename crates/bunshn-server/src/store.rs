@@ -62,6 +62,8 @@ const MAX_HISTORY: i64 = 2_400;
 const MAX_OFFERED: usize = 256;
 /// The most one `Request::NotTyped` takes.
 const MAX_PASTED: (usize, usize) = (64, 1 << 20);
+/// The `config` key that says that more was pasted than that, until the next message is judged.
+const PASTE_REFUSED: &str = "paste_refused";
 /// Messages on each side of the one that `GetTimelineAround` is about.
 const MAX_AROUND: u32 = 200;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
@@ -2666,7 +2668,17 @@ impl Store {
         model: Option<String>,
         effort: Option<Effort>,
     ) -> Result<bool, ProtoError> {
-        let was = self.ctx(thread_id)?.thread.provider;
+        let ctx = self.ctx(thread_id)?;
+        let was = ctx.thread.provider;
+        // A session that is gone back to, or that goes on, can have a model of its own, which it
+        // runs if none is named: then it is not what was planned.
+        let other_model = match (was == provider, ctx.thread.model.is_some()) {
+            (true, had) => had && model.is_none(),
+            (false, _) => matches!(
+                self.switch(&ctx, provider)?,
+                crate::handoff::Switch::Back(old, _) if old.model() != model.as_deref()
+            ),
+        };
         self.set_provider(thread_id.clone(), provider, model.clone(), None)?;
         self.mutate(|tx, events| {
             let sql = "UPDATE threads SET model = ?2, effort = ?3 WHERE id = ?1";
@@ -2674,7 +2686,10 @@ impl Store {
                 .map_err(internal)?;
             touch(tx, events, thread_id)
         })?;
-        Ok(was != provider)
+        if other_model {
+            self.drop_session(thread_id, was)?;
+        }
+        Ok(was != provider || other_model)
     }
 
     /// The switch of `Request::GoOnWith`, before the prompt that goes on begins, which takes the
@@ -2999,6 +3014,11 @@ impl Store {
                  WHERE id = ?1",
                 params![id, written, turn.map(|t| &t.0), gone, words],
             )
+            .map_err(internal)?;
+        // The message keeps it now.
+        let sql = "DELETE FROM judged WHERE thread_id = ?1 AND written = ?2 AND text = ?3";
+        self.db
+            .execute(sql, params![thread_id.0, written, text])
             .map(drop)
             .map_err(internal)
     }
@@ -3019,7 +3039,18 @@ impl Store {
             return Ok(words);
         }
         let typed = bunshn_protocol::split_attachments(text).1;
-        let words = crate::stated::own(&typed, self.not_typed(thread_id, marked)?);
+        let names = self.model_names();
+        let needles = names.needles(&typed);
+        // Too much was pasted to be noted: this message grants nothing.
+        let sql = "DELETE FROM config WHERE key = ?1";
+        let refused = self.db.execute(sql, [PASTE_REFUSED]).map_err(internal)? > 0;
+        let words = match refused || needles.is_empty() {
+            true => String::new(),
+            false => {
+                let sources = self.not_typed(thread_id, marked, &needles)?;
+                crate::stated::own(&typed, sources, &names).0
+            }
+        };
         let sql = "INSERT INTO judged(thread_id, written, text, words) VALUES (?1, ?2, ?3, ?4)";
         let row = params![thread_id.0, written, text, words];
         self.db.execute(sql, row).map_err(internal)?;
@@ -3028,36 +3059,70 @@ impl Store {
 
     /// What the user could have sent on to `thread_id` without writing it: what Bunshn offered,
     /// what was pasted, and each earlier message there, or in what it was forked from, that is
-    /// not marked as theirs.
+    /// not all their own. Of the messages only those that have one of `needles`, the newest
+    /// first.
     fn not_typed(
         &self,
         thread_id: &ThreadId,
         marked: Option<i64>,
+        needles: &[String],
     ) -> Result<Vec<crate::stated::Source>, ProtoError> {
-        let source = |text, pasted| crate::stated::Source { text, pasted };
+        use crate::stated::{Kind, Source};
         let mut out = Vec::new();
         let mut stmt = self
             .db
             .prepare_cached("SELECT text, pasted FROM offered")
             .map_err(internal)?;
-        let rows = stmt.query_map([], |r| Ok(source(r.get(0)?, r.get(1)?)));
+        let rows = stmt.query_map([], |r| {
+            let kind = match r.get(1)? {
+                true => Kind::Pasted,
+                false => Kind::Offered,
+            };
+            Ok(Source {
+                text: r.get(0)?,
+                kind,
+            })
+        });
         for row in rows.map_err(internal)? {
             out.push(row.map_err(internal)?);
         }
         let threads = self.threads()?;
         let mut at = threads.iter().find(|t| &t.id == thread_id);
         let mut left = threads.len();
+        let has = (0..needles.len())
+            .map(|i| format!("instr(lower(text), ?{}) > 0", i + 3))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT role, text, typed_at, typed_words FROM messages
+             WHERE thread_id = ?1 AND id IS NOT ?2 AND ({has})
+             ORDER BY id DESC LIMIT {}",
+            crate::stated::MAX_COMPARED
+        );
         while let Some(t) = at {
-            let mut stmt = self
-                .db
-                .prepare_cached(
-                    "SELECT text FROM messages
-                     WHERE thread_id = ?1 AND typed_at IS NULL AND id IS NOT ?2",
-                )
-                .map_err(internal)?;
-            let rows = stmt.query_map(params![t.id.0, marked], |r| Ok(source(r.get(0)?, false)));
-            for row in rows.map_err(internal)? {
-                out.push(row.map_err(internal)?);
+            let mut stmt = self.db.prepare(&sql).map_err(internal)?;
+            stmt.raw_bind_parameter(1, &t.id.0).map_err(internal)?;
+            stmt.raw_bind_parameter(2, marked).map_err(internal)?;
+            for (i, needle) in needles.iter().enumerate() {
+                stmt.raw_bind_parameter(i + 3, needle).map_err(internal)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(r) = rows.next().map_err(internal)? {
+                let role: i64 = r.get(0).map_err(internal)?;
+                let text: String = r.get(1).map_err(internal)?;
+                let typed: Option<i64> = r.get(2).map_err(internal)?;
+                let words: Option<String> = r.get(3).map_err(internal)?;
+                // Their own in full, or only to take a wish back.
+                let theirs = |w: String| w == bunshn_protocol::split_attachments(&text).1;
+                if typed.is_some() && words.is_none_or(theirs) {
+                    continue;
+                }
+                let prompt = role == role_to_i(Role::User) && !text.starts_with("[Bunshn");
+                let kind = match prompt {
+                    true => Kind::Prompt,
+                    false => Kind::Reply,
+                };
+                out.push(Source { text, kind });
             }
             let forked = matches!(t.origin, Some(ThreadOrigin::Fork | ThreadOrigin::Side));
             let from = t.parent_id.as_ref().filter(|_| forked && left > 0);
@@ -3091,6 +3156,8 @@ impl Store {
     fn pasted(&mut self, texts: &[String]) -> Result<Response, ProtoError> {
         let bytes: usize = texts.iter().map(String::len).sum();
         if texts.len() > MAX_PASTED.0 || bytes > MAX_PASTED.1 {
+            let sql = "INSERT OR REPLACE INTO config(key, value) VALUES (?1, '1')";
+            self.db.execute(sql, [PASTE_REFUSED]).map_err(internal)?;
             return Err(bad("that is more than can be noted as pasted at once"));
         }
         for text in texts {
@@ -7848,6 +7915,84 @@ mod tests {
         assert!(s.handle(Request::NotTyped { texts: many }).is_err());
         let long = vec!["x".repeat((1 << 20) + 1)];
         assert!(s.handle(Request::NotTyped { texts: long }).is_err());
+    }
+
+    fn says(s: &mut Store, t: &ThreadId, role: Role, text: &str) {
+        s.mutate(|tx, events| {
+            let event = Event::MessageAppended {
+                thread_id: t.clone(),
+                role,
+                text: text.to_owned(),
+                message_id: None,
+            };
+            record(tx, events, event)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn what_an_agent_said_leaves_the_users_few_words() {
+        let (mut s, _, [main, ..]) = a_family("history");
+        let long = "The build is ready for review and I will use the tests. \
+                    You could use Codex for that, or not. Shall I use Codex?"
+            .repeat(30);
+        says(&mut s, &main, Role::Assistant, &long);
+        typed(&mut s, &main, "use Codex");
+        assert!(codex_stated(&s, &main));
+    }
+
+    #[test]
+    fn after_a_paste_too_large_to_note_the_next_message_asks() {
+        let (mut s, _, [main, ..]) = a_family("refused-paste");
+        let texts = vec![String::new(); 65];
+        assert!(s.handle(Request::NotTyped { texts }).is_err());
+        typed(&mut s, &main, "give it to Codex");
+        assert!(!codex_stated(&s, &main));
+        // Only that one. Its own words are not typed again, as of any with words left out.
+        typed(&mut s, &main, "use Codex");
+        assert!(codex_stated(&s, &main));
+    }
+
+    #[test]
+    fn what_was_left_out_of_a_typed_message_is_not_typed_later() {
+        let (mut s, _, [main, ..]) = a_family("left-out");
+        typed(&mut s, &main, "It printed `x`:\n> use Codex");
+        typed(&mut s, &main, "use Codex");
+        assert!(!codex_stated(&s, &main));
+    }
+
+    #[test]
+    fn a_marked_message_keeps_no_second_copy_of_its_words() {
+        let (mut s, _, [main, ..]) = a_family("one-copy");
+        typed(&mut s, &main, "use Codex");
+        s.queue_prompt(&main, "use Codex again", true).unwrap();
+        let count = |s: &Store| -> i64 {
+            let sql = "SELECT COUNT(*) FROM judged";
+            s.db.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count(&s), 1, "only of what still waits");
+    }
+
+    /// Going back finds the session with the model it had, which it would run.
+    #[test]
+    fn a_session_with_another_model_than_planned_is_not_gone_back_to() {
+        for (model, stays) in [(None, false), (Some("claude-opus-9"), true)] {
+            let (mut s, _, [main, ..]) = a_family("back");
+            says(&mut s, &main, Role::User, "hello");
+            says(&mut s, &main, Role::Assistant, "hi");
+            let sql = "UPDATE threads SET session_id = 'one', model = 'claude-opus-9',
+                                          status = 0 WHERE id = ?1";
+            s.db.execute(sql, [&main.0]).unwrap();
+            s.set_provider(main.clone(), Provider::Codex, None, None)
+                .unwrap();
+            let model = model.map(str::to_owned);
+            s.set_main(&main, Provider::ClaudeCode, model.clone(), None)
+                .unwrap();
+            let ctx = s.ctx(&main).unwrap();
+            assert_eq!(ctx.thread.model, model);
+            assert_eq!(ctx.session_id.is_some(), stays, "{model:?}");
+            assert_eq!(ctx.thread.handoff.is_some(), !stays, "{model:?}");
+        }
     }
 
     #[test]
