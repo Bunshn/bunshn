@@ -16,7 +16,7 @@ use bunshn_protocol::{
     Automation, AutomationTarget, ChildReport, Document, EphemeralEvent, ErrorCode, Event,
     ProtoError, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
-use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
+use chrono::{Datelike as _, Local, NaiveTime, TimeZone};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
@@ -185,18 +185,26 @@ impl Auto {
 
 /// The next time (Unix ms) after `after` that `trigger` fires; `None` for event triggers.
 pub fn next_run(trigger: &Trigger, after: i64) -> Option<i64> {
+    next_run_in(&Local, trigger, after)
+}
+
+fn next_run_in<Z: TimeZone>(zone: &Z, trigger: &Trigger, after: i64) -> Option<i64> {
     match *trigger {
         Trigger::Every { minutes } => Some(after + i64::from(minutes.max(1)) * 60_000),
         Trigger::Daily { minute, days } => {
-            let now = Local.timestamp_millis_opt(after).single()?;
+            let now = zone.timestamp_millis_opt(after).single()?;
             let at = NaiveTime::from_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)?;
             (0..=7).find_map(|d| {
-                let date = now.date_naive() + chrono::Days::new(d);
+                let date = now.naive_local().date() + chrono::Days::new(d);
                 let wd = date.weekday().num_days_from_monday();
                 if days != 0 && days & (1 << wd) == 0 {
                     return None;
                 }
-                let t = Local.from_local_datetime(&date.and_time(at)).earliest()?;
+                // A time that the clock skips (spring) runs as the gap ends.
+                let t = (0..24 * 60).find_map(|m| {
+                    let at = date.and_time(at) + chrono::TimeDelta::minutes(m);
+                    zone.from_local_datetime(&at).earliest()
+                })?;
                 (t > now).then(|| t.timestamp_millis())
             })
         }
@@ -1059,6 +1067,7 @@ pub async fn run(core: Arc<Core>) {
 mod tests {
     use super::*;
     use chrono::Timelike as _;
+    use chrono::{FixedOffset, offset::LocalResult};
 
     #[test]
     fn children_are_not_side_chats_nor_what_is_below_them() {
@@ -1108,6 +1117,68 @@ mod tests {
             next_run(&Trigger::Every { minutes: 5 }, 1_000),
             Some(301_000)
         );
+    }
+
+    /// Its clock goes from 2:00 to 3:00 on 29 March 2026, at 1:00 UTC.
+    #[derive(Debug, Clone)]
+    struct Spring;
+
+    impl Spring {
+        const FROM: &str = "2026-03-29T02:00:00";
+
+        fn offset(local: chrono::NaiveDateTime) -> FixedOffset {
+            let summer = local >= Self::FROM.parse::<chrono::NaiveDateTime>().unwrap();
+            FixedOffset::east_opt(if summer { 7200 } else { 3600 }).unwrap()
+        }
+    }
+
+    impl TimeZone for Spring {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            Spring
+        }
+
+        fn offset_from_local_date(&self, date: &chrono::NaiveDate) -> LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> LocalResult<FixedOffset> {
+            let from: chrono::NaiveDateTime = Self::FROM.parse().unwrap();
+            if *local >= from && *local < from + chrono::TimeDelta::hours(1) {
+                return LocalResult::None;
+            }
+            LocalResult::Single(Self::offset(*local))
+        }
+
+        fn offset_from_utc_date(&self, date: &chrono::NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            Self::offset(*utc + chrono::TimeDelta::hours(1))
+        }
+    }
+
+    #[test]
+    fn a_time_that_spring_skips_runs_as_the_gap_ends() {
+        let ms = |utc: &str| {
+            let utc: chrono::NaiveDateTime = utc.parse().unwrap();
+            utc.and_utc().timestamp_millis()
+        };
+        let daily = |days| Trigger::Daily { minute: 150, days };
+        // From the day before: 2:30 is not there, 3:00 summer time is 1:00 UTC.
+        let next = next_run_in(&Spring, &daily(0), ms("2026-03-28T12:00:00"));
+        assert_eq!(next, Some(ms("2026-03-29T01:00:00")));
+        // Weekly on Sundays.
+        let next = next_run_in(&Spring, &daily(1 << 6), ms("2026-03-23T12:00:00"));
+        assert_eq!(next, Some(ms("2026-03-29T01:00:00")));
+        // And the day after at its own time again.
+        let next = next_run_in(&Spring, &daily(0), ms("2026-03-29T01:00:00"));
+        assert_eq!(next, Some(ms("2026-03-30T00:30:00")));
     }
 
     #[test]
