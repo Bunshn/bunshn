@@ -31,7 +31,9 @@ use crate::{
 };
 
 mod others;
-pub use others::{Look, OPENCODE_CLOSED, agents_md, close_opencode, codex_trust, look};
+pub use others::{
+    CodexSkills, Look, OPENCODE_CLOSED, agents_md, close_opencode, codex_skills, codex_trust, look,
+};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS project_trust(

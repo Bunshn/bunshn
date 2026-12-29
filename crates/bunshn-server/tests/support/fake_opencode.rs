@@ -519,6 +519,10 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }
+        ("GET", ["skill"]) if std::path::Path::new("no-list").exists() => {
+            // It does not answer.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
         ("GET", ["skill"] | ["command"]) => respond(&mut s, 200, &json!({"data": []})).await,
         _ => {
             respond(

@@ -36,10 +36,11 @@ const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A skill for a turn, of Codex's `skills/list`.
+/// A skill of Codex's `skills/list`.
 struct Skill {
     name: String,
     path: String,
+    on: bool,
     /// Whoever wrote the project wrote it, or Codex does not say whose it is.
     project: bool,
 }
@@ -47,15 +48,42 @@ struct Skill {
 fn turn_skills(list: &Value) -> Vec<Skill> {
     let folders = list["data"].as_array().into_iter().flatten();
     let rows = folders.flat_map(|d| d["skills"].as_array().into_iter().flatten());
-    rows.filter(|s| s["enabled"].as_bool().unwrap_or(true))
-        .filter_map(|s| {
-            Some(Skill {
-                name: s["name"].as_str()?.to_owned(),
-                path: s["path"].as_str()?.to_owned(),
-                project: !matches!(s["scope"].as_str(), Some("user" | "system" | "admin")),
-            })
+    rows.filter_map(|s| {
+        Some(Skill {
+            name: s["name"].as_str()?.to_owned(),
+            path: s["path"].as_str().unwrap_or_default().to_owned(),
+            on: s["enabled"].as_bool().unwrap_or(true) && s["path"].is_string(),
+            project: !matches!(s["scope"].as_str(), Some("user" | "system" | "admin")),
         })
-        .collect()
+    })
+    .collect()
+}
+
+/// The skills that Codex could find by name for a text.
+#[derive(Default)]
+struct Skills {
+    list: Vec<Skill>,
+    disk: project_trust::CodexSkills,
+}
+
+impl Skills {
+    fn own(&self, name: &str) -> bool {
+        self.list.iter().any(|s| !s.project && s.name == name)
+    }
+
+    fn project(&self, name: &str) -> bool {
+        let listed = self.list.iter().any(|s| s.project && s.name == name);
+        listed || self.disk.project.iter().any(|n| n == name)
+    }
+
+    fn any(&self, name: &str) -> bool {
+        self.own(name) || self.project(name) || self.disk.own.iter().any(|n| n == name)
+    }
+
+    /// A text of others for Codex: no `$name` in it is a skill.
+    fn unnamed(&self, text: &str) -> String {
+        crate::skills::for_codex(text, "", |name, _| self.any(name))
+    }
 }
 
 const AGENTS_DELETED: &str = "Sub-agents with more access than the permission mode allows were \
@@ -673,8 +701,9 @@ impl CodexAdapter {
             "# AGENTS.md instructions for {}\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>",
             ctx.cwd
         );
+        let text = self.skills_for(&ctx.cwd, &text).await.unnamed(&text);
         let item = json!({"type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": unnamed(&text)}]});
+            "content": [{"type": "input_text", "text": text}]});
         let p = json!({"threadId": codex_thread, "items": [item]});
         // It could compact as soon as it has them, which takes the note away.
         let sending = format!("sending {codex_thread}");
@@ -780,7 +809,8 @@ impl CodexAdapter {
             r.rank = rank;
         });
         self.tell_instructions(&ctx, &codex_thread).await;
-        let input = self.input(&ctx, &text).await;
+        let (input, held) = self.input(&ctx, &text).await;
+        self.note_held(&thread_id, &held);
         let mut p = json!({
             "threadId": codex_thread,
             "input": input,
@@ -821,7 +851,9 @@ impl CodexAdapter {
                     self.send_interrupt(&proc, &codex_thread, &id);
                 } else if let Some(goal) = &ctx.goal {
                     // During the turn, which has the thread's settings: those after it keep them.
-                    self.give_goal(&proc, &ctx.thread.id, &codex_thread, goal)
+                    let skills = self.skills_for(&ctx.cwd, &goal.text).await;
+                    let text = skills.unnamed(&goal.text);
+                    self.give_goal(&proc, &ctx.thread.id, &codex_thread, goal, &text)
                         .await;
                 }
             }
@@ -852,11 +884,12 @@ impl CodexAdapter {
         thread_id: &ThreadId,
         codex: &str,
         goal: &crate::goal::GoalRun,
+        text: &str,
     ) {
         let armed = lock(&self.0.store).arm_goal(thread_id, true);
         let set = async {
             armed.map_err(|e| e.message)?;
-            let p = json!({"threadId": codex, "objective": unnamed(&goal.text), "tokenBudget": goal.tokens,
+            let p = json!({"threadId": codex, "objective": text, "tokenBudget": goal.tokens,
                 "status": "active", "origin": "user"});
             let set = proc.rpc.request("thread/goal/set", p).await;
             set.map_err(|e| format!("Codex did not take the goal: {}", e.message))?;
@@ -1018,9 +1051,13 @@ impl CodexAdapter {
     /// `thread/goal/updated`. The model can set a goal itself, without a budget: that one goes.
     fn goal_updated(&self, thread_id: &ThreadId, goal: &Value) {
         let status = goal["status"].as_str().unwrap_or_default();
+        let objective = goal["objective"].as_str().map(crate::skills::from_codex);
+        let is = |text: &str| {
+            let text = crate::skills::from_codex(text);
+            objective.as_deref().map(str::trim) == Some(text.trim())
+        };
         let ours = |run: &crate::goal::GoalRun| {
-            goal["objective"].as_str().map(str::trim) == Some(unnamed(&run.text).trim())
-                && goal["tokenBudget"].as_u64() == Some(run.tokens)
+            is(&run.text) && goal["tokenBudget"].as_u64() == Some(run.tokens)
         };
         let (mine, over) = self.run(thread_id, |r| {
             let Some(g) = r.goal.as_mut() else {
@@ -1043,10 +1080,7 @@ impl CodexAdapter {
         }
         // Late news of the goal that just ended.
         let known = lock(&self.0.store).goal(thread_id);
-        if known.is_some_and(|k| {
-            goal["objective"].as_str().map(str::trim) == Some(unnamed(&k.text).trim())
-        }) && self.run(thread_id, |r| r.goal.is_none())
-        {
+        if known.is_some_and(|k| is(&k.text)) && self.run(thread_id, |r| r.goal.is_none()) {
             return self.end_goal(thread_id, false);
         }
         let _ = lock(&self.0.store).arm_goal(thread_id, true);
@@ -1054,45 +1088,67 @@ impl CodexAdapter {
         self.end_goal(thread_id, false);
     }
 
-    /// `text` as the input of a turn, with the images and skills it names. Without the user's yes
-    /// to the project's settings (`Run::open`) none of the project's skills is among them.
-    async fn input(&self, ctx: &ThreadCtx, text: &str) -> Vec<Value> {
-        let named = crate::skills::mentioned(&ctx.asked);
-        let list = match named.is_empty() {
-            true => None,
-            // Read anew: a skill can have come since Codex last looked.
-            false => {
-                let p = json!({"cwds": [ctx.cwd], "forceReload": true});
-                let list = self.ask("skills/list", p);
-                let list = tokio::time::timeout(crate::DOLLAR_WAIT, list).await;
-                list.ok().and_then(Result::ok).map(|l| turn_skills(&l))
-            }
-        };
+    /// What Codex could take a `$name` in `text` for, when it runs in `cwd`.
+    async fn skills_for(&self, cwd: &str, text: &str) -> Skills {
+        if !crate::skills::dollar(text) {
+            return Skills::default();
+        }
+        // Read anew: a skill can have come since Codex last looked.
+        let list = self.ask("skills/list", json!({"cwds": [cwd], "forceReload": true}));
+        let list = tokio::time::timeout(crate::DOLLAR_WAIT, list).await;
+        let list = list.ok().and_then(Result::ok);
+        // After it, for what came meanwhile.
+        let dir = std::path::PathBuf::from(cwd);
+        let disk = move || project_trust::codex_skills(Some(&dir));
+        Skills {
+            list: list.map(|l| turn_skills(&l)).unwrap_or_default(),
+            disk: tokio::task::spawn_blocking(disk).await.unwrap_or_default(),
+        }
+    }
+
+    /// `text` as the input of a turn, with the images and skills it names, and the names of those
+    /// that are held back: without the user's yes to the project's settings (`Run::open`) none of
+    /// the project's skills goes along.
+    async fn input(&self, ctx: &ThreadCtx, text: &str) -> (Vec<Value>, Vec<String>) {
+        let skills = self.skills_for(&ctx.cwd, text).await;
         // A yes that is taken back stops the turn first ([`Self::end_open`]).
         let trusted = self.run(&ctx.thread.id, |r| r.open.is_some() && !r.interrupting);
-        let own = |name: &str| list.iter().flatten().any(|s| !s.project && s.name == name);
-        let project = |name: &str| list.iter().flatten().any(|s| s.project && s.name == name);
-        // Codex cannot be left to choose by the name between the user's and the project's. One that
-        // it does not list could be the project's too, since a moment ago.
-        let keep = |name: &str| match trusted {
-            true => list.is_some() && !(project(name) && own(name)),
-            false => own(name) && !project(name),
-        };
-        let text = crate::skills::for_codex(text, &ctx.asked, keep);
+        // Codex cannot be left to choose by the name between the user's and the project's.
+        let text = crate::skills::for_codex(text, &ctx.asked, |name, counts| match counts {
+            true => skills.project(name) && (!trusted || skills.own(name)),
+            false => skills.any(name),
+        });
         let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
         // Codex reads files anywhere in every sandbox, so attachments need no grant.
         for image in crate::attachments::images(&ctx.attachments, &ctx.asked) {
             input.push(json!({"type": "localImage", "path": image.path}));
         }
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
-        for (_, _, name) in named {
-            let mut same = list.iter().flatten().filter(|s| s.name == name);
+        let mut held = Vec::new();
+        for (_, _, name) in crate::skills::mentioned(&ctx.asked) {
+            let mut same = skills.list.iter().filter(|s| s.on && s.name == name);
             let own = same.clone().find(|s| !s.project);
             if let Some(s) = own.or_else(|| same.next().filter(|_| trusted)) {
                 input.push(json!({"type": "skill", "name": s.name, "path": s.path}));
+            } else if !trusted && skills.project(&name) && !held.contains(&name) {
+                held.push(name);
             }
         }
-        input
+        (input, held)
+    }
+
+    /// Say in the chat why a skill that the prompt names does nothing.
+    fn note_held(&self, thread_id: &ThreadId, held: &[String]) {
+        if held.is_empty() {
+            return;
+        }
+        let names: Vec<String> = held.iter().map(|n| format!("${n}")).collect();
+        let note = format!(
+            "Not loaded: {}. Codex gets a project's skills only after your yes to the project's \
+             settings, and Bunshn asks for that only if the project has a .codex folder.",
+            names.join(", ")
+        );
+        let _ = lock(&self.0.store).note(thread_id, note);
     }
 
     fn send_interrupt(&self, proc: &Arc<Proc>, thread: &str, turn: &str) {
@@ -2275,11 +2331,6 @@ fn plan(steps: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// A text of others for Codex: no `$name` in it is a skill.
-fn unnamed(text: &str) -> String {
-    crate::skills::for_codex(text, text, |_| false)
-}
-
 impl ProviderAdapter for CodexAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         // Starting the process and opening the thread takes a while; the request returns now.
@@ -2299,10 +2350,15 @@ impl ProviderAdapter for CodexAdapter {
         let Some(proc) = self.0.proc.lock().await.clone() else {
             return false;
         };
-        let input = self.input(ctx, text).await;
+        let (input, held) = self.input(ctx, text).await;
         // Codex refuses it once that turn is over.
         let p = json!({"threadId": thread, "expectedTurnId": turn, "input": input});
-        proc.rpc.request("turn/steer", p).await.is_ok()
+        let sent = proc.rpc.request("turn/steer", p).await.is_ok();
+        // Else it goes as a turn of its own, which says so.
+        if sent {
+            self.note_held(&ctx.thread.id, &held);
+        }
+        sent
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {

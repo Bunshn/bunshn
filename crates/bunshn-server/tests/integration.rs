@@ -24923,6 +24923,126 @@ async fn a_slow_list_of_skills_does_not_hold_a_prompt() {
     server.shutdown().await;
 }
 
+/// The same with a Codex and an OpenCode that do not answer at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
+    let codex = async {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        put(&dir, "no-list", "");
+        let server = start_fake(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        switch(&mut rig, Provider::Codex).await;
+        let from = std::time::Instant::now();
+        rig.turn("What is in $env:Path? [text]").await;
+        let took = from.elapsed();
+        assert!(took < Duration::from_secs(12), "codex: {took:?}");
+        assert!(rig.codex_log().contains("asked for skills"));
+        let (text, _) = codex_sent(&rig, "turn {");
+        assert!(text.ends_with("What is in $env:Path? [text]"), "{text}");
+        server.shutdown().await;
+    };
+    let opencode = async {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        put(&dir, "no-list", "");
+        let server = start_http(&data).await;
+        let mut rig = opencode_rig(server.pairing(), &dir).await;
+        let from = std::time::Instant::now();
+        rig.turn("What is in $env:Path? [text]").await;
+        let took = from.elapsed();
+        // It did wait, so it did ask.
+        assert!(took > Duration::from_secs(3), "opencode: {took:?}");
+        assert!(took < Duration::from_secs(12), "opencode: {took:?}");
+        server.shutdown().await;
+    };
+    tokio::join!(codex, opencode);
+}
+
+/// The text of the last turn or steer that Codex got, and the paths of the skills beside it.
+fn codex_sent(rig: &Rig, what: &str) -> (String, Vec<String>) {
+    let log = rig.codex_log();
+    let line = log.lines().rfind(|l| l.starts_with(what)).expect(what);
+    let p: serde_json::Value = serde_json::from_str(&line[what.len() - 1..]).unwrap();
+    let input = p["input"].as_array().unwrap();
+    let paths = input.iter().filter(|i| i["type"] == "skill");
+    let paths = paths.map(|i| i["path"].as_str().unwrap().to_owned());
+    (
+        input[0]["text"].as_str().unwrap().to_owned(),
+        paths.collect(),
+    )
+}
+
+/// What the chat says about skills that were held back, up to the reason.
+async fn held_back(rig: &mut Rig) -> Vec<String> {
+    let messages = rig.timeline().await.messages.into_iter();
+    let notes = messages.filter(|m| m.role == Role::System && m.text.starts_with("Not loaded"));
+    notes
+        .map(|m| m.text.split_inclusive('.').next().unwrap().to_owned())
+        .collect()
+}
+
+/// A project that has only skills is not asked about, so they stay out, and the chat says so: also
+/// one that Codex has not listed yet. Scripts and paths reach Codex as they were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_breaks_only_names_of_skills_and_says_what_it_holds_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
+        {"name": "doc", "path": "/user/doc/SKILL.md", "scope": "user", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, ".agents/skills/late/SKILL.md", "Come since.");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+
+    let script = "Fix $HOME, $env:Path and src/$id.tsx [text]\n```sh\nfor f in $FILES; do\n  \
+                  cp \"$f\" \"$HOME/bin\"; echo ${x[$i]} $((n+1)) $1\ndone\n```\n";
+    rig.prompt(script).await;
+    assert!(settings_ask(&mut rig, &me).await.is_none());
+    rig.wait_idle_after_turn().await;
+    let (text, _) = codex_sent(&rig, "turn {");
+    assert!(text.ends_with(script), "{text}");
+    assert!(held_back(&mut rig).await.is_empty());
+
+    rig.turn("Do $ship and $late, not `$doc` or \\$doc [text]")
+        .await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert!(paths.is_empty(), "{paths:?}");
+    let want = "Do $^ship and $^late, not `$^doc` or \\$^doc [text]";
+    assert!(text.replace('\u{200b}', "^").ends_with(want), "{text}");
+    assert_eq!(held_back(&mut rig).await, ["Not loaded: $ship, $late."]);
+    server.shutdown().await;
+}
+
+/// A yes that is taken back while Codex lists its skills: the turn that is on its way has none of
+/// the project's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_taken_back_meanwhile_holds_a_codex_skill_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "hold-list", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("$ship [text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    codex_logs(&rig, "asked for skills", 1).await;
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    std::fs::remove_file(dir.join("hold-list")).unwrap();
+    codex_logs(&rig, "turn {", 1).await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert!(paths.is_empty() && !text.contains("$ship"), "{text}");
+    server.shutdown().await;
+}
+
 /// Codex loads a skill for each `$name` in the text by itself, also one of a project that the
 /// user has not said yes to. So only the user's own words name one, and of an untrusted project
 /// none: neither in the text nor beside it. The user's own comes before the project's.
@@ -24949,18 +25069,6 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     switch(&mut rig, Provider::Codex).await;
     put(&dir, ".codex/config.toml", "# 1");
 
-    // The text of the last turn or steer, and the paths of the skills beside it.
-    let sent = |rig: &Rig, what: &str| {
-        let log = rig.codex_log();
-        let line = log.lines().rfind(|l| l.starts_with(what)).expect(what);
-        let p: serde_json::Value = serde_json::from_str(&line[what.len() - 1..]).unwrap();
-        let input = p["input"].as_array().unwrap().clone();
-        let paths = input.iter().filter(|i| i["type"] == "skill");
-        let paths: Vec<String> = paths
-            .map(|i| i["path"].as_str().unwrap().to_owned())
-            .collect();
-        (input[0]["text"].as_str().unwrap().to_owned(), paths)
-    };
     let words = "[hang] $new $ship $pdf $doc, not `$doc`, \\$ship or [$ship](/repo/ship/SKILL.md)";
     let own = ["/user/pdf/SKILL.md", "/user/doc/SKILL.md"];
 
@@ -24968,13 +25076,12 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
     rig.answer(&id, ApprovalDecision::Deny, None).await;
     codex_logs(&rig, "turn {", 1).await;
-    let (text, paths) = sent(&rig, "turn {");
+    let (text, paths) = codex_sent(&rig, "turn {");
     assert_eq!(paths, own, "{text}");
     assert!(text.contains("Before: `"), "no handoff: {text}");
-    // Nor one that Codex does not list: it can have come since.
-    for name in ["$ship", "$pdf", "$new"] {
-        assert!(!text.contains(name), "{name}: {text}");
-    }
+    assert!(!text.contains("$ship") && !text.contains("$pdf"), "{text}");
+    assert!(text.contains(" $new "), "no skill: {text}");
+    assert_eq!(held_back(&mut rig).await, ["Not loaded: $ship."]);
     assert_eq!(text.matches("$doc").count(), 1, "{text}");
     assert!(text.contains(" $doc, not"), "{text}");
     let log = rig.codex_log();
@@ -24992,7 +25099,7 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     })
     .await;
     codex_logs(&rig, "steer {", 1).await;
-    let (text, paths) = sent(&rig, "steer {");
+    let (text, paths) = codex_sent(&rig, "steer {");
     assert_eq!(paths, own[1..], "{text}");
     assert!(!text.contains("$ship") && text.contains("$doc"), "{text}");
     rig.wait_idle_after_turn().await;
@@ -25004,7 +25111,7 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
     rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
     rig.wait_idle_after_turn().await;
-    let (text, paths) = sent(&rig, "turn {");
+    let (text, paths) = codex_sent(&rig, "turn {");
     assert_eq!(paths, ["/repo/ship/SKILL.md", own[0], own[1]], "{text}");
     assert_eq!(text.matches("$ship").count(), 1, "{text}");
     assert!(!text.contains("$pdf"), "{text}");

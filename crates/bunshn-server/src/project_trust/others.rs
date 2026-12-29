@@ -98,6 +98,72 @@ fn in_main(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     out
 }
 
+/// The names of the skills that Codex could find in its folders now.
+#[derive(Debug, Default)]
+pub struct CodexSkills {
+    pub own: Vec<String>,
+    pub project: Vec<String>,
+}
+
+/// The skills on disk for a Codex in `cwd`: it can list an older state than it has when it reads a
+/// prompt. Without `cwd` only the user's own.
+pub fn codex_skills(cwd: Option<&Path>) -> CodexSkills {
+    near::opened(cwd.map(Path::to_path_buf), || {
+        let home = crate::shared::home();
+        let mut own = vec![home.join(".agents"), home.join(".codex")];
+        own.extend(std::env::var_os("CODEX_HOME").map(PathBuf::from));
+        own.retain(|d| d.is_absolute());
+        let real_own: Vec<PathBuf> = own.iter().map(|d| real(d)).collect();
+        let mut project = Vec::new();
+        for (_, dir) in cwd.map(up).unwrap_or_default() {
+            project.extend([".agents", ".codex"].map(|name| dir.join(name)));
+        }
+        project.retain(|d| !real_own.contains(&real(d)));
+        CodexSkills {
+            own: skill_names(own),
+            project: skill_names(project),
+        }
+    })
+}
+
+/// The skills in `skills` of each folder: by the names of their folders, and by those that they
+/// give themselves.
+fn skill_names(dirs: Vec<PathBuf>) -> Vec<String> {
+    use std::io::Read as _;
+    // As deep and as many folders as Codex looks through.
+    let (mut left, mut out) = (2000, Vec::new());
+    let mut todo: Vec<_> = dirs.into_iter().map(|d| (d.join("skills"), 0)).collect();
+    while let Some((dir, depth)) = todo.pop() {
+        let Ok(list) = near::read_dir(&dir) else {
+            continue;
+        };
+        for at in list.flatten().map(|e| e.path()) {
+            let file = at.join("SKILL.md");
+            if left == 0 {
+                return out;
+            }
+            // Also what is behind a link that is not followed.
+            if file.is_there() {
+                let name = at.file_name().unwrap_or_default();
+                out.push(name.to_string_lossy().into_owned());
+                let mut head = Vec::new();
+                if let Ok(f) = near::open(&file) {
+                    let _ = f.take(8 * 1024).read_to_end(&mut head);
+                }
+                let head = String::from_utf8_lossy(&head);
+                let name = head.lines().find_map(|l| l.trim().strip_prefix("name:"));
+                let name = name.map(|n| n.trim().trim_matches(['"', '\'']));
+                out.extend(name.filter(|n| !n.is_empty()).map(str::to_owned));
+            }
+            if depth < 6 && at.is_a_dir() {
+                left -= 1;
+                todo.push((at, depth + 1));
+            }
+        }
+    }
+    out
+}
+
 fn has_entries(dir: &Path) -> bool {
     match near::read_dir(dir) {
         Ok(mut list) => list.next().is_some(),
@@ -1672,6 +1738,19 @@ mod tests {
         let dir = temp_dir("others-claude");
         write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);
         assert!(at(&dir).unwrap().describe("p").0["Claude would"].is_string());
+    }
+
+    #[test]
+    fn codexs_skills_are_found_on_disk() {
+        let dir = temp_dir("others-codex-skills");
+        write(&dir, ".agents/skills/ship/SKILL.md", "text");
+        let named = "---\ndescription: x\nname: \"other\"\n---\n";
+        write(&dir, "sub/.codex/skills/deep/er/SKILL.md", named);
+        write(&dir, ".agents/skills/none/readme.md", "name: none");
+        let mut found = codex_skills(Some(&dir.join("sub"))).project;
+        found.sort();
+        assert_eq!(found, ["er", "other", "ship"]);
+        assert!(codex_skills(None).project.is_empty());
     }
 
     #[test]

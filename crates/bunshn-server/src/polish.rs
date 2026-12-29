@@ -266,7 +266,11 @@ pub fn one_shot(
     timeout: Duration,
 ) -> Result<String, ProtoError> {
     // Codex would load a skill for each `$name` in what it is only to rewrite or sum up.
-    let unnamed = (p == Provider::Codex).then(|| crate::skills::for_codex(full, "", |_| false));
+    // Here, outside any project, only the user's own.
+    let unnamed = (p == Provider::Codex).then(|| {
+        let own = crate::project_trust::codex_skills(None).own;
+        crate::skills::for_codex(full, "", |name, _| own.iter().any(|o| o == name))
+    });
     let full = unnamed.as_deref().unwrap_or(full);
     let dir = folder(dir).map_err(|e| bad(e.to_string()))?;
     let cwd = if p == Provider::Antigravity {
@@ -326,7 +330,7 @@ pub fn one_shot(
     };
     let mut text = clean(&raw);
     if p == Provider::Codex {
-        text = text.replace("$\u{200b}", "$");
+        text = crate::skills::from_codex(&text);
     }
     if text.is_empty() {
         return Err(bad("the harness returned no text"));
