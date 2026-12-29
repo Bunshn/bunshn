@@ -1,4 +1,4 @@
-# The phone app is a workspace of its own but builds into the repo's target/ (CLAUDE.md, "Build
-# output"). In a worktree, set CARGO_TARGET_DIR: this file wins over one in a parent folder.
+# The phone app is a workspace of its own but builds into the target/ of its checkout (CLAUDE.md,
+# "Build output").
 [build]
 target-dir = "../target"

@@ -5,7 +5,7 @@ Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native 
 `docs/PLAN.md`. The root `CLAUDE.md`, "How to work" included, holds here too; only what differs is below.
 
 - A Cargo workspace of its own, with its own `Cargo.lock` and `deny.toml`: run `cargo` from this
-  folder. It builds into the root `target/`; in a worktree set `CARGO_TARGET_DIR`.
+  folder. It builds into the root `target/` of its own checkout.
 - A change to `crates/bunshn-protocol` or `crates/bunshn-client` also builds here: run the checks
   below, and commit `Cargo.lock` if it changed.
 - Logic goes in the Rust core with a test; Kotlin only draws and calls the platform.
