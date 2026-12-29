@@ -1,6 +1,7 @@
 // What CI has to run (ci.yml `changes`). Prints `name=value` lines for $GITHUB_OUTPUT.
 //
-// pull_request: the crates whose files changed against the base, and those that depend on them.
+// pull_request: the crates whose files changed against the base, and those that depend on them; on
+// Linux only, as Windows is tested on the developer's computer (scripts/test-all.ps1).
 // push: nothing, if this very tree has passed; else what changed since the last commit that passed.
 // Anything else, the label `full-ci`, a red weekly run, or any doubt: everything.
 import { execFileSync } from "node:child_process";
@@ -8,6 +9,8 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const ALL = "all";
+const WINDOWS = "windows-latest";
+const LINUX = "ubuntu-22.04";
 
 /** The crates of this repo that a Cargo.toml depends on, however it says so. */
 export const named = (toml) =>
@@ -61,25 +64,26 @@ export function affected(files, { crates, mobile }) {
   return { crates: [...changed].sort(), mobile: phone, install };
 }
 
-/** The job outputs for a result of `affected`. */
-export function outputs(result, event) {
+/** The job outputs for a result of `affected`. `full`: with Windows, which a pull request leaves out. */
+export function outputs(result, event, full = event !== "pull_request") {
   const all = result === ALL;
   const crates = all ? [] : result.crates;
   const run = all || crates.length > 0;
-  const windows = "blacksmith-4vcpu-windows-2025";
-  const linux = { os: "blacksmith-4vcpu-ubuntu-2204", part: "all", args: "" };
+  const linux = { os: LINUX, part: "all", args: "" };
   // Windows is slow: with the server's tests, its run is split in two jobs.
   const onWindows =
     all || crates.includes("bunshn-server")
       ? [
-          { os: windows, part: "unit", args: "--lib --bins --examples" },
-          { os: windows, part: "integration", args: '--test "*"' },
+          { os: WINDOWS, part: "unit", args: "--lib --bins --examples" },
+          { os: WINDOWS, part: "integration", args: '--test "*"' },
         ]
-      : [{ os: windows, part: "all", args: "" }];
+      : [{ os: WINDOWS, part: "all", args: "" }];
   return {
     // Never empty: GitHub drops an empty output, which would look like a lost one.
     packages: !run ? "none" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
-    tests: JSON.stringify({ include: [...onWindows, linux] }),
+    tests: JSON.stringify({ include: full ? [...onWindows, linux] : [linux] }),
+    // For `lint` and `install`.
+    systems: JSON.stringify(full ? [WINDOWS, LINUX] : [LINUX]),
     install: String(all || result.install),
     // On a push, release.yml calls mobile.yml itself.
     mobile: String(event !== "push" && (all || result.mobile)),
@@ -101,6 +105,11 @@ const isAncestor = (sha) => {
 // The check of a push is `ci / check` of release.yml's run. The run as a whole may be red for the release.
 const passed = (run) =>
   api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === "ci / check" && j.conclusion === "success");
+
+/** Whether the jobs of a pull request's run tested everything on Windows: only a full run does. */
+export const ranWindows = (jobs) =>
+  ["unit", "integration"].every((part) =>
+    jobs.some((j) => j.conclusion === "success" && j.name.startsWith(`test (${WINDOWS}, ${part},`)));
 
 /** Whether the last weekly run found what the runs of pushes let through. */
 function weeklyRed() {
@@ -129,14 +138,16 @@ function sinceLastPass(deps) {
   const branch = encodeURIComponent(process.env.GITHUB_REF_NAME);
   const last = pushes(`&branch=${branch}`).find((r) => isAncestor(r.head_sha) && passed(r));
   if (!last) throw new Error("no earlier commit that passed");
-  // A pull request that passed with this tree, against that commit. Its run's name has the merge commit
+  // A pull request that passed with this tree, against that commit, and on Windows too: without the
+  // label `full-ci` it did not, and this push then tests. Its run's name has the merge commit
   // that was tested (ci.yml run-name). A workflow can give its run any name, so: not from a fork, and
   // only the run of a head that is part of this push and a parent of the commit it names.
   for (const run of api("actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=50").workflow_runs) {
     const merge = /^#\d+ @([0-9a-f]{40}) /.exec(run.display_title)?.[1];
     if (!merge || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY || !isAncestor(run.head_sha)) continue;
     const commit = api(`git/commits/${merge}`);
-    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha && commit.parents[1]?.sha === run.head_sha) {
+    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha && commit.parents[1]?.sha === run.head_sha &&
+      ranWindows(api(`actions/runs/${run.id}/jobs?per_page=100`).jobs)) {
       console.error(`this tree passed in pull request run ${run.id}`);
       return { crates: [], mobile: false, install: false };
     }
@@ -148,20 +159,22 @@ function sinceLastPass(deps) {
 function main() {
   const { GITHUB_EVENT_NAME: event, PR_NUMBER: pr } = process.env;
   let result = ALL;
+  let full = event !== "pull_request";
   try {
     const deps = dependencies(".");
     if (event === "pull_request") {
       // Read now, not from the event: "Re-run all jobs" then sees a label added since.
-      const full = api(`pulls/${pr}`).labels.some((l) => l.name === "full-ci");
+      full = api(`pulls/${pr}`).labels.some((l) => l.name === "full-ci");
       // HEAD is the merge of the pull request into its base.
       if (!full) result = affected(diff("HEAD^1"), deps);
     } else if (event === "push") {
       result = sinceLastPass(deps);
     }
   } catch (error) {
+    full = true;
     console.error(`::warning title=Full run::What changed is not known: ${error.message}`);
   }
-  const out = outputs(result, event);
+  const out = outputs(result, event, full);
   console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n"));
 }
 

@@ -35,7 +35,7 @@ Security
 3. **Build:** failing test first, or proof (below). Clippy passes, and the tests that "What to run" asks for. Report written.
 4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
 5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, the smoke set.
-6. **Dev push:** the integrator pushes. GitHub checks what changed since the last commit that passed (`scripts/affected.mjs`: the changed crates and those that depend on them; everything for the lock file, toolchain, workflows or `vendor/`) and publishes nothing if a check fails, so there is no full run locally. A tree that a pull request already passed is not tested again. A full run: label `full-ci` on a pull request, or `gh workflow run ci.yml --ref dev`; `weekly.yml` does one each week, and while its last run is red every push runs everything (run it again once mended). macOS tests run separately and block nothing.
+6. **Dev push:** the integrator pushes. GitHub checks, on Linux and Windows, what changed since the last commit that passed (`scripts/affected.mjs`: the changed crates and those that depend on them; everything for the lock file, toolchain, workflows or `vendor/`) and publishes nothing if a check fails, so there is no full run locally. A tree that a pull request passed on Windows too (`full-ci`) is not tested again. A full run: label `full-ci` on a pull request, or `gh workflow run ci.yml --ref dev`; `weekly.yml` does one each week, and while its last run is red every push runs everything (run it again once mended). macOS tests run separately and block nothing.
 7. **Try it:** the user tries the test build. A fault goes back to Build.
 
 Test first or proof (a change with both parts needs both)
@@ -46,7 +46,8 @@ What to run
 - **While building:** only the new test. It fails before the change and passes after.
 - **Before review:** the tests of the modules you changed (`cargo test -p CRATE --lib MODULE::`), your new tests and the smoke set ("Commands").
 - **The full suite of the crate, once, before review:** if the change touches permissions, storage, protocol, or a path that every prompt takes (`run_turn`, `steer`, the adapters' `send_turn`). Such a change can break tests that have nothing to do with it.
-- **Everything:** GitHub, in the weekly run, and at a push for what changed ("Dev flow" 6). Nobody runs it locally.
+- **Before a pull request:** `pwsh -File scripts/test-all.ps1`, the full run on Windows; put its result in the description (tests run, passed, failed). GitHub runs no Windows test on a pull request.
+- **On GitHub:** a pull request gets Linux (lint, tests, installers), the phone checks and `deps`. A push to `dev` gets Linux and Windows for what changed ("Dev flow" 6); macOS and the release path run there too. The weekly run and the label `full-ci` run everything.
 - Report the command and how many tests ran. "0 passed" is not a pass: check the filter. Never copy a test binary or a fake harness elsewhere to run it: your worktree's `target/` is yours alone.
 
 Which tests to write
@@ -102,10 +103,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p bunshn-server                        # fake harnesses; real smokes are #[ignore]d
 cargo test -p bunshn-server --test integration NAME
 cargo test -p bunshn-server --test integration -- end_to_end streamed_text round_trips turns_ user_queue_runs_in_order a_restart_does   # the smoke set
-cargo test --workspace                             # the full run: GitHub does it; builds the whole desktop
+cargo test --workspace                             # every test, without the counts of test-all.ps1; builds the whole desktop
 cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # own data and a free port, never 7878: the installed Bunshn has it
 CARGO_TARGET_DIR=target-ui cargo run -p bunshn-desktop   # from the checkout's root; pwsh: set $env:CARGO_TARGET_DIR first
-pwsh -File scripts/test-all.ps1                    # the full run here: fmt, clippy, build, nextest, counts per suite (-Package CRATE)
+pwsh -File scripts/test-all.ps1                    # before a pull request. The full run here: fmt, clippy, build, nextest, counts per suite (-Package CRATE)
 pwsh -File scripts/check.ps1                       # optional, to look into a red run: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)

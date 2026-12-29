@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { affected, dependencies, named, outputs } from "./affected.mjs";
+import { affected, dependencies, named, outputs, ranWindows } from "./affected.mjs";
 
 const deps = dependencies(fileURLToPath(new URL("..", import.meta.url)));
 const crates = (...n) => n.map((c) => `bunshn-${c}`).sort();
@@ -57,11 +57,35 @@ test("what decides the build, and what is not known, runs everything", () => {
 test("the jobs that follow", () => {
   const of = (files, event = "pull_request") => outputs(affected(files, deps), event);
   const parts = (o) => JSON.parse(o.tests).include.map((j) => j.part);
+  const push = (files) => of(files, "push");
   assert.equal(of(["README.md"]).packages, "none");
   assert.equal(of(["crates/bunshn-desktop/src/main.rs"]).packages, "-p bunshn-desktop");
-  assert.deepEqual(parts(of(["crates/bunshn-desktop/src/main.rs"])), ["all", "all"]);
-  assert.deepEqual(parts(of(["crates/bunshn-server/src/lib.rs"])), ["unit", "integration", "all"]);
+  assert.deepEqual(parts(push(["crates/bunshn-desktop/src/main.rs"])), ["all", "all"]);
+  assert.deepEqual(parts(push(["crates/bunshn-server/src/lib.rs"])), ["unit", "integration", "all"]);
   assert.equal(of(["Cargo.lock"]).packages, "--workspace");
   assert.equal(of(["Cargo.lock"]).mobile, "true");
   assert.equal(of(["Cargo.lock"], "push").mobile, "false");
+});
+
+test("a pull request runs no Windows job unless it asks for everything", () => {
+  for (const files of [["crates/bunshn-server/src/lib.rs"], ["Cargo.lock"]]) {
+    const o = outputs(affected(files, deps), "pull_request");
+    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.os), ["ubuntu-22.04"]);
+    assert.equal(o.systems, '["ubuntu-22.04"]');
+  }
+  for (const o of [outputs("all", "pull_request", true), outputs("all", "push"), outputs("all", "schedule")]) {
+    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.part), ["unit", "integration", "all"]);
+    assert.equal(o.systems, '["windows-latest","ubuntu-22.04"]');
+  }
+});
+
+test("a pull request run stands for a push only if its Windows tests passed", () => {
+  const job = (name, conclusion = "success") => ({ name, conclusion });
+  const unit = job("test (windows-latest, unit, --lib --bins --examples)");
+  const integration = job('test (windows-latest, integration, --test "*")');
+  const linux = job("test (ubuntu-22.04, all, )");
+  assert.equal(ranWindows([unit, integration, linux]), true);
+  assert.equal(ranWindows([linux]), false);
+  assert.equal(ranWindows([unit, linux]), false);
+  assert.equal(ranWindows([unit, { ...integration, conclusion: "skipped" }]), false);
 });
