@@ -676,10 +676,11 @@ impl BunshnApp {
             ));
         }
         if self.can_undo(i, j) {
+            let key = (f.path.clone(), h.old_start, h.new_start);
             let mut undo = Entry::new(
                 Lead::Icon("undo-2"),
                 "Revert this change",
-                move |app, window, cx| app.revert_hunk(i, j, window, cx),
+                move |app, window, cx| app.revert_drawn_hunk(&key, window, cx),
             );
             undo.off = !self.idle();
             first.entries.push(undo);
