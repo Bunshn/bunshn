@@ -1,0 +1,18 @@
+name: Weekly
+# Everything, on dev: pull requests and pushes run only what changed (scripts/affected.mjs), and a
+# mistake in that must not hide a failure for long. GitHub runs a schedule only from the default
+# branch, so this starts once the file is on main.
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # By branch, not by a relative path: that would be main's.
+  full:
+    uses: Bunshn/bunshn/.github/workflows/ci.yml@dev
+    with:
+      ref: dev
