@@ -2072,17 +2072,13 @@ impl Core {
     }
 
     /// Write a new thread in a project, or in the one last worked in, as it was left if it is
-    /// written already. Its first message makes it. A project that keeps one main thread opens
-    /// that.
+    /// written already. Its first message makes it.
     pub fn new_thread(&self, project_id: Option<String>) {
         let mut me = lock(&self.inner);
         let Some(p) = me.state.project_for_new(project_id.as_deref()) else {
             return;
         };
-        let to = match p.main_thread() {
-            Some(id) if p.single_thread => MessageTo::Thread(id.clone()),
-            _ => MessageTo::New(p.id.clone()),
-        };
+        let to = MessageTo::New(p.id.clone());
         me.open(to);
         drop(me);
         self.listener.changed();
@@ -5135,7 +5131,7 @@ mod tests {
     }
 
     #[test]
-    fn new_opens_the_main_thread_where_there_is_only_one() {
+    fn new_opens_an_empty_thread_also_where_there_is_only_one_main_thread() {
         let phone = Phone::new(vec![]);
         phone.core.new_thread(None);
         assert!(phone.chat().setup.is_some());
@@ -5143,7 +5139,9 @@ mod tests {
         (one.single_thread, one.default_thread_id) = (true, tid("a"));
         phone.hear(NetMsg::Event(Event::ProjectUpdated(one)));
         phone.core.new_thread(Some("p".into()));
-        assert_eq!(phone.chat().thread_id, "a");
+        let chat = phone.chat();
+        assert_eq!(chat.thread_id, "");
+        assert!(chat.setup.is_some());
     }
 
     #[test]

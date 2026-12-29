@@ -851,8 +851,12 @@ fn a_new_thread_opens_empty_also_beside_one_main_thread(cx: &mut TestAppContext)
         };
 
         app.select(ThreadId("t1".into()), window, cx);
+        // A maximised tool panel would hide it: the panel goes back beside the chat.
+        app.settings.places = crate::place::Places::docked(&[PanelTab::Files]);
+        app.settings.panel_max = true;
         app.run(crate::keymap::Cmd::NewThread, window, cx);
         alone(app);
+        assert!(!app.settings.panel_max && app.settings.places.dock_open());
 
         // The same thread when the project is picked in the message box.
         app.new_thread(ProjectId("b".into()), window, cx);
@@ -862,8 +866,10 @@ fn a_new_thread_opens_empty_also_beside_one_main_thread(cx: &mut TestAppContext)
         // Who wants the main thread there says so in Settings.
         let opens = crate::settings::NewOpens::Default;
         app.settings.new_opens.insert("a".into(), opens);
+        app.settings.panel_max = true;
         app.new_thread(ProjectId("a".into()), window, cx);
         assert_eq!(app.selected, Some(ThreadId("t1".into())));
+        assert!(!app.settings.panel_max);
     });
 }
 
