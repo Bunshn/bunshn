@@ -5,8 +5,10 @@
 //! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
 //! command that a harness gives a group of its own is not in it.
 //!
-//! An agent's tree (the `_agent` functions) runs at the priority set (`set_priority`), so agents
-//! do not starve the rest of the machine. Every other tree keeps the server's own priority.
+//! An agent's tree (`contain_agent`) runs at the priority set (`set_priority`), so agents do not
+//! starve the rest of the machine. A command an agent asks Bunshn to run is at normal priority
+//! (`contain_pty_command`): held back, it may take minutes to start on a busy machine. What an agent
+//! starts itself is in its tree. Every other tree keeps the server's own priority.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -92,7 +94,7 @@ pub fn prepare_agent(cmd: &mut tokio::process::Command) {
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle(), false, false);
+    return new(child.raw_handle(), false, None);
     #[cfg(unix)]
     Tree {
         group: child.id(),
@@ -104,7 +106,7 @@ pub fn contain(child: &tokio::process::Child) -> Tree {
 /// [`contain`] for an agent: it and what it starts run at the priority set.
 pub fn contain_agent(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle(), false, true);
+    return new(child.raw_handle(), false, Some(priority()));
     // `prepare_agent` set it.
     #[cfg(unix)]
     contain(child)
@@ -125,7 +127,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
     return new(
         Some(std::os::windows::io::AsRawHandle::as_raw_handle(child)),
         keep,
-        false,
+        None,
     );
     #[cfg(unix)]
     Tree {
@@ -139,7 +141,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
 /// in any terminal.
 pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     #[cfg(windows)]
-    return new(child.as_raw_handle(), true, false);
+    return new(child.as_raw_handle(), true, None);
     #[cfg(unix)]
     Tree {
         // It leads a session of its own, and so a group.
@@ -149,16 +151,21 @@ pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     }
 }
 
-/// [`contain_pty`] for a command an agent asked to run: on Windows it runs at the priority set.
-pub fn contain_pty_agent(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
+/// [`contain_pty`] for a command an agent asked to run: on Windows it is set to normal priority,
+/// also where the server itself runs below that.
+pub fn contain_pty_command(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     #[cfg(windows)]
-    return new(child.as_raw_handle(), true, true);
+    return new(child.as_raw_handle(), true, Some(AgentPriority::Normal));
     #[cfg(unix)]
     contain_pty(child)
 }
 
 #[cfg(windows)]
-fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) -> Tree {
+fn new(
+    child: Option<std::os::windows::io::RawHandle>,
+    keep: bool,
+    priority: Option<AgentPriority>,
+) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
@@ -167,7 +174,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
             SetInformationJobObject,
         };
         use windows_sys::Win32::System::Threading::{
-            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
         };
         let since = now_ms();
         // SAFETY: plain Win32 calls on handles we own; `info` outlives the call.
@@ -183,8 +190,9 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
             if !keep {
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             }
-            let class = match agent.then(priority) {
-                None | Some(AgentPriority::Normal) => None,
+            let class = match priority {
+                None => None,
+                Some(AgentPriority::Normal) => Some(NORMAL_PRIORITY_CLASS),
                 Some(AgentPriority::BelowNormal) => Some(BELOW_NORMAL_PRIORITY_CLASS),
                 Some(AgentPriority::Low) => Some(IDLE_PRIORITY_CLASS),
             };
@@ -706,6 +714,16 @@ mod tests {
         let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
         let _tree = super::contain_pty(&*child);
         assert_eq!(class(child.process_id().unwrap()), own);
+    }
+
+    /// A command an agent asked Bunshn to run is not held back like the agent.
+    #[tokio::test]
+    async fn a_command_run_for_an_agent_has_normal_priority() {
+        use windows_sys::Win32::System::Threading::NORMAL_PRIORITY_CLASS;
+        let shell = portable_pty::CommandBuilder::new("cmd");
+        let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
+        let _tree = super::contain_pty_command(&*child);
+        assert_eq!(class(child.process_id().unwrap()), NORMAL_PRIORITY_CLASS);
     }
 
     /// A grandchild started through `cmd.exe` dies with the tree.
