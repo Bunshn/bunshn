@@ -2,6 +2,7 @@ name: CI
 # For a pull request, and from release.yml for a push to main or dev. Both run only what changed
 # (scripts/affected.mjs). Everything runs: by hand, weekly (weekly.yml), and for a pull request with the
 # label `full-ci` (add it, then "Re-run all jobs").
+# The phone's APK is built in full only outside pull requests (mobile.yml): by hand runs that too.
 # A push finds the pull request that tested its tree by this name.
 run-name: "${{ github.event_name == 'pull_request' && format('#{0} @{1} {2}', github.event.number, github.sha, github.event.pull_request.title) || '' }}"
 on:

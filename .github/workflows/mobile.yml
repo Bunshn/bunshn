@@ -1,6 +1,7 @@
 name: Mobile
 # The phone app: checked, and built as a release would be, without the key that signs it. For a pull
-# request from ci.yml, and on every push from release.yml.
+# request from ci.yml, and on every push from release.yml. A pull request's APK skips R8 and release
+# lint; every push builds it in full, whatever ci.yml found passed already.
 on:
   workflow_call:
     inputs:
@@ -66,6 +67,8 @@ jobs:
       # Phones only: the x86_64 APK is for the emulator. No build cache: whatever got into one
       # would ship.
       - name: Build
+        env:
+          BUNSHN_PR_BUILD: ${{ github.event_name == 'pull_request' }}
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64" ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           ABIS=aarch64-linux-android:arm64-v8a sh scripts/android.sh release
