@@ -26751,10 +26751,7 @@ async fn go_on_with_switches_and_keeps_the_goal_going() {
 async fn a_projects_git_settings_wait_for_the_user() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let marker = data.join("ran");
-    put(&dir, "a.txt", "one");
-    git_in(&dir, &["init", "-q", "-b", "main"]);
-    git_in(&dir, &["add", "-A"]);
-    git_in(&dir, &["commit", "-qm", "x"]);
+    init_repo(&dir);
     put(&dir, ".gitattributes", "* filter=x\n");
     put(&dir, "a.txt", "two");
     let clean = format!(
