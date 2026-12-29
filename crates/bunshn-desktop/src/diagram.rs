@@ -78,6 +78,15 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     (n >= 3).then(|| (ch, n, trimmed[n..].trim()))
 }
 
+/// `src` as a code block, which no line of it ends early.
+fn fenced(lang: &str, src: &str) -> String {
+    let longest = src.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    // Longer than any run of backticks inside; the word after it may have none.
+    let fence = "`".repeat(longest.max(2) + 1);
+    let lang = lang.replace('`', "");
+    format!("{fence}{lang}\n{src}\n{fence}")
+}
+
 /// Whether a fence's source is a lone SVG document (an optional XML prolog, then `<svg`).
 fn is_svg(src: &str) -> bool {
     let mut s = src.trim_start();
@@ -688,10 +697,7 @@ impl BunshnApp {
                 .child(crate::timeline::markdown(
                     ElementId::Name(format!("{id}-src").into()),
                     // A file can be a megabyte, and every line here is laid out.
-                    &format!(
-                        "```{lang}\n{}\n```",
-                        src[..src.floor_char_boundary(8000)].trim_end()
-                    ),
+                    &fenced(lang, src[..src.floor_char_boundary(8000)].trim_end()),
                     pal,
                 ))
                 .into_any_element(),
@@ -1010,6 +1016,24 @@ mod tests {
                 Segment::Text("\nAfter\n```rust\nlet x = 1;\n```\n~~~puml\nA -> B\n~~~\n"),
             ]
         );
+    }
+
+    #[test]
+    fn source_stays_one_code_block() {
+        use markdown::{ParseOptions, mdast::Node, to_mdast};
+        for (lang, src) in [
+            ("mermaid", "A-->B"),
+            ("mermaid", "a\n```\n# b\n``````\nc"),
+            ("mer`maid", "~~~\n  ```\nd"),
+        ] {
+            let md = super::fenced(lang, src);
+            let root = to_mdast(&md, &ParseOptions::gfm()).expect("markdown");
+            let blocks = root.children().expect("a root");
+            assert!(
+                matches!(blocks.as_slice(), [Node::Code(c)] if c.value == src),
+                "{md:?}: {blocks:?}"
+            );
+        }
     }
 
     #[test]

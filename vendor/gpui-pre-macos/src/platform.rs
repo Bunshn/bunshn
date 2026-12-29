@@ -806,6 +806,14 @@ impl Platform for MacPlatform {
     }
 
     fn open_url(&self, url: &str) {
+        // Bunshn patch: only web pages. The desktop opens any program or file it is given, and
+        // links come from agents' replies and from documentation.
+        if !url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
+            log::warn!("not opened, not a web page: {url}");
+            return;
+        }
         let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) else {
             log::error!("Failed to create NSURL from string: {url}");
             return;

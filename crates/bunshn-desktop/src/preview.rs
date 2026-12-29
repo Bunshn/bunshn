@@ -62,7 +62,12 @@ impl BunshnApp {
         cx.spawn_in(window, async move |_, cx| {
             let saved = saved.await;
             let _ = cx.update(|window, cx| match saved {
-                Ok(url) => cx.open_url(url.as_str()),
+                // Not `open_url`, which opens only web addresses (vendor/README.md).
+                Ok(url) => {
+                    if let Ok(file) = url.to_file_path() {
+                        cx.open_with_system(&file);
+                    }
+                }
                 Err(e) => window.push_notification(
                     Notification::error(format!("Could not save the page: {e}")),
                     cx,
