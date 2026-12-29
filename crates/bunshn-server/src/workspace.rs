@@ -462,7 +462,8 @@ impl Core {
                 self.terminals.close(&thread_id);
                 self.shared.close(&thread_id);
                 self.lsp.close_root(Path::new(&path)).await;
-                self.end_session(&thread_id).await;
+                let ending = self.end_session(&thread_id).await;
+                crate::job::Ending::gone(ending).await;
                 // While the old folder is still there.
                 let followed = self.move_session(&thread_id).await;
                 let id = thread_id.clone();

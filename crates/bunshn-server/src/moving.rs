@@ -152,9 +152,11 @@ impl Core {
                 return Err(e);
             }
         }
+        let mut ending = Vec::new();
         for t in &held.threads {
-            self.end_session(t).await;
+            ending.extend(self.end_session(t).await);
         }
+        crate::job::Ending::gone(ending).await;
         if let Some(path) = &held.leaves {
             // What runs there writes files, and Windows deletes no folder that is in use.
             self.close_all_of(&held.threads);

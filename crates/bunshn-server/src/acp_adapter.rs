@@ -1655,15 +1655,15 @@ impl ProviderAdapter for AcpAdapter {
         self.ensure_session(ctx).await.map(drop)
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
-        if let Some(s) = session {
+        session.map(|s| {
             let ending = s.proc().tree().ending();
             s.proc().kill();
-            ending.gone(crate::job::EXIT_WAIT).await;
-        }
+            ending
+        })
     }
 
     fn left_at_work(&self) -> Vec<Left> {

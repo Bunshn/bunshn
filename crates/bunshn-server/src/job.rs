@@ -200,8 +200,8 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
     }
 }
 
-/// How long ending an agent waits for its processes to exit.
-pub const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long [`Ending::gone`] waits.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The processes of a tree, to wait for once it has been ended. Windows only: elsewhere an open
 /// folder does not keep anyone from deleting it.
@@ -211,15 +211,16 @@ pub struct Ending {
 }
 
 impl Ending {
-    /// Wait, up to `limit`, until they have exited and so let go of their files and folders.
-    pub async fn gone(self, limit: std::time::Duration) {
+    /// Wait until the processes of all of `endings` have exited, and so let go of their files and
+    /// folders. One [`EXIT_WAIT`] for all together.
+    pub async fn gone(endings: Vec<Ending>) {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle as _;
             use windows_sys::Win32::System::Threading::WaitForSingleObject;
             let wait = move || {
-                let until = std::time::Instant::now() + limit;
-                for p in self.processes {
+                let until = std::time::Instant::now() + EXIT_WAIT;
+                for p in endings.into_iter().flat_map(|e| e.processes) {
                     let left = until.saturating_duration_since(std::time::Instant::now());
                     // SAFETY: a process handle we own.
                     unsafe { WaitForSingleObject(p.as_raw_handle(), left.as_millis() as u32) };
@@ -228,7 +229,7 @@ impl Ending {
             let _ = tokio::task::spawn_blocking(wait).await;
         }
         #[cfg(not(windows))]
-        let _ = limit;
+        drop(endings);
     }
 }
 
@@ -239,7 +240,17 @@ impl Tree {
         {
             use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
             use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-            let ids = self.pids().into_iter().chain([self.root]);
+            // Without a job, `pids` would list the server's own.
+            let ids = match self.job.is_null() {
+                true => Vec::new(),
+                // The child's id may be another process's by now: one that started later.
+                false => {
+                    let root = started(self.root).filter(|at| *at <= self.since);
+                    let root = root.map(|_| self.root);
+                    self.pids().into_iter().chain(root).collect()
+                }
+            };
+            let ids = ids.into_iter();
             let processes = ids.filter_map(|id| {
                 // SAFETY: a plain Win32 call; the handle is owned from here on.
                 unsafe {

@@ -1,6 +1,7 @@
 //! Provider adapter interface. An adapter owns the agent processes for its threads and maps
 //! the provider's native events onto Bunshn events through the store.
 
+use crate::job::Ending;
 use std::{sync::Mutex, time::Duration};
 
 use bunshn_protocol::{
@@ -48,8 +49,9 @@ pub trait ProviderAdapter {
     fn has_approval(&self, approval_id: &ApprovalId) -> bool;
 
     /// Stop the thread's agent process, if any (its directory is about to go away). The next
-    /// turn starts a new one.
-    async fn end_session(&self, thread_id: &ThreadId);
+    /// turn starts a new one. Does not wait for it: what is returned is waited for with
+    /// `Ending::gone`, by callers that hold the thread so that no new session starts meanwhile.
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<Ending>;
 
     /// Take the idle thread's session along to `ctx.cwd` from `ctx.session_dir`. A harness that
     /// cannot follow starts a new one, which gets the conversation (`Store::lost_session`). On an

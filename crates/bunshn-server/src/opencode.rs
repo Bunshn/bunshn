@@ -180,7 +180,7 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         match self {
             Self::Http(a) => a.end_session(thread_id).await,
             Self::Acp(a) => a.end_session(thread_id).await,

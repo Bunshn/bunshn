@@ -515,8 +515,9 @@ pub fn add_worktree_on(
 }
 
 /// How long a removal goes on while a program holds a file in the folder: one that was just ended
-/// can take this long to exit on a busy machine.
-const REMOVE_HELD: Duration = Duration::from_secs(30);
+/// can take this long to exit on a busy machine. Elsewhere an open file does not stop a delete, so
+/// what fails there does not get better.
+const REMOVE_HELD: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 3 });
 
 /// For a caller that keeps others waiting, as a move does.
 pub const REMOVE_BRIEF: Duration = Duration::from_secs(3);
@@ -548,7 +549,9 @@ pub fn remove_worktree_within(
         args.push("--force");
     }
     args.push(&path);
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut attempts = 0;
+    let mut undeleted = None;
     let mut delay = Duration::from_millis(100);
     let mut last = String::new();
     // Whether git has let go of the worktree, so that only the folder is left.
@@ -559,16 +562,21 @@ pub fn remove_worktree_within(
             if out.ok {
                 break;
             }
-            last = out.stderr.trim().to_owned();
+            attempts += 1;
             // On Windows an attempt can delete the worktree's `.git` file and then stop at a file
-            // still held open: git takes it off its list all the same.
-            unregistered = last.contains("is not a working tree");
+            // still held open: git takes it off its list all the same. The next one says so.
+            if out.stderr.contains("is not a working tree") {
+                unregistered = true;
+                start = Instant::now();
+            } else {
+                last = out.stderr.trim().to_owned();
+            }
         }
         if unregistered && worktree.exists() {
             if !force && !holds_only(project, worktree, &format!("refs/heads/{branch}"))? {
                 bail!("{path} has files that are not on {branch}, and stays");
             }
-            let _ = std::fs::remove_dir_all(worktree);
+            undeleted = std::fs::remove_dir_all(worktree).err();
         }
         // Already gone (e.g. deleted by hand): just forget it.
         if !worktree.exists() {
@@ -580,13 +588,20 @@ pub fn remove_worktree_within(
             true => limit,
             false => limit.min(REMOVE_BRIEF),
         };
-        if start.elapsed() >= limit {
+        // Git's own delete counts towards the limit, and only its next answer tells whether it
+        // let go.
+        if start.elapsed() >= limit && (unregistered || attempts > 1) {
             if !unregistered {
                 bail!("git worktree remove: {last}");
             }
+            let why = undeleted.map(|e| e.to_string()).unwrap_or_default();
+            let why = match cfg!(windows) {
+                true => format!("a program still uses it ({why})"),
+                false => why,
+            };
             bail!(
-                "{path} could not be deleted: a program still uses it. Git has let go of the \
-                 worktree; close that program and remove the worktree again"
+                "{path} could not be deleted: {why}. Git has let go of the worktree; once that \
+                 is put right, remove the worktree again"
             );
         }
         std::thread::sleep(delay);
@@ -1509,6 +1524,24 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         drop(held);
         remove_worktree(&repo, &tree, "b", true, true).unwrap();
         assert!(!tree.exists() && !has_branch(&repo, "b"));
+    }
+
+    /// Git can use up the limit on the files of a large worktree before it stops at the folder:
+    /// it still has to be asked again.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_attempt_that_uses_up_the_limit_is_followed_by_another() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (dir, repo) = repo();
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).share_mode(0);
+        let _held = open.open(tree.join("run.log")).unwrap();
+        let none = Duration::ZERO;
+        let e = remove_worktree_within(none, &repo, &tree, "b", true, true).unwrap_err();
+        assert!(e.to_string().contains("a program still uses it"), "{e}");
     }
 
     #[test]
