@@ -797,7 +797,10 @@ impl Quiet {
             "--get-regexp",
             r"^hook\..*\.event$",
         ];
-        let out = run_git(cwd, &listed, LOCAL)?;
+        // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.
+        let mut list = command(cwd, &listed);
+        list.env("LC_ALL", "C");
+        let out = run_with(list, None, LOCAL)?;
         // A name that is changed in reading would not be the one turned off.
         let named = std::str::from_utf8(&out.stdout)
             .map_err(|_| anyhow!("a hook in the git configuration has a name that is not UTF-8"))?
