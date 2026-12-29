@@ -3955,6 +3955,15 @@ impl Store {
         first.ok()
     }
 
+    /// Whether a turn runs in the project.
+    pub fn works_in(&self, project: &str) -> bool {
+        let sql = "SELECT EXISTS(SELECT 1 FROM threads t JOIN turns u ON u.thread_id = t.id
+                   WHERE t.project_id = ?1 AND u.finished_at IS NULL)";
+        self.db
+            .query_row(sql, [project], |r| r.get(0))
+            .unwrap_or(true)
+    }
+
     /// When the thread called its first tool since `start`.
     pub fn first_tool(&self, id: &ThreadId, start: i64) -> Option<i64> {
         let sql =

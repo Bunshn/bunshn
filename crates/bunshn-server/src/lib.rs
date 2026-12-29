@@ -2030,7 +2030,8 @@ impl Core {
                     // Can take minutes in a big project; the answer does not wait for it.
                     std::thread::spawn(move || {
                         for (project, _) in &doomed.checkpoints {
-                            cp.maintain(project);
+                            let busy = lock(&store).works_in(project);
+                            cp.maintain(project, busy);
                         }
                     });
                     forgot

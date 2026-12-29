@@ -10,7 +10,11 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -96,7 +100,7 @@ struct Undoing {
 pub struct Checkpoints {
     root: PathBuf,
     /// One lock per project: the shadow index is shared by all operations on it.
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    locks: Mutex<HashMap<String, Arc<Locks>>>,
 }
 
 pub(crate) struct Output {
@@ -166,7 +170,8 @@ impl Repo {
 
     /// Stage the whole work tree into the private index and write it as a tree.
     fn write_tree(&self) -> Result<String> {
-        self.unlock();
+        // Nobody else uses this index now: this one is of a git that was killed.
+        let _ = std::fs::remove_file(self.index.with_extension("lock"));
         self.stage().or_else(|e| {
             // An index can be broken, or name files that `maintain` dropped: start a new one.
             eprintln!("checkpoint: {e:#}");
@@ -234,15 +239,10 @@ impl Repo {
             .collect())
     }
 
-    /// Remove the locks of a git that was killed, or lost its power: they would stop every later
-    /// one. Call with the project's lock held, so no git is at work here.
+    /// Remove the lock of a git that was killed, or lost its power: it would stop every later one.
+    /// Call alone in the project, so no git is at work here.
     fn unlock(&self) {
-        for lock in [
-            self.index.with_extension("lock"),
-            self.git_dir.join("packed-refs.lock"),
-        ] {
-            let _ = std::fs::remove_file(lock);
-        }
+        let _ = std::fs::remove_file(self.git_dir.join("packed-refs.lock"));
     }
 
     /// Without a parent: a snapshot that led to another thread's would keep that thread's files
@@ -320,6 +320,11 @@ pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) ->
     spawn_collect(cmd, stdin, timeout, true, drain)
 }
 
+/// [`run_with`] that also ends the command when `stop` says so.
+fn run_unless(cmd: Command, timeout: Duration, stop: &dyn Fn() -> bool) -> Result<Output> {
+    collect(cmd, None, timeout, true, drain, stop)
+}
+
 /// [`run_with`] for a command that can print more than is wanted: only the last `max` bytes.
 pub(crate) fn run_tail(
     cmd: Command,
@@ -371,11 +376,22 @@ fn drain(mut pipe: impl Read + Send + 'static, max: usize) -> mpsc::Receiver<Vec
 }
 
 fn spawn_collect(
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    keep: bool,
+    read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
+) -> Result<Output> {
+    collect(cmd, stdin, timeout, keep, read_out, &|| false)
+}
+
+fn collect(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     keep: bool,
     read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Output> {
     // On a busy computer it could be done before it is killed.
     if timeout.is_zero() {
@@ -414,7 +430,7 @@ fn spawn_collect(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if left().is_zero() {
+        if left().is_zero() || stop() {
             break None;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -454,6 +470,38 @@ pub(crate) fn clean_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Snapshots of a project go on side by side: git takes new objects and refs from several at once.
+/// What takes some away, or changes a work tree, is alone.
+#[derive(Default)]
+struct Locks {
+    project: RwLock<()>,
+    /// One for the private indexes of each thread.
+    indexes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// How many wait for `project`: [`Checkpoints::maintain`] makes way for them.
+    waiting: AtomicUsize,
+}
+
+impl Locks {
+    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = self.project.read().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    fn alone(&self) -> RwLockWriteGuard<'_, ()> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = self.project.write().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    fn index(&self, thread_id: &str) -> Arc<Mutex<()>> {
+        let mut all = self.indexes.lock().unwrap_or_else(|p| p.into_inner());
+        all.entry(thread_id.to_owned()).or_default().clone()
+    }
+}
+
 impl Checkpoints {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -462,9 +510,19 @@ impl Checkpoints {
         }
     }
 
-    fn lock_for(&self, project_id: &str) -> Arc<Mutex<()>> {
+    fn locks_of(&self, project_id: &str) -> Arc<Locks> {
         let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.entry(project_id.to_owned()).or_default().clone()
+    }
+
+    /// Whether [`Self::repo`] has nothing to write.
+    fn is_ready(&self, target: &Target) -> bool {
+        let git_dir = self.root.join(format!("{}.git", target.project_id));
+        let read = |file: &str| std::fs::read_to_string(git_dir.join(file)).unwrap_or_default();
+        let known = read("objects/info/alternates");
+        git_dir.join("HEAD").exists()
+            && read("info/exclude") == EXCLUDE
+            && stores(target, &known) == known
     }
 
     /// The project's shadow repository, created on first use.
@@ -533,8 +591,8 @@ impl Checkpoints {
     /// Drop a deleted thread's checkpoint refs and private indexes. Its files go with the next
     /// [`Self::maintain`], which is due from now on.
     pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         let Some(repo) = self.existing(project_id, thread_id) else {
             return Ok(());
         };
@@ -565,8 +623,8 @@ impl Checkpoints {
 
     /// Delete a removed project's shadow repository.
     pub fn forget_project(&self, project_id: &str) -> Result<()> {
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         let git_dir = self.root.join(format!("{project_id}.git"));
         match std::fs::remove_dir_all(git_dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -574,23 +632,32 @@ impl Checkpoints {
         }
     }
 
-    /// At most once a day per project, and after a thread's deletion: copy the objects borrowed
+    /// At most once a day per project, and after a thread's deletion, while no turn runs in it
+    /// (`busy`): copy the objects borrowed
     /// from the user's repository into the shadow one (after a rebase and the user's own gc, old
     /// checkpoints would lose blobs), pack loose objects and the per-turn refs, and drop what no
-    /// snapshot needs. Slow on a big repository; run after a turn.
-    pub fn maintain(&self, project_id: &str) {
+    /// snapshot needs. Slow on a big repository; run after a turn. It stops when somebody waits for the
+    /// project, and starts anew after a later turn. After a week without, it runs to its end.
+    pub fn maintain(&self, project_id: &str, busy: bool) {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         // The project may have been removed since the turn ended.
         let Some(repo) = self.existing(project_id, "none") else {
             return;
         };
         let mark = repo.git_dir.join(MAINTAINED);
-        let recent = std::fs::metadata(&mark)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DAY));
-        if recent {
+        let last = std::fs::metadata(&mark).and_then(|m| m.modified()).ok();
+        let age = last.map(|t| t.elapsed().unwrap_or_default());
+        let overdue = age.is_some_and(|age| age > 7 * DAY);
+        if age.is_some_and(|age| age < DAY) {
+            return;
+        }
+        if busy && !overdue {
+            if last.is_none() {
+                // The week begins.
+                let _ = std::fs::write(&mark, b"");
+            }
             return;
         }
         // Also if it fails: not again after every turn.
@@ -605,7 +672,19 @@ impl Checkpoints {
             &["prune", "--expire=now"],
             &["pack-refs", "--all"],
         ] {
-            match run_with(repo.cmd(args), None, Duration::from_secs(600)) {
+            let way = || !overdue && locks.waiting.load(Ordering::SeqCst) > 0;
+            match run_unless(repo.cmd(args), Duration::from_secs(600), &way) {
+                Err(_) if way() => {
+                    // Not done, so it stays due.
+                    let _ = match last {
+                        Some(last) => std::fs::File::options()
+                            .write(true)
+                            .open(&mark)
+                            .and_then(|f| f.set_modified(last)),
+                        None => std::fs::remove_file(&mark),
+                    };
+                    return;
+                }
                 Ok(out) if out.ok => {}
                 Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
                 Err(e) => return eprintln!("checkpoint: git {}: {e:#}", args[0]),
@@ -621,8 +700,19 @@ impl Checkpoints {
         turn_id: &TurnId,
         which: &str,
     ) -> Result<String> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let mut shared = locks.shared();
+        if !self.is_ready(target) {
+            drop(shared);
+            let alone = locks.alone();
+            self.repo(target)?;
+            drop(alone);
+            shared = locks.shared();
+        }
+        // The thread's index is one snapshot's at a time.
+        let index = locks.index(&target.thread_id);
+        let _mine = index.lock().unwrap_or_else(|p| p.into_inner());
+        let _shared = shared;
         let repo = self.repo(target)?;
         let mut message = format!("bunshn {} {} {which}", thread_id.0, turn_id.0);
         let folders = (0..target.folders.len())
@@ -681,6 +771,46 @@ impl Checkpoints {
         Ok(files)
     }
 
+    /// How many files, added and removed lines [`Self::diff`] would show, without making it.
+    fn count(&self, target: &Target, from: &str, to: &str) -> Result<(u32, u32, u32)> {
+        let repo = self.repo(target)?;
+        let mut pairs = vec![(from.to_owned(), to.to_owned())];
+        for (folder, to) in repo.folders_of(to)? {
+            pairs.extend(Self::first_with(&repo, &[from.to_owned()], &folder)?.map(|f| (f, to)));
+        }
+        let mut all = (0, 0, 0);
+        for (from, to) in pairs {
+            let args = [
+                "diff",
+                "-M",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+            ];
+            let out = repo.git(&[&args[..], &[&from, &to]].concat(), None)?;
+            if !out.ok {
+                bail!("git diff: {}", out.stderr.trim());
+            }
+            // `added TAB removed TAB path`; of a renamed file the path is empty, and its two names
+            // follow. A binary file has `-` for its numbers.
+            let mut parts = out.stdout.split(|b| *b == 0);
+            while let Some(entry) = parts.next().filter(|e| !e.is_empty()) {
+                let mut fields = entry.splitn(3, |b| *b == b'\t');
+                let mut number = || {
+                    let text = std::str::from_utf8(fields.next().unwrap_or_default());
+                    text.unwrap_or_default().parse().unwrap_or(0)
+                };
+                let (added, removed): (u32, u32) = (number(), number());
+                if fields.next().is_none_or(<[u8]>::is_empty) {
+                    parts.nth(1);
+                }
+                all = (all.0 + 1, all.1 + added, all.2 + removed);
+            }
+        }
+        Ok(all)
+    }
+
     /// The first snapshot of `folder` among those that belong to `commits`.
     fn first_with(repo: &Repo, commits: &[String], folder: &str) -> Result<Option<String>> {
         for c in commits {
@@ -730,8 +860,8 @@ impl Checkpoints {
     ) -> Result<()> {
         let folder = target.folder_of(path);
         let path = clean_path(folder.as_ref().map_or(path, |(_, rel)| rel))?;
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let first = from.first().context("no snapshot")?;
         let (n, repo, commit) = match folder {
             None => (0, self.repo(target)?, first.clone()),
@@ -783,8 +913,8 @@ impl Checkpoints {
             clean_path(of.as_ref().map_or(path, |(_, rel)| rel))
         };
         let (rel, old_rel) = (inside(path)?, inside(old_path)?);
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let first = from.first().context("no snapshot")?;
         let (n, repo, from, to) = match &folder {
             None => (0, self.repo(target)?, first.clone(), to.to_owned()),
@@ -826,8 +956,8 @@ impl Checkpoints {
 
     /// Keep the thread's work tree as it is, about to be changed, see `Repo::keep`.
     pub fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         self.repo(target)?.keep(thread_id, 0).map(drop)
     }
 
@@ -839,8 +969,8 @@ impl Checkpoints {
         thread_id: &ThreadId,
         paths: &[String],
     ) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let repo = self.repo(target)?;
         repo.write_tree()?;
         if !paths.is_empty() {
@@ -909,8 +1039,8 @@ impl Checkpoints {
         turns: &[(String, Option<String>)],
         beside: &[Beside],
     ) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let repo = self.repo(target)?;
         // All are kept before any is changed.
         let mut all = Vec::new();
@@ -1503,12 +1633,8 @@ pub fn recover(store: &Mutex<Store>) {
 
 /// Files changed, lines added and lines removed between two snapshots.
 fn stats(cp: &Checkpoints, target: &Target, before: &str, after: &str) -> (u32, u32, u32) {
-    match cp.diff(target, &[before.to_owned()], after) {
-        Ok(files) => (
-            files.len() as u32,
-            files.iter().map(|f| f.additions).sum(),
-            files.iter().map(|f| f.deletions).sum(),
-        ),
+    match cp.count(target, before, after) {
+        Ok(counted) => counted,
         Err(e) => {
             eprintln!("checkpoint: summarising turn: {e:#}");
             (0, 0, 0)
@@ -1617,7 +1743,8 @@ fn finish_turn(
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {
-        cp.maintain(&target.project_id);
+        let busy = lock(store).works_in(&target.project_id);
+        cp.maintain(&target.project_id, busy);
     }
 }
 
@@ -2081,7 +2208,7 @@ mod tests {
             write(&proj, "kept.txt", "kept text\n");
             write(&proj, ".env", "KEY=first\n");
             let first = snap("gone", "a");
-            cp.maintain("p");
+            cp.maintain("p", false);
             write(&proj, ".env", "KEY=second\n");
             snap("gone", "b");
             std::fs::remove_file(proj.join(".env")).unwrap();
@@ -2096,7 +2223,7 @@ mod tests {
             assert!(all_objects(&data).contains("KEY=first"));
 
             cp.forget_thread("p", "gone").unwrap();
-            cp.maintain("p");
+            cp.maintain("p", false);
             let left = all_objects(&data);
             assert!(!left.contains("KEY="), "chained: {chained}");
             assert!(left.contains("kept text"));
@@ -2131,7 +2258,7 @@ mod tests {
             .open(proj.join("a.txt"));
         file.unwrap().set_modified(hour_ago).unwrap();
         cp.repo(&t).unwrap().ok(&["add", "-A"]).unwrap();
-        cp.maintain("p");
+        cp.maintain("p", false);
         let a = snap(&cp, &t, "a");
         let files = cp.repo(&t).unwrap().ok(&["ls-tree", "--name-only", &a]);
         assert_eq!(files.unwrap(), "a.txt");
@@ -2154,7 +2281,7 @@ mod tests {
         };
         snap(&cp, &t, "a");
         cp.forget_project("p").unwrap();
-        cp.maintain("p");
+        cp.maintain("p", false);
         assert!(!data.join("checkpoints/p.git").exists());
     }
 
@@ -2174,7 +2301,7 @@ mod tests {
             folders: Vec::new(),
         };
         let a = snap(&cp, &t, "a");
-        cp.maintain("p");
+        cp.maintain("p", false);
         assert!(data.join("checkpoints/p.git/bunshn-maintained").exists());
         // The user's objects go (as after a rebase and gc): the checkpoint still reads.
         std::fs::remove_dir_all(proj.join(".git")).unwrap();
@@ -2565,5 +2692,99 @@ mod tests {
             f.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
             MAX_FILE_LINES
         );
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_no_other_threads() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(&proj, "a.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        let t = target(&proj);
+        snap(&cp, &t, "a");
+        let locks = cp.locks_of("p");
+        let _others = locks.shared();
+        let _index = locks.index("other");
+        let _busy = _index.lock().unwrap();
+        snap(&cp, &t, "b");
+    }
+
+    #[test]
+    fn tidying_makes_way() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(&proj, "a.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        snap(&cp, &target(&proj), "a");
+        let git_dir = data.join("checkpoints/p.git");
+        let (mark, packs) = (git_dir.join(MAINTAINED), git_dir.join("objects/pack"));
+        let packed = || std::fs::read_dir(&packs).unwrap().count() > 0;
+        let aged = |days: u64| {
+            let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            let file = std::fs::File::options().write(true).open(&mark).unwrap();
+            file.set_modified(then).unwrap();
+        };
+        // Not while a turn runs.
+        cp.maintain("p", true);
+        aged(2);
+        cp.maintain("p", true);
+        assert!(!packed());
+        // Nor while somebody waits; it stays due.
+        let locks = cp.locks_of("p");
+        locks.waiting.fetch_add(1, Ordering::SeqCst);
+        cp.maintain("p", false);
+        assert!(!packed());
+        locks.waiting.fetch_sub(1, Ordering::SeqCst);
+        cp.maintain("p", false);
+        assert!(packed());
+        // After a week it does it all the same.
+        write(&proj, "a.txt", "two\n");
+        snap(&cp, &target(&proj), "b");
+        let before = std::fs::read_dir(&packs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name());
+        let before: Vec<_> = before.collect();
+        aged(8);
+        locks.waiting.fetch_add(1, Ordering::SeqCst);
+        cp.maintain("p", true);
+        let after = std::fs::read_dir(&packs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name());
+        assert_ne!(before, after.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_turn_counts_what_its_diff_shows() {
+        let (data, proj, more) = (tmp("data"), tmp("proj"), tmp("more"));
+        let text = "a line\n".repeat(20);
+        for (file, text) in [
+            ("old.txt", &*text),
+            ("gone.txt", "x\ny\n"),
+            ("b.bin", "\0a"),
+        ] {
+            write(&proj, file, text);
+        }
+        write(&more, "m.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        let mut t = target(&proj);
+        t.folders = vec![more.to_string_lossy().into_owned()];
+        let a = snap(&cp, &t, "a");
+        std::fs::remove_file(proj.join("old.txt")).unwrap();
+        std::fs::remove_file(proj.join("gone.txt")).unwrap();
+        write(&proj, "new name.txt", &format!("{text}more\n"));
+        write(&proj, "b.bin", "\0b");
+        write(&proj, "\u{e4}.txt", "no end");
+        write(&more, "m.txt", "two\nthree\n");
+        let b = snap(&cp, &t, "b");
+        let files = cp.diff(&t, std::slice::from_ref(&a), &b).unwrap();
+        assert!(files.iter().any(|f| f.old_path.is_some()));
+        let sum = |of: fn(&FileDiff) -> u32| files.iter().map(of).sum::<u32>();
+        let shown = (
+            files.len() as u32,
+            sum(|f| f.additions),
+            sum(|f| f.deletions),
+        );
+        assert_eq!(cp.count(&t, &a, &b).unwrap(), shown);
+        assert_eq!(shown, (5, 4, 3));
     }
 }
