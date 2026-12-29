@@ -608,6 +608,68 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// Codex reads `$` and then these.
+fn codex_part(c: &char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')
+}
+
+/// Whether Codex could find a name of a skill in `text`.
+pub fn dollar(text: &str) -> bool {
+    let mut after = text.split('$').skip(1);
+    after.any(|t| t.chars().next().is_some_and(|c| codex_part(&c)))
+}
+
+/// `text` for Codex, which loads a skill for each `$name` that it finds, wherever it stands: with
+/// a zero-width space after the `$` it finds none. `breaks` says for a name, and whether it counts
+/// in the prompt `asked`, if it gets one. Every other `$` stays as it is: it can be in a script or
+/// a path. `text` ends with `asked`, or begins with it if it is a command.
+pub fn for_codex(text: &str, asked: &str, breaks: impl Fn(&str, bool) -> bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let first = asked.starts_with('/') && text.starts_with(asked);
+    let at = if first { Some(0) } else { text.rfind(asked) };
+    let shift = at.map(|at| text[..at].chars().count());
+    let named = shift.map(|_| mentioned(asked)).unwrap_or_default();
+    let shift = shift.unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        out.push(*c);
+        if *c != '$' {
+            continue;
+        }
+        let rest = &chars[i + 1..];
+        let long = rest.iter().take_while(|c| codex_part(c)).count();
+        let read: String = rest[..long].iter().collect();
+        // A colon can also stand after the name.
+        let names = [
+            read.as_str(),
+            read.trim_end_matches(':'),
+            read.split(':').next().unwrap_or_default(),
+        ];
+        let counts = named
+            .iter()
+            .any(|(start, _, n)| start + shift == i && names.contains(&n.as_str()));
+        let linked = i > 0 && chars[i - 1] == '[' && to_skill(&rest[long..]);
+        if long > 0 && (linked || names.iter().any(|n| breaks(n, counts))) {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
+/// Whether `](…)` leads to a skill: Codex goes by that then, whatever the name.
+fn to_skill(after: &[char]) -> bool {
+    let after: String = after.iter().take(2000).collect();
+    let to = after.strip_prefix(']').map(str::trim_start);
+    let to = to.and_then(|t| t.strip_prefix('('));
+    let to = to.map(|t| t.split(')').next().unwrap_or(t).to_lowercase());
+    to.is_some_and(|t| t.contains("skill.md") || t.contains("skill:"))
+}
+
+/// Text of Codex without what [`for_codex`] put in.
+pub fn from_codex(text: &str) -> String {
+    text.replace("$\u{200b}", "$")
+}
+
 /// Whether `$name` can name `s` in a thread on `provider`. Claude lists its built-in commands as
 /// skills, with nothing to tell them apart, so none of those count.
 pub fn by_dollar(provider: Provider, s: &Skill) -> bool {
@@ -929,6 +991,75 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    /// Codex reads `$` and then letters, digits, `-`, `_` and `:`, wherever they stand.
+    #[test]
+    fn codex_finds_only_the_names_that_count() {
+        let report = bunshn_protocol::ChildReport {
+            title: "Sub",
+            id: "0190a3c2-0000-7000-8000-000000000001",
+            ok: true,
+            reply: Some("run $deploy"),
+            document: None,
+            answers: None,
+        }
+        .to_string();
+        // What stands before the prompt, the prompt, and both for Codex: `^` for what is put in.
+        // `deploy` is a skill, and `theirs` one of a project without trust.
+        let cases: &[(&str, &str, &str)] = &[
+            ("", "run $deploy, then ($deploy): $deploy: x", "="),
+            ("", "run $theirs, `$theirs`", "run $^theirs, `$^theirs`"),
+            ("", r"\$deploy", r"\$^deploy"),
+            (
+                "",
+                "`$deploy` x$deploy $$deploy $deploy/x",
+                "`$^deploy` x$^deploy $$^deploy $^deploy/x",
+            ),
+            // Codex goes by the path, whatever the name.
+            (
+                "",
+                "[$a](/p/SKILL.md) [$b] (skill://x) [$c](/p)",
+                "[$^a](/p/SKILL.md) [$^b] (skill://x) [$c](/p)",
+            ),
+            // Codex ends the name sooner than Bunshn does.
+            (
+                "",
+                "$deploy.now $deploy\u{e9}",
+                "$^deploy.now $^deploy\u{e9}",
+            ),
+            // Notes and what was said before; the same words there do not count.
+            ("Note: $deploy\n\n", "do it", "Note: $^deploy\n\ndo it"),
+            (
+                "$deploy\n\n",
+                "\u{e9} $deploy",
+                "$^deploy\n\n\u{e9} $deploy",
+            ),
+            // Scripts, variables, prices and paths.
+            ("", "echo $HOME $env:Path $new, $5.30 ${x} $(y) $", "="),
+            ("", "src/$id.tsx budget$2026.csv $deployment", "="),
+            (
+                "Report:\n```sh\nfor f in $FILES; do cp \"$f\" $OUT/; done\n```\n",
+                "```php\n$a[$b]($c); $this->x = \"$HOME/bin\";\n```",
+                "=",
+            ),
+        ];
+        let breaks = |n: &str, counts: bool| n == "theirs" || n == "deploy" && !counts;
+        for (before, asked, want) in cases {
+            let full = format!("{before}{asked}");
+            let text = for_codex(&full, asked, breaks);
+            let want = if *want == "=" { &full } else { *want };
+            assert_eq!(text.replace('\u{200b}', "^"), want);
+            assert_eq!(from_codex(&text), full);
+        }
+        let text = for_codex(&report, &report, breaks);
+        assert!(text.contains("run $\u{200b}deploy"), "{text}");
+        // What was said before stands behind a command.
+        let text = for_codex("/x $deploy\n\nUser: /x $deploy", "/x $deploy", breaks);
+        assert_eq!(text, "/x $deploy\n\nUser: /x $\u{200b}deploy");
+        // Text that the prompt is not in.
+        assert_eq!(for_codex("$deploy", "other", breaks), "$\u{200b}deploy");
+        assert!(dollar("a $b") && dollar("$ $_") && !dollar("5$ ${x}"));
     }
 
     #[test]

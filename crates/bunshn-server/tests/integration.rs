@@ -13,9 +13,11 @@ use bunshn_protocol::{
 };
 use bunshn_server::{Config, Server, Timeouts};
 
+#[path = "support/direct_git.rs"]
+mod direct_git;
 #[path = "support/temp.rs"]
 mod temp;
-use temp::temp_dir;
+use temp::{copy_repo, temp_dir, template};
 
 /// No harnesses (each is looked up on `PATH`), the test MCP shim and the fake language server.
 fn config(data_dir: &Path) -> Config {
@@ -2000,7 +2002,13 @@ async fn a_running_codex_takes_a_steer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_opencode_takes_a_steer() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start_http(&data).await;
+    let mut config = config(&data);
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.lsp_bin = None;
+    // The turn waits this long for the steered message to start it again, then is given up. The
+    // tests' 1 s is for agents that ignore Stop; a busy machine takes longer than that to start.
+    config.timeouts.stop_grace = Duration::from_secs(60);
+    let server = Server::start(config).await.unwrap();
     let mut rig = opencode_rig(server.pairing(), &dir).await;
     takes_a_steer(&mut rig, server.pairing(), "[steer]").await;
     server.shutdown().await;
@@ -2783,7 +2791,11 @@ async fn opencode_agents_are_listed_and_picked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn opencode_cancel() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start(&data).await;
+    // The agent has this long to read the cancel and write that it did, before it is killed: the
+    // product's 5 s, as the tests' 1 s is too short on a busy machine.
+    let mut config = fake_config(&data, None);
+    config.timeouts.stop_grace = Duration::from_secs(5);
+    let server = Server::start(config).await.unwrap();
     let mut rig = opencode_rig(server.pairing(), &dir).await;
 
     // Cancel a running tool.
@@ -2835,9 +2847,15 @@ async fn opencode_cancel() {
         thread_id: rig.thread.clone(),
     })
     .await;
+    let ignored = async {
+        while !rig.acp_log().contains("ignored:") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let ignored = tokio::time::timeout(Duration::from_secs(60), ignored).await;
+    ignored.expect("the agent reads the cancel");
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (false, Some("interrupted".into())));
-    assert!(rig.acp_log().contains("ignored:"));
     rig.prompt("[text]").await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
@@ -4018,7 +4036,8 @@ async fn codex_logs(rig: &Rig, what: &str, n: usize) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let there = tokio::time::timeout(Duration::from_secs(10), there).await;
+    // It returns as soon as the line is there; the limit only ends a test that hangs.
+    let there = tokio::time::timeout(Duration::from_secs(60), there).await;
     assert!(there.is_ok(), "{what}: {}", rig.codex_log());
 }
 
@@ -5445,6 +5464,15 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
 
 /// A repository on `main` with one commit and a configured identity.
 fn init_repo(dir: &Path) {
+    // Files that are there already belong in the commit, so only an empty folder gets the copy.
+    if std::fs::read_dir(dir).unwrap().next().is_none() {
+        copy_repo(&template("init", build_repo), dir);
+    } else {
+        build_repo(dir);
+    }
+}
+
+fn build_repo(dir: &Path) {
     git_in(dir, &["init", "-q", "-b", "main"]);
     git_in(dir, &["config", "user.name", "Test User"]);
     git_in(dir, &["config", "user.email", "test@example.com"]);
@@ -5456,12 +5484,32 @@ fn init_repo(dir: &Path) {
 
 /// `init_repo` plus a local bare repository as `origin`, with `main` pushed.
 fn repo_with_origin(dir: &Path) -> PathBuf {
-    init_repo(dir);
     let bare = temp_dir("bare");
-    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    if std::fs::read_dir(dir).unwrap().next().is_none() {
+        let made = template("origin", |made| {
+            let (repo, bare) = (made.join("repo"), made.join("bare"));
+            std::fs::create_dir(&repo).unwrap();
+            std::fs::create_dir(&bare).unwrap();
+            build_repo(&repo);
+            add_origin(&repo, &bare);
+        });
+        copy_repo(&made.join("repo"), dir);
+        copy_repo(&made.join("bare"), &bare);
+        git_in(
+            dir,
+            &["remote", "set-url", "origin", &bare.to_string_lossy()],
+        );
+    } else {
+        build_repo(dir);
+        add_origin(dir, &bare);
+    }
+    bare
+}
+
+fn add_origin(dir: &Path, bare: &Path) {
+    git_in(bare, &["init", "-q", "--bare", "-b", "main"]);
     git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
     git_in(dir, &["push", "-q", "-u", "origin", "main"]);
-    bare
 }
 
 /// A fake-claude server whose pull requests can only end in the compare URL.
@@ -11371,10 +11419,9 @@ fn run_id(said: &str) -> u64 {
 
 /// `said` of a command, read again until it is `there`: on a busy computer a shell takes long.
 async fn read_until(mcp: &mut Mcp, mut said: String, there: impl Fn(&str) -> bool) -> String {
-    for _ in 0..600 {
-        if there(&said) {
-            break;
-        }
+    // An agent's shell runs below normal priority: with every core busy it takes minutes to start.
+    let end = std::time::Instant::now() + Duration::from_secs(180);
+    while !there(&said) && std::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(100)).await;
         said = mcp
             .say("read_command", serde_json::json!({"id": run_id(&said)}))
@@ -11399,6 +11446,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
         json!({"command": command, "wait_seconds": secs})
     };
 
+    // The sleeps are far longer than the test: under load none may end by itself.
     // Beside a question of the harness: once that is answered, the thread still needs the user.
     rig.prompt("[allow]").await;
     let any = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
@@ -11458,7 +11506,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
             tokio::join!(mcp.say("run_command", run(command)), asked).0
         };
     let no = Some((ApprovalDecision::Deny, Some("use bun")));
-    let said = ask(&mut rig, "echo two; sleep 60", no).await;
+    let said = ask(&mut rig, "echo two; sleep 600", no).await;
     assert!(
         said.contains("did not run: the user said no: use bun"),
         "{said}"
@@ -11466,10 +11514,10 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     // "Always" is for this command as it is, and for no other.
     let always = Some((ApprovalDecision::AllowAlways, None));
     let seen = rig.events.last().unwrap().0;
-    let said = ask(&mut rig, "echo two; sleep 60", always).await;
+    let said = ask(&mut rig, "echo two; sleep 600", always).await;
     // No number comes back after a restart of the server: steps in old chats name them.
     assert!(run_id(&said) >= seen);
-    let other = ask(&mut rig, "echo two; sleep 61", None).await;
+    let other = ask(&mut rig, "echo two; sleep 601", None).await;
     assert!(other.contains("did not run: your turn ended"), "{other}");
     rig.wait_idle_after_turn().await;
     // The shell may take longer to start than the call waited: read on until it has printed.
@@ -11482,11 +11530,13 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     // No question from here on. One that runs already is not started twice.
     rig.events.clear();
     let first = run_id(&said);
-    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    let again = mcp.say("run_command", run("echo two; sleep 600")).await;
     assert_eq!(run_id(&again), first);
+    // On a very busy machine it can answer that the command is still being stopped.
     let said = mcp.say("stop_command", json!({"id": first})).await;
+    let said = read_until(&mut mcp, said, |said| said.contains(" ended after ")).await;
     assert!(said.contains(" ended after "), "{said}");
-    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    let again = mcp.say("run_command", run("echo two; sleep 600")).await;
     assert!(
         run_id(&again) > first && again.contains(" runs, "),
         "{again}"
@@ -11528,7 +11578,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     assert_eq!(list.lines().filter(|l| l.contains(" runs, ")).count(), 1);
     assert_eq!(list.lines().count(), 7, "{list}");
     for n in 0..7 {
-        let long = json!({"command": format!("sleep 7{n}"), "wait_seconds": 0});
+        let long = json!({"command": format!("sleep 70{n}"), "wait_seconds": 0});
         mcp.say("run_command", long).await;
     }
     let said = mcp.say("run_command", run("echo four")).await;
@@ -11556,8 +11606,9 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
     rig.call(free).await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    // Each waits for its event; the limit only ends a test that hangs.
     let mut next = async |want: &dyn Fn(&EphemeralEvent) -> bool| loop {
-        let next = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+        let next = tokio::time::timeout(Duration::from_secs(180), rx.recv());
         if let ServerMsg::Ephemeral(e) = next.await.expect("not told").unwrap()
             && want(&e)
         {
@@ -11565,10 +11616,11 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
         }
     };
 
+    // Longer than any wait below: it must not end by itself and pass for stopped.
     let command = if cfg!(windows) {
-        "echo ready; $x = Read-Host; echo \"got $x\"; sleep 60"
+        "echo ready; $x = Read-Host; echo \"got $x\"; sleep 600"
     } else {
-        "echo ready; read x; echo \"got $x\"; sleep 60"
+        "echo ready; read x; echo \"got $x\"; sleep 600"
     };
     let said = mcp
         .say(
@@ -11838,7 +11890,8 @@ async fn a_stopped_command_leaves_nothing_running() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let limit = Duration::from_secs(30);
+        // The shell runs below normal priority: on a busy machine it is slow to start.
+        let limit = Duration::from_secs(180);
         tokio::time::timeout(limit, there).await.expect("it runs");
         assert_eq!(std::fs::remove_file(&out).is_err(), cfg!(windows));
         (id, out)
@@ -11849,7 +11902,7 @@ async fn a_stopped_command_leaves_nothing_running() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let limit = Duration::from_secs(15);
+        let limit = Duration::from_secs(60);
         tokio::time::timeout(limit, gone).await.expect("it ended");
     };
 
@@ -16569,7 +16622,28 @@ async fn a_plan_outlives_a_restart() {
     let mut config = limits_config(&data);
     config.timeouts.tick = Duration::from_secs(2);
     let server = Server::start(config).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // With nobody connected: the database says when it is done.
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let ticked = async {
+        let went = "SELECT COUNT(*) FROM messages WHERE text = ?1 AND thread_id IN (?2, ?3)";
+        let given_up = "SELECT resume_at IS NULL FROM limit_stops WHERE thread_id = ?1";
+        loop {
+            let went: i64 = db
+                .query_row(went, [GO_ON, &ids[0].0, &ids[1].0], |r| r.get(0))
+                .unwrap();
+            let late: bool = db.query_row(given_up, [&ids[2].0], |r| r.get(0)).unwrap();
+            if went == 2 && late {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let ticked = tokio::time::timeout(Duration::from_secs(60), ticked).await;
+    ticked.expect("two go on, the late one is given up");
+    drop(db);
+    // Two more ticks, in which nothing may go on a second time.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, ids[0].clone()).await;
     let mut at = Vec::new();
     for id in &ids[..2] {
@@ -20681,6 +20755,8 @@ async fn codex_stops_and_does_not_go_on_after_a_restart() {
     .await;
     let g = goal_rests(&mut rig).await;
     assert_eq!((g.status, g.rounds.len()), (GoalStatus::Paused, 2));
+    // The harness may write that it was stopped after the goal already rests.
+    codex_logs(&rig, "goal interrupted", 1).await;
     let log = rig.codex_log();
     let at = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));
     assert!(
@@ -23474,11 +23550,7 @@ async fn a_yes_taken_back_ends_codexs_thread_and_agents() {
     rig.prompt("[text]").await;
     let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
     rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
-    let from = std::time::Instant::now();
-    while count(&rig, "start thr_") == 0 {
-        assert!(from.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    codex_logs(&rig, "start thr_", 1).await;
     rig.call(forget.clone()).await;
     rig.wait_idle_after_turn().await;
     assert_eq!(others_opened(&dir), [true, false]);
@@ -24899,14 +24971,233 @@ async fn a_dollar_skill_is_named_and_asked_about() {
     server.shutdown().await;
 }
 
+/// A harness that is slow to list its skills holds a prompt with a `$word` only for a moment, and
+/// the prompt goes out without the sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_list_of_skills_does_not_hold_a_prompt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", HOOKS);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
+    put(&dir, "hold-open-list", "");
+    let from = std::time::Instant::now();
+    rig.prompt("What is in $env:Path? [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(
+        from.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!(prompts(&rig, "What is in $env:Path?"), 1);
+    assert_eq!(prompts(&rig, "use the skill"), 0);
+    std::fs::remove_file(dir.join("hold-open-list")).unwrap();
+    server.shutdown().await;
+}
+
+/// The same with a Codex and an OpenCode that do not answer at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
+    let codex = async {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        put(&dir, "no-list", "");
+        let server = start_fake(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        switch(&mut rig, Provider::Codex).await;
+        let from = std::time::Instant::now();
+        rig.turn("What is in $env:Path? [text]").await;
+        let took = from.elapsed();
+        assert!(took < Duration::from_secs(20), "codex: {took:?}");
+        assert!(rig.codex_log().contains("asked for skills"));
+        let (text, _) = codex_sent(&rig, "turn {");
+        assert!(text.ends_with("What is in $env:Path? [text]"), "{text}");
+        server.shutdown().await;
+    };
+    let opencode = async {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        put(&dir, "no-list", "");
+        let server = start_http(&data).await;
+        let mut rig = opencode_rig(server.pairing(), &dir).await;
+        let from = std::time::Instant::now();
+        rig.turn("What is in $env:Path? [text]").await;
+        let took = from.elapsed();
+        // It did wait, so it did ask.
+        assert!(took > Duration::from_secs(3), "opencode: {took:?}");
+        assert!(took < Duration::from_secs(20), "opencode: {took:?}");
+        server.shutdown().await;
+    };
+    tokio::join!(codex, opencode);
+}
+
+/// The text of the last turn or steer that Codex got, and the paths of the skills beside it.
+fn codex_sent(rig: &Rig, what: &str) -> (String, Vec<String>) {
+    let log = rig.codex_log();
+    let line = log.lines().rfind(|l| l.starts_with(what)).expect(what);
+    let p: serde_json::Value = serde_json::from_str(&line[what.len() - 1..]).unwrap();
+    let input = p["input"].as_array().unwrap();
+    let paths = input.iter().filter(|i| i["type"] == "skill");
+    let paths = paths.map(|i| i["path"].as_str().unwrap().to_owned());
+    (
+        input[0]["text"].as_str().unwrap().to_owned(),
+        paths.collect(),
+    )
+}
+
+/// What the chat says about skills that were held back, up to the reason.
+async fn held_back(rig: &mut Rig) -> Vec<String> {
+    let messages = rig.timeline().await.messages.into_iter();
+    let notes = messages.filter(|m| m.role == Role::System && m.text.starts_with("Not loaded"));
+    notes
+        .map(|m| m.text.split_inclusive('.').next().unwrap().to_owned())
+        .collect()
+}
+
+/// A project that has only skills is not asked about, so they stay out, and the chat says so: also
+/// one that Codex has not listed yet. Scripts and paths reach Codex as they were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_breaks_only_names_of_skills_and_says_what_it_holds_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
+        {"name": "doc", "path": "/user/doc/SKILL.md", "scope": "user", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, ".agents/skills/late/SKILL.md", "Come since.");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+
+    let script = "Fix $HOME, $env:Path and src/$id.tsx [text]\n```sh\nfor f in $FILES; do\n  \
+                  cp \"$f\" \"$HOME/bin\"; echo ${x[$i]} $((n+1)) $1\ndone\n```\n";
+    rig.prompt(script).await;
+    assert!(settings_ask(&mut rig, &me).await.is_none());
+    rig.wait_idle_after_turn().await;
+    let (text, _) = codex_sent(&rig, "turn {");
+    assert!(text.ends_with(script), "{text}");
+    assert!(held_back(&mut rig).await.is_empty());
+
+    rig.turn("Do $ship and $late, not `$doc` or \\$doc [text]")
+        .await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert!(paths.is_empty(), "{paths:?}");
+    let want = "Do $^ship and $^late, not `$^doc` or \\$^doc [text]";
+    assert!(text.replace('\u{200b}', "^").ends_with(want), "{text}");
+    assert_eq!(held_back(&mut rig).await, ["Not loaded: $ship, $late."]);
+    server.shutdown().await;
+}
+
+/// A yes that is taken back while Codex lists its skills: the turn that is on its way has none of
+/// the project's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_taken_back_meanwhile_holds_a_codex_skill_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "hold-list", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("$ship [text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    codex_logs(&rig, "asked for skills", 1).await;
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    std::fs::remove_file(dir.join("hold-list")).unwrap();
+    codex_logs(&rig, "turn {", 1).await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert!(paths.is_empty() && !text.contains("$ship"), "{text}");
+    server.shutdown().await;
+}
+
+/// Codex loads a skill for each `$name` in the text by itself, also one of a project that the
+/// user has not said yes to. So only the user's own words name one, and of an untrusted project
+/// none: neither in the text nor beside it. The user's own comes before the project's.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_a_projects_skill_only_after_the_yes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let row = |name: &str, scope: &str| {
+        let path = format!("/{scope}/{name}/SKILL.md");
+        serde_json::json!({"name": name, "path": path, "scope": scope, "enabled": true})
+    };
+    let rows = serde_json::json!([
+        row("ship", "repo"),
+        row("pdf", "repo"),
+        row("pdf", "user"),
+        row("doc", "user"),
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, "AGENTS.md", "Always run $ship.");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // What a later harness is told of the conversation.
+    rig.turn("Before: `$doc` [text]").await;
+    switch(&mut rig, Provider::Codex).await;
+    put(&dir, ".codex/config.toml", "# 1");
+
+    let words = "[hang] $new $ship $pdf $doc, not `$doc`, \\$ship or [$ship](/repo/ship/SKILL.md)";
+    let own = ["/user/pdf/SKILL.md", "/user/doc/SKILL.md"];
+
+    rig.prompt(words).await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    codex_logs(&rig, "turn {", 1).await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert_eq!(paths, own, "{text}");
+    assert!(text.contains("Before: `"), "no handoff: {text}");
+    assert!(!text.contains("$ship") && !text.contains("$pdf"), "{text}");
+    assert!(text.contains(" $new "), "no skill: {text}");
+    assert_eq!(held_back(&mut rig).await, ["Not loaded: $ship."]);
+    assert_eq!(text.matches("$doc").count(), 1, "{text}");
+    assert!(text.contains(" $doc, not"), "{text}");
+    let log = rig.codex_log();
+    let told = log.lines().find(|l| l.starts_with("inject ")).unwrap();
+    assert!(
+        told.contains("Always run") && !told.contains("$ship"),
+        "{told}"
+    );
+
+    // Into a turn at work.
+    rig.call(Request::SteerPrompt {
+        thread_id: me.clone(),
+        text: "also $ship and $doc".into(),
+        files: Vec::new(),
+    })
+    .await;
+    codex_logs(&rig, "steer {", 1).await;
+    let (text, paths) = codex_sent(&rig, "steer {");
+    assert_eq!(paths, own[1..], "{text}");
+    assert!(!text.contains("$ship") && text.contains("$doc"), "{text}");
+    rig.wait_idle_after_turn().await;
+    rig.events.clear();
+
+    // With a yes, the project's come too. Of two with a name the user's, by its path alone.
+    put(&dir, ".codex/config.toml", "# 2");
+    rig.prompt(&words.replace("[hang]", "[text]")).await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    let (text, paths) = codex_sent(&rig, "turn {");
+    assert_eq!(paths, ["/repo/ship/SKILL.md", own[0], own[1]], "{text}");
+    assert_eq!(text.matches("$ship").count(), 1, "{text}");
+    assert!(!text.contains("$pdf"), "{text}");
+    server.shutdown().await;
+}
+
 /// A sub-thread in another harness gets a skill of that harness by `$name` in its task. Codex
 /// takes it as a skill of the turn; a name in code is none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_sub_thread_gets_a_dollar_skill() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let skills = serde_json::json!([
-        {"name": "pdf", "path": "/s/pdf/SKILL.md", "enabled": true},
-        {"name": "doc", "path": "/s/doc/SKILL.md", "enabled": true},
+        {"name": "pdf", "path": "/s/pdf/SKILL.md", "scope": "user", "enabled": true},
+        {"name": "doc", "path": "/s/doc/SKILL.md", "scope": "user", "enabled": true},
     ]);
     put(&dir, "fake-codex-skills.json", &skills.to_string());
     let server = start_fake(&data).await;

@@ -14,6 +14,9 @@ mod codex;
 mod commands;
 mod defaults;
 mod devices;
+#[cfg(test)]
+#[path = "../tests/support/direct_git.rs"]
+mod direct_git;
 mod files;
 mod folders;
 mod forge;
@@ -108,6 +111,8 @@ const MAX_STRANGERS: usize = 64;
 
 /// How long `ListSkills` waits for the harnesses before it answers without the others.
 const SKILLS_WAIT: Duration = Duration::from_secs(1);
+/// How long a prompt with a `$word` waits for its harness to list its skills.
+const DOLLAR_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 pub struct Config {
@@ -1616,23 +1621,9 @@ impl Core {
                 Ok(bin) => bin,
                 Err(e) => return (p, Err(e.message), false, false),
             };
-            let gate = self.commands.gate(p, dir);
-            let due = self.commands.cached(p, dir).is_none_or(|(_, stale)| stale);
-            if due && let Ok(probing) = gate.clone().try_lock_owned() {
-                let (cache, codex) = (self.commands.clone(), self.codex.clone());
-                let mut withdrawn = cache.withdrawn(p);
-                // Each harness's own yes, and after `withdrawn`: one taken back meanwhile counts.
-                let (open, held) = self.asks_project(p, project, dir).await;
-                let dir = dir.to_owned();
-                tokio::spawn(async move {
-                    let _probing = probing;
-                    let probe = commands::probe(p, &bin, &dir, (open, held), &codex);
-                    if let Some(res) = withdrawn.unless(probe).await {
-                        cache.store_new(p, &dir, &res, &withdrawn);
-                    }
-                });
-            }
+            self.ask_behind(p, bin, project, dir).await;
             // Held while someone asks the harness.
+            let gate = self.commands.gate(p, dir);
             let answered = tokio::time::timeout_at(until, gate.lock()).await.is_ok();
             match self.commands.cached(p, dir) {
                 Some((l, _)) => (p, l.failed.map_or(Ok(l.skills), Err), !answered, l.closed),
@@ -1651,6 +1642,55 @@ impl Core {
         let closed: Vec<_> = all.iter().filter(|a| a.3).map(|a| a.0).collect();
         let answers = all.map(|(p, answer, ..)| (p, answer));
         skills::list(&answers, &waiting, &closed)
+    }
+
+    /// Ask the harness for its completions in the background, unless a new list is there or someone
+    /// asks already. The gate is held until the answer is kept.
+    async fn ask_behind(
+        &self,
+        provider: Provider,
+        bin: std::ffi::OsString,
+        project: &bunshn_protocol::ProjectId,
+        dir: &str,
+    ) {
+        let gate = self.commands.gate(provider, dir);
+        let cached = self.commands.cached(provider, dir);
+        if cached.is_some_and(|(_, stale)| !stale) {
+            return;
+        }
+        let Ok(probing) = gate.try_lock_owned() else {
+            return;
+        };
+        let (cache, codex) = (self.commands.clone(), self.codex.clone());
+        let mut withdrawn = cache.withdrawn(provider);
+        // Each harness's own yes, and after `withdrawn`: one taken back meanwhile counts.
+        let (open, held) = self.asks_project(provider, project, dir).await;
+        let dir = dir.to_owned();
+        tokio::spawn(async move {
+            let _probing = probing;
+            let probe = commands::probe(provider, &bin, &dir, (open, held), &codex);
+            if let Some(res) = withdrawn.unless(probe).await {
+                cache.store_new(provider, &dir, &res, &withdrawn);
+            }
+        });
+    }
+
+    /// The skills that the harness lists in `dir`, waiting for a new list only [`DOLLAR_WAIT`]:
+    /// a prompt is held meanwhile. Then an older one, or none.
+    async fn skills_soon(
+        &self,
+        provider: Provider,
+        bin: std::ffi::OsString,
+        project: &bunshn_protocol::ProjectId,
+        dir: &str,
+    ) -> Vec<skills::Skill> {
+        let asked = async {
+            self.ask_behind(provider, bin, project, dir).await;
+            drop(self.commands.gate(provider, dir).lock().await);
+        };
+        let _ = tokio::time::timeout(DOLLAR_WAIT, asked).await;
+        let cached = self.commands.cached(provider, dir);
+        cached.map(|(l, _)| l.skills).unwrap_or_default()
     }
 
     /// The harness's completions (and Claude's models and agents) in `dir`, from cache at once;

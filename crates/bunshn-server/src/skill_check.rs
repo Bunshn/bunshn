@@ -184,7 +184,11 @@ fn search(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
 pub fn in_project(name: &str, places: &Places) -> bool {
     // A colon would be a drive on Windows.
     let file = |root: PathBuf| root.join(".claude/skills").join(name).join("SKILL.md");
-    !name.contains(':') && roots(name, places).into_iter().any(|r| file(r).is_file())
+    let there = || {
+        let mut roots = roots(name, places).into_iter();
+        roots.any(|r| file(r).is_a_file())
+    };
+    !name.contains(':') && near::opened(places.dirs(), there)
 }
 
 /// The folders whose `.claude` Claude reads, and some more.
@@ -875,6 +879,24 @@ pub(crate) mod tests {
             assert!(!said.contains("os error"), "{at}: {said}");
             assert!(found.iter().all(|f| f.hash.is_none()), "{at}");
         }
+    }
+
+    /// The link leads to a file of this computer, but by the words of a device.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_that_leads_away_is_no_skill_of_the_project() {
+        let dir = temp_dir("skill-away");
+        let real = write(&dir, ".claude/skills/here/SKILL.md", PLAIN);
+        let at = dir.join(".claude/skills/away/SKILL.md");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let to = format!(
+            r"\\?\GLOBALROOT\GLOBAL??\{}",
+            real.display().to_string().replace('/', "\\")
+        );
+        std::os::windows::fs::symlink_file(to, &at).unwrap();
+        assert!(at.is_file(), "the test needs a link that works");
+        assert!(in_project("here", &places(&dir)));
+        assert!(!in_project("away", &places(&dir)));
     }
 
     #[test]

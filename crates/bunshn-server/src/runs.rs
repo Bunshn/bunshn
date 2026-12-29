@@ -36,7 +36,7 @@ use tokio::{
 use crate::{
     acp_adapter::{approval_json, truncate},
     actions,
-    job::{self, Tree},
+    job::{self, Ending, Tree},
     repo_actions,
     store::{Store, ThreadCtx, bad, internal, lock, now_ms},
     terminal::{self, Pty, Scroll},
@@ -51,7 +51,10 @@ const ROWS: u16 = 30;
 /// The lines above the screen that the agent can still read.
 const HISTORY: usize = 1000;
 /// How long a command may take to end after Ctrl+C.
-pub const STOP_GRACE: Duration = Duration::from_secs(3);
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long `stop_command` waits for a command to be gone before it answers that it is still
+/// being stopped.
+const STOP_WAIT: Duration = Duration::from_secs(30);
 /// The shortest time between two tellings of a new last line.
 const TELL_GAP: Duration = Duration::from_secs(1);
 
@@ -122,6 +125,8 @@ struct Live {
     pty: Option<Pty>,
     /// While it runs: afterwards its process number may be another program's.
     tree: Option<Tree>,
+    /// Its processes, taken before they were killed.
+    ending: Vec<Ending>,
     out: Scroll,
     /// Its columns and rows.
     size: (u16, u16),
@@ -148,6 +153,9 @@ pub struct Entry {
     live: Mutex<Live>,
     /// It has written something, or has ended.
     news: Notify,
+    /// Stands in for processes that are slow to exit.
+    #[cfg(test)]
+    exit_delay: Mutex<Duration>,
 }
 
 impl Entry {
@@ -185,6 +193,7 @@ impl Entry {
                 },
                 pty: None,
                 tree: None,
+                ending: Vec::new(),
                 out: Scroll::default(),
                 size: (COLS, ROWS),
                 screen: Screen::Text(String::new()),
@@ -194,6 +203,8 @@ impl Entry {
                 note: None,
             }),
             news: Notify::new(),
+            #[cfg(test)]
+            exit_delay: Mutex::default(),
         })
     }
 
@@ -227,8 +238,11 @@ impl Entry {
 
     fn kill(&self) {
         let mut l = lock(&self.live);
-        l.stopped = true;
+        let l = &mut *l;
+        // Without one it has not started, or is ending already.
         if let Some(tree) = &l.tree {
+            l.stopped = true;
+            l.ending.push(tree.ending());
             tree.kill();
         }
     }
@@ -255,6 +269,7 @@ impl Entry {
         let state = match (self.phase(), l.run.code) {
             (Phase::Asks | Phase::Answered, _) => "waits until the user allows it".to_owned(),
             (Phase::Refused, _) => format!("did not run: {}", note.unwrap_or("the user said no")),
+            (Phase::Runs, _) if l.stopped => format!("is being stopped, after {secs} s"),
             (Phase::Runs, _) => format!("runs, since {secs} s"),
             (Phase::Ended, code) => {
                 let code = code.map(|c| format!(" with exit code {c}"));
@@ -636,8 +651,17 @@ impl Runs {
                 let mut l = lock(&e.live);
                 (l.pty.take(), l.tree.take().filter(|_| l.stopped))
             };
+            let mut ending = std::mem::take(&mut lock(&e.live).ending);
             if let Some(tree) = tree {
+                ending.push(tree.ending());
                 tree.kill();
+            }
+            // It has not ended while one of its processes is still there.
+            while !Ending::wait(&ending) {}
+            #[cfg(test)]
+            {
+                let delay = *lock(&e.exit_delay);
+                std::thread::sleep(delay);
             }
             // Closing it ends the output, once all of it has been read. Something that the
             // command left running may keep it open.
@@ -669,6 +693,18 @@ impl Runs {
             entry.wait(Duration::ZERO, STOP_GRACE).await;
             entry.kill();
         });
+    }
+
+    /// [`Runs::stop`] for the agent, which is told how it is: waits until the command has ended,
+    /// at most [`STOP_WAIT`].
+    pub async fn stop_and_wait(&self, entry: &Arc<Entry>) {
+        self.stop(entry, None);
+        // One that waits for the user is not being stopped.
+        let limit = match entry.phase() {
+            Phase::Runs => STOP_WAIT,
+            _ => 2 * STOP_GRACE,
+        };
+        entry.wait(Duration::ZERO, limit).await;
     }
 
     pub fn find(&self, thread: &ThreadId, id: u64) -> Option<Arc<Entry>> {
@@ -785,6 +821,44 @@ impl Live {
 mod tests {
     use super::*;
     use bunshn_protocol::Request;
+
+    /// A command that ignores Ctrl+C and is slow to exit once killed, as on a loaded machine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_answers_only_what_is_true() {
+        let dir = crate::temp::temp_dir("runs");
+        let mut store = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let store = Arc::new(Mutex::new(store));
+        let runs = Runs::new(store.clone());
+        let command = if cfg!(windows) {
+            "[Console]::TreatControlCAsInput = $true; echo ready; Start-Sleep 600"
+        } else {
+            "trap '' INT; echo ready; sleep 600"
+        };
+        let entry = runs.begin(&p.default_thread_id, command).unwrap();
+        let approval = entry.approval.clone();
+        let allowed = runs.answer(&approval, ApprovalDecision::AllowOnce, None);
+        allowed.unwrap().unwrap();
+        while !entry.tail(5).lines().any(|l| l.trim() == "ready") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        *lock(&entry.exit_delay) = 2 * STOP_GRACE;
+        let stopping = {
+            let (runs, entry) = (runs.clone(), entry.clone());
+            tokio::spawn(async move { runs.stop_and_wait(&entry).await })
+        };
+        while !lock(&entry.live).stopped {
+            tokio::task::yield_now().await;
+        }
+        let said = entry.state();
+        assert!(said.contains(" is being stopped, "), "{said}");
+        stopping.await.unwrap();
+        let said = entry.state();
+        assert!(said.contains(" ended after "), "{said}");
+    }
 
     /// The agent waits with no time for the command itself, and wakes between the user's no and
     /// what follows from it, which the locked store holds up here.

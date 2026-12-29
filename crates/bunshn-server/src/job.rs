@@ -210,7 +210,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
     }
 }
 
-/// How long [`Ending::gone`] waits.
+/// How long [`Ending::wait`] waits.
 #[cfg(windows)]
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -227,20 +227,32 @@ impl Ending {
     pub async fn gone(endings: Vec<Ending>) {
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle as _;
-            use windows_sys::Win32::System::Threading::WaitForSingleObject;
-            let wait = move || {
-                let until = std::time::Instant::now() + EXIT_WAIT;
-                for p in endings.into_iter().flat_map(|e| e.processes) {
-                    let left = until.saturating_duration_since(std::time::Instant::now());
-                    // SAFETY: a process handle we own.
-                    unsafe { WaitForSingleObject(p.as_raw_handle(), left.as_millis() as u32) };
-                }
-            };
-            let _ = tokio::task::spawn_blocking(wait).await;
+            let _ = tokio::task::spawn_blocking(move || Ending::wait(&endings)).await;
         }
         #[cfg(not(windows))]
         drop(endings);
+    }
+
+    /// [`Ending::gone`] for a thread that may block. False if a process still runs at the limit.
+    pub fn wait(endings: &[Ending]) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let until = std::time::Instant::now() + EXIT_WAIT;
+            endings.iter().flat_map(|e| &e.processes).all(|p| {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let left = left.as_millis() as u32;
+                // SAFETY: a process handle we own.
+                unsafe { WaitForSingleObject(p.as_raw_handle(), left) != WAIT_TIMEOUT }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = endings;
+            true
+        }
     }
 }
 

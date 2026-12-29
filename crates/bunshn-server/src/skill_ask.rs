@@ -102,8 +102,7 @@ impl Core {
         let listed = match self.bin(provider) {
             Ok(bin) => {
                 let project = &ctx.thread.project_id;
-                let list = self.fresh_listing(provider, &bin, project, &ctx.cwd);
-                list.await.map(|l| l.skills).unwrap_or_default()
+                self.skills_soon(provider, bin, project, &ctx.cwd).await
             }
             Err(_) => Vec::new(),
         };
