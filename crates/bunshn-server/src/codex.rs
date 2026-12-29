@@ -823,8 +823,10 @@ impl CodexAdapter {
             return;
         }
         if stopped {
-            // The next prompt carries it.
-            lock(&self.0.store).keep_rewind_note(&thread_id, ctx.rewind_note.as_deref());
+            // The next prompt carries it. Without one, a file edited meanwhile may have left its own.
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
             self.finish_turn(&thread_id, Some(&turn_id), "interrupted", None);
             return;
         }

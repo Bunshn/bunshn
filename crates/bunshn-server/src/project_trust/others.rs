@@ -132,7 +132,11 @@ pub fn codex_skills(cwd: Option<&Path>, with_own: bool) -> CodexSkills {
         }
         project.retain(|d| !real_own.contains(&real(d)));
         CodexSkills {
-            own: with_own.then(|| skill_names(own)).unwrap_or_default(),
+            own: if with_own {
+                skill_names(own)
+            } else {
+                Default::default()
+            },
             project: skill_names(project),
         }
     })
@@ -962,7 +966,7 @@ impl Found {
             if others.contains(&Provider::Antigravity) {
                 know += "Of Antigravity, the project's skills and rules are neither shown nor \
                          checked, and you are not asked again if they change. Only the skills in \
-                         .agents/skills of this folder and those above it are.\n";
+                         .agents/skills of this folder and those above it are shown and checked.\n";
             }
             let mut covers = others.clone();
             covers.extend(claude.then_some(Provider::ClaudeCode));

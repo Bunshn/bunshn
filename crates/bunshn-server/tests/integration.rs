@@ -25019,7 +25019,8 @@ async fn a_slow_list_of_skills_does_not_hold_a_prompt() {
     server.shutdown().await;
 }
 
-/// The same with a Codex and an OpenCode that do not answer at all.
+/// The same with a Codex and an OpenCode that do not answer at all. Else the
+/// limit of any request to them, 30 s, would end the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
     let codex = async {
@@ -25028,10 +25029,12 @@ async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
         let server = start_fake(&data).await;
         let mut rig = Rig::new(server.pairing(), &dir).await;
         switch(&mut rig, Provider::Codex).await;
+        // Their start, slow on a busy computer, is not what is timed.
+        rig.turn("[text]").await;
         let from = std::time::Instant::now();
         rig.turn("What is in $env:Path? [text]").await;
         let took = from.elapsed();
-        assert!(took < Duration::from_secs(20), "codex: {took:?}");
+        assert!(took < Duration::from_secs(25), "codex: {took:?}");
         assert!(rig.codex_log().contains("asked for skills"));
         let (text, _) = codex_sent(&rig, "turn {");
         assert!(text.ends_with("What is in $env:Path? [text]"), "{text}");
@@ -25042,12 +25045,13 @@ async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
         put(&dir, "no-list", "");
         let server = start_http(&data).await;
         let mut rig = opencode_rig(server.pairing(), &dir).await;
+        rig.turn("[text]").await;
         let from = std::time::Instant::now();
         rig.turn("What is in $env:Path? [text]").await;
         let took = from.elapsed();
         // It did wait, so it did ask.
         assert!(took > Duration::from_secs(3), "opencode: {took:?}");
-        assert!(took < Duration::from_secs(20), "opencode: {took:?}");
+        assert!(took < Duration::from_secs(25), "opencode: {took:?}");
         server.shutdown().await;
     };
     tokio::join!(codex, opencode);
