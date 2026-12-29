@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::acp_adapter::truncate;
 use crate::attachments;
 use crate::automation::{IdleLimits, MAX_AUTO_TURNS};
-use crate::checkpoint::{Checkpoints, Range, Target};
+use crate::checkpoint::{Beside, Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::{Beyond, ChildSetup, Facts, Limits, Plan, effort_word, own_effort};
 use crate::merge::{Merging, Phase};
@@ -119,6 +119,8 @@ pub struct Store {
     pub(crate) kept_models: crate::models::Kept,
     /// Suggested prompts that came before the end of their turn was recorded.
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
+    /// The turns the last server left open, for `checkpoint::recover`.
+    pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -864,6 +866,7 @@ impl Store {
             limits_read: Vec::new(),
             kept_models: Default::default(),
             suggested_early: Default::default(),
+            cut_off: Vec::new(),
         };
         store.recover()?;
         store.load_models();
@@ -882,6 +885,14 @@ impl Store {
             .db
             .prepare("SELECT id FROM threads WHERE status != 0")?
             .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.cut_off = self
+            .db
+            .prepare(
+                "SELECT thread_id, turn_id FROM turns
+                 WHERE finished_at IS NULL AND before_commit IS NOT NULL ORDER BY rowid",
+            )?
+            .query_map([], |r| Ok((ThreadId(r.get(0)?), TurnId(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             // A turn that was cut off asks nothing.
@@ -3830,12 +3841,87 @@ impl Store {
             .1
             .clone()
             .ok_or_else(|| bad("no checkpoint for this turn"))?;
-        let live = turns[at..]
-            .iter()
-            .filter(|t| !t.3)
-            .filter_map(|t| Some((t.1.clone()?, t.2.clone())))
+        // A turn that was cut off can lack its end. It was over when the next one began: what came
+        // in between is not its work.
+        let next = |n: usize| turns[n + 1..].iter().find_map(|t| t.1.clone());
+        let live = (at..turns.len())
+            .filter(|n| !turns[*n].3)
+            .filter_map(|n| {
+                let (_, before, after, _) = &turns[n];
+                Some((before.clone()?, after.clone().or_else(|| next(n))))
+            })
             .collect();
         Ok((self.target(thread_id)?, commit, live))
+    }
+
+    /// The turns of the project's other threads that were at work since `turn_id` began and may
+    /// have changed files. Oldest first.
+    pub fn worked_beside(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Vec<Beside>, ProtoError> {
+        let found: Vec<(TurnId, Beside)> = self
+            .db
+            .prepare(
+                "SELECT u.turn_id, o.title, u.before_commit,
+                        COALESCE(u.after_commit, (SELECT n.before_commit FROM turns n
+                            WHERE n.thread_id = u.thread_id AND n.rowid > u.rowid
+                            AND n.before_commit IS NOT NULL ORDER BY n.rowid LIMIT 1)),
+                        o.workspace_path IS t.workspace_path
+                 FROM threads t
+                 JOIN threads o ON o.project_id = t.project_id AND o.id <> t.id
+                 JOIN turns u ON u.thread_id = o.id
+                 WHERE t.id = ?1 AND u.reverted = 0 AND u.before_commit IS NOT NULL
+                    AND (u.after_commit IS NULL OR u.files_changed > 0)
+                    AND (u.finished_at IS NULL OR u.finished_at >=
+                        (SELECT started_at FROM turns WHERE turn_id = ?2))
+                 ORDER BY u.rowid",
+            )
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0, &turn_id.0], |r| {
+                    let beside = Beside {
+                        title: r.get(1)?,
+                        before: r.get(2)?,
+                        after: r.get(3)?,
+                        same_tree: r.get(4)?,
+                    };
+                    Ok((TurnId(r.get(0)?), beside))
+                })?
+                .collect()
+            })
+            .map_err(internal)?;
+        let wrote = |(turn, beside)| self.may_have_written(&turn).then_some(beside);
+        Ok(found.into_iter().filter_map(wrote).collect())
+    }
+
+    /// What `checkpoint::recover` found out about a turn that was cut off.
+    pub fn set_turn_after(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        after: &str,
+        (files, adds, dels): (u32, u32, u32),
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE turns SET after_commit = ?2, files_changed = ?3, additions = ?4,
+                                  deletions = ?5 WHERE turn_id = ?1",
+                params![turn_id.0, after, files, adds, dels],
+            )
+            .map_err(internal)?;
+            let turn = tx
+                .query_row(
+                    "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit,
+                            reverted, files_changed, additions, deletions, usage
+                     FROM turns WHERE turn_id = ?1",
+                    [&turn_id.0],
+                    |r| turn_row(r, thread_id.clone()),
+                )
+                .map_err(internal)?;
+            let thread_id = thread_id.clone();
+            record(tx, events, Event::TurnCheckpointed { thread_id, turn })
+        })
     }
 
     /// For a thread that is idle or only waits with questions, has not changed since `before` and whose agent waits for no

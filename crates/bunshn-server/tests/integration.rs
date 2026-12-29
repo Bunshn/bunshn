@@ -5599,6 +5599,39 @@ async fn checkpoints_diff_revert_and_rewind() {
     server.shutdown().await;
 }
 
+/// A rewind does not take back what another thread did to the same file since, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_keeps_the_work_of_another_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mine = rig.thread.clone();
+    let one = rig
+        .turn("[fs write both.txt=mine; write own.txt=mine] [tool]")
+        .await;
+    let two = rig.turn("[fs write late.txt=mine] [tool]").await;
+    rig.thread = rig.new_thread("Beside").await;
+    rig.turn("[fs write both.txt=theirs; write other.txt=theirs] [tool]")
+        .await;
+    rig.thread = mine.clone();
+    let rewind = |turn: &bunshn_protocol::TurnInfo| Request::RewindToTurn {
+        thread_id: mine.clone(),
+        turn_id: turn.turn_id.clone(),
+    };
+    // What only this thread changed can go.
+    rig.call(rewind(&two)).await;
+    assert!(!dir.join("late.txt").exists() && dir.join("other.txt").exists());
+    let refused = rig.try_call(rewind(&one)).await.unwrap_err().message;
+    assert!(
+        refused.contains("Beside") && refused.contains("both.txt"),
+        "{refused}"
+    );
+    assert_eq!(read(&dir, "both.txt").trim(), "theirs");
+    assert_eq!(read(&dir, "own.txt").trim(), "mine");
+    server.shutdown().await;
+}
+
 /// Git snapshots live in the server's data dir; the user's own repository is not touched.
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoints_leave_the_users_repo_alone() {

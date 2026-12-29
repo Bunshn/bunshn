@@ -2272,6 +2272,8 @@ impl Server {
                 moving::recover(&store);
                 branches::recover(&store);
                 rebase::sweep(&store);
+                // A big checkout takes a while; it has its lock before a client can prompt.
+                std::thread::spawn(move || checkpoint::recover(&store));
             })
             .await?;
         }
