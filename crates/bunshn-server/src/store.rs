@@ -5894,8 +5894,9 @@ impl Store {
             warm: number("idle_warm", WARM, default.warm as u32),
             priority: match self.config("agent_priority").as_deref() {
                 Some("normal") => AgentPriority::Normal,
+                Some("below_normal") => AgentPriority::BelowNormal,
                 Some("low") => AgentPriority::Low,
-                _ => AgentPriority::BelowNormal,
+                _ => AgentPriority::Normal,
             },
         }
     }
@@ -7253,7 +7254,7 @@ mod tests {
             sub_thread_minutes: 5,
             other_minutes: 15,
             warm: 4,
-            priority: AgentPriority::BelowNormal,
+            priority: AgentPriority::Normal,
         };
         assert_eq!(s.agent_limits(), defaults);
         let set = |sub_thread_minutes, other_minutes, warm, priority| Request::SetAgentLimits {
@@ -7285,6 +7286,13 @@ mod tests {
         assert_eq!(idle.sub_thread, Duration::from_secs(60));
         assert_eq!(idle.other, Duration::from_secs(15 * 60));
         assert_eq!((idle.warm, idle.settled), (0, Duration::ZERO));
+        // Below normal was the default once: chosen, it is kept.
+        let mut s = s;
+        s.handle(set(None, None, None, Some(AgentPriority::BelowNormal)))
+            .unwrap();
+        drop(s);
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.agent_limits().priority, AgentPriority::BelowNormal);
     }
 
     #[test]
