@@ -25812,12 +25812,15 @@ async fn codex_lists_no_skill_without_the_yes() {
     rig.turn("[text]").await;
     assert_eq!(codex_quiet(&rig), [false], "no skills");
 
+    // Codex reads the switch only as it opens a thread that it does not have.
+    let ended = |rig: &Rig| rig.codex_log().matches("ended thr_").count();
     put(&dir, ".agents/skills/ship/SKILL.md", "MARK-1");
     rig.prompt("Use $doc [text]").await;
     let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
     rig.answer(&id, ApprovalDecision::Deny, None).await;
     rig.wait_idle_after_turn().await;
     assert_eq!(codex_quiet(&rig), [false, true], "a skill came");
+    assert_eq!(ended(&rig), 1, "unloaded first");
     assert_eq!(codex_sent(&rig, "turn {").1, ["/user/doc/SKILL.md"]);
     rig.turn("[text]").await;
     assert_eq!(codex_quiet(&rig).len(), 2, "kept open");
@@ -25852,6 +25855,19 @@ async fn codex_lists_no_skill_without_the_yes() {
     std::fs::remove_dir(dir.join(".agents/skills/ship")).unwrap();
     rig.turn("[text]").await;
     assert_eq!(codex_quiet(&rig).last(), Some(&false), "skills gone");
+    assert_eq!(ended(&rig), 4, "unloaded first, each time");
+
+    // One that comes while Codex starts the thread.
+    let dir = temp_dir("project");
+    put(&dir, "hold-start", "");
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "start thr_", 1).await;
+    put(&dir, ".agents/skills/ship/SKILL.md", "MARK-3");
+    std::fs::remove_file(dir.join("hold-start")).unwrap();
+    rig.wait_idle_after_turn().await;
+    assert_eq!(codex_quiet(&rig), [false, true], "came meanwhile");
     server.shutdown().await;
 }
 
