@@ -2215,7 +2215,7 @@ impl Render for BunshnApp {
         // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
             _ if max => Empty.into_any_element(),
-            _ if in_overview => self.render_overview(cx),
+            _ if in_overview => self.render_overview(window, cx),
             (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
