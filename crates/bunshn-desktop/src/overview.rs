@@ -130,8 +130,9 @@ pub(crate) struct OverviewState {
     pub data: HashMap<crate::env::EnvId, Vec<ThreadActivity>>,
     /// Bumped whenever `data` changes, to rebuild the model.
     pub version: u64,
-    /// A refetch is queued (live events arrive in bursts).
-    pub queued: bool,
+    /// The environments a queued refetch asks (live events arrive in bursts). A timer runs
+    /// while there are any.
+    queued: HashSet<crate::env::EnvId>,
     /// The request on its way to each environment.
     fetching: HashMap<crate::env::EnvId, Fetch>,
     /// Numbers the requests, so that a replaced one's answer is dropped.
@@ -142,9 +143,9 @@ pub(crate) struct OverviewState {
     scroll: ScrollHandle,
     /// The window's height: the lanes show no more.
     tall: f32,
-    /// Name rows built by the last drawing of the Timeline.
+    /// Name rows built by the last drawing of the Timeline, and the height left out above.
     #[cfg(test)]
-    rows_built: Cell<usize>,
+    rows_built: Cell<(usize, f32)>,
     /// The time window zoomed to; `None` fits the whole period.
     window: Option<(i64, i64)>,
     drag: Option<Drag>,
@@ -442,9 +443,14 @@ impl BunshnApp {
     /// Ask every connected environment for its activity over the period, one request at a time
     /// for each.
     pub(crate) fn overview_fetch(&mut self, cx: &mut Context<Self>) {
+        self.overview_send(None, cx);
+    }
+
+    fn overview_send(&mut self, only: Option<&HashSet<crate::env::EnvId>>, cx: &mut Context<Self>) {
         let span = self.overview.span;
         let since = span.since(now_ms());
-        for e in self.envs.iter().filter(|e| e.connected()) {
+        let asked = |e: &&crate::env::Env| only.is_none_or(|o| o.contains(&e.cfg.id));
+        for e in self.envs.iter().filter(|e| e.connected()).filter(asked) {
             let id = e.cfg.id.clone();
             // An answer for another period is of no use: that one does not count.
             if let Some(f) = self.overview.fetching.get_mut(&id)
@@ -471,12 +477,12 @@ impl BunshnApp {
                     }
                     let again = app.overview.fetching.remove(&id).is_some_and(|f| f.again);
                     if let Ok(Ok(Response::Overview(v))) = answer {
-                        app.overview.data.insert(id, v);
+                        app.overview.data.insert(id.clone(), v);
                         app.overview.version += 1;
                         cx.notify();
                     }
                     if again {
-                        app.overview_queue(cx);
+                        app.overview_queue_for([id], cx);
                     }
                 })
                 .ok();
@@ -487,10 +493,23 @@ impl BunshnApp {
 
     /// Refetch shortly, once, after a burst of live events.
     pub(crate) fn overview_queue(&mut self, cx: &mut Context<Self>) {
-        if self.view != crate::View::Overview || self.overview.queued {
+        let all: Vec<_> = self.envs.iter().map(|e| e.cfg.id.clone()).collect();
+        self.overview_queue_for(all, cx);
+    }
+
+    fn overview_queue_for(
+        &mut self,
+        ids: impl IntoIterator<Item = crate::env::EnvId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != crate::View::Overview {
             return;
         }
-        self.overview.queued = true;
+        let waiting = !self.overview.queued.is_empty();
+        self.overview.queued.extend(ids);
+        if waiting || self.overview.queued.is_empty() {
+            return;
+        }
         let now = cx.background_executor().now();
         let wait = self
             .overview
@@ -502,8 +521,8 @@ impl BunshnApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             this.update(cx, |app, cx| {
-                app.overview.queued = false;
-                app.overview_fetch(cx);
+                let ids = std::mem::take(&mut app.overview.queued);
+                app.overview_send(Some(&ids), cx);
             })
             .ok();
         })
@@ -762,6 +781,7 @@ impl BunshnApp {
                     };
                     app.update(cx, |a, cx| {
                         a.overview.lens = l;
+                        a.overview.scroll.set_offset(Point::default());
                         a.limits_look(cx);
                         cx.notify();
                     });
@@ -780,6 +800,7 @@ impl BunshnApp {
                     app.update(cx, |a, cx| {
                         a.overview.span = s;
                         a.overview.window = None;
+                        a.overview.scroll.set_offset(Point::default());
                         a.overview.data.clear();
                         a.overview.version += 1;
                         a.overview_fetch(cx);
@@ -1051,16 +1072,17 @@ impl BunshnApp {
         // Names on the left, only those in view, between spacers; the lane column is painted
         // below.
         let scroll = &self.overview.scroll;
-        // Fewer rows than before may be left than were scrolled past.
-        let end = (model.height - scroll.bounds().size.height.as_f32()).max(0.);
-        let top = (-scroll.offset().y.as_f32()).clamp(0., end);
+        let at = -scroll.offset().y.as_f32();
+        // The lanes pull the offset back when they grow or the rows get fewer, but only after
+        // this: start no lower than the end can be with lanes as high as the window.
+        let top = at.min((model.height - self.overview.tall).max(0.));
         let heights = model.rows.iter().map(|row| match row {
             Row::Band(_) => BAND,
             Row::Lane(i) => model.lanes[*i].h,
         });
-        let (rows, before, after) = visible_rows(heights, top - ROW, top + self.overview.tall);
+        let (rows, before, after) = visible_rows(heights, top - ROW, at + self.overview.tall);
         #[cfg(test)]
-        self.overview.rows_built.set(rows.len());
+        self.overview.rows_built.set((rows.len(), before));
         let labels = model.rows[rows].iter().map(|row| match row {
             Row::Band(name) => div()
                 .flex()
@@ -2596,7 +2618,8 @@ mod tests {
     }
 
     /// The Workload chart holds one band for each of `PROVIDERS` (a fifth harness once crashed
-    /// it). A new harness does not compile here until it has its place there.
+    /// it; the large-week test draws them all). A new harness does not compile here until it
+    /// has its place there.
     #[core::prelude::v1::test]
     fn every_harness_has_its_band() {
         for (i, p) in PROVIDERS.into_iter().enumerate() {
@@ -2753,13 +2776,35 @@ mod drawn_tests {
             });
             cx.run_until_parked();
             let tall = cx.update(|window, _| window.viewport_size().height.as_f32());
-            let built = app.read_with(cx, |app, _| app.overview.rows_built.get());
+            let (built, _) = app.read_with(cx, |app, _| app.overview.rows_built.get());
             assert!(built > 0, "nothing built at {down}");
             assert!(
-                built as f32 <= tall / super::SLIM + 3.,
+                built as f32 <= 2. * tall / super::SLIM + 3.,
                 "{built} rows in {tall}"
             );
         }
+        // Scrolled to the end, a higher window pulls the lanes down: the names follow.
+        for height in [400., 1_200.] {
+            cx.simulate_resize(gpui_kit::size(gpui_kit::px(1_400.), gpui_kit::px(height)));
+            cx.run_until_parked();
+            app.update(cx, |app, cx| {
+                app.overview
+                    .scroll
+                    .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-1_000_000.)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // Drawn again, from where the lanes clamped the offset to.
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1_400.), gpui_kit::px(2_000.)));
+        cx.run_until_parked();
+        let (above, shows) = app.read_with(cx, |app, _| {
+            let o = &app.overview;
+            (o.rows_built.get().1, -o.scroll.offset().y.as_f32())
+        });
+        assert!(above <= shows, "names from {above}, lanes from {shows}");
     }
 
     #[gpui_kit::test]
@@ -2819,6 +2864,50 @@ mod drawn_tests {
             app.overview_fetch(cx);
         });
         assert_eq!(sent().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_slow_environment_is_not_asked_again_for_another(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (here, near) = async_channel::unbounded::<crate::net::Cmd>();
+        let (there, far) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            let cfg = crate::env::EnvConfig {
+                id: "far".into(),
+                ..crate::env::EnvConfig::local()
+            };
+            let env = crate::start_env(cfg, &app.data_dir, &app.net_tx, cx);
+            app.envs.push(env);
+            for (e, cmds) in app.envs.iter_mut().zip([here, there]) {
+                (e.cmds, e.status) = (cmds, crate::net::Status::Connected);
+            }
+            app.view = crate::View::Overview;
+            app.overview_fetch(cx);
+            // Something happens while both are on their way.
+            app.overview_fetch(cx);
+        });
+        let answer = |c: crate::net::Cmd| {
+            c.reply
+                .try_send(Ok(Response::Overview(Vec::new())))
+                .unwrap();
+        };
+        let pass = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(3));
+            cx.run_until_parked();
+        };
+        let (first, slow) = (near.try_recv().unwrap(), far.try_recv().unwrap());
+        answer(first);
+        pass(cx);
+        // Only the one that answered is asked again.
+        answer(near.try_recv().unwrap());
+        assert!(far.try_recv().is_err());
+        answer(slow);
+        pass(cx);
+        answer(far.try_recv().unwrap());
+        pass(cx);
+        assert!(near.try_recv().is_err() && far.try_recv().is_err());
     }
 
     #[gpui_kit::test]
