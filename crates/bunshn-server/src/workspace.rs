@@ -478,7 +478,7 @@ impl Core {
                     self.terminals.close(&thread_id);
                     self.shared.close(&thread_id);
                 }
-                self.send_held_back(&[thread_id]).await;
+                self.send_held_back(&[thread_id]);
                 res
             }
             Request::GenerateCommitMessage { thread_id } => {
@@ -520,7 +520,7 @@ impl Core {
         let (outcome, held) = self
             .blocking_ok(move |store| merge_into_parent(store, &thread_id, caller.as_ref()))
             .await?;
-        self.send_held_back(&held).await;
+        self.send_held_back(&held);
         outcome
     }
 

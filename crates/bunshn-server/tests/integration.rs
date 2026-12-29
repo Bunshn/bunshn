@@ -26810,8 +26810,16 @@ async fn queued_is_sent(rig: &mut Rig, thread: &ThreadId, text: &str) {
     }
 }
 
-/// What was queued while a rewind, a revert or a worktree removal held the checkout goes once
-/// it is released, also in the other threads there.
+/// Poll until no turn runs in `thread`.
+async fn comes_to_rest(rig: &mut Rig, thread: &ThreadId) {
+    while rig.snapshot_thread(thread).await.status != ThreadStatus::Idle {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What was queued while a rewind, a revert, a worktree removal, a deletion, a branch switch or
+/// a move held the checkout goes once it is released, also in the other threads there. What was
+/// queued in an archived thread goes once it is restored.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -26855,6 +26863,58 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     })
     .await;
     queued_is_sent(&mut rig, &tree, "after the removal [text]").await;
+
+    let gone = new_thread(&mut rig, "Gone").await;
+    comes_to_rest(&mut rig, &other).await;
+    put_in_queue(&data, &other, "after the deletion [text]");
+    rig.call(Request::DeleteThread { thread_id: gone }).await;
+    queued_is_sent(&mut rig, &other, "after the deletion [text]").await;
+
+    comes_to_rest(&mut rig, &other).await;
+    let archive = |archived| Request::ArchiveThread {
+        thread_id: other.clone(),
+        archived,
+    };
+    rig.call(archive(true)).await;
+    put_in_queue(&data, &other, "after the restore [text]");
+    rig.call(archive(false)).await;
+    queued_is_sent(&mut rig, &other, "after the restore [text]").await;
+
+    // With extra folders a hold keeps out the project's other worktrees too.
+    let more = temp_dir("more");
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![more.to_string_lossy().into_owned()],
+    })
+    .await;
+    let tree = new_thread(&mut rig, "Away").await;
+    rig.call(Request::CreateWorktree {
+        thread_id: tree.clone(),
+        base: None,
+    })
+    .await;
+    comes_to_rest(&mut rig, &other).await;
+    put_in_queue(&data, &tree, "after the switch [text]");
+    rig.call(Request::SwitchBranch {
+        thread_id: other.clone(),
+        to: SwitchTo::New("aside".into()),
+        stash: false,
+    })
+    .await;
+    queued_is_sent(&mut rig, &tree, "after the switch [text]").await;
+
+    comes_to_rest(&mut rig, &tree).await;
+    put_in_queue(&data, &tree, "after the move [text]");
+    rig.call(Request::MoveThread {
+        thread_id: other,
+        to: MoveTo::Worktree {
+            branch: "bunshn/moved".into(),
+            files: Vec::new(),
+        },
+        stash: false,
+    })
+    .await;
+    queued_is_sent(&mut rig, &tree, "after the move [text]").await;
     server.shutdown().await;
 }
 

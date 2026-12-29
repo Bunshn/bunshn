@@ -5313,6 +5313,18 @@ impl Store {
         Ok(doomed)
     }
 
+    /// The threads of the projects whose threads are doomed, those included.
+    pub fn beside(&self, doomed: &Doomed) -> Vec<ThreadId> {
+        let threads = self.threads().unwrap_or_default();
+        let projects: HashSet<_> = (threads.iter().filter(|t| doomed.ids.contains(&t.id)))
+            .map(|t| &t.project_id)
+            .collect();
+        (threads.iter())
+            .filter(|t| projects.contains(&t.project_id))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     pub fn release_doomed(&mut self, doomed: &Doomed) {
         for id in &doomed.ids {
             self.held.remove(id);

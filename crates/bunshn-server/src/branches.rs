@@ -147,10 +147,8 @@ impl Core {
             Ok((done.map_err(git_err), held))
         });
         let (res, held): (_, Vec<ThreadId>) = done.await?;
-        // What was sent to a thread of this checkout meanwhile is queued: nothing else sends it.
-        for id in held {
-            self.send_queued(&id).await;
-        }
+        // What was sent meanwhile is queued: nothing else sends it.
+        self.send_held_back(&held);
         res
     }
 }

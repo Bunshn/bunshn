@@ -278,7 +278,7 @@ impl Core {
                 .map_err(internal)?;
         }
         // The checkout was held for it (`checkpoint::held`).
-        self.send_held_back(&[id]).await;
+        self.send_held_back(&[id]);
         res
     }
 
@@ -1572,7 +1572,7 @@ impl Core {
                 let res = self
                     .blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
                     .await;
-                self.send_held_back(&[id]).await;
+                self.send_held_back(&[id]);
                 res
             }
             req @ Request::SetAgentLimits { .. } => {
@@ -1659,6 +1659,13 @@ impl Core {
                     _ => None,
                 };
                 let had_tools = allowed.as_ref().and_then(|id| self.has_tools(id));
+                let restored = match &other {
+                    Request::ArchiveThread {
+                        thread_id,
+                        archived: false,
+                    } => Some(thread_id.clone()),
+                    _ => None,
+                };
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
@@ -1679,6 +1686,11 @@ impl Core {
                     if archiving {
                         self.end_archived_sessions().await;
                     }
+                }
+                // What waited in the queue while it was archived goes now.
+                if let Some(id) = restored.filter(|_| res.is_ok()) {
+                    let ids = lock(&self.store).subtree(&id)?;
+                    self.send_held_back(&ids.into_iter().map(ThreadId).collect::<Vec<_>>());
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
                     self.end_session(&id).await;
@@ -1981,17 +1993,33 @@ impl Core {
             tokio::task::spawn_blocking(move || match branches::settle(&store, &doomed, fate) {
                 Ok(()) => Ok(doomed),
                 Err(e) => {
+                    let beside = lock(&store).beside(&doomed);
                     lock(&store).release_doomed(&doomed);
-                    Err(e)
+                    Err((e, beside))
                 }
             });
-        self.delete(settled.await.map_err(internal)??).await
+        match settled.await.map_err(internal)? {
+            Ok(doomed) => self.delete(doomed).await,
+            Err((e, beside)) => {
+                self.send_held_back(&beside);
+                Err(e)
+            }
+        }
     }
 
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
     /// branches) and, with no project, their folder, then their rows and checkpoints. The project
     /// folder itself is never touched.
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
+        // Asked now: deleted threads cannot be looked up afterwards.
+        let beside = lock(&self.store).beside(&doomed);
+        let done = self.delete_doomed(doomed).await;
+        // Their checkouts were held, whether the deletion went through or not.
+        self.send_held_back(&beside);
+        done
+    }
+
+    async fn delete_doomed(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         let mut ending = Vec::new();
         for id in &doomed.ids {
             self.terminals.close(id);

@@ -526,7 +526,8 @@ impl Core {
     /// The checkouts of the threads `held` are free again: send what was queued meanwhile, which
     /// nothing else does. A hold also keeps out whoever shares the project's other folders, so
     /// all threads of their projects are asked.
-    pub(crate) async fn send_held_back(&self, held: &[ThreadId]) {
+    /// Sent in a task of its own: a Stop behind this request must not wait for the snapshots.
+    pub(crate) fn send_held_back(&self, held: &[ThreadId]) {
         let waiting: Vec<ThreadId> = {
             let st = lock(&self.store);
             let threads = st.threads().unwrap_or_default();
