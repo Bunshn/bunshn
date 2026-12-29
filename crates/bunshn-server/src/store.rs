@@ -817,6 +817,7 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
              CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
              CREATE INDEX IF NOT EXISTS tool_calls_page ON tool_calls(thread_id, after_message_id);
+             CREATE INDEX IF NOT EXISTS tool_calls_started ON tool_calls(thread_id, started_at);
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         crate::search::set_up(&db)?;
@@ -7678,6 +7679,17 @@ mod tests {
                 .unwrap();
         // 1 is NORMAL, which is safe from corruption only with WAL.
         assert_eq!((mode.as_str(), sync), ("wal", 1));
+    }
+
+    /// The idle check asks every 20 seconds for each thread whose agent is there.
+    #[test]
+    fn the_first_tool_call_since_a_time_uses_an_index() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let sql = "EXPLAIN QUERY PLAN SELECT MIN(started_at) FROM tool_calls
+                   WHERE thread_id = ?1 AND started_at >= ?2";
+        let plan: String = s.db.query_row(sql, params!["t", 0], |r| r.get(3)).unwrap();
+        assert!(plan.contains("tool_calls_started"), "{plan}");
     }
 
     /// A page of a long thread reads only its own tool calls.
