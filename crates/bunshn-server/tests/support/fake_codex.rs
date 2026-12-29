@@ -9,7 +9,8 @@
 //! `[left_ends]` ends it. `[agent asks]` has an agent below ask for a command and one below that
 //! for a file change, `[agent left]` ends the turn with the agent's request open, `[agent withdraws]` takes the
 //! request back, `[agent hangs]` is `[hang]` with an agent, and `[stranger]` has a thread ask that
-//! nobody named. `[agent done]` has an
+//! nobody named. `[helpers]` has two agents at work, one of which goes on after the turn until there
+//! is a file `go-on`. `[agent done]` has an
 //! agent that stays loaded, `[agent unloads]` one that Codex unloads, `[agent reused]` uses the first
 //! one again, and `[agent late]` starts one once there is a file `go-on`. With a file `keep-agents`
 //! agents cannot be ended. In a transcript, `< ` lines are sent to the client and `> ` lines are
@@ -567,6 +568,18 @@ fn main() {
                     fake.next += 1;
                     let turn = format!("turn_fake{}", fake.next);
                     fake.rounds(&thread, &turn, &cwd, "[hold 1]");
+                    continue;
+                }
+                // Two agents; the second ends once there is a file `go-on`, after the turn.
+                if text.contains("[helpers]") {
+                    fake.play("helpers", &thread, &turn, &cwd);
+                    while !PathBuf::from(&cwd).join("go-on").exists() {
+                        if PathBuf::from(&cwd).join("die").exists() {
+                            std::process::exit(1);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    fake.play("helpers_late", &thread, &turn, &cwd);
                     continue;
                 }
                 if text.contains("[agent ") {

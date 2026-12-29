@@ -285,6 +285,8 @@ const LIVE: i64 = i64::MAX;
 #[derive(Default)]
 pub struct Log {
     pub rows: Vec<Row>,
+    /// A helper's ([`Log::helper`]): its words name no files.
+    pub of_helper: bool,
     /// For each of `rows`, when it was by the server's clock, to put the cards among them; [`LIVE`]
     /// for what was heard here, also for those not yet listed at the end. With the id of the message
     /// it is of, 0 if it is of none or that is not known.
@@ -436,6 +438,17 @@ impl Log {
         };
         log.append(t, i64::MIN, end, at);
         log
+    }
+
+    /// A helper's chat (`helpers`), which has no sub-threads.
+    pub fn helper(t: &Timeline, at: &Place) -> Self {
+        let (times, rows) = rows(t, &[], at).into_iter().unzip();
+        Log {
+            rows,
+            times,
+            of_helper: true,
+            ..Default::default()
+        }
     }
 
     /// The messages behind the last one of a [`Log::part`], whose sub-threads are up to `from`.

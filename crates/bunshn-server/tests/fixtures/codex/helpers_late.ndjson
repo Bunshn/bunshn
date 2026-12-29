@@ -1,0 +1,6 @@
+< {"method":"item/completed","params":{"threadId":"agent-b","turnId":"TURN_FIXTURE","item":{"type":"commandExecution","id":"exec_b","command":"cat b.txt","cwd":"/work","status":"completed","aggregatedOutput":"one\n"}}}
+< {"method":"item/started","params":{"threadId":"agent-b","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_c","kind":"started","agentThreadId":"agent-c","agentPath":"/root/read_b/look-deeper"}}}
+< {"method":"item/completed","params":{"threadId":"agent-b","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_c","kind":"started","agentThreadId":"agent-c","agentPath":"/root/read_b/look-deeper"}}}
+< {"method":"turn/completed","params":{"threadId":"agent-c","turn":{"id":"turn_agent-c","items":[],"status":"interrupted","error":null}}}
+< {"method":"item/completed","params":{"threadId":"agent-b","turnId":"TURN_FIXTURE","item":{"type":"agentMessage","id":"msg_b1","text":"I read b.txt.","phase":"final_answer"}}}
+< {"method":"turn/completed","params":{"threadId":"agent-b","turn":{"id":"turn_agent-b","items":[{"type":"agentMessage","id":"msg_b1","text":"I read b.txt.","phase":"final_answer"}],"status":"completed","error":null}}}

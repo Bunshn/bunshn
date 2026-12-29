@@ -340,6 +340,8 @@ pub struct Chat {
     pub waits: String,
     /// The computer is away, and this phone keeps nothing of the chat.
     pub missing: bool,
+    /// It is a helper's, to read only: its row.
+    pub helper: Option<Worker>,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -399,6 +401,9 @@ fn fold(items: &mut [Shown]) {
 impl Inner {
     /// The open chat, with as much of the agent's work open as `detail` says.
     pub fn chat(&self, detail: Detail) -> Option<Chat> {
+        if self.state.helpers.shown() {
+            return self.helper_chat(detail);
+        }
         let to = self.state.open.as_ref()?;
         let t = self.state.open_thread();
         if t.is_none() && matches!(to, MessageTo::Thread(_)) {
@@ -425,38 +430,10 @@ impl Inner {
             sought: at.row,
             numbers: turns::numbers(log),
             reports: newest(log),
+            folds: self.state.log().map(|log| &log.folds),
+            helper: None,
         };
-        let mut items = Vec::new();
-        let stretches = log.stretches();
-        for (i, turn) in stretches.iter().enumerate() {
-            let first = log.rows.get(turn.rows.start);
-            let at = (turn.rows.start, turn.n);
-            if let Some(Row::User(text)) = first
-                && let Some(report) = ChildReport::parse(text)
-            {
-                let undone = log.turn(turn.n).is_some_and(|t| t.reverted);
-                for its in self.state.report(&report, at, log, &its.reports) {
-                    push(&mut items, Shown { undone, ..its });
-                }
-            } else if let Some(row @ Row::User(_)) = first
-                && let Some(item) = self.state.item(row, log)
-            {
-                let info = log.turn(turn.n);
-                let undone = info.is_some_and(|t| t.reverted);
-                let shown = Shown {
-                    key: its.numbered(its.numbers[turn.rows.start]),
-                    item,
-                    undone,
-                    said: idle.then(|| Said {
-                        nth: turn.n as u32 - 1,
-                        edit: !part && info.is_some_and(|t| t.has_checkpoint && !t.reverted),
-                    }),
-                };
-                push(&mut items, shown);
-            }
-            let rest = self.turn(&its, turn, i + 1 == stretches.len());
-            rest.into_iter().for_each(|next| push(&mut items, next));
-        }
+        let mut items = self.laid_out(&its);
         let mut last = |key, item| items.push(Shown::plain(key, item));
         if let Some(u) = starting.filter(|_| !part) {
             let item = Item::User {
@@ -530,11 +507,51 @@ impl Inner {
             }
             .to_owned(),
             missing: t.is_some_and(|t| !part && self.is_missing(&t.id, log)),
+            helper: None,
             part: at.part,
             newer: at.newer,
             spot: spot.unwrap_or_default(),
             went: self.state.around.went,
         })
+    }
+
+    /// The turns of a chat: the message that began each, and what it shows.
+    pub fn laid_out(&self, its: &turns::Chat) -> Vec<Shown> {
+        let log = its.log;
+        let mut items = Vec::new();
+        let stretches = log.stretches();
+        for (i, turn) in stretches.iter().enumerate() {
+            let first = log.rows.get(turn.rows.start);
+            let at = (turn.rows.start, turn.n);
+            if let Some(Row::User(text)) = first
+                && its.helper.is_none()
+                && let Some(report) = ChildReport::parse(text)
+            {
+                let undone = log.turn(turn.n).is_some_and(|t| t.reverted);
+                for shown in self.state.report(&report, at, log, &its.reports) {
+                    push(&mut items, Shown { undone, ..shown });
+                }
+            } else if let Some(row @ Row::User(_)) = first
+                && let Some(item) = self.state.item(row, log)
+            {
+                let info = log.turn(turn.n);
+                let undone = info.is_some_and(|t| t.reverted);
+                let shown = Shown {
+                    key: its.numbered(its.numbers[turn.rows.start]),
+                    item,
+                    undone,
+                    said: (its.idle && its.helper.is_none()).then(|| Said {
+                        nth: turn.n as u32 - 1,
+                        edit: its.part == 0
+                            && info.is_some_and(|t| t.has_checkpoint && !t.reverted),
+                    }),
+                };
+                push(&mut items, shown);
+            }
+            let rest = self.turn(its, turn, i + 1 == stretches.len());
+            rest.into_iter().for_each(|next| push(&mut items, next));
+        }
+        items
     }
 }
 
@@ -588,7 +605,10 @@ impl State {
     pub fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
             Row::User(text) | Row::Steer(text) => {
-                let (files, text) = attach::sent_files(text);
+                let (files, text) = match log.of_helper {
+                    true => (Vec::new(), text.clone()),
+                    false => attach::sent_files(text),
+                };
                 Item::User { text, files }
             }
             Row::Assistant(text) => match model::html(text) {

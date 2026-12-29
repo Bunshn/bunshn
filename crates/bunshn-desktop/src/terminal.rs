@@ -750,6 +750,8 @@ impl BunshnApp {
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::AgentLimits(_)
             | EphemeralEvent::ListsSkills
+            | EphemeralEvent::ShowsHelpers
+            | EphemeralEvent::HelperChanged { .. }
             | EphemeralEvent::RunDefaults(_) => return,
         }
         cx.notify();

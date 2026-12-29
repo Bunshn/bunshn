@@ -60,6 +60,7 @@ pub struct State {
     pub limits: HashMap<ThreadId, LimitStop>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
+    pub helpers: crate::helpers::Helpers,
     /// Where what is dictated on the home screen goes, while its sheet is up.
     pub quick: Option<Aim>,
     /// The chats that Back returns to, the last one first to come.
@@ -163,12 +164,14 @@ impl State {
             _ => self.close(),
         }
         self.looked_at = None;
+        self.helpers.close();
         self.open = Some(to);
     }
 
     /// To the thread list.
     pub fn close(&mut self) {
         self.open = None;
+        self.helpers.close();
         self.around.close();
         self.reading = None;
         self.trail.clear();
@@ -220,6 +223,8 @@ impl State {
         {
             self.close();
         }
+        let threads = &self.threads;
+        self.helpers.keep(|id| threads.iter().any(|t| t.id == *id));
     }
 
     /// The project of the thread a message box writes to; `None` when that is gone.
@@ -328,6 +333,8 @@ impl State {
                 self.goals.remove(&thread_id);
                 self.limits.remove(&thread_id);
                 self.unasked.remove(&thread_id);
+                self.helpers.known.forget(&thread_id);
+                self.helpers.keep(|id| *id != thread_id);
                 self.forget_pads();
                 self.forget(|to| to.thread() == Some(&thread_id));
             }

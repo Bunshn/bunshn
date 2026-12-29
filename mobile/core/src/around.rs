@@ -138,6 +138,7 @@ impl State {
 
 impl Inner {
     fn go_to(&mut self, goal: Goal) {
+        self.state.helpers.close();
         self.state.around.goal = Some(goal);
         self.state.around.asked = false;
         self.seek();

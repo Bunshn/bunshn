@@ -78,6 +78,8 @@ pub struct Worker {
     pub asking: u32,
     /// It is over, and behind newer ones.
     pub folds: bool,
+    /// A helper with steps to read: `Core::open_helper`. Else `id` is for `Core::step`.
+    pub opens: bool,
 }
 
 /// All that works below the open chat.
@@ -189,32 +191,23 @@ impl From<shared::Worker> for Worker {
             below: String::new(),
             asking: 0,
             folds: false,
+            opens: false,
         }
     }
 }
 
-/// A helper by its call; `open`: the turn it is in still goes on.
-fn helper(under: &ThreadId, s: &Step, open: bool) -> shared::Worker {
-    let call = Call {
-        id: &s.call_id,
-        summary: &s.summary,
-        input_json: &s.input,
-        output: &s.output,
-        ok: s.ok,
-        began: s.started_at,
-        ended: s.finished_at,
-    };
-    shared::helper(under, call, open)
-}
-
 /// The helpers in what is loaded of a chat.
-fn helpers<'a>(t: &'a Thread, log: &'a Log) -> impl Iterator<Item = shared::Worker> + 'a {
+fn helpers<'a>(
+    state: &'a State,
+    t: &'a Thread,
+    log: &'a Log,
+) -> impl Iterator<Item = shared::Worker> + 'a {
     let open = t.status != ThreadStatus::Idle;
     let latest = log.latest();
     let all = log.rows.iter().enumerate();
     all.filter_map(move |(i, row)| match row {
         Row::Step(s) if shared::is_helper(&s.name) && !log.asks_for(s) => {
-            Some(helper(&t.id, s, open && i >= latest))
+            Some(state.helper_worker(&t.id, s, open && i >= latest))
         }
         _ => None,
     })
@@ -237,6 +230,21 @@ fn title(a: &Approval) -> String {
 }
 
 impl State {
+    /// A helper by its call; `open`: the turn it is in still goes on.
+    pub fn helper_worker(&self, under: &ThreadId, s: &Step, open: bool) -> shared::Worker {
+        let call = Call {
+            id: &s.call_id,
+            summary: &s.summary,
+            input_json: &s.input,
+            output: &s.output,
+            ok: s.ok,
+            began: s.started_at,
+            ended: s.finished_at,
+            now: self.helpers.known.now(under, &s.call_id),
+        };
+        shared::helper(under, call, open)
+    }
+
     /// The row of the sub-thread `t` of `up`, below which so many work.
     pub fn sub_thread(&self, t: &Thread, up: &Thread, works: usize) -> shared::Worker {
         let log = self.logs.get(&t.id);
@@ -272,10 +280,15 @@ impl State {
     }
 
     /// With what is known of its thread.
-    fn worker(&self, w: shared::Worker) -> Worker {
+    pub fn worker(&self, w: shared::Worker) -> Worker {
         let its = w.thread().and_then(|id| self.thread(id));
         let unread = its.is_some_and(|t| t.unread_at.is_some());
-        Worker { unread, ..w.into() }
+        let opens = matches!(&w.of, Of::Helper(call) if self.helpers.opens(&w.under, call));
+        Worker {
+            unread,
+            opens,
+            ..w.into()
+        }
     }
 
     /// The row of a command of the open thread, if it is known here. `on`: the computer is there.
@@ -289,12 +302,23 @@ impl State {
         Some(w)
     }
 
-    /// The worker that a step of the open chat began; `open`: its turn goes on.
-    pub fn step_worker(&self, s: &Step, log: &Log, open: bool, on: bool) -> Option<Worker> {
-        let id = &self.open_thread()?.id;
+    /// The worker that a step of the open chat began, or of a helper `under` that thread; `open`:
+    /// its turn goes on.
+    pub fn step_worker(
+        &self,
+        under: Option<&ThreadId>,
+        s: &Step,
+        log: &Log,
+        open: bool,
+        on: bool,
+    ) -> Option<Worker> {
+        let id = match under {
+            Some(id) => id,
+            None => &self.open_thread()?.id,
+        };
         // One that waits for a yes has not begun.
         if shared::is_helper(&s.name) && !log.asks_for(s) {
-            return Some(helper(id, s, open).into());
+            return Some(self.worker(self.helper_worker(id, s, open)));
         }
         let run = s.lead.as_ref()?.started()?;
         Some(self.command(id, run, on)?.into())
@@ -345,9 +369,10 @@ impl State {
         let mut all = Vec::new();
         for (t, up) in shared::under(top, &self.threads) {
             all.push(self.sub_thread(t, up, works.get(&t.id).copied().unwrap_or(0)));
-            all.extend(self.logs.get(&t.id).into_iter().flat_map(|l| helpers(t, l)));
+            let logs = self.logs.get(&t.id).into_iter();
+            all.extend(logs.flat_map(|l| helpers(self, t, l)));
         }
-        all.extend(self.log().into_iter().flat_map(|l| helpers(top, l)));
+        all.extend(self.log().into_iter().flat_map(|l| helpers(self, top, l)));
         let runs = self.commands.of(&top.id).iter();
         all.extend(runs.filter_map(|r| self.command(&top.id, r.id, on)));
         Work::new(&top.id, all)

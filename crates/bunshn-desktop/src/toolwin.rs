@@ -331,7 +331,7 @@ impl BunshnApp {
                 .gap(px(8.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(icon(tab.glyph()).with_size(component::Size::Size(px(glyph::MD))))
-                .child(tab.label())
+                .child(self.tab_label(tab))
                 .when(self.has_dot(tab), |d| {
                     // To what an agent shows there.
                     let go = cx.listener(move |app, _, window, cx| app.pick_tab(tab, window, cx));

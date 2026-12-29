@@ -975,20 +975,21 @@ struct Stalls(HashMap<ThreadId, Live>);
 
 struct Live {
     last: tokio::time::Instant,
-    /// Tool calls and approvals in flight: waiting on those is not a stall.
-    open: usize,
+    /// Tool calls and approvals in flight, by id: waiting on those is not a stall.
+    open: HashSet<String>,
     warned: bool,
 }
 
 impl Stalls {
     fn on_event(&mut self, e: &Event, now: tokio::time::Instant) {
-        let (id, delta): (&ThreadId, isize) = match e {
+        // What came to be in flight (true) or ended.
+        let (id, call): (&ThreadId, Option<(&str, bool)>) = match e {
             Event::TurnStarted { thread_id, .. } => {
                 self.0.insert(
                     thread_id.clone(),
                     Live {
                         last: now,
-                        open: 0,
+                        open: HashSet::new(),
                         warned: false,
                     },
                 );
@@ -998,31 +999,47 @@ impl Stalls {
                 self.0.remove(thread_id);
                 return;
             }
-            Event::ToolCallStarted { thread_id, .. }
-            | Event::ApprovalRequested { thread_id, .. } => (thread_id, 1),
-            Event::ToolCallFinished { thread_id, .. }
-            | Event::ApprovalResolved { thread_id, .. } => (thread_id, -1),
+            Event::ToolCallStarted {
+                thread_id, call_id, ..
+            } => (thread_id, Some((call_id, true))),
+            Event::ToolCallFinished {
+                thread_id, call_id, ..
+            } => (thread_id, Some((call_id, false))),
+            Event::ApprovalRequested {
+                thread_id,
+                approval_id,
+                ..
+            } => (thread_id, Some((&approval_id.0, true))),
+            Event::ApprovalResolved {
+                thread_id,
+                approval_id,
+                ..
+            } => (thread_id, Some((&approval_id.0, false))),
             // Its harness waits for a usage limit to reset, and is quiet until then.
             Event::LimitStopChanged { thread_id, stop } => (
                 thread_id,
-                if stop.as_ref().is_some_and(|s| s.held) {
-                    1
-                } else {
-                    -1
-                },
+                Some(("limit", stop.as_ref().is_some_and(|s| s.held))),
             ),
             Event::MessageAppended { thread_id, .. } | Event::PlanUpdated { thread_id, .. } => {
-                (thread_id, 0)
+                (thread_id, None)
             }
             _ => return,
         };
-        self.touch(id, delta, now);
+        self.touch(id, call, now);
     }
 
-    fn touch(&mut self, id: &ThreadId, delta: isize, now: tokio::time::Instant) {
+    fn touch(&mut self, id: &ThreadId, call: Option<(&str, bool)>, now: tokio::time::Instant) {
         if let Some(l) = self.0.get_mut(id) {
             l.last = now;
-            l.open = l.open.saturating_add_signed(delta);
+            match call {
+                Some((call, true)) => {
+                    l.open.insert(call.to_owned());
+                }
+                Some((call, false)) => {
+                    l.open.remove(call);
+                }
+                None => {}
+            }
         }
     }
 
@@ -1030,7 +1047,7 @@ impl Stalls {
     fn due(&mut self, now: tokio::time::Instant) -> Vec<ThreadId> {
         self.0
             .iter_mut()
-            .filter(|(_, l)| !l.warned && l.open == 0 && now.duration_since(l.last) >= STALL)
+            .filter(|(_, l)| !l.warned && l.open.is_empty() && now.duration_since(l.last) >= STALL)
             .map(|(id, l)| {
                 l.warned = true;
                 id.clone()
@@ -1099,7 +1116,7 @@ pub async fn run(core: Arc<Core>) {
                     EphemeralEvent::TextDelta { thread_id, .. }
                     | EphemeralEvent::ReasoningDelta { thread_id, .. },
                 ) => {
-                    stalls.touch(&thread_id, 0, tokio::time::Instant::now());
+                    stalls.touch(&thread_id, None, tokio::time::Instant::now());
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
@@ -1300,9 +1317,38 @@ mod stall_tests {
             },
             start,
         );
-        s.touch(&t, 1, start);
+        s.touch(&t, Some(("c", true)), start);
         assert!(s.due(start + STALL * 3).is_empty());
-        s.touch(&t, -1, start + STALL * 3);
+        s.touch(&t, Some(("c", false)), start + STALL * 3);
         assert_eq!(s.due(start + STALL * 4), vec![t.clone()]);
+    }
+
+    #[test]
+    fn the_end_of_a_call_of_an_earlier_turn_changes_nothing() {
+        let thread_id = ThreadId("t".into());
+        let start = tokio::time::Instant::now();
+        let mut s = Stalls::default();
+        for e in [
+            Event::TurnStarted {
+                thread_id: thread_id.clone(),
+                turn_id: TurnId("u".into()),
+            },
+            Event::ToolCallStarted {
+                thread_id: thread_id.clone(),
+                call_id: "c".into(),
+                name: "Bash".into(),
+                input_summary: String::new(),
+                input_json: String::new(),
+            },
+            Event::ToolCallFinished {
+                thread_id: thread_id.clone(),
+                call_id: "a helper of before".into(),
+                ok: true,
+                output_excerpt: String::new(),
+            },
+        ] {
+            s.on_event(&e, start);
+        }
+        assert!(s.due(start + STALL * 3).is_empty());
     }
 }

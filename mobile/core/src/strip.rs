@@ -531,7 +531,12 @@ impl Core {
 
     /// How the user hears of what a thread asks while the app is on screen.
     pub fn reach(&self, thread_id: String) -> Reach {
-        lock(&self.inner).state.reach(&ThreadId(thread_id))
+        let me = lock(&self.inner);
+        // The screen of a helper has no card and no strip.
+        match me.state.helpers.shown() {
+            true => Reach::Notify,
+            false => me.state.reach(&ThreadId(thread_id)),
+        }
     }
 
     /// Whether what the threads of a project ask shows in the threads above them.

@@ -405,6 +405,8 @@ impl ClaudeAdapter {
         }
         cmd.arg("--settings").arg(settings.to_string());
         cmd.arg("--allowedTools").arg(allowed.join(","));
+        // Without it a sub-agent's steps come, but not its words.
+        cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
         // Only the user gives a thread a goal.
         cmd.args(["--disallowedTools", "SetGoal"]);
         if let Some(goal) = &ctx.goal {
@@ -670,6 +672,9 @@ impl ClaudeAdapter {
         // Its tools and background agents ended with it.
         let mut open: Vec<String> = st.agent_calls.drain().collect();
         open.extend(st.tool_calls.drain());
+        // Helpers have steps of their own to end, and say that they were stopped.
+        let gone = lock(&self.0.store).helpers_gone(&s.thread_id, |_| false);
+        open.retain(|id| !gone.contains(id));
         let ended = open.into_iter().map(|call_id| Event::ToolCallFinished {
             thread_id: s.thread_id.clone(),
             call_id,
@@ -718,6 +723,9 @@ impl ClaudeAdapter {
             .filter(|_| error.as_deref().is_some_and(|e| e != "interrupted"))
             .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
+        // Its helpers end with the turn; background agents work on.
+        let gone = lock(&self.0.store).helpers_gone(&s.thread_id, |id| st.agent_calls.contains(id));
+        st.tool_calls.retain(|id| !gone.contains(id));
         // A call without a result by now gets none.
         events.extend(
             st.tool_calls
@@ -999,6 +1007,7 @@ impl ClaudeAdapter {
         {
             return;
         }
+        crate::helpers::claude_line(&self.0.store, thread_id, v);
         if v["type"] == "user"
             && let Some((id, last)) = timer(&v["tool_use_result"])
             && let Err(e) = lock(&self.0.store).set_timer(thread_id, id, last)
@@ -2188,7 +2197,7 @@ fn timer(result: &Value) -> Option<(&str, Option<i64>)> {
     Some((result["id"].as_str()?, last))
 }
 
-fn tool_result_text(content: &Value) -> String {
+pub(crate) fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
@@ -2219,7 +2228,7 @@ fn todo_plan(input: &Value) -> Vec<PlanEntry> {
 }
 
 /// One-line description of a tool call for cards and approval prompts. The store cuts it.
-fn summarize(tool: &str, input: &Value) -> String {
+pub(crate) fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input[k].as_str();
     let text = match tool {
         "Bash" => field("command"),

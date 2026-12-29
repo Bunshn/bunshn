@@ -13,7 +13,10 @@ use std::{
 };
 
 use anyhow::Result;
-use bunshn_client::unsent::{both, unattached};
+use bunshn_client::{
+    unsent::{both, unattached},
+    workers::INTERRUPTED,
+};
 use bunshn_protocol::{
     AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
     CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, DiffScope, Effort, EphemeralEvent,
@@ -801,6 +804,7 @@ impl Store {
         db.execute_batch(crate::devices::SCHEMA)?;
         db.execute_batch(crate::notes::SCHEMA)?;
         db.execute_batch(crate::goal::SCHEMA)?;
+        db.execute_batch(crate::helpers::SCHEMA)?;
         db.execute_batch(crate::questions::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
@@ -964,7 +968,16 @@ impl Store {
             }
             crate::goal::recover(tx, events)
         })
-        .map_err(|e| anyhow::anyhow!(e.message))
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+        let helped: Vec<String> = self
+            .db
+            .prepare("SELECT DISTINCT thread_id FROM helpers")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in helped {
+            self.helpers_gone(&ThreadId(id), |_| false);
+        }
+        Ok(())
     }
 
     /// The number of the last event. It only grows, also across restarts.
@@ -1852,6 +1865,12 @@ impl Store {
             Request::SetChildEffort(children) => self.set_child_effort(children),
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
             Request::NotTyped { texts } => self.pasted(&texts),
+            Request::GetHelpers { thread_id } => self.helpers(&thread_id),
+            Request::GetHelper {
+                thread_id,
+                call_id,
+                after,
+            } => self.helper(&thread_id, &call_id, after),
         }
     }
 
@@ -2280,7 +2299,7 @@ impl Store {
         })
     }
 
-    fn thread_exists(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+    pub(crate) fn thread_exists(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
         self.exists("thread", &thread_id.0)
     }
 
@@ -5390,6 +5409,8 @@ impl Store {
                     "stashes",
                     "thread_extra",
                     "judged",
+                    "helpers",
+                    "helper_steps",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -7120,13 +7141,19 @@ pub(crate) fn record(
             ok,
             output_excerpt,
         } => {
-            tx.execute(
-                "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4, finished_at = ?5
-                 WHERE thread_id = ?1 AND call_id = ?2",
-                params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
-            )
-            .map_err(internal)?;
-            crate::resume::progress(tx, thread_id)?;
+            let name: Option<String> = tx
+                .query_row(
+                    "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4, finished_at = ?5
+                     WHERE thread_id = ?1 AND call_id = ?2 RETURNING name",
+                    params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            // The end of a Codex agent, or of a helper that was cut off, is nothing the thread did.
+            if name.as_deref() != Some("subagent") && output_excerpt != INTERRUPTED {
+                crate::resume::progress(tx, thread_id)?;
+            }
         }
         Event::ApprovalRequested {
             thread_id,

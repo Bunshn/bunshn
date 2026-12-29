@@ -11,7 +11,8 @@
 //! (three in a row, each ending with `go-on-N`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
-//! `[below]` (an agent of its own reads a web page first)
+//! `[below]` (an agent of its own reads a web page first), `[helpers]` (two sub-agents at once),
+//! `[nested]` (a sub-agent with one of its own)
 //! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
@@ -592,6 +593,41 @@ impl Fake {
         .unwrap();
     }
 
+    /// Two agents, `toolu_fg` in the turn and `toolu_bg` in the background, each in a step,
+    /// until an interrupt ends the turn.
+    fn held_helpers(&mut self, dies: bool) {
+        let call = |of: Option<&str>, id: &str, name: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": of, "message": {"id": "msg_held",
+                "content": [{"type": "tool_use", "id": id, "name": name,
+                    "input": {"prompt": "go", "file_path": "a.txt"}}]}})
+            .to_string()
+        };
+        let launched = json!({"type": "user", "parent_tool_use_id": null,
+            "tool_use_result": {"status": "async_launched"}, "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_bg", "content": "started"}]}});
+        self.emit(&[
+            fixture("text_turn")[0].clone(),
+            call(None, "toolu_bg", "Agent"),
+            launched.to_string(),
+            call(Some("toolu_bg"), "toolu_bg_read", "Read"),
+            call(None, "toolu_fg", "Agent"),
+            call(Some("toolu_fg"), "toolu_fg_read", "Read"),
+        ]);
+        if dies {
+            std::process::exit(1);
+        }
+        while let Some(req) = self.wait_for("control_request") {
+            if req["request"]["subtype"] == "interrupt" {
+                let done = json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": req["request_id"], "response": {"still_queued": []}}});
+                let over = json!({"type": "result", "subtype": "error_during_execution",
+                    "is_error": true, "session_id": self.session_id});
+                self.emit(&[done.to_string(), over.to_string()]);
+                return;
+            }
+        }
+    }
+
     fn hang(&mut self) {
         let lines = fixture("interrupt");
         let at = lines
@@ -644,6 +680,9 @@ fn apply_fs_ops(text: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
+    if let Ok(on) = std::env::var("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT") {
+        log(&format!("forward_subagent_text={on}"));
+    }
     if let Some(w) = args.windows(2).find(|w| w[0] == "--permission-mode") {
         *MODE.lock().unwrap() = w[1].clone();
     }
@@ -817,6 +856,10 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[held helpers]") => fake.held_helpers(false),
+            t if t.contains("[dying helpers]") => fake.held_helpers(true),
+            t if t.contains("[helpers]") => fake.emit(&fixture("helpers")),
+            t if t.contains("[nested]") => fake.emit(&fixture("helpers_nested")),
             t if t.contains("[long]") => {
                 let long = format!("{}END", "x".repeat(17_000));
                 let lines = fixture("text_turn");

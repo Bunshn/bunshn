@@ -1450,7 +1450,7 @@ pub fn one_line(text: &str) -> String {
     let mut lines = text
         .lines()
         .map(|l| l.trim_start_matches(['#', '>', '-', '*', ' ']).trim())
-        .filter(|l| !l.is_empty() && !l.starts_with(['|', '`']));
+        .filter(|l| !l.is_empty() && !l.starts_with('|') && !l.starts_with("```"));
     let first = lines.next().unwrap_or_default();
     let last = lines.next_back().filter(|l| l.ends_with('?'));
     last.unwrap_or(first).replace("**", "").replace('`', "")

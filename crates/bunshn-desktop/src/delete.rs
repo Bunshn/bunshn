@@ -121,6 +121,7 @@ impl BunshnApp {
             .find(|t| &t.id == id)
             .map(|t| t.project_id.clone());
         self.threads.retain(|t| &t.id != id);
+        self.helpers.forget(id);
         self.forget_gone_threads();
         if self.unsent.to.as_ref().and_then(|to| to.thread()) == Some(id) {
             self.select_fallback(project, window, cx);
@@ -153,6 +154,7 @@ impl BunshnApp {
         let live: HashSet<&ThreadId> = self.threads.iter().map(|t| &t.id).collect();
         let live = |id: &ThreadId| live.contains(id);
         self.terms.retain(|(id, _), _| live(id));
+        self.kids.helper = self.kids.helper.take().filter(|p| live(&p.open.thread));
         self.term_front.retain(|id, _| live(id));
         self.runs.retain(|id, _| live(id));
         self.git.retain(|id, _| live(id));
