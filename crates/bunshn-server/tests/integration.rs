@@ -1738,6 +1738,8 @@ async fn user_queue_is_held_after_a_failed_turn() {
     rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
         .await;
     let done = rig.wait_idle_after_turn().await;
+    // The call it was at is over.
+    assert_eq!(tools_finished(&rig), [false]);
     assert!(!completed(&done).0);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(user_texts(&mut rig).await, ["[crash-after-approval]"]);
@@ -3118,6 +3120,8 @@ async fn opencode_failures_complete_the_turn() {
     let (ok, error) = completed(&done);
     assert!(!ok && error.unwrap().contains("boom"));
     assert_eq!(rig.said(), "so far");
+    // The tool it was at is over.
+    assert_eq!(tools_finished(&rig), [false]);
     rig.prompt("[text]").await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
@@ -10989,6 +10993,7 @@ async fn opencode_http_resume_failure_and_death() {
         "{error:?}"
     );
     assert_eq!(rig.said(), "working");
+    assert_eq!(tools_finished(&rig), [false]);
     // The next turn starts a new server and resumes the same session there.
     rig.prompt("hello").await;
     let done = rig.wait_idle_after_turn().await;

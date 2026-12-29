@@ -88,6 +88,8 @@ struct SessionState {
     background: Vec<String>,
     /// The calls that started such agents. Each stays open until its agent ends.
     agent_calls: HashSet<String>,
+    /// The other calls that have no result yet.
+    tool_calls: HashSet<String>,
     /// Why Claude goes on by itself.
     woke: Option<String>,
     /// The conversation was compacted in this turn, to so many tokens if Claude said.
@@ -665,16 +667,15 @@ impl ClaudeAdapter {
             });
             return;
         }
-        // Its background agents ended with it.
-        let ended = st
-            .agent_calls
-            .drain()
-            .map(|call_id| Event::ToolCallFinished {
-                thread_id: s.thread_id.clone(),
-                call_id,
-                ok: false,
-                output_excerpt: String::new(),
-            });
+        // Its tools and background agents ended with it.
+        let mut open: Vec<String> = st.agent_calls.drain().collect();
+        open.extend(st.tool_calls.drain());
+        let ended = open.into_iter().map(|call_id| Event::ToolCallFinished {
+            thread_id: s.thread_id.clone(),
+            call_id,
+            ok: false,
+            output_excerpt: String::new(),
+        });
         let ended: Vec<_> = ended.collect();
         if !ended.is_empty() {
             self.emit(&s.thread_id, None, ended);
@@ -717,6 +718,17 @@ impl ClaudeAdapter {
             .filter(|_| error.as_deref().is_some_and(|e| e != "interrupted"))
             .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
+        // A call without a result by now gets none.
+        events.extend(
+            st.tool_calls
+                .drain()
+                .map(|call_id| Event::ToolCallFinished {
+                    thread_id: s.thread_id.clone(),
+                    call_id,
+                    ok: false,
+                    output_excerpt: String::new(),
+                }),
+        );
         // The process ended in the middle of a reply: keep what it said so far.
         let text = std::mem::take(&mut st.said);
         if !text.trim().is_empty() {
@@ -1185,6 +1197,8 @@ impl ClaudeAdapter {
                             }
                         }
                         Some("tool_use") => {
+                            let call_id = block["id"].as_str().unwrap_or_default().to_owned();
+                            s.state().tool_calls.insert(call_id);
                             if s.state().goal.is_some() {
                                 lock(&self.0.store).goal_progress(thread_id, 0, true);
                             }
@@ -1222,6 +1236,7 @@ impl ClaudeAdapter {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
                         let call_id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                        s.state().tool_calls.remove(&call_id);
                         if agent {
                             s.state().agent_calls.insert(call_id);
                             continue;

@@ -214,6 +214,7 @@ impl Fake {
             std::process::exit(1);
         }
         if text.contains("[die]") {
+            self.tool(s, "call_die");
             stream("working");
             // Let the event stream send it, so the process dies mid-turn.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

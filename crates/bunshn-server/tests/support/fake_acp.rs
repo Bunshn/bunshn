@@ -321,6 +321,13 @@ fn main() {
                                 "sessionUpdate": "agent_message_chunk",
                                 "content": {"type": "text", "text": "so far"}}}}),
                         );
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": fake.session_id, "update": {
+                                "sessionUpdate": "tool_call", "toolCallId": "call_crash",
+                                "name": "run_command", "status": "in_progress",
+                                "kind": "execute", "title": "sleep 4"}}}),
+                        );
                         eprintln!("boom");
                         std::process::exit(1);
                     }

@@ -1217,24 +1217,19 @@ impl OpenCodeHttp {
             }
         });
         let mut st = s.state();
+        if st.turn.is_some() {
+            let tail = lock(&s.stderr).trim().to_owned();
+            let why = if tail.is_empty() {
+                format!("{NAME} exited")
+            } else {
+                format!("{NAME} exited: {tail}")
+            };
+            // Not what a step failed with before the server ended.
+            st.error = None;
+            return self.finish_locked(s, st, "failed", Some(why), false);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
-        if let Some(turn_id) = st.turn.take() {
-            let tail = lock(&s.stderr).trim().to_owned();
-            events.push(Event::TurnCompleted {
-                thread_id: s.thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(if std::mem::take(&mut st.interrupting) {
-                    "interrupted".to_owned()
-                } else if tail.is_empty() {
-                    format!("{NAME} exited")
-                } else {
-                    format!("{NAME} exited: {tail}")
-                }),
-                usage: None,
-            });
-        }
         drop(st);
         if !events.is_empty() {
             self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
