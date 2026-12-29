@@ -207,6 +207,17 @@ struct ThreadState {
     again: Option<bool>,
     /// Tools the user chose "allow always" for.
     always: HashSet<String>,
+    /// The mode in which they chose so: in another one nothing of it holds.
+    always_in: PermissionMode,
+}
+
+impl ThreadState {
+    /// The thread is in `mode` now.
+    fn in_mode(&mut self, mode: PermissionMode) {
+        if std::mem::replace(&mut self.always_in, mode) != mode {
+            self.always.clear();
+        }
+    }
 }
 
 struct Inner {
@@ -1330,6 +1341,11 @@ impl ClaudeAdapter {
                 card.extend(more);
             }
         }
+        if tool_name != ASK_USER
+            && let (Some(card), Some(covers)) = (card.as_object_mut(), covers(tool_name, input))
+        {
+            card.insert("always_allow".to_owned(), json!(covers));
+        }
         card
     }
 
@@ -1621,6 +1637,9 @@ impl ClaudeAdapter {
     /// new process, which the next turn starts.
     pub fn set_mode(&self, ctx: &ThreadCtx) {
         let mode = ctx.thread.permission_mode;
+        if let Some(t) = lock(&self.0.threads).get_mut(&ctx.thread.id) {
+            t.in_mode(mode);
+        }
         let word = match mode {
             PermissionMode::Default => "default",
             PermissionMode::AcceptEdits => "acceptEdits",
@@ -2034,10 +2053,10 @@ fn read_rule(dir: &str) -> String {
 
 /// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the
 /// whole call, so one approved command does not approve every later one. Another description or
-/// time limit does not make it another command. `None`: a skill is allowed once only, since a yes to
-/// one says nothing about the next.
+/// time limit does not make it another command. `None`: a skill or a plan is allowed once only, since
+/// a yes to one says nothing about the next.
 fn always_key(tool_name: &str, input: &Value) -> Option<String> {
-    if tool_name == "Skill" {
+    if ["Skill", "ExitPlanMode"].contains(&tool_name) {
         return None;
     }
     let mut call = input.clone();
@@ -2046,6 +2065,17 @@ fn always_key(tool_name: &str, input: &Value) -> Option<String> {
     };
     args.retain(|name, _| name != "description" && name != "timeout");
     Some(format!("{tool_name}\0{call}"))
+}
+
+/// What a yes for always covers, for the card.
+fn covers(tool_name: &str, input: &Value) -> Option<String> {
+    let what = match always_key(tool_name, input)?.contains('\0') {
+        true => "Exactly this command".to_owned(),
+        false => format!("Every later {tool_name}, whatever it is for"),
+    };
+    Some(format!(
+        "{what}, in this thread, until its permission mode changes or the server restarts"
+    ))
 }
 
 /// The answer to `mcp_status`: `{mcpServers: [{name, status, error?, tools?: [..]}]}`.
@@ -2261,5 +2291,21 @@ mod tests {
         let edit = always_key("Edit", &json!({"file_path": "a"}));
         assert_eq!(edit.as_deref(), Some("Edit"));
         assert_eq!(always_key("Skill", &json!({"skill": "a"})), None);
+        assert_eq!(always_key("ExitPlanMode", &json!({"plan": "a"})), None);
+        // The card says which it is.
+        let covers = |tool, input| covers(tool, &input).unwrap();
+        assert!(covers("Bash", json!({"command": "ls"})).starts_with("Exactly this command"));
+        assert!(covers("Edit", json!({"file_path": "a"})).starts_with("Every later Edit"));
+    }
+
+    #[test]
+    fn always_allow_ends_with_the_mode() {
+        let mut t = ThreadState::default();
+        t.in_mode(PermissionMode::Default);
+        t.always.insert("Edit".into());
+        t.in_mode(PermissionMode::Default);
+        assert_eq!(t.always.len(), 1);
+        t.in_mode(PermissionMode::Plan);
+        assert!(t.always.is_empty());
     }
 }
