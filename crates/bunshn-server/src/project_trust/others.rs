@@ -1981,7 +1981,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&skills, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&skills, fs::Permissions::from_mode(0o0)).unwrap();
             // Root reads it all the same.
             if fs::read_dir(&skills).is_ok() {
                 return;
