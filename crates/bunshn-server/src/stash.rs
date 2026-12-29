@@ -1221,7 +1221,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::temp::temp_dir;
+    use crate::temp::{copy_repo, temp_dir, template};
 
     struct Rig {
         vault: Vault,
@@ -1272,9 +1272,18 @@ mod tests {
 
     fn rig(autocrlf: &str) -> Rig {
         let repo = temp_dir("stash-repo");
-        let r = Rig {
+        let made = template(&format!("stash-{autocrlf}"), |repo| build(repo, autocrlf));
+        copy_repo(&made, &repo);
+        Rig {
             vault: Vault::new(&temp_dir("stash-data"), "p"),
             repo,
+        }
+    }
+
+    fn build(repo: &Path, autocrlf: &str) {
+        let r = Rig {
+            vault: Vault::new(&temp_dir("stash-data"), "p"),
+            repo: repo.to_path_buf(),
         };
         r.git(&["init", "-q", "-b", "main"]);
         r.git(&["config", "user.name", "T"]);
@@ -1288,7 +1297,6 @@ mod tests {
         r.write("[id].txt", b"x\n");
         r.write(".gitignore", b"*.log\n");
         r.commit();
-        r
     }
 
     /// Changed, deleted, new, renamed, staged, binary; odd names and line endings.
