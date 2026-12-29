@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::near;
 use crate::store::lock;
 use bunshn_protocol::{CodeFile, CodeSymbol};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator as _};
@@ -456,9 +457,14 @@ impl CodeIndex {
             }
         };
         let stamp = |rel: &str| {
-            std::fs::metadata(root.join(rel))
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_SIZE)
+            let path = root.join(rel);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            // A link can lead to another computer.
+            let meta = match meta.is_symlink() {
+                true => near::opened([root.to_path_buf()], || near::metadata(&path)).ok(),
+                false => Some(meta),
+            };
+            meta.filter(|m| m.is_file() && m.len() <= MAX_SIZE)
                 .map(|m| (m.len(), m.modified().ok()))
         };
         let mut todo = Vec::new();

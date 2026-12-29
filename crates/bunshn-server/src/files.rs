@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use bunshn_protocol::{DirEntry, FileText};
 
+use crate::near::{self, Near as _};
+
 /// Largest part of a file sent for viewing.
 pub const READ_MAX: u64 = 1 << 20;
 
@@ -51,7 +53,11 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
         return Ok(root);
     }
     let clean = crate::checkpoint::clean_path(rel)?;
-    let full = dunce_canon(&root.join(clean)).with_context(|| format!("no such path: {rel}"))?;
+    // Not to another computer, unless the workspace itself is there.
+    let full = near::opened([root.clone()], || {
+        root.join(clean).real_path().map(unmarked)
+    })
+    .with_context(|| format!("no such path: {rel}"))?;
     let Ok(inside) = full.strip_prefix(&root) else {
         bail!("path is outside the workspace: {rel}");
     };
@@ -68,17 +74,20 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
 
 /// `canonicalize` without Windows' `\\?\` prefix, so `starts_with` compares like with like.
 fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
-    let c = std::fs::canonicalize(p)?;
+    std::fs::canonicalize(p).map(unmarked)
+}
+
+fn unmarked(c: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = c.to_string_lossy();
         if let Some(rest) = s.strip_prefix(r"\\?\")
             && !rest.starts_with("UNC\\")
         {
-            return Ok(PathBuf::from(rest));
+            return PathBuf::from(rest);
         }
     }
-    Ok(c)
+    c
 }
 
 /// Whether two paths name the same folder. One that is gone is only itself.
@@ -99,8 +108,10 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>> {
         if name.eq_ignore_ascii_case(".git") {
             continue;
         }
-        // Follow links for the kind, but a dangling one is still listed as a file.
-        let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata())?;
+        // Follow links for the kind, but a dangling one, or one to another computer, is still
+        // listed as a file.
+        let meta = near::opened([dir.clone()], || near::metadata(e.path()));
+        let meta = meta.or_else(|_| e.metadata())?;
         out.push(DirEntry {
             name,
             is_dir: meta.is_dir(),
@@ -191,6 +202,8 @@ pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
     }
     // Joining an absolute path replaces `root`.
     let full = root.join(path);
+    let full = near::opened([root.to_path_buf()], || full.real_path());
+    let full = full.with_context(|| format!("reading {path}"))?;
     let meta = std::fs::metadata(&full).with_context(|| format!("reading {path}"))?;
     if !meta.is_file() || meta.len() > IMAGE_MAX {
         bail!("not a file, or over 10 MiB: {path}");
@@ -251,6 +264,30 @@ mod tests {
         std::fs::write(d.join("README.md"), "# hi\n").unwrap();
         std::fs::write(d.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
         d
+    }
+
+    /// Already to look there would sign the user in.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_not_followed() {
+        let d = tmp();
+        let there = r"\\localhost\C$\Windows";
+        std::os::windows::fs::symlink_dir(there, d.join("far")).unwrap();
+        std::os::windows::fs::symlink_file(format!(r"{there}\win.ini"), d.join("far.png")).unwrap();
+        let list = list_dir(&d, "").unwrap();
+        assert!(
+            list.iter()
+                .filter(|e| e.name.starts_with("far"))
+                .all(|e| !e.is_dir && e.size == 0)
+        );
+        let why = |e: anyhow::Error| format!("{e:#}");
+        for e in [
+            list_dir(&d, "far").map(drop).map_err(why),
+            read_file(&d, "far/win.ini").map(drop).map_err(why),
+            read_image(&d, "far.png").map(drop).map_err(why),
+        ] {
+            assert!(e.unwrap_err().contains(near::WHY));
+        }
     }
 
     #[test]
