@@ -954,7 +954,7 @@ mod tests {
     use bunshn_protocol::Request;
 
     use super::*;
-    use crate::temp::temp_dir;
+    use crate::temp::{copy_repo, temp_dir, template};
 
     struct Rig {
         store: Shared,
@@ -966,10 +966,8 @@ mod tests {
         git::ok(dir, args).unwrap()
     }
 
-    /// A project on main with every kind of open change, and `notes.txt`, which nobody ticks.
-    fn rig() -> Rig {
-        let repo = temp_dir("move-repo");
-        let run = |args: &[&str]| git_in(&repo, args);
+    fn build_open_changes(repo: &Path) {
+        let run = |args: &[&str]| git_in(repo, args);
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.name", "T"]);
         run(&["config", "user.email", "t@localhost"]);
@@ -986,6 +984,12 @@ mod tests {
         std::fs::create_dir(repo.join("new")).unwrap();
         std::fs::write(repo.join("new/b.bin"), [0, 1, 13, 10]).unwrap();
         std::fs::write(repo.join("notes.txt"), "of somebody else").unwrap();
+    }
+
+    /// A project on main with every kind of open change, and `notes.txt`, which nobody ticks.
+    fn rig() -> Rig {
+        let repo = temp_dir("move-repo");
+        copy_repo(&template("move", build_open_changes), &repo);
 
         let mut store = Store::open(&temp_dir("move-data").join("t.db")).unwrap();
         let path = repo.to_string_lossy().into_owned();

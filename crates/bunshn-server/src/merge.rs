@@ -1816,7 +1816,7 @@ fn typed(text: &str, crlf: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::temp::temp_dir;
+    use crate::temp::{copy_repo, temp_dir, template};
 
     #[test]
     fn places_are_found_by_their_label_and_half_solved_ones_count() {
@@ -1837,11 +1837,8 @@ mod tests {
         assert_eq!(left("<<<<<<< HEAD\nx\n>>>>>>> abc\n"), 1);
     }
 
-    /// `mine`, checked out, conflicts with `main` in `sub/a.txt`; both have changed `b.txt` in
-    /// other lines; `main` brings `new.txt` and has no `gone.txt`, which `mine` changed.
-    fn conflicting() -> (PathBuf, PathBuf, Shared, ThreadCtx) {
-        let (repo, data) = (temp_dir("merge-repo"), temp_dir("merge-data"));
-        let run = |args: &[&str]| git::ok(&repo, args).unwrap();
+    fn build_conflicting(repo: &Path) {
+        let run = |args: &[&str]| git::ok(repo, args).unwrap();
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.name", "T"]);
         run(&["config", "user.email", "t@localhost"]);
@@ -1872,6 +1869,13 @@ mod tests {
             ("new.txt", "new\n"),
         ]);
         run(&["switch", "-q", "mine"]);
+    }
+
+    /// `mine`, checked out, conflicts with `main` in `sub/a.txt`; both have changed `b.txt` in
+    /// other lines; `main` brings `new.txt` and has no `gone.txt`, which `mine` changed.
+    fn conflicting() -> (PathBuf, PathBuf, Shared, ThreadCtx) {
+        let (repo, data) = (temp_dir("merge-repo"), temp_dir("merge-data"));
+        copy_repo(&template("merge", build_conflicting), &repo);
         let mut store = Store::open(&data.join("t.db")).unwrap();
         // The project is a folder of the repository, and a merge is of all of it.
         let path = repo.join("sub").to_string_lossy().into_owned();

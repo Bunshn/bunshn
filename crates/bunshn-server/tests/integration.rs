@@ -17,7 +17,7 @@ use bunshn_server::{Config, Server, Timeouts};
 mod direct_git;
 #[path = "support/temp.rs"]
 mod temp;
-use temp::temp_dir;
+use temp::{copy_repo, temp_dir, template};
 
 /// No harnesses (each is looked up on `PATH`), the test MCP shim and the fake language server.
 fn config(data_dir: &Path) -> Config {
@@ -5447,6 +5447,15 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
 
 /// A repository on `main` with one commit and a configured identity.
 fn init_repo(dir: &Path) {
+    // Files that are there already belong in the commit, so only an empty folder gets the copy.
+    if std::fs::read_dir(dir).unwrap().next().is_none() {
+        copy_repo(&template("init", build_repo), dir);
+    } else {
+        build_repo(dir);
+    }
+}
+
+fn build_repo(dir: &Path) {
     git_in(dir, &["init", "-q", "-b", "main"]);
     git_in(dir, &["config", "user.name", "Test User"]);
     git_in(dir, &["config", "user.email", "test@example.com"]);
@@ -5458,12 +5467,32 @@ fn init_repo(dir: &Path) {
 
 /// `init_repo` plus a local bare repository as `origin`, with `main` pushed.
 fn repo_with_origin(dir: &Path) -> PathBuf {
-    init_repo(dir);
     let bare = temp_dir("bare");
-    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    if std::fs::read_dir(dir).unwrap().next().is_none() {
+        let made = template("origin", |made| {
+            let (repo, bare) = (made.join("repo"), made.join("bare"));
+            std::fs::create_dir(&repo).unwrap();
+            std::fs::create_dir(&bare).unwrap();
+            build_repo(&repo);
+            add_origin(&repo, &bare);
+        });
+        copy_repo(&made.join("repo"), dir);
+        copy_repo(&made.join("bare"), &bare);
+        git_in(
+            dir,
+            &["remote", "set-url", "origin", &bare.to_string_lossy()],
+        );
+    } else {
+        build_repo(dir);
+        add_origin(dir, &bare);
+    }
+    bare
+}
+
+fn add_origin(dir: &Path, bare: &Path) {
+    git_in(bare, &["init", "-q", "--bare", "-b", "main"]);
     git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
     git_in(dir, &["push", "-q", "-u", "origin", "main"]);
-    bare
 }
 
 /// A fake-claude server whose pull requests can only end in the compare URL.

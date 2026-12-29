@@ -1061,7 +1061,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::temp::temp_dir;
+    use crate::temp::{copy_repo, temp_dir, template};
 
     /// `mine`, checked out, has two commits of which the second conflicts with `main` in `a.txt`.
     struct Rig {
@@ -1072,21 +1072,12 @@ mod tests {
     }
 
     impl Rig {
-        fn new() -> Self {
-            let (repo, data) = (temp_dir("rebase-repo"), temp_dir("rebase-data"));
-            let mut store = Store::open(&data.join("t.db")).unwrap();
-            let run = |args: &[&str]| git::ok(&repo, args).unwrap();
+        fn build(repo: &Path) {
+            let run = |args: &[&str]| git::ok(repo, args).unwrap();
             run(&["init", "-q", "-b", "main"]);
             run(&["config", "user.name", "T"]);
             run(&["config", "user.email", "t@localhost"]);
             run(&["config", "core.autocrlf", "false"]);
-            let path = repo.to_string_lossy().into_owned();
-            let rig = |store, ctx| Rig {
-                repo: repo.clone(),
-                data: data.clone(),
-                store,
-                ctx,
-            };
             let commit = |files: &[(&str, &str)]| {
                 for (name, text) in files {
                     std::fs::write(repo.join(name), text).unwrap();
@@ -1101,6 +1092,19 @@ mod tests {
             run(&["switch", "-q", "main"]);
             commit(&[("a.txt", "main\n"), ("main.txt", "main\n")]);
             run(&["switch", "-q", "mine"]);
+        }
+
+        fn new() -> Self {
+            let (repo, data) = (temp_dir("rebase-repo"), temp_dir("rebase-data"));
+            let mut store = Store::open(&data.join("t.db")).unwrap();
+            copy_repo(&template("rebase", Rig::build), &repo);
+            let path = repo.to_string_lossy().into_owned();
+            let rig = |store, ctx| Rig {
+                repo: repo.clone(),
+                data: data.clone(),
+                store,
+                ctx,
+            };
             let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
                 panic!("project")
             };
