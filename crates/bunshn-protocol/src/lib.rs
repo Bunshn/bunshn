@@ -2638,6 +2638,13 @@ pub enum Request {
         thread_id: ThreadId,
         on: bool,
     },
+    /// Texts that the user did not type, such as what they pasted into the message box: what
+    /// stands in them is not their own words in the messages that follow, whatever the thread.
+    /// At most 64 texts and 1 MiB. Responds `Ok`; send it before the prompt. Send only to a
+    /// server that announced `EphemeralEvent::RunDefaults`.
+    NotTyped {
+        texts: Vec<String>,
+    },
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3241,6 +3248,7 @@ impl Request {
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
+            | Request::NotTyped { .. }
             | Request::PlanLimits { .. }
             | Request::LimitHistory { .. }
             | Request::SetAutoResume { .. }

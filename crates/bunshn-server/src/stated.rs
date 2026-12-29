@@ -7,10 +7,27 @@ use bunshn_protocol::Provider;
 /// One message the user typed, without what a client or the server put beside it.
 #[derive(Debug, Clone, Default)]
 pub struct Said {
+    /// All that was typed: any of it can take a wish back.
     pub text: String,
+    /// The user's own words of it, as [`own`] judged them when it arrived: only they ask.
+    pub own: String,
     /// Cleared or rewound since: it can still take a wish back, but grants none.
     pub gone: bool,
 }
+
+/// A text that somebody else wrote, or that the user did not type: what stands in it is not
+/// their own.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub text: String,
+    /// Pasted into the message box: each piece of it goes, however short.
+    pub pasted: bool,
+}
+
+/// What stands for what is not the user's own, so that nothing is next to what it is not.
+const BLANK: char = '\u{a6}';
+/// A run of so many words is taken from where they also stand.
+const RUN: usize = 5;
 
 /// A model that the server knows, under all its names.
 #[derive(Debug, Clone)]
@@ -59,6 +76,30 @@ const NEGATIONS: [&str; 17] = [
     "dont", "doesnt", "didnt", "wont", "isnt", "shouldnt",
 ];
 
+/// The verbs that ask for the name right after them.
+const DIRECT: [&str; 13] = [
+    "use", "using", "try", "let", "have", "want", "prefer", "pick", "choose", "take", "start",
+    "spawn", "launch",
+];
+/// The verbs that ask for a name that a word of [`BY`] leads to.
+const INDIRECT: [&str; 13] = [
+    "run", "do", "build", "give", "hand", "send", "delegate", "review", "write", "fix", "switch",
+    "start", "spawn",
+];
+const BY: [&str; 7] = ["with", "on", "to", "via", "through", "by", "in"];
+const WORKERS: [&str; 10] = [
+    "subagent",
+    "subagents",
+    "sub-agent",
+    "sub-agents",
+    "sub-thread",
+    "sub-threads",
+    "thread",
+    "threads",
+    "agent",
+    "agents",
+];
+
 /// Its family word and version, if the id is of a family.
 fn family(id: &str) -> Option<(&'static str, Option<Vec<u32>>)> {
     let id = id.rsplit('/').next().unwrap_or(id).to_lowercase();
@@ -102,10 +143,62 @@ fn words(chars: &[char]) -> Vec<String> {
         .collect()
 }
 
-fn negated(words: &[String]) -> bool {
-    let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+/// Where the first word stands that turns the sentence against something.
+fn negated(words: &[String]) -> Option<usize> {
+    let pair = |a: &str, b: &str| words.windows(2).position(|w| w[0] == a && w[1] == b);
     let no = |w: &String| w.ends_with("n't") || NEGATIONS.contains(&w.as_str());
-    words.iter().any(no) || pair("instead", "of") || pair("rather", "than")
+    let at = [
+        words.iter().position(no),
+        pair("instead", "of"),
+        pair("rather", "than"),
+    ];
+    at.into_iter().flatten().min()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word(String),
+    Comma,
+    /// Any other mark: nothing across it is next to the other.
+    Break,
+}
+
+fn tokens(chars: &[char]) -> Vec<Token> {
+    let inside = |c: char| c.is_alphanumeric() || "-_./\\:[]@#'\u{2019}".contains(c);
+    let mut out = Vec::new();
+    let mut chunk = Vec::new();
+    for c in chars.iter().copied().chain([' ']) {
+        if inside(c) {
+            chunk.push(c);
+            continue;
+        }
+        if !chunk.is_empty() {
+            let word = words(&chunk).pop();
+            // A dash or colon by itself, or at the end of a word, parts what is beside it.
+            let breaks = match &word {
+                Some(_) => chunk.ends_with(&[':']),
+                None => chunk.iter().any(|c| matches!(c, ':' | '-' | '/')),
+            };
+            out.extend(word.map(Token::Word));
+            if breaks {
+                out.push(Token::Break);
+            }
+            chunk.clear();
+        }
+        if c == ',' {
+            out.push(Token::Comma);
+        } else if !c.is_whitespace() && !matches!(c, '*' | '_') {
+            out.push(Token::Break);
+        }
+    }
+    out
+}
+
+fn word(token: Option<&Token>) -> Option<&str> {
+    match token {
+        Some(Token::Word(w)) => Some(w),
+        _ => None,
+    }
 }
 
 /// The words of the name that `m` is shown by, unless it is one plain word.
@@ -183,107 +276,258 @@ impl Names {
         after_name || listed || words.iter().any(|w| of_family(w) || like_one(w))
     }
 
-    /// Whether these words, which hold no negation, ask for `wanted`.
-    fn grants(&self, wanted: Wanted<'_>, words: &[String]) -> bool {
-        let harness = wanted.harness;
-        let named: Vec<Provider> = words
-            .iter()
-            .filter_map(|w| HARNESSES.iter().find(|h| h.0 == w).map(|h| h.1))
+    /// The models of `harness` that the server lists, each once with all its names.
+    fn listed(&self, harness: Provider) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for m in self.models.iter().filter(|m| m.harness == harness) {
+            let Some(id) = m.ids.first() else { continue };
+            let mut ids = self.group(harness, id);
+            ids.sort();
+            if !out.contains(&ids) {
+                out.push(ids);
+            }
+        }
+        out
+    }
+
+    /// Whether `family`, with the `version` if one is said, means the model with `ids` and no
+    /// other: without a version what the alias resolves to, else the newest of the family.
+    fn only(
+        &self,
+        harness: Provider,
+        family: &str,
+        version: Option<&[u32]>,
+        ids: &[String],
+    ) -> bool {
+        let of: Vec<_> = self
+            .listed(harness)
+            .into_iter()
+            .filter_map(|g| {
+                let f = self.family_of(&g).filter(|f| f.0 == family)?;
+                Some((g, f.1))
+            })
             .collect();
-        let Some(model) = wanted.model else {
-            return named.contains(&harness) && !self.names_model(harness, words);
-        };
+        let newest = of.iter().filter_map(|m| m.1.as_deref()).max();
+        let alias = of.iter().any(|m| m.0.iter().any(|i| i == family));
+        let fits: Vec<_> = of
+            .iter()
+            .filter(|(g, v)| match version {
+                Some(said) => v.as_deref() == Some(said),
+                None if alias => g.iter().any(|i| i == family),
+                None => v.as_deref() == newest,
+            })
+            .collect();
+        matches!(fits.as_slice(), [one] if one.0.iter().any(|i| ids.contains(i)))
+    }
+
+    /// Where the words name the model `model` of `harness`, as ranges of `tokens`.
+    fn mentions(&self, harness: Provider, model: &str, tokens: &[Token]) -> Vec<(usize, usize)> {
         let ids = self.group(harness, model);
         let of = self.family_of(&ids);
-        // "Opus on OpenCode" is not Claude's Opus.
-        let elsewhere = |at: usize| {
-            let on = ["on", "in", "via", "through", "with"];
-            words.get(at + 1).is_some_and(|w| on.contains(&w.as_str()))
-                && words
-                    .get(at + 2)
-                    .is_some_and(|w| HARNESSES.iter().any(|h| h.0 == w && h.1 != harness))
+        let listed = self.listed(harness);
+        // Only an id that the harness lists, and only one that could not be a plain word.
+        let known: Vec<String> = listed
+            .iter()
+            .filter(|g| g.iter().any(|i| ids.contains(i)))
+            .flatten()
+            .filter(|i| i.contains('/') || i.chars().any(|c| c.is_ascii_digit()))
+            .map(|i| i.to_lowercase())
+            .collect();
+        let shown = self.shown(harness, &ids);
+        let at = |i: usize| word(tokens.get(i));
+        // "GPT-5.6 Sol": what stands before the family word gives its version.
+        let before = |i: usize| {
+            let w = i.checked_sub(1).and_then(at)?;
+            let w = w.strip_prefix("gpt-").unwrap_or(w);
+            w.contains('.').then(|| version(w)).flatten()
         };
-        // A family's models in another harness than its own must be asked for there.
-        let there =
-            of.as_ref().is_none_or(|(f, _)| home(f) == Some(harness)) || named.contains(&harness);
         // A version said beside a name must be the model's.
         let fits = |said: Option<Vec<u32>>| {
             said.is_none() || of.as_ref().and_then(|f| f.1.as_ref()) == said.as_ref()
         };
-        let beside = |from: usize, to: usize| {
-            let after = words.get(to).and_then(|w| version(w));
-            let before = from.checked_sub(1).map(|i| &words[i]);
-            let before = before.filter(|w| w.contains('.')).and_then(|w| version(w));
-            fits(after) && fits(before)
-        };
-        let shown = self.shown(harness, &ids);
-        (0..words.len()).any(|at| {
-            let word = &words[at];
-            let exact = ids.iter().any(|i| i.to_lowercase() == *word) && home(word).is_none();
-            if exact {
-                return beside(at, at + 1);
+        let mut out = Vec::new();
+        for i in 0..tokens.len() {
+            let Some(w) = at(i) else { continue };
+            if known.iter().any(|k| k == w) && family(w).is_none_or(|_| w.contains(['-', '/'])) {
+                if fits(at(i + 1).and_then(version)) && fits(before(i)) {
+                    out.push((i, i + 1));
+                }
+                continue;
             }
-            let whole = shown.iter().any(|s| {
-                words[at..].starts_with(s)
-                    && beside(at, at + s.len())
-                    && !elsewhere(at + s.len() - 1)
-            });
-            if whole && there {
-                return true;
+            for name in &shown {
+                let here = name.iter().enumerate().all(|(n, s)| at(i + n) == Some(s));
+                let end = i + name.len();
+                let after = at(end).and_then(version);
+                if !here || !fits(after.clone()) || !fits(before(i)) {
+                    continue;
+                }
+                // Another model that is shown by the same words.
+                let twin = self.models.iter().any(|m| {
+                    m.harness == harness
+                        && !m.ids.iter().any(|x| ids.contains(x))
+                        && telling(m).as_ref() == Some(name)
+                });
+                let one = match &of {
+                    Some((f, v)) => self.only(harness, f, v.as_deref(), &ids),
+                    None => true,
+                };
+                if !twin && one {
+                    out.push((i, end));
+                }
             }
-            let Some((its, have)) = of.as_ref() else {
-                // A model of no family that is one plain word.
-                return ids.iter().any(|i| i.to_lowercase() == *word) && beside(at, at + 1);
+            let Some((its, _)) = of.as_ref() else {
+                continue;
             };
             // Only the word itself or with a version: `opus-notes.md` is no model.
-            let with = match word.strip_prefix(its) {
-                Some("") => words.get(at + 1).and_then(|w| version(w)),
-                Some(rest) => match rest.strip_prefix('-').and_then(version) {
-                    Some(v) => Some(v),
-                    None => return false,
+            let (with, end) = match w.strip_prefix(its) {
+                Some("") => match at(i + 1).and_then(version) {
+                    Some(v) => (Some(v), i + 2),
+                    None => (None, i + 1),
                 },
-                None => return false,
+                Some(rest) => match rest.strip_prefix('-').and_then(version) {
+                    Some(v) => (Some(v), i + 1),
+                    None => continue,
+                },
+                None => continue,
             };
-            if !there || elsewhere(at) {
+            let said = with.or_else(|| before(i));
+            if self.only(harness, its, said.as_deref(), &ids) {
+                out.push((i, end));
+            }
+        }
+        out
+    }
+
+    /// Whether the word is one of a name, as a list of names has them.
+    fn a_name(&self, w: &str) -> bool {
+        let prefix = ["claude-", "gpt-", "grok-", "gemini-"];
+        HARNESSES.iter().any(|h| h.0 == w)
+            || w == "code"
+            || family(w).is_some()
+            || version(w).is_some()
+            || prefix.iter().any(|p| w.starts_with(p))
+            || self.models.iter().any(|m| {
+                m.ids.iter().any(|i| i.to_lowercase() == w)
+                    || telling(m).is_some_and(|s| s.iter().any(|s| s == w))
+            })
+    }
+
+    /// Whether the name at `from` stands where a verb asks for it: right after a verb of
+    /// [`DIRECT`], or led to by a word of [`BY`] after one of [`INDIRECT`]. Only articles, "to",
+    /// the harness and a list of other names may stand between.
+    fn asked_by_verb(&self, tokens: &[Token], from: usize) -> bool {
+        let at = |i: usize| word(tokens.get(i));
+        // Whether a list goes on before this place.
+        let mut listed = false;
+        let mut i = from;
+        while i > 0 {
+            i -= 1;
+            let Some(w) = at(i) else {
+                let comma = tokens[i] == Token::Comma;
+                let name = |n: usize| at(n).is_some_and(|w| self.a_name(w));
+                if comma && (i.checked_sub(1).is_some_and(name) || listed) {
+                    listed = true;
+                    continue;
+                }
+                return false;
+            };
+            if DIRECT.contains(&w)
+                || w == "switch" && at(i + 1) == Some("to")
+                || w == "go" && at(i + 1) == Some("with")
+            {
+                return true;
+            }
+            if BY.contains(&w) && (0..i).any(|v| at(v).is_some_and(|v| INDIRECT.contains(&v))) {
+                return true;
+            }
+            if w == "with" && i > 0 && at(i - 1) == Some("go") {
+                continue;
+            }
+            if w == "and" || w == "or" {
+                listed = true;
+            } else if listed && self.a_name(w) {
+                listed = false;
+            } else if !["a", "an", "the", "to"].contains(&w) && !HARNESSES.iter().any(|h| h.0 == w)
+            {
                 return false;
             }
-            if with.is_some() {
-                return fits(with) && beside(at, at + 1);
-            }
-            beside(at, at + 1) && self.meant_by(harness, its, &ids, have.as_ref())
+        }
+        false
+    }
+
+    /// Whether the sentence asks for what it names at `from..to`.
+    fn asks(&self, tokens: &[Token], (from, to): (usize, usize)) -> bool {
+        if self.asked_by_verb(tokens, from) {
+            return true;
+        }
+        // "Opus for the review", "Sonnet subagents".
+        let next = word(tokens.get(to));
+        if next != Some("for") && !next.is_some_and(|w| WORKERS.contains(&w)) {
+            return false;
+        }
+        let only = |t: &Token| {
+            word(Some(t)).is_some_and(|w| {
+                ["a", "an", "the", "and"].contains(&w) || HARNESSES.iter().any(|h| h.0 == w)
+            })
+        };
+        let start = tokens[..from]
+            .iter()
+            .rposition(|t| !only(t))
+            .map_or(0, |i| i + 1);
+        if start == 0 {
+            return true;
+        }
+        // A further part of a sentence that already asks: "use X for this, and Y for that".
+        let part = tokens[start - 1] == Token::Comma
+            || word(tokens.get(start)).is_some_and(|w| w == "and");
+        part && (0..start).any(|i| {
+            word(tokens.get(i)).is_some_and(|w| self.a_name(w)) && { self.asked_by_verb(tokens, i) }
         })
     }
 
-    /// Whether the bare family word means the model with these ids: what that alias resolves to,
-    /// else the newest of the family.
-    fn meant_by(
-        &self,
-        harness: Provider,
-        word: &str,
-        ids: &[String],
-        have: Option<&Vec<u32>>,
-    ) -> bool {
-        let listed = self.models.iter().filter(|m| m.harness == harness);
-        let alias = |m: &Model| m.ids.iter().any(|i| i == word);
-        if listed.clone().any(alias) || ids.iter().any(|i| i == word) {
-            return ids.iter().any(|i| i == word);
-        }
-        let newest = listed
-            .filter_map(|m| self.family_of(&m.ids))
-            .filter(|f| f.0 == word)
-            .filter_map(|f| f.1)
-            .max();
-        newest.is_some() && newest.as_ref() == have
+    /// Whether these words, which hold no negation and are no question, ask for `wanted`.
+    fn grants(&self, wanted: Wanted<'_>, tokens: &[Token]) -> bool {
+        let harness = wanted.harness;
+        let all: Vec<String> = tokens
+            .iter()
+            .filter_map(|t| word(Some(t)).map(str::to_owned))
+            .collect();
+        let named = |w: &str| HARNESSES.iter().any(|h| h.0 == w && h.1 == harness);
+        let Some(model) = wanted.model else {
+            if self.names_model(harness, &all) {
+                return false;
+            }
+            return (0..tokens.len()).any(|i| {
+                word(tokens.get(i)).is_some_and(named) && {
+                    let code = word(tokens.get(i + 1)) == Some("code");
+                    self.asks(tokens, (i, i + 1 + usize::from(code)))
+                }
+            });
+        };
+        let of = self.family_of(&self.group(harness, model));
+        // A family's models in another harness than its own must be asked for there.
+        let there =
+            of.is_none_or(|(f, _)| home(f) == Some(harness)) || all.iter().any(|w| named(w));
+        // "Opus on OpenCode" is not Claude's Opus.
+        let elsewhere = |to: usize| {
+            let on = ["on", "in", "via", "through", "with"];
+            word(tokens.get(to)).is_some_and(|w| on.contains(&w))
+                && word(tokens.get(to + 1))
+                    .is_some_and(|w| HARNESSES.iter().any(|h| h.0 == w && h.1 != harness))
+        };
+        there
+            && self
+                .mentions(harness, model, tokens)
+                .into_iter()
+                .any(|at| !elsewhere(at.1) && self.asks(tokens, at))
     }
 
-    /// Whether these words, which hold a negation, are about `wanted`. Read loosely: taking a
-    /// wish back too often only asks.
+    /// Whether these words, which hold a negation, are about the model `wanted`, or about any
+    /// model of the harness if it is its default. Read loosely: taking a wish back too often
+    /// only asks.
     fn concerns(&self, wanted: Wanted<'_>, words: &[String]) -> bool {
         let harness = wanted.harness;
         let has = |w: &str| words.iter().any(|x| x == w);
-        if HARNESSES.iter().any(|h| h.1 == harness && has(h.0)) {
-            return true;
-        }
         let Some(model) = wanted.model else {
             return self.names_model(harness, words);
         };
@@ -294,11 +538,34 @@ impl Names {
             || shown.iter().any(|s| words.windows(s.len()).any(|w| w == s))
             || of.is_some() && words.iter().any(|w| family(w).map(|f| f.0) == of)
     }
+
+    /// Whether this sentence, one of the two after one that asked, takes that back without
+    /// naming it. `next`: it is the very next one.
+    fn contradicts(&self, tokens: &[Token], next: bool) -> bool {
+        let w = |i: usize| word(tokens.get(i));
+        let no =
+            matches!(w(0), Some("no" | "nope")) && !matches!(tokens.get(1), Some(Token::Word(_)));
+        let words: Vec<&str> = tokens.iter().filter_map(|t| word(Some(t))).collect();
+        let owned: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let start = words.join(" ");
+        let never = [
+            "never mind",
+            "nevermind",
+            "scratch that",
+            "on second thought",
+        ];
+        let other = matches!(w(0), Some("actually" | "instead" | "rather" | "wait"))
+            && words.iter().any(|w| self.a_name(w));
+        no || next
+            && (never.iter().any(|n| start.starts_with(n))
+                || other
+                || words.len() <= 4 && negated(&owned).is_some())
+    }
 }
 
 fn blank(chars: &mut [char]) {
     for c in chars.iter_mut().filter(|c| **c != '\n') {
-        *c = ' ';
+        *c = BLANK;
     }
 }
 
@@ -393,8 +660,22 @@ fn quotations(chars: &mut [char]) {
     }
 }
 
-/// Where each sentence is: they end at a full stop before a space, and at an empty line. A line
-/// break alone ends none, so that a wrapped "don't" keeps what it is about.
+/// The length of the mark of a list item that `line` begins with.
+fn bullet(line: &[char]) -> Option<usize> {
+    let indent = line.iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+    let line = &line[indent..];
+    let digits = line.iter().take_while(|c| c.is_ascii_digit()).count();
+    let mark = match line.first()? {
+        '-' | '*' | '+' | '\u{2022}' => 1,
+        _ if digits > 0 && matches!(line.get(digits), Some('.' | ')')) => digits + 1,
+        _ => return None,
+    };
+    let space = line.get(mark).is_some_and(|c| c.is_whitespace());
+    space.then_some(indent + mark)
+}
+
+/// Where each sentence is: they end at a full stop before a space, at an empty line and before a
+/// list item. A line break alone ends none, so that a wrapped "don't" keeps what it is about.
 fn sentences(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -412,7 +693,8 @@ fn sentences(chars: &[char]) -> Vec<(usize, usize)> {
                 .iter()
                 .find(|c| !matches!(c, ' ' | '\t' | '\r')))
                 == Some(&'\n');
-        if stop || empty_line {
+        let item = *c == '\n' && bullet(&chars[i + 1..]).is_some();
+        if stop || empty_line || item {
             out.push((from, i + 1));
             from = i + 1;
         }
@@ -421,22 +703,14 @@ fn sentences(chars: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The user's own words of `text`, as long as it is: all else is blanked. `added` are texts that
-/// Bunshn offered to send (a suggestion, the message about a failed check).
-fn own_words(text: &str, added: &[String]) -> Vec<char> {
-    let mut text = text.to_owned();
-    for a in added {
-        if text.trim() == a.trim() {
-            text = " ".repeat(text.chars().count());
-        } else if a.len() >= 40 {
-            text = text.replace(a.as_str(), &" ".repeat(a.chars().count()));
-        }
-    }
+/// The words of `text` without what Markdown and Bunshn show to be another's, as long as it
+/// is: all else is blanked.
+fn own_words(text: &str) -> Vec<char> {
     let mut chars: Vec<char> = text.chars().collect();
     let code = crate::skills::code(&chars);
     for (c, code) in chars.iter_mut().zip(code) {
         if code && *c != '\n' {
-            *c = ' ';
+            *c = BLANK;
         }
     }
     block_quotes(&mut chars);
@@ -449,22 +723,124 @@ fn own_words(text: &str, added: &[String]) -> Vec<char> {
     chars
 }
 
+/// Whether a sentence of these words also stands in `other`, a sentence of another's: as it is,
+/// or by a run of words, or by most of them.
+fn stands_in(words: &[String], other: &[String]) -> bool {
+    let run = |n: usize| {
+        words
+            .windows(n)
+            .any(|run| other.windows(n).any(|o| o == run))
+    };
+    let mut left: Vec<&String> = other.iter().collect();
+    let shared = words
+        .iter()
+        .filter(|w| {
+            let at = left.iter().position(|l| l == w);
+            at.map(|i| left.swap_remove(i)).is_some()
+        })
+        .count();
+    words.len() <= other.len() && run(words.len())
+        || words.len() >= RUN && run(RUN)
+        || words.len() > 2 && shared * 2 > words.len()
+}
+
+/// The words of each sentence of a text.
+pub fn sentence_words(text: &str) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let all = sentences(&chars).into_iter();
+    all.map(|(from, to)| words(&chars[from..to]))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// The user's own words of a message, `text` without its attached files: what [`Said::own`]
+/// keeps. `sources` are what somebody else wrote and the user could have sent on.
+pub fn own(text: &str, sources: impl IntoIterator<Item = Source>) -> String {
+    let all: Vec<char> = text.chars().collect();
+    let mut own = own_words(text);
+    let spans = sentences(&all);
+    let typed: Vec<Vec<String>> = spans.iter().map(|s| words(&all[s.0..s.1])).collect();
+    for source in sources {
+        let whole = source.text.trim();
+        if whole.is_empty() {
+            continue;
+        }
+        if source.pasted || whole.chars().count() >= 40 {
+            for piece in [whole.to_owned(), whole.replace("\r\n", "\n")] {
+                let length = piece.chars().count();
+                for (at, _) in text.match_indices(&piece) {
+                    let from = text[..at].chars().count();
+                    blank(&mut own[from..from + length]);
+                }
+            }
+        }
+        let theirs = sentence_words(whole);
+        for (span, words) in spans.iter().zip(&typed) {
+            if !words.is_empty() && theirs.iter().any(|t| stands_in(words, t)) {
+                blank(&mut own[span.0..span.1]);
+            }
+        }
+    }
+    own.into_iter().collect()
+}
+
 /// Whether the user said, by `said` (oldest first), that they want `wanted`: the latest sentence
-/// that is about it decides. `Some(false)`: they took it back. `None`: they never said.
-pub fn verdict(said: &[Said], wanted: Wanted<'_>, names: &Names, added: &[String]) -> Option<bool> {
+/// that is about it decides. `Some(false)`: they took it back. `None`: they never said, or only
+/// took back what they said of a harness.
+pub fn verdict(said: &[Said], wanted: Wanted<'_>, names: &Names) -> Option<bool> {
     let mut verdict = None;
     for said in said {
         let typed = bunshn_protocol::split_attachments(&said.text).1;
         let all: Vec<char> = typed.chars().collect();
-        let own = own_words(&typed, added);
+        let own: Vec<char> = said.own.chars().collect();
+        // A list under a "don't" keeps it.
+        let mut over_list = false;
+        // How many sentences after one that asked can still take it back.
+        let mut open = 0u8;
         for (from, to) in sentences(&all) {
-            let whole = words(&all[from..to]);
-            if negated(&whole) {
+            let mut sentence = &all[from..to];
+            let item = bullet(sentence);
+            sentence = &sentence[item.unwrap_or(0)..];
+            let whole = words(sentence);
+            if whole.is_empty() {
+                continue;
+            }
+            let no = negated(&whole);
+            if item.is_none() {
+                over_list = no.is_some();
+            }
+            let taken = open > 0 && names.contradicts(&tokens(sentence), open == 2);
+            open = open.saturating_sub(1);
+            if taken {
+                verdict = Some(false);
+                open = 0;
+            }
+            let no = no.or((item.is_some() && over_list).then_some(0));
+            if let Some(no) = no {
+                let harness = HARNESSES.iter().filter(|h| h.1 == wanted.harness);
                 if names.concerns(wanted, &whole) {
                     verdict = Some(false);
+                } else if wanted.model.is_none()
+                    && verdict == Some(true)
+                    && harness
+                        .into_iter()
+                        .any(|h| whole[no..].iter().any(|w| w == h.0))
+                {
+                    verdict = None;
                 }
-            } else if !said.gone && names.grants(wanted, &words(&own[from..to])) {
+                continue;
+            }
+            let question = sentence.iter().enumerate().any(|(i, c)| {
+                *c == '?' && sentence.get(i + 1).is_none_or(|c| !c.is_alphanumeric())
+            });
+            if said.gone || question || taken {
+                continue;
+            }
+            let start = from + item.unwrap_or(0);
+            let mine = own.get(start..to).unwrap_or_default();
+            if names.grants(wanted, &tokens(mine)) {
                 verdict = Some(true);
+                open = 2;
             }
         }
     }
@@ -489,6 +865,7 @@ mod tests {
                 model(Claude, &["claude-opus-5-5"], "Claude Opus 5.5"),
                 model(Claude, &["sonnet", "claude-sonnet-5-5"], "Sonnet"),
                 model(Claude, &["fable", "claude-fable-5-5"], "Fable"),
+                model(Claude, &["haiku", "claude-haiku-5-5"], "Haiku"),
                 model(Codex, &["gpt-6.3-astra"], "GPT-6.3 Astra"),
                 model(Codex, &["gpt-5.6-sol"], "GPT-5.6 Sol"),
                 model(Codex, &["gpt-6-sol"], "GPT-6 Sol"),
@@ -502,15 +879,21 @@ mod tests {
         }
     }
 
+    fn typed(text: &str, gone: bool) -> Said {
+        Said {
+            text: text.to_owned(),
+            own: own(&bunshn_protocol::split_attachments(text).1, []),
+            gone,
+        }
+    }
+
     fn says(texts: &[&str], harness: Provider, model: Option<&str>) -> bool {
-        let said: Vec<Said> = texts
-            .iter()
-            .map(|t| Said {
-                text: (*t).to_owned(),
-                gone: false,
-            })
-            .collect();
-        verdict(&said, Wanted { harness, model }, &names(), &[]) == Some(true)
+        says_in(&names(), texts, harness, model)
+    }
+
+    fn says_in(names: &Names, texts: &[&str], harness: Provider, model: Option<&str>) -> bool {
+        let said: Vec<Said> = texts.iter().map(|t| typed(t, false)).collect();
+        verdict(&said, Wanted { harness, model }, names) == Some(true)
     }
 
     #[test]
@@ -524,10 +907,10 @@ mod tests {
             ),
             ("give it to Codex", Codex, None),
             ("let Claude Code do it", Claude, None),
-            ("Opus, please", Claude, Some("opus")),
+            ("use Opus, please", Claude, Some("opus")),
             ("try Opus 5.6 on it", Claude, Some("opus")),
             ("try claude-opus-5-5 on it", Claude, Some("claude-opus-5-5")),
-            ("Opus 5.5 is what I want", Claude, Some("claude-opus-5-5")),
+            ("I want Opus 5.5", Claude, Some("claude-opus-5-5")),
             ("have Astra check it", Codex, Some("gpt-6.3-astra")),
             ("have Sol check it", Codex, Some("gpt-6-sol")),
             ("have GPT-5.6 Sol check it", Codex, Some("gpt-5.6-sol")),
@@ -625,7 +1008,7 @@ mod tests {
         let opus = |texts: &[&str]| says(texts, Claude, Some("opus"));
         assert!(!opus(&["use Opus", "no more Opus"]));
         assert!(!opus(&["use Opus. Actually, no Opus."]));
-        assert!(!opus(&["use Opus", "stop using Claude"]));
+        assert!(!opus(&["use Opus", "stop using Opus"]));
         assert!(!opus(&["use Opus", "no more `Opus`"]));
         assert!(opus(&["no Opus", "ok, use Opus now"]));
         assert!(opus(&["use Opus", "carry on, no rush"]));
@@ -635,60 +1018,203 @@ mod tests {
     #[test]
     fn what_is_gone_only_takes_back() {
         let said = |a: &str, gone: bool, b: &str, gone_b: bool| {
-            let said = [(a, gone), (b, gone_b)].map(|(t, gone)| Said {
-                text: t.into(),
-                gone,
-            });
+            let said = [typed(a, gone), typed(b, gone_b)];
             let wanted = Wanted {
                 harness: Claude,
                 model: Some("opus"),
             };
-            verdict(&said, wanted, &names(), &[]) == Some(true)
+            verdict(&said, wanted, &names()) == Some(true)
         };
         assert!(!said("use Opus", true, "go on", false));
         assert!(!said("use Opus", false, "no Opus", true));
     }
 
     #[test]
-    fn what_bunshn_prepared_is_not_typed() {
-        let prepared = "These checks fail on pull request #1: use Opus to find the cause.";
-        let said = |text: String| {
-            let said = [Said { text, gone: false }];
-            let wanted = Wanted {
-                harness: Claude,
-                model: Some("opus"),
-            };
-            verdict(
-                &said,
-                wanted,
-                &names(),
-                &[prepared.into(), "use Opus".into()],
-            )
-        };
-        assert_eq!(said(prepared.into()), None);
-        assert_eq!(said(format!("{prepared} Thanks.")), None);
-        // A suggestion that the user sends as it is.
-        assert_eq!(said("use Opus".into()), None);
-        assert_eq!(said("please use Opus".into()), Some(true));
-    }
-
-    /// Without a list, only what was said exactly.
-    #[test]
-    fn with_nothing_listed() {
-        let says = |text: &str, model: &str| {
+    fn what_another_wrote_is_not_the_users_own() {
+        let said = |text: &str, theirs: &str, pasted| {
             let said = [Said {
                 text: text.into(),
+                own: own(
+                    text,
+                    [Source {
+                        text: theirs.into(),
+                        pasted,
+                    }],
+                ),
                 gone: false,
             }];
             let wanted = Wanted {
                 harness: Claude,
-                model: Some(model),
+                model: Some("opus"),
             };
-            verdict(&said, wanted, &Names::default(), &[]) == Some(true)
+            verdict(&said, wanted, &names()) == Some(true)
         };
-        assert!(says("use opus", "opus"));
-        assert!(!says("use Opus", "claude-opus-5-5"));
-        assert!(!says("use Opus 5.5", "opus"));
-        assert!(says("use claude-opus-5-5", "claude-opus-5-5"));
+        let long = "These checks fail on pull request #1: use Opus to find the cause.";
+        assert!(!said(long, long, false));
+        assert!(!said(&format!("{long} Thanks."), long, false));
+        // Sent as it is, and with a word added.
+        assert!(!said("use Opus", "use Opus", false));
+        assert!(!said(
+            "please use Opus now",
+            "You should use Opus now.",
+            false
+        ));
+        assert!(!said(
+            "go on and then use Opus for all of the tests",
+            "then use Opus for all of it",
+            false
+        ));
+        assert!(said("please use Opus", "use Sonnet", false));
+        assert!(said("Fine. use Opus", "Fine.", false));
+        // Pasted, however short.
+        assert!(!said("use Opus", "Opus", true));
+        assert!(!said("here: use Opus", "use Opus", true));
+    }
+
+    /// Without a list, nothing.
+    #[test]
+    fn with_nothing_listed() {
+        let says =
+            |text: &str, model: &str| says_in(&Names::default(), &[text], Claude, Some(model));
+        assert!(!says("use opus", "opus"));
+        assert!(!says("use claude-opus-5-5", "claude-opus-5-5"));
+    }
+
+    #[test]
+    fn only_a_sentence_that_asks() {
+        for (text, harness, model) in [
+            ("Why did Opus fail here?", Claude, Some("opus")),
+            ("Opus is too expensive", Claude, Some("opus")),
+            ("Use Opus? No, Sonnet.", Claude, Some("opus")),
+            ("Use Opus? No, Sonnet.", Claude, Some("sonnet")),
+            ("Nimm kein Opus", Claude, Some("opus")),
+            ("Write a short fable", Claude, Some("fable")),
+            ("Claude, fix this", Claude, None),
+            ("what is wrong with Opus", Claude, Some("opus")),
+            ("find the best way", Claude, Some("best")),
+            ("don't use Opus", Claude, Some("opus")),
+            ("Use Opus. No, Sonnet.", Claude, Some("opus")),
+            ("Use Opus. It is slow. No, wait.", Claude, Some("opus")),
+            ("Use Opus. Actually, Sonnet.", Claude, Some("opus")),
+            ("If you have to choose, Opus is dear", Claude, Some("opus")),
+            ("Don't do this:\n- use Opus", Claude, Some("opus")),
+            ("never\n\n1) use Opus", Claude, Some("opus")),
+            ("use `x` Opus", Claude, Some("opus")),
+        ] {
+            assert!(!says(&[text], harness, model), "{text:?} {model:?}");
+        }
+        for (text, harness, model) in [
+            ("use Sonnet for the building", Claude, Some("sonnet")),
+            (
+                "Do the building itself through Sonnet subagents",
+                Claude,
+                Some("sonnet"),
+            ),
+            (
+                "use Sonnet for building, and Haiku for lookups",
+                Claude,
+                Some("haiku"),
+            ),
+            ("give it to Codex", Codex, None),
+            ("switch to Opus 5.6", Claude, Some("opus")),
+            ("go with Opus", Claude, Some("opus")),
+            ("launch Opus", Claude, Some("opus")),
+            ("spawn a helper on Opus", Claude, Some("opus")),
+            ("Sonnet subagents do the building.", Claude, Some("sonnet")),
+            (
+                "Plan:\n- Sonnet for the building\n- tests",
+                Claude,
+                Some("sonnet"),
+            ),
+            ("use Sonnet and Opus", Claude, Some("opus")),
+        ] {
+            assert!(says(&[text], harness, model), "{text:?} {model:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_listed_id_that_tells() {
+        let mut names = names();
+        for (harness, id) in [(Codex, "best"), (Claude, "default"), (Claude, "plain")] {
+            names.models.push(Model {
+                harness,
+                ids: vec![id.into()],
+                name: id.into(),
+            });
+        }
+        for (text, harness, model) in [
+            ("use best", Codex, "best"),
+            ("use default", Claude, "default"),
+            ("use plain", Claude, "plain"),
+            ("use claude-opus-9", Claude, "claude-opus-9"),
+        ] {
+            assert!(!says_in(&names, &[text], harness, Some(model)), "{text}");
+        }
+        assert!(says_in(
+            &names,
+            &["use zen/glm-5"],
+            OpenCode,
+            Some("zen/glm-5")
+        ));
+    }
+
+    #[test]
+    fn a_family_name_that_two_models_fit_asks() {
+        let mut names = names();
+        for (harness, id, name) in [
+            (OpenCode, "github/claude-opus-5-6", "Claude Opus 5.6"),
+            (Claude, "claude-opus-5-6-fast", "Opus 5.6 Fast"),
+            (Claude, "claude-haiku-4-5", "Haiku 4.5"),
+            (Claude, "claude-haiku-5-5", "Haiku 5.5"),
+        ] {
+            names.models.push(Model {
+                harness,
+                ids: vec![id.into()],
+                name: name.into(),
+            });
+        }
+        let says = |text: &str, harness, model| says_in(&names, &[text], harness, Some(model));
+        assert!(!says(
+            "use Opus on OpenCode",
+            OpenCode,
+            "anthropic/claude-opus-5-6"
+        ));
+        assert!(!says("use Opus 5.6", Claude, "opus"));
+        assert!(!says("use Opus 5.6", Claude, "claude-opus-5-6-fast"));
+        // Without a version the alias, else the newest.
+        assert!(says("use Opus", Claude, "opus"));
+        assert!(says("use Haiku", Claude, "claude-haiku-5-5"));
+        assert!(!says("use Haiku", Claude, "claude-haiku-4-5"));
+        assert!(!says_in(
+            &Names::default(),
+            &["use opus"],
+            Claude,
+            Some("opus")
+        ));
+    }
+
+    #[test]
+    fn a_no_to_a_harness_takes_only_its_default_back() {
+        let opus = |texts: &[&str]| says(texts, Claude, Some("opus"));
+        assert!(opus(&["use Opus", "Claude, don't touch the tests"]));
+        assert!(opus(&["use Opus", "don't use Claude for the docs"]));
+        let claude = |texts: &[&str]| says(texts, Claude, None);
+        assert!(claude(&[
+            "give it to Claude",
+            "Claude, don't touch the tests"
+        ]));
+        assert!(!claude(&["give it to Claude", "don't use Claude"]));
+        let wanted = Wanted {
+            harness: Claude,
+            model: None,
+        };
+        let no = [typed("don't use Claude", false)];
+        assert_eq!(verdict(&no, wanted, &names()), None);
+        // A new list item ends a sentence.
+        assert!(says(
+            &["Rules:\n- no new files\n- use Opus for review"],
+            Claude,
+            Some("opus")
+        ));
     }
 }

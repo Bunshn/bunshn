@@ -57,8 +57,11 @@ const MAX_REPLAY: u64 = 5_000;
 pub const SAME_RESET: i64 = 5 * 60_000;
 /// The most readings of one limit that a client gets: one every five minutes for eight days fit.
 const MAX_HISTORY: i64 = 2_400;
-/// Texts that Bunshn offered, which are kept to tell them from typed ones.
-const MAX_OFFERED: usize = 64;
+/// Texts that Bunshn offered, and as many that a client said were pasted, which are kept to tell
+/// them from typed ones.
+const MAX_OFFERED: usize = 256;
+/// The most one `Request::NotTyped` takes.
+const MAX_PASTED: (usize, usize) = (64, 1 << 20);
 /// Messages on each side of the one that `GetTimelineAround` is about.
 const MAX_AROUND: u32 = 200;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
@@ -114,8 +117,6 @@ pub struct Store {
     pub(crate) kept_models: crate::models::Kept,
     /// Suggested prompts that came before the end of their turn was recorded.
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
-    /// What Bunshn offered the user to send, the newest last: not their words if they send it.
-    offered: std::collections::VecDeque<String>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -335,6 +336,11 @@ CREATE TABLE IF NOT EXISTS limit_readings(
     resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS project_runs(project_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_extra(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS offered(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, pasted INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS judged(
+    thread_id TEXT NOT NULL, written INTEGER NOT NULL,
+    text TEXT NOT NULL, words TEXT NOT NULL, PRIMARY KEY(thread_id, written, text));
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -430,6 +436,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("messages", "typed_gone", "INTEGER NOT NULL DEFAULT 0"),
     // The turn it began or went into.
     ("messages", "typed_turn", "TEXT"),
+    // The user's own words of it, as `stated::own` judged them when it arrived.
+    ("messages", "typed_words", "TEXT"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `handoff::Pending` as JSON while the agent has yet to get the conversation.
@@ -854,7 +862,6 @@ impl Store {
             limits_read: Vec::new(),
             kept_models: Default::default(),
             suggested_early: Default::default(),
-            offered: Default::default(),
         };
         store.recover()?;
         store.load_models();
@@ -1826,6 +1833,7 @@ impl Store {
             }
             Request::SetChildEffort(children) => self.set_child_effort(children),
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
+            Request::NotTyped { texts } => self.pasted(&texts),
         }
     }
 
@@ -2648,6 +2656,27 @@ impl Store {
         done
     }
 
+    /// Set the main thread of a project to what was planned and nothing else: going back to the
+    /// harness it came from would otherwise bring back the model it had there. True if the
+    /// harness is another one.
+    pub fn set_main(
+        &mut self,
+        thread_id: &ThreadId,
+        provider: Provider,
+        model: Option<String>,
+        effort: Option<Effort>,
+    ) -> Result<bool, ProtoError> {
+        let was = self.ctx(thread_id)?.thread.provider;
+        self.set_provider(thread_id.clone(), provider, model.clone(), None)?;
+        self.mutate(|tx, events| {
+            let sql = "UPDATE threads SET model = ?2, effort = ?3 WHERE id = ?1";
+            tx.execute(sql, params![thread_id.0, model, effort.map(effort_to_i)])
+                .map_err(internal)?;
+            touch(tx, events, thread_id)
+        })?;
+        Ok(was != provider)
+    }
+
     /// The switch of `Request::GoOnWith`, before the prompt that goes on begins, which takes the
     /// limit away. Either all of `to` is set, or nothing is. True if the harness is another one.
     pub fn go_to(&mut self, thread_id: &ThreadId, to: &RunsWith) -> Result<bool, ProtoError> {
@@ -2938,8 +2967,8 @@ impl Store {
         Ok(())
     }
 
-    /// The newest user message of the thread holds the user's own words, written then. `gone`:
-    /// they can only take a wish back.
+    /// The user typed the newest user message of the thread then. `gone`: it can only take a
+    /// wish back.
     pub fn mark_typed(
         &self,
         thread_id: &ThreadId,
@@ -2947,28 +2976,127 @@ impl Store {
         written: i64,
         gone: bool,
     ) -> Result<(), ProtoError> {
+        let sql = "SELECT id, text FROM messages WHERE thread_id = ?1 AND role = ?2
+                   ORDER BY id DESC LIMIT 1";
+        let newest = self
+            .db
+            .query_row(sql, params![thread_id.0, role_to_i(Role::User)], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+            .map_err(internal)?;
+        let Some((id, text)) = newest else {
+            return Ok(());
+        };
+        let words = match gone {
+            true => None,
+            false => Some(self.judge(thread_id, written, &text, Some(id))?),
+        };
         self.db
             .execute(
-                "UPDATE messages SET typed_at = ?2, typed_turn = ?3, typed_gone = ?4
-                 WHERE id = (SELECT MAX(id) FROM messages WHERE thread_id = ?1 AND role = ?5)",
-                params![
-                    thread_id.0,
-                    written,
-                    turn.map(|t| &t.0),
-                    gone,
-                    role_to_i(Role::User)
-                ],
+                "UPDATE messages SET typed_at = ?2, typed_turn = ?3, typed_gone = ?4,
+                                     typed_words = ?5
+                 WHERE id = ?1",
+                params![id, written, turn.map(|t| &t.0), gone, words],
             )
             .map(drop)
             .map_err(internal)
     }
 
+    /// The user's own words of `text`, which they wrote to `thread_id` at `written`. Judged once,
+    /// when it arrives: what is forgotten later changes nothing. `marked`: its own message.
+    fn judge(
+        &self,
+        thread_id: &ThreadId,
+        written: i64,
+        text: &str,
+        marked: Option<i64>,
+    ) -> Result<String, ProtoError> {
+        let sql = "SELECT words FROM judged WHERE thread_id = ?1 AND written = ?2 AND text = ?3";
+        let key = params![thread_id.0, written, text];
+        let had = self.db.query_row(sql, key, |r| r.get::<_, String>(0));
+        if let Some(words) = had.optional().map_err(internal)? {
+            return Ok(words);
+        }
+        let typed = bunshn_protocol::split_attachments(text).1;
+        let words = crate::stated::own(&typed, self.not_typed(thread_id, marked)?);
+        let sql = "INSERT INTO judged(thread_id, written, text, words) VALUES (?1, ?2, ?3, ?4)";
+        let row = params![thread_id.0, written, text, words];
+        self.db.execute(sql, row).map_err(internal)?;
+        Ok(words)
+    }
+
+    /// What the user could have sent on to `thread_id` without writing it: what Bunshn offered,
+    /// what was pasted, and each earlier message there, or in what it was forked from, that is
+    /// not marked as theirs.
+    fn not_typed(
+        &self,
+        thread_id: &ThreadId,
+        marked: Option<i64>,
+    ) -> Result<Vec<crate::stated::Source>, ProtoError> {
+        let source = |text, pasted| crate::stated::Source { text, pasted };
+        let mut out = Vec::new();
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT text, pasted FROM offered")
+            .map_err(internal)?;
+        let rows = stmt.query_map([], |r| Ok(source(r.get(0)?, r.get(1)?)));
+        for row in rows.map_err(internal)? {
+            out.push(row.map_err(internal)?);
+        }
+        let threads = self.threads()?;
+        let mut at = threads.iter().find(|t| &t.id == thread_id);
+        let mut left = threads.len();
+        while let Some(t) = at {
+            let mut stmt = self
+                .db
+                .prepare_cached(
+                    "SELECT text FROM messages
+                     WHERE thread_id = ?1 AND typed_at IS NULL AND id IS NOT ?2",
+                )
+                .map_err(internal)?;
+            let rows = stmt.query_map(params![t.id.0, marked], |r| Ok(source(r.get(0)?, false)));
+            for row in rows.map_err(internal)? {
+                out.push(row.map_err(internal)?);
+            }
+            let forked = matches!(t.origin, Some(ThreadOrigin::Fork | ThreadOrigin::Side));
+            let from = t.parent_id.as_ref().filter(|_| forked && left > 0);
+            left = left.saturating_sub(1);
+            at = from.and_then(|p| threads.iter().find(|t| &t.id == p));
+        }
+        Ok(out)
+    }
+
     /// Keep what Bunshn offered to the user to send.
     pub fn offered(&mut self, text: &str) {
-        self.offered.push_back(text.to_owned());
-        if self.offered.len() > MAX_OFFERED {
-            self.offered.pop_front();
+        if let Err(e) = self.keep_not_typed(text, false) {
+            eprintln!("keeping what was offered: {}", e.message);
         }
+    }
+
+    fn keep_not_typed(&self, text: &str, pasted: bool) -> Result<(), ProtoError> {
+        let sql = "INSERT INTO offered(pasted, text) VALUES (?1, ?2)";
+        self.db
+            .execute(sql, params![pasted, text])
+            .map_err(internal)?;
+        let sql = "DELETE FROM offered WHERE pasted = ?1 AND id NOT IN
+                   (SELECT id FROM offered WHERE pasted = ?1 ORDER BY id DESC LIMIT ?2)";
+        self.db
+            .execute(sql, params![pasted, MAX_OFFERED as i64])
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// `Request::NotTyped`.
+    fn pasted(&mut self, texts: &[String]) -> Result<Response, ProtoError> {
+        let bytes: usize = texts.iter().map(String::len).sum();
+        if texts.len() > MAX_PASTED.0 || bytes > MAX_PASTED.1 {
+            return Err(bad("that is more than can be noted as pasted at once"));
+        }
+        for text in texts {
+            self.keep_not_typed(text, true)?;
+        }
+        Ok(Response::Ok)
     }
 
     /// What the user typed in `thread` and above it, oldest first, with what waits in a queue.
@@ -2977,16 +3105,19 @@ impl Store {
         let mut all: Vec<(i64, i64, crate::stated::Said)> = Vec::new();
         for t in crate::limits::upward(&threads, thread) {
             for sql in [
-                "SELECT typed_at, id, text, typed_gone FROM messages
+                "SELECT typed_at, id, text, typed_gone, typed_words FROM messages
                  WHERE thread_id = ?1 AND typed_at IS NOT NULL",
                 // Not the answers to a card of the agent: the agent wrote what they pick from.
-                "SELECT written, seq, text, 0 FROM prompt_queue
-                 WHERE thread_id = ?1 AND user AND NOT answer",
+                "SELECT q.written, q.seq, q.text, 0, j.words FROM prompt_queue q
+                 LEFT JOIN judged j ON j.thread_id = q.thread_id AND j.written = q.written
+                     AND j.text = q.text
+                 WHERE q.thread_id = ?1 AND q.user AND NOT q.answer",
             ] {
                 let mut stmt = self.db.prepare_cached(sql).map_err(internal)?;
                 let rows = stmt.query_map([&t.id.0], |r| {
                     let said = crate::stated::Said {
                         text: r.get(2)?,
+                        own: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                         gone: r.get(3)?,
                     };
                     Ok((r.get(0)?, r.get(1)?, said))
@@ -3014,8 +3145,7 @@ impl Store {
             harness: provider,
             model,
         };
-        let added: Vec<String> = self.offered.iter().cloned().collect();
-        if let Some(said) = crate::stated::verdict(&self.said(thread)?, wanted, names, &added) {
+        if let Some(said) = crate::stated::verdict(&self.said(thread)?, wanted, names) {
             return Ok(said);
         }
         let runs = self.run_defaults()?.projects;
@@ -3073,9 +3203,9 @@ impl Store {
         project: Option<&ProjectId>,
     ) -> Result<Plan, ProtoError> {
         let me = self.ctx(me)?.thread;
-        // A new project's main thread is a Claude in Default.
-        let was = main.map_or(Provider::ClaudeCode, |m| m.provider);
-        let had = main.and_then(|m| m.model.clone());
+        // A new project's main thread starts with the agent's own settings.
+        let was = main.map_or(me.provider, |m| m.provider);
+        let had = main.map_or(&me, |m| m).model.clone();
         let extra_on = main.is_some_and(|m| self.extra_on(&m.id));
         let provider = change.provider.unwrap_or(was);
         // A model belongs to its harness.
@@ -3086,9 +3216,26 @@ impl Store {
             || names.canonical(provider, model.as_deref()) != names.canonical(was, had.as_deref());
         let effort = match change.effort {
             Some(e) => e,
-            None => main.and_then(|m| m.effort).filter(|_| provider == was),
+            None => main.map_or(&me, |m| m).effort.filter(|_| provider == was),
         };
         let mut beyond = Vec::new();
+        // A new main thread is in Default mode with every tool, which the agent may not be.
+        if main.is_none() {
+            let mut goes = |setting, wanted: &str, own: String| {
+                beyond.push(Beyond {
+                    setting,
+                    wanted: wanted.into(),
+                    own,
+                    rank: None,
+                })
+            };
+            if me.permission_mode == PermissionMode::Plan {
+                goes("permission_mode", "default", "plan".into());
+            }
+            if let Some(tools) = &me.tools {
+                goes("tools", "all", tools.join(", "));
+            }
+        }
         // No project yet: no default of one.
         let none = ProjectId(String::new());
         let project = project.unwrap_or(&none);
@@ -5037,6 +5184,7 @@ impl Store {
                     "moves",
                     "stashes",
                     "thread_extra",
+                    "judged",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -6044,10 +6192,14 @@ impl Store {
         text: &str,
         user: bool,
     ) -> Result<(), ProtoError> {
+        let written = now_ms();
+        if user {
+            self.judge(thread, written, text, None)?;
+        }
         self.mutate(|tx, events| {
             tx.execute(
                 "INSERT INTO prompt_queue(thread_id, text, user, written) VALUES (?1, ?2, ?3, ?4)",
-                params![thread.0, text, user, now_ms()],
+                params![thread.0, text, user, written],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -6072,6 +6224,9 @@ impl Store {
         written: i64,
     ) -> Result<(), ProtoError> {
         let queued = Queued { answer, written };
+        if user && !answer {
+            self.judge(thread, written, text, None)?;
+        }
         self.put_first(thread, None, text, user, queued)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
@@ -6112,18 +6267,22 @@ impl Store {
         if text.trim().is_empty() {
             return Err(bad("a queued prompt cannot be empty"));
         }
+        let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
+        let p =
+            (queue.into_iter().find(|p| p.id == id)).ok_or_else(|| not_found("queued prompt"))?;
+        if !p.user {
+            return Err(bad("only your own prompts can be edited"));
+        }
+        // The files it names were checked when it was queued: they stay as they are.
+        let files = bunshn_protocol::split_attachments(&p.text).0;
+        let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+        let text = bunshn_protocol::split_attachments(text).1;
+        let text = bunshn_protocol::with_attachments(&files, &text);
+        let queued = queued_as(&self.db, id).map_err(internal)?;
+        if !queued.answer {
+            self.judge(thread, queued.written, &text, None)?;
+        }
         self.mutate(|tx, events| {
-            let queue = queue_of(tx, Some(thread)).map_err(internal)?;
-            let p =
-                (queue.iter().find(|p| p.id == id)).ok_or_else(|| not_found("queued prompt"))?;
-            if !p.user {
-                return Err(bad("only your own prompts can be edited"));
-            }
-            // The files it names were checked when it was queued: they stay as they are.
-            let files = bunshn_protocol::split_attachments(&p.text).0;
-            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
-            let text = bunshn_protocol::split_attachments(text).1;
-            let text = bunshn_protocol::with_attachments(&files, &text);
             tx.execute(
                 "UPDATE prompt_queue SET text = ?2 WHERE seq = ?1",
                 params![id, text],
@@ -7607,10 +7766,88 @@ mod tests {
         };
         s.handle(set_runs(&p.id, Some(runs))).unwrap();
         assert!(codex_stated(&s, &main));
-        assert!(!codex_stated(&s, &b));
+        // A no to a harness alone leaves the project's default.
+        assert!(codex_stated(&s, &b));
         // Deleted with their thread.
         let doomed = s.doom_thread(&a).unwrap();
         s.delete_rows(&doomed).unwrap();
+    }
+
+    /// What somebody else wrote is judged as the user sends it, and stays judged.
+    #[test]
+    fn what_the_user_sends_on_grants_nothing() {
+        let dir = crate::temp::temp_dir("sent-on");
+        let open = || Store::open(&dir.join("t.db")).unwrap();
+        let mut s = open();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let main = p.default_thread_id.clone();
+        let offer = "use Codex for the rest";
+        // A suggestion sent as it is, then a restart.
+        s.offered(offer);
+        typed(&mut s, &main, offer);
+        drop(s);
+        let mut s = open();
+        assert!(!codex_stated(&s, &main), "sent, then a restart");
+        // Offered before a restart, sent after it.
+        s.offered(offer);
+        drop(s);
+        let mut s = open();
+        typed(&mut s, &main, offer);
+        assert!(!codex_stated(&s, &main), "a restart, then sent");
+        // Many offers later.
+        s.offered("use Codex right now");
+        for i in 0..65 {
+            s.offered(&format!("offer number {i}"));
+        }
+        typed(&mut s, &main, "use Codex right now");
+        assert!(!codex_stated(&s, &main), "65 later offers");
+        // A word added.
+        s.offered("use Codex for this one");
+        typed(&mut s, &main, "please use Codex for this one");
+        assert!(!codex_stated(&s, &main), "a word added");
+        // Waiting in the queue, it was judged as it got there.
+        s.offered("use Codex when this is done");
+        s.queue_prompt(&main, "use Codex when this is done", true)
+            .unwrap();
+        for i in 0..300 {
+            s.offered(&format!("offer {i}"));
+        }
+        assert!(!codex_stated(&s, &main), "queued");
+        // An agent's prompt, edited and sent again.
+        s.steered(&main, "You should use Codex for the review.", None)
+            .unwrap();
+        typed(&mut s, &main, "use Codex for the review");
+        assert!(!codex_stated(&s, &main), "an agent's, edited");
+        // The same in a fork.
+        let fork = s
+            .child_thread(&main, ThreadOrigin::Fork, "F".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(fork) = fork else {
+            panic!("thread")
+        };
+        typed(&mut s, &fork.id, "use Codex for the review");
+        assert!(!codex_stated(&s, &fork.id), "forked");
+        // Their own words count.
+        typed(&mut s, &main, "give it to Codex");
+        assert!(codex_stated(&s, &main));
+    }
+
+    #[test]
+    fn what_was_pasted_grants_nothing() {
+        let (mut s, _, [main, a, _]) = a_family("pasted");
+        let texts = vec!["Codex".to_owned()];
+        s.handle(Request::NotTyped { texts }).unwrap();
+        typed(&mut s, &a, "give it to Codex");
+        assert!(!codex_stated(&s, &a));
+        typed(&mut s, &main, "give it to Codex");
+        assert!(!codex_stated(&s, &main));
+        let many = vec![String::new(); 65];
+        assert!(s.handle(Request::NotTyped { texts: many }).is_err());
+        let long = vec!["x".repeat((1 << 20) + 1)];
+        assert!(s.handle(Request::NotTyped { texts: long }).is_err());
     }
 
     #[test]

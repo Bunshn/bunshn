@@ -1703,17 +1703,23 @@ fn arg_effort(args: &Value) -> Result<Option<Option<Effort>>, String> {
 /// An agent's prompt must not be one of the harness's commands that change what the thread runs
 /// with.
 pub(crate) fn not_a_setting_command(text: &str) -> Result<(), String> {
-    const COMMANDS: [&str; 6] = [
-        "/model",
-        "/effort",
-        "/config",
-        "/permissions",
-        "/ultracode",
-        "/fast",
+    const COMMANDS: [&str; 9] = [
+        "model",
+        "effort",
+        "config",
+        "permissions",
+        "ultracode",
+        "fast",
+        "settings",
+        "advisor",
+        "allowed-tools",
     ];
-    let first = text.split_whitespace().next().unwrap_or_default();
-    match COMMANDS.iter().any(|c| first.eq_ignore_ascii_case(c)) {
-        true => Err(format!("only the user sends {first}")),
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let Some(name) = crate::skill_check::command(text) else {
+        return Ok(());
+    };
+    match COMMANDS.iter().any(|c| name.eq_ignore_ascii_case(c)) {
+        true => Err(format!("only the user sends /{name}")),
         false => Ok(()),
     }
 }
@@ -1974,9 +1980,10 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 _ => Some(find_project(core, arg_str(args, "project")?)?),
             };
             // Asked before anything is added or changed.
-            settings
+            let planned = settings
                 .ask(core, &scope.me, name, old.as_ref(), args)
                 .await?;
+            let had = old.clone();
             let id = if name == "add_project" {
                 match (args["path"].as_str(), args["name"].as_str()) {
                     (Some(path), None) => add_project(core, path).await?,
@@ -1989,7 +1996,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             } else {
                 old.ok_or("missing project")?
             };
-            settings.apply(core, &scope.me, &id).await?;
+            settings
+                .apply(core, &scope.me, &id, had.as_ref(), planned, args)
+                .await?;
             let st = lock(&core.store);
             let threads = st.threads().map_err(|e| e.message)?;
             let projects = st.projects().map_err(|e| e.message)?;
@@ -2189,6 +2198,15 @@ fn arg_harness(args: &Value) -> Result<Option<Provider>, String> {
     }))
 }
 
+/// What is refused after a yes, or when the settings are not those that were planned.
+const CHANGED: &str =
+    "nothing was changed: your turn or the settings changed while the user was asked";
+
+struct Planned {
+    plan: Plan,
+    card: Value,
+}
+
 /// The settings `add_project` and `update_project` take; `None` leaves one as it is.
 struct ProjectSettings {
     single_thread: Option<bool>,
@@ -2241,7 +2259,9 @@ impl ProjectSettings {
             .map_err(|e| e.message)
     }
 
-    /// Ask the user, if these settings go beyond what the agent may set by itself.
+    /// Ask the user, if these settings go beyond what the agent may set by itself. What was
+    /// planned, to be set by [`Self::apply`]; `None` if there is nothing to set. `id`: `None`
+    /// for a project that is yet to be added.
     async fn ask(
         &self,
         core: &Core,
@@ -2249,9 +2269,11 @@ impl ProjectSettings {
         tool: &str,
         id: Option<&ProjectId>,
         args: &Value,
-    ) -> Result<(), String> {
-        if self.provider.is_none() && self.model.is_none() && self.effort.is_none() {
-            return Ok(());
+    ) -> Result<Option<Planned>, String> {
+        // A new main thread always gets settings: those that are not named, from the agent.
+        let named = self.provider.is_some() || self.model.is_some() || self.effort.is_some();
+        if id.is_some() && !named {
+            return Ok(None);
         }
         // What is refused is not asked about. A new main thread is a Claude in Default.
         if let Some(to) = self.provider {
@@ -2265,70 +2287,105 @@ impl ProjectSettings {
         }
         let to = self.provider.unwrap_or(me.provider);
         learn(core, [me.provider, to]).await;
-        let shown = |st: &Store| -> Result<(Plan, Value), String> {
-            let plan = self.plan(st, me, id)?;
-            let project = match id {
-                Some(id) => {
-                    let projects = st.projects().map_err(|e| e.message)?;
-                    let p = projects.iter().find(|p| &p.id == id);
-                    p.map(|p| p.name.clone())
-                }
-                None => args["path"]
-                    .as_str()
-                    .or(args["name"].as_str())
-                    .map(|p| short(p, 500)),
-            };
-            let card = json!({
-                "project": project,
-                "harness": harness_str(plan.provider),
-                "model": plan.model,
-                "effort": plan.effort.map(effort_word),
-            });
-            Ok((plan, card))
-        };
         let (plan, card, turn) = {
             let st = lock(&core.store);
-            let (plan, card) = shown(&st)?;
+            let (plan, card) = self.shown(&st, me, id, args)?;
             (plan, card, st.open_turn(&me.id))
         };
-        if plan.beyond.is_empty() {
-            return Ok(());
+        if !plan.beyond.is_empty() {
+            let mut asked = card.clone();
+            asked["beyond"] = json!(plan.beyond);
+            core.shared.confirm(&me.id, tool, &asked).await?;
+            let st = lock(&core.store);
+            let (now, again) = self.shown(&st, me, id, args)?;
+            if again != card || !covered(&plan.beyond, &now.beyond) || st.open_turn(&me.id) != turn
+            {
+                return Err(CHANGED.into());
+            }
         }
-        let mut asked = card.clone();
-        asked["beyond"] = json!(plan.beyond);
-        core.shared.confirm(&me.id, tool, &asked).await?;
-        let st = lock(&core.store);
-        let (now, again) = shown(&st)?;
-        if again != card || !covered(&plan.beyond, &now.beyond) || st.open_turn(&me.id) != turn {
-            return Err(
-                "nothing was changed: your turn or the settings changed while the user was asked"
-                    .into(),
-            );
-        }
-        Ok(())
+        Ok(Some(Planned { plan, card }))
     }
 
-    async fn apply(self, core: &Core, me: &Thread, id: &ProjectId) -> Result<(), String> {
-        let main = Self::main_thread(&lock(&core.store), id)?;
-        let mut steps = Vec::new();
-        // First: only this one is refused while the main thread works, and then nothing changes.
-        if self.provider.is_some() || self.model.is_some() {
-            let provider = self.provider.unwrap_or(main.provider);
-            may_switch(me, (main.provider, main.permission_mode), provider)?;
-            // A model belongs to its harness.
-            let kept = main.model.filter(|_| provider == main.provider);
-            steps.push(Request::SetThreadProvider {
-                thread_id: main.id.clone(),
-                provider,
-                model: self.model.unwrap_or(kept),
-            });
+    /// The plan, and what a card shows of it beside what goes beyond.
+    fn shown(
+        &self,
+        st: &Store,
+        me: &Thread,
+        id: Option<&ProjectId>,
+        args: &Value,
+    ) -> Result<(Plan, Value), String> {
+        let plan = self.plan(st, me, id)?;
+        let project = match id {
+            Some(id) => {
+                let projects = st.projects().map_err(|e| e.message)?;
+                let p = projects.iter().find(|p| &p.id == id);
+                p.map(|p| p.name.clone())
+            }
+            None => args["path"]
+                .as_str()
+                .or(args["name"].as_str())
+                .map(|p| short(p, 500)),
+        };
+        let card = json!({
+            "project": project,
+            "harness": harness_str(plan.provider),
+            "model": plan.model,
+            "effort": plan.effort.map(effort_word),
+        });
+        Ok((plan, card))
+    }
+
+    /// Under one lock: what is planned again is what is set. The main thread if its harness
+    /// changed, whose agent is then to end.
+    fn set_main(
+        &self,
+        core: &Core,
+        me: &Thread,
+        id: &ProjectId,
+        old: Option<&ProjectId>,
+        planned: &Planned,
+        args: &Value,
+    ) -> Result<Option<ThreadId>, String> {
+        let mut st = lock(&core.store);
+        let (now, card) = self.shown(&st, me, old, args)?;
+        if card != planned.card || !covered(&planned.plan.beyond, &now.beyond) {
+            return Err(CHANGED.into());
         }
-        if let Some(effort) = self.effort {
-            steps.push(Request::SetThreadEffort {
+        let main = Self::main_thread(&st, id)?;
+        // An effort alone is also set while the main thread works.
+        if old.is_some() && self.provider.is_none() && self.model.is_none() {
+            let step = Request::SetThreadEffort {
                 thread_id: main.id,
-                effort,
-            });
+                effort: now.effort,
+            };
+            st.handle(step).map_err(|e| e.message)?;
+            return Ok(None);
         }
+        if self.provider.is_some() {
+            may_switch(me, (main.provider, main.permission_mode), now.provider)?;
+        }
+        let switched = st.set_main(&main.id, now.provider, now.model, now.effort);
+        Ok(switched.map_err(|e| e.message)?.then_some(main.id))
+    }
+
+    /// Set what [`Self::ask`] planned. `old`: `None` for the project just added.
+    async fn apply(
+        self,
+        core: &Core,
+        me: &Thread,
+        id: &ProjectId,
+        old: Option<&ProjectId>,
+        planned: Option<Planned>,
+        args: &Value,
+    ) -> Result<(), String> {
+        // First: only this one is refused while the main thread works, and then nothing changes.
+        if let Some(planned) = planned {
+            let switched = self.set_main(core, me, id, old, &planned, args)?;
+            if let Some(main) = switched {
+                core.end_session(&main).await;
+            }
+        }
+        let mut steps = Vec::new();
         if let Some(on) = self.single_thread {
             steps.push(Request::SetProjectSingleThread {
                 project_id: id.clone(),
@@ -2921,5 +2978,31 @@ mod side_tests {
         }
         assert!(sees("side", "side") && sees("side", "side-fork") && sees("side-fork", "side"));
         assert!(sees("side", "parent") && !sees("side", "side-of-child"));
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::not_a_setting_command;
+
+    #[test]
+    fn no_agent_sends_a_command_that_changes_settings() {
+        for text in [
+            "/model opus",
+            "  /effort max",
+            "\u{feff}/permissions",
+            "/model\u{feff}opus",
+            "/Config",
+            "/settings",
+            "/advisor opus",
+            "/allowed-tools",
+            "/ultracode",
+            "/fast",
+        ] {
+            assert!(not_a_setting_command(text).is_err(), "{text:?}");
+        }
+        for text in ["/review it", "set the /model flag", "/models.rs is long"] {
+            assert!(not_a_setting_command(text).is_ok(), "{text:?}");
+        }
     }
 }
