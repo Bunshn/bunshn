@@ -1413,8 +1413,10 @@ impl ClaudeAdapter {
         };
         let decision = match (decision, always_key(&pending.tool_name, &pending.input)) {
             (ApprovalDecision::AllowAlways, Some(key)) => {
+                let mode = lock(&self.0.store).ctx(&thread_id)?.thread.permission_mode;
                 let mut threads = lock(&self.0.threads);
                 let thread = threads.entry(thread_id.clone()).or_default();
+                thread.in_mode(mode);
                 thread.always.insert(key);
                 decision
             }

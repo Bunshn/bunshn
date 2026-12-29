@@ -438,6 +438,7 @@ pub(crate) fn commit_hunks(cwd: &Path, message: &str, files: &[CommitFile]) -> R
     }
     let started = exists(cwd, "HEAD");
     let aside = Aside::new(cwd)?;
+    crate::git_trust::check_inside(cwd)?;
     let from = [
         "read-tree",
         if started { "--reset" } else { "--empty" },

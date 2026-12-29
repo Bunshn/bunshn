@@ -70,6 +70,10 @@ pub fn only_reads(command: &str) -> bool {
     if !command.chars().all(plain) {
         return false;
     }
+    // A shell drops a backslash: `\.\./x` is `../x`. On Windows it is in most paths.
+    if command.contains(if cfg!(windows) { "\\." } else { "\\" }) {
+        return false;
+    }
     let mut words = command.split(' ').filter(|w| !w.is_empty());
     let known = ["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg"];
     let known = words.next().is_some_and(|w| known.contains(&w));
@@ -589,6 +593,8 @@ pub(crate) mod tests {
             r"rg --file=\x y",
             "grep -f/etc/passwd x",
             r"grep -f\x y",
+            r"cat \.\./secret",
+            r"cat a/.\./.\./secret",
             "git -c a=b status",
             "ls; rm x",
             "ls\nrm x",
