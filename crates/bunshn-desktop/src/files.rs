@@ -37,6 +37,30 @@ fn no_pictures(md: &str) -> String {
     out
 }
 
+/// `text` as Markdown that shows it as it is, line breaks kept: gpui-kit's diagnostic popover
+/// draws a message as Markdown.
+fn as_markdown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, line) in text.trim_end().lines().enumerate() {
+        if i > 0 {
+            // A hard line break.
+            out.push_str("\\\n");
+        }
+        let words = line.trim_start_matches([' ', '\t']);
+        // As references, so that an indent is neither dropped nor makes a code block.
+        for c in line[..line.len() - words.len()].chars() {
+            out.push_str(if c == '\t' { "&#9;" } else { "&#32;" });
+        }
+        for c in words.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Hover text from the thread's server (`Request::LspHover`).
 struct ServerHover {
     cmds: async_channel::Sender<crate::net::Cmd>,
@@ -104,7 +128,7 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
     };
     let mut out = Diagnostic::new(
         Position::new(d.line, d.column)..Position::new(d.end_line, d.end_column),
-        d.message.clone(),
+        as_markdown(&d.message),
     )
     .with_severity(severity);
     out.source = d.source.clone().map(Into::into);
@@ -2023,6 +2047,52 @@ mod tests {
 
     use super::{Kind, Markup, heading};
     use crate::settings::PanelTab;
+
+    #[test]
+    fn a_diagnostic_message_shows_as_written() {
+        use markdown::mdast::Node;
+        // What gpui-kit's popover parses with.
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+        fn shown(node: &Node, out: &mut String) {
+            match node {
+                Node::Text(t) => out.push_str(&t.value),
+                Node::Break(_) => out.push('\n'),
+                Node::Root(_) | Node::Paragraph(_) => {
+                    for child in node.children().into_iter().flatten() {
+                        shown(child, out);
+                    }
+                }
+                other => panic!("not plain text: {other:?}"),
+            }
+        }
+        for message in [
+            "expected `Array<string>`, found **_none_**",
+            "![a](https://example.com/a.png) <img src=a.png> <b>b</b> <!-- c -->",
+            "[a](https://example.com) [a][b]\n[b]: https://example.com",
+            "<https://example.com> <a@example.com>",
+            "see https://example.com/a_b, www.example.com or a@example.com",
+            "mailto:a@example.com xmpp:a@example.com",
+            "&lt; &amp; &#35; a\\b \\",
+            "```\n~~~\ncode\n```",
+            "# a\n- b\n+ c\n* d\n1. e\n2) f\n> g\n- [ ] h\n---\n===",
+            "a | b\n--|--\n1 | 2",
+            "$a$ and $$b$$ ~~c~~ [^1]",
+            "a\n    indented\n\ttab\n\nafter an empty line  \nlast",
+            "    starts indented",
+        ] {
+            let md = super::as_markdown(message);
+            let root = markdown::to_mdast(&md, &options).expect("markdown");
+            let mut out = String::new();
+            for (i, block) in root.children().into_iter().flatten().enumerate() {
+                assert_eq!(i, 0, "one paragraph: {message:?}");
+                shown(block, &mut out);
+            }
+            assert_eq!(out, message, "{md:?}");
+        }
+        assert_eq!(super::as_markdown("a\r\nb\n"), "a\\\nb");
+    }
 
     #[gpui_kit::test]
     fn markup_opens_drawn_until_its_kind_is_turned_off(cx: &mut gpui_kit::TestAppContext) {
