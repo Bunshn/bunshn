@@ -956,8 +956,14 @@ mod tests {
 
     #[test]
     fn unreadable_messages_are_skipped() {
+        // An ephemeral event that was appended after this build, as `RunDefaults` is for an
+        // older app: the second byte is a variant nobody has.
+        let event = |e| encode(&ServerMsg::Ephemeral(e)).unwrap();
+        let tag = event(bunshn_protocol::EphemeralEvent::ListsSkills)[4];
+        let unknown = [2, 0, 0, 0, tag, 0x7f];
         // A frame whose variant index this build does not know, then a readable one.
         let mut bytes = vec![2, 0, 0, 0, 0x7f, 0x00];
+        bytes.extend(unknown);
         bytes.extend(
             encode(&ServerMsg::Ephemeral(
                 bunshn_protocol::EphemeralEvent::TextDelta {

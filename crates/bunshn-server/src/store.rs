@@ -16,13 +16,14 @@ use anyhow::Result;
 use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
     AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
-    CONTEXT_CLEARED, CheckCounts, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
-    FileAt, GitStatus, LimitReading, LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    OpenMerge, PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectSetup,
-    ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role, STEERED, ScratchPage,
-    ShownPlace, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
-    Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, DiffScope, Effort, EphemeralEvent,
+    ErrorCode, Event, FileAt, GitStatus, LimitReading, LimitWindow, MAX_FRAME, MAX_SCRATCH,
+    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message, MessageTo,
+    ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState, Project, ProjectAction,
+    ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role,
+    RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace, Snapshot, Stash, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -49,6 +50,8 @@ pub(crate) const SUMMARY_MAX: usize = 160;
 pub(crate) type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 /// A client further behind than this gets a snapshot instead of a replay.
+/// The longest model name that is kept as a project's default.
+const MAX_MODEL: usize = 256;
 const MAX_REPLAY: u64 = 5_000;
 /// Harnesses give the time of the same reset with some seconds of difference.
 pub const SAME_RESET: i64 = 5 * 60_000;
@@ -316,6 +319,8 @@ CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS limit_readings(
     provider TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, used INTEGER NOT NULL,
     resets_at INTEGER);
+CREATE TABLE IF NOT EXISTS project_runs(project_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_extra(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -1791,6 +1796,14 @@ impl Store {
             | Request::FindSharedTools
             | Request::PreviewHandoff { .. }
             | Request::Run { .. } => Err(bad("request needs the server core")),
+            Request::SetProjectRuns { project_id, runs } => {
+                self.set_project_runs(&project_id, runs)
+            }
+            Request::SetChildEffort(children) => self.set_child_effort(children),
+            Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
+            Request::HarnessModels { .. } | Request::GoOnWith { .. } => {
+                Err(bad("this server does not support that yet"))
+            }
         }
     }
 
@@ -1957,7 +1970,8 @@ impl Store {
             _ => "Started from",
         };
         let started = format!("{what} \u{201c}{}\u{201d}", parent.title);
-        self.mutate(|tx, events| {
+        let runs = self.run_defaults()?;
+        let made = self.mutate(|tx, events| {
             let mut child = insert_thread_row(
                 tx,
                 project,
@@ -1995,8 +2009,19 @@ impl Store {
                 message_id: None,
             };
             record(tx, events, note)?;
+            // Only what the user starts takes the parent's extra mode: never an agent's child.
+            if matches!(origin, ThreadOrigin::Fork | ThreadOrigin::Spawn) {
+                tx.execute(
+                    "INSERT INTO thread_extra(thread_id)
+                     SELECT ?1 FROM thread_extra WHERE thread_id = ?2",
+                    params![child.id.0, parent_id.0],
+                )
+                .map_err(internal)?;
+            }
             Ok(Response::Thread(child))
-        })
+        });
+        self.tell_runs(&runs);
+        made
     }
 
     /// A side chat of `parent_id` on `provider`: it knows the conversation so far, and only reads.
@@ -2549,11 +2574,17 @@ impl Store {
         let reads = ctx.thread.origin == Some(ThreadOrigin::Side)
             && crate::limits::fits(provider, Some(&[])).is_ok();
         let switch = self.switch(&ctx, provider)?;
-        self.mutate(|tx, events| {
+        let runs = self.run_defaults()?;
+        let done = self.mutate(|tx, events| {
             tx.execute(
                 "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, timers = NULL,
                                     agent = NULL, tools = iif(?4, '[]', tools) WHERE id = ?1",
                 params![thread_id.0, provider_to_i(provider), model, reads],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM thread_extra WHERE thread_id = ?1",
+                [&thread_id.0],
             )
             .map_err(internal)?;
             // That limit is the other harness's.
@@ -2572,7 +2603,9 @@ impl Store {
             record(tx, events, note)?;
             touch(tx, events, &thread_id)?;
             Ok(Response::Ok)
-        })
+        });
+        self.tell_runs(&runs);
+        done
     }
 
     /// `/clear`: forget the thread's session and how full its context was, and say so.
@@ -4597,6 +4630,7 @@ impl Store {
                 self.mark_web(&t.id)?;
             }
         }
+        let runs = self.run_defaults()?;
         let res = self.mutate(|tx, events| {
             crate::notes::deleted(tx, &doomed.ids, doomed.project.as_ref().map(|p| &p.id))
                 .map_err(internal)?;
@@ -4623,6 +4657,7 @@ impl Store {
                     "answered",
                     "moves",
                     "stashes",
+                    "thread_extra",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -4663,6 +4698,8 @@ impl Store {
                     .map_err(internal)?;
                 tx.execute("DELETE FROM project_trust WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
+                tx.execute("DELETE FROM project_runs WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
@@ -4689,6 +4726,7 @@ impl Store {
             .map_err(internal)?;
             Ok(())
         });
+        self.tell_runs(&runs);
         self.release_doomed(doomed);
         res
     }
@@ -5138,6 +5176,90 @@ impl Store {
                 [days.to_string()],
             )
             .map_err(internal)?;
+        Ok(Response::Ok)
+    }
+
+    /// What `EphemeralEvent::RunDefaults` says.
+    pub fn run_defaults(&self) -> Result<RunDefaults, ProtoError> {
+        let rows = |sql| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = self.db.prepare(sql)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        };
+        let projects = rows("SELECT project_id, json FROM project_runs ORDER BY project_id")
+            .map_err(internal)?;
+        let extra =
+            rows("SELECT thread_id, '' FROM thread_extra ORDER BY thread_id").map_err(internal)?;
+        Ok(RunDefaults {
+            projects: projects
+                .into_iter()
+                .filter_map(|(id, json)| Some((ProjectId(id), serde_json::from_str(&json).ok()?)))
+                .collect(),
+            children: match self.config("child_effort").as_deref() {
+                Some("parent") => ChildEffort::Parent,
+                _ => ChildEffort::ModelDefault,
+            },
+            extra: extra.into_iter().map(|(id, _)| ThreadId(id)).collect(),
+        })
+    }
+
+    /// Tell every client what `RunDefaults` says now, if that is not what it said `before`.
+    fn tell_runs(&self, before: &RunDefaults) {
+        match self.run_defaults() {
+            Ok(now) if now != *before => self.kept(EphemeralEvent::RunDefaults(now)),
+            Ok(_) => {}
+            Err(e) => eprintln!("run defaults: {}", e.message),
+        }
+    }
+
+    fn set_project_runs(
+        &mut self,
+        project_id: &ProjectId,
+        runs: Option<RunsWith>,
+    ) -> Result<Response, ProtoError> {
+        self.exists("project", &project_id.0)?;
+        let model = runs.as_ref().and_then(|r| r.model.as_deref());
+        if model.is_some_and(|m| m.is_empty() || m.len() > MAX_MODEL) {
+            return Err(bad(format!("a model name has 1 to {MAX_MODEL} bytes")));
+        }
+        let before = self.run_defaults()?;
+        match runs {
+            Some(runs) => {
+                let json = serde_json::to_string(&runs).map_err(internal)?;
+                self.db.execute(
+                    "INSERT INTO project_runs(project_id, json) VALUES (?1, ?2)
+                     ON CONFLICT(project_id) DO UPDATE SET json = excluded.json",
+                    params![project_id.0, json],
+                )
+            }
+            None => self.db.execute(
+                "DELETE FROM project_runs WHERE project_id = ?1",
+                [&project_id.0],
+            ),
+        }
+        .map_err(internal)?;
+        self.tell_runs(&before);
+        Ok(Response::Ok)
+    }
+
+    fn set_child_effort(&mut self, children: ChildEffort) -> Result<Response, ProtoError> {
+        let before = self.run_defaults()?;
+        let parent = (children == ChildEffort::Parent).then_some("parent");
+        self.set_config("child_effort", parent)?;
+        self.tell_runs(&before);
+        Ok(Response::Ok)
+    }
+
+    fn set_thread_extra(&mut self, thread_id: &ThreadId, on: bool) -> Result<Response, ProtoError> {
+        self.thread_exists(thread_id)?;
+        let before = self.run_defaults()?;
+        let sql = if on {
+            "INSERT OR IGNORE INTO thread_extra(thread_id) VALUES (?1)"
+        } else {
+            "DELETE FROM thread_extra WHERE thread_id = ?1"
+        };
+        self.db.execute(sql, [&thread_id.0]).map_err(internal)?;
+        self.tell_runs(&before);
         Ok(Response::Ok)
     }
 
@@ -6951,6 +7073,164 @@ mod tests {
         let doomed = s.doom_thread(&t.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert_eq!(s.quiet(&t.id, 0, 0), Some(i64::MAX));
+    }
+
+    fn new_project(s: &mut Store, name: &str) -> Project {
+        let made = s.handle(Request::NewProject { name: name.into() });
+        let Ok(Response::Project(p)) = made else {
+            panic!("project")
+        };
+        p
+    }
+
+    fn runs(model: &str) -> RunsWith {
+        RunsWith {
+            provider: Provider::Codex,
+            model: Some(model.into()),
+            effort: Some(Effort::High),
+            extra: true,
+        }
+    }
+
+    fn set_runs(project_id: &ProjectId, runs: Option<RunsWith>) -> Request {
+        let project_id = project_id.clone();
+        Request::SetProjectRuns { project_id, runs }
+    }
+
+    #[test]
+    fn run_defaults_survive_a_restart_and_go_with_their_project() {
+        let dir = crate::temp::temp_dir("run-defaults");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let (a, b) = (new_project(&mut s, "A"), new_project(&mut s, "B"));
+        assert_eq!(s.run_defaults().unwrap(), RunDefaults::default());
+        assert_eq!(RunDefaults::default().children, ChildEffort::ModelDefault);
+        s.handle(set_runs(&a.id, Some(runs("first")))).unwrap();
+        s.handle(set_runs(&a.id, Some(runs("a")))).unwrap();
+        s.handle(set_runs(&b.id, Some(runs("b")))).unwrap();
+        s.handle(Request::SetChildEffort(ChildEffort::Parent))
+            .unwrap();
+        // No such project, and names that are no model's.
+        let gone = ProjectId("gone".into());
+        for bad in [
+            set_runs(&gone, Some(runs("m"))),
+            set_runs(&gone, None),
+            set_runs(&a.id, Some(runs(""))),
+            set_runs(&a.id, Some(runs(&"m".repeat(MAX_MODEL + 1)))),
+        ] {
+            assert!(s.handle(bad.clone()).is_err(), "{bad:?}");
+        }
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        let want = RunDefaults {
+            projects: vec![(a.id.clone(), runs("a")), (b.id.clone(), runs("b"))],
+            children: ChildEffort::Parent,
+            extra: Vec::new(),
+        };
+        let mut got = s.run_defaults().unwrap();
+        got.projects.sort_by_key(|(_, r)| r.model.clone());
+        assert_eq!(got, want);
+        s.handle(set_runs(&b.id, None)).unwrap();
+        let doomed = s.doom_project(&a.id).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        assert!(s.run_defaults().unwrap().projects.is_empty());
+    }
+
+    #[test]
+    fn the_extra_switch_stays_with_its_thread_and_harness() {
+        let dir = crate::temp::temp_dir("extra-switch");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let t = new_project(&mut s, "P").default_thread_id;
+        let turn = |thread_id: &ThreadId, on| Request::SetThreadExtra {
+            thread_id: thread_id.clone(),
+            on,
+        };
+        let on = |s: &Store| {
+            let mut ids = s.run_defaults().unwrap().extra;
+            ids.sort_by(|a, b| a.0.cmp(&b.0));
+            ids
+        };
+        let sorted = |ids: &[&ThreadId]| {
+            let mut ids: Vec<ThreadId> = ids.iter().map(|t| (*t).clone()).collect();
+            ids.sort_by(|a, b| a.0.cmp(&b.0));
+            ids
+        };
+        assert!(s.handle(turn(&ThreadId("gone".into()), true)).is_err());
+        s.handle(turn(&t, true)).unwrap();
+        s.handle(turn(&t, true)).unwrap();
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        assert_eq!(on(&s), std::slice::from_ref(&t));
+        // What the user starts has it too; a side chat and an agent's child never do.
+        let child = |s: &mut Store, origin| {
+            let made = s.child_thread(&t, origin, "Kid".into(), None, None, false);
+            let Ok(Response::Thread(kid)) = made else {
+                panic!("child")
+            };
+            kid.id
+        };
+        let fork = child(&mut s, ThreadOrigin::Fork);
+        let spawn = child(&mut s, ThreadOrigin::Spawn);
+        child(&mut s, ThreadOrigin::Side);
+        s.agent_child(&t, "Kid".into(), None, false, Default::default())
+            .unwrap();
+        assert_eq!(on(&s), sorted(&[&t, &fork, &spawn]));
+        // Another model of the same harness keeps it, another harness does not.
+        let pick = |provider| Request::SetThreadProvider {
+            thread_id: t.clone(),
+            provider,
+            model: Some("m".into()),
+        };
+        s.handle(pick(Provider::ClaudeCode)).unwrap();
+        assert_eq!(on(&s), sorted(&[&t, &fork, &spawn]));
+        s.handle(pick(Provider::Codex)).unwrap();
+        assert_eq!(on(&s), sorted(&[&fork, &spawn]));
+        s.handle(turn(&fork, false)).unwrap();
+        let doomed = s.doom_thread(&spawn).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        assert!(on(&s).is_empty());
+    }
+
+    /// Each change is told on the channel whose slow listeners are cut off, not on the one that
+    /// drops what they miss.
+    #[test]
+    fn every_change_of_the_run_defaults_is_told() {
+        let dir = crate::temp::temp_dir("run-defaults-told");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let p = new_project(&mut s, "P");
+        let t = p.default_thread_id.clone();
+        let mut seen = s.attach(None).unwrap();
+        let mut told = |s: &Store| {
+            let Ok(EphemeralEvent::RunDefaults(d)) = seen.kept_changes.try_recv() else {
+                panic!("nothing told")
+            };
+            assert_eq!(d, s.run_defaults().unwrap());
+            assert!(seen.kept_changes.try_recv().is_err(), "told twice");
+            assert!(seen.ephemeral.try_recv().is_err());
+        };
+        s.handle(set_runs(&p.id, Some(runs("m")))).unwrap();
+        told(&s);
+        s.handle(Request::SetChildEffort(ChildEffort::Parent))
+            .unwrap();
+        told(&s);
+        let on = true;
+        let thread_id = t.clone();
+        s.handle(Request::SetThreadExtra { thread_id, on }).unwrap();
+        told(&s);
+        s.child_thread(&t, ThreadOrigin::Fork, "Kid".into(), None, None, false)
+            .unwrap();
+        told(&s);
+        s.handle(Request::SetThreadProvider {
+            thread_id: t,
+            provider: Provider::Codex,
+            model: None,
+        })
+        .unwrap();
+        told(&s);
+        let doomed = s.doom_project(&p.id).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        told(&s);
     }
 
     /// What was said in a deleted thread is in no table any more, nor in the file.

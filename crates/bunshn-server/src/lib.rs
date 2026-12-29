@@ -2533,6 +2533,10 @@ async fn serve_connection(
     write_frame(&mut send, &limits).await?;
     let skills = ServerMsg::Ephemeral(EphemeralEvent::ListsSkills);
     write_frame(&mut send, &skills).await?;
+    let runs = lock(&core.store).run_defaults();
+    let runs = runs.map_err(|e| anyhow::anyhow!(e.message))?;
+    let runs = ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(runs));
+    write_frame(&mut send, &runs).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2733,7 +2737,8 @@ impl Follows {
             | EphemeralEvent::PlanLimitsChanged(_)
             | EphemeralEvent::VoiceProgress(_)
             | EphemeralEvent::AgentLimits(_)
-            | EphemeralEvent::ListsSkills => true,
+            | EphemeralEvent::ListsSkills
+            | EphemeralEvent::RunDefaults(_) => true,
         }
     }
 }
@@ -2791,6 +2796,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ListSkills { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        | Request::HarnessModels { .. }
         | Request::PlanLimits { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
@@ -2871,6 +2877,8 @@ fn lane(req: &Request) -> Lane {
         | Request::SetHandoff { .. }
         | Request::SetThreadAgent { .. }
         | Request::SetThreadEffort { .. }
+        | Request::SetThreadExtra { .. }
+        | Request::GoOnWith { .. }
         | Request::SetAgentAccess { .. } => Lane::Work,
         Request::ListForges
         | Request::ForgeSignIn { .. }

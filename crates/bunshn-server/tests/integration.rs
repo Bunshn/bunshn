@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ChildReport, ClientInfo,
-    ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
+    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildEffort, ChildOf, ChildReport,
+    ClientInfo, ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
     EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
     Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo,
     MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState,
-    Project, ProjectId, Provider, Rebased, Request, Response, Role, STEERED, ScratchPage,
-    ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId,
-    ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
+    Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
+    ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
+    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -10713,6 +10713,37 @@ async fn lagging_client_is_closed_and_catches_up() {
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     let snap = w.snapshot.expect("snapshot");
     assert!(snap.threads.iter().any(|t| t.title == last_title));
+    server.shutdown().await;
+}
+
+/// The next `RunDefaults` a client is told of.
+async fn next_run_defaults(rx: &mut ClientRx) -> RunDefaults {
+    let read = async {
+        loop {
+            if let ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(d)) = rx.recv().await.unwrap() {
+                return d;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("no run defaults arrived")
+}
+
+/// Sent once on each connection, and to every client after a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_client_hears_of_the_run_defaults() {
+    let data = temp_dir("data");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (_other_tx, mut other, _) = welcome(server.pairing(), None).await;
+    assert_eq!(next_run_defaults(&mut rx).await, RunDefaults::default());
+    assert_eq!(next_run_defaults(&mut other).await, RunDefaults::default());
+    let req = Request::SetChildEffort(ChildEffort::Parent);
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    for rx in [&mut rx, &mut other] {
+        assert_eq!(next_run_defaults(rx).await.children, ChildEffort::Parent);
+    }
     server.shutdown().await;
 }
 

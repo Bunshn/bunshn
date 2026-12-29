@@ -749,7 +749,8 @@ impl BunshnApp {
             | EphemeralEvent::VoiceProgress(_)
             | EphemeralEvent::RestartToUpdate
             | EphemeralEvent::AgentLimits(_)
-            | EphemeralEvent::ListsSkills => return,
+            | EphemeralEvent::ListsSkills
+            | EphemeralEvent::RunDefaults(_) => return,
         }
         cx.notify();
     }

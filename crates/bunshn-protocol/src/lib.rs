@@ -2607,6 +2607,37 @@ pub enum Request {
         /// every one starts the harnesses again.
         again: bool,
     },
+    /// The models of a harness and the effort levels of each, without a thread. Responds
+    /// `HarnessModels` (appended, v40). Send only to a server that announced
+    /// `EphemeralEvent::RunDefaults`.
+    HarnessModels {
+        provider: Provider,
+    },
+    /// What new threads of a project run on; `None` forgets it. Responds `Ok`, and every client
+    /// gets `RunDefaults`. Send only to a server that announced `EphemeralEvent::RunDefaults`.
+    SetProjectRuns {
+        project_id: ProjectId,
+        runs: Option<RunsWith>,
+    },
+    /// The effort of a sub-thread for which an agent names none. Responds `Ok`, and every client
+    /// gets `RunDefaults`. Send only to a server that announced `EphemeralEvent::RunDefaults`.
+    SetChildEffort(ChildEffort),
+    /// Go on with a thread that a limit stopped, on the harness and model picked. Responds `Ok`.
+    /// Send only to a server that announced `EphemeralEvent::RunDefaults`.
+    GoOnWith {
+        thread_id: ThreadId,
+        provider: Provider,
+        model: Option<String>,
+        effort: Option<Effort>,
+        extra: bool,
+    },
+    /// Turn the harness's own extra mode (`ExtraMode`) on or off for a thread. Responds `Ok`, and
+    /// every client gets `RunDefaults`. Send only to a server that announced
+    /// `EphemeralEvent::RunDefaults`.
+    SetThreadExtra {
+        thread_id: ThreadId,
+        on: bool,
+    },
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3186,7 +3217,9 @@ impl Request {
             | Request::TakeRemote { thread_id, .. }
             | Request::PreviewMove { thread_id }
             | Request::MoveThread { thread_id, .. }
-            | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
+            | Request::DeleteThreadStashed { thread_id, .. }
+            | Request::GoOnWith { thread_id, .. }
+            | Request::SetThreadExtra { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -3265,7 +3298,10 @@ impl Request {
             | Request::KeepNote { .. }
             | Request::PinNote { .. }
             | Request::SetMemory { .. }
-            | Request::ListClients => None,
+            | Request::ListClients
+            | Request::HarnessModels { .. }
+            | Request::SetProjectRuns { .. }
+            | Request::SetChildEffort(_) => None,
         }
     }
 }
@@ -3420,6 +3456,9 @@ pub enum Response {
     MovePreview(MovePreview),
     AgentLimits(AgentLimits),
     Skills(SkillList),
+    /// Appended, v40. Only answers `Request::HarnessModels`, which is sent only to a server
+    /// that announced `EphemeralEvent::RunDefaults`.
+    HarnessModels(Vec<HarnessModel>),
 }
 
 /// What one file of a project offers as actions.
@@ -3923,6 +3962,70 @@ pub enum EphemeralEvent {
     AgentLimits(AgentLimits),
     /// Sent once on each connection: this server answers `Request::ListSkills`.
     ListsSkills,
+    /// Sent once on each connection and again after each change: this server answers the requests
+    /// of `RunDefaults` (appended, v40). Send those only to a server that announced it. Older
+    /// clients skip it.
+    RunDefaults(RunDefaults),
+}
+
+/// A model of a harness and what it can run with (`Response::HarnessModels`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModel {
+    /// What `Thread.model` holds.
+    pub id: String,
+    pub name: String,
+    /// `None`: the harness does not say; empty: the model has none.
+    pub efforts: Option<Vec<EffortLevel>>,
+    pub default_effort: Option<Effort>,
+    /// The extra mode the model has, if any.
+    pub extra: Option<ExtraMode>,
+}
+
+/// A step of the effort scale as one harness has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffortLevel {
+    pub effort: Effort,
+    /// The harness's own word for it.
+    pub word: String,
+}
+
+/// A harness's own mode beside effort, such as sub-agents of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraMode {
+    pub name: String,
+    /// One line about what it does.
+    pub note: String,
+    /// The effort does not count while it is on.
+    pub replaces_effort: bool,
+}
+
+/// What a new thread runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsWith {
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    /// The extra mode is on.
+    pub extra: bool,
+}
+
+/// The stored defaults of a server, and which threads have the extra mode on. Not fields of
+/// `Project` and `Thread`: older clients could then not read the snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDefaults {
+    pub projects: Vec<(ProjectId, RunsWith)>,
+    pub children: ChildEffort,
+    pub extra: Vec<ThreadId>,
+}
+
+/// The effort of a sub-thread for which an agent names none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChildEffort {
+    /// The same as the parent's.
+    Parent,
+    /// The model's default, never above the parent's.
+    #[default]
+    ModelDefault,
 }
 
 /// The files that `Request::Speak` needs for one voice.
