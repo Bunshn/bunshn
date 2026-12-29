@@ -7293,6 +7293,10 @@ mod tests {
         drop(s);
         let s = Store::open(&db).unwrap();
         assert_eq!(s.agent_limits().priority, AgentPriority::BelowNormal);
+        // A value this version does not know.
+        let mut s = s;
+        s.set_config("agent_priority", Some("high")).unwrap();
+        assert_eq!(s.agent_limits().priority, AgentPriority::Normal);
     }
 
     #[test]
