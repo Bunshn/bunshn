@@ -837,6 +837,8 @@ mod tests {
                 version: Some("1".into()),
             }]),
             defaults: Vec::new(),
+            runs: Default::default(),
+            lists: Vec::new(),
             limits: l.map(|l| Reading::new(l, now())).into_iter().collect(),
             auto_resume: false,
             goal_cap: Default::default(),

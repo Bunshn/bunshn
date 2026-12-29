@@ -498,6 +498,8 @@ impl BunshnApp {
             .shown
             .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
         let p = &shown.permit;
+        // More for a sub-thread or a project than the agent has: setting by setting.
+        let over = crate::beyond::of(&a.tool_name, &a.input_json);
         let tile = div()
             .flex_none()
             .size(px(28.))
@@ -514,7 +516,8 @@ impl BunshnApp {
             .gap(px(8.))
             .px(px(14.))
             .pt(px(10.))
-            .when(!p.target.is_empty(), |d| {
+            .when_some(over.as_ref(), |d, over| d.child(over.render(&a.id.0, &pal)))
+            .when(over.is_none() && !p.target.is_empty(), |d| {
                 d.child(
                     div()
                         .text_size(px(crate::theme::text::MD))
@@ -522,10 +525,10 @@ impl BunshnApp {
                         .child(p.target.clone()),
                 )
             })
-            .when(!shown.rows.is_empty(), |d| {
+            .when(over.is_none() && !shown.rows.is_empty(), |d| {
                 d.child(shown.render(&a.id.0, &pal))
             })
-            .when(!p.short.is_empty(), |d| {
+            .when(over.is_none() && !p.short.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -620,7 +623,8 @@ impl BunshnApp {
             let env = self.env_of_project(&t.project_id);
             matches!(env.cfg.kind, crate::env::Kind::Local)
         });
-        let lasts = may_always(&a.tool_name, &a.input_json, own);
+        // Asked each time.
+        let lasts = may_always(&a.tool_name, &a.input_json, own) && over.is_none();
         let always = Button::new("always")
             .outline()
             .disabled(!live)
@@ -659,9 +663,10 @@ impl BunshnApp {
                         .min_w_0()
                         .text_size(px(crate::theme::text::LG))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(match asker(&a.input_json) {
-                            Some(who) => format!("{who} \u{b7} {}", p.title),
-                            None => p.title.clone(),
+                        .child(match (&over, asker(&a.input_json)) {
+                            (Some(over), _) => over.title.clone(),
+                            (None, Some(who)) => format!("{who} \u{b7} {}", p.title),
+                            (None, None) => p.title.clone(),
                         }),
                 ),
             body,

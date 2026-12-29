@@ -2,7 +2,7 @@
 //! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_client::turn::Detail;
-use bunshn_protocol::{AgentLimits, AgentPriority, Request, Response};
+use bunshn_protocol::{AgentLimits, AgentPriority, ChildEffort, EphemeralEvent, Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -2229,9 +2229,60 @@ impl BunshnApp {
                     .into_any_element(),
             );
         }
+        let children = self.child_effort_rows(pal, cx);
         div()
             .child(div().mt(px(14.)).child(card(pal, rows)))
+            .when(!children.is_empty(), |d| {
+                d.child(div().mt(px(14.)).child(card(pal, children)))
+            })
             .into_any_element()
+    }
+
+    /// The effort of sub-threads that agents start: each server keeps its own, one that says so.
+    fn child_effort_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const CHOICES: [(&str, ChildEffort); 2] = [
+            ("The model's default", ChildEffort::ModelDefault),
+            ("Same effort as the parent", ChildEffort::Parent),
+        ];
+        let known = self.envs.iter().filter(|e| e.connected());
+        let known = known.filter_map(|e| Some((e, e.runs.get()?.children)));
+        known
+            .enumerate()
+            .map(|(i, (env, now))| {
+                let env_id = env.cfg.id.clone();
+                let pick = RadioGroup::horizontal(("child-effort", i))
+                    .children(CHOICES.map(|(label, _)| Radio::new(label).label(label)))
+                    .selected_index(CHOICES.iter().position(|(_, c)| *c == now))
+                    .on_click(cx.listener(move |app, ix: &usize, _, cx| {
+                        app.set_child_effort(&env_id, CHOICES[*ix].1, cx);
+                    }));
+                let title = match self.envs.len() {
+                    1 => "Sub-threads that agents start".to_owned(),
+                    _ => format!("Sub-threads that agents start \u{b7} {}", env.cfg.name),
+                };
+                row(pal, &title, None, pick)
+            })
+            .collect()
+    }
+
+    fn set_child_effort(&mut self, env: &str, effort: ChildEffort, cx: &mut Context<Self>) {
+        let Some(e) = self.env_mut(env) else {
+            return;
+        };
+        let Some(mut told) = e.runs.get().cloned() else {
+            return;
+        };
+        // Shown at once; what the server says then holds.
+        told.children = effort;
+        e.runs.hear(&EphemeralEvent::RunDefaults(told));
+        if let Some(rx) = e.dispatch(Request::SetChildEffort(effort)) {
+            cx.spawn(async move |this, cx| {
+                let reply = rx.recv().await.ok();
+                this.update(cx, |app, cx| app.on_reply(reply, cx)).ok();
+            })
+            .detach();
+        }
+        cx.notify();
     }
 }
 

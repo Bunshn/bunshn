@@ -405,7 +405,7 @@ impl BunshnApp {
                     });
                     m.item(item.on_click(move |_, _, cx| {
                         app.update(cx, |app, cx| {
-                            (app.last_provider, app.last_model) = (p, None);
+                            app.last_provider = p;
                             let req = Request::GoOn {
                                 thread_id: id.clone(),
                                 provider: Some(p),

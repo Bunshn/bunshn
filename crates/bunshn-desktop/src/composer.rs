@@ -9,7 +9,7 @@ use bunshn_client::choices::{
 };
 use bunshn_protocol::{
     AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
-    ThreadStatus,
+    RunsWith, ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -200,10 +200,16 @@ impl BunshnApp {
             .filter(|_| !view.draft)
             .and_then(|t| self.models.get(&t.id).filter(|m| m.provider == t.provider))
             .filter(|m| !m.list.is_empty());
-        let default = self
-            .env_of_project(&view.project_id)
-            .default_label(view.provider);
-        model_list(view.provider, listed.map(|m| &m.list[..]), default)
+        let env = self.env_of_project(&view.project_id);
+        match listed {
+            // Its project's own config can add models.
+            Some(m) => model_list(
+                view.provider,
+                Some(&m.list),
+                env.default_label(view.provider),
+            ),
+            None => self.models_of(view.provider, env),
+        }
     }
 
     /// The label of the view's model: its listed label, else the id.
@@ -650,8 +656,7 @@ impl BunshnApp {
     ) {
         if let Some(d) = &mut self.draft {
             if let Some(m) = model {
-                d.model = m.clone();
-                self.last_model = m;
+                d.model = m;
             }
             if let Some(m) = mode {
                 d.mode = m;
@@ -679,14 +684,13 @@ impl BunshnApp {
     ) {
         if let Some(d) = &mut self.draft {
             if d.provider != provider {
-                d.provider = provider;
-                d.model = self
-                    .settings
-                    .default_models
-                    .get(crate::providers::key(provider))
-                    .cloned();
+                let mine = self.user_runs(provider);
+                if let Some(d) = &mut self.draft {
+                    (d.provider, d.model, d.effort, d.extra) =
+                        (provider, mine.model, mine.effort, mine.extra);
+                    self.draft_extras.remove(&d.to());
+                }
                 self.last_provider = provider;
-                self.last_model = d.model.clone();
                 self.sync_selects(window, cx);
                 cx.notify();
             }
@@ -698,14 +702,7 @@ impl BunshnApp {
         if thread.provider == provider {
             return;
         }
-        let req = Request::SetThreadProvider {
-            thread_id: thread.id.clone(),
-            provider,
-            model: None,
-        };
-        self.last_provider = provider;
-        self.last_model = None;
-        self.fire(req, cx);
+        self.switch_thread(thread.id.clone(), provider, None, cx);
     }
 
     pub(crate) fn set_project(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,9 +721,23 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(d) = &self.draft else {
+            return;
+        };
+        // What was not changed follows the project.
+        let was = RunsWith {
+            provider: d.provider,
+            model: d.model.clone(),
+            effort: d.effort,
+            extra: d.extra,
+        };
+        let fresh = (was == self.fresh_runs(&d.project_id)).then(|| self.fresh_runs(&project_id));
         let Some(d) = &mut self.draft else {
             return;
         };
+        if let Some(r) = fresh {
+            (d.provider, d.model, d.effort, d.extra) = (r.provider, r.model, r.effort, r.extra);
+        }
         (d.project_id, d.child) = (project_id, None);
         let to = d.to();
         self.fetch_git(cx);
@@ -745,14 +756,6 @@ impl BunshnApp {
             .filter(|h| Some(h.provider) == keep || self.settings.harness_enabled(h.key))
             .map(|h| (h.name, h.provider))
             .collect()
-    }
-
-    /// The model a new draft of `provider` starts with: its default from Settings, if set.
-    fn default_model(&self, provider: Provider) -> Option<String> {
-        self.settings
-            .default_models
-            .get(crate::providers::key(provider))
-            .cloned()
     }
 
     /// "New thread" in a project: its default thread or a fresh draft, per Settings.
@@ -784,25 +787,14 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let provider = self
-            .enabled_providers(None)
-            .iter()
-            .map(|(_, p)| *p)
-            .find(|p| *p == self.last_provider)
-            .or_else(|| self.enabled_providers(None).first().map(|(_, p)| *p))
-            .unwrap_or(self.last_provider);
-        let model = if provider == self.last_provider {
-            self.last_model.clone()
-        } else {
-            None
-        }
-        .or_else(|| self.default_model(provider));
+        let runs = self.fresh_runs(&project_id);
         let draft = Draft {
             project_id,
-            provider,
-            model,
+            provider: runs.provider,
+            model: runs.model,
             mode: PermissionMode::Default,
-            effort: None,
+            effort: runs.effort,
+            extra: runs.extra,
             child: None,
         };
         self.open_draft(draft, window, cx);

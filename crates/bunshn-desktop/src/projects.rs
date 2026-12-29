@@ -13,6 +13,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
+use crate::modelpick::PickTarget;
 use crate::prefs::{Page, card, heading, row};
 use crate::settings::NewOpens;
 use crate::sidebar::{icon, project_tile};
@@ -260,6 +261,25 @@ impl BunshnApp {
             let project_id = id.clone();
             app.fire(Request::SetProjectSingleThread { project_id, on }, cx);
         });
+        // One main thread's sub-threads follow that thread.
+        let announced = self.env_of_project(&p.id).runs.get().is_some();
+        let runs = (announced && !p.single_thread).then(|| {
+            let forget = self.project_runs(&p.id).map(|_| {
+                Button::new("project-runs-clear")
+                    .icon(icon("x"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Clear")
+                    .on_click(cx.listener(|app, _, _, cx| app.set_project_runs(None, cx)))
+            });
+            let control = div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(self.render_settings_pick(PickTarget::Project, 300., cx))
+                .children(forget);
+            row(pal, "New threads run on", None, control)
+        });
         let id = p.id.clone();
         let update = RadioGroup::horizontal("update-method")
             .child(Radio::new("update-merge").label("Merge"))
@@ -306,6 +326,7 @@ impl BunshnApp {
                 ),
                 single,
             ))
+            .children(runs)
             .child(
                 div()
                     .flex()

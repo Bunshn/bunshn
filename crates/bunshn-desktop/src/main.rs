@@ -10,6 +10,7 @@ mod ask;
 mod attach;
 mod automations;
 mod below;
+mod beyond;
 mod branchmenu;
 #[cfg(target_os = "linux")]
 mod browser;
@@ -64,6 +65,7 @@ mod pairphone;
 mod palette;
 mod panel;
 mod picker;
+mod picks;
 mod place;
 mod plans;
 mod prefs;
@@ -163,6 +165,8 @@ struct Draft {
     model: Option<String>,
     mode: PermissionMode,
     effort: Option<bunshn_protocol::Effort>,
+    /// The harness's own extra mode.
+    extra: bool,
     /// Set when the draft becomes a child of another thread.
     child: Option<ChildOf>,
 }
@@ -244,7 +248,10 @@ struct BunshnApp {
     complete_scroll: ScrollHandle,
     draft: Option<Draft>,
     last_provider: Provider,
-    last_model: Option<String>,
+    /// What was pasted into each message box and is not sent (`NotTyped`).
+    pasted: std::collections::HashMap<MessageTo, Vec<String>>,
+    /// The extra switch of new threads that are not sent, where the user set it.
+    draft_extras: std::collections::HashMap<MessageTo, bool>,
     settings: Settings,
     data_dir: PathBuf,
     /// A failed `desktop.json` read or write waiting to be shown, and whether this failure run
@@ -785,7 +792,8 @@ impl BunshnApp {
             mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
-            last_model: None,
+            pasted: Default::default(),
+            draft_extras: Default::default(),
             side_list: ListState::new(0, ListAlignment::Top, px(300.)),
             tl_list: {
                 let list = ListState::new(0, ListAlignment::Top, px(600.));
@@ -924,6 +932,7 @@ impl BunshnApp {
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
+            | Request::SetProjectRuns { project_id, .. }
             | Request::SetProjectActions { project_id, .. }
             | Request::SetProjectSetup { project_id, .. }
             | Request::SuggestActions { project_id }
@@ -1354,6 +1363,8 @@ impl BunshnApp {
         if self.attach_blocks(to, window, cx) {
             return;
         }
+        // Before the message, on the same connection.
+        self.tell_pasted(to, cx);
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
@@ -1417,7 +1428,7 @@ impl BunshnApp {
             self.tl.items.push(shown);
         }
         self.unsent.saved.sending(&u.to);
-        let reply = self.dispatch(req);
+        let reply = self.start_in_steps(&u, cx).or_else(|| self.dispatch(req));
         cx.spawn_in(window, async move |this, cx| {
             let reply = match reply {
                 Some(rx) => rx.recv().await.ok(),
@@ -1461,6 +1472,7 @@ impl BunshnApp {
         if !self.threads.iter().any(|x| x.id == id) {
             self.threads.push(t);
         }
+        self.draft_extras.remove(&u.to);
         if !self.starts_here(u) {
             return;
         }
@@ -1574,6 +1586,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
+                    (e.runs, e.lists) = Default::default();
                 }
             }
             NetEvent::Token(new) => {
@@ -1673,6 +1686,12 @@ impl BunshnApp {
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(ev @ EphemeralEvent::RunDefaults(_)) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.runs.hear(&ev);
+                }
+                cx.notify();
+            }
             NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
                 self.agent_limits.insert(env_id, limits);
                 cx.notify();
@@ -1999,6 +2018,8 @@ fn start_env(
         cmds: cmd_tx,
         harnesses: None,
         defaults: Vec::new(),
+        runs: Default::default(),
+        lists: Vec::new(),
         limits: Vec::new(),
         auto_resume: false,
         goal_cap: Default::default(),

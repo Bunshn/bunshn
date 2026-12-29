@@ -142,6 +142,13 @@ pub struct Env {
         Option<bunshn_protocol::ModelInfo>,
         Option<String>,
     )>,
+    /// What that server said new threads run on (`runs.rs`); says nothing with an older server.
+    pub runs: bunshn_client::choices::ServerRuns,
+    /// The models of each harness there (`HarnessModels`), once asked; `None` until answered.
+    pub lists: Vec<(
+        bunshn_protocol::Provider,
+        Option<Vec<bunshn_protocol::HarnessModel>>,
+    )>,
     /// The last reading of each harness's plan there.
     pub limits: Vec<bunshn_client::limits::Reading>,
     /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).

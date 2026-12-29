@@ -130,6 +130,11 @@ impl BunshnApp {
         if !u.is_empty() || self.has_attached(&u.to) {
             let s = u.setup.as_ref();
             if let (Some(d), Some(s)) = (&mut self.draft, s) {
+                // The switch is not saved with the text: what was set here, else none for
+                // another model than the one offered.
+                let same = (d.provider, &d.model) == (s.provider, &s.model);
+                let set = self.draft_extras.get(&u.to).copied();
+                d.extra = set.unwrap_or(d.extra && same);
                 (d.provider, d.mode, d.effort) = (s.provider, s.permission_mode, s.effort);
                 d.model.clone_from(&s.model);
             }
@@ -211,6 +216,9 @@ impl BunshnApp {
         self.keep_comment(cx);
         if let Some(old) = self.unsent.to.clone().filter(|old| *old != to) {
             self.move_attached(&old, &to, window, cx);
+            for text in self.pasted.remove(&old).unwrap_or_default() {
+                self.remember_paste(&to, text);
+            }
         }
         let old = self.unsent.to.replace(to);
         if let Some(old) = old.filter(|old| *old != there.to) {

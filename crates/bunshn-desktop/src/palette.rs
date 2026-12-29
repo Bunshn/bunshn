@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use bunshn_client::find;
-use bunshn_protocol::{ProjectId, Provider, Snippet, Thread, ThreadHits, ThreadId, ThreadStatus};
+use bunshn_protocol::{ProjectId, Snippet, Thread, ThreadHits, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -16,7 +16,6 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
-use crate::providers::HARNESSES;
 use crate::search;
 use crate::settings::Group;
 use crate::sidebar::{icon, rel_time};
@@ -26,8 +25,6 @@ use crate::windows::KeepWindow as _;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Root,
-    Models,
-    Harnesses,
     Groups,
     Agents,
 }
@@ -55,10 +52,8 @@ enum Act {
     AddEnvironment,
     Share,
     Pick(Mode),
-    SetModel(Option<String>),
     /// An agent by its name, as the composer's agent select picks it.
     SetAgent(String),
-    SetHarness(Provider),
     SetGroup(Group),
     Git(crate::git::GitCmd),
     Archive(ThreadId, bool),
@@ -323,31 +318,6 @@ impl BunshnApp {
         };
         let view = self.cview();
         match mode {
-            Mode::Models => {
-                if let Some(v) = &view {
-                    let now = self.model_display(v);
-                    for (label, id) in self.model_choices(v) {
-                        let m = &label;
-                        let cur = *m == now;
-                        let act = Act::SetModel(id);
-                        add(
-                            "Models",
-                            self.score(
-                                query,
-                                m,
-                                "cpu",
-                                None,
-                                if cur {
-                                    Right::Text("current".into())
-                                } else {
-                                    Right::None
-                                },
-                                act,
-                            ),
-                        );
-                    }
-                }
-            }
             Mode::Agents => {
                 let now = self.agent_label();
                 let names: Vec<String> = self
@@ -369,37 +339,6 @@ impl BunshnApp {
                                 Right::None
                             },
                             Act::SetAgent(name.clone()),
-                        ),
-                    );
-                }
-            }
-            Mode::Harnesses => {
-                let group = if self.begun() {
-                    "Another harness will not know what was said so far"
-                } else {
-                    "Harnesses"
-                };
-                for h in &HARNESSES {
-                    let p = h.provider;
-                    if !self.settings.harness_enabled(h.key)
-                        && view.as_ref().is_none_or(|v| v.provider != p)
-                    {
-                        continue;
-                    }
-                    let cur = view.as_ref().is_some_and(|v| v.provider == p);
-                    add(
-                        group,
-                        self.score(
-                            query,
-                            h.name,
-                            crate::providers::glyph(p),
-                            None,
-                            if cur {
-                                Right::Text("current".into())
-                            } else {
-                                Right::None
-                            },
-                            Act::SetHarness(p),
                         ),
                     );
                 }
@@ -664,21 +603,14 @@ impl BunshnApp {
                 );
                 if view.is_some() {
                     cmd(
-                        "Switch harness…",
-                        "sparkles",
-                        Right::None,
-                        Act::Pick(Mode::Harnesses),
-                    );
-                    cmd("Switch model…", "cpu", Right::None, Act::Pick(Mode::Models));
-                    if self.agent_label().is_some() {
-                        cmd("Switch agent…", "bot", Right::None, Act::Pick(Mode::Agents));
-                    }
-                    cmd(
-                        "Open model picker",
+                        "Switch harness or model…",
                         "cpu",
                         key(Cmd::PickModel),
                         Act::Run(Cmd::PickModel),
                     );
+                    if self.agent_label().is_some() {
+                        cmd("Switch agent…", "bot", Right::None, Act::Pick(Mode::Agents));
+                    }
                 }
                 if self
                     .selected_thread()
@@ -911,8 +843,6 @@ impl BunshnApp {
             .max_h(px(380.))
             .placeholder(match mode {
                 Mode::Root => "Search threads, messages, commands, projects…",
-                Mode::Models => "Switch model…",
-                Mode::Harnesses => "Switch harness…",
                 Mode::Groups => "Group sidebar by…",
                 Mode::Agents => "Switch agent…",
             })
@@ -1075,9 +1005,7 @@ impl BunshnApp {
                 self.open_add_env(window, cx);
             }
             Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
-            Act::SetModel(m) => self.set_options(Some(m), None, cx),
             Act::SetAgent(name) => self.pick_agent(&name, cx),
-            Act::SetHarness(p) => self.set_harness(p, window, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),
             Act::Archive(id, on) => self.archive(id, on, cx),
@@ -1100,6 +1028,25 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::{Act, Mode, fuzzy};
+
+    #[gpui_kit::test]
+    fn one_entry_switches_harness_and_model(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, _, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, crate::drawn::project("p", "t1"));
+            app.threads = vec![crate::drawn::working(1)];
+            app.selected = Some(app.threads[0].id.clone());
+            let rows = app.rows(Mode::Root, "", cx);
+            let labels: Vec<_> = rows
+                .iter()
+                .flat_map(|(_, r)| r)
+                .map(|(_, spec)| spec.label.to_string())
+                .filter(|l| l.contains("harness") || l.contains("model"))
+                .collect();
+            assert_eq!(labels, ["Switch harness or model\u{2026}"]);
+        });
+    }
 
     #[gpui_kit::test]
     fn no_project_opens_a_new_thread_and_cannot_be_removed(cx: &mut gpui_kit::TestAppContext) {
