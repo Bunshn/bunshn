@@ -620,7 +620,7 @@ impl Runs {
         // A command without a name is the agent's; an action is the user's.
         l.tree = Some(match l.run.action {
             Some(_) => job::contain_pty(&*child),
-            None => job::contain_pty_agent(&*child),
+            None => job::contain_pty_command(&*child),
         });
         l.screen = Screen::new(Answers(pty.typed.clone()));
         l.pty = Some(pty);
