@@ -432,8 +432,8 @@ impl State {
         projects.any(|p| Some(&p.id) == of && p.main_thread().is_some())
     }
 
-    /// It is for a project, not for a thread: also where a project keeps one main thread, which
-    /// all others go under.
+    /// It is for a project, not for a thread: also one that was moved to a project that keeps one
+    /// main thread, and so goes under it.
     fn movable(&self, to: &MessageTo) -> bool {
         match to {
             MessageTo::Child(ChildOf::Spawn(id)) => {
@@ -696,6 +696,10 @@ impl State {
     /// The open thread, with what is typed for it, is for another project.
     fn move_to(&mut self, project: ProjectId) -> Option<()> {
         let old = self.open.clone().filter(|to| self.movable(to))?;
+        // Its own project picked again moves nothing.
+        if self.project_of(&old) == Some(&project) {
+            return None;
+        }
         let p = self.projects.iter().find(|p| p.id == project)?;
         let to = match p.main_thread() {
             Some(id) if p.single_thread => MessageTo::Child(ChildOf::Spawn(id.clone())),
@@ -1121,7 +1125,7 @@ mod tests {
         choose(&mut s, Part::Checkout, "dev");
         s.type_text(shop.clone(), "Fix it".into());
         choose(&mut s, Part::Project, "One");
-        // All its threads go under the main one.
+        // One moved there goes under the main one.
         let under = MessageTo::Child(ChildOf::Spawn(tid("main")));
         assert_eq!(s.open, Some(under.clone()));
         let shown = s.shown_setup().unwrap();
@@ -1132,6 +1136,12 @@ mod tests {
         assert_eq!(s.typed(&shop), Unsent::nothing(shop.clone()));
         choose(&mut s, Part::Project, "Shop");
         assert_eq!((&s.open, &*s.typed(&shop).text), (&Some(shop), "Fix it"));
+
+        // New thread in "One" is beside the main one, and stays there when "One" is picked again.
+        let beside = MessageTo::New(ProjectId("one".into()));
+        s.show(beside.clone());
+        assert_eq!(s.pick(Part::Project, "one"), None);
+        assert_eq!(s.open, Some(beside));
 
         // One that belongs under a thread stays.
         s.show(MessageTo::Child(ChildOf::Fork(tid("d"), None)));
