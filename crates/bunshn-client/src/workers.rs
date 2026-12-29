@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_protocol::{
-    Goal, GoalStatus, LimitStop, Project, Provider, Role, Run, Thread, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, Workspace,
+    Goal, GoalStatus, HelperNow, LimitStop, Project, Provider, Role, Run, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Timeline, Workspace,
 };
 use serde_json::Value;
 
@@ -348,14 +348,15 @@ pub struct Call<'a> {
     pub ok: Option<bool>,
     pub began: i64,
     pub ended: Option<i64>,
-    /// What it did last (`helpers::Known::line`), "" if its harness does not tell.
-    pub now: &'a str,
+    /// What it did last (`helpers::Known::now`), `None` if its harness does not tell.
+    pub now: Option<&'a HelperNow>,
 }
 
 /// The output of a helper's call that somebody stopped.
 pub const INTERRUPTED: &str = "interrupted";
 
-/// The row of a helper. `open`: the turn it is in still goes on. No helper outlives that.
+/// The row of a helper. `open`: the turn it is in still goes on. A helper can work on after that:
+/// the server ends the call of one whose steps it knows once it is gone. Of others nothing is told.
 pub fn helper(under: &ThreadId, call: Call, open: bool) -> Worker {
     let v: Value = serde_json::from_str(call.input_json).unwrap_or(Value::Null);
     let title = field(&v, &["description", "title"])
@@ -368,14 +369,19 @@ pub fn helper(under: &ThreadId, call: Call, open: bool) -> Worker {
         .unwrap_or_else(|| Kind::Helper.word().to_owned());
     let result = one_line(call.output);
     let (state, line) = match call.ok {
-        None if open => (State::Working, call.now.to_owned()),
+        None if open || call.now.is_some() => {
+            let line = call.now.map(|n| n.line.clone());
+            (State::Working, line.unwrap_or_default())
+        }
         None => (State::Stopped, "Stopped".to_owned()),
         Some(false) if result == INTERRUPTED => (State::Stopped, "Stopped".to_owned()),
         Some(false) if result.is_empty() => (State::Failed, "No reply".to_owned()),
         Some(false) => (State::Failed, result),
         // Its last message is its result, without what the harness writes around that.
-        Some(true) if !call.now.is_empty() => (State::Done, call.now.to_owned()),
-        Some(true) => (State::Done, result),
+        Some(true) => {
+            let said = call.now.filter(|n| n.said && !n.line.is_empty());
+            (State::Done, said.map_or(result, |n| n.line.clone()))
+        }
     };
     Worker {
         of: Of::Helper(call.id.to_owned()),
@@ -891,7 +897,7 @@ mod tests {
             ok,
             began: at,
             ended: ok.map(|_| at + 72_000),
-            now: "",
+            now: None,
         };
         helper(&id("top"), call, true)
     }
@@ -999,7 +1005,7 @@ mod tests {
             ok: None,
             began: 0,
             ended: None,
-            now: "",
+            now: None,
         };
         let left = helper(&id("top"), call, false);
         assert_eq!((left.title.as_str(), left.state), ("look", State::Stopped));
@@ -1283,7 +1289,15 @@ mod tests {
 
     #[test]
     fn a_helper_says_what_it_does_and_then_its_last_message() {
-        let row = |ok, output, now, open| {
+        let row = |ok, output, now: &str, open| {
+            // The steps here are "Reading" and "Running".
+            let n = HelperNow {
+                call_id: "h".into(),
+                line: now.into(),
+                said: !now.starts_with('R'),
+                rev: 1,
+            };
+            let now = (!now.is_empty()).then_some(&n);
             let call = Call {
                 id: "h",
                 summary: "look",
@@ -1307,7 +1321,12 @@ mod tests {
         assert_eq!(done, is(State::Done, "found"));
         let stopped = is(State::Stopped, "Stopped");
         assert_eq!(row(Some(false), INTERRUPTED, "Reading", true), stopped);
-        assert_eq!(row(None, "", "Reading a.txt", false), stopped);
+        assert_eq!(row(None, "", "", false), stopped);
+        // It works on after the turn, and a step it left is not its result.
+        let doing = row(None, "", "Reading a.txt", false);
+        assert_eq!(doing, is(State::Working, "Reading a.txt"));
+        let done = row(Some(true), "found", "Running npm run dev", false);
+        assert_eq!(done, is(State::Done, "found"));
         let failed = row(Some(false), "no such agent", "Reading", true);
         assert_eq!(failed, is(State::Failed, "no such agent"));
     }

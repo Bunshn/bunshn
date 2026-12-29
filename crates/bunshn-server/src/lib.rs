@@ -26,6 +26,7 @@ mod goalcheck;
 mod grok;
 mod handoff;
 mod harness;
+mod helpers;
 mod http;
 mod identity;
 mod job;
@@ -2687,6 +2688,8 @@ async fn serve_connection(
     write_frame(&mut send, &limits).await?;
     let skills = ServerMsg::Ephemeral(EphemeralEvent::ListsSkills);
     write_frame(&mut send, &skills).await?;
+    let helpers = ServerMsg::Ephemeral(EphemeralEvent::ShowsHelpers);
+    write_frame(&mut send, &helpers).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2873,7 +2876,8 @@ impl Follows {
             EphemeralEvent::TextDelta { thread_id, .. }
             | EphemeralEvent::ReasoningDelta { thread_id, .. }
             | EphemeralEvent::RunChanged { thread_id, .. }
-            | EphemeralEvent::RunRemoved { thread_id, .. } => self.threads.contains(thread_id),
+            | EphemeralEvent::RunRemoved { thread_id, .. }
+            | EphemeralEvent::HelperChanged { thread_id, .. } => self.threads.contains(thread_id),
             EphemeralEvent::TerminalOutput { thread_id, .. } => terminal(thread_id, None),
             EphemeralEvent::RunOutput { thread_id, id, .. } => terminal(thread_id, Some(*id)),
             EphemeralEvent::TerminalExited { .. }
@@ -2888,6 +2892,7 @@ impl Follows {
             | EphemeralEvent::VoiceProgress(_)
             | EphemeralEvent::AgentLimits(_)
             | EphemeralEvent::ListsSkills
+            | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::RunDefaults(_) => true,
         }
     }

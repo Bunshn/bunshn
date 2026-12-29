@@ -203,6 +203,10 @@ flowchart TD
   parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
+- **Helpers** are agents that Claude Code or Codex starts by itself. The row of one says what it
+  does now; click it to read its steps and messages in the side panel, also after it has ended. You
+  cannot write to a helper. Of a long one, only the latest steps are kept. With the other agents, the
+  row opens in place with what the helper was asked and what it answered.
 - **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
   neither read nor settled. **N finished** below them opens the list of all.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
@@ -421,7 +425,7 @@ window closes its tools; "+" opens them again. Sub-thread and Preview stay in th
 | Tab | Shows |
 |---|---|
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
-| Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
+| Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box; of a helper, its steps and messages |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |

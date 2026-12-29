@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::turn::{self as rule, Did, Event, Is, Kind, Layout, State as Goes, Turn};
-use bunshn_protocol::{Approval, ThreadStatus};
+use bunshn_protocol::{Approval, ThreadId, ThreadStatus};
 
 use crate::chat::{Detail, Item, LinePart, Shown, changed};
 use crate::log::{Answered, Log, Row, Stretch, step as step_of, turn_key};
@@ -71,6 +71,10 @@ pub struct Chat<'a> {
     /// For each row its number, and that of the row that comes next.
     pub numbers: Vec<i64>,
     pub reports: Newest,
+    /// What the user opened and folded.
+    pub folds: Option<&'a HashMap<String, bool>>,
+    /// The chat of a helper of this thread: read only, and its turns are open.
+    pub helper: Option<&'a ThreadId>,
 }
 
 impl<'a> Chat<'a> {
@@ -181,12 +185,11 @@ impl Inner {
                 t.finished_at.map(|end| end - began)
             }),
         };
-        // They are kept with the end of the chat, also those of a part of it.
-        let folds = self.state.log().map(|log| &log.folds);
-        let opened = |key: &str| folds.and_then(|f| f.get(key)).copied();
+        let opened = |key: &str| chat.folds.and_then(|f| f.get(key)).copied();
         let head = turn_key(turn.n);
         let detail = chat.detail.into();
-        let mut l = rule::lay_out(&its, detail, opened(&head));
+        let by_itself = chat.helper.map(|_| true);
+        let mut l = rule::lay_out(&its, detail, opened(&head).or(by_itself));
         // What a search found is on screen, unless the user has folded it since.
         let hides = |l: &Layout| {
             let sought =
@@ -283,6 +286,8 @@ impl Inner {
             sought: None,
             numbers: numbers(log),
             reports: newest(log),
+            folds: None,
+            helper: None,
         };
         let turns = log.stretches();
         let Some(turn) = turns.last() else {
@@ -351,7 +356,7 @@ impl Inner {
                     leads.extend(s.lead.as_deref());
                     let open = last && !chat.idle && chat.part == 0;
                     let call = &*s.call_id;
-                    if let Some(w) = state.step_worker(s, log, open, self.online()) {
+                    if let Some(w) = state.step_worker(chat.helper, s, log, open, self.online()) {
                         let key = chat.numbered(chat.numbers[i]);
                         out.push(Piece {
                             event: Event::Worker { call: Some(call) },
@@ -490,7 +495,9 @@ impl Core {
         if open {
             me.opened_report(&key);
         }
-        if let Some(id) = me.state.open_thread().map(|t| t.id.clone()) {
+        if !me.state.helpers.fold(&key, open)
+            && let Some(id) = me.state.open_thread().map(|t| t.id.clone())
+        {
             me.state
                 .on_log(&id, |log, _| _ = log.folds.insert(key, open));
         }

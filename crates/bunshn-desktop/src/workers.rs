@@ -2,10 +2,10 @@
 //! line above the message box, and the Work card of the Session tab.
 
 use bunshn_client::asks::asked_at;
+use bunshn_client::helpers::Known;
 use bunshn_client::words::{field, one_line, own_tool, permit, step_run};
 use bunshn_client::workers::{
-    self, Call, Kind, Line, Mark, Now, Of, State, Turn, Work, Worker, apart, beside, is_helper,
-    is_wait,
+    self, Kind, Line, Mark, Now, Of, State, Turn, Work, Worker, apart, beside, is_helper, is_wait,
 };
 use bunshn_protocol::{Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
@@ -168,7 +168,7 @@ impl BunshnApp {
                     below,
                 ));
             }
-            all.extend(tl.into_iter().flat_map(|tl| helpers(t, tl)));
+            all.extend(tl.into_iter().flat_map(|tl| helpers(t, tl, &self.helpers)));
         }
         // Those of its sub-threads show in their own chats: the phone knows no others either.
         let root = self.thread_dir(top);
@@ -522,16 +522,22 @@ impl BunshnApp {
         }
     }
 
-    /// A click on a row: a sub-thread's chat beside this one, a command's terminal, or what a
-    /// helper was asked and said.
+    /// A click on a row: a sub-thread's chat beside this one, a command's terminal, or a
+    /// helper's steps. Where those are not known, the row unfolds what it was asked and said.
     fn open_worker(&mut self, of: &Of, window: &mut Window, cx: &mut Context<Self>) {
         match of {
             Of::Thread(id) => self.open_kid_panel(id.clone(), window, cx),
             Of::Command(run) => self.show_terminal(*run, cx),
             Of::Helper(call) => {
+                let top = self.selected.clone();
+                let top = top.filter(|id| self.helpers.opens(id, call));
                 let its = |i: &&mut Item| matches!(i, Item::Tool(t) if t.call_id == *call);
                 if let Some(Item::Tool(t)) = self.tl.items.iter_mut().find(its) {
-                    t.expanded = !t.expanded;
+                    // Unfolded before its steps were known, it folds as they open.
+                    t.expanded = top.is_none() && !t.expanded;
+                }
+                if let Some(top) = top {
+                    return self.open_helper(top, call.clone(), window, cx);
                 }
                 cx.notify();
             }
@@ -549,6 +555,11 @@ impl BunshnApp {
         let own = self.selected.as_ref() == Some(&under);
         self.show_in_main(window, cx, move |app, window, cx| match &of {
             Of::Thread(id) => app.select(id.clone(), window, cx),
+            Of::Helper(call)
+                if app.helpers.opens(&under, call) && app.chat_of(&under).is_some() =>
+            {
+                app.open_helper(under, call.clone(), window, cx)
+            }
             // It is in the chat of its own thread.
             _ if !own => app.select(under, window, cx),
             Of::Helper(call) => app.show_helper(call, cx),
@@ -586,6 +597,7 @@ impl BunshnApp {
         let group = SharedString::from(format!("worker-{row}"));
         let head = div()
             .id(("worker", row as usize))
+            .debug_selector(|| format!("worker-{}", w.title))
             .group(group.clone())
             .flex()
             .items_center()
@@ -899,23 +911,19 @@ impl BunshnApp {
 }
 
 /// The helpers in what is loaded of a thread's chat.
-fn helpers<'a>(t: &'a Thread, tl: &'a TimelineState) -> impl Iterator<Item = Worker> + 'a {
+fn helpers<'a>(
+    t: &'a Thread,
+    tl: &'a TimelineState,
+    known: &'a Known,
+) -> impl Iterator<Item = Worker> + 'a {
     let latest = tl.turn_start(tl.items.len());
     let all = tl.items.iter().enumerate();
     all.filter_map(move |(ix, i)| match i {
         // One that waits for approval has not begun.
         Item::Tool(c) if is_helper(&c.name) && !tl.asked(ix) => {
-            let call = Call {
-                id: &c.call_id,
-                summary: &c.summary,
-                input_json: &c.input_json,
-                output: c.output.as_deref().unwrap_or_default(),
-                ok: c.ok,
-                began: c.started_at,
-                ended: c.finished_at,
-            };
             let open = t.status != ThreadStatus::Idle && ix >= latest;
-            Some(workers::helper(&t.id, call, open))
+            let now = known.now(&t.id, &c.call_id);
+            Some(crate::helpers::worker(&t.id, c, now, open))
         }
         _ => None,
     })

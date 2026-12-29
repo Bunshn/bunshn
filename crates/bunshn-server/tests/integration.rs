@@ -26446,3 +26446,256 @@ async fn go_on_with_switches_and_keeps_the_goal_going() {
     assert_eq!((count(stops), count(on)), (0, 1));
     server.shutdown().await;
 }
+
+async fn helper_steps(rig: &mut Rig, call: &str) -> bunshn_protocol::HelperSteps {
+    let req = Request::GetHelper {
+        thread_id: rig.thread.clone(),
+        call_id: call.into(),
+        after: 0,
+    };
+    match rig.call(req).await {
+        Response::Helper(h) => h,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A helper's messages, and its steps as `(name, ok)`.
+fn helper_did(h: &bunshn_protocol::HelperSteps) -> (Vec<&str>, Vec<(&str, Option<bool>)>) {
+    let said = h.messages.iter().map(|m| m.text.as_str());
+    let did = h.tool_calls.iter().map(|c| (c.name.as_str(), c.ok));
+    (said.collect(), did.collect())
+}
+
+/// The lines of `HelperChanged` that the connection gets before the answer to a request, and how
+/// often it is told that the server shows helpers.
+async fn helper_news(rig: &mut Rig) -> (Vec<(String, String)>, usize) {
+    let (id, req) = (u64::MAX, Request::ListProjects);
+    rig.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    let (mut lines, mut shows) = (Vec::new(), 0);
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Response { id: got, .. } if got == id => return (lines, shows),
+            ServerMsg::Ephemeral(EphemeralEvent::HelperChanged { helper, .. }) => {
+                lines.push((helper.call_id, helper.line));
+            }
+            ServerMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => shows += 1,
+            other => rig.absorb(other),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_keeps_what_its_sub_agents_do() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.thread = rig.new_thread("helpers").await;
+    let thread = rig.thread.clone();
+    let mut other = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    let follow = |threads| Request::Follow {
+        threads,
+        terminals: Vec::new(),
+    };
+    assert_eq!(other.call(follow(Vec::new())).await, Response::Ok);
+    let mut third = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    assert_eq!(helper_news(&mut third).await.1, 1);
+    assert_eq!(third.call(follow(vec![thread.clone()])).await, Response::Ok);
+
+    rig.prompt("[helpers]").await;
+    rig.wait_idle_after_turn().await;
+    let lines = helper_news(&mut third).await.0;
+    assert!(
+        lines.contains(&("toolu_a".into(), "Reading a.txt".into())),
+        "{lines:?}"
+    );
+    assert!(helper_news(&mut other).await.0.is_empty());
+
+    let a = helper_steps(&mut rig, "toolu_a").await;
+    let said = |x| {
+        let asked = format!("Read {x}.txt, then echo hello-{x}.");
+        [asked, format!("I will read {x}.txt.")]
+    };
+    let [asked, will] = said("a");
+    assert_eq!(
+        helper_did(&a),
+        (
+            vec![asked.as_str(), will.as_str(), "a.txt has alpha."],
+            vec![("Read", Some(true)), ("Bash", Some(true))]
+        )
+    );
+    assert_eq!(a.messages[0].role, Role::User);
+    assert_eq!(a.tool_calls[0].after_message_id, a.messages[1].id);
+    let b = helper_steps(&mut rig, "toolu_b").await;
+    let [asked, will] = said("b");
+    assert_eq!(
+        helper_did(&b),
+        (
+            vec![asked.as_str(), will.as_str(), "b.txt has one."],
+            vec![("Read", Some(true)), ("Bash", Some(false))]
+        )
+    );
+    // The thread has nothing of them but the calls.
+    let t = rig.timeline().await;
+    let calls: Vec<_> = t.tool_calls.iter().map(|c| c.call_id.as_str()).collect();
+    assert_eq!(calls, ["toolu_a", "toolu_b"]);
+    let texts: Vec<_> = t.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["[helpers]", "Both are done."]);
+    assert!(rig.fake_log().contains("forward_subagent_text=1"));
+
+    // A helper of a helper is one of its own, and a step of the one above.
+    rig.prompt("[nested]").await;
+    rig.wait_idle_after_turn().await;
+    let outer = helper_steps(&mut rig, "toolu_outer").await;
+    assert_eq!(
+        helper_did(&outer).1,
+        [("Read", Some(true)), ("Agent", Some(true))]
+    );
+    let inner = helper_steps(&mut rig, "toolu_inner").await;
+    assert_eq!(
+        helper_did(&inner),
+        (
+            vec!["Run echo deep.", "It printed deep."],
+            vec![("PowerShell", Some(true))]
+        )
+    );
+
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    assert_eq!(helper_steps(&mut rig, "toolu_a").await, a);
+    let rows = || -> i64 {
+        let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+        let sql = "SELECT (SELECT COUNT(*) FROM helpers) + (SELECT COUNT(*) FROM helper_steps)";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert!(rows() > 0);
+    let gone = Request::DeleteThread { thread_id: thread };
+    assert_eq!(rig.call(gone).await, Response::Ok);
+    assert_eq!(rows(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_keeps_what_its_sub_agents_do() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("[helpers]").await;
+    rig.wait_idle_after_turn().await;
+    let rows = |t: bunshn_protocol::Timeline| -> Vec<(String, String, Option<bool>, String)> {
+        let row = |c: bunshn_protocol::ToolCall| {
+            let output = c.output_excerpt.unwrap_or_default();
+            (c.call_id, c.input_summary, c.ok, output)
+        };
+        t.tool_calls.into_iter().map(row).collect()
+    };
+    let row = |id: &str, title: &str, ok, out: &str| (id.into(), title.into(), ok, out.into());
+    let a = row("agent-a", "Read a", Some(true), "I read a.txt.");
+    let t = rig.timeline().await;
+    let texts: Vec<_> = t.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts[1..], ["[helpers]", "Both are started."]);
+    assert_eq!(
+        rows(t),
+        [a.clone(), row("agent-b", "Read b", None, "")],
+        "the turn's end leaves the one that works on"
+    );
+    let pairing = server.pairing().clone();
+    let thread = rig.thread.clone();
+    let now = || async {
+        let (_tx, _rx, w) = connect(&pairing, None).await.unwrap();
+        let threads = w.snapshot.unwrap().threads;
+        let t = threads.into_iter().find(|t| t.id == thread).unwrap();
+        (t.status, t.unread_at, t.updated_at)
+    };
+    let before = now().await;
+    assert_eq!(before.0, ThreadStatus::Idle);
+
+    rig.events.clear();
+    rig.go_on();
+    rig.wait_event(
+        |e| matches!(e, Event::ToolCallFinished { call_id, .. } if call_id == "agent-b"),
+    )
+    .await;
+    assert_eq!(now().await, before);
+    let b = row("agent-b", "Read b", Some(true), "I read b.txt.");
+    assert_eq!(rows(rig.timeline().await), [a, b]);
+
+    let steps = helper_steps(&mut rig, "agent-a").await;
+    assert_eq!(
+        helper_did(&steps),
+        (
+            vec!["I will read a.txt.", "I read a.txt."],
+            vec![("shell", Some(true))]
+        )
+    );
+    assert_eq!(steps.tool_calls[0].input_summary, "cat a.txt");
+    let steps = helper_steps(&mut rig, "agent-b").await;
+    assert_eq!(
+        helper_did(&steps),
+        (
+            vec!["I read b.txt."],
+            vec![("shell", Some(true)), ("subagent", Some(false))]
+        )
+    );
+    let nested = &steps.tool_calls[1];
+    assert_eq!(
+        (
+            nested.input_summary.as_str(),
+            nested.output_excerpt.as_deref()
+        ),
+        ("Look deeper", Some("interrupted"))
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_ends_the_helpers_that_stop_ends() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[held helpers]").await;
+    rig.wait_event(
+        |e| matches!(e, Event::ToolCallStarted { call_id, .. } if call_id == "toolu_fg"),
+    )
+    .await;
+    rig.settle().await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    rig.wait_idle_after_turn().await;
+    let rows: Vec<_> = (rig.timeline().await.tool_calls.into_iter())
+        .map(|c| (c.call_id, c.ok))
+        .collect();
+    assert_eq!(
+        rows,
+        [("toolu_bg".into(), None), ("toolu_fg".into(), Some(false))]
+    );
+    let fg = helper_steps(&mut rig, "toolu_fg").await;
+    assert_eq!(helper_did(&fg).1, [("Read", Some(false))]);
+    let bg = helper_steps(&mut rig, "toolu_bg").await;
+    assert_eq!(helper_did(&bg).1, [("Read", None)]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_ends_the_agents_that_its_exit_ends() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("[helpers]").await;
+    rig.wait_idle_after_turn().await;
+    let agent_b = |t: bunshn_protocol::Timeline| {
+        let c = t.tool_calls.into_iter().find(|c| c.call_id == "agent-b");
+        let c = c.expect("agent-b");
+        (c.ok, c.output_excerpt)
+    };
+    assert_eq!(agent_b(rig.timeline().await), (None, None), "it works on");
+    rig.events.clear();
+    std::fs::write(rig.dir.join("die"), "").unwrap();
+    rig.wait_event(
+        |e| matches!(e, Event::ToolCallFinished { call_id, .. } if call_id == "agent-b"),
+    )
+    .await;
+    let gone = (Some(false), Some("interrupted".to_owned()));
+    assert_eq!(agent_b(rig.timeline().await), gone);
+    server.shutdown().await;
+}

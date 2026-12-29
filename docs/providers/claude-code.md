@@ -49,7 +49,7 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 | `system/api_retry` with an object that holds `resets_at` | Claude waits for the limit by itself: the same card, until the next `message_start`. The field's name is not documented, so it is recognised by its contents. |
 | `result` | End of turn, see below. |
 
-Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Bunshn does not show them (the Task tool call is the card). A web tool in one marks the thread as having used the web.
+Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent, a helper: the id is that of the `Agent` (once `Task`) call that started it, also while it works in the background, and of a helper's own helper the call inside that one (`spawn_depth` 2). They are no part of the thread; `helpers.rs` keeps their steps and texts under that id. By default only `tool_use` and `tool_result` come. With `--forward-subagent-text`, or `CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1`, text and thinking come too; Bunshn sets the variable, which a Claude without it ignores. They never stream: no `stream_event` has a parent. Recorded with 2.1.358. A web tool in one marks the thread as having used the web. A helper's call that goes to the background answers with `tool_use_result.status` `async_launched`; its step ends with the `task_notification` for it. When a turn ends, Bunshn ends the rows of its helpers as interrupted, but for background agents.
 
 ## stdin
 

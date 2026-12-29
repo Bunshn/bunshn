@@ -333,6 +333,7 @@ impl BunshnApp {
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
             self.keep_written();
+            self.kids.helper = None;
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
             self.takeover_leave();
@@ -489,6 +490,7 @@ impl BunshnApp {
         }
         if tab == PanelTab::Thread {
             self.kids.panel = None;
+            self.kids.helper = None;
         }
         if tab == PanelTab::Handoff {
             self.takeover_close();
@@ -515,12 +517,26 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// What the sub-thread tab shows, by its title: a sub-thread's chat or a helper's steps.
+    fn thread_tab(&self) -> Option<SharedString> {
+        let helper = self.helper_shown().map(|(p, _)| p.title.clone());
+        helper.or_else(|| Some(self.kid_in_panel()?.title.clone().into()))
+    }
+
+    /// [`PanelTab::label`], for what the tab holds now.
+    pub(crate) fn tab_label(&self, tab: PanelTab) -> &'static str {
+        match tab {
+            PanelTab::Thread if self.kids.helper.is_some() => "Helper",
+            tab => tab.label(),
+        }
+    }
+
     /// The tool to draw in front of `strip`: one with nothing to show gives way.
     pub(crate) fn front_tool(&self, strip: Strip) -> PanelTab {
         // Show the Preview tab while it has content.
         match self.settings.places.front(strip) {
             PanelTab::Preview if !self.preview => PanelTab::Context,
-            PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
+            PanelTab::Thread if self.thread_tab().is_none() => PanelTab::Context,
             PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
             t => t,
@@ -533,7 +549,7 @@ impl BunshnApp {
         tabs.iter()
             .copied()
             .filter(|&t| t != PanelTab::Preview || self.preview)
-            .filter(|&t| t != PanelTab::Thread || self.kid_in_panel().is_some())
+            .filter(|&t| t != PanelTab::Thread || self.thread_tab().is_some())
             .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
             .filter(|&t| t != PanelTab::Log || self.pull.log.is_some())
             .collect()
@@ -549,10 +565,8 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let shown = self.shown_tabs(strip);
-        // The sub-thread tab is named after the sub-thread it shows.
-        let kid_title = self
-            .kid_in_panel()
-            .map(|t| SharedString::from(t.title.clone()));
+        // The sub-thread tab is named after the sub-thread or helper it shows.
+        let kid_title = self.thread_tab();
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.

@@ -111,6 +111,7 @@ import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Voice
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
+import uniffi.bunshn_mobile_core.WorkerState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,7 +163,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     val open = { worker: Worker ->
         when (worker.kind) {
             WorkerKind.SUB_THREAD -> if (!app.held()) core.open(worker.id)
-            WorkerKind.HELPER -> step = worker.id
+            // Without steps to read, what went in and came back.
+            WorkerKind.HELPER -> if (!worker.opens) step = worker.id else if (!app.held()) core.openHelper(worker.under, worker.id)
             WorkerKind.COMMAND -> commands = worker.id.toLong()
         }
     }
@@ -177,6 +179,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         }
     }
     BackHandler(onBack = leave)
+    // A helper's chat is only read.
+    val helper = chat.helper
 
     // Read each finished reply aloud. A new turn (or leaving) cancels the reading.
     var before by remember(chat.key) { mutableStateOf(chat.status) }
@@ -222,8 +226,11 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 navigationIcon = {
                     IconButton(leave) { Icon(painterResource(R.drawable.arrow_left), "Back") }
                 },
-                title = { if (chat.title.isNotEmpty()) Title(chat) { sheet = true } },
+                title = {
+                    if (helper != null) HelperTitle(helper) else if (chat.title.isNotEmpty()) Title(chat) { sheet = true }
+                },
                 actions = {
+                    if (helper != null) return@TopAppBar
                     if (chat.changes > 0u) IconButton({ diff = ALL }) {
                         Icon(
                             painterResource(R.drawable.file_diff), "All changes",
@@ -241,6 +248,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
         bottomBar = {
+            if (helper != null) return@Scaffold
             val asked = remember(version) { core.strip(emptyList()) != null }
             // Before the list is laid out it is not known what is in sight.
             val laid = sight != null || chat.missing || chat.items.isEmpty()
@@ -325,6 +333,23 @@ private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
         part(this, R.drawable.folder, chat.project)
         part(this, R.drawable.git_branch, chat.branch)
         chat.used?.context?.let { Fullness(it, small) }
+    }
+}
+
+@Composable
+private fun HelperTitle(helper: Worker) = Column {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
+    Text(
+        helper.title, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Helper", color = muted, style = small)
+        StateMark(helper.state, 0u)
+        Text(ranFor(helper), color = muted, style = small, maxLines = 1)
+        // The step that runs is not among the others yet.
+        if (helper.state == WorkerState.WORKING) Text(helper.line, color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

@@ -223,7 +223,18 @@ impl Live {
                     self.plans.insert(thread_id.clone(), task(entries));
                 }
             }
-            Event::TurnCompleted { thread_id, .. } | Event::ThreadDeleted { thread_id } => {
+            Event::TurnCompleted { thread_id, .. } => {
+                self.plans.remove(thread_id);
+                // A helper whose steps are known works on, until its call ends.
+                if let Some(steps) = self.steps.get_mut(thread_id) {
+                    let known = |call: &str| state.helpers.known.now(thread_id, call).is_some();
+                    steps.retain(|s| matches!(s.does, Does::Helper(_)) && known(&s.call));
+                    if steps.is_empty() {
+                        self.steps.remove(thread_id);
+                    }
+                }
+            }
+            Event::ThreadDeleted { thread_id } => {
                 self.plans.remove(thread_id);
                 self.steps.remove(thread_id);
             }
@@ -489,6 +500,7 @@ impl Live {
                     ok: None,
                     began,
                     ended: None,
+                    now: state.helpers.known.now(id, &s.call),
                 };
                 Some(workers::helper(id, call, true))
             }

@@ -1407,7 +1407,15 @@ impl CodexAdapter {
     /// The app-server exited: every turn it was running fails, and the next turn starts a
     /// new process (which resumes the Codex threads).
     fn on_exit(&self, generation: u64, rpc_tail: String) {
-        lock(&self.0.agents).retain(|_, a| a.generation != generation);
+        let mut agents = lock(&self.0.agents);
+        let gone = agents.values().filter(|a| a.generation == generation);
+        let gone: HashSet<ThreadId> = gone.map(|a| a.thread.clone()).collect();
+        agents.retain(|_, a| a.generation != generation);
+        let left: HashSet<String> = agents.keys().cloned().collect();
+        drop(agents);
+        for t in gone {
+            lock(&self.0.store).helpers_gone(&t, |id| left.contains(id));
+        }
         let threads: Vec<ThreadId> = lock(&self.0.runs)
             .iter()
             .filter(|(_, r)| r.generation == generation && r.turn.is_some())
@@ -1642,6 +1650,13 @@ impl CodexAdapter {
             "serverRequest/resolved" => self.handle_notification(thread_id, method, p),
             _ => {}
         }
+        let ours = |a: &str| self.is_below(thread_id, a);
+        crate::helpers::codex_below(&self.0.store, thread_id, method, p, ours);
+    }
+
+    fn is_below(&self, thread_id: &ThreadId, agent: &str) -> bool {
+        let agents = lock(&self.0.agents);
+        agents.get(agent).is_some_and(|a| a.thread == *thread_id)
     }
 
     /// The thread may only read now. An agent started in an earlier mode can still ask.
@@ -1707,7 +1722,10 @@ impl CodexAdapter {
                 }
                 if method == "thread/deleted" {
                     let id = params["threadId"].as_str().unwrap_or_default();
-                    lock(&self.0.agents).remove(id);
+                    let gone = lock(&self.0.agents).remove(id);
+                    if let Some(a) = gone {
+                        lock(&self.0.store).helpers_gone(&a.thread, |other| other != id);
+                    }
                 }
                 if let Some(t) = self.thread_of(&params) {
                     // Also of a turn that was given up.
@@ -1785,6 +1803,8 @@ impl CodexAdapter {
             let rank = self.run(thread_id, |r| r.rank);
             self.adopt(thread_id, &p["item"], rank, false);
             lock(&self.0.store).web_below(thread_id);
+            let ours = |a: &str| self.is_below(thread_id, a);
+            crate::helpers::codex_spawned(&self.0.store, thread_id, None, &p["item"], ours);
         }
         if method == "thread/settings/updated" {
             let Some(mode) = mode_from(&p["threadSettings"]) else {
@@ -2273,10 +2293,10 @@ fn command_text(v: &Value) -> String {
     }
 }
 
-struct Described {
-    name: String,
-    summary: String,
-    input: Value,
+pub(crate) struct Described {
+    pub(crate) name: String,
+    pub(crate) summary: String,
+    pub(crate) input: Value,
 }
 
 /// One file of a change as a unified diff: Codex sends a new or a deleted file as its bare text.
@@ -2338,7 +2358,7 @@ async fn loaded(rpc: &AcpProcess) -> Result<HashSet<String>, String> {
 }
 
 /// The item tells of an agent that the thread started or uses.
-fn is_agent_item(item: &Value) -> bool {
+pub(crate) fn is_agent_item(item: &Value) -> bool {
     matches!(
         item["type"].as_str(),
         Some("collabAgentToolCall" | "subAgentActivity")
@@ -2346,7 +2366,7 @@ fn is_agent_item(item: &Value) -> bool {
 }
 
 /// A tool card for a Codex item, or `None` for items that are not tool calls.
-fn describe(item: &Value) -> Option<Described> {
+pub(crate) fn describe(item: &Value) -> Option<Described> {
     let (name, summary, input) = match item["type"].as_str()? {
         "commandExecution" => {
             let cmd = command_text(item);
@@ -2397,7 +2417,7 @@ fn describe(item: &Value) -> Option<Described> {
 }
 
 /// `(ok, output)` of a completed tool item.
-fn outcome(item: &Value) -> (bool, String) {
+pub(crate) fn outcome(item: &Value) -> (bool, String) {
     let status = item["status"].as_str().unwrap_or("completed");
     let ok = status == "completed" && item["error"].is_null() && item["success"] != false;
     let output = match item["type"].as_str() {

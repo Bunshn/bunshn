@@ -58,18 +58,14 @@ impl Known {
         self.0.remove(thread);
     }
 
-    fn of(&self, thread: &ThreadId, call: &str) -> Option<&HelperNow> {
-        self.0.get(thread)?.get(call)
-    }
-
     /// For `workers::Call::now`.
-    pub fn line(&self, thread: &ThreadId, call: &str) -> &str {
-        self.of(thread, call).map_or("", |h| &h.line)
+    pub fn now(&self, thread: &ThreadId, call: &str) -> Option<&HelperNow> {
+        self.0.get(thread)?.get(call)
     }
 
     /// There are steps to open. If not, its harness tells none, or it was before they were kept.
     pub fn opens(&self, thread: &ThreadId, call: &str) -> bool {
-        self.of(thread, call).is_some()
+        self.now(thread, call).is_some()
     }
 }
 
@@ -162,6 +158,12 @@ impl Open {
                 (None, _) => drop(t.tool_calls.remove(0)),
             }
         }
+        // A step whose message is gone, here or on the server, comes after the one before.
+        for c in &mut t.tool_calls {
+            let before = t.messages.iter().map(|m| m.id);
+            let before = before.filter(|id| *id <= c.after_message_id);
+            c.after_message_id = before.max().unwrap_or(0);
+        }
     }
 }
 
@@ -238,6 +240,14 @@ mod tests {
         let ids: Vec<_> = o.timeline.messages.iter().map(|m| m.id).collect();
         assert_eq!((ids, o.cut), (vec![1, 2, 300], true));
         assert_eq!(o.timeline.tool_calls[0].call_id, "c2");
+        // The server dropped the message of this one.
+        o.take(HelperSteps {
+            tool_calls: vec![did("late", 40, None)],
+            rev: 10,
+            ..HelperSteps::default()
+        });
+        let late = o.timeline.tool_calls.last().unwrap();
+        assert_eq!((&*late.call_id, late.after_message_id), ("late", 2));
     }
 
     #[test]
@@ -248,11 +258,13 @@ mod tests {
         let now = |line: &str, rev| HelperNow {
             call_id: "h".into(),
             line: line.into(),
+            said: false,
             rev,
         };
         assert!(!k.opens(&t, "h"));
         k.hear(&t, now("two", 2));
         k.put(&t, vec![now("one", 1)]);
-        assert_eq!((k.line(&t, "h"), k.opens(&t, "h")), ("two", true));
+        assert_eq!(k.now(&t, "h"), Some(&now("two", 2)));
+        assert_eq!(said_line("## `a.rs` is fine\n- b"), "a.rs is fine");
     }
 }

@@ -2669,6 +2669,8 @@ pub struct HelperNow {
     pub call_id: String,
     /// One line, at most 200 characters: the step it is on, else its last step or message.
     pub line: String,
+    /// `line` is a message of it, not a step.
+    pub said: bool,
     /// Grows with each change to its steps.
     pub rev: u64,
 }

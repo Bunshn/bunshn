@@ -15,6 +15,7 @@ mod computers;
 mod diagram;
 mod folders;
 mod git;
+mod helpers;
 mod kept;
 mod list;
 mod live;
@@ -342,6 +343,9 @@ enum Pending {
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
+    /// What the helpers of a thread did last, and the steps of the open one, by its call.
+    Helpers(ThreadId),
+    Helper(ThreadId, String),
     /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
     /// is not worth a word.
     Keep(ThreadId, u64),
@@ -495,6 +499,7 @@ impl Inner {
         self.error.clear();
         self.load(false);
         self.read();
+        self.list_helpers();
     }
 
     /// The user looks at the open chat: its thread is not unread any more, on their other devices
@@ -502,6 +507,8 @@ impl Inner {
     fn read(&mut self) {
         if let Some(MessageTo::Thread(id)) = &self.state.open
             && self.looking
+            // Its new replies are not on the screen of a helper.
+            && !self.state.helpers.shown()
             && self.state.conn == Link::Online
             && let Some(t) = self.state.threads.iter_mut().find(|t| t.id == *id)
             // Asked once; the computer's word follows.
@@ -1272,6 +1279,7 @@ fn on_net(
                 me.until_online.clear();
                 me.asks_wait.clear();
                 me.state.ask_again();
+                me.ask_helper();
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
                     news = me.state.take(s);
@@ -1294,6 +1302,7 @@ fn on_net(
             }
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
+                me.state.helpers.offline();
                 me.state.commands.pause();
                 me.pads_away();
                 me.kept_offline(&link);
@@ -1356,6 +1365,12 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
+                if let Event::ToolCallFinished {
+                    thread_id, call_id, ..
+                } = &e
+                {
+                    me.helper_changed(thread_id, call_id);
+                }
                 me.kept_event(&e);
                 me.state.git_heard(&e);
                 if let Some(live) = me.live.get_mut(computer) {
@@ -1374,6 +1389,15 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
+                me.state.helpers.shows = Some(conn);
+                me.ask_helper();
+            }
+            NetMsg::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
+                let call = helper.call_id.clone();
+                me.state.helpers.known.hear(&thread_id, helper);
+                me.helper_changed(&thread_id, &call);
+            }
             NetMsg::Ephemeral(e @ EphemeralEvent::RunDefaults(_)) => {
                 me.state.offers.runs.hear(&e);
                 me.learn_model();
@@ -1397,6 +1421,12 @@ fn on_net(
             }
             NetMsg::Response(id, result) => {
                 match (me.pending.remove(&id).unwrap_or(Pending::Other), result) {
+                    (Pending::Helpers(thread), Ok(Response::Helpers(all))) => {
+                        me.state.helpers.known.put(&thread, all);
+                    }
+                    // Asked again on the next connection, or as the chat is opened.
+                    (Pending::Helpers(_), _) => {}
+                    (Pending::Helper(thread, call), reply) => me.came_helper(thread, call, reply),
                     (Pending::Reply(tx), result) => {
                         let _ = tx.try_send(result);
                     }
@@ -1554,6 +1584,7 @@ fn on_net(
         me.read();
         me.seek();
         me.see_places();
+        me.list_helpers();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1685,7 +1716,8 @@ fn look(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, me: &mut Inner)
 /// Start a render thread for each diagram in the timeline that has no image yet.
 fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>) {
     let rows = me.state.shown_log().map_or(&[][..], |log| &log.rows);
-    let new = rows.iter().filter_map(|row| match row {
+    let helper = me.state.helpers.rows().unwrap_or_default();
+    let new = rows.iter().chain(helper).filter_map(|row| match row {
         Row::Diagram { kind, src } if !me.state.diagrams.contains_key(src) => {
             Some((*kind, src.clone()))
         }
@@ -1873,6 +1905,8 @@ impl Core {
         me.looking = on;
         me.work_open.leave();
         me.read();
+        me.ask_helper();
+        me.list_helpers();
     }
 
     /// The phone has a network (`up`), or has lost the last one.
@@ -2141,6 +2175,9 @@ impl Core {
     /// Back to the chat this one was opened from, else to the thread list.
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
+        if me.leave_helper() {
+            return;
+        }
         me.state.back();
         me.work_open.leave();
         me.error.clear();
@@ -2333,11 +2370,14 @@ impl Core {
         let mut me = lock(&self.inner);
         me.whole_chat();
         let open = (&me.state.open_thread()?.id, me.state.shown_log()?);
+        let helpers = me.state.helpers.logs();
         let find = |(of, log): (_, &log::Log)| {
             let mut steps = log.rows.iter().rev().filter_map(log::step);
             Some((of, log.kept, steps.find(|s| s.call_id == id)?.clone()))
         };
-        let (of, kept, step) = find(open).or_else(|| me.state.logs.iter().find_map(find))?;
+        let mut shown = helpers.chain([open]);
+        let found = shown.find_map(find);
+        let (of, kept, step) = found.or_else(|| me.state.logs.iter().find_map(find))?;
         let at = me.state.place(of);
         Some(StepView {
             away: kept && step.ok.is_some(),
@@ -2624,8 +2664,7 @@ impl Core {
     pub async fn image(&self, path: String) -> Result<Vec<u8>, CoreError> {
         let thread_id = lock(&self.inner)
             .state
-            .open_thread()
-            .map(|t| t.id.clone())
+            .shown_thread()
             .ok_or_else(|| failed("No thread is open"))?;
         let path = model::relative(&path, "");
         let svg = path.to_ascii_lowercase().ends_with(".svg");
@@ -2650,12 +2689,12 @@ impl Core {
     pub async fn file(&self, path: String) -> Result<FileView, CoreError> {
         let (thread_id, root) = {
             let me = lock(&self.inner);
-            let t = me
+            let id = me
                 .state
-                .open_thread()
+                .shown_thread()
                 .ok_or_else(|| failed("No thread is open"))?;
-            let root = me.state.place(&t.id).root().to_owned();
-            (t.id.clone(), root)
+            let root = me.state.place(&id).root().to_owned();
+            (id, root)
         };
         let path = model::relative(&path, &root);
         match self.ask(Request::ReadFile { thread_id, path }).await? {
@@ -2784,7 +2823,7 @@ pub fn brand_palette(palette: String, dark: bool) -> HashMap<String, u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chat::{Ask, Detail, Item};
     use crate::computers::tests::{folder, pairing};
@@ -2877,16 +2916,16 @@ mod tests {
     }
 
     /// The app, with the test as its server.
-    struct Phone {
-        core: Core,
-        requests: smol::channel::Receiver<(u64, Request)>,
+    pub(crate) struct Phone {
+        pub(crate) core: Core,
+        pub(crate) requests: smol::channel::Receiver<(u64, Request)>,
         told: Arc<Told>,
     }
 
     impl Phone {
         /// Connected to a server with the project "p", its threads "a" and "b", and these unsent
         /// texts.
-        fn new(unsent: Vec<Unsent>) -> Self {
+        pub(crate) fn new(unsent: Vec<Unsent>) -> Self {
             let phone = Phone::start(folder());
             let snapshot = Snapshot {
                 projects: vec![project("p", "Shop")],
@@ -2927,7 +2966,7 @@ mod tests {
             }
         }
 
-        fn hear(&self, msg: NetMsg) {
+        pub(crate) fn hear(&self, msg: NetMsg) {
             let (conn, computer) = {
                 let me = lock(&self.core.inner);
                 (me.conn, me.computer.clone())
@@ -2963,11 +3002,11 @@ mod tests {
             (requests, ids.last().copied().unwrap_or_default())
         }
 
-        fn chat(&self) -> Chat {
+        pub(crate) fn chat(&self) -> Chat {
             self.core.chat(Detail::ShowAll).unwrap()
         }
 
-        fn items(&self) -> Vec<Item> {
+        pub(crate) fn items(&self) -> Vec<Item> {
             self.chat().items.into_iter().map(|i| i.item).collect()
         }
     }
@@ -2994,7 +3033,7 @@ mod tests {
         Item::User { text, files }
     }
 
-    fn gone() -> NetMsg {
+    pub(crate) fn gone() -> NetMsg {
         let why = "gone".into();
         NetMsg::Offline(Link::Offline { why })
     }
@@ -3008,7 +3047,7 @@ mod tests {
         })
     }
 
-    fn turns(id: &str, status: ThreadStatus) -> NetMsg {
+    pub(crate) fn turns(id: &str, status: ThreadStatus) -> NetMsg {
         NetMsg::Event(Event::ThreadUpdated(Thread {
             status,
             ..thread(id, "p", 5)
@@ -3396,7 +3435,7 @@ mod tests {
         }))
     }
 
-    fn step(thread: &str, call: &str, name: &str, input: &str) -> NetMsg {
+    pub(crate) fn step(thread: &str, call: &str, name: &str, input: &str) -> NetMsg {
         NetMsg::Event(Event::ToolCallStarted {
             thread_id: tid(thread),
             call_id: call.into(),
@@ -3404,6 +3443,35 @@ mod tests {
             input_summary: String::new(),
             input_json: input.into(),
         })
+    }
+
+    #[test]
+    fn a_helper_that_works_on_after_its_turn_stays_below() {
+        use ThreadStatus::{Idle, Working};
+        let phone = Phone::new(vec![]);
+        let below = || phone.core.glance().lead.map(|l| l.below);
+        phone.begins("a", "one");
+        phone.hear(step("a", "h", "Task", r#"{"description":"Look"}"#));
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::HelperChanged {
+            thread_id: tid("a"),
+            helper: bunshn_protocol::HelperNow {
+                call_id: "h".into(),
+                line: "Reading".into(),
+                said: false,
+                rev: 1,
+            },
+        }));
+        phone.hear(kid("k1", "a", Working));
+        phone.hear(ended("a"));
+        phone.hear(turns("a", Idle));
+        assert_eq!(below(), Some("1 helper below".into()));
+        phone.hear(NetMsg::Event(Event::ToolCallFinished {
+            thread_id: tid("a"),
+            call_id: "h".into(),
+            ok: true,
+            output_excerpt: String::new(),
+        }));
+        assert_eq!(below(), Some(String::new()));
     }
 
     #[test]

@@ -103,6 +103,20 @@ fun StateMark(state: WorkerState, asking: UInt, fresh: Boolean = true) = Box(Mod
     }
 }
 
+/** How long it has run, or since when it is over. */
+@Composable
+fun ranFor(worker: Worker): String {
+    val since = worker.since
+    val time by produceState(worker.time, worker) {
+        value = worker.time
+        while (since != null) {
+            delay(1000)
+            value = timeSince(since)
+        }
+    }
+    return worker.ago?.let { since(it) } ?: time
+}
+
 /** A worker in two lines: its kind on the left, how it stands on the right. */
 @Composable
 private fun WorkerLine(worker: Worker, modifier: Modifier = Modifier) = Row(modifier, Arrangement.spacedBy(12.dp)) {
@@ -122,15 +136,7 @@ private fun WorkerLine(worker: Worker, modifier: Modifier = Modifier) = Row(modi
                 fontFamily = if (worker.kind == WorkerKind.COMMAND) LocalCodeFont.current else null,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
             )
-            val since = worker.since
-            val time by produceState(worker.time, worker) {
-                value = worker.time
-                while (since != null) {
-                    delay(1000)
-                    value = timeSince(since)
-                }
-            }
-            val says = worker.ago?.let { since(it) } ?: time
+            val says = ranFor(worker)
             if (says.isNotEmpty()) Text(says, color = muted, style = small, maxLines = 1)
             StateMark(worker.state, worker.asking, !thread || worker.unread)
         }

@@ -36,6 +36,7 @@ mod flow;
 mod forge;
 mod git;
 mod goal;
+mod helpers;
 mod html;
 mod image_gallery;
 mod image_view;
@@ -207,6 +208,12 @@ struct BunshnApp {
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
+    /// What each helper did last (`helpers.rs`).
+    helpers: bunshn_client::helpers::Known,
+    /// The chats whose helpers were asked about.
+    helpers_asked: std::collections::HashSet<ThreadId>,
+    /// The environments whose server answers about helpers.
+    helper_servers: std::collections::HashSet<env::EnvId>,
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
@@ -763,6 +770,9 @@ impl BunshnApp {
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
+            helpers: Default::default(),
+            helpers_asked: Default::default(),
+            helper_servers: Default::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
             work_open: Default::default(),
@@ -1239,6 +1249,7 @@ impl BunshnApp {
         self.kids.tl.clear();
         self.kids.brief.clear();
         self.kids.turns.clear();
+        self.helpers_asked.clear();
         let open = id.clone();
         // Before all else, so that the chat does not wait for its sub-threads.
         self.request(
@@ -1588,6 +1599,7 @@ impl BunshnApp {
                 // A server that has them says so again.
                 self.agent_limits.remove(&env_id);
                 self.skill_servers.remove(&env_id);
+                self.helper_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                     (e.runs, e.lists, e.failed) = Default::default();
@@ -1607,6 +1619,9 @@ impl BunshnApp {
             NetEvent::Status(s) => {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.status = s;
+                }
+                if !self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.helper_servers.remove(&env_id);
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
@@ -1703,6 +1718,12 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::ListsSkills) => {
                 self.skill_servers.insert(env_id);
                 cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ShowsHelpers) => {
+                self.helpers_shown_by(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
+                return self.helper_changed(thread_id, helper, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
@@ -1961,6 +1982,12 @@ impl BunshnApp {
                 };
                 let over = matches!(ev, Event::TurnCompleted { .. });
                 self.notify_event(&ev, window, cx);
+                // A change to the open helper may have been lost: ask as its call ends.
+                if let Event::ToolCallFinished { call_id, .. } = &ev
+                    && (self.kids.helper.as_ref()).is_some_and(|p| p.open.is(&thread_id, call_id))
+                {
+                    self.ask_helper(call_id, cx);
+                }
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1984,6 +2011,10 @@ impl BunshnApp {
                     if started || ended {
                         self.load_kid_turns(thread_id.clone(), cx);
                     }
+                }
+                // Its last row says how its call stands.
+                if self.kids.helper.is_some() {
+                    self.sync_kid_list();
                 }
                 if started {
                     self.writing.retain(|(by, _)| *by != thread_id);
@@ -2205,6 +2236,7 @@ impl Render for BunshnApp {
             self.follow_read();
             self.hold_still(window);
             self.sync_timeline(v.status == ThreadStatus::Working);
+            self.ask_helpers(cx);
             self.asks_came(cx);
         }
         if max || in_overview {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
-use bunshn_client::workers::{Load, busy_deeper};
+use bunshn_client::workers::{Load, State, Worker, busy_deeper, is_helper};
 use bunshn_protocol::{
     MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
@@ -21,7 +21,7 @@ use crate::cards::{glyph, mono};
 use crate::reports::{Latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
-use crate::theme::palette;
+use crate::theme::{Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
@@ -36,6 +36,9 @@ pub(crate) struct Kids {
     pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
     /// The sub-thread shown in the side panel.
     pub panel: Option<ThreadId>,
+    /// The helper shown there instead, and how many were opened.
+    pub helper: Option<crate::helpers::Pane>,
+    pub opened: u64,
     /// A message box per sub-thread opened there, so a draft stays with its sub-thread.
     pub inputs: HashMap<ThreadId, Entity<TextareaState>>,
     /// The panel's rows: the sub-thread's items, its streaming reply, then the working spinner or
@@ -50,6 +53,8 @@ impl Default for Kids {
             brief: HashSet::new(),
             turns: HashMap::new(),
             panel: None,
+            helper: None,
+            opened: 0,
             inputs: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
         }
@@ -284,7 +289,12 @@ impl BunshnApp {
 
     /// Bring the panel's list in line with its sub-thread's rows.
     pub(crate) fn sync_kid_list(&self) {
-        let rows = self.kid_in_panel().and_then(|t| {
+        let helper = self.helper_shown().map(|(p, _)| {
+            let ended = |w: Worker| w.state == State::Done;
+            p.tl.items.len() + usize::from(!self.helper_state().is_some_and(ended))
+        });
+        let rows = helper.or_else(|| {
+            let t = self.kid_in_panel()?;
             let tl = self.kids.tl.get(&t.id)?;
             let last = t.status == ThreadStatus::Working || tl.turn_error.is_some();
             Some(tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last))
@@ -344,25 +354,38 @@ impl BunshnApp {
             self.kids.inputs.insert(id.clone(), input);
         }
         self.kids.panel = Some(id);
+        self.kids.helper = None;
         self.kids.list.reset(0);
         self.load_kids(cx);
         self.kids.list.set_follow_mode(FollowMode::Tail);
         self.set_panel_tab(PanelTab::Thread, window, cx);
     }
 
-    /// The side panel's sub-thread tab: its chat, then a box to message it.
+    /// The side panel's sub-thread tab: its chat, then a box to message it. Of a helper, its
+    /// steps and messages alone.
     pub(crate) fn render_kid_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let Some(t) = self.kid_in_panel() else {
+        let helper = self.helper_shown();
+        let Some(t) = helper.map(|(_, t)| t).or_else(|| self.kid_in_panel()) else {
             return div().into_any_element();
         };
-        let more = self.kids.tl.get(&t.id).is_some_and(|tl| tl.more);
-        let queued = self.render_queued(&t.id, cx);
+        let earlier = match helper {
+            Some((p, _)) => p.open.cut.then_some("Earlier steps are not kept"),
+            None => {
+                let more = self.kids.tl.get(&t.id).is_some_and(|tl| tl.more);
+                more.then_some("Earlier messages are in the sub-thread")
+            }
+        };
+        let queued = match helper {
+            Some(_) => None,
+            None => self.render_queued(&t.id, cx),
+        };
+        let input = self.kids.inputs.get(&t.id).filter(|_| helper.is_none());
         div()
             .flex()
             .flex_col()
             .size_full()
-            .when(more, |d| {
+            .when_some(earlier, |d, earlier| {
                 d.child(
                     div()
                         .flex_none()
@@ -370,7 +393,7 @@ impl BunshnApp {
                         .pt_3()
                         .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
-                        .child("Earlier messages are in the sub-thread"),
+                        .child(earlier),
                 )
             })
             .child(
@@ -383,10 +406,11 @@ impl BunshnApp {
                 .pt_4(),
             )
             .children(queued.map(|q| q.flex_none().px_3().pt_2()))
-            .when_some(self.kids.inputs.get(&t.id).cloned(), |d, input| {
+            .when_some(input.cloned(), |d, input| {
                 let to = MessageTo::Thread(t.id.clone());
                 let area = self.paste_area(Some(to.clone()), Textarea::new(&input), cx);
                 let card = div()
+                    .debug_selector(|| "kid-box".into())
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -445,13 +469,40 @@ impl BunshnApp {
         )
     }
 
+    /// The last row of a helper: the spinner while its call runs, why it ended if not well.
+    fn render_helper_end(&self, pal: &Palette) -> AnyElement {
+        let small = px(crate::theme::text::SM);
+        match self.helper_state() {
+            Some(w) if w.state == State::Working => {
+                div().flex().child(spinner(pal, 14.)).into_any_element()
+            }
+            Some(w) if w.state == State::Stopped => div()
+                .text_size(small)
+                .text_color(pal.muted_fg)
+                .child(w.line)
+                .into_any_element(),
+            Some(w) if w.state == State::Failed => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(small)
+                .text_color(pal.error_fg)
+                .child(glyph("circle-x", 13., pal.error_fg))
+                .child(div().min_w_0().child(w.line))
+                .into_any_element(),
+            _ => div().into_any_element(),
+        }
+    }
+
     /// One row of the panel's chat.
     fn render_kid_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let Some((t, tl)) = self
-            .kid_in_panel()
-            .and_then(|t| Some((t, self.kids.tl.get(&t.id)?)))
-        else {
+        let helper = self.helper_shown();
+        let kid = || {
+            let t = self.kid_in_panel()?;
+            Some((t, self.kids.tl.get(&t.id)?))
+        };
+        let Some((t, tl)) = helper.map(|(p, t)| (t, &p.tl)).or_else(kid) else {
             return div().into_any_element();
         };
         // The chat it was started from is beside this one, and an allowed step is right here.
@@ -473,6 +524,7 @@ impl BunshnApp {
             (None, Some(live)) if ix == tl.items.len() => self
                 .chat_markdown("kidp-live", &live.text, &pal, cx)
                 .into_any_element(),
+            (None, _) if helper.is_some() => self.render_helper_end(&pal),
             (None, _) => match &tl.turn_error {
                 Some(e) => div()
                     .flex()
@@ -491,7 +543,8 @@ impl BunshnApp {
                 }),
                 _,
             ) if *role == Role::User => {
-                if let Some(item) = tl.items.get(ix)
+                // A helper's words are text: no report card, no files.
+                if let Some(item) = tl.items.get(ix).filter(|_| helper.is_none())
                     && let Some(report) = item.report()
                 {
                     let mut all = tl.items.iter().rev();
@@ -500,7 +553,10 @@ impl BunshnApp {
                     let card = self.render_report(item, report, last, true, cx);
                     return self.chat_row().pb(px(10.)).child(card).into_any_element();
                 }
-                let (files, text) = bunshn_protocol::split_attachments(text);
+                let (files, text) = match helper {
+                    Some(_) => (Vec::new(), text.as_str().into()),
+                    None => bunshn_protocol::split_attachments(text),
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -526,12 +582,26 @@ impl BunshnApp {
             }
             (
                 Some(Item::Msg {
-                    role, text, key, ..
+                    role,
+                    text,
+                    key,
+                    id,
+                    ..
                 }),
                 _,
-            ) if *role == Role::Assistant => self
-                .chat_markdown(&format!("kidp-{key}"), text, &pal, cx)
-                .into_any_element(),
+            ) if *role == Role::Assistant => {
+                // A helper's rows are built anew with each answer, so not by their keys.
+                let md = match helper {
+                    Some((p, _)) => format!(
+                        "helper-{}-{}-{}",
+                        t.id.0,
+                        p.open.call_id,
+                        id.unwrap_or_default()
+                    ),
+                    None => format!("kidp-{key}"),
+                };
+                self.chat_markdown(&md, text, &pal, cx).into_any_element()
+            }
             (
                 Some(Item::Msg {
                     passed: Some(p),
@@ -556,7 +626,7 @@ impl BunshnApp {
                     &|id| self.thread_label(id),
                 );
                 let failed = tool.ok == Some(false);
-                div()
+                let line = div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -573,8 +643,20 @@ impl BunshnApp {
                             .flex_none()
                             .child(tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok))),
                     )
-                    .child(mono(d.target, 12.).min_w_0().truncate())
-                    .into_any_element()
+                    .child(mono(d.target, 12.).min_w_0().truncate());
+                if is_helper(&tool.name) && self.helpers.opens(&t.id, &tool.call_id) {
+                    let (thread, call) = (t.id.clone(), tool.call_id.clone());
+                    line.id(("helper-step", ix))
+                        .debug_selector(|| "helper-step".into())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.card))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_helper(thread.clone(), call.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                } else {
+                    line.into_any_element()
+                }
             }
             (Some(Item::Approval(a)), _) => self.render_approval(a, Some(t), cx),
         };

@@ -392,6 +392,8 @@ impl ClaudeAdapter {
         }
         cmd.arg("--settings").arg(settings.to_string());
         cmd.arg("--allowedTools").arg(allowed.join(","));
+        // Without it a sub-agent's steps come, but not its words.
+        cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
         // Only the user gives a thread a goal.
         cmd.args(["--disallowedTools", "SetGoal"]);
         if let Some(goal) = &ctx.goal {
@@ -724,6 +726,8 @@ impl ClaudeAdapter {
             usage: st.usage.take(),
         });
         events.extend(stopped);
+        // Its helpers end with the turn; background agents work on.
+        lock(&self.0.store).helpers_gone(&s.thread_id, |id| st.agent_calls.contains(id));
         drop(st);
         self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
     }
@@ -976,6 +980,7 @@ impl ClaudeAdapter {
         {
             return;
         }
+        crate::helpers::claude_line(&self.0.store, thread_id, v);
         if v["type"] == "user"
             && let Some((id, last)) = timer(&v["tool_use_result"])
             && let Err(e) = lock(&self.0.store).set_timer(thread_id, id, last)
@@ -2132,7 +2137,7 @@ fn timer(result: &Value) -> Option<(&str, Option<i64>)> {
     Some((result["id"].as_str()?, last))
 }
 
-fn tool_result_text(content: &Value) -> String {
+pub(crate) fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
@@ -2163,7 +2168,7 @@ fn todo_plan(input: &Value) -> Vec<PlanEntry> {
 }
 
 /// One-line description of a tool call for cards and approval prompts. The store cuts it.
-fn summarize(tool: &str, input: &Value) -> String {
+pub(crate) fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input[k].as_str();
     let text = match tool {
         "Bash" => field("command"),
