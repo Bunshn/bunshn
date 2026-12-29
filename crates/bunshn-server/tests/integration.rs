@@ -11532,7 +11532,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     let first = run_id(&said);
     let again = mcp.say("run_command", run("echo two; sleep 600")).await;
     assert_eq!(run_id(&again), first);
-    // It answers after a few seconds even if a busy machine has not ended the command yet.
+    // On a very busy machine it can answer that the command is still being stopped.
     let said = mcp.say("stop_command", json!({"id": first})).await;
     let said = read_until(&mut mcp, said, |said| said.contains(" ended after ")).await;
     assert!(said.contains(" ended after "), "{said}");
