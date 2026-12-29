@@ -340,8 +340,8 @@ fn main() {
                                 {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
                                 {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
                             ],
-                            "toolCall": command_call("call_auto_read", "git status",
-                                json!({command_key(): "git status"}))
+                            "toolCall": command_call("call_auto_read", "ls -la",
+                                json!({command_key(): "ls -la"}))
                         }}));
                         if let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("client: {m}"));
