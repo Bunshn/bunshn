@@ -108,16 +108,18 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
         };
         let end = setting.iter().position(|b| *b == b'\n');
         let (key, value) = setting.split_at(end.unwrap_or(setting.len()));
-        // A name that is changed in reading would not be the one turned off.
-        let Ok(key) = std::str::from_utf8(key) else {
+        let value = String::from_utf8_lossy(value);
+        let value = value.trim_start_matches('\n').to_owned();
+        let name = String::from_utf8_lossy(key).into_owned();
+        // A name that is changed in reading would not be the one turned off, or asked about.
+        let changed = name.as_bytes() != key;
+        if changed && (name.starts_with("hook.") || starts(&name, &value)) {
             bail!("a name in the git configuration is not UTF-8");
-        };
+        }
         all.push(Setting {
             own,
-            key: key.to_owned(),
-            value: String::from_utf8_lossy(value)
-                .trim_start_matches('\n')
-                .to_owned(),
+            key: name,
+            value,
         });
     }
     Ok(all)
@@ -152,6 +154,7 @@ fn starts(key: &str, value: &str) -> bool {
         | ("gpg", "program" | "defaultkeycommand")
         | ("trailer", "command" | "cmd")
         | ("remote", "uploadpack" | "receivepack" | "vcs")
+        | ("gc", "recentobjectshook")
         // What git-lfs starts.
         | ("lfs", "path" | "clean" | "smudge") => true,
         // Addresses like `ext::program`.
@@ -212,50 +215,80 @@ pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
         None => Ok(()),
         Some(n) => bail!(
             "this repository's own git settings start a program ({}), so Bunshn does not run git \
-             here yet. Send a message in this project: it asks you first",
+             here yet. Send a message in this project: it asks you first. If you said no before, \
+             first press Ask again in Settings > Projects",
             n.lines[0].split(" = ").next().unwrap_or_default()
         ),
     }
 }
 
-/// The repositories inside the checkout `cwd` that it records as links, submodules among them.
-fn inside(cwd: &Path) -> Result<Vec<PathBuf>> {
+/// Of the repositories inside a checkout, more than these are not looked at one by one.
+const MOST: usize = 1000;
+
+/// Goes through the repositories inside the checkout `cwd` that it records as links, submodules
+/// among them, and on into those for which `see` says so.
+fn inside(cwd: &Path, see: &mut dyn FnMut(&Path) -> Result<bool>) -> Result<()> {
     let top = git::run_git(cwd, &["rev-parse", "--show-toplevel"], git::LOCAL)?;
     if !top.ok {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let top = PathBuf::from(top.text());
-    let links = links(&git::run_git(&top, &["ls-files", "-s", "-z"], git::LOCAL)?.stdout);
-    let dirs = links.into_iter().map(|l| top.join(l));
-    Ok(dirs
-        .filter(|d| near::symlink_metadata(d.join(".git")).is_ok())
-        .collect())
+    let (mut next, mut seen) = (vec![PathBuf::from(top.text())], 0);
+    while let Some(at) = next.pop() {
+        let list = git::run_git(&at, &["ls-files", "-s", "-z"], git::LOCAL)?.stdout;
+        for dir in links(&list).iter().map(|l| at.join(path_of(l))) {
+            if near::symlink_metadata(dir.join(".git")).is_err() {
+                continue;
+            }
+            seen += 1;
+            if seen > MOST {
+                bail!("there are more than {MOST} repositories inside this one");
+            }
+            if see(&dir)? {
+                next.push(dir);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A path as git says it.
+fn path_of(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes);
+    #[cfg(not(unix))]
+    let path = &*String::from_utf8_lossy(bytes);
+    PathBuf::from(path)
 }
 
 /// The links to other repositories in what `ls-files -s -z` says.
-pub fn links(list: &[u8]) -> Vec<String> {
+pub fn links(list: &[u8]) -> Vec<&[u8]> {
     let entries = list
         .split(|b| *b == 0)
         .filter(|e| e.starts_with(b"160000 "));
-    let paths = entries.filter_map(|e| Some(&e[e.iter().position(|b| *b == b'\t')? + 1..]));
-    paths
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+    entries
+        .filter_map(|e| Some(&e[e.iter().position(|b| *b == b'\t')? + 1..]))
         .collect()
 }
 
 /// [`check`] for the repositories inside too: a commit or a stash has git look into them.
 pub fn check_inside(cwd: &Path) -> Result<()> {
-    for dir in inside(cwd)? {
-        check(&dir, &settings(&dir)?)?;
-    }
-    Ok(())
+    inside(cwd, &mut |dir| {
+        check(dir, &settings(dir)?)?;
+        Ok(true)
+    })
 }
 
 /// What git would start in `cwd` and in the repositories inside.
 fn find(cwd: &Path) -> Vec<Named> {
     let of = |dir: &Path| named(dir, &settings(dir).ok()?);
     let mut all: Vec<_> = of(cwd).into_iter().collect();
-    all.extend(inside(cwd).unwrap_or_default().iter().filter_map(|d| of(d)));
+    // Those below one that has no yes yet come up after it.
+    let _ = inside(cwd, &mut |dir| {
+        let named = of(dir);
+        let on = named.as_ref().is_none_or(|n| allowed(&n.id));
+        all.extend(named);
+        Ok(on)
+    });
     all
 }
 
@@ -272,10 +305,14 @@ impl Core {
         let cwd = PathBuf::from(&ctx.cwd);
         let found = tokio::task::spawn_blocking(move || find(&cwd)).await;
         let new = found.unwrap_or_default().into_iter().find(|n| {
-            !allowed(&n.id)
-                && lock(&self.store)
-                    .project_answer(&ctx.thread, &n.id)
-                    .is_none()
+            if allowed(&n.id) {
+                return false;
+            }
+            let answer = lock(&self.store).project_answer(&ctx.thread, &n.id);
+            if answer == Some(true) {
+                allow(&n.id);
+            }
+            answer.is_none()
         });
         let Some(new) = new else {
             return false;

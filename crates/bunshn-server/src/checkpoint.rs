@@ -105,6 +105,8 @@ pub struct Checkpoints {
 
 pub(crate) struct Output {
     pub ok: bool,
+    /// `None`: a signal ended it.
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -216,13 +218,17 @@ impl Repo {
     /// Take the links to repositories further down out of the index. `add` puts them back; one that
     /// is there already it would look into, and git then runs what that repository's settings name.
     fn leave_nested(&self) -> Result<()> {
-        let links = crate::git_trust::links(&self.git(&["ls-files", "-s", "-z"], None)?.stdout);
+        let list = self.git(&["ls-files", "-s", "-z"], None)?.stdout;
+        let links = crate::git_trust::links(&list);
         if links.is_empty() {
             return Ok(());
         }
-        let gone = links.iter().map(|l| format!("0 {}\t{l}\0", "0".repeat(40)));
+        // As long as the ids of this repository.
+        let id = list.split(|b| *b == b' ').nth(1).map_or(40, <[u8]>::len);
+        let none = format!("0 {}\t", "0".repeat(id));
+        let gone = links.iter().map(|l| [none.as_bytes(), l, b"\0"].concat());
         let args = ["update-index", "-z", "--index-info"];
-        let out = self.git(&args, Some(gone.collect::<String>().as_bytes()))?;
+        let out = self.git(&args, Some(&gone.collect::<Vec<_>>().concat()))?;
         if !out.ok {
             bail!("git update-index: {}", out.stderr.trim());
         }
@@ -239,10 +245,71 @@ impl Repo {
             .collect())
     }
 
-    /// Remove the lock of a git that was killed, or lost its power: it would stop every later one.
-    /// Call alone in the project, so no git is at work here.
+    /// Remove what a git that was killed, or lost its power, left: the lock would stop every later
+    /// one, and a part of a pack can be as big as the user's repository. Call alone in the project,
+    /// so no git is at work here.
     fn unlock(&self) {
-        let _ = std::fs::remove_file(self.git_dir.join("packed-refs.lock"));
+        for name in ["packed-refs.lock", "packed-refs.new"] {
+            let _ = std::fs::remove_file(self.git_dir.join(name));
+        }
+        let packs = std::fs::read_dir(self.git_dir.join("objects/pack"));
+        for file in packs.into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("tmp_") || name.starts_with(".tmp-") {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+
+    /// Those of `paths` that git ignored in the snapshot `commit`, by the rules of then: these are
+    /// laid out in a folder of their own. Call alone in the project.
+    fn ignored_in(&self, commit: &str, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+        let dir = self.git_dir.join("bunshn-rules");
+        let clear = || match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        clear()?;
+        let work_tree = dir.join("tree");
+        std::fs::create_dir_all(&work_tree)?;
+        let then = Repo {
+            git_dir: self.git_dir.clone(),
+            index: dir.join("index"),
+            work_tree,
+            quiet: self.quiet.clone(),
+        };
+        let list = then.git(&["ls-tree", "-r", "-z", "--name-only", commit], None)?;
+        if !list.ok {
+            bail!("git ls-tree: {}", list.stderr.trim());
+        }
+        let files = list.stdout.split(|b| *b == 0);
+        let rules = files.filter(|p| p.rsplit(|b| *b == b'/').next() == Some(b".gitignore"));
+        let rules: Vec<_> = rules.map(<[u8]>::to_vec).collect();
+        then.checkout(commit, &rules)?;
+        let args = ["check-ignore", "--no-index", "--stdin", "-z"];
+        let found = crate::git::ask_ignored(then.cmd(&args), paths);
+        let _ = clear();
+        found
+    }
+
+    /// Bring `paths` back from `commit`.
+    fn checkout(&self, commit: &str, paths: &[Vec<u8>]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<_> = paths.iter().map(|p| [p, &b"\0"[..]].concat()).collect();
+        let args = [
+            "checkout",
+            commit,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let out = self.git(&args, Some(&list.concat()))?;
+        if !out.ok {
+            bail!("git checkout: {}", out.stderr.trim());
+        }
+        Ok(())
     }
 
     /// Without a parent: a snapshot that led to another thread's would keep that thread's files
@@ -448,6 +515,7 @@ fn collect(
     };
     Ok(Output {
         ok: status.success(),
+        code: status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -648,17 +716,22 @@ impl Checkpoints {
         };
         let mark = repo.git_dir.join(MAINTAINED);
         let last = std::fs::metadata(&mark).and_then(|m| m.modified()).ok();
-        let age = last.map(|t| t.elapsed().unwrap_or_default());
+        // A time to come is from a clock that was wrong.
+        let last = last.filter(|t| t.elapsed().is_ok());
+        let age = last.and_then(|t| t.elapsed().ok());
+        // It stays due. Without a time the week begins.
+        let stay_due = || {
+            let due = last.unwrap_or_else(|| std::time::SystemTime::now() - DAY);
+            let mut file = std::fs::File::options();
+            let file = file.write(true).create(true).truncate(false).open(&mark);
+            let _ = file.and_then(|f| f.set_modified(due));
+        };
         let overdue = age.is_some_and(|age| age > 7 * DAY);
         if age.is_some_and(|age| age < DAY) {
             return;
         }
         if busy && !overdue {
-            if last.is_none() {
-                // The week begins.
-                let _ = std::fs::write(&mark, b"");
-            }
-            return;
+            return stay_due();
         }
         // Also if it fails: not again after every turn.
         let _ = std::fs::write(&mark, b"");
@@ -672,18 +745,13 @@ impl Checkpoints {
             &["prune", "--expire=now"],
             &["pack-refs", "--all"],
         ] {
-            let way = || !overdue && locks.waiting.load(Ordering::SeqCst) > 0;
+            // The last one is short, and leaves locks when it is killed.
+            let last = args[0] == "pack-refs";
+            let way = || !overdue && !last && locks.waiting.load(Ordering::SeqCst) > 0;
             match run_unless(repo.cmd(args), Duration::from_secs(600), &way) {
                 Err(_) if way() => {
-                    // Not done, so it stays due.
-                    let _ = match last {
-                        Some(last) => std::fs::File::options()
-                            .write(true)
-                            .open(&mark)
-                            .and_then(|f| f.set_modified(last)),
-                        None => std::fs::remove_file(&mark),
-                    };
-                    return;
+                    repo.unlock();
+                    return stay_due();
                 }
                 Ok(out) if out.ok => {}
                 Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
@@ -1139,6 +1207,11 @@ impl Checkpoints {
                 restore.push(path);
             }
         }
+        // A file that was ignored then, such as a `.env`, was there without being in the snapshot.
+        if !delete.is_empty() {
+            let ignored = repo.ignored_in(&commit, &delete)?;
+            delete.retain(|p| !ignored.contains(p));
+        }
         for path in restore.iter().chain(&delete) {
             not_through_link(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
@@ -1175,30 +1248,9 @@ impl Checkpoints {
             restore,
             delete,
         } = all;
-        let list = |paths: &[Vec<u8>]| -> Vec<u8> {
-            let ended = paths.iter().map(|p| [p, &b"\0"[..]].concat());
-            ended.collect::<Vec<_>>().concat()
-        };
         // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
-        if !restore.is_empty() {
-            let args = [
-                "checkout",
-                commit,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ];
-            let out = repo.git(&args, Some(&list(restore)))?;
-            if !out.ok {
-                bail!("git checkout: {}", out.stderr.trim());
-            }
-        }
-        if delete.is_empty() {
-            return Ok(());
-        }
-        // A file that was ignored then, such as a `.env`, was there without being in the snapshot.
-        let args = ["check-ignore", "--no-index", "--stdin", "-z"];
-        let ignored = crate::git::ask_ignored(repo.cmd(&args), delete)?;
-        for path in delete.iter().filter(|p| !ignored.contains(p)) {
+        repo.checkout(commit, restore)?;
+        for path in delete {
             remove_file(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
         Ok(())
@@ -2544,6 +2596,16 @@ mod tests {
         assert!(proj.join(".env").exists() && !proj.join("new.txt").exists());
         let ignore = std::fs::read_to_string(proj.join(".gitignore")).unwrap();
         assert_eq!(ignore, ".env\n");
+
+        // Nor because of a rule that came since.
+        write(&proj, "sub/.env", "KEY=2\n");
+        let a = snap(&cp, &t, "c");
+        write(&proj, "sub/.gitignore", "!.env\n");
+        let b = snap(&cp, &t, "d");
+        cp.rewind(&t, &ThreadId("th".into()), &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert!(proj.join("sub/.env").exists() && !proj.join("sub/.gitignore").exists());
+        assert!(!data.join("checkpoints/p.git/bunshn-rules").exists());
     }
 
     /// What the user did after a turn was cut off is not that turn's work, be it before the server
@@ -2595,6 +2657,11 @@ mod tests {
                 let after = cp.snapshot(&ctx.target(), &id, &turn, "after").unwrap();
                 let set = lock(&store).set_turn_after(&id, &turn, &after, (0, 0, 0));
                 set.unwrap();
+                // Too late for the turn before.
+                let first = lock(&store).turns(&id).unwrap()[0].turn_id.clone();
+                let set = lock(&store).set_turn_after(&id, &first, &after, (0, 0, 0));
+                set.unwrap();
+                assert!(!lock(&store).turns(&id).unwrap()[0].has_checkpoint);
             } else {
                 recover(&store);
                 assert!(lock(&store).turns(&id).unwrap()[0].has_checkpoint);
@@ -2722,19 +2789,31 @@ mod tests {
             let file = std::fs::File::options().write(true).open(&mark).unwrap();
             file.set_modified(then).unwrap();
         };
-        // Not while a turn runs.
+        let age = || {
+            let at = std::fs::metadata(&mark).unwrap().modified().unwrap();
+            at.elapsed().unwrap().as_secs() / (24 * 60 * 60)
+        };
+        // Not while a turn runs. It is due as soon as none does.
         cp.maintain("p", true);
-        aged(2);
+        assert_eq!(age(), 1);
+        std::fs::remove_file(&mark).unwrap();
         cp.maintain("p", true);
         assert!(!packed());
         // Nor while somebody waits; it stays due.
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::write(packs.join("tmp_pack_x"), "a part").unwrap();
         let locks = cp.locks_of("p");
         locks.waiting.fetch_add(1, Ordering::SeqCst);
         cp.maintain("p", false);
-        assert!(!packed());
+        assert!(!packed() && age() == 1);
         locks.waiting.fetch_sub(1, Ordering::SeqCst);
+        // The clock was wrong, and a git was killed.
+        let file = std::fs::File::options().write(true).open(&mark).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(9999);
+        file.set_modified(later).unwrap();
+        std::fs::write(git_dir.join("packed-refs.new"), "").unwrap();
         cp.maintain("p", false);
-        assert!(packed());
+        assert!(packed() && git_dir.join("packed-refs").exists());
         // After a week it does it all the same.
         write(&proj, "a.txt", "two\n");
         snap(&cp, &target(&proj), "b");

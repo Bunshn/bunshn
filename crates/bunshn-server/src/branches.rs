@@ -249,7 +249,26 @@ fn ignored_in_the_way(root: &Path, new: &BTreeSet<String>) -> Result<Vec<String>
     if ask.is_empty() {
         return Ok(Vec::new());
     }
-    git::ignored(root, &ask)
+    let mut files = git::ignored(root, &ask)?;
+    // A file in place of a folder: git deletes what it ignores there.
+    let is_dir = |p: &&String| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir());
+    for dir in new.iter().filter(is_dir) {
+        let args = [
+            "ls-files",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "-z",
+            "--",
+            dir,
+        ];
+        let out = git::run_git(root, &args, LOCAL)?;
+        if !out.ok {
+            bail!("git ls-files: {}", out.stderr.trim());
+        }
+        files.extend(git::paths(&out.stdout));
+    }
+    Ok(files)
 }
 
 pub(crate) fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {

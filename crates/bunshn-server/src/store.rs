@@ -3909,12 +3909,18 @@ impl Store {
         (files, adds, dels): (u32, u32, u32),
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
-            tx.execute(
+            // Once the next turn has begun, its changes are in this snapshot too.
+            let set = tx.execute(
                 "UPDATE turns SET after_commit = ?2, files_changed = ?3, additions = ?4,
-                                  deletions = ?5 WHERE turn_id = ?1",
+                                  deletions = ?5
+                 WHERE turn_id = ?1 AND after_commit IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM turns l
+                     WHERE l.thread_id = turns.thread_id AND l.rowid > turns.rowid)",
                 params![turn_id.0, after, files, adds, dels],
-            )
-            .map_err(internal)?;
+            );
+            if set.map_err(internal)? == 0 {
+                return Ok(());
+            }
             let turn = tx
                 .query_row(
                     "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit,
