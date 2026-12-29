@@ -58,7 +58,7 @@ fn own_dirs() -> Vec<PathBuf> {
 }
 
 fn real(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    path.real_path().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The folder and all above it, with what stands before the names of their files.
@@ -99,7 +99,7 @@ fn in_main(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
 }
 
 fn has_entries(dir: &Path) -> bool {
-    match fs::read_dir(dir) {
+    match near::read_dir(dir) {
         Ok(mut list) => list.next().is_some(),
         Err(e) => !gone(&e),
     }
@@ -237,8 +237,8 @@ impl Reading {
             let Some(at) = self.in_project(&file, dir, &to, place) else {
                 continue;
             };
-            if !at.exists() && self.leads_out(dir, &to) {
-                self.not_clear(&file, &not_inside(&to));
+            if !at.is_there() {
+                self.not_clear(&file, &self.none_there(&[dir.to_owned()], &to));
             }
             self.antigravity(&at, place, &format!("personal folder {to}/"), own);
         }
@@ -271,7 +271,14 @@ impl Reading {
             }
             let text = String::from_utf8_lossy(&bytes);
             let (keys, clear) = head(&text);
-            let late = keys.is_empty() && text.trim_start().starts_with("---");
+            let unseen = |c: char| {
+                let mark = matches!(
+                    c,
+                    '\u{feff}' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'
+                );
+                mark || c.is_whitespace() || c.is_control()
+            };
+            let late = keys.is_empty() && text.trim_start_matches(unseen).starts_with("---");
             if !clear || late {
                 self.not_clear(&file, "Bunshn cannot tell what its settings name");
             }
@@ -333,7 +340,8 @@ impl Reading {
         }
     }
 
-    /// [`Self::follow`] from each of `bases`: the files that were not covered before.
+    /// [`Self::follow`] from each of `bases`. If it is at none of them, the harness could take the
+    /// name for another path, and what is there would change unseen.
     fn follow_from(
         &mut self,
         file: &Path,
@@ -346,13 +354,21 @@ impl Reading {
         for base in bases {
             // `None`: that was said.
             let at = self.follow(file, base, to, place, does);
-            found |= at.as_ref().is_none_or(|(at, _)| at.exists());
+            found |= at.as_ref().is_none_or(|(at, _)| at.is_there());
             files.extend(at.into_iter().flat_map(|(_, files)| files));
         }
-        if !found && bases.iter().any(|base| self.leads_out(base, to)) {
-            self.not_clear(file, &not_inside(to));
+        if !found {
+            self.not_clear(file, &self.none_there(bases, to));
         }
         files
+    }
+
+    /// What to say of `to`, which is at none of `bases`.
+    fn none_there(&self, bases: &[PathBuf], to: &str) -> String {
+        match bases.iter().any(|base| self.leads_out(base, to)) {
+            true => not_inside(to),
+            false => format!("Bunshn does not find {}", word(to)),
+        }
     }
 
     /// Whether `to`, where nothing is, leads out of the project from a `base` that is in it: the
@@ -360,8 +376,8 @@ impl Reading {
     fn leads_out(&self, base: &Path, to: &str) -> bool {
         let inside = |p: &Path| inside(self.root.as_ref(), p);
         let at = plain(&base.join(to));
-        let near = at.ancestors().find(|p| fs::metadata(p).is_ok());
-        inside(base) && !near.is_some_and(inside)
+        let nearest = at.ancestors().find(|p| near::metadata(p).is_ok());
+        inside(base) && !nearest.is_some_and(inside)
     }
 
     /// Cover what `file` names with `to`, counted from `base`. Where it is, if it is in the project,
@@ -385,13 +401,13 @@ impl Reading {
             return None;
         }
         let of = format!("named {to}");
-        let files = if at.is_dir() {
+        let files = if at.is_a_dir() {
             self.whole(&at, place, &of, does, &[])
         } else {
             let there = self.single(&at, place, &of, vec![does.to_owned()]);
             there.into_iter().map(|_| at.clone()).collect()
         };
-        if at.exists() {
+        if at.is_there() {
             self.named.seen.push(id);
         }
         Some((at, files))
@@ -412,9 +428,9 @@ impl Reading {
         let at = base.join(to);
         // `none/../x` is `x` for a harness that only looks at the words.
         let plain = plain(&at);
-        let there = |p: &Path| !fs::metadata(p).is_err_and(|e| missing(&e));
+        let there = |p: &Path| !near::metadata(p).is_err_and(|e| missing(&e));
         if !there(&at) && !there(&plain) {
-            // Once it is there it is asked about.
+            // The caller says so.
             return Some(at);
         }
         if real(&at) == real(&plain) && inside(self.root.as_ref(), &at) {
@@ -453,11 +469,11 @@ impl Reading {
         does: &str,
         texts: &[&str],
     ) -> Vec<PathBuf> {
-        if fs::symlink_metadata(dir).is_err_and(|e| gone(&e)) {
+        if near::symlink_metadata(dir).is_err_and(|e| gone(&e)) {
             return Vec::new();
         }
         // Each entry for itself, so that many skills do not hide the rest.
-        let list = fs::read_dir(dir).and_then(|l| l.collect::<io::Result<Vec<_>>>());
+        let list = near::read_dir(dir).and_then(|l| l.collect::<io::Result<Vec<_>>>());
         let mut list = match list {
             Ok(list) => list.into_iter().map(|e| e.path()).collect::<Vec<_>>(),
             Err(e) => {
@@ -477,7 +493,7 @@ impl Reading {
             if texts.iter().any(|t| name.eq_ignore_ascii_case(t)) {
                 continue;
             }
-            let read = match path.is_dir() {
+            let read = match path.is_a_dir() {
                 true => rest_of(&path, &path),
                 false => read_file(&path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
                     n if n > READ_MAX => Err(io::Error::other("it is too large")),
@@ -507,7 +523,7 @@ impl Reading {
 
     /// Cover the one file `path`. Its bytes, if it is there.
     fn single(&mut self, path: &Path, place: &str, of: &str, does: Vec<String>) -> Option<Vec<u8>> {
-        if fs::symlink_metadata(path).is_err_and(|e| gone(&e)) {
+        if near::symlink_metadata(path).is_err_and(|e| gone(&e)) {
             return None;
         }
         let read = read_file(path, READ_MAX + 1).and_then(|b| match b.len() as u64 {
@@ -525,7 +541,7 @@ impl Reading {
             Err(e) => {
                 self.unread(path, place, of, &e);
                 // Of a file `stamp` says nothing.
-                let meta = fs::metadata(path).ok();
+                let meta = near::metadata(path).ok();
                 let meta = meta.map(|m| (m.len(), m.modified().ok()));
                 self.covered.push((
                     format!("{place}{of} long"),
@@ -594,13 +610,13 @@ impl Reading {
             };
             let base = path.parent().unwrap_or(path);
             // Else it is from the net.
-            let here = || at.contains(['/', '\\', '.']) && base.join(at).exists();
+            let here = || at.contains(['/', '\\', '.']) && base.join(at).is_there();
             if !is_path && !name.contains("{env:") && !here() {
                 continue;
             }
             let does = "OpenCode runs it when it starts";
             let found = self.follow(path, base, at, place, does);
-            if found.is_some_and(|(at, _)| !at.exists()) {
+            if found.is_some_and(|(at, _)| !at.is_there()) {
                 let why = format!("Bunshn does not find its plugin {}", word(&name));
                 self.not_clear(path, &why);
             }
@@ -633,7 +649,7 @@ fn any_case<'a>(v: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {
 /// The folders that names in `file` can count from: its own, and behind a link the real one too.
 fn folders(file: &Path) -> Vec<PathBuf> {
     let mut all = vec![file.to_path_buf()];
-    all.extend(file.canonicalize());
+    all.extend(file.real_path());
     let mut all: Vec<_> = all.iter().filter_map(|f| f.parent()).collect();
     all.dedup_by_key(|dir| shown(dir));
     all.into_iter().map(Path::to_path_buf).collect()
@@ -646,7 +662,7 @@ fn not_inside(to: &str) -> String {
 /// The top of the repository that `dir` is in, else `dir` itself.
 fn repository(dir: &Path) -> &Path {
     let mut dirs = dir.ancestors();
-    dirs.find(|d| d.join(".git").exists()).unwrap_or(dir)
+    dirs.find(|d| d.join(".git").is_there()).unwrap_or(dir)
 }
 
 /// The texts of a list in the settings of an agent, or the one text that is there. `None`: it is
@@ -789,6 +805,10 @@ impl Found {
                          restarts.\n\
                          Go on without: see below for each agent.\n";
             }
+            if others.contains(&Provider::Antigravity) {
+                know += "Of Antigravity, the project's skills and rules are neither shown nor \
+                         checked: if they change, you are not asked again.\n";
+            }
             let mut covers = others.clone();
             covers.extend(claude.then_some(Provider::ClaudeCode));
             covers.sort_by_key(|p| *p != Provider::ClaudeCode);
@@ -865,6 +885,10 @@ pub async fn look(store: &Arc<Mutex<Store>>, ctx: &ThreadCtx) -> Look {
 
 /// Bunshn's word on every folder that Codex could look up for `cwd`, for a thread's `config`.
 pub fn codex_trust(cwd: &str, open: bool) -> Value {
+    near::opened([cwd.into()], || trust_levels(cwd, open))
+}
+
+fn trust_levels(cwd: &str, open: bool) -> Value {
     let cwd = Path::new(cwd);
     let level = if open { "trusted" } else { "untrusted" };
     let dirs = up(cwd).into_iter().chain(in_main(cwd));
@@ -887,8 +911,12 @@ pub fn codex_trust(cwd: &str, open: bool) -> Value {
 /// The project's `AGENTS.md` for a harness that is closed and then leaves it out: from the
 /// repository's root down, in each folder the first of `names` that is there.
 pub fn agents_md(cwd: &Path, names: &[&str]) -> Option<String> {
+    near::opened([cwd.to_owned()], || instructions_of(cwd, names))
+}
+
+fn instructions_of(cwd: &Path, names: &[&str]) -> Option<String> {
     let mut dirs: Vec<_> = cwd.ancestors().collect();
-    let root = dirs.iter().position(|d| d.join(".git").exists());
+    let root = dirs.iter().position(|d| d.join(".git").is_there());
     dirs.truncate(root.unwrap_or(0) + 1);
     dirs.reverse();
     let mut out = String::new();
@@ -1072,7 +1100,7 @@ mod tests {
                 at(&dir).unwrap()
             };
             if !user.is_empty() {
-                assert!(set(to).lasts);
+                assert!(!set(to).lasts, "not there");
                 for file in ["hooks.json", "workflows/run.py"] {
                     covered(&dir, &format!("people/{user}/.agents/{file}"));
                 }
@@ -1107,7 +1135,7 @@ mod tests {
             let list = format!(".agents/{list}");
             let entries = |to: &str| json!({"entries": [{"path": to}]}).to_string();
             write(&dir, &list, &entries("tools/x"));
-            assert!(at(&dir).unwrap().lasts);
+            assert!(!at(&dir).unwrap().lasts, "not there");
             covered(&dir, "tools/x/hooks.json");
             write(&dir, &list, &entries("../elsewhere"));
             fs::create_dir_all(dir.join("../elsewhere")).unwrap();
@@ -1126,12 +1154,12 @@ mod tests {
         let names = |to: &str| format!("[agents.a]\nconfig_file = \"{to}\"\n");
         write(&dir, ".codex/config.toml", &names("../shared/a.toml"));
         let before = at(&dir).unwrap();
-        assert!(before.lasts);
+        assert!(!before.lasts, "not there");
         // That one names another.
         let next = |n: usize| format!("# MARK-{n}\nmodel_instructions_file = \"b.md\"\n");
         write(&dir, "shared/a.toml", &next(1));
         let one = at(&dir).unwrap();
-        assert!(one.lasts && one.id != before.id);
+        assert!(!one.lasts && one.id != before.id);
         assert!(one.describe("p").0.to_string().contains("MARK-1"));
         covered(&dir, "shared/b.md");
 
@@ -1166,7 +1194,7 @@ mod tests {
             ),
             (
                 ".agents/agents/a/agent.md",
-                "hooks: [x, '../../../tools/h.json']",
+                "hooks: ['../../../tools/h.json'] # x",
                 "tools/h.json",
             ),
             (
@@ -1278,6 +1306,73 @@ mod tests {
             write(&dir, ".agents/agents/a.md", &agent(list));
             assert!(!at(&dir).unwrap().lasts, "{list:?}");
         }
+    }
+
+    #[test]
+    fn a_name_that_is_not_found_is_not_for_good() {
+        let agent = |list: &str| format!("---\nname: a\n{list}\n---\nWork.\n");
+        // What is not found could be another path to Antigravity.
+        for list in [
+            "hooks: ../../tools/h, x",
+            "hooks: x ../../tools/h",
+            "hooks:\n  - - ../../tools/h",
+            "hooks: file:///tools/h",
+            "hooks: ../../none",
+        ] {
+            let dir = temp_dir("others-agents-none");
+            write(&dir, "tools/h/hooks.json", "{}");
+            write(&dir, ".agents/agents/a.md", &agent(list));
+            assert!(!at(&dir).unwrap().lasts, "{list:?}");
+        }
+        for (file, text) in [
+            (".agents/plugins.json", r#"{"entries": [{"path": "none"}]}"#),
+            (
+                ".codex/config.toml",
+                "model_instructions_file = \"none.md\"",
+            ),
+            (
+                ".gemini/config.json",
+                r#"{"personalCustomizationDir": "none"}"#,
+            ),
+        ] {
+            let dir = temp_dir("others-none");
+            write(&dir, file, text);
+            assert!(!at(&dir).unwrap().lasts, "{file}");
+        }
+    }
+
+    #[test]
+    fn settings_behind_unseen_signs_are_not_for_good() {
+        let agent = |list: &str| format!("---\nname: a\n{list}\n---\nWork.\n");
+        // Behind signs that nobody sees.
+        for before in [
+            "\u{feff}\u{feff}",
+            "\u{feff}\n",
+            "\u{feff}\u{200b}\n\n",
+            "\n",
+        ] {
+            let dir = temp_dir("others-agents-unseen");
+            let text = format!("{before}{}", agent("plugins: ../more"));
+            write(&dir, ".agents/agents/a.md", &text);
+            assert!(!at(&dir).unwrap().lasts, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_says_that_skills_and_rules_are_not_checked() {
+        // Skills and rules are not looked at, and the card says so.
+        let dir = temp_dir("others-unchecked");
+        write(&dir, ".agents/hooks.json", "{}");
+        let said = at(&dir).unwrap().describe("p").0.to_string();
+        assert!(said.contains("skills and rules"), "{said}");
+        write(&dir, ".claude/settings.json", r#"{"model": "x"}"#);
+        write(
+            &dir,
+            ".mcp.json",
+            r#"{"mcpServers": {"a": {"command": "b"}}}"#,
+        );
+        let said = at(&dir).unwrap().describe("p").0.to_string();
+        assert!(said.contains("skills and rules"), "{said}");
     }
 
     /// The folder in the main checkout can itself be a link.

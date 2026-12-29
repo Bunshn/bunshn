@@ -33,6 +33,7 @@ mod marketplaces;
 pub mod mcp;
 mod merge;
 mod moving;
+mod near;
 mod notes;
 mod oauth;
 mod opencode;

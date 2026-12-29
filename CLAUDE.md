@@ -35,7 +35,7 @@ Security
 3. **Build:** failing test first, or proof (below). Clippy passes, and the tests that "What to run" asks for. Report written.
 4. **Review:** by a second thread. No blockers left; lesser points are on the follow-up list.
 5. **Integrate:** the integrator merges the reviewed branch into its local `dev` and runs quick checks: fmt, clippy, the smoke set.
-6. **Dev push:** the integrator pushes. GitHub runs the full checks and publishes nothing if one fails, so there is no full run locally. macOS tests run separately and block nothing.
+6. **Dev push:** the integrator pushes. GitHub checks what changed since the last commit that passed (`scripts/affected.mjs`: the changed crates and those that depend on them; everything for the lock file, toolchain, workflows or `vendor/`) and publishes nothing if a check fails, so there is no full run locally. A tree that a pull request already passed is not tested again. A full run: label `full-ci` on a pull request, or `gh workflow run ci.yml --ref dev`; `weekly.yml` does one each week, and while its last run is red every push runs everything (run it again once mended). macOS tests run separately and block nothing.
 7. **Try it:** the user tries the test build. A fault goes back to Build.
 
 Test first or proof (a change with both parts needs both)
@@ -46,7 +46,7 @@ What to run
 - **While building:** only the new test. It fails before the change and passes after.
 - **Before review:** the tests of the modules you changed (`cargo test -p CRATE --lib MODULE::`), your new tests and the smoke set ("Commands").
 - **The full suite of the crate, once, before review:** if the change touches permissions, storage, protocol, or a path that every prompt takes (`run_turn`, `steer`, the adapters' `send_turn`). Such a change can break tests that have nothing to do with it.
-- **Everything:** GitHub, at the push to `dev`. Nobody runs it locally.
+- **Everything:** GitHub, in the weekly run, and at a push for what changed ("Dev flow" 6). Nobody runs it locally.
 - Report the command and how many tests ran. "0 passed" is not a pass: the shared `target/` can hold another worktree's build. Then `touch` the crate's sources and run again.
 
 Which tests to write

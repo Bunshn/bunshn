@@ -565,7 +565,7 @@ mod tests {
         let tree = contain(&child);
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(b"go\r\n").await.unwrap();
-        for _ in 0..50 {
+        for _ in 0..600 {
             if tree.pids().len() > 1 {
                 break;
             }

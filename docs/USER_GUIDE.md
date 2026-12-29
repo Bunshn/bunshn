@@ -347,7 +347,8 @@ card covers plugins in `.claude/skills`, agents with hooks or tool servers, plug
 additional folder turns on, and marketplaces on this computer with their plugins. If Bunshn cannot
 find out all that would run, as with settings that are not valid JSON or a marketplace on another
 computer, the card offers only "Go on without". What a link or a path leads to outside the folder
-that you opened is not shown, and you can then only load it once. The card does not cover
+that you opened is not shown, and you can then only load it once; a marketplace that you added to
+Claude yourself is only named, and you can trust it. A link to another computer is not opened. The card does not cover
 the scripts that a hook starts: a changed script does not ask again. Bunshn looks before each prompt:
 settings that are changed while Claude runs can take effect before you are asked again. To take back
 what you trusted, press "Ask again" in Settings > Projects, on the computer Bunshn runs on. It also
@@ -361,6 +362,7 @@ still get the project's `AGENTS.md`, and Codex the names and descriptions of its
 of one that you name with `$`. If only Claude's settings cannot be read, the others can still load
 theirs once. Codex also needs your yes to a project's hooks in Codex itself. Antigravity cannot
 start without the project's settings: there, "Go on without" ends the turn and your prompt is not sent.
+Its skills and rules in the project are neither shown nor checked.
 
 ## The chat
 
