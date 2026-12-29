@@ -32,7 +32,8 @@ use crate::{
 
 mod others;
 pub use others::{
-    CodexSkills, Look, OPENCODE_CLOSED, agents_md, close_opencode, codex_skills, codex_trust, look,
+    CodexSkills, Look, OPENCODE_CLOSED, agents_md, close_opencode, codex_has_project_skills,
+    codex_skills, codex_trust, look,
 };
 
 pub const SCHEMA: &str = "

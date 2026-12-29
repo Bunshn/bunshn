@@ -4457,6 +4457,195 @@ async fn real_codex_smoke() {
     real_provider_smoke(Provider::Codex, "gpt-6-luna").await;
 }
 
+/// The switch that `codex.rs` relies on, against the installed `codex` (0.180.0 when written).
+/// Needs no sign-in: the model is a local one that only records what it is asked. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_codex_is_told_of_no_skill`.
+#[test]
+#[ignore = "needs the codex CLI"]
+fn real_codex_is_told_of_no_skill() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        let done = serde_json::json!({"type": "response.completed", "response": {"id": "r",
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}});
+        let answer = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\
+             \"response\":{{\"id\":\"r\"}}}}\n\nevent: response.completed\ndata: {done}\n\n"
+        );
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut head, mut length) = (String::new(), 0);
+            while stream.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {
+                let last = head.lines().last().unwrap_or_default().to_ascii_lowercase();
+                if let Some(n) = last.strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let post = head.starts_with("POST");
+            if post {
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+            }
+            let (status, text) = if post {
+                ("200 OK", answer.as_str())
+            } else {
+                ("404 No", "")
+            };
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    let (home, repo) = (temp_dir("codex-home"), temp_dir("project"));
+    init_repo(&repo);
+    let skill = |dir: &Path, name: &str| {
+        let text = format!("---\nname: {name}\ndescription: DESC-{name}\n---\nBODY-{name}\n");
+        put(dir, &format!("skills/folder-{name}/SKILL.md"), &text);
+    };
+    skill(&home, "zz-own");
+    skill(&repo.join(".agents"), "zz-agents");
+    skill(&repo.join(".codex"), "zz-codex");
+    // What is a skill and what is none, as `codex_has_project_skills` has it.
+    for (file, name) in [
+        ("1/2/3/4/5/6/SKILL.md", "zz-deep"),
+        ("1/2/3/4/5/6/7/SKILL.md", "zz-deeper"),
+        (".hid/SKILL.md", "zz-hidden"),
+        ("low/skill.md", "zz-lower"),
+    ] {
+        let text = format!("---\nname: {name}\ndescription: x\n---\n");
+        put(&repo, &format!(".agents/skills/{file}"), &text);
+    }
+    let config = format!(
+        "model = \"gpt-6-luna\"\nmodel_provider = \"fake\"\n[model_providers.fake]\n\
+         name = \"fake\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"responses\"\n"
+    );
+    put(&home, "config.toml", &config);
+
+    let start = || {
+        let bin = if cfg!(windows) { "codex.cmd" } else { "codex" };
+        let mut child = Command::new(bin)
+            .arg("app-server")
+            .envs([
+                ("CODEX_HOME", &home),
+                ("HOME", &home),
+                ("USERPROFILE", &home),
+            ])
+            .env_remove("OPENAI_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut to = child.stdin.take().unwrap();
+        let (tell, told) = std::sync::mpsc::channel::<serde_json::Value>();
+        let from = BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in from.lines().map_while(Result::ok) {
+                let _ = tell.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        let mut id = 0;
+        let mut ask = move |method: &str, params: serde_json::Value| {
+            id += 1;
+            let ask = serde_json::json!({"id": id, "method": method, "params": params});
+            writeln!(to, "{ask}").unwrap();
+            let turn = method == "turn/start";
+            let mut result = serde_json::Value::Null;
+            loop {
+                let m = told
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("codex answers");
+                if m["id"] == id && m["method"].is_null() {
+                    assert!(m["error"].is_null(), "{method}: {m}");
+                    result = m["result"].clone();
+                    if !turn {
+                        return result;
+                    }
+                } else if turn && m["method"] == "turn/completed" {
+                    return result;
+                }
+            }
+        };
+        ask(
+            "initialize",
+            serde_json::json!({"clientInfo": {"name": "test", "title": "test", "version": "0"}}),
+        );
+        (child, ask)
+    };
+    let open = |quiet: bool| {
+        let mut p = serde_json::json!({"cwd": repo, "approvalPolicy": "untrusted",
+            "sandbox": "read-only", "config": {"projects": {}}});
+        if quiet {
+            p["config"]["skills"] = serde_json::json!({"include_instructions": false});
+        }
+        p
+    };
+    let turn = |thread: &serde_json::Value, own: bool| {
+        let mut input =
+            vec![serde_json::json!({"type": "text", "text": "hi", "text_elements": []})];
+        if own {
+            let path = home.join("skills/folder-zz-own/SKILL.md");
+            input.push(serde_json::json!({"type": "skill", "name": "zz-own", "path": path}));
+        }
+        serde_json::json!({"threadId": thread, "input": input})
+    };
+    let last = || asked.lock().unwrap().last().unwrap().clone();
+    let listed = |name: &str| {
+        let marks = [
+            name.to_owned(),
+            format!("DESC-{name}"),
+            format!("folder-{name}"),
+        ];
+        marks.iter().any(|m| last().contains(m))
+    };
+    let names = ["zz-own", "zz-agents", "zz-codex"];
+
+    let (mut child, mut ask) = start();
+    let mut quiet_thread = serde_json::Value::Null;
+    for quiet in [false, true] {
+        let thread = ask("thread/start", open(quiet))["thread"]["id"].clone();
+        ask("turn/start", turn(&thread, false));
+        for name in names {
+            assert_eq!(listed(name), !quiet, "{name}, quiet: {quiet}");
+        }
+        assert_eq!(last().contains("zz-deep:"), !quiet, "quiet: {quiet}");
+        for none in ["zz-deeper", "zz-hidden", "zz-lower"] {
+            assert!(!last().contains(none), "{none}");
+        }
+        ask("turn/start", turn(&thread, true));
+        assert!(last().contains("BODY-zz-own"), "quiet: {quiet}");
+        quiet_thread = thread;
+    }
+    drop(ask);
+    child.wait().unwrap();
+
+    let (mut child, mut ask) = start();
+    let mut p = open(true);
+    p["threadId"] = quiet_thread.clone();
+    ask("thread/resume", p);
+    ask("turn/start", turn(&quiet_thread, false));
+    for name in ["zz-agents", "zz-codex"] {
+        assert!(!listed(name), "{name}, resumed");
+    }
+    drop(ask);
+    child.wait().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        config
+    );
+}
+
 /// Needs the real `grok` CLI (logged in) and costs a little. Run with
 /// `cargo test -p bunshn-server --test integration -- --ignored real_grok`.
 #[tokio::test(flavor = "multi_thread")]
@@ -25616,6 +25805,97 @@ async fn a_yes_taken_back_meanwhile_stops_a_codex_turn() {
     // Once its thread is ended, nothing of it is on the way any more.
     codex_logs(&rig, "ended thr_", 1).await;
     assert!(!rig.codex_log().contains("turn {"), "{}", rig.codex_log());
+    server.shutdown().await;
+}
+
+/// Whether each Codex thread that was started or resumed got no list of skills.
+fn codex_quiet(rig: &Rig) -> Vec<bool> {
+    let log = rig.codex_log();
+    let opens = log.lines().filter_map(|l| {
+        let l = l.strip_prefix("start ").or(l.strip_prefix("resume "))?;
+        let p: serde_json::Value = serde_json::from_str(l.split_once(' ')?.1).unwrap();
+        Some(p["config"]["skills"]["include_instructions"] == false)
+    });
+    opens.collect()
+}
+
+/// Codex lists a project's skills also without the user's yes, so it then gets no list at all:
+/// from the turn after a skill comes, until the yes, again once that is taken back, and in a
+/// thread with limited tools. The user's own `$name` still goes along.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_lists_no_skill_without_the_yes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "doc", "path": "/user/doc/SKILL.md", "scope": "user", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.turn("[text]").await;
+    assert_eq!(codex_quiet(&rig), [false], "no skills");
+    // No skill, so no card, and the user keeps their list.
+    put(&dir, ".agents/skills/readme.md", "Skills come here.");
+    rig.turn("[text]").await;
+    assert_eq!(codex_quiet(&rig), [false], "only a readme");
+
+    // Codex reads the switch only as it opens a thread that it does not have.
+    let ended = |rig: &Rig| rig.codex_log().matches("ended thr_").count();
+    put(&dir, ".agents/skills/ship/SKILL.md", "MARK-1");
+    rig.prompt("Use $doc [text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(codex_quiet(&rig), [false, true], "a skill came");
+    assert_eq!(ended(&rig), 1, "unloaded first");
+    assert_eq!(codex_sent(&rig, "turn {").1, ["/user/doc/SKILL.md"]);
+    rig.turn("[text]").await;
+    assert_eq!(codex_quiet(&rig).len(), 2, "kept open");
+
+    put(&dir, ".agents/skills/ship/SKILL.md", "MARK-2");
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(codex_quiet(&rig).last(), Some(&false), "after the yes");
+
+    // One with limited tools never has the yes.
+    let log = rig.codex_log();
+    let token = log.split("\"BUNSHN_MCP_TOKEN\":\"").nth(1).unwrap();
+    let mut mcp = Mcp::start(&data, token.split('"').next().unwrap());
+    let args = serde_json::json!({"prompt": "[text]", "harness": "codex", "tools": []});
+    let child = mcp.tool("spawn_thread", args).await.unwrap();
+    let wait = serde_json::json!({"thread_id": child["thread_id"]});
+    mcp.tool("wait_thread", wait).await.unwrap();
+    assert_eq!(codex_quiet(&rig).last(), Some(&true), "limited");
+
+    let project_id = rig.project.id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    rig.events.clear();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(codex_quiet(&rig).last(), Some(&true), "taken back");
+
+    std::fs::remove_file(dir.join(".agents/skills/ship/SKILL.md")).unwrap();
+    std::fs::remove_dir(dir.join(".agents/skills/ship")).unwrap();
+    rig.turn("[text]").await;
+    assert_eq!(codex_quiet(&rig).last(), Some(&false), "skills gone");
+    assert_eq!(ended(&rig), 4, "unloaded first, each time");
+
+    // One that comes while Codex starts the thread.
+    let dir = temp_dir("project");
+    put(&dir, "hold-start", "");
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "start thr_", 1).await;
+    put(&dir, ".agents/skills/ship/SKILL.md", "MARK-3");
+    std::fs::remove_file(dir.join("hold-start")).unwrap();
+    rig.wait_idle_after_turn().await;
+    assert_eq!(codex_quiet(&rig), [false, true], "came meanwhile");
     server.shutdown().await;
 }
 

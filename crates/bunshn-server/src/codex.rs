@@ -197,6 +197,9 @@ struct Run {
     /// The yes to the project's settings (`project_trust::Look::open`) that a Codex thread has, and
     /// which one. Stays until that is unloaded, also when Bunshn has closed it.
     open: Option<(String, String)>,
+    /// The Codex thread that was last opened, and whether without a list of skills. Kept as `open`
+    /// is.
+    quiet: Option<(bool, String)>,
     /// Held while Codex opens the thread, or two would be started and one forgotten.
     opening: Arc<tokio::sync::Mutex<()>>,
     turn: Option<TurnId>,
@@ -362,7 +365,7 @@ impl CodexAdapter {
             eprintln!("codex: {e}; ending the process");
             p.rpc.kill();
         }
-        self.run(thread_id, |r| r.open = None);
+        self.run(thread_id, |r| (r.open, r.quiet) = (None, None));
     }
 
     /// Have Codex end its thread `id` and the agents below it, with their tool servers. One that
@@ -391,9 +394,7 @@ impl CodexAdapter {
         let ended = tokio::time::timeout(ASK_TIMEOUT, ending).await;
         ended
             .unwrap_or_else(|_| Err("no answer".to_owned()))
-            .map_err(|e| {
-                anyhow::anyhow!("a thread with the project's settings could not be ended: {e}")
-            })
+            .map_err(|e| anyhow::anyhow!("a Codex thread could not be ended: {e}"))
     }
 
     /// The running app-server, started (and initialised) if there is none. The start goes on when
@@ -523,19 +524,31 @@ impl CodexAdapter {
         // A thread with limits has only Bunshn's tool servers. Codex does not say which ones the
         // project would bring, so that they could be switched off.
         let limited = ctx.thread.tools.is_some();
-        let look = async |ctx: &ThreadCtx| match limited {
-            true => None,
-            false => project_trust::look(&self.0.store, ctx).await.open,
+        // The yes to the project's settings, and whether Codex gets no list of skills. It lists a
+        // project's skills also of a folder that it does not trust, and can then open one by
+        // itself. It can only leave out the whole list, the user's own skills with it.
+        let look = async |ctx: &ThreadCtx| {
+            let open = match limited {
+                true => None,
+                false => project_trust::look(&self.0.store, ctx).await.open,
+            };
+            let quiet = open.is_none() && {
+                let cwd = std::path::PathBuf::from(&ctx.cwd);
+                let has = move || project_trust::codex_has_project_skills(&cwd);
+                tokio::task::spawn_blocking(has).await.unwrap_or(true)
+            };
+            (open, quiet)
         };
-        let mut open = look(&ctx).await;
+        let mut found = look(&ctx).await;
         loop {
-            let id = self.open_with(proc, &ctx, open.clone(), &one).await?;
-            // The yes can be taken back while Codex starts it. After this `end_open` finds it.
+            let id = self.open_with(proc, &ctx, found.clone(), &one).await?;
+            // The yes can be taken back while Codex starts it, or a skill come. After this
+            // `end_open` finds it.
             let now = look(&ctx).await;
-            if now == open {
+            if now == found {
                 return Ok(id);
             }
-            open = now;
+            found = now;
             ctx.session_dir = ctx.cwd.clone();
             ctx.session_id = Some(id);
         }
@@ -545,11 +558,12 @@ impl CodexAdapter {
         &self,
         proc: &Arc<Proc>,
         ctx: &ThreadCtx,
-        open: Option<String>,
+        (open, quiet): (Option<String>, bool),
         one: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<String> {
-        let had = self.run(&ctx.thread.id, |r| r.open.clone());
-        let same = had.as_ref().map(|(yes, _)| yes) == open.as_ref();
+        let (had, was) = self.run(&ctx.thread.id, |r| (r.open.clone(), r.quiet.clone()));
+        let same = had.as_ref().map(|(yes, _)| yes) == open.as_ref()
+            && was.as_ref().is_none_or(|(was, _)| *was == quiet);
         let here = ctx.session_id.as_ref();
         let here = here.filter(|id| lock(&proc.loaded).contains(*id));
         if let Some(id) = here
@@ -560,10 +574,15 @@ impl CodexAdapter {
             return Ok(id.clone());
         }
         // Codex reads the settings only as it opens a thread that it does not have.
-        let old = had.as_ref().map(|(_, id)| id).or(here);
+        let old = had.as_ref().map(|(_, id)| id);
+        let old = old.or(was.as_ref().map(|(_, id)| id)).or(here);
         if let Some(id) = old.filter(|_| !same) {
             self.unload(proc, &ctx.thread.id, id).await?;
-            self.run(&ctx.thread.id, |r| r.open = None);
+            // What ran in it has ended with it.
+            self.run(&ctx.thread.id, |r| {
+                (r.open, r.quiet) = (None, None);
+                r.left.clear();
+            });
         }
         let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
@@ -594,6 +613,9 @@ impl CodexAdapter {
         }
         // Always, or in bypass Codex writes a yes of its own into the user's settings.
         p["config"]["projects"] = project_trust::codex_trust(&ctx.cwd, open.is_some());
+        if quiet {
+            p["config"]["skills"] = json!({"include_instructions": false});
+        }
         if let Some(tools) = ctx.thread.tools.as_deref() {
             // Without the project's, which it does not know.
             let read = proc.rpc.request("config/read", json!({})).await;
@@ -621,9 +643,12 @@ impl CodexAdapter {
             r["threadId"] = json!(id);
             r["excludeTurns"] = json!(true);
             // Before the answer, for which nobody may wait any more.
-            if let Some(yes) = &open {
-                self.run(&ctx.thread.id, |r| r.open = Some((yes.clone(), id.clone())));
-            }
+            self.run(&ctx.thread.id, |r| {
+                if let Some(yes) = &open {
+                    r.open = Some((yes.clone(), id.clone()));
+                }
+                r.quiet = Some((quiet, id.clone()));
+            });
             // It goes on too when the caller gives up, and then nobody else may open it: a yes that
             // is taken back meanwhile would end the thread before Codex has it.
             let (tell, told) = tokio::sync::oneshot::channel();
@@ -646,7 +671,7 @@ impl CodexAdapter {
             });
             match told.await? {
                 Ok(_) => {
-                    self.opened(proc, ctx, id, open);
+                    self.opened(proc, ctx, id, open, quiet);
                     return Ok(id.clone());
                 }
                 Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
@@ -679,7 +704,7 @@ impl CodexAdapter {
                     }
                     return;
                 }
-                this.opened(&proc, &ctx, id, open);
+                this.opened(&proc, &ctx, id, open, quiet);
             }
             let _ = tell.send(id);
         });
@@ -731,9 +756,10 @@ impl CodexAdapter {
         }
     }
 
-    fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str, open: Option<String>) {
+    fn opened(&self, proc: &Proc, ctx: &ThreadCtx, id: &str, open: Option<String>, quiet: bool) {
         self.run(&ctx.thread.id, |r| {
-            r.open = open.map(|yes| (yes, id.to_owned()))
+            r.open = open.map(|yes| (yes, id.to_owned()));
+            r.quiet = Some((quiet, id.to_owned()));
         });
         lock(&proc.loaded).insert(id.to_owned());
         lock(&self.0.own).insert(id.to_owned());
@@ -1223,14 +1249,14 @@ impl CodexAdapter {
         let names: Vec<String> = held.iter().map(|n| format!("${n}")).collect();
         let why = match ctx.thread.tools {
             Some(_) => {
-                "In a thread with limited tools Bunshn gives Codex none of the project's skills. \
-                 Codex knows the skill's name and description, and can still open it by itself."
+                "In a thread with limited tools Bunshn gives Codex none of the project's skills, \
+                 and where the project has some, no list of skills: name your own ones with $ too."
             }
             None => {
                 "Bunshn gives Codex a project's skills only after your yes to what is in the \
                  project now. It asks before a prompt that starts a turn; after a no, use Settings \
-                 > Projects > Ask again. Codex knows the skill's name and description, and can \
-                 still open it by itself."
+                 > Projects > Ask again. Until then Codex gets no list of skills, so name your own \
+                 ones with $ too."
             }
         };
         let note = format!("Not loaded: {}. {why}", names.join(", "));
