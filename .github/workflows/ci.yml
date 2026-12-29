@@ -79,7 +79,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
-    runs-on: ${{ matrix.os }}
+    # Only Windows has a part called integration. It is CPU-bound, so it gets the larger runner.
+    name: ${{ format('test ({0}, {1}, {2})', matrix.part == 'integration' && 'blacksmith-8vcpu-windows-2025' || matrix.os, matrix.part, matrix.args) }}
+    runs-on: ${{ matrix.part == 'integration' && 'blacksmith-8vcpu-windows-2025' || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
