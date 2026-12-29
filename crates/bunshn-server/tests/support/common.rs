@@ -78,7 +78,7 @@ pub fn session_dir(path: &Path, id: &str) -> Option<String> {
 /// Stay for ever, and say so in the log for as long as this process lives.
 pub fn hang(log: &str) -> ! {
     loop {
-        append(log, "not ready");
+        append(log, &format!("not ready {}", std::process::id()));
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

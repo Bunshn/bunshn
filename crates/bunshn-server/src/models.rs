@@ -1,6 +1,7 @@
 //! What each harness can run with (`Request::HarnessModels`): its models, the effort levels of
 //! each and its extra mode. Asked of the harness in Bunshn's own folder, so no project's settings
-//! run, and kept for a while. A turn uses what is kept and never asks.
+//! run, and kept for a while, also in the database for the next start. A turn uses what is kept
+//! and never waits for an ask.
 
 use std::{
     collections::HashMap,
@@ -11,6 +12,7 @@ use std::{
 
 use bunshn_client::choices::nearest_level;
 use bunshn_protocol::{Effort, EffortLevel, ExtraMode, HarnessModel, Provider};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -19,7 +21,16 @@ use crate::{
     store::Store,
 };
 
-const KEEP: Duration = Duration::from_secs(600);
+pub const KEEP: Duration = Duration::from_secs(600);
+/// A longer list is not stored.
+const STORED: usize = 1 << 20;
+const PROVIDERS: [Provider; 5] = [
+    Provider::ClaudeCode,
+    Provider::OpenCode,
+    Provider::Codex,
+    Provider::Grok,
+    Provider::Antigravity,
+];
 /// OpenCode lists nothing until its providers have loaded.
 const LOADING: Duration = Duration::from_secs(15);
 
@@ -90,7 +101,7 @@ fn extra(name: &str, note: &str, replaces_effort: bool) -> Option<ExtraMode> {
 }
 
 /// What one harness listed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct List {
     pub models: Vec<HarnessModel>,
     /// Other names by which a thread may have one of them.
@@ -110,19 +121,40 @@ impl List {
     }
 }
 
-/// The lists, by harness.
+/// The lists, by harness, and when each was read; `None`: by an earlier run of the server.
 #[derive(Default)]
-pub struct Kept(HashMap<&'static str, (Instant, List)>);
+pub struct Kept(HashMap<&'static str, (Option<Instant>, List)>);
+
+/// Where the list of `p` is in the `config` table.
+fn stored_at(p: Provider) -> String {
+    format!("models:{}", key(p))
+}
 
 impl Store {
     /// The list of `p`, unless it is due to be asked again.
     pub fn listed(&self, p: Provider) -> Option<Vec<HarnessModel>> {
         let (at, list) = self.kept_models.0.get(key(p))?;
-        (at.elapsed() < KEEP).then(|| list.models.clone())
+        (at.is_some_and(|at| at.elapsed() < KEEP)).then(|| list.models.clone())
     }
 
     pub fn keep_models(&mut self, p: Provider, list: List) {
-        self.kept_models.0.insert(key(p), (Instant::now(), list));
+        let json = serde_json::to_string(&list).ok();
+        let json = json.filter(|j| j.len() <= STORED);
+        // Only the next start misses what is not written.
+        let _ = self.set_config(&stored_at(p), json.as_deref());
+        self.kept_models
+            .0
+            .insert(key(p), (Some(Instant::now()), list));
+    }
+
+    /// The lists of earlier runs. One that no longer reads is left out.
+    pub(crate) fn load_models(&mut self) {
+        for p in PROVIDERS {
+            let json = self.config(&stored_at(p));
+            if let Some(list) = json.and_then(|j| serde_json::from_str(&j).ok()) {
+                self.kept_models.0.insert(key(p), (None, list));
+            }
+        }
     }
 
     /// What is known of `model` of `p`; `None` for the model: the one that runs when none is
@@ -135,19 +167,21 @@ impl Store {
 
     /// Whether the list of `p` was read since the server started.
     pub fn knows(&self, p: Provider) -> bool {
+        self.kept_models
+            .0
+            .get(key(p))
+            .is_some_and(|k| k.0.is_some())
+    }
+
+    /// Whether anything is known of `p`, however old.
+    pub fn has_list(&self, p: Provider) -> bool {
         self.kept_models.0.contains_key(key(p))
     }
 
     /// Every model of the kept lists, under all its names.
     pub fn model_names(&self) -> Names {
         let mut names = Names::default();
-        for p in [
-            Provider::ClaudeCode,
-            Provider::OpenCode,
-            Provider::Codex,
-            Provider::Grok,
-            Provider::Antigravity,
-        ] {
+        for p in PROVIDERS {
             let Some((_, list)) = self.kept_models.0.get(key(p)) else {
                 continue;
             };

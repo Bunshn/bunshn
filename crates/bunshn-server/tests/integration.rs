@@ -20416,6 +20416,14 @@ fn loop_logs(data: &Path, rig: &Rig) -> (String, String) {
     (read(&rig.dir), read(&data.join("polish")))
 }
 
+/// The files in the folder where judges are asked, but for the sessions of the fake that was asked
+/// for its models there.
+fn left_in_polish(data: &Path) -> usize {
+    let files = std::fs::read_dir(data.join("polish")).unwrap();
+    let kept = |f: &std::fs::DirEntry| f.file_name() != "fake-acp.sessions";
+    files.map(Result::unwrap).filter(kept).count()
+}
+
 /// A thread of `provider`, whose goals work in Bunshn's loop.
 async fn loop_goals(data: &Path, dir: &Path, provider: Provider) -> (Server, Rig) {
     std::fs::create_dir_all(dir).unwrap();
@@ -20496,8 +20504,7 @@ async fn bunshn_loops_until_a_goal_is_met() {
         assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (3, 3));
         assert!(log.contains("Not yet: 2 is not enough"), "{log}");
         // Each is asked in a folder without a project, and leaves nothing there.
-        let left = std::fs::read_dir(data.join("polish")).unwrap();
-        assert_eq!(left.count(), 1);
+        assert_eq!(left_in_polish(&data), 1);
         // All of it is one turn, with all it cost.
         let over = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
         let turns: Vec<_> = rig.events.iter().filter(over).collect();
@@ -20631,8 +20638,7 @@ async fn what_stops_bunshns_loop() {
         let rounds = count(&loop_logs(&data, &rig).0, "round ");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(count(&loop_logs(&data, &rig).0, "round "), rounds);
-        let kept = std::fs::read_dir(data.join("polish")).unwrap().count();
-        assert_eq!(kept, 1, "its question is gone");
+        assert_eq!(left_in_polish(&data), 1, "its question is gone");
 
         // It got nowhere, or nobody could say.
         for (text, status, n, why) in [
@@ -25676,6 +25682,117 @@ async fn opencode_gets_persistent_and_no_variant_from_a_model_name() {
         "{}",
         http_log(&rig)
     );
+    server.shutdown().await;
+}
+
+/// The kept lists are in the database: a turn after a restart goes by them, and a client's ask
+/// reads them anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_survives_a_restart_and_a_client_asks_again() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    listed(&mut rig, Provider::ClaudeCode).await;
+    run_with(&mut rig, "haiku45", Some(Effort::High), false).await;
+    let thread = rig.thread.clone();
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    let asks = || {
+        let log = std::fs::read_to_string(data.join("polish/fake-claude.log")).unwrap();
+        log.matches("args:").count()
+    };
+    rig.turn("[text]").await;
+    // It has no levels.
+    assert!(!rig.fake_log().contains("--effort"), "{}", rig.fake_log());
+    assert_eq!(asks(), 1);
+    listed(&mut rig, Provider::ClaudeCode).await;
+    assert_eq!(asks(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_max_after_a_restart_with_no_client_asking() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    listed(&mut rig, Provider::Codex).await;
+    run_with(&mut rig, "gpt-6-luna", Some(Effort::Max), false).await;
+    let thread = rig.thread.clone();
+    server.shutdown().await;
+
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.turn("[text]").await;
+    let log = rig.codex_log();
+    let turn = log.lines().rfind(|l| l.starts_with("turn ")).unwrap();
+    assert!(turn.contains(r#""effort":"max""#), "{turn}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_list_that_does_not_read_is_ignored() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    start_fake(&data).await.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let broken = "INSERT INTO config(key, value) VALUES ('models:claude', '{\"models\":7}')";
+    db.execute(broken, []).unwrap();
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    assert_eq!(listed(&mut rig, Provider::ClaudeCode).await.len(), 4);
+    let sql = "SELECT value FROM config WHERE key = 'models:claude'";
+    let stored: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(stored.contains("haiku45"), "{stored}");
+    server.shutdown().await;
+}
+
+/// A turn of a harness of which nothing is known has it asked, without waiting. One that fails
+/// is left alone for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_has_an_unknown_harness_asked_once_and_does_not_wait() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("hang-start"), "").unwrap();
+    let mut config = fake_config(&data, None);
+    config.timeouts.models = Duration::from_secs(20);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "grok-4.7").await;
+    // The hanging fake writes its process id for as long as it lives.
+    let asks = || {
+        let log = std::fs::read_to_string(polish.join("fake-acp.log")).unwrap_or_default();
+        // A line may be cut off by the kill.
+        let whole = log.rsplit_once('\n').map_or("", |l| l.0);
+        let all = whole.lines().filter(|l| l.starts_with("not ready "));
+        all.collect::<std::collections::HashSet<_>>().len()
+    };
+    let size = || std::fs::metadata(polish.join("fake-acp.log")).map_or(0, |m| m.len());
+    let grows = async || {
+        let before = size();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        size() > before
+    };
+    rig.turn("[text]").await;
+    let asked = async {
+        while size() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    assert!(asked.is_ok(), "not asked");
+    assert!(grows().await, "the turn waited for the ask");
+    // Given up after `timeouts.models`: a stalled computer is quiet too, but not for this long.
+    let mut quiet = 0;
+    while quiet < 6 {
+        quiet = if grows().await { 0 } else { quiet + 1 };
+    }
+    rig.turn("[text]").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asks(), 1, "asked again after a failure");
     server.shutdown().await;
 }
 

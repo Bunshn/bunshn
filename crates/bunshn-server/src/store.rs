@@ -857,6 +857,7 @@ impl Store {
             offered: Default::default(),
         };
         store.recover()?;
+        store.load_models();
         Ok(store)
     }
 

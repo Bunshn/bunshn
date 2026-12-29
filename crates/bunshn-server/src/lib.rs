@@ -220,8 +220,10 @@ struct Core {
     antigravity: AcpAdapter,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
-    /// Held while a harness is asked for its models.
-    asking: [tokio::sync::Mutex<()>; 5],
+    /// Held while a harness is asked for its models; in it, when the last ask failed.
+    asking: [Arc<tokio::sync::Mutex<Option<std::time::Instant>>>; 5],
+    /// This core, for what it does in the background.
+    me: std::sync::OnceLock<std::sync::Weak<Core>>,
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
@@ -509,6 +511,7 @@ impl Core {
         once: Vec<String>,
     ) -> Result<(), ProtoError> {
         let thread_id = ctx.thread.id.clone();
+        self.learn_behind(ctx.thread.provider);
         let compact = provider::is_compact(&text);
         let text = match &ctx.goal {
             Some(run) => run.prompt(ctx.thread.provider),
@@ -1674,10 +1677,41 @@ impl Core {
         if let Some(models) = lock(&self.store).listed(provider) {
             return Ok(models);
         }
-        let _asking = self.asking[provider as usize].lock().await;
+        let mut failed = self.asking[provider as usize].lock().await;
         if let Some(models) = lock(&self.store).listed(provider) {
             return Ok(models);
         }
+        let asked = self.ask_models(provider).await;
+        *failed = asked.is_err().then(std::time::Instant::now);
+        asked
+    }
+
+    /// Ask a harness of which nothing is known, without waiting for it: unless someone asks
+    /// already, or an ask failed a short while ago.
+    fn learn_behind(&self, provider: Provider) {
+        if lock(&self.store).has_list(provider) {
+            return;
+        }
+        let Ok(mut failed) = self.asking[provider as usize].clone().try_lock_owned() else {
+            return;
+        };
+        if failed.is_some_and(|at| at.elapsed() < models::KEEP) {
+            return;
+        }
+        let Some(core) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let asked = core.ask_models(provider).await;
+            *failed = asked.is_err().then(std::time::Instant::now);
+        });
+    }
+
+    /// Ask the harness now and keep its list. The caller holds its `asking`.
+    async fn ask_models(
+        &self,
+        provider: Provider,
+    ) -> Result<Vec<bunshn_protocol::HarnessModel>, ProtoError> {
         let bin = self.bin(provider)?;
         let dir = polish::folder(lock(&self.store).data_dir());
         let dir = dir.map_err(|e| internal_err(e.into()))?;
@@ -2316,6 +2350,7 @@ impl Server {
             antigravity: AcpAdapter::new(store.clone(), antigravity_spec),
             bins,
             asking: Default::default(),
+            me: Default::default(),
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
             ruled: Default::default(),
@@ -2337,6 +2372,7 @@ impl Server {
             clients: Default::default(),
             store,
         });
+        let _ = core.me.set(Arc::downgrade(&core));
         lock(&core.store).own_claude = core.claude.skill_places("", Vec::new()).own;
         let mcp_bin = match config.mcp_bin {
             Some(b) => Some(b.into_os_string()),
