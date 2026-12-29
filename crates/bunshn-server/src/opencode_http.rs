@@ -350,7 +350,8 @@ async fn text_body(s: &Session, sid: &str, text: String, asked: &str) -> (String
     // Only what the prompt itself names: not what Bunshn puts before it.
     let named = crate::skills::mentioned(asked);
     if !named.is_empty() {
-        let known = list("/api/skill", "id").await;
+        let known = tokio::time::timeout(crate::DOLLAR_WAIT, list("/api/skill", "id")).await;
+        let known = known.unwrap_or_default();
         let skills = skill_parts(&text, asked, named, &known);
         if !skills.is_empty() {
             body["skills"] = json!(skills);
