@@ -5,8 +5,9 @@
 //! - **OpenCode** takes `opencode.json(c)` and `.opencode` of the folder and all above it.
 //!   [`OPENCODE_CLOSED`] leaves them out, and its `AGENTS.md` with them.
 //! - **Codex** takes `.codex` from the repository's root down, and hooks of the main checkout of a
-//!   worktree. It lists the skills in `.agents/skills` in any case; Bunshn lets a prompt name one
-//!   only after the yes (`codex.rs`). It gets Bunshn's word on the folders with each thread ([`codex_trust`]); without
+//!   worktree. It lists the skills in `.agents/skills` even of a folder it does not trust, so
+//!   without the yes Bunshn has it list no skill at all, and lets a prompt name one of the
+//!   project's only after it (`codex.rs`). It gets Bunshn's word on the folders with each thread ([`codex_trust`]); without
 //!   one, bypass has it write its own "trusted" into the user's settings.
 //! - **Antigravity** has no way to start without them (docs only): it does not start.
 
@@ -108,6 +109,28 @@ fn in_main(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     out
 }
 
+/// Whether Codex in `cwd` could find a skill of the project: in `.agents/skills` or `.codex/skills`
+/// of the folder or one above it, the user's own left out. A folder that cannot be read counts.
+pub fn codex_has_project_skills(cwd: &Path) -> bool {
+    near::opened([cwd.to_owned()], || {
+        let own: Vec<PathBuf> = codex_own().iter().map(|d| real(d)).collect();
+        up(cwd).iter().any(|(_, dir)| {
+            let folders = [".agents", ".codex"].map(|name| dir.join(name));
+            let mut theirs = folders.iter().filter(|d| !own.contains(&real(d)));
+            theirs.any(|d| has_entries(&d.join("skills")))
+        })
+    })
+}
+
+/// The user's own folders that Codex takes skills from.
+fn codex_own() -> Vec<PathBuf> {
+    let home = crate::shared::home();
+    let mut own = vec![home.join(".agents"), home.join(".codex")];
+    own.extend(std::env::var_os("CODEX_HOME").map(PathBuf::from));
+    own.retain(|d| d.is_absolute());
+    own
+}
+
 /// The names of the skills that Codex could find in its folders now.
 #[derive(Debug, Default)]
 pub struct CodexSkills {
@@ -121,10 +144,7 @@ pub struct CodexSkills {
 /// `with_own`: the user's too, which can be many.
 pub fn codex_skills(cwd: Option<&Path>, with_own: bool) -> CodexSkills {
     near::opened(cwd.map(Path::to_path_buf), || {
-        let home = crate::shared::home();
-        let mut own = vec![home.join(".agents"), home.join(".codex")];
-        own.extend(std::env::var_os("CODEX_HOME").map(PathBuf::from));
-        own.retain(|d| d.is_absolute());
+        let own = codex_own();
         let real_own: Vec<PathBuf> = own.iter().map(|d| real(d)).collect();
         let mut project = Vec::new();
         for (_, dir) in cwd.map(up).unwrap_or_default() {
@@ -985,10 +1005,10 @@ impl Found {
                     }
                     Provider::Codex => {
                         "\nIf you go on without, Codex runs without the project's settings, tool \
-                         servers, hooks and agents. Codex still gets the project's AGENTS.md and \
-                         the names and descriptions of the project's skills. Bunshn does not give \
-                         it one that you name with $, but Codex can open and follow a skill by \
-                         itself."
+                         servers, hooks and agents. Codex still gets the project's AGENTS.md. It is \
+                         not told of the project's skills, though it can still read their files. \
+                         Where the project has skills, Codex gets no list of skills at all, so name \
+                         your own ones with $ too."
                     }
                     Provider::Antigravity => {
                         "\nAntigravity cannot start without them. If you go on without, the turn \
@@ -1770,7 +1790,7 @@ mod tests {
             ("OpenCode", "OpenCode still gets the project's AGENTS.md"),
             ("Codex", "Codex runs without the project's settings"),
             ("Codex", "Codex still gets the project's AGENTS.md"),
-            ("Codex", "but Codex can open and follow a skill by itself"),
+            ("Codex", "name your own ones with $ too"),
             ("Antigravity", "Antigravity cannot start without them"),
             ("Antigravity", "your prompt is not sent"),
         ];
@@ -1851,6 +1871,42 @@ mod tests {
         let dir = temp_dir("others-claude");
         write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);
         assert!(at(&dir).unwrap().describe("p").0["Claude would"].is_string());
+    }
+
+    #[test]
+    fn a_projects_codex_skills_are_noticed() {
+        for name in [".agents", ".codex"] {
+            let dir = temp_dir("others-has-skills");
+            let sub = dir.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::create_dir_all(dir.join(name).join("skills")).unwrap();
+            assert!(!codex_has_project_skills(&sub), "{name}: empty");
+            write(&dir, &format!("{name}/skills/a/SKILL.md"), "x");
+            assert!(codex_has_project_skills(&sub), "{name}: above");
+            assert!(codex_has_project_skills(&dir), "{name}");
+        }
+        // One that cannot be read counts.
+        let dir = temp_dir("others-has-unread");
+        let skills = dir.join(".agents/skills");
+        fs::create_dir_all(&skills).unwrap();
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_BACKUP_SEMANTICS opens a folder; nobody else may while it is held.
+            let mut how = fs::OpenOptions::new();
+            how.read(true).share_mode(0).custom_flags(0x0200_0000);
+            how.open(&skills).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&skills, fs::Permissions::from_mode(0)).unwrap();
+            // Root reads it all the same.
+            if fs::read_dir(&skills).is_ok() {
+                return;
+            }
+        }
+        assert!(codex_has_project_skills(&dir));
     }
 
     #[test]

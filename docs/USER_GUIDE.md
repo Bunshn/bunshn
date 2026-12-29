@@ -371,8 +371,9 @@ alone.
 
 The same card asks for OpenCode, Codex and Antigravity, and names what each would load. Your answer is
 for all of them, but not for Grok, which has a trust of its own. Without a yes OpenCode and Codex
-still get the project's `AGENTS.md`, and Codex the names and descriptions of its skills and the text
-of one that you name with `$`. If only Claude's settings cannot be read, the others can still load
+still get the project's `AGENTS.md`. Codex is not told of the project's skills, though it can still
+read their files. It can only leave out its whole list, so where a project has skills, name your own
+ones with `$` too until you say yes. If only Claude's settings cannot be read, the others can still load
 theirs once. Codex also needs your yes to a project's hooks in Codex itself. Antigravity cannot
 start without the project's settings: there, "Go on without" ends the turn and your prompt is not sent.
 Its skills and rules in the project are neither shown nor checked.
