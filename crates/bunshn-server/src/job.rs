@@ -59,6 +59,16 @@ pub fn prepare(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
 }
 
+/// For a harness or its helper that starts in a project's folder: Windows' `cmd`, which runs the
+/// `.cmd` launchers, then looks for a program by its bare name on `PATH` only, not there first.
+/// What `cmd` starts inherits this, so an agent types `.\tool`.
+pub fn skip_current_dir(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// [`prepare`] for an agent, ready for [`contain_agent`].
 pub fn prepare_agent(cmd: &mut tokio::process::Command) {
     prepare(cmd);

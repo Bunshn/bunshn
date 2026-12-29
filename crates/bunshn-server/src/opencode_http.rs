@@ -490,6 +490,7 @@ impl OpenCodeHttp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::job::skip_current_dir(&mut cmd);
         let mut config = config(ctx, mcp.as_ref());
         if open.is_none() {
             cmd.envs(project_trust::close_opencode(

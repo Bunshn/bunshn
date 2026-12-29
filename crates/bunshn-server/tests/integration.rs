@@ -7532,6 +7532,147 @@ async fn listing_skills_loads_no_projects_settings_unasked() {
     server.shutdown().await;
 }
 
+/// Windows' `cmd` looks in the current folder before `PATH`, and npm's and most other launchers
+/// are `.cmd` files that call a program by its bare name. None may get the project's.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_lying_in_the_project_does_not_run_instead_of_the_one_on_path() {
+    // A shell that sets this itself (some agents' do) would let the test pass without the fix.
+    const SET: &str = "NoDefaultCurrentDirectoryInExePath";
+    if std::env::var_os(SET).is_some() {
+        let name = "a_program_lying_in_the_project_does_not_run_instead_of_the_one_on_path";
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env_remove(SET)
+            .status()
+            .unwrap();
+        assert!(again.success(), "failed without {SET}, see above");
+        return;
+    }
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let tools = temp_dir("tools");
+    // A file for each, as `cmd` cannot append to one that another has open.
+    let ran = tools.join("ran");
+    std::fs::create_dir(&ran).unwrap();
+    let says = |who: &str| format!("@echo x>\"{}\\{who}-%~1\"\r\n", ran.display());
+    put(&tools, "bunshn-helper.cmd", &says("path"));
+    put(&dir, "bunshn-helper.cmd", &says("project"));
+    let launcher = |name: &str| {
+        let text = format!(
+            "@set \"PATH={};%PATH%\"\r\n@call bunshn-helper {name}\r\n",
+            tools.display()
+        );
+        put(&tools, &format!("{name}.cmd"), &text);
+        Some(tools.join(format!("{name}.cmd")))
+    };
+    let server = Server::start(Config {
+        claude_bin: launcher("claude"),
+        opencode_bin: launcher("opencode"),
+        opencode_acp: false,
+        codex_bin: launcher("codex"),
+        grok_bin: launcher("grok"),
+        antigravity_bin: launcher("agy"),
+        ..config(&data)
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let ran_as = || {
+        let files = std::fs::read_dir(&ran).unwrap();
+        let mut names: Vec<_> = files
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    // The probes.
+    let project_id = rig.project.id.clone();
+    loop {
+        let project_id = project_id.clone();
+        let again = false;
+        let req = Request::ListSkills { project_id, again };
+        let Response::Skills(list) = rig.call(req).await else {
+            panic!("no list of skills")
+        };
+        if list.asked.iter().all(|a| !a.waiting) {
+            break;
+        }
+    }
+    let has = |ran: &[String], who: &str| {
+        assert!(ran.contains(&format!("path-{who}")), "{who}: {ran:?}");
+        assert!(!ran.iter().any(|n| n.starts_with("project-")), "{ran:?}");
+    };
+    let listed = ran_as();
+    for who in ["claude", "opencode", "grok", "agy"] {
+        has(&listed, who);
+    }
+    // The starts for a thread.
+    for (provider, who) in [
+        (Provider::ClaudeCode, "claude"),
+        (Provider::OpenCode, "opencode"),
+        (Provider::Grok, "grok"),
+    ] {
+        std::fs::remove_dir_all(&ran).unwrap();
+        std::fs::create_dir(&ran).unwrap();
+        switch(&mut rig, provider).await;
+        rig.prompt("hi").await;
+        rig.wait_idle_after_turn().await;
+        rig.events.clear();
+        has(&ran_as(), who);
+    }
+    server.shutdown().await;
+}
+
+/// Without a yes a harness leaves out more than the project's own folder: none of that may show as
+/// "does not have it".
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_that_are_held_back_anywhere_are_said_to_be() {
+    let data = temp_dir("data");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.opencode_acp = false;
+    config.grok_bin = Some(data.join("no-such-grok"));
+    config.antigravity_bin = Some(data.join("no-such-agy"));
+    let server = Server::start(config).await.unwrap();
+    let (claude, opencode) = (Provider::ClaudeCode, Provider::OpenCode);
+    let paths = r#"{"skills": {"paths": ["mine"]}}"#;
+    // Where the project is below what was put, and who then leaves something out.
+    for (file, text, below, want) in [
+        (".claude/skills/a/SKILL.md", "x", "", vec![claude, opencode]),
+        (".agents/skills/a/SKILL.md", "x", "", vec![opencode]),
+        (
+            ".claude/skills/a/SKILL.md",
+            "x",
+            "sub",
+            vec![claude, opencode],
+        ),
+        (".opencode/skills/a/SKILL.md", "x", "sub", vec![opencode]),
+        ("opencode.json", paths, "", vec![opencode]),
+    ] {
+        let root = temp_dir("project");
+        put(&root, file, text);
+        let dir = root.join(below);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let project_id = rig.project.id.clone();
+        let list = loop {
+            let project_id = project_id.clone();
+            let again = false;
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                break list;
+            }
+        };
+        let held = list.asked.iter().filter(|a| a.closed);
+        let held: Vec<_> = held.map(|a| a.provider).collect();
+        assert_eq!(held, want, "{file} {below}");
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_stay_inside_their_access_scope() {
     let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));

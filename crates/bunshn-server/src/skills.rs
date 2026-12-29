@@ -128,7 +128,7 @@ pub fn opencode(res: &Value, dir: &str, home: &Path) -> Option<Vec<Skill>> {
         // `skill://…`: it comes with OpenCode or a plugin and is no file.
         let path = text(&s["path"]).filter(|p| !p.starts_with("skill://"));
         let origin = match &path {
-            Some(p) => prefix(&name).unwrap_or_else(|| by_path(p, dir, home)),
+            Some(p) => by_path_or_name(&name, p, dir, home),
             None => prefix(&name).unwrap_or(Origin::BuiltIn),
         };
         Some(Skill {
@@ -150,7 +150,10 @@ pub fn grok(res: &Value, dir: &str, home: &Path) -> Option<Vec<Skill>> {
         let path = text(&s["source"]["path"]);
         let origin = match s["source"]["type"].as_str() {
             Some("bundled") => Some(Origin::BuiltIn),
-            _ => prefix(&name).or_else(|| Some(by_path(path.as_deref()?, dir, home))),
+            _ => match &path {
+                Some(p) => Some(by_path_or_name(&name, p, dir, home)),
+                None => prefix(&name),
+            },
         };
         Some(Skill {
             aliases: Vec::new(),
@@ -204,6 +207,14 @@ fn by_path(path: &str, dir: &str, home: &Path) -> Origin {
     match project && owner != home {
         true => Origin::Project,
         false => Origin::You,
+    }
+}
+
+/// A project's skill stays the project's, whatever it calls itself.
+fn by_path_or_name(name: &str, path: &str, dir: &str, home: &Path) -> Origin {
+    match by_path(path, dir, home) {
+        Origin::Project => Origin::Project,
+        other => prefix(name).unwrap_or(other),
     }
 }
 
@@ -584,6 +595,17 @@ mod tests {
         let got = list(&[(Grok, skills)], &[], &[]);
         let paths: Vec<_> = got.skills.iter().map(|s| s.path.as_deref()).collect();
         assert_eq!(paths, [None, None, Some("/my skills/c/SKILL.md")]);
+    }
+
+    #[test]
+    fn a_projects_skill_named_like_a_plugins_stays_the_projects() {
+        let at = r"D:\work\app\.grok\skills\x\SKILL.md";
+        let named = json!({"skills": [{"name": "plugin:skill", "source": {"path": at}}]});
+        let from = |s: Option<Vec<Skill>>| s.unwrap()[0].origin.clone();
+        let home = Path::new(HOME);
+        assert_eq!(from(grok(&named, DIR, home)), Some(Origin::Project));
+        let named = json!({"data": [{"id": "plugin:skill", "path": at}]});
+        assert_eq!(from(opencode(&named, DIR, home)), Some(Origin::Project));
     }
 
     #[test]

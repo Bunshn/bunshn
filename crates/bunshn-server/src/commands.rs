@@ -17,6 +17,7 @@ use bunshn_protocol::{AgentInfo, CommandInfo, CommandKind, ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::near::{self, Near as _};
 use crate::skills::{self, Origin, Skill};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -218,13 +219,13 @@ pub fn is_clear(prompt: &str) -> bool {
     prompt.trim() == CLEAR
 }
 
-/// Ask the harness for its list in `dir`. `open`: the user trusts what is there
-/// (`project_trust.rs`).
+/// Ask the harness for its list in `dir`. `open`: the user trusts what is there, and `held`: it
+/// thereby leaves something out (`project_trust.rs`).
 pub async fn probe(
     p: Provider,
     bin: &OsString,
     dir: &str,
-    open: bool,
+    (open, held): (bool, bool),
     codex: &crate::codex::CodexAdapter,
 ) -> anyhow::Result<Listing> {
     match p {
@@ -233,17 +234,12 @@ pub async fn probe(
             let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
             let home = set.map_or_else(|| crate::shared::home().join(".claude"), Into::into);
             claude_paths(&mut list.skills, Path::new(dir), &home);
-            let own = Path::new(dir).join(".claude");
-            let brings = ["skills", "commands"].iter().any(|d| own.join(d).is_dir());
-            // In the user's home they are the user's own.
-            list.closed = !open && own != home && brings;
+            list.closed = held;
             Ok(list)
         }
         Provider::OpenCode => {
             let mut list = opencode(bin, dir, open).await?;
-            let own = Path::new(dir).join(".opencode");
-            let brings = ["skills", "skill"].iter().any(|d| own.join(d).is_dir());
-            list.closed = !open && brings;
+            list.closed = held;
             Ok(list)
         }
         Provider::Codex => {
@@ -281,7 +277,9 @@ fn claude_paths(skills: &mut [Skill], dir: &Path, home: &Path) {
         }
         .into_iter()
         .map(|d| d.join(name).join("SKILL.md"));
-        let path = folders.find(|p| p.is_file());
+        // A link that leads away is not followed: a share there would learn who the user is.
+        let path =
+            folders.find(|p| near::opened([dir.to_owned(), home.to_owned()], || p.is_a_file()));
         s.path = path.map(|p| p.to_string_lossy().into_owned());
     }
 }
@@ -629,6 +627,27 @@ mod tests {
             let why = why(&grok_json(out).unwrap_err());
             assert_eq!(why, "it gave no answer that Bunshn can read");
         }
+    }
+
+    /// Looking at a share signs the user in there, so a link that leads away is not followed. The
+    /// device path stands for one: it leads back here, so that a look would find the file.
+    /// `near.rs` tests the shares themselves.
+    #[cfg(windows)]
+    #[test]
+    fn a_skills_folder_that_leads_away_is_not_looked_into() {
+        let root = crate::temp::temp_dir("claude-away");
+        let (home, tree) = (root.join("home"), root.join("tree"));
+        std::fs::create_dir_all(root.join("far/own")).unwrap();
+        std::fs::write(root.join("far/own/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(tree.join(".claude")).unwrap();
+        // The long way round to a local folder: by its words it is not on a drive.
+        let far = format!(r"\\?\GLOBALROOT\??\{}", root.join("far").display());
+        std::os::windows::fs::symlink_dir(far, tree.join(".claude/skills")).unwrap();
+        assert!(tree.join(".claude/skills/own/SKILL.md").is_file());
+        let init = json!({"commands": [{"name": "own", "source": "project"}]});
+        let mut skills = parse_claude(&init).skills;
+        claude_paths(&mut skills, &tree, &home);
+        assert_eq!(skills[0].path, None);
     }
 
     #[test]

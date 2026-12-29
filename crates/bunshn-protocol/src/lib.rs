@@ -605,7 +605,7 @@ pub struct SkillsAsked {
     pub failed: Option<String>,
     /// It has not answered yet.
     pub waiting: bool,
-    /// It was asked without the project's own files, which wait for the user's trust.
+    /// It leaves out what waits for the user's trust in the project.
     pub closed: bool,
 }
 

@@ -50,6 +50,7 @@ pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     crate::job::prepare(&mut cmd);
+    crate::job::skip_current_dir(&mut cmd);
     cmd
 }
 

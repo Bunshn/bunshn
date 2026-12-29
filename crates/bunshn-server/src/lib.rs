@@ -1608,11 +1608,11 @@ impl Core {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 let mut withdrawn = cache.withdrawn(p);
                 // Each harness's own yes, and after `withdrawn`: one taken back meanwhile counts.
-                let open = self.lists_project(p, project, dir).await;
+                let (open, held) = self.asks_project(p, project, dir).await;
                 let dir = dir.to_owned();
                 tokio::spawn(async move {
                     let _probing = probing;
-                    let probe = commands::probe(p, &bin, &dir, open, &codex);
+                    let probe = commands::probe(p, &bin, &dir, (open, held), &codex);
                     if let Some(res) = withdrawn.unless(probe).await {
                         cache.store_new(p, &dir, &res, &withdrawn);
                     }
@@ -1654,10 +1654,10 @@ impl Core {
             if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 let mut withdrawn = cache.withdrawn(provider);
-                let open = self.lists_project(provider, project, &dir).await;
+                let (open, held) = self.asks_project(provider, project, &dir).await;
                 tokio::spawn(async move {
                     let _probing = probing;
-                    let probe = commands::probe(provider, &bin, &dir, open, &codex);
+                    let probe = commands::probe(provider, &bin, &dir, (open, held), &codex);
                     if let Some(res) = withdrawn.unless(probe).await {
                         cache.store_new(provider, &dir, &res, &withdrawn);
                     }
@@ -1684,8 +1684,8 @@ impl Core {
         }
         loop {
             let mut withdrawn = self.commands.withdrawn(provider);
-            let open = self.lists_project(provider, project, dir).await;
-            let probe = commands::probe(provider, bin, dir, open, &self.codex);
+            let (open, held) = self.asks_project(provider, project, dir).await;
+            let probe = commands::probe(provider, bin, dir, (open, held), &self.codex);
             if let Some(res) = withdrawn.unless(probe).await {
                 // A failure too, so waiters and repeat asks don't probe again until it is old.
                 self.commands.store_new(provider, dir, &res, &withdrawn);

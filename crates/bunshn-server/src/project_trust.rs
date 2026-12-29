@@ -1265,26 +1265,30 @@ impl Core {
         true
     }
 
-    /// Whether `provider` may list what the project in `dir` brings. An answer for one thread does
-    /// not count: the list is every thread's.
-    pub(crate) async fn lists_project(
+    /// Whether `provider` may list what the project in `dir` brings, and whether it thereby leaves
+    /// something out: not only of the project's own folder, also of what lies above it or what its
+    /// settings name. An answer for one thread does not count: the list is every thread's.
+    pub(crate) async fn asks_project(
         &self,
         provider: Provider,
         project: &ProjectId,
         dir: &str,
-    ) -> bool {
+    ) -> (bool, bool) {
         // As a thread has them, whose yes it is.
         let folders = lock(&self.store).folders_of(project);
         let places = self.claude.skill_places(dir, folders);
         let found = tokio::task::spawn_blocking(move || read(&places)).await;
         match found.map(|f| f.map(|f| f.asked_by(provider))) {
             // It cannot be started closed, and there is nothing to close.
-            Ok(None) => provider == Provider::Antigravity,
+            Ok(None) => (provider == Provider::Antigravity, false),
             Ok(Some(f)) if provider == Provider::Antigravity && !f.loads.contains(&provider) => {
-                true
+                (true, false)
             }
-            Ok(Some(f)) => lock(&self.store).trusts_project(project, &f.id),
-            Err(_) => false,
+            Ok(Some(f)) => {
+                let open = lock(&self.store).trusts_project(project, &f.id);
+                (open, !open && f.loads.contains(&provider))
+            }
+            Err(_) => (false, true),
         }
     }
 }
