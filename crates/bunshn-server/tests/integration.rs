@@ -26808,9 +26808,10 @@ async fn queued_is_sent(rig: &mut Rig, thread: &ThreadId, text: &str) {
     }
 }
 
-/// Poll until no turn runs in `thread`.
-async fn comes_to_rest(rig: &mut Rig, thread: &ThreadId) {
-    while rig.snapshot_thread(thread).await.status != ThreadStatus::Idle {
+/// Poll until no turn runs in any thread.
+async fn comes_to_rest(rig: &mut Rig) {
+    let works = |t: &bunshn_protocol::Thread| t.status != ThreadStatus::Idle;
+    while rig.snapshot().await.threads.iter().any(works) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -26838,8 +26839,8 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     })
     .await;
     queued_is_sent(&mut rig, &other, "after the revert [text]").await;
-    turn_of(&mut rig, &other).await;
 
+    comes_to_rest(&mut rig).await;
     put_in_queue(&data, &other, "after the rewind [text]");
     rig.call(Request::RewindToTurn {
         thread_id: main,
@@ -26853,6 +26854,7 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
         base: None,
     })
     .await;
+    comes_to_rest(&mut rig).await;
     put_in_queue(&data, &tree, "after the removal [text]");
     rig.call(Request::RemoveWorktree {
         thread_id: tree.clone(),
@@ -26863,12 +26865,12 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     queued_is_sent(&mut rig, &tree, "after the removal [text]").await;
 
     let gone = new_thread(&mut rig, "Gone").await;
-    comes_to_rest(&mut rig, &other).await;
+    comes_to_rest(&mut rig).await;
     put_in_queue(&data, &other, "after the deletion [text]");
     rig.call(Request::DeleteThread { thread_id: gone }).await;
     queued_is_sent(&mut rig, &other, "after the deletion [text]").await;
 
-    comes_to_rest(&mut rig, &other).await;
+    comes_to_rest(&mut rig).await;
     let archive = |archived| Request::ArchiveThread {
         thread_id: other.clone(),
         archived,
@@ -26891,7 +26893,7 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
         base: None,
     })
     .await;
-    comes_to_rest(&mut rig, &other).await;
+    comes_to_rest(&mut rig).await;
     put_in_queue(&data, &tree, "after the switch [text]");
     rig.call(Request::SwitchBranch {
         thread_id: other.clone(),
@@ -26901,7 +26903,7 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     .await;
     queued_is_sent(&mut rig, &tree, "after the switch [text]").await;
 
-    comes_to_rest(&mut rig, &tree).await;
+    comes_to_rest(&mut rig).await;
     put_in_queue(&data, &tree, "after the move [text]");
     rig.call(Request::MoveThread {
         thread_id: other,
