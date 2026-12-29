@@ -4041,6 +4041,30 @@ async fn codex_logs(rig: &Rig, what: &str, n: usize) {
     assert!(there.is_ok(), "{what}: {}", rig.codex_log());
 }
 
+/// Send `text` into the turn at work, and what Codex got. The fake logs a turn before it answers,
+/// and until that answer Bunshn does not know the turn: the text is then queued, so send it again.
+async fn steer_codex(rig: &mut Rig, text: &str) -> (String, Vec<String>) {
+    let thread_id = rig.thread.clone();
+    let mut req = Request::SteerPrompt {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        files: Vec::new(),
+    };
+    let begun = std::time::Instant::now();
+    loop {
+        assert_eq!(rig.call(req).await, Response::Ok);
+        let queued = rig.snapshot().await.queued;
+        let Some(p) = queued.iter().find(|p| p.thread_id == thread_id) else {
+            return codex_sent(rig, "steer {");
+        };
+        // Only ends a test that hangs.
+        assert!(begun.elapsed() < Duration::from_secs(60), "never taken");
+        let (thread_id, id) = (thread_id.clone(), p.id);
+        req = Request::SendQueuedNow { thread_id, id };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// An agent of Codex's keeps the mode it was started in, so it ends when its thread gets a
 /// narrower one: whatever became of the turn that started it, and before a turn in that mode.
 #[tokio::test(flavor = "multi_thread")]
@@ -25052,7 +25076,7 @@ async fn held_back(rig: &mut Rig) -> Vec<String> {
         .collect()
 }
 
-/// A project that has only skills is not asked about, so they stay out, and the chat says so: also
+/// Without a yes the project's skills stay out, and the chat says so: also
 /// one that Codex has not listed yet. Scripts and paths reach Codex as they were written.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_breaks_only_names_of_skills_and_says_what_it_holds_back() {
@@ -25071,7 +25095,8 @@ async fn codex_breaks_only_names_of_skills_and_says_what_it_holds_back() {
     let script = "Fix $HOME, $env:Path and src/$id.tsx [text]\n```sh\nfor f in $FILES; do\n  \
                   cp \"$f\" \"$HOME/bin\"; echo ${x[$i]} $((n+1)) $1\ndone\n```\n";
     rig.prompt(script).await;
-    assert!(settings_ask(&mut rig, &me).await.is_none());
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
     rig.wait_idle_after_turn().await;
     let (text, _) = codex_sent(&rig, "turn {");
     assert!(text.ends_with(script), "{text}");
@@ -25087,10 +25112,70 @@ async fn codex_breaks_only_names_of_skills_and_says_what_it_holds_back() {
     server.shutdown().await;
 }
 
-/// A yes that is taken back while Codex lists its skills: the turn that is on its way has none of
-/// the project's.
+/// A project that has only `.agents/skills`: Codex asks before the first prompt that could load one,
+/// and again when one has changed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_yes_taken_back_meanwhile_holds_a_codex_skill_back() {
+async fn codex_asks_about_a_project_that_has_only_skills() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let rows = serde_json::json!([
+        {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    // No skill, no question.
+    put(&dir, ".agents/skills/readme.md", "Skills come here.");
+    rig.prompt("[text]").await;
+    assert!(settings_ask(&mut rig, &me).await.is_none());
+    rig.wait_idle_after_turn().await;
+
+    let (yes, no) = (ApprovalDecision::AllowAlways, ApprovalDecision::Deny);
+    let steps = [
+        ("MARK-1", Some(no)),
+        ("MARK-1", None),
+        ("MARK-2", Some(yes)),
+        ("MARK-2", None),
+        ("MARK-3", Some(no)),
+        ("MARK-4", Some(ApprovalDecision::AllowOnce)),
+    ];
+    let mut loads = false;
+    for (n, (text, answer)) in steps.into_iter().enumerate() {
+        put(&dir, ".agents/skills/ship/SKILL.md", text);
+        rig.events.clear();
+        let held = held_back(&mut rig).await.len();
+        rig.prompt("Do $ship [text]").await;
+        let asked = settings_ask(&mut rig, &me).await;
+        assert_eq!(asked.is_some(), answer.is_some(), "{n}");
+        if let (Some((id, card)), Some(answer)) = (asked, answer) {
+            assert!(
+                card.contains(text) && card.contains("Codex would"),
+                "{card}"
+            );
+            loads = answer != ApprovalDecision::Deny;
+            rig.answer(&id, answer, None).await;
+        }
+        rig.wait_idle_after_turn().await;
+        let (sent, paths) = codex_sent(&rig, "turn {");
+        assert_eq!(paths.len(), usize::from(loads), "{n}: {paths:?}");
+        assert_eq!(sent.contains("$ship"), loads, "{n}: {sent}");
+        let more = held_back(&mut rig).await.len() - held;
+        assert_eq!(more, usize::from(!loads), "{n}");
+    }
+
+    // It changes during a turn, which a steer does not ask about.
+    rig.prompt("[hang]").await;
+    codex_logs(&rig, "turn {", 8).await;
+    put(&dir, ".agents/skills/ship/SKILL.md", "MARK-5");
+    let (sent, paths) = steer_codex(&mut rig, "also $ship").await;
+    assert!(paths.is_empty() && !sent.contains("$ship"), "{sent}");
+    server.shutdown().await;
+}
+
+/// A yes that is taken back while Codex lists its skills: the turn that is on its way is not sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_taken_back_meanwhile_stops_a_codex_turn() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let rows = serde_json::json!([
         {"name": "ship", "path": "/repo/ship/SKILL.md", "scope": "repo", "enabled": true},
@@ -25109,9 +25194,11 @@ async fn a_yes_taken_back_meanwhile_holds_a_codex_skill_back() {
     let project_id = rig.project.id.clone();
     rig.call(Request::ForgetActionsTrust { project_id }).await;
     std::fs::remove_file(dir.join("hold-list")).unwrap();
-    codex_logs(&rig, "turn {", 1).await;
-    let (text, paths) = codex_sent(&rig, "turn {");
-    assert!(paths.is_empty() && !text.contains("$ship"), "{text}");
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    // Once its thread is ended, nothing of it is on the way any more.
+    codex_logs(&rig, "ended thr_", 1).await;
+    assert!(!rig.codex_log().contains("turn {"), "{}", rig.codex_log());
     server.shutdown().await;
 }
 
@@ -25164,14 +25251,7 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     );
 
     // Into a turn at work.
-    rig.call(Request::SteerPrompt {
-        thread_id: me.clone(),
-        text: "also $ship and $doc".into(),
-        files: Vec::new(),
-    })
-    .await;
-    codex_logs(&rig, "steer {", 1).await;
-    let (text, paths) = codex_sent(&rig, "steer {");
+    let (text, paths) = steer_codex(&mut rig, "also $ship and $doc").await;
     assert_eq!(paths, own[1..], "{text}");
     assert!(!text.contains("$ship") && text.contains("$doc"), "{text}");
     rig.wait_idle_after_turn().await;

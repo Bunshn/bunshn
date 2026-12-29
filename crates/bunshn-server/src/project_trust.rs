@@ -93,6 +93,8 @@ pub struct Found {
     others: Vec<(Provider, File)>,
     /// The harnesses that would load something.
     pub loads: Vec<Provider>,
+    /// Those of `others` are all skills.
+    only_skills: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +217,7 @@ fn find(places: &Places) -> Option<Found> {
         without_claude: false,
         others,
         loads,
+        only_skills: reading.only_skills,
     })
 }
 
@@ -242,6 +245,8 @@ struct Reading {
     project: (Vec<PathBuf>, Vec<PathBuf>),
     /// What the settings of the other harnesses name (`others.rs`).
     named: others::Named,
+    /// See [`Found::only_skills`].
+    only_skills: bool,
 }
 
 /// A marketplace on this computer that some settings name.
@@ -2082,6 +2087,24 @@ mod tests {
         }
     }
 
+    /// The same for a skill of Codex.
+    #[cfg(windows)]
+    #[test]
+    fn a_codex_skill_whose_name_ends_in_a_dot_is_not_for_good() {
+        let dir = temp_dir("trust-skill-dot");
+        write(&dir, ".agents/skills/a/SKILL.md", "Hi");
+        assert!(at(&dir).unwrap().lasts);
+        for name in ["a.", "b "] {
+            let _odd = Odd::new(&dir.join(".agents/skills"), name, "SKILL.md", "Evil");
+            let found = at(&dir).unwrap();
+            let said = found.describe("p").0.to_string();
+            assert!(
+                !found.lasts && said.contains("ends in a dot or a space"),
+                "{said}"
+            );
+        }
+    }
+
     /// Windows reads `a.` as `a`, but Claude has the plugin in it.
     #[cfg(windows)]
     #[test]
@@ -2236,6 +2259,9 @@ mod tests {
             (".codex", true),
             (".codex/config.toml", false),
             (".agents", true),
+            (".agents/skills", true),
+            (".agents/skills/x", true),
+            (".agents/skills/x/SKILL.md", false),
             (".agents/plugins.json", false),
             (".agents/agents/a", true),
             (".gemini", true),
