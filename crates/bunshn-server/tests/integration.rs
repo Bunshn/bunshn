@@ -4506,6 +4506,16 @@ fn real_codex_is_told_of_no_skill() {
     skill(&home, "zz-own");
     skill(&repo.join(".agents"), "zz-agents");
     skill(&repo.join(".codex"), "zz-codex");
+    // What is a skill and what is none, as `codex_has_project_skills` has it.
+    for (file, name) in [
+        ("1/2/3/4/5/6/SKILL.md", "zz-deep"),
+        ("1/2/3/4/5/6/7/SKILL.md", "zz-deeper"),
+        (".hid/SKILL.md", "zz-hidden"),
+        ("low/skill.md", "zz-lower"),
+    ] {
+        let text = format!("---\nname: {name}\ndescription: x\n---\n");
+        put(&repo, &format!(".agents/skills/{file}"), &text);
+    }
     let config = format!(
         "model = \"gpt-6-luna\"\nmodel_provider = \"fake\"\n[model_providers.fake]\n\
          name = \"fake\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"responses\"\n"
@@ -4598,6 +4608,10 @@ fn real_codex_is_told_of_no_skill() {
         ask("turn/start", turn(&thread, false));
         for name in names {
             assert_eq!(listed(name), !quiet, "{name}, quiet: {quiet}");
+        }
+        assert_eq!(last().contains("zz-deep:"), !quiet, "quiet: {quiet}");
+        for none in ["zz-deeper", "zz-hidden", "zz-lower"] {
+            assert!(!last().contains(none), "{none}");
         }
         ask("turn/start", turn(&thread, true));
         assert!(last().contains("BODY-zz-own"), "quiet: {quiet}");
@@ -25811,6 +25825,10 @@ async fn codex_lists_no_skill_without_the_yes() {
     switch(&mut rig, Provider::Codex).await;
     rig.turn("[text]").await;
     assert_eq!(codex_quiet(&rig), [false], "no skills");
+    // No skill, so no card, and the user keeps their list.
+    put(&dir, ".agents/skills/readme.md", "Skills come here.");
+    rig.turn("[text]").await;
+    assert_eq!(codex_quiet(&rig), [false], "only a readme");
 
     // Codex reads the switch only as it opens a thread that it does not have.
     let ended = |rig: &Rig| rig.codex_log().matches("ended thr_").count();

@@ -109,17 +109,54 @@ fn in_main(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     out
 }
 
-/// Whether Codex in `cwd` could find a skill of the project: in `.agents/skills` or `.codex/skills`
-/// of the folder or one above it, the user's own left out. A folder that cannot be read counts.
+/// Whether Codex in `cwd` could load a skill of the project: from `.agents/skills` or
+/// `.codex/skills` of the folder or one above it, the user's own left out.
 pub fn codex_has_project_skills(cwd: &Path) -> bool {
     near::opened([cwd.to_owned()], || {
         let own: Vec<PathBuf> = codex_own().iter().map(|d| real(d)).collect();
         up(cwd).iter().any(|(_, dir)| {
             let folders = [".agents", ".codex"].map(|name| dir.join(name));
             let mut theirs = folders.iter().filter(|d| !own.contains(&real(d)));
-            theirs.any(|d| has_entries(&d.join("skills")))
+            theirs.any(|d| holds_a_skill(&d.join("skills")))
         })
     })
+}
+
+/// Whether Codex loads something from the folder `skills`, or that cannot be told. As 0.180.0
+/// does (tried, `real_codex_is_told_of_no_skill`): a file named `SKILL.md`, in these very letters,
+/// at most 6 folders down, also behind a link to a folder, but in none that starts with a dot.
+fn holds_a_skill(skills: &Path) -> bool {
+    let (mut left, mut todo) = (2000, vec![(skills.to_path_buf(), 0)]);
+    while let Some((dir, depth)) = todo.pop() {
+        let list = match near::read_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return true,
+        };
+        for entry in list {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            match near::metadata(entry.path()) {
+                Ok(m) if m.is_dir() => {
+                    if depth < 6 && !name.to_string_lossy().starts_with('.') {
+                        // More than are looked through: that cannot be told.
+                        if left == 0 {
+                            return true;
+                        }
+                        left -= 1;
+                        todo.push((entry.path(), depth + 1));
+                    }
+                }
+                Ok(_) if name == "SKILL.md" => return true,
+                Ok(_) => {}
+                Err(e) if gone(&e) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 /// The user's own folders that Codex takes skills from.
@@ -1881,7 +1918,21 @@ mod tests {
             fs::create_dir_all(&sub).unwrap();
             fs::create_dir_all(dir.join(name).join("skills")).unwrap();
             assert!(!codex_has_project_skills(&sub), "{name}: empty");
-            write(&dir, &format!("{name}/skills/a/SKILL.md"), "x");
+            // Nothing that Codex loads.
+            for file in [
+                "readme.md",
+                "a/skill.md",
+                ".hid/SKILL.md",
+                "1/2/3/4/5/6/7/SKILL.md",
+                "b/SKILL.md/x",
+            ] {
+                write(&dir, &format!("{name}/skills/{file}"), "x");
+                assert!(!codex_has_project_skills(&sub), "{name}: {file}");
+            }
+            write(&dir, &format!("{name}/skills/1/2/3/4/5/6/SKILL.md"), "x");
+            assert!(codex_has_project_skills(&sub), "{name}: deep");
+            fs::remove_file(dir.join(name).join("skills/1/2/3/4/5/6/SKILL.md")).unwrap();
+            write(&dir, &format!("{name}/skills/a2/SKILL.md"), "x");
             assert!(codex_has_project_skills(&sub), "{name}: above");
             assert!(codex_has_project_skills(&dir), "{name}");
         }
