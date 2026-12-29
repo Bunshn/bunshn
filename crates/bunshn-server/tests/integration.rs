@@ -26862,3 +26862,47 @@ async fn a_restart_drops_a_refused_compact_and_leaves_archived_queues() {
     assert!(prompts_of(&mut rig, &archived).await.is_empty());
     server.shutdown().await;
 }
+
+/// Archiving, settling or deleting a sub-thread that waits for a usage limit drops the plan:
+/// the parent hears that it stopped, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_hears_when_a_waiting_sub_thread_is_put_away() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    rig.call(Request::SetAutoResume { on: true }).await;
+    let main = one_main_thread(&mut rig).await;
+    for n in 0..3 {
+        let child = child_of(&mut rig, &main).await;
+        limited(&dir, 3600);
+        rig.events.clear();
+        send(&mut rig, &child, "[text]").await;
+        let stop = next_stop(&mut rig, &child).await.unwrap();
+        assert!(stop.resume_at.is_some());
+        rig.settle().await;
+        assert_eq!(prompts_of(&mut rig, &main).await.len(), n);
+        not_limited(&dir);
+
+        rig.events.clear();
+        let thread_id = child;
+        rig.call(match n {
+            0 => Request::ArchiveThread {
+                thread_id,
+                archived: true,
+            },
+            1 => Request::SettleThread {
+                thread_id,
+                settled: true,
+            },
+            _ => Request::DeleteThread { thread_id },
+        })
+        .await;
+        turn_of(&mut rig, &main).await;
+        let prompts = prompts_of(&mut rig, &main).await;
+        assert_eq!(prompts.len(), n + 1, "{prompts:?}");
+        let notes = rig.timeline().await.messages;
+        let notes = notes.iter().filter(|m| m.role == Role::System);
+        let stopped = notes.filter(|m| m.text.contains("stopped without")).count();
+        assert_eq!(stopped, n + 1);
+    }
+    server.shutdown().await;
+}

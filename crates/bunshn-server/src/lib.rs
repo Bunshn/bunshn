@@ -1624,13 +1624,21 @@ impl Core {
                 res
             }
             other => {
-                let archiving = match &other {
+                // Threads that are archived or settled, and whether it is the first.
+                let (leaving, archiving) = match &other {
                     Request::ArchiveThread {
                         thread_id,
                         archived: true,
-                    } => lock(&self.store).subtree(thread_id)?,
-                    _ => Vec::new(),
+                    } => (lock(&self.store).subtree(thread_id)?, true),
+                    Request::SettleThread {
+                        thread_id,
+                        settled: true,
+                    } => (lock(&self.store).subtree(thread_id)?, false),
+                    _ => (Vec::new(), false),
                 };
+                let leaving: Vec<_> = leaving.into_iter().map(ThreadId).collect();
+                // Their plans after a usage limit are dropped with it.
+                let waited = self.waiting_reports(&leaving);
                 // A thread that gets another harness; the agent it had must not stay.
                 let switched = match &other {
                     Request::SetThreadProvider {
@@ -1662,10 +1670,15 @@ impl Core {
                     }
                     _ => {}
                 }
-                if !archiving.is_empty() && res.is_ok() {
-                    let gone: Vec<_> = archiving.into_iter().map(ThreadId).collect();
-                    self.report_left(&gone).await;
-                    self.end_archived_sessions().await;
+                if !leaving.is_empty() && res.is_ok() {
+                    let mut due = waited;
+                    if archiving {
+                        due.extend(self.held_reports(&leaving));
+                    }
+                    self.report_left(&leaving, due).await;
+                    if archiving {
+                        self.end_archived_sessions().await;
+                    }
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
                     self.end_session(&id).await;
@@ -1991,7 +2004,9 @@ impl Core {
             lock(&self.store).release_doomed(&doomed);
             return Err(e);
         }
-        let told = self.report_left(&doomed.ids).await;
+        let mut due = self.held_reports(&doomed.ids);
+        due.extend(self.waiting_reports(&doomed.ids));
+        let told = self.report_left(&doomed.ids, due).await;
         let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
         for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;

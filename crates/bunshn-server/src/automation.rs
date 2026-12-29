@@ -212,6 +212,9 @@ fn next_run_in<Z: TimeZone>(zone: &Z, trigger: &Trigger, after: i64) -> Option<i
     }
 }
 
+/// A report that a thread still owes: of which turn, and how that ended.
+pub(crate) type DueReport = (ThreadId, TurnId, bool);
+
 impl Core {
     /// `thread` as one that calls `wait_thread` now.
     pub(crate) fn waiter(&self, thread: &ThreadId) -> Waiter {
@@ -634,29 +637,48 @@ impl Core {
         }
     }
 
-    /// `gone` were archived or are being deleted: the reports that waited for the user's answers
-    /// go to the parents that stay. Which those are.
-    pub(crate) async fn report_left(&self, gone: &[ThreadId]) -> Vec<ThreadId> {
+    /// The reports of `ids` that wait for the user's answers.
+    pub(crate) fn held_reports(&self, ids: &[ThreadId]) -> Vec<DueReport> {
+        let st = lock(&self.store);
+        (ids.iter())
+            .filter_map(|id| Some((id.clone(), st.held_report(id)?, true)))
+            .collect()
+    }
+
+    /// The reports of `ids` that wait for a usage limit's reset. Ask before their plan is
+    /// dropped.
+    pub(crate) fn waiting_reports(&self, ids: &[ThreadId]) -> Vec<DueReport> {
+        let st = lock(&self.store);
+        (ids.iter())
+            .filter_map(|id| Some((id.clone(), st.unreported_wait(id)?, false)))
+            .collect()
+    }
+
+    /// `gone` were archived or settled or are being deleted: the reports `due` of theirs go to
+    /// the parents that stay. Which those are.
+    pub(crate) async fn report_left(
+        &self,
+        gone: &[ThreadId],
+        due: Vec<DueReport>,
+    ) -> Vec<ThreadId> {
         let mut told = Vec::new();
-        for id in gone {
-            let (due, threads) = {
-                let st = lock(&self.store);
-                (st.held_report(id), st.threads().unwrap_or_default())
-            };
-            let (Some(turn), Some(t)) = (due, threads.iter().find(|t| &t.id == id)) else {
+        for (id, turn, ok) in &due {
+            let ok = *ok;
+            let threads = lock(&self.store).threads().unwrap_or_default();
+            let Some(t) = threads.iter().find(|t| &t.id == id) else {
                 continue;
             };
             let parent = t.parent_id.as_ref().filter(|p| !gone.contains(p));
             if parent.is_some() {
-                lock(&self.store).report_to_parent(id, true);
+                lock(&self.store).report_to_parent(id, ok);
             }
             match self.hears(&threads, t).filter(|(p, _)| !gone.contains(p)) {
                 Some((parent, owed)) => {
-                    self.report(&parent, t, &turn, true, owed, false).await;
+                    self.report(&parent, t, turn, ok, owed, false).await;
                     told.push(parent);
                 }
                 None => {
-                    lock(&self.store).claim_report(&turn);
+                    lock(&self.store).claim_report(turn);
                 }
             }
         }
