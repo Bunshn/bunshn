@@ -690,12 +690,20 @@ impl AcpAdapter {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        // The agent does not get the prompt: the note about a rewind waits for the next one.
+        let keep_note = || {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+        };
         if interrupted {
+            keep_note();
             return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
+                keep_note();
                 let msg = format!("failed to start {}: {e}", self.0.spec.name);
                 fail_turn(&self.0.store, &thread_id, turn_id, msg);
                 return;

@@ -603,6 +603,11 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             // It does not answer.
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
+        ("GET", ["command"]) if std::path::Path::new("hold-commands").exists() => {
+            log("commands");
+            held("hold-commands").await;
+            respond(&mut s, 200, &json!({"data": []})).await
+        }
         ("GET", ["skill"] | ["command"]) => respond(&mut s, 200, &json!({"data": []})).await,
         _ => {
             respond(

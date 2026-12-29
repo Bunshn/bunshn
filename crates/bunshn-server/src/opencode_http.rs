@@ -953,12 +953,20 @@ impl OpenCodeHttp {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        // Until the agent has the prompt, the note about a rewind waits for one that reaches it.
+        let keep_note = || {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+        };
         if interrupted {
+            keep_note();
             return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let s = match started {
             Ok(s) => s,
             Err(e) => {
+                keep_note();
                 fail_turn(
                     &self.0.store,
                     &thread_id,
@@ -992,9 +1000,33 @@ impl OpenCodeHttp {
         } else {
             prompt_body(&s, &ctx, &sid, text).await
         };
-        if let Err(e) = s.call("POST", &path, Some(&body)).await {
-            s.state().turn = None;
-            fail_turn(&self.0.store, &thread_id, turn_id, format!("{e:#}"));
+        // Stopped before the agent had the prompt: it does not get it.
+        {
+            let st = s.state();
+            if st.interrupting {
+                keep_note();
+                return self.finish_locked(&s, st, "interrupted", None, false);
+            }
+        }
+        let sent = s.call("POST", &path, Some(&body)).await;
+        let again = {
+            let st = s.state();
+            // Stop, or the server's end, may have ended the turn meanwhile.
+            if st.turn.as_ref() != Some(&turn_id) {
+                return;
+            }
+            if let Err(e) = sent {
+                keep_note();
+                return self.finish_locked(&s, st, "failed", Some(format!("{e:#}")), false);
+            }
+            st.interrupting
+        };
+        // The interrupt may have come before the prompt, with nothing to stop.
+        if again {
+            let path = format!("/api/session/{sid}/interrupt");
+            if let Err(e) = s.call("POST", &path, None).await {
+                eprintln!("{NAME}: interrupt: {e:#}");
+            }
         }
     }
 
@@ -1094,7 +1126,19 @@ impl OpenCodeHttp {
         if outcome == "succeeded" && self.check_round(s) {
             return;
         }
-        let mut st = s.state();
+        let st = s.state();
+        self.finish_locked(s, st, outcome, reason, true);
+    }
+
+    /// End the open turn, if any. Without `spent`, the turn reports no usage.
+    fn finish_locked(
+        &self,
+        s: &Session,
+        mut st: std::sync::MutexGuard<'_, St>,
+        outcome: &str,
+        reason: Option<String>,
+        spent: bool,
+    ) {
         let Some(turn_id) = st.turn.take() else {
             return;
         };
@@ -1148,7 +1192,7 @@ impl OpenCodeHttp {
             turn_id,
             ok,
             error,
-            usage: Some(usage),
+            usage: spent.then_some(usage),
         });
         // Which limit, and when it resets, its account says.
         if std::mem::take(&mut st.limit) && !ok && !interrupted {

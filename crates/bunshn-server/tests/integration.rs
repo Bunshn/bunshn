@@ -2045,6 +2045,92 @@ async fn opencode_http_steers_do_not_end_or_hold_the_turn() {
     server.shutdown().await;
 }
 
+fn set_rewind_note(data: &Path, thread: &ThreadId, note: &str) {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let set = "UPDATE threads SET rewind_note = ?2 WHERE id = ?1";
+    db.execute(set, rusqlite::params![thread.0, note]).unwrap();
+}
+
+fn rewind_note(data: &Path, thread: &ThreadId) -> Option<String> {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let get = "SELECT rewind_note FROM threads WHERE id = ?1";
+    db.query_row(get, [&thread.0], |r| r.get(0)).unwrap()
+}
+
+/// Stop before the agent has the prompt, and while it gets it; a prompt that it never got.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_stop_while_the_prompt_goes_out() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = config(&data);
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.lsp_bin = None;
+    // No agent is killed here.
+    config.timeouts.stop_grace = Duration::from_secs(60);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let logged = async |rig: &Rig, what: &str, n: usize| {
+        let there = async {
+            while http_log(rig).matches(what).count() < n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let there = tokio::time::timeout(Duration::from_secs(60), there).await;
+        assert!(there.is_ok(), "{what}: {}", http_log(rig));
+    };
+    let interrupted = (false, Some("interrupted".to_owned()));
+    let thread_id = rig.thread.clone();
+    let stop = Request::Interrupt {
+        thread_id: thread_id.clone(),
+    };
+    let note = "files are back";
+
+    // Before it is sent: it is not.
+    std::fs::write(dir.join("hold-commands"), "").unwrap();
+    set_rewind_note(&data, &thread_id, note);
+    rig.prompt("/nothing").await;
+    logged(&rig, "commands", 1).await;
+    rig.call(stop.clone()).await;
+    std::fs::remove_file(dir.join("hold-commands")).unwrap();
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), interrupted);
+    assert!(!http_log(&rig).contains("\nprompt "), "{}", http_log(&rig));
+    assert!(!http_log(&rig).contains("/nothing"), "{}", http_log(&rig));
+    assert_eq!(rewind_note(&data, &thread_id).as_deref(), Some(note));
+    // The next one carries the note, once.
+    rig.prompt("go on").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(
+        http_log(&rig).matches(note).count(),
+        1,
+        "{}",
+        http_log(&rig)
+    );
+
+    // While it is sent: the interrupt goes again, as the first may have found nothing to stop.
+    std::fs::write(dir.join("hold-prompt"), "").unwrap();
+    rig.prompt("[late] [hang]").await;
+    logged(&rig, "[late]", 1).await;
+    let stops = http_log(&rig).matches("interrupt ses").count();
+    rig.call(stop.clone()).await;
+    std::fs::remove_file(dir.join("hold-prompt")).unwrap();
+    logged(&rig, "interrupt ses", stops + 2).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), interrupted);
+
+    // Sending it fails after the Stop: that is how the turn ends, and the note waits.
+    std::fs::write(dir.join("hold-prompt"), "").unwrap();
+    set_rewind_note(&data, &thread_id, note);
+    rig.prompt("[lost]").await;
+    logged(&rig, "[lost]", 1).await;
+    rig.call(stop).await;
+    std::fs::remove_file(dir.join("hold-prompt")).unwrap();
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), interrupted);
+    assert_eq!(rewind_note(&data, &thread_id).as_deref(), Some(note));
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_opencode_takes_a_steer() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -3000,10 +3086,27 @@ async fn opencode_failures_complete_the_turn() {
     .await
     .unwrap();
     let mut rig = opencode_rig(server.pairing(), &dir).await;
+    // The note about a rewind waits for a prompt that reaches an agent.
+    let note = "files are back";
+    set_rewind_note(&data, &rig.thread, note);
     rig.prompt("hi").await;
     let done = rig.wait_idle_after_turn().await;
     let (ok, error) = completed(&done);
     assert!(!ok && error.unwrap().contains("failed to start opencode"));
+    assert_eq!(rewind_note(&data, &rig.thread).as_deref(), Some(note));
+    for (provider, model) in [
+        (Provider::Codex, "gpt-6-luna"),
+        (Provider::Grok, "grok-4.5"),
+    ] {
+        let dir = temp_dir("project");
+        let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
+        set_rewind_note(&data, &rig.thread, note);
+        rig.prompt("hi").await;
+        let done = rig.wait_idle_after_turn().await;
+        assert!(!completed(&done).0);
+        let kept = rewind_note(&data, &rig.thread);
+        assert_eq!(kept.as_deref(), Some(note), "{provider:?}");
+    }
     server.shutdown().await;
 
     // The process dies mid-turn.
