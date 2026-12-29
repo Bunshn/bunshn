@@ -808,6 +808,81 @@ mod tests {
 mod priority_tests {
     use bunshn_protocol::AgentPriority::{BelowNormal, Low, Normal};
 
+    /// A child started as an agent is has the priority set, as the OS reports it.
+    #[cfg(any(windows, unix))]
+    #[tokio::test]
+    async fn an_agent_is_started_at_the_priority_set() {
+        const ALONE: &str = "BUNSHN_PRIORITY_TEST";
+        // The setting is global, and other tests set it too: run in a process of its own.
+        if std::env::var_os(ALONE).is_none() {
+            let name = "job::priority_tests::an_agent_is_started_at_the_priority_set";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let own = os_priority(std::process::id());
+        for set in [Normal, BelowNormal, Low] {
+            super::set_priority(set);
+            #[cfg(windows)]
+            let (mut cmd, want) = {
+                use windows_sys::Win32::System::Threading::{
+                    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+                };
+                let mut cmd = tokio::process::Command::new("cmd");
+                cmd.args(["/c", "pause"]);
+                let want = match set {
+                    Normal => own,
+                    BelowNormal => BELOW_NORMAL_PRIORITY_CLASS as i32,
+                    Low => IDLE_PRIORITY_CLASS as i32,
+                };
+                (cmd, want)
+            };
+            // A nice value, added to the server's and at most 19.
+            #[cfg(unix)]
+            let (mut cmd, want) = {
+                let mut cmd = tokio::process::Command::new("sleep");
+                cmd.arg("30");
+                let added = match set {
+                    Normal => 0,
+                    BelowNormal => 10,
+                    Low => 19,
+                };
+                (cmd, (own + added).min(19))
+            };
+            cmd.stdin(std::process::Stdio::piped()).kill_on_drop(true);
+            super::prepare_agent(&mut cmd);
+            let child = cmd.spawn().unwrap();
+            let _tree = super::contain_agent(&child);
+            assert_eq!(os_priority(child.id().unwrap()), want, "{set:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn os_priority(id: u32) -> i32 {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain Win32 calls on a handle we own.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            let class = GetPriorityClass(process);
+            CloseHandle(process);
+            class as i32
+        }
+    }
+
+    #[cfg(unix)]
+    fn os_priority(id: u32) -> i32 {
+        // SAFETY: only reads the priority of a process.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, id as _) }
+    }
+
     #[test]
     fn each_priority_is_read_back_as_set() {
         for p in [Normal, BelowNormal, Low] {
