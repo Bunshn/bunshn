@@ -197,7 +197,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                         for (text in core.speakable()) spoken.send(core.speak(text))
                         spoken.close()
                     }
-                    for (audio in spoken) play(audio)
+                    ducked(app) { for (audio in spoken) play(audio) }
                 }
             } catch (e: CancellationException) {
                 throw e

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -300,6 +301,20 @@ class Recorder {
     }
 }
 
+private val SPOKEN = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+
+/** Other sound is lower while `read` runs. It runs also if Android refuses that. */
+suspend fun ducked(context: Context, read: suspend () -> Unit) {
+    val manager = context.getSystemService(AudioManager::class.java)
+    val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(SPOKEN).build()
+    manager.requestAudioFocus(focus)
+    try {
+        read()
+    } finally {
+        manager.abandonAudioFocusRequest(focus)
+    }
+}
+
 /** Play speech from the server to its end. Cancelling stops it. */
 suspend fun play(audio: Audio) = withContext(Dispatchers.IO) {
     // An emoji or a line has no sound, and Android refuses a track without any.
@@ -310,7 +325,7 @@ suspend fun play(audio: Audio) = withContext(Dispatchers.IO) {
         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
         .build()
     val track = AudioTrack.Builder()
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+        .setAudioAttributes(SPOKEN)
         .setAudioFormat(format)
         .setTransferMode(AudioTrack.MODE_STATIC)
         .setBufferSizeInBytes(audio.pcm.size)
