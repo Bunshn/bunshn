@@ -3,6 +3,6 @@
 retries = 0
 fail-fast = false
 
-# Blacksmith reads this from the workspace and lists the time of every test.
+# scripts/test-all.ps1 counts the tests of each suite from this.
 [profile.ci.junit]
 path = "junit.xml"
