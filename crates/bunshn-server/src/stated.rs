@@ -195,7 +195,7 @@ fn negated(words: &[String]) -> Option<usize> {
 enum Token {
     Word(String),
     Comma,
-    /// ";" or ":", which a clause can begin after.
+    /// ";", which a clause can begin after. Not ":", as what follows can be what another says.
     Stop,
     /// Where something was that is not the user's own.
     Blank,
@@ -220,8 +220,8 @@ fn tokens(chars: &[char]) -> Vec<Token> {
             let word = words(&chunk).pop();
             // A dash or colon by itself, or at the end of a word, parts what is beside it.
             let mark = match &word {
-                Some(_) => chunk.ends_with(&[':']).then_some(Token::Stop),
-                None if chunk.contains(&':') => Some(Token::Stop),
+                Some(_) => chunk.ends_with(&[':']).then_some(Token::Break),
+                None if chunk.contains(&':') => Some(Token::Break),
                 None => chunk
                     .iter()
                     .any(|c| matches!(c, '-' | '/'))
@@ -1385,7 +1385,7 @@ mod tests {
         assert!(said("Fine. use Opus", "Fine.", Kind::Offered));
         // Pasted, however short.
         assert!(!said("use Opus", "Opus", Kind::Pasted));
-        assert!(!said("here: use Opus", "use Opus", Kind::Pasted));
+        assert!(!said("now, use Opus", "use Opus", Kind::Pasted));
     }
 
     /// What an agent said is not the source of a few words that the user types themselves.
@@ -1643,6 +1643,7 @@ mod tests {
     fn a_name_in_passing_asks_for_nothing() {
         for (text, harness, model) in [
             ("We build and use Codex adapters", Codex, None),
+            ("The docs say: use Codex for reviews", Codex, None),
             ("use the Codex parser as an example", Codex, None),
             ("Let Codex threads show a badge", Codex, None),
             (
