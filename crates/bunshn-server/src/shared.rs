@@ -1566,6 +1566,25 @@ impl Shared {
         asked.map(|_| ())
     }
 
+    /// The same, and whether the user said "always".
+    pub async fn confirm_for_good(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        args: &Value,
+    ) -> Result<bool, String> {
+        let what = format!("{name} {args}");
+        self.ask(thread, name, args, what.clone()).await?;
+        Ok(lock(&self.0.always).remove(&(thread.clone(), what)))
+    }
+
+    /// Whether `id` asks about one of Bunshn's own tools by this name.
+    pub fn asks_about(&self, id: &ApprovalId, name: &str) -> bool {
+        lock(&self.0.asks)
+            .get(id)
+            .is_some_and(|a| a.always.split(' ').next() == Some(name))
+    }
+
     /// Ask the user. "Always" is for what has the same `always` in this thread.
     async fn ask(
         &self,

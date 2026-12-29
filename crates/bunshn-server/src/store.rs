@@ -1773,6 +1773,7 @@ impl Store {
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
             | Request::LspHover { .. }
+            | Request::AllowLanguageServers { .. }
             | Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
             | Request::Search { .. }

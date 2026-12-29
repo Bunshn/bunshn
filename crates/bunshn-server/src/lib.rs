@@ -891,6 +891,7 @@ impl Core {
             }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
+                self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let d = self
                     .lsp
@@ -902,12 +903,20 @@ impl Core {
                     pending: d.pending,
                 })
             }
+            // Only from `serve_connection`, which knows who asks.
+            Request::AllowLanguageServers { thread_id } => {
+                let mut store = lock(&self.store);
+                let project = store.ctx(&thread_id)?.thread.project_id;
+                store.trust_project(&project, lsp::YES)?;
+                Ok(Response::Ok)
+            }
             Request::LspHover {
                 thread_id,
                 path,
                 line,
                 column,
             } => {
+                self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let text = self.lsp.hover(&root, &path, line, column).await;
                 text.map(Response::Text).map_err(crate::store::bad)
@@ -2569,7 +2578,9 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
 fn trusts(req: &Request) -> bool {
     matches!(
         req,
-        Request::TrustActions { .. } | Request::ForgetActionsTrust { .. }
+        Request::TrustActions { .. }
+            | Request::ForgetActionsTrust { .. }
+            | Request::AllowLanguageServers { .. }
     )
 }
 

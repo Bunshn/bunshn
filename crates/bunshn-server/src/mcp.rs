@@ -923,6 +923,10 @@ async fn call_lsp(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
     let root = PathBuf::from(lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd);
     let lsp = &core.lsp;
     let path = args["path"].as_str().filter(|p| !p.trim().is_empty());
+    // Without a path it starts no server.
+    if name != "lsp_diagnostics" || path.is_some() {
+        core.lsp_asks(caller).await?;
+    }
     match name {
         "lsp_diagnostics" => {
             let Some(path) = path else {

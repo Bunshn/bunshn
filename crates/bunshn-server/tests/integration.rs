@@ -9160,6 +9160,29 @@ async fn lsp_tools_answer_from_the_workspace_language_server() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.prompt("hello [text]").await;
     rig.wait_idle_after_turn().await;
+    // Neither a look at a file nor an agent starts one before the user has said yes.
+    let look = || Request::LspDiagnostics {
+        thread_id: rig.thread.clone(),
+        path: "src/main.rs".into(),
+    };
+    let e = rig.try_call(look()).await.unwrap_err();
+    assert!(e.message.starts_with(bunshn_protocol::LANGUAGE_SERVERS_OFF));
+    let mut early = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let asks = tokio::spawn(async move {
+        early
+            .tool("lsp_symbols", json!({"path": "src/main.rs"}))
+            .await
+    });
+    let ask = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let Event::ApprovalRequested { approval_id, .. } = rig.wait_event(ask).await else {
+        unreachable!()
+    };
+    rig.answer(&approval_id, ApprovalDecision::Deny, None).await;
+    asks.await.unwrap().unwrap_err();
+    rig.call(Request::AllowLanguageServers {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
     mcp.rpc("initialize", json!({})).await;
     let tools = mcp.rpc("tools/list", json!({})).await.to_string();
@@ -9297,6 +9320,10 @@ async fn real_gopls() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.prompt("hello [text]").await;
     rig.wait_idle_after_turn().await;
+    rig.call(Request::AllowLanguageServers {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
     mcp.rpc("initialize", json!({})).await;
     let d = mcp

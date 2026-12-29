@@ -9,7 +9,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use bunshn_client::words::SKILL_ASK;
+use bunshn_client::words::{LANGUAGE_SERVER, SKILL_ASK};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, Event, ProjectId, ProtoError, Provider, Request, ThreadId,
     ThreadStatus, TurnId,
@@ -260,10 +260,11 @@ impl Core {
         asks.insert(approval_id, asked);
     }
 
-    /// Whether `req` would trust a skill or a project's settings for good.
+    /// Whether `req` would trust a skill, a project's settings or its language servers for good.
     pub(crate) fn trusts_a_skill(&self, req: &Request) -> bool {
         matches!(req, Request::AnswerApproval { approval_id, decision: ApprovalDecision::AllowAlways, .. }
-            if lock(&self.skill_asks).contains_key(approval_id))
+            if lock(&self.skill_asks).contains_key(approval_id)
+                || self.shared.asks_about(approval_id, LANGUAGE_SERVER))
     }
 
     /// The user's answer. `None`: it is about neither a skill nor a project's settings.

@@ -11,8 +11,8 @@ use bunshn_client::edit::plain;
 use bunshn_client::review::Comment;
 use bunshn_client::words::shorten;
 use bunshn_protocol::{
-    CodeSymbol, DirEntry, DirtyStatus, FileText, LspDiagnostic, Request, Response, Severity,
-    ShownPlace, ThreadId,
+    CodeSymbol, DirEntry, DirtyStatus, FileText, LANGUAGE_SERVERS_OFF, LspDiagnostic, Request,
+    Response, Severity, ShownPlace, ThreadId,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
@@ -1106,6 +1106,28 @@ impl BunshnApp {
         });
     }
 
+    fn allow_language_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.files.view();
+        let Some((id, path)) =
+            view.and_then(|v| Some((self.files.owner(v)?.clone(), v.path.clone())))
+        else {
+            return;
+        };
+        let req = Request::AllowLanguageServers {
+            thread_id: id.clone(),
+        };
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(_)) => app.check_file(id, path, window, cx),
+            Some(Err(e)) => {
+                if let Some(v) = app.viewing(&id, &path) {
+                    v.lsp_note = Some(e);
+                    cx.notify();
+                }
+            }
+            None => {}
+        });
+    }
+
     /// The viewed file's definitions, for the outline.
     fn outline_fetch(&mut self, id: ThreadId, path: String, cx: &mut Context<Self>) {
         let req = Request::CodeOutline {
@@ -1697,7 +1719,7 @@ impl BunshnApp {
             .flex_nowrap()
             .child(tabs)
             .when_some(view.filter(|_| !drawn), |d, v| {
-                d.child(language_note(&pal, v))
+                d.child(language_note(&pal, v, cx))
                     .child(self.render_wrap_toggle(cx))
             })
             .when(!drawn && view.is_some_and(|v| v.editor.is_some()), |d| {
@@ -1903,13 +1925,26 @@ fn severity_color(pal: &Palette, s: Severity) -> Hsla {
 
 /// That the file is still being checked, or that nothing can check it. The problems themselves
 /// are listed under the file. Always as wide, so the tabs beside it stay where they are.
-fn language_note(pal: &Palette, v: &Viewing) -> impl IntoElement {
+fn language_note(pal: &Palette, v: &Viewing, cx: &mut Context<BunshnApp>) -> impl IntoElement {
     let size = crate::theme::glyph::MD;
     let slot = div().id("lsp-note").flex_none().size(px(size));
     match &v.lsp_note {
         _ if v.checking => slot
             .child(crate::sidebar::spinner(pal, size))
             .tooltip(crate::panel::tip("Checking for problems".into())),
+        Some(why) if why.starts_with(LANGUAGE_SERVERS_OFF) => slot
+            .cursor_pointer()
+            .child(
+                icon("unplug")
+                    .with_size(Size::Size(px(size)))
+                    .text_color(pal.muted_fg),
+            )
+            .tooltip(crate::panel::tip(
+                "Errors and hints are off: a language server can run this project's code. Click \
+                 to turn them on for this project."
+                    .into(),
+            ))
+            .on_click(cx.listener(|app, _, window, cx| app.allow_language_servers(window, cx))),
         Some(why) => slot
             .child(
                 icon("unplug")
