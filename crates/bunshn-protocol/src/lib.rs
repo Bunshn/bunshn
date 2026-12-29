@@ -2645,6 +2645,44 @@ pub enum Request {
     NotTyped {
         texts: Vec<String>,
     },
+    // Helpers: a harness's own sub-agents (appended, v40). Send these only to a server that
+    // announced `EphemeralEvent::ShowsHelpers`.
+    /// What each helper of a thread did last. Responds `Helpers`; `HelperChanged` goes on from
+    /// there.
+    GetHelpers {
+        thread_id: ThreadId,
+    },
+    /// The steps and messages of a helper that are new or changed after `after`, which is
+    /// `HelperSteps::rev` of the last answer, or 0 for all. Responds `Helper`. This is the only
+    /// way they are sent: a client asks while it has the helper open.
+    GetHelper {
+        thread_id: ThreadId,
+        call_id: String,
+        after: u64,
+    },
+}
+
+/// What a helper did last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperNow {
+    /// The step of the thread, or of another helper, that called it.
+    pub call_id: String,
+    /// One line, at most 200 characters: the step it is on, else its last step or message.
+    pub line: String,
+    /// Grows with each change to its steps.
+    pub rev: u64,
+}
+
+/// Steps and messages of a helper (`Request::GetHelper`), as a thread's timeline has them. Ids of
+/// messages are the helper's own; they order its messages and steps, and name no message of the
+/// thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperSteps {
+    pub messages: Vec<Message>,
+    pub tool_calls: Vec<ToolCall>,
+    pub rev: u64,
+    /// Older ones are not kept.
+    pub cut: bool,
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3226,7 +3264,9 @@ impl Request {
             | Request::MoveThread { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. }
             | Request::GoOnWith { thread_id, .. }
-            | Request::SetThreadExtra { thread_id, .. } => Some(thread_id),
+            | Request::SetThreadExtra { thread_id, .. }
+            | Request::GetHelpers { thread_id }
+            | Request::GetHelper { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -3467,6 +3507,9 @@ pub enum Response {
     /// Appended, v40. Only answers `Request::HarnessModels`, which is sent only to a server
     /// that announced `EphemeralEvent::RunDefaults`.
     HarnessModels(Vec<HarnessModel>),
+    /// Appended, v40.
+    Helpers(Vec<HelperNow>),
+    Helper(HelperSteps),
 }
 
 /// What one file of a project offers as actions.
@@ -3974,6 +4017,15 @@ pub enum EphemeralEvent {
     /// of `RunDefaults` (appended, v40). Send those only to a server that announced it. Older
     /// clients skip it.
     RunDefaults(RunDefaults),
+    /// Sent once on each connection: this server answers `Request::GetHelpers` and `GetHelper`.
+    /// Older clients skip it.
+    ShowsHelpers,
+    /// A helper of the thread did something. As `RunChanged`, only for those that follow the
+    /// thread. A client that has it open asks for the steps (`Request::GetHelper`).
+    HelperChanged {
+        thread_id: ThreadId,
+        helper: HelperNow,
+    },
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).
