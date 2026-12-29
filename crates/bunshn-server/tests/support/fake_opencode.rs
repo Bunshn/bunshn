@@ -519,6 +519,7 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }
+        ("GET", ["skill"] | ["command"]) => respond(&mut s, 200, &json!({"data": []})).await,
         _ => {
             respond(
                 &mut s,
@@ -565,6 +566,13 @@ async fn main() {
     log(&format!(
         "config: {}",
         std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default()
+    ));
+    let closed = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let closed =
+        closed("OPENCODE_CONFIG_PROJECT_DISABLE") && closed("OPENCODE_DISABLE_PROJECT_CONFIG");
+    log(&format!(
+        "project: {}",
+        if closed { "closed" } else { "open" }
     ));
     if args.first().map(String::as_str) == Some("--version") {
         println!("0.0.0-fake");

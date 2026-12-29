@@ -13,6 +13,7 @@ agy [--add-dir DIR ...] acp --stdio [--dangerously-skip-permissions]
 - Bunshn runs one process per active thread and stops idle processes after 30 minutes.
 - Set `BUNSHN_ANTIGRAVITY_BIN` to point to a specific binary; otherwise Bunshn looks up `agy` (`.exe`, `.cmd`, `.bat` on Windows) on `PATH`.
 - Sign in once with `agy` or `agy acp --login`. `agy acp` reuses those cached credentials (or `GEMINI_API_KEY` from the environment).
+- Project settings (from the docs, not tried): hooks, plugins and tool servers in `.agents` (also `.agent`, `_agents`, `_agent`) of the workspace folder, those above it and those of `--add-dir`. No option leaves them out, and no trust step is described for `agy acp`. `.gemini/config.json` can name a folder with more (`personal_customization_dir`, `{user}` is the user's name), and `plugins.json`, `agents.json` and `workflows.json` in `.agents` can name others; these are followed. So is what an agent's `.md` names under `plugins`, `hooks`, `agents`, `rules` and `skills`: counted from its own folder, with `//` from the top of the repository. Workflows can be JSON and Python, and all are covered. So Bunshn starts it only after a yes (`project_trust/others.rs`), and lists no commands before.
 - Passing `--add-dir DIR` before `acp` registers extra project folders and the thread's attachments folder as workspace roots.
 
 ## Handshake, model, effort and mode

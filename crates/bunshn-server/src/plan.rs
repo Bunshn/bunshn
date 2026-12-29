@@ -230,7 +230,8 @@ impl Core {
         match p {
             Provider::ClaudeCode => new_claude(&bin, &dir).await,
             Provider::OpenCode => {
-                crate::defaults::with_opencode(&bin, &dir, async |ep| ask_opencode(ep).await).await
+                crate::defaults::with_opencode(&bin, &dir, false, async |ep| ask_opencode(ep).await)
+                    .await
             }
             Provider::Codex => {
                 let mut cmd = tokio::process::Command::new(&bin);

@@ -272,8 +272,8 @@ impl Core {
             store.ctx(&thread)
         };
         if asked.project.is_some() && decision == ApprovalDecision::AllowAlways {
-            // Claude listed them without the project's.
-            self.commands.forget(Provider::ClaudeCode);
+            // They were listed without the project's.
+            self.commands.forget_projects();
         }
         // The user may have chosen another mode or model meanwhile.
         let ctx = match fresh {

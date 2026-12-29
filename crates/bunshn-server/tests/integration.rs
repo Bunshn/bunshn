@@ -7472,6 +7472,66 @@ async fn a_client_lists_the_skills_of_a_project() {
     server.shutdown().await;
 }
 
+/// Settings > Skills starts every harness, so none may get the project's settings before the yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_skills_loads_no_projects_settings_unasked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".opencode/plugins/a.js", "// 1");
+    put(&dir, ".opencode/skills/own/SKILL.md", "x");
+    put(&dir, ".claude/skills/hello/SKILL.md", "Say hello.\n");
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, ".agents/hooks.json", "{}");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.opencode_acp = false;
+    config.grok_bin = Some(dir.join("no-such-grok"));
+    // Not started without the yes, so a missing one does not show before it.
+    config.antigravity_bin = Some(dir.join("no-such-agy"));
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let project_id = rig.project.id.clone();
+    let ask = async |rig: &mut Rig| {
+        loop {
+            let project_id = project_id.clone();
+            let again = false;
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                return list;
+            }
+        }
+    };
+    let held = |l: &bunshn_protocol::SkillList| {
+        let its = l.asked.iter().filter(|a| a.closed);
+        its.map(|a| a.provider).collect::<Vec<_>>()
+    };
+    let list = ask(&mut rig).await;
+    assert!(!opened(&dir).contains(&true));
+    assert!(!others_opened(&dir).is_empty(), "OpenCode was asked");
+    assert!(!others_opened(&dir).contains(&true));
+    // And the page does not pass that for a "no".
+    let want = [
+        Provider::ClaudeCode,
+        Provider::OpenCode,
+        Provider::Antigravity,
+    ];
+    assert_eq!(held(&list), want);
+    let anti = list
+        .asked
+        .iter()
+        .find(|a| a.provider == Provider::Antigravity);
+    let why = anti.unwrap().failed.as_deref().unwrap_or_default();
+    assert!(why.contains("trust"), "it was not started: {why}");
+    // With the yes they are asked again, with all of it.
+    trust_settings(&mut rig).await;
+    let list = ask(&mut rig).await;
+    assert!(others_opened(&dir).contains(&true));
+    assert_eq!(held(&list), []);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_stay_inside_their_access_scope() {
     let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
@@ -12504,8 +12564,9 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
     assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
     assert!(!log.contains(r#""new":"#), "{log}");
     // Only for opening the thread, not for the turn in one that is open.
-    let asked = log.lines().filter(|l| *l == "config/read").count();
-    assert_eq!(asked, 1, "{log}");
+    let reads = log.lines().filter_map(|l| l.strip_prefix("config reads "));
+    let reads: Vec<_> = reads.collect();
+    assert!(reads.len() == 2 && reads[0] == reads[1], "{log}");
     server.shutdown().await;
 }
 
@@ -22865,6 +22926,564 @@ async fn no_way_to_start_claude_loads_a_projects_settings_unasked() {
     let last = log.lines().rfind(|l| l.starts_with("args: ")).unwrap();
     assert!(last.contains(&format!("--add-dir {}", dir.display())));
     assert!(last.contains("--append-system-prompt-file"));
+    server.shutdown().await;
+}
+
+/// How each fake OpenCode or Codex thread in `dir` was started: whether with the project's settings.
+fn others_opened(dir: &Path) -> Vec<bool> {
+    let mut out = Vec::new();
+    for file in ["fake-opencode.log", "fake-acp.log", "fake-codex.log"] {
+        let log = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        out.extend(log.lines().filter_map(|l| match l {
+            "project: closed" => Some(false),
+            "project: open" => Some(true),
+            _ if l.starts_with("start ") || l.starts_with("resume ") => {
+                // Its word on the folder itself; without one Codex trusts by itself.
+                let p: serde_json::Value = serde_json::from_str(l.splitn(3, ' ').nth(2)?).ok()?;
+                let of = p["config"]["projects"].as_object();
+                let words = of.into_iter().flat_map(|o| o.values());
+                let mut words = words.map(|w| w["trust_level"] != "untrusted").peekable();
+                Some(words.peek().is_none() || words.any(|w| w))
+            }
+            _ => None,
+        }));
+    }
+    out
+}
+
+/// OpenCode over both of its transports and Codex: nothing starts them with the project's settings
+/// before the yes, and taking it back ends those that have them.
+async fn waits_for_a_yes(provider: Provider, opencode_acp: bool) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let plugin = |n: usize| {
+        put(&dir, ".opencode/plugins/a.js", &format!("// {n}"));
+        put(&dir, ".codex/config.toml", &format!("# {n}"));
+    };
+    plugin(0);
+    put(&dir, "AGENTS.md", "MARK-AGENTS");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    if !opencode_acp {
+        config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+        config.opencode_acp = false;
+    }
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // Not for a Claude that has nothing to load here.
+    rig.turn("[text]").await;
+    assert!(!opened(&dir).contains(&true));
+    switch(&mut rig, provider).await;
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+
+    let project_id = rig.project.id.clone();
+    let commands = Request::ListCommands {
+        project_id: project_id.clone(),
+        provider,
+    };
+    let _ = rig.try_call(commands.clone()).await;
+    let thread_id = me.clone();
+    let _ = rig.try_call(Request::ListModels { thread_id }).await;
+    let (thread_id, start) = (me.clone(), true);
+    let _ = rig
+        .try_call(Request::ListToolServers { thread_id, start })
+        .await;
+    assert!(!others_opened(&dir).contains(&true));
+    rig.events.clear();
+
+    rig.prompt("[text]").await;
+    let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+    for part in [
+        "OpenCode would",
+        "Codex would",
+        "a.js",
+        "config.toml",
+        "always_allow",
+    ] {
+        assert!(card.contains(part), "{part}: {card}");
+    }
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    let closed = others_opened(&dir);
+    assert!(!closed.is_empty() && !closed.contains(&true));
+    // It still has the project's instructions.
+    let given = match provider {
+        Provider::Codex => std::fs::read_to_string(dir.join("fake-codex.log")).unwrap(),
+        _ => std::fs::read_to_string(data.join("mcp").join(format!("{}.md", me.0))).unwrap(),
+    };
+    assert!(given.contains("MARK-AGENTS"));
+    if provider == Provider::Codex {
+        // Not with the authority of a developer's word, and once.
+        let of = |l: &&str| l.contains("MARK-AGENTS");
+        let told: Vec<_> = given.lines().filter(of).collect();
+        assert_eq!(told.len(), 1, "{given}");
+        assert!(told[0].starts_with("inject ") && told[0].contains(r#""role":"user""#));
+    }
+
+    // For once, and then for good. The one that ran without is not kept for a yes.
+    for (n, yes) in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways]
+        .into_iter()
+        .enumerate()
+    {
+        plugin(n + 1);
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+        rig.answer(&id, yes, None).await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert_eq!(others_opened(&dir).last(), Some(&true), "{yes:?}");
+        rig.events.clear();
+        rig.turn("[text]").await;
+    }
+    // "Ask again" ends a turn that has them, and the next one asks.
+    rig.events.clear();
+    rig.prompt("[hang]").await;
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    rig.settle().await;
+    let project_id = project_id.clone();
+    rig.call(Request::ForgetActionsTrust { project_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    rig.events.clear();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks after all");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert_eq!(others_opened(&dir).last(), Some(&false));
+    let before = others_opened(&dir).len();
+    let _ = rig.try_call(commands).await;
+    assert!(!others_opened(&dir)[before..].contains(&true));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::OpenCode, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_over_acp_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::OpenCode, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_waits_for_a_yes_to_the_projects_settings() {
+    waits_for_a_yes(Provider::Codex, false).await;
+}
+
+/// Stop while Codex starts a thread with the project's settings: it is ended once Codex names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_that_was_stopped_while_starting_is_ended() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "hold-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    codex_logs(&rig, "start thr_", 1).await;
+    let thread_id = me.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    assert!(!rig.codex_log().contains("process "), "still starting");
+    std::fs::remove_file(dir.join("hold-start")).unwrap();
+    codex_logs(&rig, "ended thr_", 1).await;
+    // And the next prompt has a thread of its own.
+    rig.turn("[text]").await;
+    codex_logs(&rig, "start thr_", 2).await;
+    server.shutdown().await;
+}
+
+/// The same while Codex resumes one, after a restart of Bunshn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_that_was_stopped_while_resuming_is_ended() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    drop(rig);
+    server.shutdown().await;
+
+    put(&dir, "hold-resume", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me.clone()).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "resume thr_", 1).await;
+    let thread_id = me.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+    assert_eq!((ok, why.as_deref()), (false, Some("interrupted")));
+    assert!(!rig.codex_log().contains("ended thr_"));
+    std::fs::remove_file(dir.join("hold-resume")).unwrap();
+    codex_logs(&rig, "ended thr_", 1).await;
+    // The conversation goes on, with the yes that still holds.
+    rig.turn("[text]").await;
+    codex_logs(&rig, "resume thr_", 2).await;
+    assert_eq!(others_opened(&dir).last(), Some(&true));
+    server.shutdown().await;
+}
+
+/// Up to 32 KiB of the project's instructions, which a resumed conversation still has.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_is_told_the_projects_instructions_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, "AGENTS.md", "MARK-AGENTS");
+    let mut me = None;
+    for n in 0..3 {
+        let server = start_fake(&data).await;
+        let mut rig = match me.clone() {
+            Some(me) => Rig::new_existing(server.pairing(), &dir, me).await,
+            None => {
+                let mut rig = Rig::new(server.pairing(), &dir).await;
+                switch(&mut rig, Provider::Codex).await;
+                rig
+            }
+        };
+        me = Some(rig.thread.clone());
+        rig.turn("[text]").await;
+        put(&dir, "AGENTS.md", &format!("MARK-AGENTS {n}"));
+        rig.turn("[text]").await;
+        let told = || rig.codex_log().matches("inject ").count();
+        assert_eq!(told(), 1, "{n}: {}", rig.codex_log());
+        if n == 2 {
+            // What is compacted away is told again.
+            rig.turn("/compact").await;
+            rig.turn("[text]").await;
+            assert_eq!(rig.codex_log().matches("inject ").count(), 2);
+        }
+        drop(rig);
+        server.shutdown().await;
+    }
+}
+
+/// The list of tool servers opens the thread too. Two would be started, and one forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_is_started_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, "slow-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    rig.prompt("[text]").await;
+    codex_logs(&rig, "start thr_", 1).await;
+    let start = true;
+    let _ = rig
+        .try_call(Request::ListToolServers { thread_id, start })
+        .await;
+    while !rig.codex_log().contains("turn {") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rig.codex_log().matches("start thr_").count(), 1);
+    server.shutdown().await;
+}
+
+/// Claude's settings that Bunshn cannot read are never loaded. That is no reason for the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_broken_settings_do_not_stop_the_others() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", "{");
+    put(&dir, ".agents/hooks.json", "{}");
+    put(&dir, ".opencode/plugins/a.js", "// 1");
+    put(&dir, ".codex/config.toml", "# 1");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    for (n, provider) in [
+        Provider::ClaudeCode,
+        Provider::Antigravity,
+        Provider::OpenCode,
+        Provider::Codex,
+        Provider::ClaudeCode,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = std::fs::remove_file(dir.join("fake-acp.log"));
+        if n > 0 {
+            switch(&mut rig, provider).await;
+        }
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        // One yes is for all of the others, and Claude's no is not for them.
+        if n < 2 {
+            let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+            assert_eq!(card.contains(r#""cannot_load":"#), n == 0, "{card}");
+            assert_eq!(card.contains("Claude does not load"), n == 1, "{card}");
+            assert!(!card.contains("ask for themselves"), "{card}");
+            assert!(!card.contains("always_allow"));
+            rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+        }
+        assert_eq!(
+            completed(&rig.wait_idle_after_turn().await),
+            (true, None),
+            "{n}"
+        );
+        match provider {
+            Provider::ClaudeCode => assert!(!opened(&dir).contains(&true)),
+            Provider::Antigravity => {}
+            _ => assert_eq!(others_opened(&dir).last(), Some(&true), "{n}"),
+        }
+    }
+    server.shutdown().await;
+}
+
+/// Codex with limited tools never has the project's settings, so there is nothing to ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_with_limited_tools_does_not_ask() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("hello [text]").await;
+    put(&dir, ".codex/config.toml", "# 1");
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    for (tools, asks) in [
+        (serde_json::json!(["edit", "shell"]), false),
+        (serde_json::Value::Null, true),
+    ] {
+        let mut args = serde_json::json!({"prompt": "hi [text]", "harness": "codex"});
+        if !tools.is_null() {
+            args["tools"] = tools;
+        }
+        rig.events.clear();
+        let child = mcp.tool("spawn_thread", args).await.unwrap();
+        let id = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+        assert_eq!(settings_ask(&mut rig, &id).await.is_some(), asks);
+        assert!(!others_opened(&dir).contains(&true));
+    }
+    server.shutdown().await;
+}
+
+/// Codex keeps a thread that nobody listens to, with its tool servers and agents: a yes that is
+/// taken back ends them, also when Codex was still starting the thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_taken_back_ends_codexs_thread_and_agents() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, "slow-start", "");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, Provider::Codex).await;
+    let project_id = rig.project.id.clone();
+    let forget = Request::ForgetActionsTrust { project_id };
+    let count = |rig: &Rig, what: &str| rig.codex_log().matches(what).count();
+
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    let from = std::time::Instant::now();
+    while count(&rig, "start thr_") == 0 {
+        assert!(from.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rig.call(forget.clone()).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(others_opened(&dir), [true, false]);
+    let log = rig.codex_log();
+    let at = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));
+    assert!(at("ended thr_") < at("resume thr_") && at("resume thr_") < at("turn {"));
+
+    rig.events.clear();
+    rig.prompt("[agent done]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(others_opened(&dir).last(), Some(&true));
+    let (ended, archived) = (count(&rig, "ended thr_"), count(&rig, "archive "));
+    rig.call(forget).await;
+    assert_eq!(count(&rig, "ended thr_"), ended + 1);
+    assert_eq!(count(&rig, "archive "), archived + 1, "{}", rig.codex_log());
+    server.shutdown().await;
+}
+
+/// With the real harness: no plugin or tool server of the project runs before the yes, after "Go on
+/// without" or once the yes is taken back. Needs a config folder of its own and no sign-in:
+/// `BUNSHN_THROWAWAY=<dir>`, with `CODEX_HOME=<dir>/codex` or all of `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`
+/// and `HOME`/`USERPROFILE` in it.
+async fn real_harness_waits_for_a_yes(provider: Provider) {
+    let own = PathBuf::from(std::env::var_os("BUNSHN_THROWAWAY").expect("BUNSHN_THROWAWAY"));
+    let needs: &[&str] = match provider {
+        Provider::Codex => &["CODEX_HOME"],
+        _ => &[
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ],
+    };
+    for var in needs {
+        let dir = std::env::var_os(var).unwrap_or_else(|| panic!("{var}"));
+        assert!(Path::new(&dir).starts_with(&own), "{var}");
+    }
+    let settings = own.join("codex/config.toml");
+    let before = std::fs::read(&settings).ok();
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let mark = |kind: &str| dir.join(format!("ran-{kind}"));
+    // A tool server of its own, so that one can see whether it runs.
+    let exe = dir.join(format!("mk{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-mcp"), &exe).unwrap();
+    let bring = |n: usize| {
+        let out = mark("mcp").display().to_string();
+        let run = [exe.display().to_string(), out];
+        let mcp = serde_json::json!({"mcp": {"mk": {"type": "local", "command": run}}});
+        put(&dir, "opencode.json", &mcp.to_string());
+        let out = mark("plugin").display().to_string().replace('\\', "/");
+        let plugin = format!(
+            "import {{writeFileSync}} from 'fs';\nwriteFileSync('{out}', '{n}');\nexport default async () => ({{}});\n"
+        );
+        put(&dir, ".opencode/plugins/a.js", &plugin);
+        let args = serde_json::json!(run[1..]);
+        let codex = format!(
+            "# {n}\n[mcp_servers.mk]\ncommand = {:?}\nargs = {args}\n",
+            run[0]
+        );
+        put(&dir, ".codex/config.toml", &codex);
+    };
+    let ran = || ["mcp", "plugin"].map(|k| mark(k).exists());
+    bring(0);
+    let mut config = config(&data);
+    config.opencode_acp = false;
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    switch(&mut rig, provider).await;
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    let project_id = rig.project.id.clone();
+    let id = project_id.clone();
+    let list = Request::ListCommands {
+        project_id: id,
+        provider,
+    };
+    rig.call(list).await;
+    assert_eq!(ran(), [false; 2], "listing");
+    let long = Duration::from_secs(10);
+    for (n, yes) in [(0, false), (1, true), (2, false)] {
+        bring(n);
+        rig.settle().await;
+        rig.events.clear();
+        rig.prompt("hi").await;
+        let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ran(), [false; 2], "before the answer {n}");
+        let answer = match yes {
+            true => ApprovalDecision::AllowOnce,
+            false => ApprovalDecision::Deny,
+        };
+        rig.answer(&id, answer, None).await;
+        // Without a model the turn may fail; what counts is what was started.
+        let expected = [yes, yes && provider == Provider::OpenCode];
+        let from = std::time::Instant::now();
+        while from.elapsed() < long * if yes { 3 } else { 1 } && !(yes && ran() == expected) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(ran(), expected, "after the answer {n}");
+        // Windows does not delete a program that runs.
+        let free = || {
+            std::fs::rename(&exe, &exe)
+                .and_then(|()| std::fs::OpenOptions::new().write(true).open(&exe))
+        };
+        let from = std::time::Instant::now();
+        while cfg!(windows) && free().is_err() != yes {
+            assert!(yes && from.elapsed() < long, "tool server {n}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let thread_id = me.clone();
+        let _ = rig.try_call(Request::Interrupt { thread_id }).await;
+        while rig.snapshot_thread(&me).await.status == ThreadStatus::Working {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if yes {
+            let project_id = project_id.clone();
+            rig.call(Request::ForgetActionsTrust { project_id }).await;
+            let from = std::time::Instant::now();
+            while free().is_err() {
+                assert!(from.elapsed() < long, "the tool server goes on");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        for kind in ["mcp", "plugin"] {
+            let _ = std::fs::remove_file(mark(kind));
+        }
+    }
+    assert_eq!(
+        std::fs::read(&settings).ok(),
+        before,
+        "Codex's own settings"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_opencode_waits_for_a_yes() {
+    real_harness_waits_for_a_yes(Provider::OpenCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_codex_waits_for_a_yes() {
+    real_harness_waits_for_a_yes(Provider::Codex).await;
+}
+
+/// Antigravity cannot leave them out: without a yes it does not start. Grok asks by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_does_not_start_before_a_yes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    put(&dir, ".agents/hooks.json", "{}");
+    switch(&mut rig, Provider::Grok).await;
+    rig.turn("[text]").await;
+    std::fs::remove_file(dir.join("fake-acp.log")).unwrap();
+    switch(&mut rig, Provider::Antigravity).await;
+    let commands = Request::ListCommands {
+        project_id: rig.project.id.clone(),
+        provider: Provider::Antigravity,
+    };
+    let _ = rig.try_call(commands).await;
+    let thread_id = me.clone();
+    assert!(
+        rig.try_call(Request::ListModels { thread_id })
+            .await
+            .is_err()
+    );
+    // A no holds for that prompt alone, or the thread would be stuck.
+    for _ in 0..2 {
+        rig.events.clear();
+        rig.prompt("[text]").await;
+        let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+        assert!(
+            card.contains("Antigravity cannot start without them"),
+            "{card}"
+        );
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        let (ok, why) = completed(&rig.wait_idle_after_turn().await);
+        assert!(!ok && why.unwrap().contains("Your prompt was not sent"));
+    }
+    assert!(!dir.join("fake-acp.log").exists());
+    rig.events.clear();
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    // Only texts: nothing to ask.
+    std::fs::remove_file(dir.join(".agents/hooks.json")).unwrap();
+    put(&dir, ".agents/rules/a.md", "Be brief.");
+    rig.events.clear();
+    rig.turn("[text]").await;
     server.shutdown().await;
 }
 

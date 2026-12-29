@@ -16,7 +16,8 @@ use std::{
 
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
-    PermissionMode, ProtoError, Provider, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
+    PermissionMode, ProjectId, ProtoError, Provider, Role, ThreadId, ThreadStatus, ToolServer,
+    TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -32,6 +33,7 @@ use crate::{
     goalcheck::{self, Judge, Rounds},
     http::{Endpoint, base64},
     limits::{only_reads, permits},
+    project_trust,
     provider::{
         Before, Left, ProviderAdapter, compacted, idle_since, is_compact, plan_mode, still_running,
         tool_state, unused,
@@ -111,6 +113,8 @@ struct Session {
     effort: Option<Effort>,
     picked: Option<String>,
     folders: Vec<String>,
+    /// `project_trust::Look::open` that it started with.
+    open: Option<String>,
     /// 0 until the server says where it listens.
     port: AtomicU16,
     /// See `Endpoint::auth`.
@@ -447,8 +451,12 @@ impl OpenCodeHttp {
     }
 
     /// Start `opencode serve`, subscribe to its events, and open or resume the session.
-    async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
-        let (session, listens) = self.spawn_server(ctx)?;
+    async fn start_session(
+        &self,
+        ctx: &ThreadCtx,
+        open: Option<String>,
+    ) -> anyhow::Result<Arc<Session>> {
+        let (session, listens) = self.spawn_server(ctx, open)?;
         let opened = async {
             if listens.await.is_err() {
                 anyhow::bail!("opencode serve did not start");
@@ -465,10 +473,12 @@ impl OpenCodeHttp {
         Ok(session)
     }
 
-    /// Start `opencode serve`. The receiver hears once it listens.
+    /// Start `opencode serve`, with the project's settings only if they are `open`. The receiver
+    /// hears once it listens.
     fn spawn_server(
         &self,
         ctx: &ThreadCtx,
+        open: Option<String>,
     ) -> anyhow::Result<(Arc<Session>, oneshot::Receiver<()>)> {
         let password = uuid::Uuid::new_v4().simple().to_string();
         let mcp = lock(&self.0.store).mcp_server(&ctx.thread);
@@ -476,14 +486,19 @@ impl OpenCodeHttp {
         cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
             .current_dir(&ctx.cwd)
             .env("OPENCODE_SERVER_PASSWORD", &password)
-            .env(
-                "OPENCODE_CONFIG_CONTENT",
-                config(ctx, mcp.as_ref()).to_string(),
-            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let mut config = config(ctx, mcp.as_ref());
+        if open.is_none() {
+            cmd.envs(project_trust::close_opencode(
+                &self.0.store,
+                ctx,
+                &mut config,
+            ));
+        }
+        cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         crate::job::prepare_agent(&mut cmd);
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
@@ -500,6 +515,7 @@ impl OpenCodeHttp {
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders: ctx.extra_folders(),
+            open,
             port: AtomicU16::new(0),
             auth: format!(
                 "Basic {}",
@@ -838,6 +854,7 @@ impl OpenCodeHttp {
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
         let _starting = start.lock().await;
+        let look = project_trust::look(&self.0.store, ctx).await;
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
                 && s.state().mode == ctx.thread.permission_mode
@@ -845,15 +862,42 @@ impl OpenCodeHttp {
                 && s.picked == ctx.thread.agent
                 && s.folders == ctx.extra_folders()
                 && s.dir == ctx.cwd.replace('\\', "/")
+                && s.open == look.open
             {
                 return Ok(s);
             }
             s.kill();
             self.thread_state(&ctx.thread.id, |t| t.session = None);
         }
-        let s = self.start_session(ctx).await?;
-        self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
-        Ok(s)
+        let mut open = look.open;
+        loop {
+            let s = self.start_session(ctx, open.clone()).await?;
+            self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
+            // From here on `end_open` finds it. What changed before that shows now.
+            let now = project_trust::look(&self.0.store, ctx).await.open;
+            if now == open {
+                return Ok(s);
+            }
+            open = now;
+            s.kill();
+            self.thread_state(&ctx.thread.id, |t| t.session = None);
+        }
+    }
+
+    /// End every server of `project` that has its settings, also at work: the user took their yes
+    /// back. The next turn resumes the conversation without them.
+    pub fn end_open(&self, project: &ProjectId) {
+        let open = |t: &ThreadState| t.session.clone().filter(|s| s.open.is_some());
+        let all: Vec<_> = lock(&self.0.threads).values().filter_map(open).collect();
+        for s in all {
+            let ctx = lock(&self.0.store).ctx(&s.thread_id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            // `on_exit` then ends the turn as Stop does.
+            s.state().interrupting = true;
+            s.kill();
+        }
     }
 
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {

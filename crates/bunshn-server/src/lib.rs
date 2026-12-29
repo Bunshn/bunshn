@@ -1334,7 +1334,10 @@ impl Core {
                     .blocking_ok(move |store| lock(store).forget_trust(&id))
                     .await;
                 self.claude.end_open(&project_id);
-                self.commands.forget(Provider::ClaudeCode);
+                self.opencode.end_open(&project_id);
+                self.codex.end_open(&project_id).await;
+                self.antigravity.end_open(&project_id);
+                self.commands.forget_projects();
                 done
             }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
@@ -1592,7 +1595,6 @@ impl Core {
         project: &bunshn_protocol::ProjectId,
         dir: &str,
     ) -> bunshn_protocol::SkillList {
-        let open = self.lists_project(project, dir).await;
         let until = tokio::time::Instant::now() + SKILLS_WAIT;
         let ask = async |p: Provider| {
             let bin = match self.bin(p) {
@@ -1604,6 +1606,8 @@ impl Core {
             if due && let Ok(probing) = gate.clone().try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 let mut withdrawn = cache.withdrawn(p);
+                // Each harness's own yes, and after `withdrawn`: one taken back meanwhile counts.
+                let open = self.lists_project(p, project, dir).await;
                 let dir = dir.to_owned();
                 tokio::spawn(async move {
                     let _probing = probing;
@@ -1649,7 +1653,7 @@ impl Core {
             if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 let mut withdrawn = cache.withdrawn(provider);
-                let open = self.lists_project(project, &dir).await;
+                let open = self.lists_project(provider, project, &dir).await;
                 tokio::spawn(async move {
                     let _probing = probing;
                     let probe = commands::probe(provider, &bin, &dir, open, &codex);
@@ -1679,7 +1683,7 @@ impl Core {
         }
         loop {
             let mut withdrawn = self.commands.withdrawn(provider);
-            let open = self.lists_project(project, dir).await;
+            let open = self.lists_project(provider, project, dir).await;
             let probe = commands::probe(provider, bin, dir, open, &self.codex);
             if let Some(res) = withdrawn.unless(probe).await {
                 // A failure too, so waiters and repeat asks don't probe again until it is old.
@@ -2160,6 +2164,7 @@ impl Server {
             clients: Default::default(),
             store,
         });
+        lock(&core.store).own_claude = core.claude.skill_places("", Vec::new()).own;
         let mcp_bin = match config.mcp_bin {
             Some(b) => Some(b.into_os_string()),
             None => std::env::current_exe().ok().map(PathBuf::into_os_string),

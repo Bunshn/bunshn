@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04]
+        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2204]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -71,9 +71,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, part: unit, args: --lib --bins --examples }
-          - { os: windows-latest, part: integration, args: --test "*" }
-          - { os: ubuntu-22.04, part: all }
+          - { os: blacksmith-4vcpu-windows-2025, part: unit, args: --lib --bins --examples }
+          - { os: blacksmith-4vcpu-windows-2025, part: integration, args: --test "*" }
+          - { os: blacksmith-4vcpu-ubuntu-2204, part: all }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -105,13 +105,13 @@ jobs:
 
   # Licences and sources (deny.toml), of both workspaces. The git hook checks them too, but not on a Dependabot PR.
   deps:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 10
     env:
       VERSION: 0.22.3
       SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           persist-credentials: false
       - name: Install cargo-deny
@@ -127,7 +127,7 @@ jobs:
   check:
     if: always()
     needs: [changes, lint, test, install, deps, mobile]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     steps:
       # "Re-run failed jobs" makes a run green that was red: say so, as a test may be flaky.

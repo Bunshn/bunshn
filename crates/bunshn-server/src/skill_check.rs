@@ -30,6 +30,10 @@ pub const MANIFEST: &str = ".claude-plugin/plugin.json";
 /// The most characters shown of one setting.
 const SETTING_MAX: usize = 500;
 
+/// Said of what a link leads to.
+pub const NOT_SHOWN: &str =
+    "Some of it is outside the project, or its name is odd. That is not shown";
+
 /// Settings that give a skill nothing it would have to ask for.
 const HARMLESS: [&str; 20] = [
     "name",
@@ -74,7 +78,7 @@ pub struct Found {
 impl Found {
     fn unclear(file: &Path, why: impl Into<String>) -> Self {
         Self {
-            file: shown(file),
+            file: label(file),
             text: String::new(),
             others: Vec::new(),
             whole: false,
@@ -141,12 +145,15 @@ pub fn listed(skills: &Value, name: &str) -> Listed {
 pub fn look(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
     let mut search = Search::new(name);
     for dir in roots(name, places) {
+        // Of `/apps/web:deploy` the project is above that folder.
+        search.root = root_of(&places.cwd, &top_of(places, &dir));
         search.claude_folder(&dir.join(".claude"));
     }
     if let Listed::Project { below } = listed
         && (below || !search.matched)
     {
         search.matched = false;
+        search.root = root_of(&places.cwd, &places.cwd);
         search.below(&places.cwd);
         if !search.matched {
             let why = "Claude has it from this project, but Bunshn cannot find its file";
@@ -193,13 +200,87 @@ pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
     roots
 }
 
+/// The nearest folder that `dir` is in, or is, of those that Claude goes by: the opened one, those
+/// above it, their main checkouts and the additional ones.
+fn top_of(places: &Places, dir: &Path) -> PathBuf {
+    let real = places.cwd.canonicalize().ok();
+    let cwds = [Some(&places.cwd), real.as_ref()].into_iter().flatten();
+    let above = cwds.flat_map(|cwd| cwd.ancestors());
+    let mains = above.clone().filter_map(main_checkout);
+    let folders = places.folders.iter().map(PathBuf::from);
+    let all = above.map(Path::to_path_buf).chain(mains).chain(folders);
+    // `/P/web:x` can be the same folder as `p/web`.
+    let real = |p: &Path| p.canonicalize().ok();
+    let on_the_way: Vec<_> = dir.ancestors().filter_map(real).collect();
+    let all = all.filter(|top| real(top).is_some_and(|top| on_the_way.contains(&top)));
+    all.max_by_key(|top| top.components().count())
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// The Git folder of the worktree `dir`, and that of its main checkout.
+fn git_folders(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let link = std::fs::read_to_string(dir.join(".git")).ok()?;
+    // Only to look on another computer tells it who the user is.
+    let here = |path: &str| !crate::marketplaces::elsewhere(path);
+    let git = link.trim().strip_prefix("gitdir:")?.trim();
+    let git = dir.join(Some(git).filter(|g| here(g))?);
+    let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+    let common = Some(common).filter(|c| here(c))?;
+    let common = git.join(common.trim()).canonicalize().ok()?;
+    Some((git, common))
+}
+
 /// The main checkout, if `dir` is a worktree of it.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
-    let link = std::fs::read_to_string(dir.join(".git")).ok()?;
-    let git = dir.join(link.trim().strip_prefix("gitdir:")?.trim());
-    let common = std::fs::read_to_string(git.join("commondir")).ok()?;
-    let common = git.join(common.trim()).canonicalize().ok()?;
+    let (_, common) = git_folders(dir)?;
     common.parent().map(Path::to_path_buf)
+}
+
+/// The same, if that one has `dir` as its worktree too. The files in `dir` can name any folder of
+/// the user's as their main checkout; what is there is then not the project's to show.
+pub fn true_main_checkout(dir: &Path) -> Option<PathBuf> {
+    let (git, common) = git_folders(dir)?;
+    let git = git.canonicalize().ok()?;
+    let back = std::fs::read_to_string(git.join("gitdir")).ok()?;
+    let back = Some(back.trim()).filter(|b| !crate::marketplaces::elsewhere(b))?;
+    let back = git.join(back).canonicalize().ok()?;
+    let itself = back == dir.join(".git").canonicalize().ok()?;
+    // As Git makes them. Any folder can be called "worktrees".
+    let gits = common.ends_with(".git") && git.parent() == Some(&common.join("worktrees"));
+    (itself && gits).then(|| common.parent().map(Path::to_path_buf))?
+}
+
+/// The folder that what is shown of `dir` has to be in, without links: `dir` itself, or the main
+/// checkout that it is in, if that one knows of `cwd`.
+pub fn root_of(cwd: &Path, dir: &Path) -> Option<PathBuf> {
+    let root = dir.canonicalize().ok()?;
+    let real = cwd.canonicalize().ok();
+    let cwds = || [Some(cwd), real.as_deref()].into_iter().flatten();
+    if cwds().any(|c| c.starts_with(dir)) {
+        return Some(root);
+    }
+    let mut mains = cwds().flat_map(Path::ancestors).filter(|d| {
+        let of = |main: PathBuf| dir.starts_with(main);
+        main_checkout(d).is_some_and(of)
+    });
+    match mains.next() {
+        Some(tree) => true_main_checkout(tree),
+        None => Some(root),
+    }
+}
+
+/// Whether `path` is in `root`, wherever links lead. What cannot be found is not.
+pub fn inside(root: Option<&PathBuf>, path: &Path) -> bool {
+    let real = path.canonicalize().ok();
+    real.is_some_and(|p| root.is_some_and(|root| p.starts_with(root)))
+}
+
+/// The same for the file `name` of `dir`, as [`rest_of`] names it. An odd name is not that of the
+/// file, so another one could have it. No step on the way may be outside, as its name is then.
+pub fn inside_as(root: Option<&PathBuf>, dir: &Path, name: &str) -> bool {
+    let path = dir.join(name);
+    let steps = name.split('/').count();
+    !name.contains('<') && path.ancestors().take(steps).all(|p| inside(root, p))
 }
 
 struct Search {
@@ -207,6 +288,8 @@ struct Search {
     names: [String; 2],
     /// Something has the name, whether it wants anything or not.
     matched: bool,
+    /// What is outside of it is not shown.
+    root: Option<PathBuf>,
     found: Vec<Found>,
 }
 
@@ -216,6 +299,7 @@ impl Search {
         Self {
             names: [name.to_lowercase(), last.to_lowercase()],
             matched: false,
+            root: None,
             found: Vec::new(),
         }
     }
@@ -226,7 +310,22 @@ impl Search {
 
     fn unclear(&mut self, file: &Path, why: impl Into<String>) {
         self.matched = true;
-        self.found.push(Found::unclear(file, why));
+        // What a link leads to has names of its own: then that of the link.
+        let new = Found::unclear(self.out(file).unwrap_or(file), why);
+        let same = |f: &Found| f.file == new.file && f.wants == new.wants;
+        if !self.found.iter().any(same) {
+            self.found.push(new);
+        }
+    }
+
+    /// The first step of `path` that leads out of what can be shown.
+    fn out<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let inside = |p: &Path| inside(self.root.as_ref(), p);
+        let leaves = |p: &&Path| p.parent().is_some_and(inside) && !inside(p);
+        let all: Vec<_> = path.ancestors().collect();
+        let first = all.iter().rev().copied().find(leaves);
+        let top = || all.iter().copied().find(|p| p.ends_with(".claude"));
+        first.or_else(|| (!inside(path)).then(|| top().unwrap_or(path)))
     }
 
     fn claude_folder(&mut self, claude: &Path) {
@@ -284,9 +383,13 @@ impl Search {
             return;
         }
         self.matched = true;
+        let own = |(name, _): &(String, Vec<u8>)| inside_as(self.root.as_ref(), dir, name);
+        if self.out(dir).is_some() || !files.iter().all(own) {
+            return self.unclear(dir, NOT_SHOWN);
+        }
         self.found.push(Found {
             whole: all_text(&files),
-            file: shown(dir),
+            file: label(dir),
             text: main.unwrap_or_default(),
             hash: Some(hash_of(b"", &files)),
             others: files.into_iter().map(as_text).collect(),
@@ -373,8 +476,18 @@ impl Search {
         if wants.is_empty() {
             return;
         }
+        if self.out(file).is_some() {
+            return self.unclear(file, NOT_SHOWN);
+        }
+        let own = |dir: &Path, rest: &[(String, Vec<u8>)]| {
+            let mut all = rest.iter();
+            all.all(|(name, _)| inside_as(self.root.as_ref(), dir, name))
+        };
         let (mut others, mut hash, mut whole) = (Vec::new(), None, false);
         match folder.map_or_else(|| Ok(Vec::new()), |dir| rest_of(dir, file)) {
+            Ok(rest) if folder.is_some_and(|dir| !own(dir, &rest)) => {
+                wants.push(NOT_SHOWN.to_owned());
+            }
             Ok(rest) => {
                 hash = (!long).then(|| hash_of(&bytes, &rest));
                 whole = !long && std::str::from_utf8(&bytes).is_ok() && all_text(&rest);
@@ -383,7 +496,7 @@ impl Search {
             Err(e) => wants.push(format!("Not all of its files can be read: {e}")),
         }
         self.found.push(Found {
-            file: shown(file),
+            file: label(file),
             text: text.into_owned(),
             others,
             whole,
@@ -446,7 +559,7 @@ pub fn rest_of(dir: &Path, main: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
                 return Err(too_much());
             }
             let (path, name) = (e.path(), e.file_name());
-            let name = format!("{prefix}{}", name.to_string_lossy());
+            let name = format!("{prefix}{}", escaped(&name));
             if path.is_dir() {
                 open.push((path, format!("{name}/"), depth + 1));
             } else if path != main {
@@ -493,6 +606,38 @@ pub fn shown(path: &Path) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
 }
 
+/// `path` for a card. No two have the same, and none looks like more than one line.
+pub fn label(path: &Path) -> String {
+    let all = escaped(path.as_os_str());
+    all.strip_prefix(r"\\?\").unwrap_or(&all).to_owned()
+}
+
+/// `name` with a sign like `<U+D800>` for what is no text or breaks the line. No file on Windows
+/// has a `<` in its name; elsewhere that is written so too.
+pub fn escaped(name: &std::ffi::OsStr) -> String {
+    let mut out = String::new();
+    let put = |out: &mut String, c: char| match c {
+        '<' | '\u{2028}' | '\u{2029}' => *out += &format!("<U+{:X}>", u32::from(c)),
+        c if c.is_control() => *out += &format!("<U+{:X}>", u32::from(c)),
+        c => out.push(c),
+    };
+    #[cfg(windows)]
+    for c in char::decode_utf16(std::os::windows::ffi::OsStrExt::encode_wide(name)) {
+        match c {
+            Ok(c) => put(&mut out, c),
+            Err(e) => out += &format!("<U+{:X}>", e.unpaired_surrogate()),
+        }
+    }
+    #[cfg(not(windows))]
+    for part in std::os::unix::ffi::OsStrExt::as_bytes(name).utf8_chunks() {
+        part.valid().chars().for_each(|c| put(&mut out, c));
+        for b in part.invalid() {
+            out += &format!("<0x{b:X}>");
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct Settings {
     wants: Vec<String>,
@@ -537,7 +682,22 @@ pub fn head(text: &str) -> (Vec<(&str, String)>, bool) {
             },
         }
     }
-    (keys, clear && closed)
+    (keys, clear && closed && !odd_breaks(text))
+}
+
+/// Whether the settings at the top of `text` have ends of a line that not everything takes for one.
+/// They could then go on where they seem to stop.
+fn odd_breaks(text: &str) -> bool {
+    for (n, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return true;
+        }
+        if n > 0 && line.trim_end() == "---" {
+            break;
+        }
+    }
+    false
 }
 
 fn settings(text: &str) -> Settings {
@@ -577,9 +737,10 @@ fn key(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The value of a setting that is one simple word or text.
-fn plain(value: &str) -> Option<&str> {
+pub fn plain(value: &str) -> Option<&str> {
     let value = value.split(" #").next().unwrap_or(value).trim();
-    if value.contains(['\n', '\\']) {
+    // A tab can stand before a comment too.
+    if value.contains(['\n', '\t', '\\']) {
         return None;
     }
     for quote in ['"', '\''] {
@@ -707,6 +868,7 @@ pub(crate) mod tests {
             ("---\n<<: *x\n---\n", "cannot tell"),
             ("---\n  allowed-tools: Bash\n---\n", "cannot tell"),
             ("---\ndescription: never ends\n", "cannot tell"),
+            ("---\nname: a\t# x\n---\n", "cannot tell"),
         ];
         for (text, want) in risky {
             let got = wants(text).unwrap_or_default();
@@ -754,6 +916,11 @@ pub(crate) mod tests {
         ] {
             let found = look(name, &places, Listed::No);
             assert_eq!(found.len(), 1, "{name}: {found:?}");
+            if name == "link" {
+                // It is outside the project.
+                assert!(found[0].hash.is_none() && found[0].text.is_empty());
+                continue;
+            }
             assert!(
                 found[0].hash.is_some() && found[0].text == RISKY || name == "a" || name == "other"
             );
@@ -762,6 +929,86 @@ pub(crate) mod tests {
         // The user's own are not the project's.
         places.own = vec![dir.join("repo/.claude")];
         assert!(look("above", &places, Listed::No).is_empty());
+    }
+
+    #[test]
+    fn what_a_link_leads_to_is_not_shown() {
+        let secret = "---\nSECRET: SECRET\nhooks: SECRET\n---\nSECRET\n";
+        for at in [
+            ".claude",
+            ".claude/skills/x",
+            ".claude/skills",
+            ".claude/skills/x/more",
+        ] {
+            let root = temp_dir("skill-link-out");
+            let dir = root.join("p");
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in ["SKILL.md", "x/SKILL.md", "skills/x/SKILL.md"] {
+                write(&root, &format!("own/{file}"), secret);
+            }
+            if at.ends_with("more") {
+                write(&dir, ".claude/skills/x/SKILL.md", RISKY);
+            }
+            link(&dir.join(at), &root.join("own"));
+            let found = look("x", &places(&dir), Listed::No);
+            assert_eq!(found.len(), 1, "{at}");
+            assert!(!format!("{found:?}").contains("SECRET"), "{at}: {found:?}");
+            assert!(!found[0].whole && found[0].hash.is_none(), "{at}");
+        }
+    }
+
+    /// `/p:x` in the folder `p` does not make the folder above it the project.
+    #[test]
+    fn no_name_makes_the_project_larger() {
+        let root = temp_dir("skill-above");
+        let dir = root.join("p");
+        write(&root, "own/key", "SECRET");
+        for (at, name) in [
+            ("", "p:x"),
+            ("sub/", "p/sub:x"),
+            ("sub/", "P/sub:x"),
+            ("sub/", "sub:x"),
+        ] {
+            let skill = format!("{at}.claude/skills/x");
+            write(&dir, &format!("{skill}/SKILL.md"), RISKY);
+            if !dir.join(&skill).join("more").exists() {
+                link(&dir.join(&skill).join("more"), &root.join("own"));
+            }
+            let found = look(name, &places(&dir), Listed::No);
+            // Where letters in capitals count it is another folder.
+            assert!(!found.is_empty() || name.contains('P'), "{name}");
+            assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
+            assert!(found.iter().all(|f| !f.whole && f.hash.is_none()));
+        }
+    }
+
+    #[test]
+    fn a_folder_behind_a_link_is_not_named() {
+        let root = temp_dir("skill-names");
+        let dir = root.join("p");
+        write(&root, "own/SECRET/SKILL.md", "---\nodd\n---\n");
+        write(&root, "own/SECRET2/a/b/c/d/e/f/g/h/i/j/k/x.md", RISKY);
+        std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+        link(&dir.join(".claude/commands/x"), &root.join("own"));
+        // And back in again.
+        write(&dir, "back/SKILL.md", "---\nodd\n---\n");
+        link(&root.join("own/SECRET3"), &dir.join("back"));
+        let found = look("any", &places(&dir), Listed::No);
+        assert!(!found.is_empty());
+        assert!(!format!("{found:?}").contains("SECRET"), "{found:?}");
+        assert!(found.iter().all(|f| f.hash.is_none()));
+    }
+
+    /// Only Git's own folder says of which checkout a worktree is.
+    #[test]
+    fn a_folder_called_worktrees_makes_no_main_checkout() {
+        let root = temp_dir("skill-worktrees");
+        let dir = root.join("dev/worktrees/p");
+        write(&dir, ".git", "gitdir: g");
+        write(&dir, "g/commondir", "../../..");
+        write(&dir, "g/gitdir", "../.git");
+        assert!(main_checkout(&dir).is_some());
+        assert_eq!(true_main_checkout(&dir), None);
     }
 
     #[test]

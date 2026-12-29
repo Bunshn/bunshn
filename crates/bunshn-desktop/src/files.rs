@@ -166,6 +166,8 @@ pub(crate) fn page_extensions(
     MarkdownExtensions::default()
         .frontmatter()
         .plugin(FrontmatterPlugin::new())
+        .plugin(crate::math::Math::inline())
+        .plugin(crate::math::Math::block())
         .block_parser(|node, cx| {
             let markdown_ast::Node::Code(code) = node else {
                 return None;

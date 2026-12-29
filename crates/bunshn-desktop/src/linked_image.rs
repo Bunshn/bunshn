@@ -852,6 +852,8 @@ impl BunshnApp {
         };
         self.linked(TextView::new(&state), None, pal, cx)
             .font_family(SharedString::from(font.to_owned()))
+            .plugin(crate::math::Math::inline())
+            .plugin(crate::math::Math::block())
     }
 
     /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `page` is the tool
