@@ -85,6 +85,7 @@ mod settings_window;
 mod setup;
 mod shell;
 mod sidebar;
+mod skills;
 mod subthread;
 mod suggest;
 mod takeover;
@@ -407,6 +408,8 @@ struct BunshnApp {
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
     /// The agent limits of each connected computer whose server has them.
     agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
+    /// Computers whose server answers `ListSkills`.
+    pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
 
 fn choice(
@@ -713,6 +716,7 @@ impl BunshnApp {
             quit_asked: Default::default(),
             server_updates: Default::default(),
             agent_limits: Default::default(),
+            skill_servers: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -1567,6 +1571,7 @@ impl BunshnApp {
             NetEvent::Version(v) => {
                 // A server that has them says so again.
                 self.agent_limits.remove(&env_id);
+                self.skill_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                 }
@@ -1670,6 +1675,10 @@ impl BunshnApp {
             // A remote ask: only the app that started the server that says so restarts.
             NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
                 self.agent_limits.insert(env_id, limits);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ListsSkills) => {
+                self.skill_servers.insert(env_id);
                 cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {

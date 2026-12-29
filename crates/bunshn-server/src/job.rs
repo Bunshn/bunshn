@@ -59,6 +59,16 @@ pub fn prepare(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
 }
 
+/// For a harness or its helper that starts in a project's folder: Windows' `cmd`, which runs the
+/// `.cmd` launchers, then looks for a program by its bare name on `PATH` only, not there first.
+/// What `cmd` starts inherits this, so an agent types `.\tool`.
+pub fn skip_current_dir(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// [`prepare`] for an agent, ready for [`contain_agent`].
 pub fn prepare_agent(cmd: &mut tokio::process::Command) {
     prepare(cmd);
@@ -200,7 +210,73 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
     }
 }
 
+/// How long [`Ending::gone`] waits.
+#[cfg(windows)]
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The processes of a tree, to wait for once it has been ended. Windows only: elsewhere an open
+/// folder does not keep anyone from deleting it.
+pub struct Ending {
+    #[cfg(windows)]
+    processes: Vec<std::os::windows::io::OwnedHandle>,
+}
+
+impl Ending {
+    /// Wait until the processes of all of `endings` have exited, and so let go of their files and
+    /// folders. One [`EXIT_WAIT`] for all together.
+    pub async fn gone(endings: Vec<Ending>) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let wait = move || {
+                let until = std::time::Instant::now() + EXIT_WAIT;
+                for p in endings.into_iter().flat_map(|e| e.processes) {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    // SAFETY: a process handle we own.
+                    unsafe { WaitForSingleObject(p.as_raw_handle(), left.as_millis() as u32) };
+                }
+            };
+            let _ = tokio::task::spawn_blocking(wait).await;
+        }
+        #[cfg(not(windows))]
+        drop(endings);
+    }
+}
+
 impl Tree {
+    /// Take hold of the processes of the tree, before it is ended.
+    pub fn ending(&self) -> Ending {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            // Without a job, `pids` would list the server's own.
+            let ids = match self.job.is_null() {
+                true => Vec::new(),
+                // The child's id may be another process's by now: one that started later.
+                false => {
+                    let root = started(self.root).filter(|at| *at <= self.since);
+                    let root = root.map(|_| self.root);
+                    self.pids().into_iter().chain(root).collect()
+                }
+            };
+            let ids = ids.into_iter();
+            let processes = ids.filter_map(|id| {
+                // SAFETY: a plain Win32 call; the handle is owned from here on.
+                unsafe {
+                    let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+                    (!p.is_null()).then(|| OwnedHandle::from_raw_handle(p))
+                }
+            });
+            Ending {
+                processes: processes.collect(),
+            }
+        }
+        #[cfg(not(windows))]
+        Ending {}
+    }
+
     /// End every process in the tree now.
     pub fn kill(&self) {
         #[cfg(windows)]

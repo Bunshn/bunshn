@@ -48,6 +48,7 @@ private fun stepIcon(name: String) = when (name) {
     "globe" -> R.drawable.globe
     "hourglass" -> R.drawable.hourglass
     "list-checks" -> R.drawable.list_checks
+    "sparkles" -> R.drawable.sparkles
     "list-tree" -> R.drawable.list_tree
     "message-circle-question-mark" -> R.drawable.message_circle_question_mark
     "notebook-pen" -> R.drawable.notebook_pen

@@ -179,6 +179,14 @@ fn search(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
     search.found
 }
 
+/// Whether the project has a skill in a folder of this name: also one that was made since Claude
+/// last listed them.
+pub fn in_project(name: &str, places: &Places) -> bool {
+    // A colon would be a drive on Windows.
+    let file = |root: PathBuf| root.join(".claude/skills").join(name).join("SKILL.md");
+    !name.contains(':') && roots(name, places).into_iter().any(|r| file(r).is_file())
+}
+
 /// The folders whose `.claude` Claude reads, and some more.
 pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();

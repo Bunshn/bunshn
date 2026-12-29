@@ -30,6 +30,7 @@ mod runs;
 mod scan;
 mod search;
 mod setup;
+mod skills;
 mod strip;
 mod today;
 mod turns;
@@ -402,6 +403,8 @@ struct Inner {
     computer: String,
     /// Which connection `net` is; what an earlier one still says is not for the screen.
     conn: u64,
+    /// The connection whose server announced that it answers `Request::ListSkills`.
+    lists_skills: Option<u64>,
     /// A pairing code is not swapped for a token yet.
     trying: bool,
     /// This connection has had a new token.
@@ -1275,6 +1278,7 @@ fn on_net(
                 me.commands_back();
             }
             NetMsg::Offline(link) => {
+                me.lists_skills = None;
                 me.state.commands.pause();
                 me.pads_away();
                 me.kept_offline(&link);
@@ -1354,6 +1358,7 @@ fn on_net(
                 me.state.unsent_changed(u, false);
                 me.keep_here();
             }
+            NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
             NetMsg::Ephemeral(e) => {
                 let news = me.command_event(&e).or_else(|| me.pad_event(&e));
                 let news = news.or_else(|| me.place_shown(&e));
@@ -5340,6 +5345,50 @@ mod tests {
         assert_eq!(asked, [with_key]);
         assert!(!format!("{asked:?}").contains("s3cret"));
         assert_eq!(phone.card().ask, None);
+    }
+
+    #[test]
+    fn skills_are_asked_for_and_kept_for_their_project() {
+        let phone = Phone::new(vec![]);
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::ListsSkills));
+        phone.asked();
+        assert_eq!(phone.core.skills_page("p".into(), "".into()), None);
+        let answered = smol::block_on(smol::future::zip(
+            phone.core.ask_skills("p".into()),
+            async {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                let list = Response::Skills(crate::skills::tests::list(true));
+                phone.hear(NetMsg::Response(id, Ok(list)));
+                req
+            },
+        ));
+        let wanted = Request::ListSkills {
+            project_id: ProjectId("p".into()),
+            again: false,
+        };
+        assert_eq!(answered.1, wanted);
+        assert!(answered.0.unwrap(), "Grok has yet to answer");
+        let page = phone.core.skills_page("p".into(), "".into()).unwrap();
+        assert_eq!(page.groups[0].title, "In Shop");
+        assert_eq!(phone.core.skills_page("q".into(), "".into()), None);
+    }
+
+    /// An older server ends the connection on a request it does not know.
+    #[test]
+    fn skills_are_not_asked_of_a_server_that_did_not_announce_them() {
+        let phone = Phone::new(vec![]);
+        phone.asked();
+        let refused = || smol::block_on(phone.core.ask_skills("p".into())).is_err();
+        assert!(refused());
+        assert!(phone.asked().0.is_empty());
+        // What one connection announced says nothing of the next.
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::ListsSkills));
+        let why = "gone".into();
+        phone.hear(NetMsg::Offline(Link::Offline { why }));
+        phone.hear(NetMsg::Online(None, vec![]));
+        phone.asked();
+        assert!(refused());
+        assert!(phone.asked().0.is_empty());
     }
 
     #[test]

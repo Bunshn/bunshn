@@ -91,6 +91,11 @@ pub enum OpenCode {
 }
 
 impl OpenCode {
+    /// Whether it takes `$name` along with a prompt as a skill.
+    pub fn takes_skills(&self) -> bool {
+        matches!(self, Self::Http(_))
+    }
+
     /// The server of some thread, if one runs.
     pub fn running(&self) -> Option<crate::http::Endpoint> {
         match self {
@@ -188,7 +193,7 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         match self {
             Self::Http(a) => a.end_session(thread_id).await,
             Self::Acp(a) => a.end_session(thread_id).await,

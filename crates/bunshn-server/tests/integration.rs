@@ -2213,7 +2213,8 @@ async fn automations_on_children_leave_side_chats_out() {
     let Response::Thread(child) = rig
         .call(Request::SpawnThread {
             parent_id: source,
-            title: "Worker".into(),
+            // Another thread's words name no skill.
+            title: "$Worker".into(),
             worktree: false,
             base: None,
         })
@@ -2238,8 +2239,8 @@ async fn automations_on_children_leave_side_chats_out() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[0].starts_with("asks Worker"), "{told:?}");
-    assert!(told[1].starts_with("ended Worker"), "{told:?}");
+    assert!(told[0].starts_with("asks \\$Worker"), "{told:?}");
+    assert!(told[1].starts_with("ended \\$Worker"), "{told:?}");
     server.shutdown().await;
 }
 
@@ -7389,6 +7390,290 @@ async fn an_agent_finds_the_skills_of_its_own_folder() {
     server.shutdown().await;
 }
 
+/// Settings > Skills: the same skills as `find_skill`, for the project's folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_lists_the_skills_of_a_project() {
+    use bunshn_protocol::{SkillFrom, SkillState, SkillUse};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = Server::start(Config {
+        opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
+        antigravity_bin: Some(dir.join("no-such-agy")),
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let own = dir.join(".claude/skills/deploy");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("SKILL.md"), "x").unwrap();
+    let project_id = rig.project.id.clone();
+    // A client asks only a server that says it can answer.
+    let (_tx, mut rx, _) = bunshn_client::connect(server.pairing(), None)
+        .await
+        .unwrap();
+    let announced = async {
+        loop {
+            let msg = rx.recv().await.unwrap();
+            if let ServerMsg::Ephemeral(EphemeralEvent::ListsSkills) = msg {
+                break;
+            }
+        }
+    };
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, announced)
+        .await
+        .expect("announced");
+    let ask = async |rig: &mut Rig, mut again: bool| {
+        loop {
+            let project_id = project_id.clone();
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                return list;
+            }
+            again = false;
+        }
+    };
+    let claude = |l: &bunshn_protocol::SkillList| {
+        let its = l.asked.iter().find(|a| a.provider == Provider::ClaudeCode);
+        its.unwrap().closed
+    };
+    // Before the user's yes the page must not pass for a "no".
+    assert!(claude(&ask(&mut rig, false).await));
+    trust_settings(&mut rig).await;
+    let list = ask(&mut rig, false).await;
+    assert!(!claude(&list));
+    let deploy = list.skills.iter().find(|s| s.name == "deploy").unwrap();
+    assert_eq!(deploy.from, SkillFrom::Project);
+    let on = SkillUse {
+        provider: Provider::ClaudeCode,
+        state: SkillState::On,
+    };
+    assert_eq!(deploy.uses, [on]);
+    assert!(deploy.path.as_deref().unwrap().ends_with("SKILL.md"));
+    assert_eq!(list.asked.len(), 5);
+    let gone = list.asked.iter().filter(|a| a.failed.is_some());
+    assert_eq!(gone.count(), 4);
+    // A kept list serves until one asks for a new one.
+    std::fs::remove_file(own.join("SKILL.md")).unwrap();
+    let path = |l: &bunshn_protocol::SkillList| {
+        let deploy = l.skills.iter().find(|s| s.name == "deploy");
+        deploy.and_then(|s| s.path.clone())
+    };
+    assert!(path(&ask(&mut rig, false).await).is_some());
+    let before = opened(&dir).len();
+    assert_eq!(path(&ask(&mut rig, true).await), None);
+    assert_eq!(opened(&dir).len(), before + 1);
+    server.shutdown().await;
+}
+
+/// Settings > Skills starts every harness, so none may get the project's settings before the yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_skills_loads_no_projects_settings_unasked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".opencode/plugins/a.js", "// 1");
+    put(&dir, ".opencode/skills/own/SKILL.md", "x");
+    put(&dir, ".claude/skills/hello/SKILL.md", "Say hello.\n");
+    put(&dir, ".codex/config.toml", "# 1");
+    put(&dir, ".agents/hooks.json", "{}");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.opencode_acp = false;
+    config.grok_bin = Some(dir.join("no-such-grok"));
+    // Not started without the yes, so a missing one does not show before it.
+    config.antigravity_bin = Some(dir.join("no-such-agy"));
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let project_id = rig.project.id.clone();
+    let ask = async |rig: &mut Rig| {
+        loop {
+            let project_id = project_id.clone();
+            let again = false;
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                return list;
+            }
+        }
+    };
+    let held = |l: &bunshn_protocol::SkillList| {
+        let its = l.asked.iter().filter(|a| a.closed);
+        its.map(|a| a.provider).collect::<Vec<_>>()
+    };
+    let list = ask(&mut rig).await;
+    assert!(!opened(&dir).contains(&true));
+    assert!(!others_opened(&dir).is_empty(), "OpenCode was asked");
+    assert!(!others_opened(&dir).contains(&true));
+    // And the page does not pass that for a "no".
+    let want = [
+        Provider::ClaudeCode,
+        Provider::OpenCode,
+        Provider::Antigravity,
+    ];
+    assert_eq!(held(&list), want);
+    let anti = list
+        .asked
+        .iter()
+        .find(|a| a.provider == Provider::Antigravity);
+    let why = anti.unwrap().failed.as_deref().unwrap_or_default();
+    assert!(why.contains("trust"), "it was not started: {why}");
+    // With the yes they are asked again, with all of it.
+    trust_settings(&mut rig).await;
+    let list = ask(&mut rig).await;
+    assert!(others_opened(&dir).contains(&true));
+    assert_eq!(held(&list), []);
+    server.shutdown().await;
+}
+
+/// Windows' `cmd` looks in the current folder before `PATH`, and npm's and most other launchers
+/// are `.cmd` files that call a program by its bare name. None may get the project's.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_lying_in_the_project_does_not_run_instead_of_the_one_on_path() {
+    // A shell that sets this itself (some agents' do) would let the test pass without the fix.
+    const SET: &str = "NoDefaultCurrentDirectoryInExePath";
+    if std::env::var_os(SET).is_some() {
+        let name = "a_program_lying_in_the_project_does_not_run_instead_of_the_one_on_path";
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env_remove(SET)
+            .status()
+            .unwrap();
+        assert!(again.success(), "failed without {SET}, see above");
+        return;
+    }
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let tools = temp_dir("tools");
+    // A file for each, as `cmd` cannot append to one that another has open.
+    let ran = tools.join("ran");
+    std::fs::create_dir(&ran).unwrap();
+    let says = |who: &str| format!("@echo x>\"{}\\{who}-%~1\"\r\n", ran.display());
+    put(&tools, "bunshn-helper.cmd", &says("path"));
+    put(&dir, "bunshn-helper.cmd", &says("project"));
+    let launcher = |name: &str| {
+        let text = format!(
+            "@set \"PATH={};%PATH%\"\r\n@call bunshn-helper {name}\r\n",
+            tools.display()
+        );
+        put(&tools, &format!("{name}.cmd"), &text);
+        Some(tools.join(format!("{name}.cmd")))
+    };
+    let server = Server::start(Config {
+        claude_bin: launcher("claude"),
+        opencode_bin: launcher("opencode"),
+        opencode_acp: false,
+        codex_bin: launcher("codex"),
+        grok_bin: launcher("grok"),
+        antigravity_bin: launcher("agy"),
+        ..config(&data)
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let ran_as = || {
+        let files = std::fs::read_dir(&ran).unwrap();
+        let mut names: Vec<_> = files
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    // The probes.
+    let project_id = rig.project.id.clone();
+    loop {
+        let project_id = project_id.clone();
+        let again = false;
+        let req = Request::ListSkills { project_id, again };
+        let Response::Skills(list) = rig.call(req).await else {
+            panic!("no list of skills")
+        };
+        if list.asked.iter().all(|a| !a.waiting) {
+            break;
+        }
+    }
+    let has = |ran: &[String], who: &str| {
+        assert!(ran.contains(&format!("path-{who}")), "{who}: {ran:?}");
+        assert!(!ran.iter().any(|n| n.starts_with("project-")), "{ran:?}");
+    };
+    let listed = ran_as();
+    for who in ["claude", "opencode", "grok", "agy"] {
+        has(&listed, who);
+    }
+    // The starts for a thread.
+    for (provider, who) in [
+        (Provider::ClaudeCode, "claude"),
+        (Provider::OpenCode, "opencode"),
+        (Provider::Grok, "grok"),
+    ] {
+        std::fs::remove_dir_all(&ran).unwrap();
+        std::fs::create_dir(&ran).unwrap();
+        switch(&mut rig, provider).await;
+        rig.prompt("hi").await;
+        rig.wait_idle_after_turn().await;
+        rig.events.clear();
+        has(&ran_as(), who);
+    }
+    server.shutdown().await;
+}
+
+/// Without a yes a harness leaves out more than the project's own folder: none of that may show as
+/// "does not have it".
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_that_are_held_back_anywhere_are_said_to_be() {
+    let data = temp_dir("data");
+    let mut config = fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    config.opencode_acp = false;
+    config.grok_bin = Some(data.join("no-such-grok"));
+    config.antigravity_bin = Some(data.join("no-such-agy"));
+    let server = Server::start(config).await.unwrap();
+    let (claude, opencode) = (Provider::ClaudeCode, Provider::OpenCode);
+    let paths = r#"{"skills": {"paths": ["mine"]}}"#;
+    // Where the project is below what was put, and who then leaves something out.
+    for (file, text, below, want) in [
+        (".claude/skills/a/SKILL.md", "x", "", vec![claude, opencode]),
+        (".agents/skills/a/SKILL.md", "x", "", vec![opencode]),
+        (
+            ".claude/skills/a/SKILL.md",
+            "x",
+            "sub",
+            vec![claude, opencode],
+        ),
+        (".opencode/skills/a/SKILL.md", "x", "sub", vec![opencode]),
+        ("opencode.json", paths, "", vec![opencode]),
+    ] {
+        let root = temp_dir("project");
+        put(&root, file, text);
+        let dir = root.join(below);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let project_id = rig.project.id.clone();
+        let list = loop {
+            let project_id = project_id.clone();
+            let again = false;
+            let req = Request::ListSkills { project_id, again };
+            let Response::Skills(list) = rig.call(req).await else {
+                panic!("no list of skills")
+            };
+            if list.asked.iter().all(|a| !a.waiting) {
+                break list;
+            }
+        };
+        let held = list.asked.iter().filter(|a| a.closed);
+        let held: Vec<_> = held.map(|a| a.provider).collect();
+        assert_eq!(held, want, "{file} {below}");
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_stay_inside_their_access_scope() {
     let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
@@ -12272,6 +12557,45 @@ async fn threads_share_a_tool() {
             keychain: false
         }
     );
+    server.shutdown().await;
+}
+
+/// A thread's own copy of a server runs in its worktree, and Windows deletes no folder that a
+/// process runs in: it ends before the worktree goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_goes_with_the_tool_server_that_runs_in_it() {
+    use serde_json::{Value, json};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let (wt, _) = rig.worktree(&me, None).await;
+    share(&mut rig, "good", &data.join("fake-mcp.log")).await;
+    rig.call(Request::SetSharedTool {
+        name: "good".into(),
+        on: true,
+        per_thread: true,
+    })
+    .await;
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let said: Value = serde_json::from_str(&mcp.say("good__echo", json!({})).await).unwrap();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    assert_eq!(real(Path::new(said["cwd"].as_str().unwrap())), real(&wt));
+    let remove = Request::RemoveWorktree {
+        thread_id: me,
+        delete_branch: true,
+        force: true,
+    };
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
     server.shutdown().await;
 }
 
@@ -24469,4 +24793,137 @@ async fn real_grok_asks_over_a_restart() {
 #[ignore = "needs a signed-in Antigravity"]
 async fn real_antigravity_asks_over_a_restart() {
     real_agent_asks_over_a_restart(Provider::Antigravity, "gemini-4-hydrogen").await;
+}
+
+/// What the fake Claudes got as prompts, as the lines of their log.
+fn prompts(rig: &Rig, part: &str) -> usize {
+    let log = rig.fake_log();
+    let lines = log.lines().filter(|l| l.contains("\"content\":"));
+    lines.filter(|l| l.contains(part)).count()
+}
+
+/// `$name` anywhere in a prompt is the same as `/name` at its start: Claude is told to use the
+/// skill, and one that allows itself something is asked about first, whoever wrote the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dollar_skill_is_named_and_asked_about() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/skills/hello/SKILL.md", "Say hello.\n");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
+    let me = rig.thread.clone();
+    let told = |name: &str| format!("use the skill \\\"{name}\\\"");
+
+    // The message box has them after `$`.
+    let project_id = rig.project.id.clone();
+    let provider = Provider::ClaudeCode;
+    let req = Request::ListCommands {
+        project_id,
+        provider,
+    };
+    let Response::Commands(list) = rig.call(req).await else {
+        panic!("no commands")
+    };
+    let hello = list.iter().find(|c| c.text == "$hello").expect("listed");
+    assert_eq!(hello.kind, bunshn_protocol::CommandKind::Skill);
+
+    // Made since that list, which is kept: Bunshn finds it all the same.
+    put(&dir, ".claude/skills/deploy/SKILL.md", RISKY_SKILL);
+
+    // What else is no mention: the table in `skills.rs`.
+    rig.prompt("echo $PATH, not `$deploy`").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(prompts(&rig, "use the skill"), 0);
+
+    rig.prompt("Greet them with $hello, please").await;
+    assert_eq!(skill_ask(&mut rig, &me).await, None);
+    rig.wait_idle_after_turn().await;
+    assert_eq!(prompts(&rig, &told("hello")), 1);
+
+    // An agent's, as the task of a new thread: the user is asked, and with a no it is not sent.
+    // The other ways to `run_turn`: `a_skill_that_allows_itself_tools_asks_on_every_way`.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let child = child_of(&mut rig, &me).await;
+    rig.events.clear();
+    let args = serde_json::json!({"title": "New", "prompt": "Ship it with $deploy now"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let Event::ApprovalRequested { thread_id, .. } = rig.wait_event(asks).await else {
+        unreachable!()
+    };
+    let (id, card) = skill_ask(&mut rig, &thread_id).await.expect("asks");
+    assert!(card.contains("touch marker"), "{card}");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_event(
+        |e| matches!(e, Event::ThreadUpdated(t) if t.id == thread_id && t.status == ThreadStatus::Idle),
+    )
+    .await;
+    assert_eq!(prompts(&rig, "Ship it"), 0);
+
+    // Behind a harmless command, which stays first. With a yes it goes out, and says so.
+    rig.events.clear();
+    send(&mut rig, &child, "/hello and $deploy").await;
+    let (id, _) = skill_ask(&mut rig, &child).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == child))
+        .await;
+    assert_eq!(got(&rig, "/hello and $deploy"), 1);
+    assert_eq!(prompts(&rig, &told("deploy")), 1);
+
+    // Into a turn at work: Claude cannot be asked there, so it waits for its own turn.
+    rig.events.clear();
+    send(&mut rig, &child, "[allow]").await;
+    let open = approval_id(&rig.wait_event(asks).await);
+    let thread_id = child.clone();
+    rig.call(Request::SteerPrompt {
+        thread_id,
+        text: "also $deploy".into(),
+        files: Vec::new(),
+    })
+    .await;
+    assert_eq!(prompts(&rig, "also $deploy"), 0);
+    rig.events.clear();
+    rig.answer(&open, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_event(asks).await;
+    // The end of the turn before it is not the answer to this one.
+    rig.events
+        .retain(|(_, e)| !matches!(e, Event::TurnCompleted { .. }));
+    let (id, _) = skill_ask(&mut rig, &child).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_event(
+        |e| matches!(e, Event::ThreadUpdated(t) if t.id == child && t.status == ThreadStatus::Idle),
+    )
+    .await;
+    assert_eq!(prompts(&rig, "also $deploy"), 0);
+    server.shutdown().await;
+}
+
+/// A sub-thread in another harness gets a skill of that harness by `$name` in its task. Codex
+/// takes it as a skill of the turn; a name in code is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_sub_thread_gets_a_dollar_skill() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let skills = serde_json::json!([
+        {"name": "pdf", "path": "/s/pdf/SKILL.md", "enabled": true},
+        {"name": "doc", "path": "/s/doc/SKILL.md", "enabled": true},
+    ]);
+    put(&dir, "fake-codex-skills.json", &skills.to_string());
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // Claude's first turn makes the token of its tools.
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let prompt = "Not `$doc`. Read the file with $pdf.";
+    let args = serde_json::json!({"title": "Read", "prompt": prompt, "harness": "codex"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    codex_logs(&rig, "turn {", 1).await;
+    let log = rig.codex_log();
+    let turn = log.lines().find(|l| l.starts_with("turn {")).unwrap();
+    assert!(turn.contains(r#""name":"pdf""#), "{turn}");
+    assert!(turn.contains(r#""type":"skill""#), "{turn}");
+    assert!(!turn.contains(r#""name":"doc""#), "{turn}");
+    server.shutdown().await;
 }

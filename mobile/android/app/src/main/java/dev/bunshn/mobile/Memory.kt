@@ -68,7 +68,7 @@ import uniffi.bunshn_mobile_core.NoteList
 private val ROW = 14.dp
 
 /** What was asked of the computer, and why it did not do it. */
-private suspend fun tried(ask: suspend () -> Unit): String = try {
+internal suspend fun tried(ask: suspend () -> Unit): String = try {
     ask()
     ""
 } catch (e: CancellationException) {

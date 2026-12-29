@@ -18,6 +18,7 @@ pub mod reports;
 pub mod review;
 pub mod scratch;
 pub mod server_update;
+pub mod skills;
 pub mod turn;
 pub mod unsent;
 pub mod words;

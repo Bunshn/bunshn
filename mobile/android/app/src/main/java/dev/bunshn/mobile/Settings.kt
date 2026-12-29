@@ -91,6 +91,8 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
         app.core.open(it)
         onBack()
     }
+    var skills by rememberSaveable { mutableStateOf(false) }
+    if (skills) return SkillsScreen(app, version) { skills = false }
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(
@@ -152,6 +154,9 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
 
             Gap()
             Setting("Memory", Modifier.clickable { memory = true }, "What agents noted for later ones") {
+                Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(15.dp))
+            }
+            Setting("Skills", Modifier.clickable { skills = true }, "What the agents on your computer can do") {
                 Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(15.dp))
             }
             Toggle("Keep chats on this phone", keeps, "The text of the last 14 days, to read while your computer is away") {

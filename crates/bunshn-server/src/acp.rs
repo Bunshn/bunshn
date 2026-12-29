@@ -120,6 +120,7 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::job::skip_current_dir(&mut cmd);
         // Language servers are not agents.
         match lsp {
             true => crate::job::prepare(&mut cmd),

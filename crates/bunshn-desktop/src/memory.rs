@@ -160,7 +160,7 @@ fn day(ms: i64) -> String {
 
 impl BunshnApp {
     /// The projects that can have notes, on the page's computer.
-    fn memory_projects(&self, env: &EnvId) -> Vec<&Project> {
+    pub(crate) fn memory_projects(&self, env: &EnvId) -> Vec<&Project> {
         let its = self.projects_on(env).into_iter();
         its.filter(|p| p.main_thread().is_some() && p.id.0 != ORCHESTRATOR_PROJECT)
             .collect()

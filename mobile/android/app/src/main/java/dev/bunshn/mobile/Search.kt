@@ -179,7 +179,7 @@ private fun marked(text: String, marks: List<Mark>) = buildAnnotatedString {
 }
 
 @Composable
-private fun SearchField(
+fun SearchField(
     text: String, onText: (String) -> Unit, hint: String, waiting: Boolean, modifier: Modifier, end: @Composable RowScope.() -> Unit,
 ) = Surface(
     Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), MaterialTheme.colorScheme.surfaceContainer,

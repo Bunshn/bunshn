@@ -17,6 +17,7 @@ use bunshn_protocol::{AgentInfo, CommandInfo, CommandKind, ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::near::{self, Near as _};
 use crate::skills::{self, Origin, Skill};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,6 +35,8 @@ pub struct Listing {
     pub models: Vec<ModelInfo>,
     pub agents: Vec<AgentInfo>,
     pub skills: Vec<Skill>,
+    /// Asked without the project's own skills, which wait for the user's trust.
+    pub closed: bool,
     /// Why there are no `skills`, if it did not give them.
     pub failed: Option<String>,
 }
@@ -53,7 +56,7 @@ impl Listing {
 pub fn why(e: &anyhow::Error) -> String {
     let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
     if io.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        "not installed".into()
+        bunshn_protocol::NOT_INSTALLED.into()
     } else if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>()) {
         "it took too long".into()
     } else {
@@ -83,6 +86,13 @@ pub fn add_own(p: Provider, list: &mut Vec<CommandInfo>) {
             text,
         });
     }
+}
+
+/// `$name` for the message box, where the harness's own list has none.
+pub fn add_dollar(p: Provider, skills: &[Skill], list: &mut Vec<CommandInfo>) {
+    let named = skills.iter().filter(|s| skills::by_dollar(p, s));
+    let named = named.map(|s| item(CommandKind::Skill, "$", &s.name, s.about.as_deref()));
+    list.extend(named);
 }
 
 #[derive(Default)]
@@ -119,6 +129,7 @@ impl Commands {
         let (at, list) = entry.or_insert_with(|| (Instant::now(), Listing::default()));
         *at = Instant::now();
         list.skills.clear();
+        list.closed = false;
         list.failed = Some(why);
     }
 
@@ -149,6 +160,12 @@ impl Commands {
         {
             self.forget_lists(p);
         }
+    }
+
+    /// The user asks what is there now.
+    pub fn forget_dir(&self, dir: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|(_, of), _| of != dir);
     }
 
     /// What `p` may list has changed: also a list that is on its way does not count.
@@ -209,13 +226,13 @@ pub fn is_clear(prompt: &str) -> bool {
     prompt.trim() == CLEAR
 }
 
-/// Ask the harness for its list in `dir`. `open`: the user trusts what is there
-/// (`project_trust.rs`).
+/// Ask the harness for its list in `dir`. `open`: the user trusts what is there, and `held`: it
+/// thereby leaves something out (`project_trust.rs`).
 pub async fn probe(
     p: Provider,
     bin: &OsString,
     dir: &str,
-    open: bool,
+    (open, held): (bool, bool),
     codex: &crate::codex::CodexAdapter,
 ) -> anyhow::Result<Listing> {
     match p {
@@ -224,9 +241,14 @@ pub async fn probe(
             let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
             let home = set.map_or_else(|| crate::shared::home().join(".claude"), Into::into);
             claude_paths(&mut list.skills, Path::new(dir), &home);
+            list.closed = held;
             Ok(list)
         }
-        Provider::OpenCode => opencode(bin, dir, open).await,
+        Provider::OpenCode => {
+            let mut list = opencode(bin, dir, open).await?;
+            list.closed = held;
+            Ok(list)
+        }
         Provider::Codex => {
             let list = codex.skills(dir).await?;
             let commands = parse_codex(&list).into_iter().map(|(c, _)| c).collect();
@@ -234,7 +256,12 @@ pub async fn probe(
         }
         Provider::Grok => grok(bin, dir).await,
         // It would run what is there, and has no way not to.
-        Provider::Antigravity if !open => Ok(Listing::new(Vec::new(), Some(Vec::new()))),
+        // Not asked at all, so it says nothing, also not "no".
+        Provider::Antigravity if !open => Ok(Listing {
+            closed: true,
+            failed: Some("it needs your trust in this project first".into()),
+            ..Listing::default()
+        }),
         Provider::Antigravity => antigravity(bin, dir).await,
     }
 }
@@ -257,7 +284,9 @@ fn claude_paths(skills: &mut [Skill], dir: &Path, home: &Path) {
         }
         .into_iter()
         .map(|d| d.join(name).join("SKILL.md"));
-        let path = folders.find(|p| p.is_file());
+        // A link that leads away is not followed: a share there would learn who the user is.
+        let path =
+            folders.find(|p| near::opened([dir.to_owned(), home.to_owned()], || p.is_a_file()));
         s.path = path.map(|p| p.to_string_lossy().into_owned());
     }
 }
@@ -469,7 +498,7 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin, Path::new(dir));
     cmd.args(["inspect", "--json"]);
     let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
-    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let v = grok_json(&out.stdout)?;
     let commands = v["skills"]
         .as_array()
         .into_iter()
@@ -485,6 +514,12 @@ pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
         .collect();
     let skills = skills::grok(&v, dir, &crate::shared::home());
     Ok(Listing::new(commands, skills))
+}
+
+/// What `grok inspect --json` printed.
+fn grok_json(out: &[u8]) -> anyhow::Result<Value> {
+    let read = serde_json::from_slice(out);
+    read.map_err(|_| anyhow::anyhow!("it gave no answer that Bunshn can read"))
 }
 
 /// Antigravity: a short-lived `agy acp --stdio` session emits `available_commands_update` right
@@ -592,6 +627,35 @@ mod real {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_of_grok_that_cannot_be_read_says_so_in_plain_words() {
+        for out in [&b""[..], b"Error: no"] {
+            let why = why(&grok_json(out).unwrap_err());
+            assert_eq!(why, "it gave no answer that Bunshn can read");
+        }
+    }
+
+    /// Looking at a share signs the user in there, so a link that leads away is not followed. The
+    /// device path stands for one: it leads back here, so that a look would find the file.
+    /// `near.rs` tests the shares themselves.
+    #[cfg(windows)]
+    #[test]
+    fn a_skills_folder_that_leads_away_is_not_looked_into() {
+        let root = crate::temp::temp_dir("claude-away");
+        let (home, tree) = (root.join("home"), root.join("tree"));
+        std::fs::create_dir_all(root.join("far/own")).unwrap();
+        std::fs::write(root.join("far/own/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(tree.join(".claude")).unwrap();
+        // The long way round to a local folder: by its words it is not on a drive.
+        let far = format!(r"\\?\GLOBALROOT\??\{}", root.join("far").display());
+        std::os::windows::fs::symlink_dir(far, tree.join(".claude/skills")).unwrap();
+        assert!(tree.join(".claude/skills/own/SKILL.md").is_file());
+        let init = json!({"commands": [{"name": "own", "source": "project"}]});
+        let mut skills = parse_claude(&init).skills;
+        claude_paths(&mut skills, &tree, &home);
+        assert_eq!(skills[0].path, None);
+    }
 
     #[test]
     fn lists_clear_once() {

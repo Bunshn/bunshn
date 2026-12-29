@@ -1780,6 +1780,7 @@ impl Store {
             | Request::RestartAgent { .. }
             | Request::ListToolServers { .. }
             | Request::ListSharedTools
+            | Request::ListSkills { .. }
             | Request::CheckSharedTool(_)
             | Request::KeySharedTool { .. }
             | Request::SignInSharedTool { .. }
