@@ -1330,15 +1330,93 @@ mod tests {
         assert!(tree.starts_with("100755"), "{tree}");
     }
 
+    /// Updating a ref runs no hook, wherever the hook comes from.
+    #[test]
+    fn a_ref_update_runs_no_hook() {
+        let mut ran = Vec::new();
+        for source in ["hooks folder", "core.hooksPath", "named hook"] {
+            let rig = Rig::new();
+            let old = made_at_days_ago(31);
+            rig.git(&["update-ref", &kept_ref(&old), "HEAD"]);
+            rig.git(&["branch", "gone"]);
+            let tip = rig.git(&["rev-parse", "HEAD"]);
+
+            let marker = rig.data.join("ran");
+            let mark = format!(
+                "echo ran > '{}'",
+                marker.to_string_lossy().replace('\\', "/")
+            );
+            if source == "named hook" {
+                // Git before 2.54 has none: nothing is proven there.
+                let help = git::ok(&rig.repo, &["version"]).unwrap();
+                let mut v = help
+                    .split([' ', '.'])
+                    .skip(2)
+                    .map(|n| n.parse().unwrap_or(0));
+                if (v.next(), v.next()) < (Some(2u32), Some(54)) {
+                    eprintln!("skipped: {help} has no named hooks");
+                    continue;
+                }
+                rig.git(&["config", "hook.named.command", &mark]);
+                rig.git(&["config", "hook.named.event", "reference-transaction"]);
+            } else {
+                let dir = if source == "core.hooksPath" {
+                    rig.git(&["config", "core.hooksPath", "hooks"]);
+                    rig.repo.join("hooks")
+                } else {
+                    rig.repo.join(".git/hooks")
+                };
+                std::fs::create_dir_all(&dir).unwrap();
+                let hook = dir.join("reference-transaction");
+                std::fs::write(&hook, format!("#!/bin/sh\n{mark}\n")).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::Permissions::from_mode(0o755);
+                    std::fs::set_permissions(&hook, mode).unwrap();
+                }
+            }
+            // The hook does run when nothing turns it off: otherwise this proves nothing.
+            let mut open = std::process::Command::new("git");
+            open.args(["update-ref", "refs/bunshn/open", "HEAD"])
+                .current_dir(&rig.repo);
+            assert!(open.status().unwrap().success());
+            std::fs::remove_file(&marker).expect(source);
+            let mut check = |what: &str| {
+                if std::fs::remove_file(&marker).is_ok() {
+                    ran.push(format!("{source}: {what}"));
+                }
+            };
+
+            rig.git(&["update-ref", "refs/bunshn/test", "HEAD"]);
+            check("update-ref");
+            rig.git(&["symbolic-ref", "refs/bunshn/sym", "refs/heads/main"]);
+            check("symbolic-ref");
+            crate::pull::delete_local(&rig.repo, "gone", &tip).unwrap();
+            check("delete_local");
+            sweep(&rig.store);
+            check("sweep");
+            let left = rig.git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                KEPT,
+                "refs/heads/gone",
+            ]);
+            assert_eq!(left, "", "{source}");
+        }
+        assert_eq!(ran, Vec::<String>::new());
+    }
+
+    fn made_at_days_ago(n: i64) -> String {
+        let secs = (now_ms() / 1000 - n * 24 * 60 * 60) as u64;
+        uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, secs, 0)).to_string()
+    }
+
     /// Also those that no record names.
     #[test]
     fn kept_commits_go_after_a_while() {
         let rig = Rig::new();
-        let days = |n: i64| {
-            let secs = (now_ms() / 1000 - n * 24 * 60 * 60) as u64;
-            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, secs, 0)).to_string()
-        };
-        let (new, old) = (days(29), days(31));
+        let (new, old) = (made_at_days_ago(29), made_at_days_ago(31));
         for id in [&new, &old] {
             rig.git(&["update-ref", &kept_ref(id), "HEAD"]);
         }

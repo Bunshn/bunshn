@@ -1134,7 +1134,9 @@ impl Vault {
 
         let commit = |tree: &str, on: &str, message: String| -> Result<String> {
             let args = ["commit-tree", tree, "-p", on, "-m", &message];
-            let mut cmd = git::command(&root, &args);
+            let quiet = Quiet::of(&root)?;
+            let mut cmd = git::command(&root, &[&quiet.args()[..], &args].concat());
+            quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
             if git::author(&root).is_none_or(|a| !a.contains('<')) {
                 cmd.envs(IDENT);
             }

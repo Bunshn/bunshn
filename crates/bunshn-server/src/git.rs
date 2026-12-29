@@ -51,30 +51,46 @@ pub(crate) fn run_git_in(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output> {
-    // These write no file, so no hook can start.
+    // These run no hook as they are called here: they update no ref, no index and no working
+    // tree. A ref update runs one, so `update-ref` is not among them; nor is a command that
+    // reads trees or files, for which a partial clone fetches, and that updates refs.
     let inert = [
         "rev-parse",
-        "symbolic-ref",
         "config",
         "check-ref-format",
         "ls-files",
         "merge-base",
-        "merge-tree",
         "remote",
         "for-each-ref",
         "rev-list",
         "check-ignore",
-        "commit-tree",
-        "update-ref",
         "var",
     ];
-    if args.first().is_some_and(|a| inert.contains(a)) {
+    // `rev:path` and `^{tree}` read a tree.
+    let reads_tree = args.first() == Some(&"rev-parse")
+        && args
+            .iter()
+            .any(|a| a.contains(':') || a.contains("^{tree}"));
+    if args.first().is_some_and(|a| inert.contains(a)) && !reads_tree || reads_symbolic_ref(args) {
         return run_with(command(cwd, args), stdin, timeout);
     }
     let quiet = Quiet::of(cwd)?;
     let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
     quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
     run_with(cmd, stdin, timeout)
+}
+
+/// `symbolic-ref` with one name and no option that writes: it reads.
+fn reads_symbolic_ref(args: &[&str]) -> bool {
+    let [command, rest @ ..] = args else {
+        return false;
+    };
+    let (options, names): (Vec<&str>, Vec<&str>) = rest.iter().partition(|a| a.starts_with('-'));
+    *command == "symbolic-ref"
+        && names.len() == 1
+        && options
+            .iter()
+            .all(|o| ["-q", "--quiet", "--short", "--no-recurse"].contains(o))
 }
 
 /// Run git with the user's hooks.
@@ -794,8 +810,10 @@ impl Quiet {
             "--get-regexp",
             r"^hook\..*\.event$",
         ];
-        let named = run_git(cwd, &listed, LOCAL)?
-            .text()
+        let out = run_git(cwd, &listed, LOCAL)?;
+        // A name that is changed in reading would not be the one turned off.
+        let named = std::str::from_utf8(&out.stdout)
+            .map_err(|_| anyhow!("a hook in the git configuration has a name that is not UTF-8"))?
             .lines()
             .map(|key| key.strip_suffix(".event").unwrap_or(key).to_owned())
             .collect();
@@ -1323,6 +1341,65 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
                 "GIT_CONFIG_VALUE_2=false",
             ]
         );
+    }
+
+    /// A missing file or tree makes git fetch, which updates refs.
+    #[test]
+    fn a_fetch_on_demand_runs_no_hook() {
+        for (filter, args) in [
+            (
+                "blob:none",
+                &["merge-tree", "--write-tree", "origin/main", "origin/side"][..],
+            ),
+            ("tree:0", &["rev-parse", "origin/side:a.txt"][..]),
+        ] {
+            let (dir, source) = repo();
+            let run = |args: &[&str]| ok(&source, args).unwrap();
+            run(&["config", "user.name", "T"]);
+            run(&["config", "user.email", "t@example.com"]);
+            run(&["config", "commit.gpgsign", "false"]);
+            run(&["config", "uploadpack.allowFilter", "true"]);
+            run(&["branch", "-M", "main"]);
+            let commit = |text: &str| {
+                std::fs::write(source.join("a.txt"), text).unwrap();
+                run(&["add", "."]);
+                run(&["commit", "-qm", "x"]);
+            };
+            commit("1\n2\n3\n4\n5\n");
+            run(&["switch", "-qc", "side"]);
+            commit("1\n2\n3\n4\nside\n");
+            run(&["switch", "-q", "main"]);
+            commit("main\n2\n3\n4\n5\n");
+
+            let from = format!("file://{}", source.to_string_lossy().replace('\\', "/"));
+            let filter = format!("--filter={filter}");
+            let clone = ["clone", "-q", "--no-checkout", &filter, &from, "clone"];
+            ok(&dir, &clone).unwrap();
+            let clone = dir.join("clone");
+            let marker = dir.join("ran");
+            let hook = clone.join(".git/hooks/reference-transaction");
+            let to = marker.to_string_lossy().replace('\\', "/");
+            std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&hook, mode).unwrap();
+            }
+            run_git(&clone, args, LOCAL).unwrap();
+            assert!(!marker.exists(), "{args:?}");
+        }
+    }
+
+    /// Such a name cannot be turned off, so nothing runs.
+    #[test]
+    fn a_hook_name_that_is_not_utf8_is_refused() {
+        let (_dir, repo) = repo();
+        let config = repo.join(".git/config");
+        let mut text = std::fs::read(&config).unwrap();
+        text.extend_from_slice(b"[hook \"a\xffb\"]\n\tevent = post-merge\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(Quiet::of(&repo).is_err());
     }
 
     /// Git that is killed leaves its lock on the index, which then stops the user's own commands.

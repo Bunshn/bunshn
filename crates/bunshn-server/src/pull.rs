@@ -1347,7 +1347,7 @@ fn merged_tip(cwd: &Path, branch: &str, head: &str) -> Result<String, ProtoError
 
 /// Delete the local `branch`, if it still is at `tip`: git compares it in the same step, so that a
 /// commit made since is kept. Squashed, git would not call it merged.
-fn delete_local(project: &Path, branch: &str, tip: &str) -> anyhow::Result<()> {
+pub(crate) fn delete_local(project: &Path, branch: &str, tip: &str) -> anyhow::Result<()> {
     let full = format!("refs/heads/{branch}");
     let at = ["for-each-ref", "--format=%(worktreepath)", &full];
     if !git::ok(project, &at)?.is_empty() {
