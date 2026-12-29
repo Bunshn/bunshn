@@ -67,6 +67,34 @@ pub(crate) fn run_git_in(
     run_with(cmd, stdin, timeout)
 }
 
+/// `check-ignore` for [`ignored`]. It knows no literal paths, and fails where they are asked for; a
+/// path that starts with `./` is none of git's patterns.
+pub(crate) fn ask_ignored(mut cmd: Command, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+    cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    let ask = paths.iter().map(|p| [b"./", &p[..], b"\0"].concat());
+    let out = run_with(cmd, Some(&ask.collect::<Vec<_>>().concat()), LOCAL)?;
+    // It also fails when it finds none, but then says nothing.
+    if !out.ok && !out.stderr.trim().is_empty() {
+        bail!("git check-ignore: {}", out.stderr.trim());
+    }
+    let found = out.stdout.split(|b| *b == 0);
+    Ok(found
+        .filter_map(|p| p.strip_prefix(b"./"))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Those of `paths`, from the top of the checkout `root`, that git ignores and does not track.
+pub(crate) fn ignored(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<String>> {
+    let quiet = Quiet::of(root)?;
+    let args = ["check-ignore", "--stdin", "-z"];
+    let mut cmd = command(root, &[&quiet.args()[..], &args].concat());
+    quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+    let found = ask_ignored(cmd, paths)?;
+    let text = |p: Vec<u8>| String::from_utf8_lossy(&p).into_owned();
+    Ok(found.into_iter().map(text).collect())
+}
+
 /// `symbolic-ref` with one name and no option that writes: it reads.
 fn reads_symbolic_ref(args: &[&str]) -> bool {
     let [command, rest @ ..] = args else {
@@ -905,8 +933,13 @@ fn merge_ref(
     if !conflicts.is_empty() {
         return Ok(MergeOutcome::Conflicts(conflicts));
     }
-    let before = fingerprint(cwd)?;
     let old = ok(cwd, &["rev-parse", "HEAD"])?;
+    // Git writes over a file it ignores without a word. What it is going to write is in the merged
+    // tree; before 2.38 it cannot tell, and all of the other branch counts.
+    let tree = ok(cwd, &["merge-tree", "--write-tree", "HEAD", full]);
+    let new = tree.as_deref().unwrap_or(full);
+    crate::branches::refuse_ignored(&crate::stash::top(cwd)?, &old, new)?;
+    let before = fingerprint(cwd)?;
     // The full ref, so that a tag of the same name is not taken; git would put all of it into
     // its message.
     let message = format!("Merge {what} into {into}");

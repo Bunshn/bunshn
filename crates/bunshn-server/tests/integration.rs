@@ -15545,6 +15545,21 @@ async fn a_merge_that_cannot_be_made_leaves_the_parent_as_it_was() {
     assert_eq!(exactly(&dir), before);
     assert_eq!(git_in(&dir, &["stash", "list"]), "");
 
+    // A file that git ignores here, where the merge would write its own: nobody else has it.
+    let exclude = dir.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "keys.txt\n").unwrap();
+    std::fs::write(dir.join("keys.txt"), "my keys\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    std::fs::write(wt.join("keys.txt"), "child\n").unwrap();
+    git_in(&wt, &["add", "-f", "keys.txt"]);
+    git_in(&wt, &["commit", "-qm", "keys"]);
+    let before = exactly(&dir);
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(err.contains("keys.txt"), "{err}");
+    assert_eq!(exactly(&dir), before);
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+
     // Conflicting commits, with another uncommitted file beside them.
     git_in(&dir, &["commit", "-qm", "parent", "a.txt"]);
     let before = exactly(&dir);

@@ -243,15 +243,13 @@ fn ignored_in_the_way(root: &Path, new: &BTreeSet<String>) -> Result<Vec<String>
         let found = std::fs::symlink_metadata(root.join(path)).is_ok();
         file_above
             .or(found.then_some(path))
-            .map(|p| format!("{p}\0"))
+            .map(|p| p.as_bytes().to_vec())
     };
-    let ask: String = new.iter().filter_map(|p| there(p)).collect();
+    let ask: Vec<_> = new.iter().filter_map(|p| there(p)).collect();
     if ask.is_empty() {
         return Ok(Vec::new());
     }
-    let args = ["check-ignore", "--stdin", "-z"];
-    let out = git::run_git_in(root, &args, Some(ask.as_bytes()), LOCAL)?;
-    Ok(git::paths(&out.stdout))
+    git::ignored(root, &ask)
 }
 
 pub(crate) fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {
