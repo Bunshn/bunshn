@@ -8,6 +8,7 @@ mod around;
 mod ask;
 mod attach;
 mod automations;
+mod beyond;
 mod chat;
 mod code;
 mod computers;
@@ -31,6 +32,7 @@ mod scan;
 mod search;
 mod setup;
 mod skills;
+mod start;
 mod strip;
 mod today;
 mod turns;
@@ -345,6 +347,8 @@ enum Pending {
     Keep(ThreadId, u64),
     KeepTurns(ThreadId, u64, kept::Page),
     Sent(Unsent),
+    /// A new thread that is made step by step, so that its switch is set before its first prompt.
+    Starting(Box<start::Starting>),
     /// What was dictated on the home screen, and who waits to hear what came of it.
     Quick(Unsent, smol::channel::Sender<QuickEnd>),
     /// An answer to an agent, until the server has it. If it says no, the request may still wait.
@@ -366,7 +370,7 @@ enum Pending {
     /// Goes back into its box once this is done: it is taken out of the queue, or its turn undone.
     Unqueued(Unsent),
     /// What there is to choose from. If it fails, there is less.
-    Offer(Learn),
+    Offer(Request, Learn),
     /// The messages around one of a thread, and those behind one.
     Around(ThreadId, i64),
     Later(ThreadId, i64),
@@ -650,6 +654,7 @@ impl Inner {
         }
         let held = self.pending.values().flat_map(|p| match p {
             Pending::Sent(u) | Pending::Unqueued(u) => &u.files[..],
+            Pending::Starting(s) => &s.u.files[..],
             _ => &[],
         });
         let held: Vec<_> = held.cloned().collect();
@@ -763,6 +768,7 @@ impl Inner {
     fn starting(&self, to: &MessageTo) -> Option<&Unsent> {
         self.pending.values().find_map(|p| match p {
             Pending::Sent(u) if u.to == *to && !matches!(to, MessageTo::Thread(_)) => Some(u),
+            Pending::Starting(s) if s.u.to == *to => Some(&s.u),
             _ => None,
         })
     }
@@ -803,7 +809,10 @@ impl Inner {
     fn post(&mut self, u: Unsent) {
         self.error.clear();
         self.state.saved.sending(&u.to);
-        self.post_as(u, Pending::Sent);
+        match self.start_in_steps(&u) {
+            true => self.live().wrote(&u.to, &u.text),
+            false => self.post_as(u, Pending::Sent),
+        }
     }
 
     fn post_as(&mut self, u: Unsent, then: impl FnOnce(Unsent) -> Pending) {
@@ -818,8 +827,11 @@ impl Inner {
 
     /// A thread is on a message, or one is on its way to it.
     fn busy(&self, to: &MessageTo) -> bool {
-        let sent =
-            |p: &Pending| matches!(p, Pending::Sent(u) | Pending::Quick(u, _) if u.to == *to);
+        let sent = |p: &Pending| match p {
+            Pending::Sent(u) | Pending::Quick(u, _) => u.to == *to,
+            Pending::Starting(s) => s.u.to == *to,
+            _ => false,
+        };
         let works = |t: &Thread| t.status != ThreadStatus::Idle;
         let thread = to.thread().and_then(|id| self.state.thread(id));
         thread.is_some_and(works) || self.pending.values().any(sent)
@@ -831,6 +843,7 @@ impl Inner {
         match reply {
             Some(Ok(Response::Thread(t))) => {
                 self.live().made(&u.to, &u.text, &t.id);
+                self.state.switches.remove(&u.to);
                 if self.state.started(u, t) {
                     self.load(true);
                 }
@@ -857,6 +870,7 @@ impl Inner {
         let now = self.state.typed(to);
         let typed = now.text;
         let alone = typed.trim().is_empty();
+        let setup = self.state.setup_to_keep(to);
         self.state.put(Unsent {
             to: to.clone(),
             text: if typed.trim().is_empty() {
@@ -864,7 +878,7 @@ impl Inner {
             } else {
                 format!("{} {words}", typed.trim_end())
             },
-            setup: self.state.setup(to),
+            setup,
             files: now.files,
         });
         if send && alone {
@@ -881,6 +895,7 @@ impl Inner {
         for (_, p) in lost {
             match p {
                 Pending::Sent(u) => self.sent(u, None),
+                Pending::Starting(s) => self.sent(s.u, None),
                 Pending::Quick(u, tx) => {
                     let end = self.quick_sent(u, None);
                     let _ = tx.try_send(end);
@@ -1359,6 +1374,10 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
+            NetMsg::Ephemeral(e @ EphemeralEvent::RunDefaults(_)) => {
+                me.state.offers.runs.hear(&e);
+                me.learn_model();
+            }
             NetMsg::Ephemeral(e) => {
                 let news = me.command_event(&e).or_else(|| me.pad_event(&e));
                 let news = news.or_else(|| me.place_shown(&e));
@@ -1382,6 +1401,7 @@ fn on_net(
                         let _ = tx.try_send(result);
                     }
                     (Pending::Sent(u), result) => me.sent(u, Some(result)),
+                    (Pending::Starting(s), result) => me.stepped(*s, result),
                     (Pending::Quick(u, tx), result) => {
                         let _ = tx.try_send(me.quick_sent(u, Some(result)));
                     }
@@ -1454,8 +1474,8 @@ fn on_net(
                             s.at = At::Failed(why);
                         });
                     }
-                    (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
-                    (Pending::Offer(_), Err(_)) => {}
+                    (Pending::Offer(_, take), Ok(offer)) => take(&mut me.state.offers, offer),
+                    (Pending::Offer(req, _), Err(_)) => me.state.offers.failed.push(req),
                     (Pending::Runs(thread), reply) => me.state.commands.listed(&thread, reply),
                     (Pending::Output(thread, run), reply) => {
                         me.state.commands.opened(&thread, run, reply);
@@ -2087,10 +2107,18 @@ impl Core {
         lock(&self.inner).state.picks(part, &search)
     }
 
+    /// The Effort row and the switch of the extra mode, as for `picks`.
+    pub fn thinks(&self) -> setup::Thinks {
+        lock(&self.inner).state.thinks()
+    }
+
     /// The `picks` of a part are about to be shown: get what the computer knows about them.
     pub fn ask_picks(&self, part: Part) {
         let mut me = lock(&self.inner);
         me.state.looked_at = None;
+        let offers = &mut me.state.offers;
+        let failed = std::mem::take(&mut offers.failed);
+        offers.forget(&failed);
         me.learn_picks(part);
         drop(me);
         self.listener.changed();
@@ -2187,7 +2215,7 @@ impl Core {
             // Behind what is typed, and that does not go by itself any more.
             me.state.waits.remove(&to);
             let now = me.state.typed(&to);
-            let setup = me.state.setup(&to);
+            let setup = me.state.setup_to_keep(&to);
             me.state.put(Unsent {
                 text: both(&now.text, text.trim()),
                 setup,
@@ -2269,6 +2297,7 @@ impl Core {
             matches!(
                 p,
                 Pending::Sent(_)
+                    | Pending::Starting(_)
                     | Pending::Quick(..)
                     | Pending::Answer(..)
                     | Pending::Below(..)
@@ -2442,7 +2471,7 @@ impl Core {
         me.open(to.clone());
         // Not over an edit of it that was left unsent.
         if me.state.typed(&to).is_empty() {
-            let setup = me.state.setup(&to);
+            let setup = me.state.setup_to_keep(&to);
             me.state.put(Unsent {
                 to,
                 text,
@@ -2781,6 +2810,7 @@ mod tests {
     mod reports;
     mod runs;
     mod search;
+    mod selector;
     mod today;
     mod turns;
 

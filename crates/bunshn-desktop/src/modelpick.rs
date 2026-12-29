@@ -4,13 +4,18 @@
 //! level and the harness agent below. Settings use the same picker for the dictation rewrite
 //! (harness, model, effort) and each harness's default model ([`PickTarget`]).
 
-use bunshn_client::choices::{DEFAULT_MODEL, EFFORTS, effort_label, matches, model_list};
-use bunshn_protocol::{Effort, Provider, Request, Response, ThreadStatus};
+use bunshn_client::choices::{
+    DEFAULT_MODEL, default_effort_label, effort_levels, matches, model_list, nearest_level,
+};
+use bunshn_protocol::{
+    Effort, EphemeralEvent, ModelInfo, Provider, Request, Response, RunsWith, ThreadStatus,
+};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::{Enter, Escape, Input, InputState, MoveDown, MoveUp},
     popover::Popover,
+    switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,8 +32,12 @@ pub enum PickTarget {
     View,
     /// Settings > Dictation: the rewrite's harness, model and effort.
     Dictation,
-    /// Settings > Providers: the harness's default model for new threads.
+    /// Settings > Providers: your default for new threads of a harness.
     Default(Provider),
+    /// The settings of the unfolded project: what its new threads run on.
+    Project,
+    /// The limit card: what the stopped thread goes on with (`limitstop.rs`).
+    GoOn,
 }
 
 pub struct PickState {
@@ -105,19 +114,11 @@ impl BunshnApp {
         let env = self.env_of_project(&view.project_id);
         let model = match &view.model {
             Some(_) => self.model_display(view),
-            None => env
-                .defaults
-                .iter()
-                .find(|(p, ..)| *p == view.provider)
-                .and_then(|(_, m, _)| m.as_ref().map(|m| m.name.clone()))
-                .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
+            None => default_name(env, view.provider),
         };
         let mut parts = vec![crate::providers::label(view.provider).to_owned(), model];
-        let effort = match self.effort_now() {
-            Some(e) => Some(effort_label(Some(e)).to_owned()),
-            None => env.default_effort(view.provider),
-        };
-        parts.extend(effort);
+        let (model, effort) = (view.model.as_deref(), self.effort_now());
+        parts.extend(env.run_parts(view.provider, model, effort, self.extra_now()));
         if let Some(a) = self.agent_label() {
             parts.push(a);
         }
@@ -201,14 +202,7 @@ impl BunshnApp {
             self.set_harness(provider, window, cx);
             self.set_options(Some(model), None, cx);
         } else if let Some(t) = self.selected_thread() {
-            let req = Request::SetThreadProvider {
-                thread_id: t.id.clone(),
-                provider,
-                model: model.clone(),
-            };
-            self.last_provider = provider;
-            self.last_model = model;
-            self.fire(req, cx);
+            self.switch_thread(t.id.clone(), provider, model, cx);
         }
     }
 
@@ -222,6 +216,10 @@ impl BunshnApp {
     ) -> AnyElement {
         let env_id = self.env_of_project(&view.project_id).cfg.id.clone();
         self.ask_default(&env_id, view.provider, cx);
+        // The label needs the model's levels only where something is set.
+        if self.effort_now().is_some() || self.extra_now() {
+            self.ask_list(&env_id, view.provider, cx);
+        }
         let label = self.pick_label(view);
         let glyph = crate::providers::glyph(view.provider);
         let trigger = if compact {
@@ -250,20 +248,28 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (p, model, effort) = self.target_values(target);
-        let local = &self.envs[0];
-        self.ask_default(&local.cfg.id.clone(), p, cx);
+        let extra = self.target_extra(target);
+        let env = self.target_env(target);
+        let env_id = env.cfg.id.clone();
+        self.ask_default(&env_id, p, cx);
+        if effort.is_some() || extra {
+            self.ask_list(&env_id, p, cx);
+        }
         let model_label = match &model {
             Some(m) => self
-                .models_of(p, local)
+                .models_of(p, env)
                 .into_iter()
                 .find(|(_, id)| id.as_ref() == Some(m))
                 .map_or_else(|| m.clone(), |(l, _)| l),
-            None => local.default_label(p),
+            None => default_name(env, p),
         };
         let mut label = vec![model_label];
-        if target == PickTarget::Dictation {
+        label.extend(env.run_parts(p, model.as_deref(), effort, extra));
+        if matches!(target, PickTarget::Dictation | PickTarget::Project) {
             label.insert(0, crate::providers::label(p).to_owned());
-            label.push(effort_label(effort).to_owned());
+        }
+        if target == PickTarget::Project && self.target_runs().is_none() {
+            label = vec!["Not set".to_owned()];
         }
         let trigger = Button::new(SharedString::from(format!("pick-{target:?}")))
             .icon(icon(crate::providers::glyph(p)))
@@ -286,33 +292,150 @@ impl BunshnApp {
                 let d = &self.settings.dictation;
                 (d.provider, d.model.clone(), d.effort)
             }
-            PickTarget::Default(p) => (
-                p,
-                self.settings
-                    .default_models
-                    .get(crate::providers::key(p))
-                    .cloned(),
-                None,
-            ),
+            PickTarget::Default(p) => {
+                let r = self.user_runs(p);
+                (p, r.model, r.effort)
+            }
+            PickTarget::Project => match self.target_runs() {
+                Some(r) => (r.provider, r.model.clone(), r.effort),
+                None => (self.last_provider, None, None),
+            },
+            PickTarget::GoOn => match self.go_pick() {
+                Some(g) => (g.runs.provider, g.runs.model.clone(), g.runs.effort),
+                None => (Provider::ClaudeCode, None, None),
+            },
         }
+    }
+
+    fn target_extra(&self, target: PickTarget) -> bool {
+        match target {
+            PickTarget::View => self.extra_now(),
+            PickTarget::Dictation => false,
+            PickTarget::Default(p) => self.user_runs(p).extra,
+            PickTarget::Project => self.target_runs().is_some_and(|r| r.extra),
+            PickTarget::GoOn => self.go_pick().is_some_and(|g| g.runs.extra),
+        }
+    }
+
+    /// What the unfolded project's new threads run on.
+    fn target_runs(&self) -> Option<&RunsWith> {
+        self.project_runs(self.open_project.as_ref()?)
+    }
+
+    /// The computer whose models the target runs on.
+    fn target_env(&self, target: PickTarget) -> &crate::env::Env {
+        let project = match target {
+            PickTarget::View | PickTarget::GoOn => self.cview().map(|v| v.project_id),
+            PickTarget::Project => self.open_project.clone(),
+            // Dictation rewrites on this computer.
+            PickTarget::Dictation | PickTarget::Default(_) => None,
+        };
+        match project {
+            Some(p) => self.env_of_project(&p),
+            None => &self.envs[0],
+        }
+    }
+
+    /// Keep what the unfolded project's new threads run on; `None` forgets it.
+    pub(crate) fn set_project_runs(&mut self, runs: Option<RunsWith>, cx: &mut Context<Self>) {
+        let Some(project_id) = self.open_project.clone() else {
+            return;
+        };
+        let env_id = self.env_of_project(&project_id).cfg.id.clone();
+        let Some(env) = self.env_mut(&env_id) else {
+            return;
+        };
+        let Some(mut told) = env.runs.get().cloned() else {
+            return;
+        };
+        // Shown at once; what the server says then holds.
+        told.projects.retain(|(p, _)| p != &project_id);
+        told.projects
+            .extend(runs.clone().map(|r| (project_id.clone(), r)));
+        env.runs.hear(&EphemeralEvent::RunDefaults(told));
+        self.fire(Request::SetProjectRuns { project_id, runs }, cx);
+        cx.notify();
+    }
+
+    fn set_target_effort(
+        &mut self,
+        target: PickTarget,
+        effort: Option<Effort>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            PickTarget::View => return self.set_effort(effort, cx),
+            PickTarget::GoOn => return self.set_go_effort(effort, cx),
+            PickTarget::Dictation => self.settings.dictation.effort = effort,
+            PickTarget::Default(p) => {
+                let key = crate::providers::key(p).to_owned();
+                match effort {
+                    Some(e) => self.settings.default_efforts.insert(key, e),
+                    None => self.settings.default_efforts.remove(&key),
+                };
+            }
+            PickTarget::Project => {
+                let runs = self.target_runs().cloned();
+                let runs = runs.map(|r| RunsWith { effort, ..r });
+                return self.set_project_runs(runs, cx);
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn set_target_extra(&mut self, target: PickTarget, on: bool, cx: &mut Context<Self>) {
+        match target {
+            PickTarget::View => return self.set_extra(on, cx),
+            PickTarget::GoOn => return self.set_go_extra(on, cx),
+            PickTarget::Dictation => return,
+            PickTarget::Default(p) => {
+                let key = crate::providers::key(p).to_owned();
+                match on {
+                    true => self.settings.default_extras.insert(key),
+                    false => self.settings.default_extras.remove(&key),
+                };
+            }
+            PickTarget::Project => {
+                let runs = self.target_runs().cloned();
+                let runs = runs.map(|r| RunsWith { extra: on, ..r });
+                return self.set_project_runs(runs, cx);
+            }
+        }
+        self.save_settings();
+        cx.notify();
     }
 
     /// The search box in the window of this picker.
     fn pick_search(&self, target: PickTarget) -> &Entity<InputState> {
         match target {
-            PickTarget::View => &self.pick.search,
-            PickTarget::Dictation | PickTarget::Default(_) => &self.prefs.pick,
+            PickTarget::View | PickTarget::GoOn => &self.pick.search,
+            PickTarget::Dictation | PickTarget::Default(_) | PickTarget::Project => {
+                &self.prefs.pick
+            }
         }
     }
 
-    fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reset_pick(
+        &mut self,
+        target: PickTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pick.open = Some(target);
+        let env = self.target_env(target).cfg.id.clone();
+        if let Some(e) = self.env_mut(&env) {
+            e.retry_lists();
+        }
         // Which of them have no room.
         if let (PickTarget::View, Some(view)) = (target, self.cview()) {
             let env = self.env_of_project(&view.project_id).cfg.id.clone();
             for (_, p) in self.enabled_providers(Some(view.provider)) {
                 self.limits_ask(&env, p, false, true, cx);
             }
+        }
+        if target == PickTarget::GoOn {
+            self.start_go_pick(cx);
         }
         self.pick.browse = None;
         self.pick.cursor = None;
@@ -370,12 +493,23 @@ impl BunshnApp {
                 let browse = self.pick.browse.unwrap_or(own);
                 match row {
                     Some(PickRow::Harness(p)) => self.pick.browse = Some(p),
+                    Some(PickRow::Model(id)) if target == PickTarget::GoOn => {
+                        // Enter again on the picked one goes on.
+                        let picked = |g: &crate::limitstop::GoPick| {
+                            g.runs.provider == browse && g.runs.model == id
+                        };
+                        if self.go_pick().is_some_and(picked) {
+                            self.go_on_picked(cx);
+                        } else {
+                            self.pick_go(browse, id, cx);
+                        }
+                    }
                     Some(PickRow::Model(id)) => {
                         self.pick.open = None;
                         if target == PickTarget::View {
                             self.pick_harness_model(browse, id, window, cx);
                         } else {
-                            self.pick_setting(target, browse, id);
+                            self.pick_setting(target, browse, id, cx);
                         }
                     }
                     None => {}
@@ -385,7 +519,7 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn pick_popover(
+    pub(crate) fn pick_popover(
         &self,
         target: PickTarget,
         trigger: Button,
@@ -397,7 +531,11 @@ impl BunshnApp {
         let toggle = app.clone();
         Popover::new(SharedString::from(format!("pick-pop-{target:?}")))
             .anchor(anchor)
-            .open(self.pick.open == Some(target))
+            // The card's picker is of one thread.
+            .open(
+                self.pick.open == Some(target)
+                    && (target != PickTarget::GoOn || self.go_pick().is_some()),
+            )
             .on_open_change(move |open, window, cx| {
                 let open = *open;
                 toggle.update(cx, |a, cx| {
@@ -419,21 +557,49 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// Models of `p` for the picker: the harness's own list when some thread fetched it, else
-    /// the built-in one. `(label, id)`, `None` being the harness default.
-    fn models_of(&self, p: Provider, env: &crate::env::Env) -> Vec<(String, Option<String>)> {
-        let listed = self
-            .models
-            .values()
-            .find(|m| m.provider == p && !m.list.is_empty());
-        model_list(p, listed.map(|m| &m.list[..]), env.default_label(p))
+    /// Models of `p` on that computer: its list, else one that a thread there fetched, else the
+    /// built-in one. `(label, id)`, `None` being the harness default.
+    pub(crate) fn models_of(
+        &self,
+        p: Provider,
+        env: &crate::env::Env,
+    ) -> Vec<(String, Option<String>)> {
+        let listed: Option<Vec<ModelInfo>> = env.list(p).map(|l| {
+            let info = |m: &bunshn_protocol::HarnessModel| ModelInfo {
+                id: m.id.clone(),
+                name: m.name.clone(),
+            };
+            l.iter().map(info).collect()
+        });
+        let of_thread = || {
+            let here = |id: &bunshn_protocol::ThreadId| {
+                let thread = self.threads.iter().find(|t| t.id == *id);
+                thread.is_some_and(|t| self.env_of_project(&t.project_id).cfg.id == env.cfg.id)
+            };
+            let fetched = self
+                .models
+                .iter()
+                .find(|(id, m)| m.provider == p && !m.list.is_empty() && here(id));
+            fetched.map(|(_, m)| m.list.clone())
+        };
+        let listed = listed.filter(|l| !l.is_empty()).or_else(of_thread);
+        model_list(p, listed.as_deref(), env.default_label(p))
     }
 
     /// Apply a model picked in a settings picker.
-    fn pick_setting(&mut self, target: PickTarget, p: Provider, model: Option<String>) {
+    fn pick_setting(
+        &mut self,
+        target: PickTarget,
+        p: Provider,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             PickTarget::Dictation => {
                 let d = &mut self.settings.dictation;
+                if d.provider != p {
+                    d.effort = None;
+                }
                 d.provider = p;
                 d.model = model;
             }
@@ -444,7 +610,13 @@ impl BunshnApp {
                     None => self.settings.default_models.remove(&key),
                 };
             }
-            PickTarget::View => return,
+            PickTarget::Project => {
+                // Another harness starts from your defaults for it.
+                let had = self.target_runs().filter(|r| r.provider == p).cloned();
+                let runs = had.unwrap_or_else(|| self.user_runs(p));
+                return self.set_project_runs(Some(RunsWith { model, ..runs }), cx);
+            }
+            PickTarget::View | PickTarget::GoOn => return,
         }
         self.save_settings();
     }
@@ -457,12 +629,13 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let view = self.cview();
-        if target == PickTarget::View && view.is_none() {
+        let go = target == PickTarget::GoOn;
+        if (target == PickTarget::View && view.is_none()) || (go && self.go_pick().is_none()) {
             return div().into_any_element();
         }
         let in_view = target == PickTarget::View;
         let (own, model_now, effort) = self.target_values(target);
-        let live = !in_view || self.connected();
+        let live = !(in_view || go) || self.connected();
         let working = in_view
             && view
                 .as_ref()
@@ -474,13 +647,18 @@ impl BunshnApp {
             self.pick.cursor = None;
         }
         let cursor = self.pick.cursor;
+        // A project has nothing picked until it has a default.
+        let unset = target == PickTarget::Project && self.target_runs().is_none();
+        let extra_on = self.target_extra(target);
         // Threads run in their project's environment; dictation rewrites on this computer.
-        let env = match &view {
-            Some(v) if in_view => self.env_of_project(&v.project_id),
-            _ => &self.envs[0],
-        };
+        let env = self.target_env(target);
+        let env_id = env.cfg.id.clone();
         let mut rows = Vec::new();
-        self.ask_default(&env.cfg.id.clone(), browse, cx);
+        self.ask_default(&env_id, browse, cx);
+        self.ask_list(&env_id, browse, cx);
+        if browse != own {
+            self.ask_list(&env_id, own, cx);
+        }
 
         let harnesses = match target {
             PickTarget::Default(_) => Vec::new(),
@@ -512,14 +690,21 @@ impl BunshnApp {
                 .when(missing, |d| d.text_color(pal.muted_fg).opacity(0.6))
                 .child(icon(crate::providers::glyph(p)).with_size(Size::Size(px(theme::glyph::MD))))
                 .child(div().flex_1().min_w_0().truncate().child(name))
-                .children(self.full_until(env, p).map(|s| {
-                    div()
-                        .flex_none()
-                        .text_size(px(theme::text::XS))
-                        .text_color(pal.error_fg)
-                        .child(s)
-                }))
-                .when(p == own, |d| {
+                // On the card, how much room each has; elsewhere only that it is full.
+                .children(
+                    match go {
+                        true => (!missing).then(|| self.room(&env_id, p)),
+                        false => self.full_until(env, p).map(|s| (s, true)),
+                    }
+                    .map(|(s, full)| {
+                        div()
+                            .flex_none()
+                            .text_size(px(theme::text::XS))
+                            .text_color(if full { pal.error_fg } else { pal.muted_fg })
+                            .child(s)
+                    }),
+                )
+                .when(p == own && !unset, |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(pal.primary))
                 })
                 .when(missing, |d| {
@@ -539,6 +724,8 @@ impl BunshnApp {
         // harness's list if known, else built in.
         let models: Vec<(String, Option<String>)> = match &view {
             Some(v) if in_view && browse == own => self.model_choices(v),
+            // The stopped thread's own list, which its project can add to.
+            Some(v) if go && browse == v.provider => self.model_choices(v),
             _ => {
                 let default = self
                     .settings
@@ -556,7 +743,8 @@ impl BunshnApp {
                     .collect()
             }
         };
-        let current = (browse == own).then_some(model_now);
+        let model_now_id = model_now.clone();
+        let current = (browse == own && !unset).then_some(model_now);
         let model_rows = models
             .into_iter()
             .filter(|(l, _)| matches(l, &query))
@@ -584,11 +772,13 @@ impl BunshnApp {
                     })
                     .when(live, |d| {
                         d.on_click(cx.listener(move |a, _, window, cx| {
-                            a.pick.open = None;
-                            if target == PickTarget::View {
+                            // It stays open, for the effort.
+                            if target == PickTarget::GoOn {
+                                a.pick_go(browse, id.clone(), cx);
+                            } else if target == PickTarget::View {
                                 a.pick_harness_model(browse, id.clone(), window, cx);
                             } else {
-                                a.pick_setting(target, browse, id.clone());
+                                a.pick_setting(target, browse, id.clone(), cx);
                             }
                             cx.notify();
                         }))
@@ -606,31 +796,88 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(format!("{name} will not know what was said so far"))
         });
-        let default_effort = env.default_effort(own);
-        self.pick.rows = rows;
-        let efforts = EFFORTS.iter().enumerate().map(|(i, (label, e))| {
-            let e = *e;
-            let label = match (&default_effort, e) {
-                (Some(d), None) => format!("{label} ({d})"),
-                _ => (*label).to_owned(),
-            };
+        // What the Effort row and the switch show is of the model that is picked.
+        let announced = env.runs.get().is_some();
+        let info = env
+            .model(own, model_now_id.as_deref())
+            .filter(|_| announced);
+        let levels = info.and_then(|m| m.efforts.as_deref());
+        let picked_here = browse == own && !unset;
+        let extra = match target {
+            PickTarget::View => self.extra_switch(),
+            PickTarget::Dictation => None,
+            // A side chat only reads.
+            PickTarget::GoOn if self.side_now() => None,
+            _ => info.and_then(|m| m.extra.clone()),
+        }
+        .filter(|_| picked_here);
+        let replaced = extra_on && extra.as_ref().is_some_and(|x| x.replaces_effort);
+        let default_label = match info {
+            Some(m) => default_effort_label(m.default_effort),
+            None => {
+                let known = model_now_id.is_none() || !announced;
+                match env.default_effort(own).filter(|_| known) {
+                    Some(d) => format!("Default ({d})"),
+                    None => default_effort_label(None),
+                }
+            }
+        };
+        let has_row = !(picked_here && levels.is_some_and(<[_]>::is_empty));
+        let mut steps = Vec::new();
+        if picked_here {
+            steps.push((default_label, None));
+            steps.extend(effort_levels(levels).into_iter().map(|(l, e)| (l, Some(e))));
+        }
+        let runs = effort.and_then(|e| nearest_level(e, levels));
+        let efforts = steps.into_iter().enumerate().map(|(i, (label, e))| {
             Button::new(("pick-e", i))
                 .label(label)
                 .ghost()
                 .xsmall()
-                .selected(effort == e)
-                .disabled(!live)
-                .on_click(cx.listener(move |a, _, _, cx| {
-                    if target == PickTarget::Dictation {
-                        a.settings.dictation.effort = e;
-                        a.save_settings();
-                        cx.notify();
-                    } else {
-                        a.set_effort(e, cx)
-                    }
-                }))
+                .selected(runs == e)
+                .disabled(!live || replaced)
+                .on_click(cx.listener(move |a, _, _, cx| a.set_target_effort(target, e, cx)))
         });
-        let show_effort = !matches!(target, PickTarget::Default(_));
+        let efforts: Vec<_> = efforts.collect();
+        let extra = extra.map(|x| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(theme::text::SM)).child(x.name))
+                        .child(
+                            div()
+                                .text_size(px(theme::text::XS))
+                                .text_color(pal.muted_fg)
+                                .child(x.note),
+                        ),
+                )
+                .child(
+                    Switch::new("pick-extra")
+                        .checked(extra_on)
+                        .disabled(!live)
+                        .on_click(cx.listener(move |a, on: &bool, _, cx| {
+                            a.set_target_extra(target, *on, cx)
+                        })),
+                )
+        });
+        let goes = go.then(|| {
+            div().flex().justify_end().child(
+                Button::new("pick-go")
+                    .label("Go on")
+                    .primary()
+                    .small()
+                    .disabled(!live || self.going_on())
+                    .on_click(cx.listener(|a, _, _, cx| a.go_on_picked(cx))),
+            )
+        });
+        self.pick.rows = rows;
         let agents = (in_view && browse == own)
             .then(|| self.thread_agents())
             .flatten()
@@ -642,8 +889,11 @@ impl BunshnApp {
             })
             .unwrap_or_default();
         let agent_now = self.agent_label();
+        let below = has_row || extra.is_some() || !agents.is_empty();
 
         let w = if harnesses.is_empty() { 340. } else { 520. };
+        // Room for "full until 17:05" beside a name.
+        let column = if go { 220. } else { 170. };
         let has_harnesses = !harnesses.is_empty();
         div()
             .flex()
@@ -674,7 +924,7 @@ impl BunshnApp {
                             div()
                                 .id("pick-harnesses")
                                 .flex_none()
-                                .w(px(170.))
+                                .w(px(column))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -718,7 +968,7 @@ impl BunshnApp {
                             ),
                     ),
             )
-            .when(show_effort, |d| {
+            .when(below, |d| {
                 d.child(
                     div()
                         .flex()
@@ -727,14 +977,18 @@ impl BunshnApp {
                         .pt(px(8.))
                         .border_t_1()
                         .border_color(pal.border)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(row_label(&pal, "Effort"))
-                                .children(efforts),
-                        )
+                        .when(has_row, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .h(px(24.))
+                                    .when(picked_here, |d| d.child(row_label(&pal, "Effort")))
+                                    .children(efforts),
+                            )
+                        })
+                        .children(extra)
                         .children(
                             [("Agent", false), ("Subagent", true)]
                                 .map(|(label, sub)| {
@@ -776,8 +1030,16 @@ impl BunshnApp {
                         ),
                 )
             })
+            .children(goes)
             .into_any_element()
     }
+}
+
+/// The harness's default model by name, else "Default".
+fn default_name(env: &crate::env::Env, p: Provider) -> String {
+    let its = env.defaults.iter().find(|(x, ..)| *x == p);
+    let model = its.and_then(|(_, m, _)| m.as_ref());
+    model.map_or_else(|| DEFAULT_MODEL.to_owned(), |m| m.name.clone())
 }
 
 fn section(pal: &Palette, text: &'static str) -> Div {

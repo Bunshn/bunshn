@@ -872,8 +872,10 @@ impl Core {
                 self.blocking_ok(move |store| {
                     refresh(store, &thread_id);
                     let m = started(store, &thread_id)?;
+                    let text = fix_message(&m);
+                    lock(store).offered(&text);
                     Ok(Response::CheckFix {
-                        text: fix_message(&m),
+                        text,
                         files: Vec::new(),
                     })
                 })

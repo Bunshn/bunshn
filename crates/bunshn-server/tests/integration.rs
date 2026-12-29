@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildOf, ChildReport, ClientInfo,
-    ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
+    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildEffort, ChildOf, ChildReport,
+    ClientInfo, ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
     EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
-    Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo,
-    MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState,
-    Project, ProjectId, Provider, Rebased, Request, Response, Role, STEERED, ScratchPage,
-    ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId,
-    ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
+    HarnessModel, Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome,
+    MessageTo, MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus,
+    PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
+    ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
+    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -933,6 +933,11 @@ async fn streamed_text_turn() {
     let (_t, mut r, w) = connect(server.pairing(), Some(0)).await.unwrap();
     assert!(w.snapshot.is_none());
     let mut late = Vec::new();
+    let runs = r.recv().await.unwrap();
+    assert!(matches!(
+        runs,
+        ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))
+    ));
     while late.len() < w.seq as usize {
         match r.recv().await.unwrap() {
             ServerMsg::Event { seq, event } => late.push((seq, event)),
@@ -7846,12 +7851,18 @@ async fn agent_tools_add_and_set_up_projects() {
     let (data, dir, new) = (temp_dir("data"), temp_dir("project"), temp_dir("added"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.prompt("hello [text]").await;
+    // The user names what goes to the projects, so no card.
+    rig.prompt("Use gpt-6-luna on Codex. Then Claude. [text]")
+        .await;
     rig.wait_idle_after_turn().await;
     let me = rig.thread.clone();
+    let effort = Some(bunshn_protocol::Effort::High);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let add = serde_json::json!({"path": new.to_string_lossy(), "one_main_thread": true,
-        "harness": "codex", "model": "m1", "effort": "high"});
+        "harness": "codex", "model": "gpt-6-luna", "effort": "high"});
 
     // Only All access manages projects.
     let set = |access| Request::SetAgentAccess {
@@ -7871,7 +7882,7 @@ async fn agent_tools_add_and_set_up_projects() {
     let p = mcp.tool("add_project", add).await.unwrap();
     assert_eq!(p["one_main_thread"], true, "{p}");
     assert_eq!(p["harness"], "codex", "{p}");
-    assert_eq!(p["model"], "m1", "{p}");
+    assert_eq!(p["model"], "gpt-6-luna", "{p}");
     assert_eq!(p["effort"], "high", "{p}");
     // The same folder, written in another way.
     let again = serde_json::json!({"path": new.join(".").to_string_lossy()});
@@ -7889,7 +7900,7 @@ async fn agent_tools_add_and_set_up_projects() {
     };
     let same = update(serde_json::json!({"harness": "codex", "effort": "default"}));
     let p = mcp.tool("update_project", same).await.unwrap();
-    assert_eq!(p["model"], "m1", "{p}");
+    assert_eq!(p["model"], "gpt-6-luna", "{p}");
     assert!(p["effort"].is_null(), "{p}");
     assert_eq!(p["one_main_thread"], true, "{p}");
     let other = update(serde_json::json!({"harness": "claude", "one_main_thread": false}));
@@ -7902,6 +7913,233 @@ async fn agent_tools_add_and_set_up_projects() {
     server.shutdown().await;
 }
 
+/// An agent's new project runs as the agent does, unasked; what it may not give asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_new_project_starts_with_its_own_settings() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (one, two) = (temp_dir("one"), temp_dir("two"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: Some("claude-sonnet-5-5".into()),
+        permission_mode: PermissionMode::Default,
+    })
+    .await;
+    let effort = Some(bunshn_protocol::Effort::Low);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let add = json!({"path": one.to_string_lossy()});
+    let p = mcp.tool("add_project", add).await.unwrap();
+    assert_eq!(p["model"], "claude-sonnet-5-5", "{p}");
+    assert_eq!(p["effort"], "low", "{p}");
+
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: Some("claude-sonnet-5-5".into()),
+        permission_mode: PermissionMode::Plan,
+    })
+    .await;
+    rig.events.clear();
+    let add = json!({"path": two.to_string_lossy()});
+    let (said, shown) = tokio::join!(mcp.tool("add_project", add), async {
+        let (id, shown) = card(&mut rig, &me, "add_project").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        shown
+    });
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(
+        shown["beyond"],
+        json!([{"setting": "permission_mode", "wanted": "default", "own": "plan"}])
+    );
+    server.shutdown().await;
+}
+
+/// A client hears what the server takes before anything that could let it send a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_come_right_after_the_welcome() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (_tx, mut rx, w) = welcome(server.pairing(), Some(0)).await;
+    assert!(w.snapshot.is_none() && w.seq > 0, "a replay");
+    let first = rx.recv().await.unwrap();
+    assert!(
+        matches!(first, ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))),
+        "{first:?}"
+    );
+    assert!(matches!(rx.recv().await.unwrap(), ServerMsg::Event { .. }));
+    server.shutdown().await;
+}
+
+/// A project whose settings could not all be set is not left behind with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_project_whose_settings_fail_is_not_added() {
+    use serde_json::json;
+    let (data, dir, new) = (temp_dir("data"), temp_dir("project"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let add = json!({"path": new.to_string_lossy(), "steering": "x".repeat(100_000)});
+    let err = mcp.tool("add_project", add).await.unwrap_err();
+    assert!(err.starts_with("no project was added"), "{err}");
+    let list = mcp.tool("list_projects", json!({})).await.unwrap();
+    let projects = list["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{list}");
+    server.shutdown().await;
+}
+
+/// Going back to the harness that the main thread came from must not bring back its old model.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_switch_back_sets_only_what_was_planned() {
+    use serde_json::json;
+    let (data, dir, other) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("use Claude [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let path = other.to_string_lossy().into_owned();
+    let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
+        panic!("project")
+    };
+    let main = p.default_thread_id.clone();
+    rig.call(Request::SetThreadOptions {
+        thread_id: main.clone(),
+        model: Some("claude-opus-9".into()),
+        permission_mode: PermissionMode::Default,
+    })
+    .await;
+    rig.call(Request::SendPrompt {
+        thread_id: main.clone(),
+        text: "hello [text]".into(),
+    })
+    .await;
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == main))
+        .await;
+    rig.call(Request::SetThreadProvider {
+        thread_id: main.clone(),
+        provider: Provider::Codex,
+        model: None,
+    })
+    .await;
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let effort = Some(bunshn_protocol::Effort::Max);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let back = json!({"project": p.id.0, "harness": "claude"});
+    let p = mcp.tool("update_project", back).await.unwrap();
+    assert_eq!(p["harness"], "claude", "{p}");
+    assert!(p["model"].is_null(), "{p}");
+    server.shutdown().await;
+}
+
+/// The user's own automation passes another thread's words on: those send no command.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_passes_on_no_command_that_changes_settings() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let watcher = rig.new_thread("Watcher").await;
+    rig.call(Request::RenameThread {
+        thread_id: me.clone(),
+        title: "/advisor opus".into(),
+    })
+    .await;
+    let trigger = bunshn_protocol::Trigger::TurnEnded {
+        source: me.clone(),
+        children: false,
+        ok: None,
+    };
+    let own = automation(
+        &rig,
+        "/advisor {thread_id}",
+        trigger.clone(),
+        watcher.clone(),
+    );
+    let Response::Automation(own) = rig.call(own).await else {
+        panic!("expected automation")
+    };
+    let req = automation(&rig, "{title}", trigger, watcher);
+    let Response::Automation(a) = rig.call(req).await else {
+        panic!("expected automation")
+    };
+    rig.prompt("go [text]").await;
+    let mut left = vec![own.id.clone(), a.id.clone()];
+    let mut ran = None;
+    while !left.is_empty() {
+        let saved = rig
+            .wait_event(|e| {
+                matches!(e, Event::AutomationSaved(x) if left.contains(&x.id) && x.last_run.is_some())
+            })
+            .await;
+        let Event::AutomationSaved(saved) = saved else {
+            unreachable!()
+        };
+        left.retain(|id| *id != saved.id);
+        if saved.id == own.id {
+            assert_eq!(saved.last_error, None);
+        } else {
+            ran = Some(saved);
+        }
+    }
+    let ran = ran.unwrap();
+    let said = ran.last_error.as_deref();
+    assert!(said.is_some_and(|e| e.contains("only the user")), "{ran:?}");
+    server.shutdown().await;
+}
+
+/// What a client says was pasted, before the prompt on the same connection, is not the user's.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_pasted_is_noted_before_the_prompt_after_it() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let texts = vec!["use Codex".to_owned()];
+    rig.call(Request::NotTyped { texts }).await;
+    rig.prompt("use Codex [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    rig.events.clear();
+    let asks = json!({"prompt": "x [text]", "harness": "codex"});
+    let (said, ()) = tokio::join!(mcp.tool("spawn_thread", asks), async {
+        let (id, _) = card(&mut rig, &me, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+    });
+    assert!(said.is_err(), "{said:?}");
+    server.shutdown().await;
+}
+
 /// Antigravity edits without asking in Default: an agent that asks gives it to no thread there.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
@@ -7910,9 +8148,14 @@ async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
     let (other, new) = (temp_dir("other"), temp_dir("added"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.prompt("hello [text]").await;
+    rig.prompt("use Antigravity [text]").await;
     rig.wait_idle_after_turn().await;
     let me = rig.thread.clone();
+    // As high as it goes, so no effort of another harness's default asks.
+    let effort = Some(bunshn_protocol::Effort::Max);
+    let thread_id = me.clone();
+    rig.call(Request::SetThreadEffort { thread_id, effort })
+        .await;
     let path = other.to_string_lossy().into_owned();
     let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
         panic!("project")
@@ -7928,12 +8171,10 @@ async fn agent_tools_switch_no_thread_to_a_harness_that_may_do_more() {
     let update = json!({"project": p.id.0, "harness": "antigravity", "one_main_thread": true});
     let add = json!({"path": new.to_string_lossy(), "harness": "antigravity"});
     let named = json!({"name": "Notes", "harness": "antigravity"});
-    let spawn = json!({"project": p.id.0, "harness": "antigravity", "prompt": "x [text]"});
     for (tool, args) in [
         ("update_project", &update),
         ("add_project", &add),
         ("add_project", &named),
-        ("spawn_thread", &spawn),
     ] {
         let said = mcp.tool(tool, args.clone()).await;
         let refused = |e: &String| e.contains("edits files without asking");
@@ -8032,6 +8273,130 @@ async fn agent_tools_remove_a_project_only_after_the_user_says_so() {
 }
 
 /// A child gets the mode, access and tools it is started with, never more than its parent has.
+/// The next card of `thread` for `tool`, and what it shows.
+async fn card(
+    rig: &mut Rig,
+    thread: &ThreadId,
+    tool: &str,
+) -> (bunshn_protocol::ApprovalId, serde_json::Value) {
+    let tool = format!("bunshn__{tool}");
+    let asked = rig
+        .wait_event(|e| {
+            matches!(e, Event::ApprovalRequested { thread_id, tool_name, .. }
+                if thread_id == thread && *tool_name == tool)
+        })
+        .await;
+    let Event::ApprovalRequested {
+        approval_id,
+        input_json,
+        ..
+    } = asked
+    else {
+        unreachable!()
+    };
+    // Read once: the next card is another one.
+    rig.events.clear();
+    (approval_id, serde_json::from_str(&input_json).unwrap())
+}
+
+/// Beyond one's own asks, also in Bypass: exactly what the card shows starts, or nothing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_beyond_ones_own_starts_only_after_a_yes() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let options = |permission_mode| Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode,
+    };
+    let low = Request::SetThreadEffort {
+        thread_id: me.clone(),
+        effort: Some(bunshn_protocol::Effort::Low),
+    };
+    rig.call(low).await;
+    rig.call(options(PermissionMode::BypassPermissions)).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let threads = async |mcp: &mut Mcp| {
+        let list = mcp.tool("list_threads", json!({})).await.unwrap();
+        list["threads"].as_array().unwrap().len()
+    };
+    let checkouts = || git_in(&dir, &["worktree", "list"]).lines().count();
+    let asks = json!({"prompt": "the user asked for Codex [text]", "title": "More",
+        "effort": "high", "worktree": true});
+
+    rig.events.clear();
+    let (said, shown) = tokio::join!(mcp.tool("spawn_thread", asks.clone()), async {
+        let (id, shown) = card(&mut rig, &me, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        shown
+    });
+    assert!(said.unwrap_err().contains("the user said no"));
+    assert_eq!(
+        shown["beyond"],
+        json!([{"setting": "effort", "wanted": "high", "own": "low"}])
+    );
+    assert_eq!(shown["task"], "the user asked for Codex [text]");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    // The turn ends while it asks.
+    rig.prompt("[hang]").await;
+    rig.events.clear();
+    let (said, ()) = tokio::join!(mcp.tool("spawn_thread", asks.clone()), async {
+        card(&mut rig, &me, "spawn_thread").await;
+        let thread_id = me.clone();
+        rig.call(Request::Interrupt { thread_id }).await;
+    });
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    // The settings are lowered while it asks: the yes was for something else.
+    rig.call(options(PermissionMode::AcceptEdits)).await;
+    let wider = json!({"prompt": "x [text]", "permission_mode": "bypass", "worktree": true});
+    rig.events.clear();
+    let (said, ()) = tokio::join!(mcp.tool("spawn_thread", wider), async {
+        let (id, _) = card(&mut rig, &me, "spawn_thread").await;
+        rig.call(options(PermissionMode::Plan)).await;
+        rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    });
+    assert!(said.unwrap_err().contains("nothing was started"));
+    assert_eq!((threads(&mut mcp).await, checkouts()), (1, 1));
+
+    rig.call(options(PermissionMode::BypassPermissions)).await;
+    rig.events.clear();
+    let (child, ()) = tokio::join!(mcp.tool("spawn_thread", asks), async {
+        let (id, _) = card(&mut rig, &me, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    });
+    let child = child.unwrap();
+    assert_eq!(child["effort"], "high", "{child}");
+    assert_eq!((threads(&mut mcp).await, checkouts()), (2, 2));
+
+    // The child is measured by what it got. What an agent writes to it is not the user's word.
+    let child = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    let mut its = Mcp::start(&data, &mcp_token(&data, &child));
+    its.tool("wait_thread", json!({"thread_id": me.0}))
+        .await
+        .unwrap_err();
+    let same = json!({"prompt": "x [text]", "effort": "high"});
+    its.tool("spawn_thread", same).await.unwrap();
+    let other = json!({"prompt": "x [text]", "harness": "codex"});
+    rig.events.clear();
+    let (said, shown) = tokio::join!(its.tool("spawn_thread", other), async {
+        let (id, shown) = card(&mut rig, &child, "spawn_thread").await;
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        shown
+    });
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(shown["beyond"][0]["setting"], "harness", "{shown}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_limit_a_child() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -8050,14 +8415,9 @@ async fn agent_tools_limit_a_child() {
     };
     for (bad, why) in [
         (
-            serde_json::json!({"permission_mode": "bypass"}),
-            "wider permission mode",
-        ),
-        (
             serde_json::json!({"permission_mode": "yolo"}),
             "unknown permission_mode",
         ),
-        (serde_json::json!({"access": "all"}), "wider access"),
         (serde_json::json!({"tools": ["sudo"]}), "unknown tool"),
         (serde_json::json!({"tools": "edit"}), "not a list"),
         (
@@ -8114,9 +8474,6 @@ async fn agent_tools_limit_a_child() {
         .say("run_command", serde_json::json!({"command": "echo x"}))
         .await;
     assert!(said.contains("started without run_command"), "{said}");
-    let more = spawn(serde_json::json!({"tools": ["shell"]}));
-    let err = its.tool("spawn_thread", more).await.unwrap_err();
-    assert!(err.contains("you do not have it"), "{err}");
     let grandchild = its.tool("spawn_thread", spawn(serde_json::json!({}))).await;
     assert_eq!(grandchild.unwrap()["tools"].as_array().unwrap().len(), 2);
     // Nor does a harness that cannot be limited get the thread.
@@ -10333,7 +10690,7 @@ async fn agents_make_no_automation_that_may_do_more_than_they() {
     let list = mcp.tool("list_automations", json!({})).await.unwrap();
     assert_eq!(list["automations"], json!(before));
 
-    // The one made before runs on, and the user's own is not held to anything.
+    // The one made before is refused when it fires, and the user's own is not held to anything.
     let trigger = bunshn_protocol::Trigger::Daily { minute: 0, days: 0 };
     let Request::SaveAutomation(mut users) = automation(&rig, "go [text]", trigger, me.clone())
     else {
@@ -10347,16 +10704,24 @@ async fn agents_make_no_automation_that_may_do_more_than_they() {
         .iter()
         .find(|a| a["target"] != format!("thread {}", main.0));
     let old = old.unwrap()["id"].as_str().unwrap().to_owned();
-    for id in [old, users.id] {
-        rig.call(Request::RunAutomation { id }).await;
-        let new = rig
-            .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
-            .await;
-        let Event::ThreadCreated(new) = new else {
-            unreachable!()
-        };
-        assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
-    }
+    rig.events.clear();
+    rig.call(Request::RunAutomation { id: old.clone() }).await;
+    let refused = rig
+        .wait_event(|e| matches!(e, Event::AutomationSaved(a) if a.id == old))
+        .await;
+    let Event::AutomationSaved(refused) = refused else {
+        unreachable!()
+    };
+    let why = refused.last_error.unwrap_or_default();
+    assert!(why.contains("a wider permission mode"), "{why}");
+    rig.call(Request::RunAutomation { id: users.id }).await;
+    let new = rig
+        .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.parent_id.is_none()))
+        .await;
+    let Event::ThreadCreated(new) = new else {
+        unreachable!()
+    };
+    assert_eq!(new.permission_mode, PermissionMode::BypassPermissions);
 
     // Antigravity edits without asking in Default too.
     rig.call(mode(PermissionMode::Default)).await;
@@ -10737,6 +11102,37 @@ async fn lagging_client_is_closed_and_catches_up() {
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     let snap = w.snapshot.expect("snapshot");
     assert!(snap.threads.iter().any(|t| t.title == last_title));
+    server.shutdown().await;
+}
+
+/// The next `RunDefaults` a client is told of.
+async fn next_run_defaults(rx: &mut ClientRx) -> RunDefaults {
+    let read = async {
+        loop {
+            if let ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(d)) = rx.recv().await.unwrap() {
+                return d;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("no run defaults arrived")
+}
+
+/// Sent once on each connection, and to every client after a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_client_hears_of_the_run_defaults() {
+    let data = temp_dir("data");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (_other_tx, mut other, _) = welcome(server.pairing(), None).await;
+    assert_eq!(next_run_defaults(&mut rx).await, RunDefaults::default());
+    assert_eq!(next_run_defaults(&mut other).await, RunDefaults::default());
+    let req = Request::SetChildEffort(ChildEffort::Parent);
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    for rx in [&mut rx, &mut other] {
+        assert_eq!(next_run_defaults(rx).await.children, ChildEffort::Parent);
+    }
     server.shutdown().await;
 }
 
@@ -20277,6 +20673,14 @@ fn loop_logs(data: &Path, rig: &Rig) -> (String, String) {
     (read(&rig.dir), read(&data.join("polish")))
 }
 
+/// The files in the folder where judges are asked, but for the sessions of the fake that was asked
+/// for its models there.
+fn left_in_polish(data: &Path) -> usize {
+    let files = std::fs::read_dir(data.join("polish")).unwrap();
+    let kept = |f: &std::fs::DirEntry| f.file_name() != "fake-acp.sessions";
+    files.map(Result::unwrap).filter(kept).count()
+}
+
 /// A thread of `provider`, whose goals work in Bunshn's loop.
 async fn loop_goals(data: &Path, dir: &Path, provider: Provider) -> (Server, Rig) {
     std::fs::create_dir_all(dir).unwrap();
@@ -20357,8 +20761,7 @@ async fn bunshn_loops_until_a_goal_is_met() {
         assert_eq!((count(&log, "round "), count(&judges, "judge: ")), (3, 3));
         assert!(log.contains("Not yet: 2 is not enough"), "{log}");
         // Each is asked in a folder without a project, and leaves nothing there.
-        let left = std::fs::read_dir(data.join("polish")).unwrap();
-        assert_eq!(left.count(), 1);
+        assert_eq!(left_in_polish(&data), 1);
         // All of it is one turn, with all it cost.
         let over = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
         let turns: Vec<_> = rig.events.iter().filter(over).collect();
@@ -20492,8 +20895,7 @@ async fn what_stops_bunshns_loop() {
         let rounds = count(&loop_logs(&data, &rig).0, "round ");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(count(&loop_logs(&data, &rig).0, "round "), rounds);
-        let kept = std::fs::read_dir(data.join("polish")).unwrap().count();
-        assert_eq!(kept, 1, "its question is gone");
+        assert_eq!(left_in_polish(&data), 1, "its question is gone");
 
         // It got nowhere, or nobody could say.
         for (text, status, n, why) in [
@@ -23536,7 +23938,8 @@ async fn a_codex_with_limited_tools_does_not_ask() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.turn("hello [text]").await;
+    // The user names it, so no card.
+    rig.turn("use Codex [text]").await;
     put(&dir, ".codex/config.toml", "# 1");
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
     for (tools, asks) in [
@@ -25232,7 +25635,7 @@ async fn codex_gets_a_projects_skill_only_after_the_yes() {
     switch(&mut rig, Provider::Codex).await;
     put(&dir, ".codex/config.toml", "# 1");
 
-    let words = "[hang] $new $ship $pdf $doc, not `$doc`, \\$ship or [$ship](/repo/ship/SKILL.md)";
+    let words = "[hang] [left] [left_ends] $new $ship $pdf $doc, not `$doc`, \\$ship or [$ship](/repo/ship/SKILL.md)";
     let own = ["/user/pdf/SKILL.md", "/user/doc/SKILL.md"];
 
     rig.prompt(words).await;
@@ -25288,7 +25691,8 @@ async fn a_codex_sub_thread_gets_a_dollar_skill() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let me = rig.thread.clone();
     // Claude's first turn makes the token of its tools.
-    rig.prompt("[text]").await;
+    // The user names it, so no card.
+    rig.prompt("use Codex [text]").await;
     rig.wait_idle_after_turn().await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let prompt = "Not `$doc`. Read the file with $pdf.";
@@ -25300,5 +25704,455 @@ async fn a_codex_sub_thread_gets_a_dollar_skill() {
     assert!(turn.contains(r#""name":"pdf""#), "{turn}");
     assert!(turn.contains(r#""type":"skill""#), "{turn}");
     assert!(!turn.contains(r#""name":"doc""#), "{turn}");
+    server.shutdown().await;
+}
+
+// ---- what each harness can run with: models, effort levels and its extra mode ----
+
+async fn listed(rig: &mut Rig, provider: Provider) -> Vec<HarnessModel> {
+    let req = Request::HarnessModels { provider };
+    match rig.call(req).await {
+        Response::HarnessModels(models) => models,
+        other => panic!("expected models, got {other:?}"),
+    }
+}
+
+/// A model's row: its id, its levels as the harness words them, its default, its extra mode.
+fn row(m: &HarnessModel) -> String {
+    let efforts = m.efforts.as_ref().map(|l| {
+        let words: Vec<&str> = l.iter().map(|l| l.word.as_str()).collect();
+        words.join(",")
+    });
+    let extra = m.extra.as_ref().map(|x| (&x.name, x.replaces_effort));
+    format!("{} {efforts:?} {:?} {extra:?}", m.id, m.default_effort)
+}
+
+fn rows(models: &[HarnessModel]) -> Vec<String> {
+    models.iter().map(row).collect()
+}
+
+/// What the fake Claude lists and applies when Bunshn asks it in its own folder.
+fn claude_lists(data: &Path) {
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    let model = |value: &str, resolved: &str, levels: &[&str]| {
+        let mut m = serde_json::json!({"value": value, "resolvedModel": resolved,
+            "displayName": value});
+        if !levels.is_empty() {
+            m["supportsEffort"] = true.into();
+            m["supportedEffortLevels"] = levels.into();
+        }
+        m
+    };
+    let models = serde_json::json!([
+        model("default", "claude-opus-5-5", &all),
+        model("opus", "claude-opus-5-5", &all),
+        model("opus47", "claude-opus-4-7", &all),
+        model("sonnet46", "claude-sonnet-4-6", &["high", "max"]),
+        model("haiku45", "claude-haiku-4-5-20251001", &[]),
+    ]);
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("fake-models.json"), models.to_string()).unwrap();
+    let applied = serde_json::json!({"applied": {"model": "claude-opus-5-5",
+        "ultracodeAvailable": true}});
+    std::fs::write(polish.join("fake-settings.json"), applied.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_harness_lists_its_models_and_the_list_is_kept() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = Server::start(Config {
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    let ultracode = r#"Some(("Ultracode", false))"#;
+    let all = r#"Some("low,medium,high,xhigh,max")"#;
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::ClaudeCode).await),
+        [
+            format!("opus {all} Some(Medium) {ultracode}"),
+            format!("opus47 {all} Some(XHigh) {ultracode}"),
+            r#"sonnet46 Some("high,max") Some(High) None"#.to_owned(),
+            r#"haiku45 Some("") None None"#.to_owned(),
+        ]
+    );
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::Codex).await),
+        [
+            format!("gpt-6-luna {all} Some(Medium) None"),
+            format!(r#"gpt-5.6-terra {all} Some(Medium) Some(("Ultra", true))"#),
+            r#"gpt-5.6-luna Some("high,max") Some(High) None"#.to_owned(),
+        ]
+    );
+    assert_eq!(
+        rows(&listed(&mut rig, Provider::OpenCode).await),
+        [
+            r#"opencode-go/glm-5.3-flash Some("low,high") None None"#,
+            r#"opencode-go/astra Some("high,max") None Some(("Persistent", true))"#,
+            r#"opencode-go/nano Some("") None None"#,
+        ]
+    );
+    // Only the model that the session is on says its levels.
+    let grok = listed(&mut rig, Provider::Grok).await;
+    assert_eq!(
+        rows(&grok[..2]),
+        [
+            r#"grok-4.7 Some("low,medium,high,xhigh") Some(High) None"#,
+            "grok-4.7-build-fast None None None",
+        ]
+    );
+    let agy = listed(&mut rig, Provider::Antigravity).await;
+    assert_eq!(
+        row(&agy[0]),
+        r#"gemini-4-neon Some("low,medium,high,xhigh") Some(High) None"#
+    );
+
+    // Asked once, however often a client asks.
+    listed(&mut rig, Provider::ClaudeCode).await;
+    let log = std::fs::read_to_string(data.join("polish/fake-claude.log")).unwrap();
+    assert_eq!(log.matches("args:").count(), 1, "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_that_does_not_list_is_an_error() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("hang-start"), "").unwrap();
+    let mut config = fake_config(&data, Some(dir.join("no-such-claude")));
+    // Long enough for the process to start and say it hangs, also on a busy computer.
+    config.timeouts.models = Duration::from_secs(10);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for (provider, why) in [
+        (Provider::ClaudeCode, "not installed"),
+        (Provider::Grok, "took too long"),
+    ] {
+        let req = Request::HarnessModels { provider };
+        let e = rig.try_call(req).await.unwrap_err();
+        assert!(e.message.contains(why), "{provider:?}: {}", e.message);
+    }
+    // It was ended with the ask.
+    let log = || std::fs::read_to_string(polish.join("fake-acp.log")).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = log().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(log().len(), before);
+    server.shutdown().await;
+}
+
+async fn run_with(rig: &mut Rig, model: &str, effort: Option<Effort>, extra: bool) {
+    let thread_id = rig.thread.clone();
+    let options = Request::SetThreadOptions {
+        thread_id: thread_id.clone(),
+        model: Some(model.into()),
+        permission_mode: PermissionMode::Default,
+    };
+    rig.call(options).await;
+    let thread_id_ = thread_id.clone();
+    let effort = Request::SetThreadEffort {
+        thread_id: thread_id_,
+        effort,
+    };
+    rig.call(effort).await;
+    let extra = Request::SetThreadExtra {
+        thread_id,
+        on: extra,
+    };
+    rig.call(extra).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_gets_the_models_levels_and_the_mode() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    // How the newest Claude was started.
+    let started = |rig: &Rig| {
+        let log = rig.fake_log();
+        let args = log.lines().rfind(|l| l.starts_with("args:"));
+        args.unwrap().to_owned()
+    };
+    // Off is said too: a project's settings file cannot turn it on.
+    rig.turn("[text]").await;
+    assert!(
+        started(&rig).contains(r#""ultracode":false"#),
+        "{}",
+        started(&rig)
+    );
+    listed(&mut rig, Provider::ClaudeCode).await;
+
+    type Case<'a> = (&'a str, Option<Effort>, bool, Option<&'a str>, bool);
+    let cases: [Case; 6] = [
+        ("haiku45", Some(Effort::High), false, None, false),
+        ("sonnet46", Some(Effort::Low), false, Some("high"), false),
+        (
+            "claude-haiku-4-5-20251001",
+            Some(Effort::Max),
+            true,
+            None,
+            false,
+        ),
+        ("opus", Some(Effort::Low), true, Some("low"), true),
+        ("opus", Some(Effort::Low), false, Some("low"), false),
+        ("opus", Some(Effort::Low), true, Some("low"), true),
+    ];
+    for (model, effort, extra, word, ultra) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("[text]").await;
+        let args = started(&rig);
+        let sent = args
+            .split_once("--effort ")
+            .and_then(|a| a.1.split_whitespace().next());
+        assert_eq!(sent, word, "{model} {effort:?}: {args}");
+        let said = format!(r#""ultracode":{ultra}"#);
+        assert!(args.contains(&said), "{model} {extra}: {args}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_max_and_ultra() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    listed(&mut rig, Provider::Codex).await;
+    type Case<'a> = (&'a str, Option<Effort>, bool, &'a str);
+    let cases: [Case; 6] = [
+        ("gpt-6-luna", Some(Effort::Max), false, "max"),
+        ("gpt-5.6-luna", Some(Effort::Low), false, "high"),
+        ("gpt-5.6-terra", Some(Effort::Low), true, "ultra"),
+        ("gpt-5.6-terra", Some(Effort::Low), false, "low"),
+        // It has no such mode: the switch does nothing.
+        ("gpt-6-luna", Some(Effort::High), true, "high"),
+        ("gpt-5.6-terra", None, true, "ultra"),
+    ];
+    let sent = |rig: &Rig| {
+        let log = rig.codex_log();
+        let turn = log.lines().rfind(|l| l.starts_with("turn "));
+        let turn: serde_json::Value = serde_json::from_str(&turn.unwrap()[5..]).unwrap();
+        turn["effort"].as_str().map(str::to_owned)
+    };
+    for (model, effort, extra, word) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("[text]").await;
+        assert_eq!(
+            sent(&rig).as_deref(),
+            Some(word),
+            "{model} {effort:?} {extra}"
+        );
+    }
+    // Codex keeps the effort of the turn before: off again has to say one.
+    run_with(&mut rig, "gpt-5.6-terra", None, false).await;
+    rig.turn("[text]").await;
+    assert_eq!(sent(&rig).as_deref(), Some("medium"));
+    rig.turn("[text]").await;
+    assert_eq!(sent(&rig), None);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_gets_persistent_and_no_variant_from_a_model_name() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    // The variant of the newest request that names a model.
+    let sent = |rig: &Rig| {
+        let log = http_log(rig);
+        let mut named = log
+            .lines()
+            .filter(|l| l.starts_with("create ") || l.starts_with("model "));
+        let line = named.next_back().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
+        body["model"]["variant"].as_str().map(str::to_owned)
+    };
+    let astra = "opencode-go/astra";
+    type Case<'a> = (&'a str, Option<Effort>, bool, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (astra, Some(Effort::Low), false, Some("high")),
+        (astra, Some(Effort::Max), true, Some("persistent")),
+        (astra, None, false, None),
+        (
+            "opencode-go/glm-5.3-flash",
+            Some(Effort::High),
+            true,
+            Some("high"),
+        ),
+        ("opencode-go/glm-5.3-flash#persistent", None, false, None),
+    ];
+    for (model, effort, extra, variant) in cases {
+        run_with(&mut rig, model, effort, extra).await;
+        rig.turn("hello").await;
+        assert_eq!(sent(&rig).as_deref(), variant, "{model} {effort:?} {extra}");
+    }
+    assert!(
+        !http_log(&rig).contains("#persistent"),
+        "{}",
+        http_log(&rig)
+    );
+    server.shutdown().await;
+}
+
+/// The kept lists are in the database: a turn after a restart goes by them, and a client's ask
+/// reads them anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_survives_a_restart_and_a_client_asks_again() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    listed(&mut rig, Provider::ClaudeCode).await;
+    run_with(&mut rig, "haiku45", Some(Effort::High), false).await;
+    let thread = rig.thread.clone();
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    let asks = || {
+        let log = std::fs::read_to_string(data.join("polish/fake-claude.log")).unwrap();
+        log.matches("args:").count()
+    };
+    rig.turn("[text]").await;
+    // It has no levels.
+    assert!(!rig.fake_log().contains("--effort"), "{}", rig.fake_log());
+    assert_eq!(asks(), 1);
+    listed(&mut rig, Provider::ClaudeCode).await;
+    assert_eq!(asks(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_max_after_a_restart_with_no_client_asking() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    listed(&mut rig, Provider::Codex).await;
+    run_with(&mut rig, "gpt-6-luna", Some(Effort::Max), false).await;
+    let thread = rig.thread.clone();
+    server.shutdown().await;
+
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.turn("[text]").await;
+    let log = rig.codex_log();
+    let turn = log.lines().rfind(|l| l.starts_with("turn ")).unwrap();
+    assert!(turn.contains(r#""effort":"max""#), "{turn}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_list_that_does_not_read_is_ignored() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    claude_lists(&data);
+    start_fake(&data).await.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let broken = "INSERT INTO config(key, value) VALUES ('models:claude', '{\"models\":7}')";
+    db.execute(broken, []).unwrap();
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    assert_eq!(listed(&mut rig, Provider::ClaudeCode).await.len(), 4);
+    let sql = "SELECT value FROM config WHERE key = 'models:claude'";
+    let stored: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(stored.contains("haiku45"), "{stored}");
+    server.shutdown().await;
+}
+
+/// A turn of a harness of which nothing is known has it asked, without waiting. One that fails
+/// is left alone for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_has_an_unknown_harness_asked_once_and_does_not_wait() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let polish = data.join("polish");
+    std::fs::create_dir_all(&polish).unwrap();
+    std::fs::write(polish.join("hang-start"), "").unwrap();
+    let mut config = fake_config(&data, None);
+    config.timeouts.models = Duration::from_secs(20);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "grok-4.7").await;
+    // The hanging fake writes its process id for as long as it lives.
+    let asks = || {
+        let log = std::fs::read_to_string(polish.join("fake-acp.log")).unwrap_or_default();
+        // A line may be cut off by the kill.
+        let whole = log.rsplit_once('\n').map_or("", |l| l.0);
+        let all = whole.lines().filter(|l| l.starts_with("not ready "));
+        all.collect::<std::collections::HashSet<_>>().len()
+    };
+    let size = || std::fs::metadata(polish.join("fake-acp.log")).map_or(0, |m| m.len());
+    let grows = async || {
+        let before = size();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        size() > before
+    };
+    rig.turn("[text]").await;
+    let asked = async {
+        while size() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    assert!(asked.is_ok(), "not asked");
+    assert!(grows().await, "the turn waited for the ask");
+    // Given up after `timeouts.models`: a stalled computer is quiet too, but not for this long.
+    let mut quiet = 0;
+    while quiet < 6 {
+        quiet = if grows().await { 0 } else { quiet + 1 };
+    }
+    rig.turn("[text]").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asks(), 1, "asked again after a failure");
+    server.shutdown().await;
+}
+
+/// The limit card's choice: switched and gone on in one step, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_on_with_switches_and_keeps_the_goal_going() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = loop_goals(&data, &dir, Provider::OpenCode).await;
+    rig.prompt("/goal soon [limit 2] [met 4]").await;
+    assert_eq!(goal_rests(&mut rig).await.status, GoalStatus::Limited);
+    let id = rig.thread.clone();
+    let go = |model: String| Request::GoOnWith {
+        thread_id: id.clone(),
+        provider: Provider::Grok,
+        model: Some(model),
+        effort: Some(Effort::High),
+        extra: true,
+    };
+    let before = thread_now(&rig).await;
+    rig.try_call(go("m".repeat(300))).await.unwrap_err();
+    assert_eq!(thread_now(&rig).await, before);
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let count = |sql: &str| -> u32 { db.query_row(sql, [&id.0], |r| r.get(0)).unwrap() };
+    let stops = "SELECT COUNT(*) FROM limit_stops WHERE thread_id = ?1 AND open = 1";
+    let on = "SELECT COUNT(*) FROM thread_extra WHERE thread_id = ?1";
+    assert_eq!((count(stops), count(on)), (1, 0));
+    assert_eq!(
+        goal_of(&rig, &id).await.unwrap().status,
+        GoalStatus::Limited
+    );
+
+    rig.events.clear();
+    assert_eq!(rig.call(go("grok-4.7".into())).await, Response::Ok);
+    goal_goes_on(&mut rig).await;
+    // The new agent counts its own rounds from 1, and its second one fails as `[limit 2]` says.
+    let g = goal_rests(&mut rig).await;
+    assert_eq!(g.rounds.len(), 4, "{g:?}");
+    let t = thread_now(&rig).await;
+    assert_eq!(
+        (t.provider, t.model.as_deref(), t.effort),
+        (Provider::Grok, Some("grok-4.7"), Some(Effort::High))
+    );
+    assert_eq!((count(stops), count(on)), (0, 1));
     server.shutdown().await;
 }

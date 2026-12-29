@@ -58,9 +58,9 @@ On Windows the model mostly writes files with shell commands (`Set-Content`), no
 
 ## Models, effort, agents, plans
 
-- Models: `ListModels` asks `model/list` (hidden models left out; names from `displayName`). `Thread.model` goes in `turn/start.model`.
+- Models: `ListModels` and `HarnessModels` ask `model/list` (hidden models left out; names from `displayName`). `HarnessModels` also reads `supportedReasoningEfforts[{reasoningEffort}]` and `defaultReasoningEffort`; `ultra` in that list is not a level but the extra mode (Ultra). `Thread.model` goes in `turn/start.model`.
 - Defaults: `config/read` `model` and `model_reasoning_effort`, else the `model/list` entry with `isDefault` and its `defaultReasoningEffort` (`defaults::parse_codex`).
-- Effort: `turn/start.effort` gets `low`, `medium` or `high`; Bunshn's `XHigh` and `Max` both send `xhigh`.
+- Effort: `turn/start.effort` gets the model's word for the level, or for the next lower one it has (so `max` where offered). While the model's levels are not known, `Max` sends `xhigh`. With the extra switch on and `ultra` offered it gets `ultra`. Codex keeps the effort of the turn before, so the first turn after that says the thread's effort again, or the model's default.
 - Agents: none. `ListAgents` answers an empty list.
 - Plan mode is only the permission mapping above (no approvals, read-only sandbox); `collaborationMode` is not used. `turn/plan/updated` gives `PlanUpdated`.
 - Skills: `ListCommands` uses `skills/list {cwds}`; a `$name` mention of a known skill adds a `skill` input to the turn. Codex also looks for `$name` in the text by itself, in code and quotes too, so Bunshn puts a zero-width space after the `$` where the name of a listed skill does not count (`skills::for_codex`); every other `$`, as in scripts and paths, stays. Skills with the scope `repo`, and those in the project's `.agents/skills` and `.codex/skills` on disk, count only once the thread has the user's yes to the project's settings and skills as they are now; until then a line in the chat says which one was not loaded. A project with only `.agents/skills` is asked about too; of two with the same name the user's own is taken, by its path.

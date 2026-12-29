@@ -97,6 +97,9 @@ pub struct State {
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,
+    /// The extra mode's switch of the boxes of threads that are still to be made. Kept here only:
+    /// after a restart of the app it is off.
+    pub switches: HashMap<MessageTo, bool>,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
     /// The projects whose requests show in no thread above the one that asks.

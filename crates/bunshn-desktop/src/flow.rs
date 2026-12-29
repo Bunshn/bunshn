@@ -618,6 +618,16 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = crate::theme::palette(cx);
+        let mut area = Textarea::new(input).appearance(false).bordered(false);
+        if let Some((p, _)) = &self.flow.editing {
+            let (app, to) = (cx.entity(), MessageTo::Thread(p.thread_id.clone()));
+            area = area.on_paste(move |item, _, cx| {
+                if let Some(text) = item.text() {
+                    app.update(cx, |app, _| app.remember_paste(&to, text));
+                }
+                false
+            });
+        }
         div()
             .flex()
             .items_center()
@@ -633,12 +643,7 @@ impl BunshnApp {
                 app.input.update(cx, |i, cx| i.focus(window, cx));
                 cx.notify();
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Textarea::new(input).appearance(false).bordered(false)),
-            )
+            .child(div().flex_1().min_w_0().child(area))
             .child(
                 Button::new("queued-save")
                     .ghost()
@@ -661,7 +666,12 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn edit_queued(&mut self, p: QueuedPrompt, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_queued(
+        &mut self,
+        p: QueuedPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = typed_in(&p).0;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -680,7 +690,7 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn save_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((p, input)) = &self.flow.editing else {
             return;
         };
@@ -698,6 +708,7 @@ impl BunshnApp {
         if same {
             return;
         }
+        self.tell_pasted(&MessageTo::Thread(p.thread_id.clone()), cx);
         let req = Request::EditQueuedPrompt {
             thread_id: p.thread_id.clone(),
             id: p.id,

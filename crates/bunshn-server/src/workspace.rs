@@ -10,9 +10,9 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ChildOf, Effort, EphemeralEvent, ErrorCode, FileText, ForgeKind, GitStatus, HarnessInfo,
-    MergeOutcome, MessageTo, PermissionMode, PrState, ProtoError, Provider, Request, Response,
-    Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace, Written,
+    ChildOf, EphemeralEvent, ErrorCode, FileText, ForgeKind, GitStatus, HarnessInfo, MergeOutcome,
+    MessageTo, PermissionMode, PrState, ProtoError, Provider, Request, Response, Thread, ThreadId,
+    ThreadSetup, ThreadStatus, Unsent, Workspace, Written,
 };
 
 use crate::{
@@ -491,7 +491,12 @@ impl Core {
                 };
                 let bin = self.bin(p)?;
                 self.blocking_ok(move |store| {
-                    let data = lock(store).data_dir().to_path_buf();
+                    let (data, effort) = {
+                        let store = lock(store);
+                        let word = |e| store.effort_word(p, model.as_deref(), e);
+                        (store.data_dir().to_path_buf(), effort.and_then(word))
+                    };
+                    let effort = effort.as_deref();
                     generate_commit_message(&data, &bin, p, model.as_deref(), effort, &cwd)
                 })
                 .await
@@ -658,7 +663,8 @@ impl Core {
                 permission_mode: setup.permission_mode,
             });
         }
-        if new && t.effort != setup.effort {
+        // A switch of harness cleared it.
+        if new && (t.effort != setup.effort || t.provider != setup.provider) {
             steps.push(Request::SetThreadEffort {
                 thread_id: thread_id.clone(),
                 effort: setup.effort,
@@ -1079,7 +1085,7 @@ fn generate_commit_message(
     bin: &OsString,
     p: Provider,
     model: Option<&str>,
-    effort: Option<Effort>,
+    effort: Option<&str>,
     cwd: &Path,
 ) -> Result<Response, ProtoError> {
     let diff = git::diff_for_message(cwd, 30_000).map_err(git_err)?;

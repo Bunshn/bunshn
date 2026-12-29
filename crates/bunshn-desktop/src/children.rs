@@ -41,12 +41,15 @@ impl BunshnApp {
         let Some(parent) = parent.cloned() else {
             return;
         };
+        // A side chat has none; the server gives the others the parent's.
+        let extra = !matches!(child, ChildOf::Side(_)) && self.thread_extra(&parent);
         let draft = Draft {
             project_id: parent.project_id,
             provider: parent.provider,
             model: parent.model,
             mode: parent.permission_mode,
             effort: parent.effort,
+            extra,
             child: Some(child),
         };
         // Not over an edit of it that was left unsent.

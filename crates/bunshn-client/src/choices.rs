@@ -1,6 +1,9 @@
 //! What a thread can run with, and the names of it: the same in every Bunshn app.
 
-use bunshn_protocol::{Effort, ModelInfo, PermissionMode, Provider};
+use bunshn_protocol::{
+    Effort, EffortLevel, EphemeralEvent, HarnessModel, ModelInfo, PermissionMode, Provider,
+    RunDefaults,
+};
 
 /// Well-known MCP servers on the web, to pick by name. All let an app they do not know sign the
 /// user in, except GitHub, which needs a key. The ignored server test
@@ -126,6 +129,98 @@ pub fn effort_label(e: Option<Effort>) -> &'static str {
     its.map_or("Default", |(l, _)| l)
 }
 
+/// The steps of the Effort row under "Default", as `(label, level)`. `efforts` is
+/// `HarnessModel::efforts`: `None` (not said) gives all of the scale, an empty list no row.
+pub fn effort_levels(efforts: Option<&[EffortLevel]>) -> Vec<(String, Effort)> {
+    let has = |e| efforts.is_none_or(|all| all.iter().any(|l| l.effort == e));
+    let scale = EFFORTS.iter().filter_map(|(_, e)| *e);
+    scale
+        .filter(|e| has(*e))
+        .map(|e| (level_label(e, efforts), e))
+        .collect()
+}
+
+/// A step of the scale by name: "None" or "Minimal" where that word stands in for Low.
+fn level_label(effort: Effort, efforts: Option<&[EffortLevel]>) -> String {
+    let word = efforts
+        .unwrap_or_default()
+        .iter()
+        .find(|l| l.effort == effort)
+        .map(|l| l.word.as_str());
+    match word {
+        Some(w @ ("none" | "minimal")) => effort_word(w),
+        _ => effort_label(Some(effort)).to_owned(),
+    }
+}
+
+/// What runs for `wanted` on a model with `efforts`: that level, else the next lower one, else
+/// the lowest it has. `None`: it has no levels.
+pub fn nearest_level(wanted: Effort, efforts: Option<&[EffortLevel]>) -> Option<Effort> {
+    let Some(all) = efforts else {
+        return Some(wanted);
+    };
+    let has = || all.iter().map(|l| l.effort);
+    let lower = has().filter(|e| *e as u8 <= wanted as u8);
+    lower
+        .max_by_key(|e| *e as u8)
+        .or_else(|| has().min_by_key(|e| *e as u8))
+}
+
+/// "Default (Medium)", naming the level only when the model says it.
+pub fn default_effort_label(default: Option<Effort>) -> String {
+    match default {
+        Some(_) => format!("Default ({})", effort_label(default)),
+        None => effort_label(None).to_owned(),
+    }
+}
+
+/// What the selector's button says after the model's name: the effort that will run, then the
+/// extra mode's name when it is on. `model` is `None` while it is not listed.
+pub fn effort_parts(
+    model: Option<&HarnessModel>,
+    picked: Option<Effort>,
+    extra_on: bool,
+) -> Vec<String> {
+    let extra = model.and_then(|m| m.extra.as_ref()).filter(|_| extra_on);
+    if let Some(x) = extra.filter(|x| x.replaces_effort) {
+        return vec![x.name.clone()];
+    }
+    let efforts = model.and_then(|m| m.efforts.as_deref());
+    let effort = match picked {
+        Some(wanted) => nearest_level(wanted, efforts).map(|e| level_label(e, efforts)),
+        None => model
+            .and_then(|m| m.default_effort)
+            .filter(|_| !efforts.is_some_and(<[_]>::is_empty))
+            .map(|d| default_effort_label(Some(d))),
+    };
+    effort
+        .into_iter()
+        .chain(extra.map(|x| x.name.clone()))
+        .collect()
+}
+
+/// What this connection's server said about what new threads run on. Make a new one for each
+/// connection.
+#[derive(Debug, Default)]
+pub struct ServerRuns(Option<RunDefaults>);
+
+impl ServerRuns {
+    /// True if `event` was about this.
+    pub fn hear(&mut self, event: &EphemeralEvent) -> bool {
+        let EphemeralEvent::RunDefaults(runs) = event else {
+            return false;
+        };
+        self.0 = Some(runs.clone());
+        true
+    }
+
+    /// `None` until the server said it: only then may the requests of `RunDefaults` be sent, as
+    /// an older server ends the connection on them.
+    pub fn get(&self) -> Option<&RunDefaults> {
+        self.0.as_ref()
+    }
+}
+
 /// A harness's own word for an effort (`Response::DefaultModel`) as the choices name it.
 pub fn effort_word(word: &str) -> String {
     let mut c = word.chars();
@@ -239,6 +334,119 @@ mod tests {
         assert!(matches("opencode/Claude-Sonnet-5-5", "sonnet claude"));
         assert!(!matches("gpt-6-luna", "sonnet"));
         assert!(matches("anything", "  "));
+    }
+
+    /// Levels as a server sends them; a word other than the scale's stands in for Low.
+    fn levels(words: &[&str]) -> Vec<EffortLevel> {
+        let level = |w: &&str| EffortLevel {
+            effort: match *w {
+                "medium" => Effort::Medium,
+                "high" => Effort::High,
+                "xhigh" => Effort::XHigh,
+                "max" => Effort::Max,
+                _ => Effort::Low,
+            },
+            word: (*w).into(),
+        };
+        words.iter().map(level).collect()
+    }
+
+    #[test]
+    fn the_effort_row_has_the_levels_of_the_model() {
+        let all = ["Low", "Medium", "High", "Extra high", "Max"];
+        let cases: [(Option<&[&str]>, &[&str]); 5] = [
+            (None, &all),
+            (Some(&[]), &[]),
+            (Some(&["max", "high"]), &["High", "Max"]),
+            (Some(&["none", "high"]), &["None", "High"]),
+            (Some(&["minimal", "medium"]), &["Minimal", "Medium"]),
+        ];
+        for (has, want) in cases {
+            let has = has.map(levels);
+            let row = effort_levels(has.as_deref());
+            let row: Vec<&str> = row.iter().map(|(l, _)| l.as_str()).collect();
+            assert_eq!(row, want, "{has:?}");
+        }
+    }
+
+    #[test]
+    fn a_level_a_model_lacks_runs_the_next_lower_else_the_lowest() {
+        use Effort::{High, Low, Max, Medium, XHigh};
+        type Case<'a> = (Effort, Option<&'a [&'a str]>, Option<Effort>);
+        let cases: [Case; 8] = [
+            (Low, Some(&["high", "max"]), Some(High)),
+            (XHigh, Some(&["high", "max"]), Some(High)),
+            (Max, Some(&["max", "high"]), Some(Max)),
+            (Medium, Some(&["none", "high"]), Some(Low)),
+            (High, Some(&["none", "high"]), Some(High)),
+            (High, Some(&[]), None),
+            (XHigh, None, Some(XHigh)),
+            (Low, None, Some(Low)),
+        ];
+        for (wanted, has, want) in cases {
+            let has = has.map(levels);
+            assert_eq!(
+                nearest_level(wanted, has.as_deref()),
+                want,
+                "{wanted:?} {has:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_button_says_what_will_run() {
+        use Effort::{High, Low, Medium};
+        let model =
+            |efforts: Option<&[&str]>, default_effort, replaces: Option<bool>| HarnessModel {
+                id: "m".into(),
+                name: "M".into(),
+                efforts: efforts.map(levels),
+                default_effort,
+                extra: replaces.map(|replaces_effort| bunshn_protocol::ExtraMode {
+                    name: "Ultra".into(),
+                    note: String::new(),
+                    replaces_effort,
+                }),
+            };
+        let plain = model(None, Some(Medium), None);
+        let high = model(Some(&["high", "max"]), None, None);
+        let none = model(Some(&[]), Some(Medium), None);
+        let beside = model(None, None, Some(false));
+        let instead = model(None, None, Some(true));
+        type Case<'a> = (
+            Option<&'a HarnessModel>,
+            Option<Effort>,
+            bool,
+            &'a [&'a str],
+        );
+        let cases: [Case; 11] = [
+            (None, None, false, &[]),
+            (None, Some(Low), false, &["Low"]),
+            (Some(&plain), None, false, &["Default (Medium)"]),
+            (Some(&plain), Some(High), true, &["High"]),
+            (Some(&high), None, false, &[]),
+            (Some(&high), Some(Low), false, &["High"]),
+            (Some(&none), Some(High), false, &[]),
+            (Some(&none), None, false, &[]),
+            (Some(&beside), Some(High), true, &["High", "Ultra"]),
+            (Some(&instead), Some(High), true, &["Ultra"]),
+            (Some(&instead), Some(High), false, &["High"]),
+        ];
+        for (m, picked, on, want) in cases {
+            assert_eq!(effort_parts(m, picked, on), want, "{m:?} {picked:?} {on}");
+        }
+        assert_eq!(default_effort_label(None), "Default");
+        assert_eq!(default_effort_label(Some(Medium)), "Default (Medium)");
+    }
+
+    /// An older server never says `RunDefaults`, and ends the connection on the new requests.
+    #[test]
+    fn only_a_server_that_said_run_defaults_may_be_asked() {
+        let mut runs = ServerRuns::default();
+        assert!(!runs.hear(&EphemeralEvent::ListsSkills));
+        assert!(runs.get().is_none());
+        assert!(runs.hear(&EphemeralEvent::RunDefaults(RunDefaults::default())));
+        assert_eq!(runs.get(), Some(&RunDefaults::default()));
     }
 
     #[test]

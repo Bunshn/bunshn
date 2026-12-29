@@ -220,10 +220,9 @@ pub fn prepare_fix(
             size: log.len() as u64,
         });
     }
-    Ok(Response::CheckFix {
-        text: message(&run, name, code, !files.is_empty()),
-        files,
-    })
+    let text = message(&run, name, code, !files.is_empty());
+    lock(store).offered(&text);
+    Ok(Response::CheckFix { text, files })
 }
 
 /// What the action printed, as a file for an agent: anything it ran can have written it.

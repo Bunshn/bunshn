@@ -250,7 +250,12 @@ impl BunshnApp {
                     image_file(image)
                 })
             }
-            None => return false,
+            None => {
+                if let Some(text) = item.text() {
+                    self.remember_paste(to, text);
+                }
+                return false;
+            }
         }
         true
     }

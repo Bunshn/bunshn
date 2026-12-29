@@ -9,7 +9,7 @@ use std::{
 };
 
 use bunshn_client::limits::{self, Model, Ring};
-use bunshn_protocol::{LimitStop, Provider, Request, ThreadId};
+use bunshn_protocol::{Effort, LimitStop, Provider, Request, RunsWith, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -23,6 +23,7 @@ use crate::{
     BunshnApp,
     env::{Env, EnvId},
     limits::when,
+    modelpick::PickTarget,
     providers,
     sidebar::icon,
     theme::{Palette, glyph, palette, text},
@@ -40,6 +41,17 @@ pub struct Stops {
     asked: RefCell<Option<ThreadId>>,
     /// A redraw is due for the minutes on the card.
     ticking: Cell<bool>,
+    /// What the card's picker has picked.
+    pick: Option<GoPick>,
+    /// Told to go on, and the stop has not changed since.
+    going: HashSet<ThreadId>,
+    /// Why the server would not.
+    failed: Vec<(ThreadId, String)>,
+}
+
+pub(crate) struct GoPick {
+    pub thread: ThreadId,
+    pub runs: RunsWith,
 }
 
 impl Stops {
@@ -122,6 +134,8 @@ impl BunshnApp {
     /// What a machine says of all its threads, which are `of`.
     pub(crate) fn put_stops(&mut self, of: &HashSet<ThreadId>, new: Vec<LimitStop>) {
         self.stops.by.retain(|id, _| !of.contains(id));
+        // What was on its way went with the connection.
+        self.stops.going.retain(|id| !of.contains(id));
         let new = new.into_iter().map(|s| (s.thread_id.clone(), s));
         self.stops.by.extend(new);
     }
@@ -132,6 +146,10 @@ impl BunshnApp {
         id: ThreadId,
         stop: Option<LimitStop>,
     ) -> Option<LimitStop> {
+        self.stops.going.remove(&id);
+        if stop.is_none() {
+            self.stops.failed.retain(|(x, _)| *x != id);
+        }
         match stop {
             Some(s) => self.stops.by.insert(id, s),
             None => self.stops.by.remove(&id),
@@ -255,11 +273,17 @@ impl BunshnApp {
         let now = now();
         let (title, line) = words(s, providers::label(t.provider), now);
         let id = &s.thread_id;
+        let going = self.stops.going.contains(id);
         let button = |key: &'static str, label: String, req: Request| {
+            let goes = matches!(req, Request::GoOn { .. });
+            let id = id.clone();
             Button::new(key)
                 .label(label)
-                .disabled(!live)
-                .on_click(cx.listener(move |app, _, _, cx| app.fire(req.clone(), cx)))
+                .disabled(!live || (goes && going))
+                .on_click(cx.listener(move |app, _, _, cx| match goes {
+                    true => app.go_on(id.clone(), req.clone(), cx),
+                    false => app.fire(req.clone(), cx),
+                }))
         };
         let go_on = Request::GoOn {
             thread_id: id.clone(),
@@ -289,8 +313,11 @@ impl BunshnApp {
                 None => button("go-on-now", "Go on now".into(), go_on),
             };
             acts.push(first.primary().into_any_element());
-            if !others.is_empty() {
-                acts.push(self.other_harness(id, &env_id, others, live, cx));
+            // An older server is told only which harness.
+            if env.runs.get().is_some() {
+                acts.push(self.go_on_with(live && !going, cx));
+            } else if !others.is_empty() {
+                acts.push(self.other_harness(id, &env_id, others, live && !going, cx));
             }
         }
         let planned = s.resume_at.is_some();
@@ -355,6 +382,13 @@ impl BunshnApp {
                             .text_color(pal.muted_fg)
                             .child(line),
                     )
+                    .children(self.go_error().map(|why| {
+                        div()
+                            .debug_selector(|| "stop-error".into())
+                            .text_size(px(text::SM))
+                            .text_color(pal.error_fg)
+                            .child(why.to_owned())
+                    }))
                     .child(
                         div()
                             .flex()
@@ -364,6 +398,20 @@ impl BunshnApp {
                             .children(acts),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// The one picker for harness, model, effort and extra mode, with "Go on" below.
+    fn go_on_with(&self, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let trigger = Button::new("go-on-with")
+            .icon(icon("bot"))
+            .label("Switch harness or model")
+            .dropdown_caret(true)
+            .disabled(!live);
+        let pick = self.pick_popover(PickTarget::GoOn, trigger, 260., Anchor::BottomLeft, cx);
+        div()
+            .debug_selector(|| "go-on-pick".into())
+            .child(pick)
             .into_any_element()
     }
 
@@ -405,12 +453,12 @@ impl BunshnApp {
                     });
                     m.item(item.on_click(move |_, _, cx| {
                         app.update(cx, |app, cx| {
-                            (app.last_provider, app.last_model) = (p, None);
+                            app.last_provider = p;
                             let req = Request::GoOn {
                                 thread_id: id.clone(),
                                 provider: Some(p),
                             };
-                            app.fire(req, cx);
+                            app.go_on(id.clone(), req, cx);
                         });
                     }))
                 })
@@ -419,7 +467,7 @@ impl BunshnApp {
     }
 
     /// "93% left", "full until 17:05", "API key" or "unknown", and whether it is full.
-    fn room(&self, env: &EnvId, p: Provider) -> (String, bool) {
+    pub(crate) fn room(&self, env: &str, p: Provider) -> (String, bool) {
         let unknown = || ("unknown".to_owned(), false);
         let Some(env) = self.env(env) else {
             return unknown();
@@ -442,13 +490,163 @@ impl BunshnApp {
     }
 }
 
+impl BunshnApp {
+    /// Open the card's picker, as its button does.
+    #[cfg(test)]
+    pub(crate) fn open_go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_pick(PickTarget::GoOn, window, cx);
+        cx.notify();
+    }
+
+    /// What is picked for the stopped thread on screen.
+    pub(crate) fn go_pick(&self) -> Option<&GoPick> {
+        let pick = self.stops.pick.as_ref();
+        pick.filter(|g| {
+            self.stop_on_screen()
+                .is_some_and(|s| s.thread_id == g.thread)
+        })
+    }
+
+    /// The picker opens with what the thread runs with now. Only a server that announced
+    /// `RunDefaults` can be told a pick.
+    pub(crate) fn start_go_pick(&mut self, cx: &mut Context<Self>) {
+        self.stops.pick = None;
+        if self.stop_on_screen().is_none() {
+            return;
+        }
+        let Some(t) = self.selected_thread() else {
+            return;
+        };
+        let env = self.env_of_project(&t.project_id);
+        if env.runs.get().is_none() {
+            return;
+        }
+        let env_id = env.cfg.id.clone();
+        let (thread, own) = (t.id.clone(), t.provider);
+        let runs = RunsWith {
+            provider: own,
+            model: t.model.clone(),
+            effort: t.effort,
+            extra: self.thread_extra(t),
+        };
+        self.stops.pick = Some(GoPick { thread, runs });
+        // For the room beside its own harness too.
+        self.limits_ask(&env_id, own, false, true, cx);
+        for (_, p) in self.enabled_providers(None) {
+            self.limits_ask(&env_id, p, false, true, cx);
+        }
+    }
+
+    /// Another harness starts from your defaults for it; the thread's own keeps what it has.
+    pub(crate) fn pick_go(
+        &mut self,
+        provider: Provider,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picked) = self.go_pick().map(|g| g.runs.clone()) else {
+            return;
+        };
+        let own = self.selected_thread().filter(|t| t.provider == provider);
+        let runs = match own {
+            _ if picked.provider == provider => picked,
+            Some(t) => RunsWith {
+                provider,
+                model: None,
+                effort: t.effort,
+                extra: self.thread_extra(t),
+            },
+            None => self.user_runs(provider),
+        };
+        if let Some(g) = &mut self.stops.pick {
+            g.runs = RunsWith { model, ..runs };
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_go_effort(&mut self, effort: Option<Effort>, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.stops.pick {
+            g.runs.effort = effort;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_go_extra(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.stops.pick {
+            g.runs.extra = on;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn go_on_picked(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.go_pick() else { return };
+        let (thread_id, runs) = (g.thread.clone(), g.runs.clone());
+        self.pick.open = None;
+        self.last_provider = runs.provider;
+        let req = Request::GoOnWith {
+            thread_id: thread_id.clone(),
+            provider: runs.provider,
+            model: runs.model,
+            effort: runs.effort,
+            extra: runs.extra,
+        };
+        self.go_on(thread_id, req, cx);
+    }
+
+    /// Whether the thread on screen is already on its way.
+    pub(crate) fn going_on(&self) -> bool {
+        let stop = self.stop_on_screen();
+        stop.is_some_and(|s| self.stops.going.contains(&s.thread_id))
+    }
+
+    /// Why the thread on screen did not go on.
+    pub(crate) fn go_error(&self) -> Option<&str> {
+        let id = &self.stop_on_screen()?.thread_id;
+        let failed = self.stops.failed.iter().find(|(x, _)| x == id);
+        failed.map(|(_, why)| why.as_str())
+    }
+
+    /// Send what makes a stopped thread go on, once until it is answered and the stop changes.
+    fn go_on(&mut self, id: ThreadId, req: Request, cx: &mut Context<Self>) {
+        if self.stops.going.contains(&id) {
+            return;
+        }
+        let Some(rx) = self.dispatch(req) else {
+            return;
+        };
+        self.stops.going.insert(id.clone());
+        self.stops.failed.retain(|(x, _)| *x != id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = rx.recv().await.ok();
+            this.update(cx, |app, cx| {
+                match reply {
+                    // The card goes, or says something new.
+                    Some(Ok(_)) => return,
+                    Some(Err(why)) if app.stops.by.contains_key(&id) => {
+                        app.stops.failed.push((id.clone(), why));
+                    }
+                    other => app.on_reply(other, cx),
+                }
+                app.stops.going.remove(&id);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Event, LimitStop, Request, ThreadId};
-    use gpui_kit::{Context, TestAppContext};
+    use bunshn_protocol::{
+        Effort, EphemeralEvent, Event, HarnessInfo, LimitStop, Provider, Request, Response,
+        ThreadId, ThreadStatus,
+    };
+    use gpui_kit::{Context, Entity, TestAppContext, VisualTestContext};
 
     use super::{AFTER, TRIES, now, span, words};
-    use crate::{BunshnApp, drawn, env::EnvConfig, net::NetEvent};
+    use crate::{BunshnApp, drawn, env::EnvConfig, net::NetEvent, net::Status};
 
     fn stop() -> LimitStop {
         LimitStop {
@@ -561,5 +759,152 @@ mod tests {
         assert_eq!(hear(changed(Some(stop()))), (true, false));
         assert_eq!(hear(Event::AutoResumeChanged { on: true }), (true, true));
         assert_eq!(hear(changed(None)), (false, true));
+    }
+
+    type Sent = async_channel::Receiver<crate::net::Cmd>;
+
+    /// Thread "t1" on Claude Code, stopped by a limit; Codex is installed too.
+    fn stopped(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext, Sent) {
+        let (app, cx) = drawn::app(cx);
+        let (cmds, sent) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let installed = |provider| HarnessInfo {
+                provider,
+                path: String::new(),
+                version: Some("1".into()),
+            };
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = Status::Connected;
+            app.envs[0].harnesses = Some(vec![
+                installed(Provider::ClaudeCode),
+                installed(Provider::Codex),
+            ]);
+            app.put_project(env.clone(), drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.threads[0].status = ThreadStatus::Idle;
+            app.selected = Some(app.threads[0].id.clone());
+            let event = Event::LimitStopChanged {
+                thread_id: ThreadId("t1".into()),
+                stop: Some(stop()),
+            };
+            app.apply(env, NetEvent::Event(event), window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (app, cx, sent)
+    }
+
+    fn announce(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let event = EphemeralEvent::RunDefaults(Default::default());
+            app.apply(env, NetEvent::Ephemeral(event), window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// The requests that make the thread go on, answered with `answer`.
+    fn goes(
+        sent: &Sent,
+        cx: &mut VisualTestContext,
+        answer: Option<Result<Response, String>>,
+    ) -> Vec<Request> {
+        cx.run_until_parked();
+        let mut all = Vec::new();
+        while let Ok(cmd) = sent.try_recv() {
+            if matches!(cmd.req, Request::GoOn { .. } | Request::GoOnWith { .. }) {
+                match &answer {
+                    Some(a) => drop(cmd.reply.try_send(a.clone())),
+                    None => std::mem::forget(cmd.reply),
+                }
+                all.push(cmd.req);
+            } else {
+                std::mem::forget(cmd.reply);
+            }
+        }
+        cx.run_until_parked();
+        all
+    }
+
+    fn open(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+        app.update_in(cx, |app, window, cx| app.open_go_on(window, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn what_is_picked_on_the_card_goes_on_with_go_on(cx: &mut TestAppContext) {
+        let (app, cx, sent) = stopped(cx);
+        announce(&app, cx);
+        open(&app, cx);
+        app.update(cx, |app, cx| {
+            app.pick_go(Provider::Codex, Some("gpt".into()), cx);
+            app.set_go_effort(Some(Effort::High), cx);
+            app.set_go_extra(true, cx);
+        });
+        assert!(goes(&sent, cx, None).is_empty(), "a pick sends nothing");
+        app.update(cx, |app, cx| {
+            app.go_on_picked(cx);
+            app.go_on_picked(cx);
+        });
+        let want = Request::GoOnWith {
+            thread_id: ThreadId("t1".into()),
+            provider: Provider::Codex,
+            model: Some("gpt".into()),
+            effort: Some(Effort::High),
+            extra: true,
+        };
+        assert_eq!(goes(&sent, cx, Some(Ok(Response::Ok))), [want]);
+        // Until the stop changes, nothing goes again.
+        app.update(cx, |app, cx| app.go_on_picked(cx));
+        assert!(goes(&sent, cx, None).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_same_harness_can_go_on_with_another_model(cx: &mut TestAppContext) {
+        let (app, cx, sent) = stopped(cx);
+        announce(&app, cx);
+        app.update(cx, |app, _| app.threads[0].effort = Some(Effort::Low));
+        open(&app, cx);
+        app.update(cx, |app, cx| {
+            app.pick_go(Provider::ClaudeCode, Some("sonnet".into()), cx);
+            app.go_on_picked(cx);
+        });
+        let got = goes(&sent, cx, None);
+        let [Request::GoOnWith { model, effort, .. }] = &got[..] else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            (model.as_deref(), *effort),
+            (Some("sonnet"), Some(Effort::Low))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_refusal_keeps_the_card_and_says_why(cx: &mut TestAppContext) {
+        let (app, cx, sent) = stopped(cx);
+        announce(&app, cx);
+        open(&app, cx);
+        app.update(cx, |app, cx| app.go_on_picked(cx));
+        assert_eq!(goes(&sent, cx, Some(Err("no such model".into()))).len(), 1);
+        app.update(cx, |app, _| {
+            assert_eq!(app.go_error(), Some("no such model"))
+        });
+        assert!(cx.debug_bounds("stop-card").is_some());
+        assert!(cx.debug_bounds("stop-error").is_some());
+        open(&app, cx);
+        app.update(cx, |app, cx| app.go_on_picked(cx));
+        assert_eq!(goes(&sent, cx, None).len(), 1, "it can be tried again");
+    }
+
+    #[gpui_kit::test]
+    fn only_a_server_that_announced_gets_the_picker(cx: &mut TestAppContext) {
+        let (app, cx, sent) = stopped(cx);
+        assert!(cx.debug_bounds("go-on-pick").is_none());
+        app.update(cx, |app, cx| app.go_on_picked(cx));
+        assert!(goes(&sent, cx, None).is_empty());
+        announce(&app, cx);
+        assert!(cx.debug_bounds("go-on-pick").is_some());
     }
 }

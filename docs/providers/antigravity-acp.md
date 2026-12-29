@@ -25,6 +25,7 @@ agy [--add-dir DIR ...] acp --stdio [--dangerously-skip-permissions]
   - `mode` (`category: "mode"`): `default`, `accept-edits`, `auto`, `plan`.
 - `ListModels` reads the `model` config option. `ListAgents` stays empty because Antigravity's `mode` option selects execution and permission modes rather than custom agents.
 - Effort is applied through `session/set_config_option { configId: "thought_level" }` after the model is set.
+- `HarnessModels` opens a session in `<data>/polish` without a prompt and says the levels of the current model only: nothing recorded shows that they change with the model (not tried, Antigravity is not installed here).
 - Right after `session/new`, `agy acp` emits `available_commands_update` with its slash commands and discovered workspace and global skills, plus an initial `usage_update { used: 0, size }`.
 - **Restart triggers:** changing the model, effort, permission mode, or extra project folders restarts the process on the next turn and resumes with `session/load`.
 

@@ -35,6 +35,7 @@ mod lsp;
 mod marketplaces;
 pub mod mcp;
 mod merge;
+mod models;
 mod moving;
 mod near;
 mod notes;
@@ -61,6 +62,7 @@ mod skill_check;
 mod skills;
 mod speak;
 mod stash;
+mod stated;
 pub mod stdio;
 mod store;
 mod suggest;
@@ -161,6 +163,8 @@ pub struct Timeouts {
     pub limits_again: Duration,
     /// How often what is due is looked for.
     pub tick: Duration,
+    /// How long a harness may take to list its models (`Request::HarnessModels`).
+    pub models: Duration,
 }
 
 impl Default for Timeouts {
@@ -171,6 +175,7 @@ impl Default for Timeouts {
             hello: HELLO_TIMEOUT,
             limits_again: Duration::from_secs(10),
             tick: Duration::from_secs(20),
+            models: Duration::from_secs(45),
         }
     }
 }
@@ -187,6 +192,11 @@ enum IfRestarting {
     /// The user has a thread that a usage limit stopped go on now, in Bunshn's words. `goal`: the
     /// limit stopped its goal too, which goes on with it.
     GoOn { goal: bool },
+    /// `GoOn` on what the user picked (`Request::GoOnWith`), which is set as the turn begins.
+    GoOnWith {
+        goal: bool,
+        to: bunshn_protocol::RunsWith,
+    },
     /// It works on the thread's goal, because a user said so (`goal.rs`). `again`: by itself,
     /// since the user changed the goal, unless it was stopped meanwhile.
     Goal { again: bool },
@@ -210,6 +220,10 @@ struct Core {
     antigravity: AcpAdapter,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
+    /// Held while a harness is asked for its models; in it, when the last ask failed.
+    asking: [Arc<tokio::sync::Mutex<Option<std::time::Instant>>>; 5],
+    /// This core, for what it does in the background.
+    me: std::sync::OnceLock<std::sync::Weak<Core>>,
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
@@ -342,7 +356,9 @@ impl Core {
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
-            IfRestarting::Resume | IfRestarting::GoOn { .. } => false,
+            IfRestarting::Resume | IfRestarting::GoOn { .. } | IfRestarting::GoOnWith { .. } => {
+                false
+            }
             IfRestarting::Goal { .. } => true,
         };
         let queued = match &keep {
@@ -350,6 +366,10 @@ impl Core {
             _ => None,
         };
         let answer = queued.is_some_and(|q| q.answer);
+        let keep_goal = match &keep {
+            IfRestarting::Goal { again } => Some(*again),
+            _ => None,
+        };
         let from = match (user, answer) {
             _ if matches!(keep, IfRestarting::Goal { .. }) => Whose::Other,
             (true, false) => Whose::User(queued.map_or_else(store::now_ms, |q| q.written)),
@@ -385,6 +405,8 @@ impl Core {
         if commands::is_clear(&text) && (user || !lock(&self.store).asks(&thread_id)) {
             return self.clear_context(&thread_id, &text).await;
         }
+        // Its harness changed: the agent it had must not stay.
+        let mut switched = false;
         let (ctx, turn_id) = {
             let mut store = lock(&self.store);
             if !user && store.asks(&thread_id) {
@@ -399,10 +421,13 @@ impl Core {
             }
             // A goal that a usage limit held up goes on with its thread, if it is the user or the
             // user's plan that has it go on. Not by the text: anybody can write that.
-            let by_user = matches!(keep, IfRestarting::Resume | IfRestarting::GoOn { .. });
+            let by_user = matches!(
+                keep,
+                IfRestarting::Resume | IfRestarting::GoOn { .. } | IfRestarting::GoOnWith { .. }
+            );
             let held = match keep {
                 IfRestarting::Resume => store.goal_limited(&thread_id),
-                IfRestarting::GoOn { goal } => goal,
+                IfRestarting::GoOn { goal } | IfRestarting::GoOnWith { goal, .. } => goal,
                 _ => false,
             };
             // The same for one that waits for its worktree (`setup.rs`).
@@ -415,13 +440,18 @@ impl Core {
                     IfRestarting::GoOn { goal: false } => {
                         store.queue_prompt(&thread_id, &text, false)
                     }
-                    IfRestarting::GoOn { .. } | IfRestarting::Goal { .. } => {
-                        Err(bad(match store.restarting {
-                            true => "Bunshn is restarting to update",
-                            false => "the thread waits for its worktree",
-                        }))
-                    }
+                    IfRestarting::GoOn { .. }
+                    | IfRestarting::GoOnWith { .. }
+                    | IfRestarting::Goal { .. } => Err(bad(match store.restarting {
+                        true => "Bunshn is restarting to update",
+                        false => "the thread waits for its worktree",
+                    })),
                 };
+            }
+            // Under the same lock as the turn's begin, and before anything takes the limit away.
+            if let IfRestarting::GoOnWith { to, .. } = &keep {
+                switched = store.go_to(&thread_id, to)?;
+                store.user_sent_on(&thread_id)?;
             }
             let run = match keep {
                 IfRestarting::Goal { again } => {
@@ -452,12 +482,22 @@ impl Core {
             }
             if let Whose::User(written) = from {
                 store.user_began(&begun.1, written)?;
+                if !compact {
+                    store.mark_typed(&thread_id, Some(&begun.1), written, false)?;
+                }
+            }
+            // The goal's words are the user's, but one that goes on again is no new wish.
+            if matches!(keep_goal, Some(false)) && text.starts_with("/goal ") {
+                store.mark_typed(&thread_id, Some(&begun.1), store::now_ms(), true)?;
             }
             begun.0.before = store.about_questions(&begun.0.thread, &text, from);
             // Under the store lock: whoever sees the thread working finds it here.
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
         };
+        if switched {
+            self.end_session(&thread_id).await;
+        }
         self.run_turn(ctx, turn_id, text, Vec::new()).await
     }
 
@@ -471,6 +511,7 @@ impl Core {
         once: Vec<String>,
     ) -> Result<(), ProtoError> {
         let thread_id = ctx.thread.id.clone();
+        self.learn_behind(ctx.thread.provider);
         let compact = provider::is_compact(&text);
         let text = match &ctx.goal {
             Some(run) => run.prompt(ctx.thread.provider),
@@ -819,7 +860,9 @@ impl Core {
                 }
                 let _held = attachments::hold(&files).map_err(bad)?;
                 let (full, made) = self.attach(&thread_id, &files, &text)?;
-                let done = self.steer(&thread_id, full, true, store::now_ms()).await;
+                let done = self
+                    .steer(&thread_id, full, true, false, store::now_ms())
+                    .await;
                 let data_dir = lock(&self.store).data_dir().to_path_buf();
                 if done.is_err() {
                     attachments::give_back(&data_dir, &thread_id, &made);
@@ -829,7 +872,13 @@ impl Core {
             Request::SendQueuedNow { thread_id, id } => {
                 let (p, queued) = lock(&self.store).take_queued(&thread_id, id)?;
                 let sent = self
-                    .steer(&thread_id, p.text.clone(), p.user, queued.written)
+                    .steer(
+                        &thread_id,
+                        p.text.clone(),
+                        p.user,
+                        queued.answer,
+                        queued.written,
+                    )
                     .await;
                 if sent.is_err() {
                     lock(&self.store).requeue(&p, queued)?;
@@ -942,6 +991,29 @@ impl Core {
                     .await?;
                 Ok(Response::Ok)
             }
+            Request::GoOnWith {
+                thread_id,
+                provider,
+                model,
+                effort,
+                extra,
+            } => {
+                let goal = lock(&self.store).goal_limited(&thread_id);
+                let to = bunshn_protocol::RunsWith {
+                    provider,
+                    model,
+                    effort,
+                    extra,
+                };
+                let go = resume::GO_ON.to_owned();
+                self.start_prompt(thread_id, go, IfRestarting::GoOnWith { goal, to })
+                    .await?;
+                Ok(Response::Ok)
+            }
+            Request::HarnessModels { provider } => self
+                .harness_models(provider)
+                .await
+                .map(Response::HarnessModels),
             Request::Interrupt { thread_id } => {
                 self.stop_turn(&thread_id).await?;
                 Ok(Response::Ok)
@@ -1150,14 +1222,18 @@ impl Core {
                 text,
             } => {
                 let bin = self.bin(provider)?;
-                let data = lock(&self.store).data_dir().to_path_buf();
+                let (data, effort) = {
+                    let store = lock(&self.store);
+                    let word = |e| store.effort_word(provider, model.as_deref(), e);
+                    (store.data_dir().to_path_buf(), effort.and_then(word))
+                };
                 tokio::task::spawn_blocking(move || {
                     polish::run(
                         &data,
                         &bin,
                         provider,
                         model.as_deref(),
-                        effort,
+                        effort.as_deref(),
                         &instruction,
                         &text,
                     )
@@ -1591,6 +1667,75 @@ impl Core {
                 res
             }
         }
+    }
+
+    /// `Request::HarnessModels`: the kept list, else asked now, one ask at a time per harness.
+    async fn harness_models(
+        &self,
+        provider: Provider,
+    ) -> Result<Vec<bunshn_protocol::HarnessModel>, ProtoError> {
+        if let Some(models) = lock(&self.store).listed(provider) {
+            return Ok(models);
+        }
+        let mut failed = self.asking[provider as usize].lock().await;
+        if let Some(models) = lock(&self.store).listed(provider) {
+            return Ok(models);
+        }
+        let asked = self.ask_models(provider).await;
+        *failed = asked.is_err().then(std::time::Instant::now);
+        asked
+    }
+
+    /// Ask a harness of which nothing is known, without waiting for it: unless someone asks
+    /// already, or an ask failed a short while ago.
+    fn learn_behind(&self, provider: Provider) {
+        if lock(&self.store).has_list(provider) {
+            return;
+        }
+        let Ok(mut failed) = self.asking[provider as usize].clone().try_lock_owned() else {
+            return;
+        };
+        if failed.is_some_and(|at| at.elapsed() < models::KEEP) {
+            return;
+        }
+        let Some(core) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let asked = core.ask_models(provider).await;
+            *failed = asked.is_err().then(std::time::Instant::now);
+        });
+    }
+
+    /// Ask the harness now and keep its list. The caller holds its `asking`.
+    async fn ask_models(
+        &self,
+        provider: Provider,
+    ) -> Result<Vec<bunshn_protocol::HarnessModel>, ProtoError> {
+        let bin = self.bin(provider)?;
+        let dir = polish::folder(lock(&self.store).data_dir());
+        let dir = dir.map_err(|e| internal_err(e.into()))?;
+        let ask = async {
+            match provider {
+                Provider::ClaudeCode => models::claude(&bin, &dir).await,
+                Provider::OpenCode => models::opencode(&bin, &dir).await,
+                Provider::Codex => models::codex(&self.codex).await,
+                Provider::Grok => self.grok.harness_models(&dir).await,
+                Provider::Antigravity => self.antigravity.harness_models(&dir).await,
+            }
+        };
+        // Given up, the processes it started end with it.
+        let list = match tokio::time::timeout(self.timeouts.models, ask).await {
+            Ok(list) => list,
+            Err(late) => Err(late.into()),
+        };
+        let list = list.map_err(|e| {
+            let why = commands::why(&e);
+            bad(format!("could not list the models: {why}"))
+        })?;
+        let models = list.models.clone();
+        lock(&self.store).keep_models(provider, list);
+        Ok(models)
     }
 
     /// The folder a project's harnesses are asked in.
@@ -2204,6 +2349,8 @@ impl Server {
             grok: AcpAdapter::new(store.clone(), grok_spec),
             antigravity: AcpAdapter::new(store.clone(), antigravity_spec),
             bins,
+            asking: Default::default(),
+            me: Default::default(),
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
             ruled: Default::default(),
@@ -2225,6 +2372,7 @@ impl Server {
             clients: Default::default(),
             store,
         });
+        let _ = core.me.set(Arc::downgrade(&core));
         lock(&core.store).own_claude = core.claude.skill_places("", Vec::new()).own;
         let mcp_bin = match config.mcp_bin {
             Some(b) => Some(b.into_os_string()),
@@ -2525,6 +2673,12 @@ async fn serve_connection(
         },
     )
     .await?;
+    // Before anything that could let the client send: it says what the server takes, so that
+    // what was pasted can be named with the first prompt. A client that does not know it skips it.
+    let runs = lock(&core.store).run_defaults();
+    let runs = runs.map_err(|e| anyhow::anyhow!(e.message))?;
+    let runs = ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(runs));
+    write_frame(&mut send, &runs).await?;
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
@@ -2733,7 +2887,8 @@ impl Follows {
             | EphemeralEvent::PlanLimitsChanged(_)
             | EphemeralEvent::VoiceProgress(_)
             | EphemeralEvent::AgentLimits(_)
-            | EphemeralEvent::ListsSkills => true,
+            | EphemeralEvent::ListsSkills
+            | EphemeralEvent::RunDefaults(_) => true,
         }
     }
 }
@@ -2791,6 +2946,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ListSkills { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        | Request::HarnessModels { .. }
         | Request::PlanLimits { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
@@ -2871,6 +3027,8 @@ fn lane(req: &Request) -> Lane {
         | Request::SetHandoff { .. }
         | Request::SetThreadAgent { .. }
         | Request::SetThreadEffort { .. }
+        | Request::SetThreadExtra { .. }
+        | Request::GoOnWith { .. }
         | Request::SetAgentAccess { .. } => Lane::Work,
         Request::ListForges
         | Request::ForgeSignIn { .. }
@@ -3107,6 +3265,86 @@ mod tests {
             .query_row("SELECT user FROM prompt_queue", [], |r| r.get(0))
             .unwrap();
         assert!(!user);
+        server.shutdown().await;
+    }
+
+    /// Only what comes by the requests that carry the user's own words counts as said by them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_users_words_are_those_of_their_own_requests() {
+        let dir = temp::temp_dir("typed-words");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            claude_home: None,
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            antigravity_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let core = &server.core;
+        let project = {
+            let path = dir.to_string_lossy().into_owned();
+            let made = lock(&core.store).handle(Request::AddProject { path });
+            let Ok(Response::Project(p)) = made else {
+                panic!("project")
+            };
+            p
+        };
+        let text = || "use Codex".to_owned();
+        for way in ["send", "queue", "steer", "agent", "report"] {
+            let thread_id = lock(&core.store)
+                .new_top_thread(&project.id, way.into())
+                .unwrap()
+                .id;
+            let id = thread_id.clone();
+            // The turn fails, as there is no agent; the message is there all the same.
+            let _ = match way {
+                "send" => core
+                    .handle(Request::SendPrompt {
+                        thread_id,
+                        text: text(),
+                    })
+                    .await
+                    .map(drop),
+                "queue" => core
+                    .handle(Request::QueuePrompt {
+                        thread_id,
+                        text: text(),
+                    })
+                    .await
+                    .map(drop),
+                "steer" => core
+                    .handle(Request::SteerPrompt {
+                        thread_id,
+                        text: text(),
+                        files: Vec::new(),
+                    })
+                    .await
+                    .map(drop),
+                "agent" => core.deliver(&thread_id, text()).await.map(drop),
+                _ => core
+                    .deliver(&thread_id, "[Bunshn] use Codex".into())
+                    .await
+                    .map(drop),
+            };
+            let setup = limits::ChildSetup {
+                provider: Some(Provider::Codex),
+                ..Default::default()
+            };
+            let plan = lock(&core.store).child_plan(&id, &setup, None).unwrap();
+            let users = ["send", "queue", "steer"].contains(&way);
+            assert_eq!(plan.beyond.is_empty(), users, "{way}");
+        }
         server.shutdown().await;
     }
 

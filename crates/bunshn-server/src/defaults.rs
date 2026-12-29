@@ -56,6 +56,13 @@ pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
 
 /// Claude Code: `get_settings`' `applied` model and effort, named from `initialize`'s models.
 pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let (init, settings) = claude_answers(bin, dir).await?;
+    Ok(parse_claude(&init, &settings))
+}
+
+/// Claude's `initialize` and `get_settings` answers (`Null` from a version without the second).
+/// Without the user's hooks and MCP servers, and without the extra mode.
+pub(crate) async fn claude_answers(bin: &OsString, dir: &Path) -> anyhow::Result<(Value, Value)> {
     let mut cmd = command(bin, dir);
     cmd.args([
         "-p",
@@ -64,6 +71,9 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"disableAllHooks":true,"ultracode":false}"#,
     ])
     .args(crate::project_trust::CLOSED)
     .stdin(Stdio::piped());
@@ -92,7 +102,7 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
                 _ => settings = Some(r),
             }
             if let (Some(i), Some(s)) = (&init, &settings) {
-                return Ok(parse_claude(i, s));
+                return Ok((i.clone(), s.clone()));
             }
         }
         anyhow::bail!("claude closed before answering")
@@ -400,5 +410,45 @@ mod real {
         println!("grok {:?}", super::grok(&grok, &dir).await);
         println!("opencode {:?}", super::opencode(&opencode, &dir).await);
         println!("antigravity {:?}", super::antigravity(&agy, &dir).await);
+    }
+
+    /// Each installed harness's models, levels and extra mode. Sends no prompt.
+    /// `cargo test -p bunshn-server --lib -- --ignored real_models --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_models() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = crate::temp::temp_dir("models");
+        let store = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let claude = crate::claude::resolve_bin();
+        let opencode = crate::opencode::spec(None).bin;
+        let codex = crate::codex::CodexAdapter::new(store, crate::codex::resolve(None));
+        for (name, list) in [
+            ("claude", crate::models::claude(&claude, &dir).await),
+            ("codex", crate::models::codex(&codex).await),
+            ("opencode", crate::models::opencode(&opencode, &dir).await),
+        ] {
+            let list = match list {
+                Ok(list) => list,
+                Err(e) => {
+                    println!("{name}: {e:#}");
+                    continue;
+                }
+            };
+            println!("{name}: {} models", list.models.len());
+            for m in list.models {
+                let efforts = m.efforts.map(|l| {
+                    let words: Vec<String> = l.into_iter().map(|l| l.word).collect();
+                    words.join(",")
+                });
+                let extra = m.extra.map(|x| x.name);
+                println!(
+                    "  {} {efforts:?} default {:?} extra {extra:?}",
+                    m.id, m.default_effort
+                );
+            }
+        }
     }
 }

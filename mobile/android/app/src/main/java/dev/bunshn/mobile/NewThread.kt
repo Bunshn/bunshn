@@ -10,22 +10,31 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -206,21 +215,23 @@ private fun ColumnScope.Picks(
 fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     val colours = MaterialTheme.colorScheme
     val harnesses = picks(app, Part.HARNESS)
-    Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
+    // It scrolls sideways: there may be more than fit. The chosen one is in sight.
+    val row = rememberLazyListState((harnesses.indexOfFirst { it.on } - 2).coerceAtLeast(0))
+    LazyRow(Modifier.padding(bottom = 12.dp), row, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val shape = RoundedCornerShape(12.dp)
-        for (its in harnesses) Column(
-            Modifier.weight(1f).alpha(if (its.free) 1f else .5f).clip(shape)
+        items(harnesses, key = { it.id }) { its -> Column(
+            Modifier.widthIn(min = 76.dp).alpha(if (its.free) 1f else .5f).clip(shape)
                 .background(if (its.listed && !its.on) colours.surfaceContainerHighest else Color.Transparent)
                 .border(if (its.on) 1.5.dp else 1.dp, if (its.on) colours.primary else colours.outlineVariant, shape)
                 .selectable(its.on, its.free, Role.RadioButton) { app.core.pick(Part.HARNESS, its.id) }
-                .height(if (its.missing) 86.dp else 70.dp),
+                .height(if (harnesses.any { it.missing }) 86.dp else 70.dp).padding(horizontal = 10.dp),
             Arrangement.spacedBy(6.dp, Alignment.CenterVertically), Alignment.CenterHorizontally,
         ) {
             Icon(painterResource(mark(its.id)), null, Modifier.size(22.dp))
             // "Claude Code" does not fit, and its mark says it too.
             Text(its.name.removeSuffix(" Code"), fontSize = 13.sp, lineHeight = 16.sp, maxLines = 1)
             if (its.missing) Text("not installed", fontSize = 11.sp, lineHeight = 13.sp, maxLines = 1)
-        }
+        } }
     }
     val listed = harnesses.find { it.listed }
     val note = when {
@@ -242,7 +253,26 @@ fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     Picks(picks(app, Part.MODEL, search), null, if (many) Modifier.height(440.dp) else Modifier) {
         app.core.pick(Part.MODEL, it.id)
     }
-    Segments(app, Part.EFFORT)
+    val version = app.changes()
+    val thinks = remember(version) { app.core.thinks() }
+    if (thinks.row) {
+        Text("Effort", Modifier.padding(top = 12.dp), colours.onSurfaceVariant, 13.sp)
+        Segments(app, Part.EFFORT)
+    }
+    thinks.extra?.let { extra ->
+        Row(
+            Modifier.fillMaxWidth().padding(top = 8.dp)
+                .toggleable(extra.on, role = Role.Switch) { app.core.pick(Part.EXTRA, it.toString()) }
+                .heightIn(min = 48.dp),
+            Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(extra.name, fontSize = 15.sp)
+                Text(extra.note, color = colours.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp)
+            }
+            Switch(extra.on, null)
+        }
+    }
     if (runs == null) return
     val what = if (runs.limits.isEmpty()) "Permissions" else "Permissions · ${runs.limits}"
     Text(what, Modifier.padding(top = 12.dp), colours.onSurfaceVariant, 13.sp)
@@ -256,13 +286,19 @@ private fun Segments(app: App, part: Part) {
     val shape = RoundedCornerShape(10.dp)
     val ruler = rememberTextMeasurer()
     val style = LocalTextStyle.current.copy(fontSize = 13.5.sp)
-    Row(Modifier.padding(top = 8.dp).clip(shape).border(1.dp, colours.outlineVariant, shape)) {
-        // Six words fit only if each has the room it needs.
-        for (its in picks(app, part)) Box(
-            Modifier.weight(ruler.measure(its.name, style).size.width + 24f)
+    val picks = picks(app, part)
+    // Another harness is looked at: its row is empty, at the same height.
+    if (picks.isEmpty()) return Spacer(Modifier.padding(top = 8.dp).height(40.dp))
+    Row(
+        Modifier.padding(top = 8.dp).height(IntrinsicSize.Min).clip(shape).border(1.dp, colours.outlineVariant, shape),
+    ) {
+        // Six words fit only if each has the room it needs. "Default (Medium)" takes two lines.
+        for (its in picks) Box(
+            Modifier.weight(ruler.measure(its.name.substringBefore(" ("), style).size.width + 24f).fillMaxHeight()
+                .alpha(if (its.free) 1f else .4f)
                 .background(if (its.on) colours.surfaceContainerHigh else colours.surfaceContainer)
-                .selectable(its.on, role = Role.RadioButton) { app.core.pick(part, its.id) }.heightIn(min = 38.dp),
+                .selectable(its.on, its.free, Role.RadioButton) { app.core.pick(part, its.id) }.heightIn(min = 40.dp),
             Alignment.Center,
-        ) { Text(its.name, style = style, maxLines = 1) }
+        ) { Text(its.name.replace(" (", "\n("), style = style, maxLines = 2, textAlign = TextAlign.Center) }
     }
 }

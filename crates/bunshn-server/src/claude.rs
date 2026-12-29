@@ -159,6 +159,8 @@ struct Session {
     thread_id: ThreadId,
     model: Option<String>,
     effort: Option<bunshn_protocol::Effort>,
+    /// The thread's extra switch when it started.
+    extra: bool,
     agent: Option<String>,
     folders: Vec<String>,
     /// Bunshn's memory is on, and Claude's own off.
@@ -334,11 +336,17 @@ impl ClaudeAdapter {
         if let Some(model) = &ctx.thread.model {
             cmd.args(["--model", model]);
         }
-        if let Some(e) = ctx.thread.effort {
-            cmd.args([
-                "--effort",
-                crate::polish::effort_word(bunshn_protocol::Provider::ClaudeCode, e),
-            ]);
+        let (info, extra) = {
+            let store = lock(&self.0.store);
+            let model = ctx.thread.model.as_deref();
+            let info = store.listed_model(bunshn_protocol::Provider::ClaudeCode, model);
+            (info, store.extra_on(&ctx.thread.id))
+        };
+        let effort = ctx.thread.effort.and_then(|e| {
+            crate::models::word(info.as_ref(), bunshn_protocol::Provider::ClaudeCode, e)
+        });
+        if let Some(word) = &effort {
+            cmd.args(["--effort", word]);
         }
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
@@ -357,7 +365,9 @@ impl ClaudeAdapter {
         // fragile). Some of them run without asking; the rest follow the permission mode.
         let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
         let spec = lock(&self.0.store).mcp_server(&ctx.thread);
-        let mut settings = json!({});
+        // Said both ways: a project's settings file must not turn it on.
+        let ultracode = extra && info.as_ref().is_none_or(|m| m.extra.is_some());
+        let mut settings = json!({"ultracode": ultracode});
         if let Some(spec) = spec {
             let file = mcp_file(&spec.data_dir, &ctx.thread.id);
             let written = std::fs::create_dir_all(file.parent().expect("has parent"))
@@ -380,9 +390,7 @@ impl ClaudeAdapter {
         if memory {
             settings["autoMemoryEnabled"] = json!(false);
         }
-        if settings != json!({}) {
-            cmd.arg("--settings").arg(settings.to_string());
-        }
+        cmd.arg("--settings").arg(settings.to_string());
         cmd.arg("--allowedTools").arg(allowed.join(","));
         // Only the user gives a thread a goal.
         cmd.args(["--disallowedTools", "SetGoal"]);
@@ -434,6 +442,7 @@ impl ClaudeAdapter {
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             effort: ctx.thread.effort,
+            extra,
             agent: ctx.thread.agent.clone(),
             folders,
             memory,
@@ -1691,6 +1700,7 @@ impl ProviderAdapter for ClaudeAdapter {
         };
         let memory = crate::notes::has_memory(&lock(&self.0.store), &ctx.thread);
         let open = self.may_open(&ctx);
+        let extra = lock(&self.0.store).extra_on(&thread_id);
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
@@ -1703,6 +1713,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 if s.model == ctx.thread.model
                     && s.state().mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort
+                    && s.extra == extra
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders()
                     // A new process would end what runs in the background: the switch can wait.

@@ -59,6 +59,13 @@ pub struct Old {
     pending: Option<Pending>,
 }
 
+impl Old {
+    /// What the thread was set to there.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
 impl Pending {
     fn new(from: Provider, reason: HandoffReason) -> Self {
         Self {
@@ -749,6 +756,28 @@ impl Store {
             let pending = Pending::new(ctx.thread.provider, reason);
             pending.write(tx, id).map_err(internal)?;
             touch(tx, events, id)
+        })
+    }
+
+    /// The thread's next turn starts a new session, which gets the conversation that `from`
+    /// had last.
+    pub fn drop_session(&mut self, thread: &ThreadId, from: Provider) -> Result<(), ProtoError> {
+        let ctx = self.ctx(thread)?;
+        let past = self.past(&ctx.thread, from, None, None)?;
+        let reason = match from == ctx.thread.provider {
+            true => HandoffReason::SessionLost,
+            false => HandoffReason::Harness,
+        };
+        self.mutate(|tx, events| {
+            let sql = "UPDATE threads SET session_id = NULL, timers = NULL, agent = NULL,
+                                          handoff = NULL WHERE id = ?1";
+            tx.execute(sql, [&thread.0]).map_err(internal)?;
+            if !past.entries.is_empty() {
+                Pending::new(from, reason)
+                    .write(tx, thread)
+                    .map_err(internal)?;
+            }
+            touch(tx, events, thread)
         })
     }
 

@@ -64,12 +64,10 @@ const MAIN: &str = "main checkout: ";
 const EXTRA: &str = "additional folder: ";
 
 /// Settings of an agent that make nothing run and allow nothing.
-const AGENT_HARMLESS: [&str; 9] = [
+const AGENT_HARMLESS: [&str; 7] = [
     "name",
     "description",
-    "model",
     "color",
-    "effort",
     "tools",
     "disallowedTools",
     "maxTurns",
@@ -1426,6 +1424,16 @@ mod tests {
 
     fn id(cwd: &Path) -> String {
         at(cwd).expect("something to load").id
+    }
+
+    /// What the agent of a sub-thread runs on is a setting like another.
+    #[test]
+    fn a_model_or_effort_of_an_agents_file_is_asked_about() {
+        for setting in ["model: opus", "effort: max"] {
+            let (more, _) = agent(&format!("---\nname: a\n{setting}\n---\nWork."));
+            assert_eq!(more, [format!("When this agent works, {setting}")]);
+        }
+        assert!(agent("---\nname: a\ndescription: b\n---\n").0.is_empty());
     }
 
     #[test]
