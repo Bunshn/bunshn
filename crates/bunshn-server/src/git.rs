@@ -89,13 +89,17 @@ fn hooks_path() -> Result<String> {
 
 /// Whether git fails, rather than answers otherwise, when an object that it needs is not here.
 /// Not so what reads ignore or attribute files (`status`, `ls-files`, `cat-file --filters`),
-/// which it silently does without, nor `cat-file --batch`.
+/// which it silently does without, nor `cat-file --batch`, `ls-tree` with sizes, or
+/// `for-each-ref` that leaves out a ref whose history it cannot walk.
 fn reads_only(args: &[&str]) -> bool {
+    let has = |options: &[&str]| {
+        args.iter()
+            .any(|a| options.iter().any(|o| a.starts_with(o)))
+    };
     match args {
-        [
-            "rev-parse" | "for-each-ref" | "merge-base" | "rev-list" | "ls-tree",
-            ..,
-        ] => true,
+        ["for-each-ref", ..] => !has(&["--contains", "--no-contains", "--merged", "--no-merged"]),
+        ["ls-tree", ..] => !has(&["-l", "--long", "--format"]),
+        ["rev-parse" | "merge-base" | "rev-list", ..] => true,
         [
             "cat-file",
             "-e" | "-t" | "-s" | "-p" | "blob" | "commit" | "tree",
@@ -1456,6 +1460,9 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             &["check-ignore", "a"],
             &["cat-file", "--filters", "HEAD:a"],
             &["cat-file", "--batch"],
+            &["for-each-ref", "--contains=HEAD"],
+            &["for-each-ref", "--merged", "HEAD"],
+            &["ls-tree", "-l", "HEAD"],
             &["diff-tree", "-p", "HEAD"],
             &["update-ref", "-d", "refs/heads/a"],
         ] {
