@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -97,9 +98,14 @@ object Peek {
 private val MARKDOWN = Regex("\\.(md|markdown)$", RegexOption.IGNORE_CASE)
 private val IMAGE = Regex("\\.(png|jpe?g|gif|webp|bmp|svg)$", RegexOption.IGNORE_CASE)
 
-/** Decoded images by thread and source, 48 MiB at most. */
-private val bitmaps = object : LruCache<String, Bitmap>(48 shl 20) {
-    override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+/** A decoded image, and when it was loaded. */
+private class Cached(val bitmap: Bitmap) {
+    val at = SystemClock.elapsedRealtime()
+}
+
+/** By thread and source, 48 MiB at most. */
+private val bitmaps = object : LruCache<String, Cached>(48 shl 20) {
+    override fun sizeOf(key: String, value: Cached) = value.bitmap.byteCount
 }
 
 private fun isWeb(src: String) = src.startsWith("http://") || src.startsWith("https://")
@@ -147,20 +153,24 @@ fun Links(content: @Composable () -> Unit) {
 
 private fun key(src: String, most: Int) = "${Peek.thread}\n$most\n$src"
 
-/** `most`: the pixels of its longest side, about. */
-private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
+/** A file of the workspace that was loaded a while ago: an agent may have drawn it anew. */
+private fun old(src: String, key: String) = !src.startsWith(DRAWN) && !src.startsWith(ATTACHED) && !isWeb(src) &&
+    bitmaps.get(key)?.let { SystemClock.elapsedRealtime() - it.at > 5_000 } == true
+
+/** `most`: the pixels of its longest side, about. `again`: not the one that is cached. */
+private suspend fun load(app: App, src: String, most: Int = 2400, again: Boolean = false): Bitmap {
     // Not kept: it is drawn anew for another theme.
     if (src.startsWith(DRAWN)) return withContext(Dispatchers.Default) {
         val png = (app.core.picture(src.removePrefix(DRAWN)) as? Picture.Ready)?.png ?: error("Not drawn yet")
         BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("Not an image the phone can draw")
     }
     val key = key(src, most)
-    bitmaps.get(key)?.let { return it }
+    if (!again) bitmaps.get(key)?.let { return it.bitmap }
     if (src.startsWith(ATTACHED)) {
         val bytes = app.core.attachment(src.removePrefix(ATTACHED).substringBefore('\n'))
         // A photo as it comes from a camera may lie on its side.
         val photo = withContext(Dispatchers.Default) { runCatching { photo(bytes, most) }.getOrNull() }
-        return (photo ?: error("Not an image the phone can draw")).also { bitmaps.put(key, it) }
+        return (photo ?: error("Not an image the phone can draw")).also { bitmaps.put(key, Cached(it)) }
     }
     val bytes = if (isWeb(src)) withContext(Dispatchers.IO) { download(src) } else app.core.image(src)
     val bitmap = withContext(Dispatchers.Default) {
@@ -173,7 +183,7 @@ private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
         }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, fit)
     } ?: error("Not an image the phone can draw")
-    bitmaps.put(key, bitmap)
+    bitmaps.put(key, Cached(bitmap))
     return bitmap
 }
 
@@ -199,7 +209,7 @@ private fun download(src: String): ByteArray {
 /** The image of `src` (null while loading) and why it failed. */
 @Composable
 fun image(app: App, src: String, most: Int = 2400): Pair<Bitmap?, String?> {
-    var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))) }
+    var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))?.bitmap) }
     var error by remember(src) { mutableStateOf<String?>(null) }
     LaunchedEffect(src) {
         if (bitmap == null) {
@@ -209,6 +219,14 @@ fun image(app: App, src: String, most: Int = 2400): Pair<Bitmap?, String?> {
                 throw e
             } catch (e: Exception) {
                 error = why(e)
+            }
+        } else if (old(src, key(src, most))) {
+            try {
+                bitmap = load(app, src, most, again = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The old one stays.
             }
         }
     }
