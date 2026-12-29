@@ -26766,3 +26766,69 @@ async fn a_projects_git_settings_wait_for_the_user() {
     assert!(marker.exists());
     server.shutdown().await;
 }
+
+/// Put `text` into the queue of `thread`, past the server: as if it came while the checkout was
+/// held, or before a restart.
+fn put_in_queue(data: &Path, thread: &ThreadId, text: &str) {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let sql = "INSERT INTO prompt_queue(thread_id, text) VALUES (?1, ?2)";
+    db.execute(sql, [thread.0.as_str(), text]).unwrap();
+}
+
+/// Poll until `text` was sent to `thread`.
+async fn queued_is_sent(rig: &mut Rig, thread: &ThreadId, text: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !prompts_of(rig, thread).await.iter().any(|p| p == text) {
+        assert!(std::time::Instant::now() < until, "not sent: {text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What was queued while a rewind, a revert or a worktree removal held the checkout goes once
+/// it is released, also in the other threads there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let other = new_thread(&mut rig, "Other").await;
+    let tree = new_thread(&mut rig, "Tree").await;
+    let first = rig.turn("[fs write one.txt=1] [text]").await;
+    let second = rig.turn("[fs write two.txt=2] [text]").await;
+
+    put_in_queue(&data, &other, "after the revert [text]");
+    rig.call(Request::RevertFile {
+        thread_id: main.clone(),
+        scope: DiffScope::Turn(second.turn_id),
+        path: "two.txt".into(),
+    })
+    .await;
+    queued_is_sent(&mut rig, &other, "after the revert [text]").await;
+    turn_of(&mut rig, &other).await;
+
+    put_in_queue(&data, &other, "after the rewind [text]");
+    rig.call(Request::RewindToTurn {
+        thread_id: main,
+        turn_id: first.turn_id,
+    })
+    .await;
+    queued_is_sent(&mut rig, &other, "after the rewind [text]").await;
+
+    rig.call(Request::CreateWorktree {
+        thread_id: tree.clone(),
+        base: None,
+    })
+    .await;
+    put_in_queue(&data, &tree, "after the removal [text]");
+    rig.call(Request::RemoveWorktree {
+        thread_id: tree.clone(),
+        delete_branch: false,
+        force: false,
+    })
+    .await;
+    queued_is_sent(&mut rig, &tree, "after the removal [text]").await;
+    server.shutdown().await;
+}

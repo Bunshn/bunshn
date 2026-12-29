@@ -271,11 +271,14 @@ impl Core {
     ) -> Result<Response, ProtoError> {
         if res.is_ok() {
             let store = self.store.clone();
-            let refresh = move || workspace::refresh_quiet(&store, &id);
+            let of = id.clone();
+            let refresh = move || workspace::refresh_quiet(&store, &of);
             tokio::task::spawn_blocking(refresh)
                 .await
                 .map_err(internal)?;
         }
+        // The checkout was held for it (`checkpoint::held`).
+        self.send_held_back(&[id]).await;
         res
     }
 
@@ -1556,8 +1559,12 @@ impl Core {
                 self.after_revert(id, res).await
             }
             Request::RewindToTurn { thread_id, turn_id } => {
-                self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
-                    .await
+                let id = thread_id.clone();
+                let res = self
+                    .blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
+                    .await;
+                self.send_held_back(&[id]).await;
+                res
             }
             req @ Request::SetAgentLimits { .. } => {
                 let mut store = lock(&self.store);
@@ -1591,24 +1598,19 @@ impl Core {
             | Request::ForgeSignInPoll { .. }
             | Request::ForgeSetToken { .. }
             | Request::ForgeSignOut { .. }) => {
-                // A terminal keeps its old directory; end it when the workspace moves.
+                // A terminal keeps its old directory; end it when the workspace moves (a removal
+                // does that itself).
                 let moved = match &req {
-                    Request::CreateWorktree { thread_id, .. }
-                    | Request::RemoveWorktree { thread_id, .. } => Some(thread_id.clone()),
+                    Request::CreateWorktree { thread_id, .. } => Some(thread_id.clone()),
                     _ => None,
                 };
-                let made = matches!(req, Request::CreateWorktree { .. });
                 let res = self.git_request(req).await;
                 if let (Some(id), Ok(_)) = (moved, &res) {
                     self.terminals.close(&id);
                     self.shared.close(&id);
                     // Only now: its commands are not among those just ended.
-                    if made {
-                        self.blocking_ok(move |store| {
-                            setup::begin(store, &id).map(|()| Response::Ok)
-                        })
+                    self.blocking_ok(move |store| setup::begin(store, &id).map(|()| Response::Ok))
                         .await?;
-                    }
                 }
                 res
             }

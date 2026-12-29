@@ -473,6 +473,12 @@ impl Core {
                     })
                     .await;
                 lock(&self.store).release(&thread_id);
+                if res.is_ok() {
+                    // Before what waited starts anything there.
+                    self.terminals.close(&thread_id);
+                    self.shared.close(&thread_id);
+                }
+                self.send_held_back(&[thread_id]).await;
                 res
             }
             Request::GenerateCommitMessage { thread_id } => {
@@ -514,10 +520,7 @@ impl Core {
         let (outcome, held) = self
             .blocking_ok(move |store| merge_into_parent(store, &thread_id, caller.as_ref()))
             .await?;
-        // What was sent to a thread of these checkouts meanwhile is queued: nothing else sends it.
-        for id in held {
-            self.send_queued(&id).await;
-        }
+        self.send_held_back(&held).await;
         outcome
     }
 
@@ -861,7 +864,7 @@ fn merge_into_parent(
     if matches!(outcome, Ok(MergeOutcome::Conflicts(_))) {
         crate::merge::found_in_child(store, &child, into);
     }
-    let mut held = vec![child_id.clone(), parent_id.clone()];
+    let held = vec![child_id.clone(), parent_id.clone()];
     {
         let mut s = lock(store);
         for id in &held {
@@ -872,20 +875,6 @@ fn merge_into_parent(
         refresh_quiet(store, &parent_id);
         refresh_quiet(store, child_id);
     }
-    // Other threads of the two checkouts were kept waiting too.
-    held.extend(
-        lock(store)
-            .threads()?
-            .into_iter()
-            .filter(|t| {
-                t.id != *child_id
-                    && t.id != parent_id
-                    && t.project_id == child.thread.project_id
-                    && (t.workspace == child.thread.workspace
-                        || t.workspace == parent.thread.workspace)
-            })
-            .map(|t| t.id),
-    );
     Ok((outcome, held))
 }
 

@@ -518,6 +518,28 @@ impl Core {
         }
     }
 
+    /// The checkouts of the threads `held` are free again: send what was queued meanwhile, which
+    /// nothing else does. A hold also keeps out whoever shares the project's other folders, so
+    /// all threads of their projects are asked.
+    pub(crate) async fn send_held_back(&self, held: &[ThreadId]) {
+        let waiting: Vec<ThreadId> = {
+            let st = lock(&self.store);
+            let threads = st.threads().unwrap_or_default();
+            let projects: HashSet<_> = (threads.iter().filter(|t| held.contains(&t.id)))
+                .map(|t| &t.project_id)
+                .collect();
+            (threads.iter())
+                .filter(|t| !t.archived && projects.contains(&t.project_id))
+                .filter(|t| st.has_queued(&t.id))
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in waiting {
+            // Boxed: `handle` holds this future, and sending is a big one.
+            Box::pin(self.go_on(&id)).await;
+        }
+    }
+
     /// Send the next queued prompt of every idle thread, at start: the queue outlives a
     /// restart.
     pub(crate) async fn resync(&self) {
