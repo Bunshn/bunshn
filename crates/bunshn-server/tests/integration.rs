@@ -16199,7 +16199,12 @@ async fn a_server_that_cannot_update_says_why() {
 #[tokio::test(flavor = "multi_thread")]
 async fn work_left_running_after_a_turn_holds_an_update_back() {
     use bunshn_protocol::{UpdateAsk, UpdateStep};
-    for provider in [Provider::ClaudeCode, Provider::Codex] {
+    // `crash`: the app-server dies, and with it what was left running.
+    for (provider, crash) in [
+        (Provider::ClaudeCode, false),
+        (Provider::Codex, false),
+        (Provider::Codex, true),
+    ] {
         let (data, dir, app) = (
             temp_dir("left-data"),
             temp_dir("left-work"),
@@ -16240,14 +16245,29 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
         assert_eq!(state.step, UpdateStep::Waiting, "{provider:?}");
-        if provider == Provider::ClaudeCode {
+        if crash {
+            // In another thread: the one that left the command has no turn open.
+            let left = rig.thread.clone();
+            rig.thread = new_thread(&mut rig, "Crash").await;
+            let r = rig
+                .call(Request::SetThreadProvider {
+                    thread_id: rig.thread.clone(),
+                    provider,
+                    model: Some("gpt-6-luna".into()),
+                })
+                .await;
+            assert_eq!(r, Response::Ok, "{left:?}");
+            rig.prompt("[crash]").await;
+        } else if provider == Provider::ClaudeCode {
             rig.turn("[command ends]").await;
         } else {
             // "Update now" does not wait, and no longer says that it does.
             let state = ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
             assert_eq!(state.step, UpdateStep::Restarting);
         }
-        wait_restart(&mut rig).await;
+        let restarted = wait_restart(&mut rig);
+        let restarted = tokio::time::timeout(Duration::from_secs(60), restarted).await;
+        assert!(restarted.is_ok(), "{provider:?}");
         server.shutdown().await;
     }
 }

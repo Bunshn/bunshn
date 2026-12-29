@@ -1422,6 +1422,11 @@ impl CodexAdapter {
         for t in threads {
             self.finish(&t, "failed", Some(msg.clone()));
         }
+        // What it had left running ended with it, also in threads that were idle.
+        let mut runs = lock(&self.0.runs);
+        for r in runs.values_mut().filter(|r| r.generation == generation) {
+            r.left.clear();
+        }
     }
 
     fn thread_of(&self, params: &Value) -> Option<ThreadId> {
