@@ -23,17 +23,22 @@ function Test-Link($path) {
     [bool]((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
 
-# Size, last write, and whether it holds a link or a checkout. Links are not followed.
+# Size, last write, and whether it holds a link or a repository, or something could not be read.
+# Links are not followed.
 function Measure-Target($path) {
     $bytes = 0L; $links = $false; $checkout = $false
     $newest = (Get-Item -LiteralPath $path -Force).LastWriteTimeUtc
-    foreach ($i in Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue) {
+    $unread = $null
+    foreach ($i in Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable unread) {
         if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $links = $true; continue }
         if ($i.Name -eq '.git') { $checkout = $true }
+        # A bare repository has no .git.
+        if ($i.Name -eq 'HEAD' -and -not $i.PSIsContainer -and (Test-Path -LiteralPath (Join-Path $i.DirectoryName 'objects')) -and
+            (Test-Path -LiteralPath (Join-Path $i.DirectoryName 'refs'))) { $checkout = $true }
         if (-not $i.PSIsContainer) { $bytes += $i.Length }
         if ($i.LastWriteTimeUtc -gt $newest) { $newest = $i.LastWriteTimeUtc }
     }
-    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Newest = $newest; Links = $links; Checkout = $checkout }
+    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Newest = $newest; Links = $links; Checkout = $checkout; Unread = [bool]$unread }
 }
 
 # Why the target dir is in use, or nothing. A build holds cargo's lock; rustc, build scripts and

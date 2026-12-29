@@ -4,7 +4,8 @@
 #  2. removes the target dirs of worktrees that are gone (a bunshn-wt-* folder git no longer knows)
 #  3. if the worktrees' target dirs exceed $CapGB, removes the longest unused ones until they fit
 # It only ever removes target/ or target-ui/ of a folder directly beside the main checkout: never the
-# main checkout's own, never one in use, never one written in the last $IdleHours.
+# main checkout's own, never one in use, never one written in the last $IdleHours, never one that holds
+# something cargo did not put at its top, a repository, a link or a file git tracks.
 param([int]$CapGB = 100, [double]$IdleHours = 2, [switch]$DryRun, [switch]$Install)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'target-lib.ps1')
@@ -63,11 +64,31 @@ function Get-Refusal($f) {
     if ((Test-Link $f.Dir) -or (Test-Link $f.Path)) { return 'is a link' }
     $m = Measure-Target $f.Path  # again: the listing may be minutes old
     if ($m.Links) { return 'holds a link' }
+    if ($m.Unread) { return 'part of it cannot be read' }
+    # Another checkout may build into it through a link.
+    foreach ($o in $found) {
+        $item = Get-Item -LiteralPath $o.Path -Force -ErrorAction Ignore
+        if (-not $item.LinkType) { continue }
+        $to = [IO.Path]::GetFullPath($item.ResolveLinkTarget($true).FullName).TrimEnd('\') + '\'
+        if ($to.StartsWith($f.Path + '\', [StringComparison]::OrdinalIgnoreCase)) { return "$($o.Path) links into it" }
+    }
     if ($m.Checkout -or ($co.Worktrees | Where-Object { $_.StartsWith($f.Path + '\', [StringComparison]::OrdinalIgnoreCase) })) { return 'holds a git checkout' }
-    if ($name -notlike 'target-trash-*') {
+    if ($name -like 'target-trash-*') {
+        if (-not (Test-Path -LiteralPath "$($f.Path).owned")) { return 'not renamed by this script (no .owned file beside it)' }
+    } else {
+        if ($f.Kind -eq 'worktree') {
+            $tracked = git -C $f.Dir ls-files -- $name
+            if ($LASTEXITCODE -or $tracked) { return 'holds files git tracks' }
+        }
+        $own = Get-ChildItem -LiteralPath $f.Path -File -Force |
+            Where-Object Name -notin 'CACHEDIR.TAG', '.rustc_info.json', '.future-incompat-report.json'
+        if ($own) { return "holds a file cargo did not put there: $(@($own)[0].Name)" }
         if (-not (Test-Path -LiteralPath (Join-Path $f.Path 'CACHEDIR.TAG'))) { return 'no CACHEDIR.TAG: not made by cargo' }
         if ($m.Newest -gt [DateTime]::UtcNow.AddHours(-$IdleHours)) { return "written in the last $IdleHours h" }
     }
+    # A leftover folder may hold another repository, which may build here.
+    if ($f.Kind -eq 'gone' -and (Get-ChildItem -LiteralPath $f.Dir -Directory -Force |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') })) { return 'its folder holds a git checkout' }
     Get-Use $f.Path
 }
 
@@ -76,15 +97,29 @@ function Remove-Target($f, $why) {
     $refusal = Get-Refusal $f
     if ($refusal) { Write-Host "keep   $($f.Path): $refusal"; return $false }
     if ($DryRun) { Write-Host "would remove $($f.Path) ($($f.GB) GB): $why"; return $true }
-    # Renaming first fails as a whole while a file in it is open, so nothing is left half removed.
+    # Renaming first fails as a whole while a file in it is open. It does not for a running program,
+    # so look again afterwards. The .owned file says that a later run may finish the removal.
     $trash = $f.Path
     if ((Split-Path $trash -Leaf) -notlike 'target-trash-*') {
         $trash = Join-Path $f.Dir ('target-trash-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Set-Content -LiteralPath "$trash.owned" -Value $f.Path
         try { [IO.Directory]::Move($f.Path, $trash) }
-        catch { Write-Host "keep   $($f.Path): in use ($($_.Exception.Message))"; return $false }
+        catch {
+            Remove-Item -LiteralPath "$trash.owned"
+            Write-Host "keep   $($f.Path): in use ($($_.Exception.Message))"; return $false
+        }
+        $use = Get-Use $trash
+        if ($use) {
+            try { [IO.Directory]::Move($trash, $f.Path); Remove-Item -LiteralPath "$trash.owned" }
+            catch { Write-Warning "left as $trash for the next run: $($_.Exception.Message)" }
+            Write-Host "keep   $($f.Path): $use"; return $false
+        }
     }
     Write-Host "remove $($f.Path) ($($f.GB) GB): $why"
-    try { Remove-Item -LiteralPath $trash -Recurse -Force }
+    try {
+        Remove-Item -LiteralPath $trash -Recurse -Force
+        Remove-Item -LiteralPath "$trash.owned"
+    }
     catch { Write-Warning "left $trash for the next run: $($_.Exception.Message)"; return $false }
     $true
 }
