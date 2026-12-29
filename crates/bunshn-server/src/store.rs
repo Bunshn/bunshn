@@ -941,6 +941,8 @@ impl Store {
                 [now_ms()],
             )
             .map_err(internal)?;
+            // The counter of the queue starts above what an older version put there.
+            next_queue_seq(tx).map_err(internal)?;
             for (project_id, name) in missing {
                 let thread = insert_thread(
                     tx,
@@ -6383,9 +6385,11 @@ impl Store {
             self.judge(thread, written, text, None, true)?;
         }
         self.mutate(|tx, events| {
+            let seq = next_queue_seq(tx).map_err(internal)?;
             tx.execute(
-                "INSERT INTO prompt_queue(thread_id, text, user, written) VALUES (?1, ?2, ?3, ?4)",
-                params![thread.0, text, user, written],
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, written)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![seq, thread.0, text, user, written],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -7263,6 +7267,21 @@ pub(crate) fn queue_front(
     insert_first(tx, events, thread, None, text, user, queued)
 }
 
+/// A number for a new queued prompt, never used before: SQLite would give the one of a last row
+/// that went again, and the order and the ids of the queue go by it. Kept in `config`.
+fn next_queue_seq(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "INSERT INTO config(key, value) VALUES ('queue_seq', 1 + MAX(
+             COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'queue_seq'), 0),
+             COALESCE((SELECT MAX(seq) FROM prompt_queue), 0),
+             COALESCE((SELECT MAX(ord) FROM prompt_queue), 0)))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         RETURNING CAST(value AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn insert_first(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
@@ -7272,6 +7291,11 @@ fn insert_first(
     user: bool,
     queued: Queued,
 ) -> Result<(), ProtoError> {
+    // A popped prompt that is put back keeps its number: nobody else got it since.
+    let id = match id {
+        Some(id) => id,
+        None => next_queue_seq(tx).map_err(internal)?,
+    };
     tx.execute(
         "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, written, ord)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6,
@@ -9186,6 +9210,32 @@ mod tests {
         assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 1);
         s.begin_turn(&t.id, "again").unwrap();
         assert!(!s.ctx(&t.id).unwrap().thread.archived);
+    }
+
+    /// A number that SQLite would give again breaks the order after a move, and loses a popped
+    /// prompt that is put back.
+    #[test]
+    fn a_queue_number_is_never_used_again() {
+        let dir = crate::temp::temp_dir("store");
+        let a = ThreadId("a".into());
+        {
+            let s = Store::open(&dir.join("t.db")).unwrap();
+            // As an older version left it: no counter.
+            let old = "INSERT INTO prompt_queue(thread_id, text, ord) VALUES ('a', 'old', 7)";
+            s.db.execute(old, []).unwrap();
+            s.db.execute("DELETE FROM config WHERE key = 'queue_seq'", [])
+                .unwrap();
+        }
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let (old, queued) = s.pop_prompt(&a, false).unwrap().unwrap();
+        s.queue_prompt(&a, "new", false).unwrap();
+        let new = s.first_queued(&a).unwrap();
+        assert!(new > 7 && new > old.id, "{new}");
+        s.requeue(&old, queued).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap().unwrap().0, old);
+        assert_eq!(s.pop_prompt(&a, false).unwrap().unwrap().0.id, new);
+        s.queue_first(&a, "first", false, false, 0).unwrap();
+        assert!(s.first_queued(&a).unwrap() > new);
     }
 
     #[test]
