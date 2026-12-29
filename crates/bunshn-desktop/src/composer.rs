@@ -767,6 +767,10 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.view = crate::View::Chat;
+        // A maximised tool panel would hide what opens.
+        if std::mem::take(&mut self.settings.panel_max) {
+            self.save_settings();
+        }
         if let Some(t) = self
             .projects
             .iter()
