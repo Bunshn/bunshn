@@ -1271,10 +1271,7 @@ async fn call_run(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
         }
         "stop_command" => {
             let entry = find()?;
-            runs.stop(&entry, None);
-            entry
-                .wait(Duration::ZERO, 2 * crate::runs::STOP_GRACE)
-                .await;
+            runs.stop_and_wait(&entry).await;
             entry
         }
         other => return Err(format!("unknown tool {other}")),
