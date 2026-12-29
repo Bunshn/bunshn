@@ -30,7 +30,7 @@ jobs:
 
   version:
     if: github.event_name == 'push'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     # Only to read, but semantic-release refuses to start with a token that may not push.
     permissions:
@@ -68,7 +68,7 @@ jobs:
     strategy:
       matrix:
         # An old Ubuntu: a Linux build needs the glibc of its build machine or a newer one.
-        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2204]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # One per system: the legs of a matrix share the job's outputs.
@@ -134,7 +134,7 @@ jobs:
   # and the npm packages of semantic-release may not sign.
   attest:
     needs: [ci, build]
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       id-token: write
@@ -342,7 +342,7 @@ jobs:
       && (!needs.version.outputs.desktop || needs.sign.result == 'success')
       && (!needs.sign.outputs.update || needs.install-test.result == 'success')
       && (!needs.version.outputs.mobile || (needs.attest-apk.result == 'success' && needs.start-apk.result == 'success'))
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write

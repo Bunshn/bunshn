@@ -273,7 +273,7 @@ pub fn one_shot(
     // Codex would load a skill for each `$name` in what it is only to rewrite or sum up.
     // Here, outside any project, only the user's own.
     let unnamed = (p == Provider::Codex).then(|| {
-        let own = crate::project_trust::codex_skills(None).own;
+        let own = crate::project_trust::codex_skills(None, true).own;
         crate::skills::for_codex(full, "", |name, _| own.iter().any(|o| o == name))
     });
     let full = unnamed.as_deref().unwrap_or(full);

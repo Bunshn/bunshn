@@ -1,5 +1,7 @@
 /target
 /target-*
+# Written by scripts/new-worktree.ps1
+/.cargo/config.toml
 /.serena
 
 # Logs the fake harnesses write into their working directory

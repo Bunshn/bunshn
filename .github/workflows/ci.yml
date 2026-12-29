@@ -1,7 +1,8 @@
 name: CI
 # For a pull request, and from release.yml for a push to main or dev. Both run only what changed
-# (scripts/affected.mjs). Everything runs: by hand, weekly (weekly.yml), and for a pull request with the
-# label `full-ci` (add it, then "Re-run all jobs").
+# (scripts/affected.mjs). A pull request runs on Linux only: Windows is tested before it, on the
+# developer's computer (scripts/test-all.ps1). Everything, Windows too: by hand, weekly (weekly.yml), and
+# for a pull request with the label `full-ci` (add it, then "Re-run all jobs"). A push tests on Windows.
 # A push finds the pull request that tested its tree by this name.
 run-name: "${{ github.event_name == 'pull_request' && format('#{0} @{1} {2}', github.event.number, github.sha, github.event.pull_request.title) || '' }}"
 on:
@@ -31,6 +32,7 @@ jobs:
       tests: ${{ steps.affected.outputs.tests }}
       install: ${{ steps.affected.outputs.install }}
       mobile: ${{ steps.affected.outputs.mobile }}
+      systems: ${{ steps.affected.outputs.systems }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2204]
+        os: ${{ fromJSON(needs.changes.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -79,6 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
+    # scripts/affected.mjs `ranWindows` reads the names of these jobs: test (os, part, args).
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -122,7 +125,7 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       ref: ${{ inputs.ref }}
-      os: '["windows-latest", "ubuntu-22.04"]'
+      os: ${{ needs.changes.outputs.systems }}
 
   mobile:
     needs: changes
@@ -133,13 +136,13 @@ jobs:
 
   # Licences and sources (deny.toml), of both workspaces. The git hook checks them too, but not on a Dependabot PR.
   deps:
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       VERSION: 0.22.3
       SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -156,7 +159,7 @@ jobs:
   check:
     if: always()
     needs: [changes, lint, test, install, deps, mobile]
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # "Re-run failed jobs" makes a run green that was red: say so, as a test may be flaky.

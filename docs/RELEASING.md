@@ -84,7 +84,7 @@ merge that brought `mobile/` in: never rebase or squash it.
    flow"). Not before the `publish` of the last push's run has ended: that run would then publish
    nothing, and the next one releases everything. Better wait for `update-test` too, the end of the run:
    if it fails, a fix comes first. Never wait for a Mac: "macOS files of ..." and `macos.yml` are other
-   runs. The run checks what changed (`scripts/affected.mjs`, `CLAUDE.md` "Dev flow"); no full run is needed before the push.
+   runs. The run checks what changed, on Linux and Windows (`scripts/affected.mjs`, `CLAUDE.md` "Dev flow"), and publishes nothing if that fails.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
    with draft notes for both products. Merging it is the one manual step of a release: use a **merge
