@@ -568,7 +568,9 @@ impl State {
             // which may read as something else.
             // A folder or a file may have a line break in its name too.
             let one = one_line(a) && !all.iter().any(|l| l.contains('\n'));
-            let clear = one && !unsaid(a) && !replaces(a);
+            // Its card does not fit a notification.
+            let beyond = crate::beyond::asks_beyond(&a.tool_name, &a.input_json);
+            let clear = one && !unsaid(a) && !replaces(a) && !beyond;
             let allow = deny && !settings && shown.keys.is_empty() && clear && room.fits(&all);
             let all = all.join("\n");
             let row = start(&all.replace('\n', " ⏎ "), TEXT);

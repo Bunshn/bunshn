@@ -119,7 +119,12 @@ impl Inner {
                 .project_of(&aim.to)
                 .map_or(String::new(), |id| state.project_name(id)),
             harness: harness_key(runs.provider).to_owned(),
-            agent: format!("{} · {}", harness_name(runs.provider), state.model(&runs)),
+            agent: format!(
+                "{} · {}",
+                harness_name(runs.provider),
+                // Quick dictation never turns the extra mode on: a thread has what it has.
+                state.model(&runs, thread.is_some_and(|t| state.thread_extra(&t.id)))
+            ),
             mode: mode_label(runs.permission_mode).to_owned(),
             online: state.conn == Link::Online,
         })

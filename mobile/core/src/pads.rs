@@ -944,7 +944,7 @@ impl Core {
             // It does not go by itself any more.
             me.state.waits.remove(&to);
             let now = me.state.typed(&to);
-            let setup = me.state.setup(&to);
+            let setup = me.state.setup_to_keep(&to);
             me.state.put(Unsent {
                 text: both(&now.text, &text),
                 setup,

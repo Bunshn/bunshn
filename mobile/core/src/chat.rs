@@ -11,6 +11,7 @@ use bunshn_protocol::{
 };
 
 use crate::attach::{self, Attached};
+use crate::beyond::{self, Over};
 use crate::log::{Log, Place, Row};
 use crate::memory::MemoInfo;
 use crate::model::{self, State};
@@ -214,6 +215,8 @@ pub struct Ask {
     pub lines: Vec<AskLine>,
     /// Whether the yes can be for good (`Answer::Always`).
     pub always: bool,
+    /// An agent wants more than it has itself: drawn in place of `lines`.
+    pub beyond: Option<Over>,
     /// It is whether a project's own settings are loaded: the answers have other names, and a no
     /// sends the prompt all the same.
     pub settings: bool,
@@ -710,9 +713,14 @@ impl Ask {
             picked: Vec::new(),
             typed: String::new(),
         };
+        let beyond = match a.questions.is_empty() {
+            true => beyond::of(&a.tool_name, &a.input_json),
+            false => None,
+        };
+        let its = beyond.as_ref().map_or(&permit.title, |b| &b.title);
         let title = match asker(&a.input_json) {
-            Some(who) if !permit.title.is_empty() => format!("{who} \u{b7} {}", permit.title),
-            _ => permit.title.clone(),
+            Some(who) if !its.is_empty() => format!("{who} \u{b7} {its}"),
+            _ => its.clone(),
         };
         Ask {
             closed: false,
@@ -721,7 +729,9 @@ impl Ask {
             title,
             settings: a.tool_name == PROJECT_ASK,
             loads: may_load(&a.input_json),
-            always: may_always(&a.tool_name, &a.input_json, false),
+            always: may_always(&a.tool_name, &a.input_json, false)
+                && !beyond::asks_beyond(&a.tool_name, &a.input_json),
+            beyond,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
             instead: String::new(),
@@ -872,6 +882,18 @@ mod tests {
         assert!(!of("the project's /x").settings);
         assert!(of(PROJECT_ASK).loads);
         assert!(!ask(PROJECT_ASK, "", json!({"cannot_load": "x"})).loads);
+    }
+
+    #[test]
+    fn what_goes_beyond_is_a_card_with_no_yes_for_good() {
+        let input = json!({
+            "project": "shop", "harness": "codex", "model": null, "effort": "max",
+            "beyond": [{"setting": "effort", "wanted": "max", "own": "low"}],
+        });
+        let asked = ask("update_project", "", input);
+        assert!(!asked.always);
+        assert_eq!(asked.title, "Run shop on more than this thread has?");
+        assert_eq!(asked.beyond.unwrap().over[0].wanted, "Effort Max");
     }
 
     /// The title and the lines, names in brackets.

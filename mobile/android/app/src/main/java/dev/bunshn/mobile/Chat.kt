@@ -96,6 +96,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import uniffi.bunshn_mobile_core.quietMs
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
+import uniffi.bunshn_mobile_core.Over
 import uniffi.bunshn_mobile_core.AskLine
 import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.Chat
@@ -641,7 +642,7 @@ fun rested(app: App): Boolean {
  * but what was typed stays. */
 @Composable
 fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: Boolean = false) {
-    if (ask.lines.isNotEmpty()) Allows(ask.lines)
+    ask.beyond?.let { Beyond(it) } ?: run { if (ask.lines.isNotEmpty()) Allows(ask.lines) }
     if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
     else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, sheet)
     else {
@@ -661,6 +662,28 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
             }
         }
     }
+}
+
+/** An agent wants more than it has itself: the task, each setting that goes beyond with the agent's
+ * own under it, and the rest of the setup. All of it is plain text. */
+@Composable
+private fun Beyond(card: Over) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    card.task?.let {
+        // Framed and named: its lines are not the card's.
+        val label = if (card.cut) "Task \u00b7 goes on beyond what is shown" else "Task"
+        Allows(listOf(AskLine(label, LineKind.NAME), AskLine(it, LineKind.PROSE)))
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(mark(card.harness)), null, Modifier.size(16.dp))
+        Text(card.runs, style = MaterialTheme.typography.bodyMedium)
+    }
+    for (its in card.over) Column {
+        Text(its.wanted, color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodyMedium)
+        Text("This thread: ${its.own}", color = muted, style = small)
+    }
+    if (card.rest.isNotEmpty()) Text(card.rest, color = muted, style = small)
 }
 
 /** Under what an agent asks: `answers`, and a field for what it should do instead. With something in

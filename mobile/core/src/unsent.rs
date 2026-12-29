@@ -20,7 +20,7 @@ impl State {
 
     /// The message box of `to` has this text now.
     pub fn type_text(&mut self, to: MessageTo, text: String) {
-        let setup = self.setup(&to);
+        let setup = self.setup_to_keep(&to);
         let files = self.typed(&to).files;
         let u = Unsent {
             to: to.clone(),

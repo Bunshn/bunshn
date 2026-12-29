@@ -459,7 +459,7 @@ impl State {
             (None, Some(_)) => return self.unstage(id),
             (None, None) => u.files.push(file),
         }
-        u.setup = self.setup(&s.to);
+        u.setup = self.setup_to_keep(&s.to);
         self.unsent.insert(s.to.clone(), u);
         self.restage(id, |s| {
             s.at = At::There(upload);
