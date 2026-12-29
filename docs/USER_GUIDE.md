@@ -119,7 +119,9 @@ the composer's environment menu switches where a new thread starts.
 palette): turn on "Allow other devices", restart Bunshn, pick the address the others reach it on
 and press "Show code". A phone scans it; on another computer, press "Copy link" and paste the link
 in "Add environment…". A code works once, for 5 minutes. "Paired devices" lists every phone and
-computer that has access; removing one cuts it off at once.
+computer that has access; removing one closes its connections and
+refuses it from then on. But a paired phone may open a terminal on this computer, and through one it
+could have given itself access that outlasts its removal.
 
 **Pairing by hand.** The link names the certificate, so there is nothing to compare. Without it,
 `bunshn-server pair` prints the address, a pairing code and the certificate fingerprint. Enter the
