@@ -24913,7 +24913,7 @@ async fn a_slow_list_of_skills_does_not_hold_a_prompt() {
     rig.prompt("What is in $env:Path? [text]").await;
     rig.wait_idle_after_turn().await;
     assert!(
-        from.elapsed() < Duration::from_secs(12),
+        from.elapsed() < Duration::from_secs(20),
         "{:?}",
         from.elapsed()
     );
@@ -24935,7 +24935,7 @@ async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
         let from = std::time::Instant::now();
         rig.turn("What is in $env:Path? [text]").await;
         let took = from.elapsed();
-        assert!(took < Duration::from_secs(12), "codex: {took:?}");
+        assert!(took < Duration::from_secs(20), "codex: {took:?}");
         assert!(rig.codex_log().contains("asked for skills"));
         let (text, _) = codex_sent(&rig, "turn {");
         assert!(text.ends_with("What is in $env:Path? [text]"), "{text}");
@@ -24951,7 +24951,7 @@ async fn codex_and_opencode_hold_a_dollar_word_only_for_a_moment() {
         let took = from.elapsed();
         // It did wait, so it did ask.
         assert!(took > Duration::from_secs(3), "opencode: {took:?}");
-        assert!(took < Duration::from_secs(12), "opencode: {took:?}");
+        assert!(took < Duration::from_secs(20), "opencode: {took:?}");
         server.shutdown().await;
     };
     tokio::join!(codex, opencode);

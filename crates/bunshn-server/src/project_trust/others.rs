@@ -130,38 +130,67 @@ pub fn codex_skills(cwd: Option<&Path>) -> CodexSkills {
 /// give themselves.
 fn skill_names(dirs: Vec<PathBuf>) -> Vec<String> {
     use std::io::Read as _;
-    // As deep and as many folders as Codex looks through.
-    let (mut left, mut out) = (2000, Vec::new());
-    let mut todo: Vec<_> = dirs.into_iter().map(|d| (d.join("skills"), 0)).collect();
-    while let Some((dir, depth)) = todo.pop() {
-        let Ok(list) = near::read_dir(&dir) else {
-            continue;
-        };
-        for at in list.flatten().map(|e| e.path()) {
-            let file = at.join("SKILL.md");
-            if left == 0 {
-                return out;
-            }
-            // Also what is behind a link that is not followed.
-            if file.is_there() {
-                let name = at.file_name().unwrap_or_default();
-                out.push(name.to_string_lossy().into_owned());
-                let mut head = Vec::new();
-                if let Ok(f) = near::open(&file) {
-                    let _ = f.take(8 * 1024).read_to_end(&mut head);
+    let mut out = Vec::new();
+    for dir in dirs {
+        // As deep and as many folders as Codex looks through, the near ones first.
+        let (mut left, mut todo) = (
+            2000,
+            std::collections::VecDeque::from([(dir.join("skills"), 0)]),
+        );
+        while let Some((dir, depth)) = todo.pop_front() {
+            let Ok(list) = near::read_dir(&dir) else {
+                continue;
+            };
+            for at in list.flatten().map(|e| e.path()) {
+                let file = at.join("SKILL.md");
+                // Also what is behind a link that is not followed.
+                if file.is_there() {
+                    let name = at.file_name().unwrap_or_default();
+                    out.push(name.to_string_lossy().into_owned());
+                    let mut head = Vec::new();
+                    if let Ok(f) = near::open(&file) {
+                        let _ = f.take(64 * 1024).read_to_end(&mut head);
+                    }
+                    out.extend(given_names(&String::from_utf8_lossy(&head)));
                 }
-                let head = String::from_utf8_lossy(&head);
-                let name = head.lines().find_map(|l| l.trim().strip_prefix("name:"));
-                let name = name.map(|n| n.trim().trim_matches(['"', '\'']));
-                out.extend(name.filter(|n| !n.is_empty()).map(str::to_owned));
-            }
-            if depth < 6 && at.is_a_dir() {
-                left -= 1;
-                todo.push((at, depth + 1));
+                if depth < 6 && left > 0 && at.is_a_dir() {
+                    left -= 1;
+                    todo.push_back((at, depth + 1));
+                }
             }
         }
     }
     out
+}
+
+/// Whatever could be the `name` in the YAML at the start of a `SKILL.md`: rather one too many.
+fn given_names(text: &str) -> Vec<String> {
+    let Some(yaml) = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .strip_prefix("---")
+    else {
+        return Vec::new();
+    };
+    let yaml = yaml.split("\n---").next().unwrap_or_default();
+    let quotes = ['"', '\''];
+    let value = |after: &str| {
+        let after = after.trim_start_matches(quotes).trim_start();
+        let mut lines = after.strip_prefix(':')?.lines().map(str::trim);
+        let first = lines.next().unwrap_or_default();
+        // It can stand on the next line.
+        let line = match first.is_empty() || first.starts_with(['>', '|', '#']) {
+            true => lines.find(|l| !l.is_empty())?,
+            false => first,
+        };
+        let line = line.split(" #").next().unwrap_or_default();
+        let name = line.split([',', '}']).next().unwrap_or_default().trim();
+        let name = name.trim_matches(quotes).trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let keys = yaml.match_indices("name");
+    keys.filter_map(|(i, key)| value(&yaml[i + key.len()..]))
+        .collect()
 }
 
 fn has_entries(dir: &Path) -> bool {
@@ -1744,13 +1773,25 @@ mod tests {
     fn codexs_skills_are_found_on_disk() {
         let dir = temp_dir("others-codex-skills");
         write(&dir, ".agents/skills/ship/SKILL.md", "text");
-        let named = "---\ndescription: x\nname: \"other\"\n---\n";
+        let named = "---\ndescription: x\nname: \"other\"\n---\nname: text";
         write(&dir, "sub/.codex/skills/deep/er/SKILL.md", named);
         write(&dir, ".agents/skills/none/readme.md", "name: none");
         let mut found = codex_skills(Some(&dir.join("sub"))).project;
         found.sort();
         assert_eq!(found, ["er", "other", "ship"]);
         assert!(codex_skills(None).project.is_empty());
+        // However it is written, and behind another one.
+        for yaml in [
+            "metadata:\n  name: decoy\nname: ship",
+            "\"name\": ship",
+            "name : 'ship' # note",
+            "name: >-\n  ship",
+            "name:\n  ship",
+            "{description: x, name: ship}",
+        ] {
+            let names = given_names(&format!("---\r\n{yaml}\n---\ntext"));
+            assert!(names.contains(&"ship".to_owned()), "{yaml}: {names:?}");
+        }
     }
 
     #[test]
