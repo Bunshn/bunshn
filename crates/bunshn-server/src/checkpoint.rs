@@ -1652,7 +1652,13 @@ mod tests {
     #[test]
     fn a_time_limit_ends_what_git_started() {
         let dir = tmp("limit");
-        let mut cmd = Command::new("git");
+        // Users have Git for Windows' launcher on `PATH`, one more process that the kill must reach.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let launcher = std::env::split_paths(&path)
+            .filter(|d| cfg!(windows) && (d.ends_with("cmd") || d.ends_with("Git/bin")))
+            .map(|d| d.join("git.exe"))
+            .find(|git| git.is_file());
+        let mut cmd = Command::new(launcher.unwrap_or_else(|| "git".into()));
         cmd.args(["-c", "alias.slow=!sleep 5; touch late", "slow"])
             .current_dir(&dir);
         let start = Instant::now();

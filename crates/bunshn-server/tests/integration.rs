@@ -13,6 +13,8 @@ use bunshn_protocol::{
 };
 use bunshn_server::{Config, Server, Timeouts};
 
+#[path = "support/direct_git.rs"]
+mod direct_git;
 #[path = "support/temp.rs"]
 mod temp;
 use temp::temp_dir;

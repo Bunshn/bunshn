@@ -14,6 +14,9 @@ mod codex;
 mod commands;
 mod defaults;
 mod devices;
+#[cfg(test)]
+#[path = "../tests/support/direct_git.rs"]
+mod direct_git;
 mod files;
 mod folders;
 mod forge;
