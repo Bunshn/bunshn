@@ -79,6 +79,10 @@ struct St {
     waits: bool,
     /// Messages that steer the turn and that the agent has not read yet, by their id.
     steers: Vec<String>,
+    /// The execution is over and the turn waits for a steer to start the next one: which of the
+    /// `ends` this is.
+    over: Option<u64>,
+    ends: u64,
     /// The turn compacts the conversation.
     compacting: bool,
     /// The turn works on this goal.
@@ -969,6 +973,7 @@ impl OpenCodeHttp {
             st.turn = Some(turn_id.clone());
             st.stepped = false;
             st.steers.clear();
+            st.over = None;
             st.compacting = is_compact(&text);
             st.error = None;
             (st.limit, st.waits) = (false, false);
@@ -1356,10 +1361,12 @@ impl OpenCodeHttp {
                 st.context = Some(input + n(&t["output"]));
             }
             "session.inbox.delivered" if is_root => {
+                st.over = None;
                 st.steers.retain(|id| d["inboxID"] != **id);
             }
             "session.step.started" if is_root => {
                 st.stepped = true;
+                st.over = None;
                 st.limit = false;
                 if std::mem::take(&mut st.waits) {
                     events.push(Event::LimitStopChanged {
@@ -1438,12 +1445,17 @@ impl OpenCodeHttp {
                 // A message that came just as it ended starts it again. Should it ever not, the
                 // turn still ends.
                 if !st.steers.is_empty() && !st.interrupting {
+                    st.ends += 1;
+                    st.over = Some(st.ends);
+                    let over = st.over;
                     let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
                     let grace = lock(&self.0.store).stop_grace;
                     tokio::spawn(async move {
                         tokio::time::sleep(grace).await;
-                        let st = s.state();
-                        if st.turn == turn && !st.steers.is_empty() {
+                        let mut st = s.state();
+                        // Only for this end: a step or a taken steer since then went on.
+                        if st.turn == turn && st.over == over && !st.interrupting {
+                            st.over = None;
                             drop(st);
                             this.finish_turn(&s, "succeeded", None);
                         }
@@ -1652,10 +1664,18 @@ impl ProviderAdapter for OpenCodeHttp {
             }
             st.steers.push(id.clone());
         }
+        let turn = s.state().turn.clone();
         let sent = s.call("POST", &path, Some(&body)).await;
         if let Err(e) = &sent {
             eprintln!("{NAME}: steering: {e:#}");
-            s.state().steers.retain(|x| *x != id);
+            let mut st = s.state();
+            st.steers.retain(|x| *x != id);
+            // The execution ended and only waited for this one.
+            if st.turn == turn && st.steers.is_empty() && !st.interrupting && st.over.is_some() {
+                st.over = None;
+                drop(st);
+                self.finish_turn(&s, "succeeded", None);
+            }
         }
         sent.is_ok()
     }

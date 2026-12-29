@@ -1523,11 +1523,14 @@ impl ClaudeAdapter {
         if ok && !st.steers.is_empty() {
             st.replying = true;
             let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            let unread = st.steers.clone();
             let grace = lock(&self.0.store).stop_grace;
             tokio::spawn(async move {
                 tokio::time::sleep(grace).await;
                 let mut st = s.state();
-                if st.turn == turn && !st.steers.is_empty() && !st.interrupting {
+                // Only if none of those was read: else Claude went on, and a later reply ends it.
+                let ignored = unread.iter().all(|id| st.steers.contains(id));
+                if st.turn == turn && ignored && !st.interrupting {
                     st.steers.clear();
                     st.replying = false;
                     this.end_turn(&s, st, None);

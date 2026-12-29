@@ -2,7 +2,8 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
-//! `[question]`, `[slow]`, `[steer]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
+//! `[question]`, `[slow]`, `[steer]` (`[steer twice]`: reads one message and then takes a second
+//! one, `[steer lost]`: reads none), `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
 //! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`,
 //! `[command]` (leaves one running), `[command ends]`, `[command then]` (leaves one running and
@@ -394,7 +395,7 @@ impl Fake {
 
     /// A reply that lasts until a message steers it. As Claude 2.1.358 does when it comes with the
     /// last words, the result comes first and then a reply to the message (`[steer lost]`: none).
-    fn steered(&mut self, lost: bool) {
+    fn steered(&mut self, lost: bool, twice: bool) {
         let lines = fixture("text_turn");
         let end = (lines.iter().position(|l| l.contains(r#""type":"result""#))).unwrap();
         self.emit(&lines[..end]);
@@ -412,10 +413,28 @@ impl Fake {
         }
         std::thread::sleep(Duration::from_millis(300));
         self.emit(&[state("started")]);
-        let more = lines
-            .iter()
-            .map(|l| l.replace("pong", "STEERED").replace("msg_011", "msg_044"));
-        self.emit(&more.collect::<Vec<_>>());
+        let reply = |text: &str, id: &str| -> Vec<String> {
+            let renamed = |l: &String| l.replace("pong", text).replace("msg_011", id);
+            lines.iter().map(renamed).collect()
+        };
+        let more = reply("STEERED", "msg_044");
+        if !twice {
+            return self.emit(&more);
+        }
+        self.emit(&more[..end]);
+        let Some(second) = self.wait_for("user") else {
+            return;
+        };
+        let second = |state: &str| {
+            json!({"type": "command_lifecycle", "command_uuid": second["uuid"], "state": state})
+                .to_string()
+        };
+        self.emit(&[second("queued")]);
+        // At work for longer than the tests' `stop_grace`.
+        std::thread::sleep(Duration::from_millis(2500));
+        self.emit(&more[end..]);
+        self.emit(&[second("started")]);
+        self.emit(&reply("DONE", "msg_055"));
     }
 
     /// Stream like `[slow]`, then ignore the interrupt until killed.
@@ -765,7 +784,9 @@ fn main() {
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
             // A fork's prompt repeats the tags of the conversation it carries.
-            t if t.contains("[steer") && !t.contains("[text]") => fake.steered(t.contains("lost")),
+            t if t.contains("[steer") && !t.contains("[text]") => {
+                fake.steered(t.contains("lost"), t.contains("twice"))
+            }
             t if t.contains("[hang]") => fake.hang(),
             t if t.contains("[resume]") => fake.emit(&fixture("resume_turn")),
             t if t.contains("[timer]") => fake.timer(),

@@ -1932,6 +1932,19 @@ async fn a_running_claude_takes_a_steer() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     takes_a_steer(&mut rig, server.pairing(), "[steer]").await;
 
+    // A second one, sent while Claude answers the first, does not end the turn under it.
+    rig.prompt("[steer twice]").await;
+    let said = |text: &'static str| move |e: &Event| matches!(e, Event::MessageAppended { role: Role::Assistant, text: t, .. } if t == text);
+    rig.wait_event(said("pong")).await;
+    let req = steer(&rig, "go left");
+    rig.call(req).await;
+    rig.wait_event(said("STEERED")).await;
+    let req = steer(&rig, "go right");
+    rig.call(req).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.said().ends_with("DONE"), "{}", rig.said());
+
     // One that Claude never comes to does not keep the turn open.
     rig.prompt("[steer lost]").await;
     rig.wait_event(|e| {
@@ -2001,6 +2014,34 @@ async fn a_running_codex_takes_a_steer() {
     let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
     takes_a_steer(&mut rig, server.pairing(), "[hang_approval]").await;
     assert!(rig.codex_log().contains("steer {"));
+    server.shutdown().await;
+}
+
+/// The turn waits a while for a message that OpenCode does not take: not one that was steered in
+/// later, and not at all for one that OpenCode refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_steers_do_not_end_or_hold_the_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let said = |text: &'static str| move |e: &Event| matches!(e, Event::MessageAppended { role: Role::Assistant, text: t, .. } if t == text);
+    rig.prompt("[steer twice]").await;
+    rig.wait_event(said("working")).await;
+    let req = steer(&rig, "go left");
+    rig.call(req).await;
+    rig.wait_event(said("ONE")).await;
+    let req = steer(&rig, "go right");
+    rig.call(req).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.said().ends_with("DONE"), "{}", rig.said());
+
+    rig.prompt("[steer refused]").await;
+    rig.wait_event(said("working")).await;
+    let req = steer(&rig, "[refuse]");
+    rig.call(req).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
     server.shutdown().await;
 }
 
