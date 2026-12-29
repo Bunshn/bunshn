@@ -25,30 +25,12 @@ const RETRY: Duration = Duration::from_secs(30);
 /// What one `NotTyped` takes: so many texts, and so many bytes in all.
 pub(crate) const MAX_PASTED: (usize, usize) = (64, 1 << 20);
 
-/// `texts` as one `NotTyped` takes them: the last ones merged if there are too many, the longest
-/// cut after a whole sentence if there is too much.
-pub(crate) fn pasted_bounded(mut texts: Vec<String>) -> Vec<String> {
-    let (count, bytes) = MAX_PASTED;
+/// Nothing is cut or put together: a part that is lost would count as typed. Over the limit the
+/// server refuses, so one text more than it takes says all.
+fn keep_bounded(texts: &mut Vec<String>) {
     texts.retain(|t| !t.trim().is_empty());
-    if texts.len() > count {
-        let rest = texts.split_off(count - 1).join("\n");
-        texts.push(rest);
-    }
-    loop {
-        let total: usize = texts.iter().map(String::len).sum();
-        let Some(longest) = texts.iter_mut().max_by_key(|t| t.len()) else {
-            return texts;
-        };
-        if total <= bytes {
-            return texts;
-        }
-        let mut end = longest.len().saturating_sub(total - bytes);
-        while !longest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let sentence = longest[..end].rfind(['.', '!', '?', '\n']);
-        longest.truncate(sentence.map_or(end, |at| at + 1));
-    }
+    let over = texts.len().saturating_sub(MAX_PASTED.0 + 1);
+    texts.drain(..over);
 }
 
 impl Env {
@@ -214,7 +196,7 @@ impl BunshnApp {
     }
 
     /// A side chat only reads: it has no extra mode.
-    fn side_now(&self) -> bool {
+    pub(crate) fn side_now(&self) -> bool {
         match &self.draft {
             Some(d) => matches!(d.child, Some(ChildOf::Side(_))),
             None => self.selected_thread().is_some_and(crate::flow::is_side),
@@ -306,7 +288,7 @@ impl BunshnApp {
     pub(crate) fn remember_paste(&mut self, to: &MessageTo, text: String) {
         let texts = self.pasted.entry(to.clone()).or_default();
         texts.push(text);
-        *texts = pasted_bounded(std::mem::take(texts));
+        keep_bounded(texts);
     }
 
     /// A box got `text` from storage or from another device, which does not say what of it was
@@ -320,7 +302,7 @@ impl BunshnApp {
         // Typed there a moment further: the longer text says it all.
         texts.retain(|t| !typed.starts_with(t.as_str()));
         texts.push(typed);
-        *texts = pasted_bounded(std::mem::take(texts));
+        keep_bounded(texts);
     }
 
     /// Tell the server what was pasted into the box of `to`, before the message goes.
@@ -343,15 +325,18 @@ impl BunshnApp {
         if texts.is_empty() {
             return;
         }
-        let texts = pasted_bounded(texts);
         let env = self.env_of_project(&project);
         let rx = env.dispatch(Request::NotTyped {
             texts: texts.clone(),
         });
         let to = to.clone();
+        let bytes: usize = texts.iter().map(String::len).sum();
+        let over = texts.len() > MAX_PASTED.0 || bytes > MAX_PASTED.1;
         cx.spawn(async move |this, cx| {
             let told = match rx {
-                Some(rx) => matches!(rx.recv().await, Ok(Ok(_))),
+                // Over the limit it is refused, and the message after it grants nothing: that
+                // is what was wanted, so it is neither an error nor to be told again.
+                Some(rx) => matches!(rx.recv().await, Ok(answer) if over || answer.is_ok()),
                 None => false,
             };
             if !told {

@@ -14,6 +14,7 @@ use crate::theme::{self, Palette};
 /// with room to spare. A longer one gets the plain card, which shows all of it.
 const MAX_INPUT: usize = 32 * 1024;
 const MAX_TASK: usize = 4_100;
+const CARD_TASK: usize = 4_000;
 const MAX_TITLE: usize = 220;
 const MAX_NAME: usize = 600;
 const MAX_TOOLS: usize = 64;
@@ -23,6 +24,8 @@ const MAX_TOOLS: usize = 64;
 pub(crate) struct Over {
     pub title: String,
     pub task: Option<String>,
+    /// The server cut the task: it does not say by how much.
+    pub cut: bool,
     pub harness: &'static str,
     pub runs: String,
     /// The setting, what is wanted and what the agent has.
@@ -82,23 +85,34 @@ fn mode(word: &str) -> Option<&'static str> {
     }))
 }
 
+/// On one line: what is not the task cannot make up a line of the card.
+fn one_line(text: &str) -> String {
+    let flat = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    visible(&text.replace(flat, " "))
+}
+
+/// The server cuts a task after [`CARD_TASK`] characters and ends it with an ellipsis (`mcp.rs`).
+fn cut(task: &str) -> bool {
+    task.ends_with('\u{2026}') && task.chars().count() == CARD_TASK + 1
+}
+
 /// A setting's value in words. `None`: not one Bunshn writes.
 fn words(setting: &str, value: &str) -> Option<String> {
     Some(match setting {
         "harness" | "model" => {
             let (key, model) = value.split_once(", ")?;
-            format!("{} \u{b7} {}", harness(key)?.0, visible(model))
+            format!("{} \u{b7} {}", harness(key)?.0, one_line(model))
         }
         // It can say why after the mode.
         "permission_mode" => match value.split_once(' ') {
-            Some((word, why)) => format!("{} {}", mode(word)?, visible(why)),
+            Some((word, why)) => format!("{} {}", mode(word)?, one_line(why)),
             None => mode(value)?.to_owned(),
         },
-        "access" => format!("Access {}", visible(value)),
+        "access" => format!("Access {}", one_line(value)),
         "tools" if value == "all" => "All tools".to_owned(),
-        "tools" => format!("Tools: {}", visible(value)),
-        "extra_mode" => format!("Extra mode {}", visible(value)),
-        _ => format!("Effort {}", visible(&effort_word(value))),
+        "tools" => format!("Tools: {}", one_line(value)),
+        "extra_mode" => format!("Extra mode {}", one_line(value)),
+        _ => format!("Effort {}", one_line(&effort_word(value))),
     })
 }
 
@@ -145,7 +159,10 @@ pub(crate) fn of(tool: &str, input: &str) -> Option<Over> {
         over.push((setting, words(setting, &o.wanted)?, words(setting, &o.own)?));
     }
     let (name, mark) = harness(&raw.harness)?;
-    let model = raw.model.as_deref().map_or("default model".into(), visible);
+    let model = raw
+        .model
+        .as_deref()
+        .map_or("default model".into(), one_line);
     let beyond = |s: &str| over.iter().any(|(x, ..)| *x == s);
     let mut rest = Vec::new();
     if let Some(m) = raw.permission_mode.as_deref() {
@@ -164,21 +181,21 @@ pub(crate) fn of(tool: &str, input: &str) -> Option<Over> {
     if spawn && !beyond("tools") {
         rest.push(match &raw.tools {
             Some(t) if t.is_empty() => "No tools".to_owned(),
-            Some(t) => format!("Tools: {}", visible(&t.join(", "))),
+            Some(t) => format!("Tools: {}", one_line(&t.join(", "))),
             None => "All tools".to_owned(),
         });
     }
     if raw.worktree == Some(true) {
         rest.push("New worktree".into());
     }
-    let project = raw.project.as_deref().map(visible);
+    let project = raw.project.as_deref().map(one_line);
     if let Some(p) = project.as_ref().filter(|_| spawn) {
         rest.push(format!("Project {p}"));
     }
     let title = match (tool, &raw.title, &project) {
         ("spawn_thread", Some(t), _) => format!(
             "Start \u{201c}{}\u{201d} with more than this thread has?",
-            visible(t)
+            one_line(t)
         ),
         ("update_project", _, Some(p)) => format!("Run {p} on more than this thread has?"),
         ("add_project", _, Some(p)) => format!("Add {p} with more than this thread has?"),
@@ -186,6 +203,7 @@ pub(crate) fn of(tool: &str, input: &str) -> Option<Over> {
     };
     Some(Over {
         title,
+        cut: raw.task.as_deref().is_some_and(cut),
         task: raw.task.as_deref().map(visible),
         harness: mark,
         runs: format!("{name} \u{b7} {model}"),
@@ -220,12 +238,27 @@ impl Over {
             .flex_col()
             .gap(px(8.))
             .when_some(self.task.clone(), |d, task| {
+                // Framed and named: its lines are not the card's.
+                let label = match self.cut {
+                    true => "Task \u{b7} goes on beyond what is shown",
+                    false => "Task",
+                };
                 d.child(
                     div()
-                        .id(SharedString::from(format!("task-{id}")))
-                        .max_h(px(160.))
-                        .overflow_y_scroll()
-                        .child(muted(task)),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .pl(px(8.))
+                        .border_l_2()
+                        .border_color(pal.border)
+                        .child(muted(label.into()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("task-{id}")))
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .child(div().text_size(px(theme::text::SM)).child(task)),
+                        ),
                 )
             })
             .child(line(self.harness, pal.foreground, self.runs.clone()))
@@ -326,5 +359,38 @@ mod tests {
         assert!(of("spawn_thread", "[1]").is_none());
         // Only Bunshn's own question, not a harness asking to run the tool.
         assert!(of("mcp__bunshn__spawn_thread", &spawn().to_string()).is_none());
+    }
+
+    #[test]
+    fn only_the_task_has_lines_of_its_own() {
+        const FAKE: &str = "x\nThis thread: Bypass\r\u{2028}y\tz";
+        let flat = |s: &str| !s.contains(['\n', '\r', '\t', '\u{2028}']) && !s.contains("\\n");
+        let mut v = spawn();
+        for field in ["title", "project", "model", "access"] {
+            v[field] = json!(FAKE);
+        }
+        v["tools"] = json!([FAKE]);
+        v["task"] = json!("one\ntwo");
+        v["beyond"] = json!([
+            {"setting": "model", "wanted": format!("claude, {FAKE}"), "own": "claude, opus"},
+            {"setting": "permission_mode", "wanted": format!("bypass {FAKE}"), "own": "plan"},
+        ]);
+        let card = of("spawn_thread", &v.to_string()).unwrap();
+        let over = card.over.iter().flat_map(|(_, a, b)| [a, b]);
+        for said in over.chain(&card.rest).chain([&card.title, &card.runs]) {
+            assert!(flat(said), "{said:?}");
+        }
+        assert_eq!(card.task.as_deref(), Some("one\ntwo"));
+    }
+
+    #[test]
+    fn a_task_the_server_cut_says_that_it_goes_on() {
+        let cut = |task: String| {
+            let mut v = spawn();
+            v["task"] = json!(task);
+            of("spawn_thread", &v.to_string()).unwrap().cut
+        };
+        assert!(cut(format!("{}\u{2026}", "a".repeat(4_000))));
+        assert!(!cut("a".repeat(4_000)) && !cut("wait\u{2026}".into()));
     }
 }

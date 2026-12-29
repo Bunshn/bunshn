@@ -5,7 +5,7 @@ use bunshn_protocol::{
 };
 use gpui_kit::{ClipboardItem, Entity, TestAppContext, VisualTestContext};
 
-use super::{MAX_PASTED, pasted_bounded};
+use super::MAX_PASTED;
 use crate::drawn::{app, project, working};
 use crate::net::{Cmd, NetEvent, Status};
 use crate::{BunshnApp, settings::Settings};
@@ -349,22 +349,53 @@ fn what_was_pasted_is_told_before_the_prompt(cx: &mut TestAppContext) {
     assert!(matches!(got[..], [Request::SendPrompt { .. }]), "{got:?}");
 }
 
-#[test]
-fn what_is_told_as_pasted_is_never_refused() {
-    let within = |texts: &[String]| {
-        texts.len() <= MAX_PASTED.0 && texts.iter().map(String::len).sum::<usize>() <= MAX_PASTED.1
-    };
-    let many: Vec<String> = (0..200).map(|i| format!("text {i}.")).collect();
-    let got = pasted_bounded(many);
-    assert!(within(&got));
-    assert!(got.concat().contains("text 199."), "merged, not dropped");
-    let long = "A sentence. ".repeat(200_000);
-    let got = pasted_bounded(vec![long, "kept?".into()]);
-    assert!(
-        within(&got) && got[0].ends_with('.'),
-        "cut after a sentence"
+#[gpui_kit::test]
+fn a_paste_over_the_limit_goes_uncut_and_the_prompt_still_goes(cx: &mut TestAppContext) {
+    let (app, cx, asked) = setup(cx);
+    hear(&app, 0, RunDefaults::default(), cx);
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    let long = "A sentence. ".repeat(100_000);
+    app.update(cx, |app, _| app.remember_paste(&to, long.clone()));
+    type_in(&app, "go", cx);
+    app.update_in(cx, |app, window, cx| app.send(window, cx));
+    let mut got = Vec::new();
+    cx.run_until_parked();
+    while let Ok(cmd) = asked.try_recv() {
+        let answer = match cmd.req {
+            Request::NotTyped { .. } => Err("too much".into()),
+            _ => Ok(Response::Ok),
+        };
+        let _ = cmd.reply.try_send(answer);
+        got.push(cmd.req);
+        cx.run_until_parked();
+    }
+    let told = got.iter().position(
+        |r| matches!(r, Request::NotTyped { texts } if texts == std::slice::from_ref(&long)),
     );
-    assert!(within(&pasted_bounded(vec!["\u{e9}".repeat(1 << 20)])));
+    let went = got
+        .iter()
+        .position(|r| matches!(r, Request::SendPrompt { .. }));
+    assert!(told.is_some() && told < went, "told uncut, then sent");
+    app.update(cx, |app, _| {
+        assert!(app.error.is_none());
+        // Refused once is enough: the next message is not held against it.
+        assert!(app.pasted.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn many_pastes_are_each_told_as_they_are(cx: &mut TestAppContext) {
+    let (app, cx, _asked) = setup(cx);
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    app.update(cx, |app, _| {
+        for i in 0..200 {
+            app.remember_paste(&to, format!("text {i}."));
+        }
+        let kept = &app.pasted[&to];
+        // One more than the server takes, so that it refuses; none put together.
+        assert_eq!(kept.len(), MAX_PASTED.0 + 1);
+        assert_eq!(kept.last().unwrap(), "text 199.");
+    });
 }
 
 #[gpui_kit::test]
