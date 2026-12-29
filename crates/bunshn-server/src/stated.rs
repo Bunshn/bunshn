@@ -924,6 +924,7 @@ pub fn own(
         .filter(|s| !s.3.is_empty())
         .collect();
     let whole_typed = words(&all);
+    let needles = names.needles(text);
     let mut compared = 0;
     let mut theirs = Vec::new();
     for source in sources {
@@ -945,19 +946,22 @@ pub fn own(
         if same {
             blank(&mut own);
         }
-        // The rest only if there is something that it could have supplied.
+        // Only the sentences that could have supplied something: they name what is named here.
         let lower = whole.to_lowercase();
-        let may = |s: &(usize, usize, Vec<String>, Vec<String>)| {
-            s.3.iter().any(|k| lower.contains(k.as_str())) || lower.contains(' ')
-        };
-        if !typed.iter().any(may) || theirs.len() > MAX_COMPARED {
+        if theirs.len() > MAX_COMPARED || !needles.iter().any(|n| lower.contains(n.as_str())) {
             continue;
         }
         for sentence in sentence_words(whole) {
             let keys: Vec<String> = names.named(&sentence).into_iter().map(|n| n.0).collect();
-            if !keys.is_empty() {
+            if keys.iter().any(|k| typed.iter().any(|t| t.3.contains(k))) {
                 theirs.push((sentence, keys, source.kind));
             }
+        }
+    }
+    // More than can be compared: nothing that is named is then known to be the user's own.
+    if theirs.len() > MAX_COMPARED {
+        for (from, to, ..) in &typed {
+            blank(&mut own[*from..*to]);
         }
     }
     for (from, to, words, keys) in &typed {
@@ -1322,6 +1326,11 @@ mod tests {
         assert_eq!(compared("use Opus for the review", "The build is done."), 0);
         let text = "use Opus for the review. ".repeat(100);
         assert_eq!(compared(&text, "Opus did it."), MAX_COMPARED);
+        // What names another counts for nothing, however much of it there is.
+        let mut other = many("Sonnet did it.");
+        other.push(from("use Opus for the review.", Kind::Prompt));
+        assert!(!grants_opus("use Opus for the review.", other));
+        assert!(grants_opus("use Opus", many("Sonnet did it.")));
         // What could not be compared in full is not taken for the user's own.
         assert!(!grants_opus(&text, many("Opus did it.")));
     }

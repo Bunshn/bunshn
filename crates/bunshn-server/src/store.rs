@@ -3046,10 +3046,10 @@ impl Store {
         let refused = self.db.execute(sql, [PASTE_REFUSED]).map_err(internal)? > 0;
         let words = match refused || needles.is_empty() {
             true => String::new(),
-            false => {
-                let sources = self.not_typed(thread_id, marked, &needles)?;
-                crate::stated::own(&typed, sources, &names).0
-            }
+            false => match self.not_typed(thread_id, marked, &needles)? {
+                Some(sources) => crate::stated::own(&typed, sources, &names).0,
+                None => String::new(),
+            },
         };
         let sql = "INSERT INTO judged(thread_id, written, text, words) VALUES (?1, ?2, ?3, ?4)";
         let row = params![thread_id.0, written, text, words];
@@ -3059,14 +3059,14 @@ impl Store {
 
     /// What the user could have sent on to `thread_id` without writing it: what Bunshn offered,
     /// what was pasted, and each earlier message there, or in what it was forked from, that is
-    /// not all their own. Of the messages only those that have one of `needles`, the newest
-    /// first.
+    /// not all their own. Of the messages only those that have one of `needles`; `None` if
+    /// there are more of them than are looked through.
     fn not_typed(
         &self,
         thread_id: &ThreadId,
         marked: Option<i64>,
         needles: &[String],
-    ) -> Result<Vec<crate::stated::Source>, ProtoError> {
+    ) -> Result<Option<Vec<crate::stated::Source>>, ProtoError> {
         use crate::stated::{Kind, Source};
         let mut out = Vec::new();
         let mut stmt = self
@@ -3096,8 +3096,8 @@ impl Store {
         let sql = format!(
             "SELECT role, text, typed_at, typed_words FROM messages
              WHERE thread_id = ?1 AND id IS NOT ?2 AND ({has})
-             ORDER BY id DESC LIMIT {}",
-            crate::stated::MAX_COMPARED
+             LIMIT {}",
+            crate::stated::MAX_COMPARED + 1
         );
         while let Some(t) = at {
             let mut stmt = self.db.prepare(&sql).map_err(internal)?;
@@ -3107,7 +3107,13 @@ impl Store {
                 stmt.raw_bind_parameter(i + 3, needle).map_err(internal)?;
             }
             let mut rows = stmt.raw_query();
+            let mut read = 0;
             while let Some(r) = rows.next().map_err(internal)? {
+                // Too many to look through: then nothing is known to be the user's own.
+                read += 1;
+                if read > crate::stated::MAX_COMPARED {
+                    return Ok(None);
+                }
                 let role: i64 = r.get(0).map_err(internal)?;
                 let text: String = r.get(1).map_err(internal)?;
                 let typed: Option<i64> = r.get(2).map_err(internal)?;
@@ -3129,7 +3135,7 @@ impl Store {
             left = left.saturating_sub(1);
             at = from.and_then(|p| threads.iter().find(|t| &t.id == p));
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Keep what Bunshn offered to the user to send.
