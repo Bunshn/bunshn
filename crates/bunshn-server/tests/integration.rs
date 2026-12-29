@@ -26498,3 +26498,49 @@ async fn go_on_with_switches_and_keeps_the_goal_going() {
     assert_eq!((count(stops), count(on)), (0, 1));
     server.shutdown().await;
 }
+
+/// Adding an unpacked folder starts nothing that its git settings name; the first prompt asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_projects_git_settings_wait_for_the_user() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let marker = data.join("ran");
+    put(&dir, "a.txt", "one");
+    git_in(&dir, &["init", "-q", "-b", "main"]);
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-qm", "x"]);
+    put(&dir, ".gitattributes", "* filter=x\n");
+    put(&dir, "a.txt", "two");
+    let clean = format!(
+        "echo ran > '{}'; cat",
+        marker.to_string_lossy().replace('\\', "/")
+    );
+    git_in(&dir, &["config", "filter.x.clean", &clean]);
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let status = Request::GetGitStatus {
+        thread_id: me.clone(),
+    };
+    let _ = rig.try_call(status.clone()).await;
+    assert!(!marker.exists());
+
+    // Without it the prompt goes out, and git still does not run.
+    rig.prompt("[text]").await;
+    let (id, card) = settings_ask(&mut rig, &me).await.expect("asks");
+    assert!(card.contains("filter.x.clean = echo ran"), "{card}");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    let _ = rig.try_call(status.clone()).await;
+    assert!(!marker.exists());
+
+    // Other settings are another question.
+    git_in(&dir, &["config", "core.editor", "x"]);
+    rig.prompt("[text]").await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+    rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+    rig.wait_idle_after_turn().await;
+    rig.try_call(status).await.unwrap();
+    assert!(marker.exists());
+    server.shutdown().await;
+}

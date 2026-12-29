@@ -870,6 +870,7 @@ impl Store {
         };
         store.recover()?;
         store.load_models();
+        store.allow_git()?;
         Ok(store)
     }
 

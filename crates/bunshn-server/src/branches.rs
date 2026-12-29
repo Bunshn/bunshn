@@ -308,6 +308,7 @@ impl Place<'_> {
 
     pub fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
         let root = &self.root;
+        crate::git_trust::check_inside(root)?;
         let here = git::current_branch(root);
         let head = commit_of(root, "HEAD");
         let (name, target, args) = match to {

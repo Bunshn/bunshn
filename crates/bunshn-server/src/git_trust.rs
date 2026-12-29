@@ -1,0 +1,326 @@
+//! A repository's own settings (`.git/config`) can name programs that git starts by itself, such
+//! as a filter for `git status`. An unpacked folder brings these with it, and an agent can write
+//! them. So Bunshn's git does not run in such a repository until the user has said yes to exactly
+//! these settings: the lock is in `git::Quiet::of`, the question is asked in `Core::run_turn`.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use anyhow::{Result, bail};
+use bunshn_client::words::PROJECT_ASK;
+use bunshn_protocol::TurnId;
+use serde_json::json;
+
+use crate::{
+    Core,
+    checkpoint::run_with,
+    git,
+    marketplaces::elsewhere,
+    near::{self, Near as _},
+    skill_ask::Asked,
+    skill_check::{git_folders, hash_of},
+    store::{Store, ThreadCtx, lock},
+};
+
+/// What the ids here begin with, in the table and among the answers of `project_trust.rs`.
+pub const ID: &str = "git:";
+
+/// The ids the user has said yes to: for good, or until the server restarts.
+static YES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Settings that `git config` listed, each with whether the repository itself has it.
+pub struct Setting {
+    pub own: bool,
+    pub key: String,
+    pub value: String,
+}
+
+/// The programs that a repository's own settings name.
+pub struct Named {
+    /// Names exactly these settings in this repository.
+    pub id: String,
+    /// `key = value`, one each.
+    pub lines: Vec<String>,
+}
+
+/// Whether the repository of `cwd` is on another computer, though `cwd` is not. Windows would sign
+/// the user in there.
+fn leads_away(cwd: &Path) -> bool {
+    if elsewhere(&cwd.to_string_lossy()) {
+        return false;
+    }
+    let mut dots = cwd.ancestors().map(|d| d.join(".git"));
+    let Some(dot) = dots.find(|g| near::symlink_metadata(g).is_ok()) else {
+        return false;
+    };
+    let names = |file: &Path| {
+        let text = near::read_to_string(file).unwrap_or_default();
+        text.trim().trim_start_matches("gitdir:").trim().to_owned()
+    };
+    let git = match dot.is_a_file() {
+        true => {
+            let named = names(&dot);
+            if elsewhere(&named) {
+                return true;
+            }
+            dot.with_file_name(named)
+        }
+        false => dot,
+    };
+    near::away(&git).is_some() || elsewhere(&names(&git.join("commondir")))
+}
+
+/// All settings that hold in `cwd`. `config` itself starts none of the programs.
+pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
+    if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {
+        bail!("git does not run here: {}", near::WHY);
+    }
+    let list = |args: &[&str]| {
+        let mut cmd = git::command(cwd, args);
+        // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.
+        cmd.env("LC_ALL", "C");
+        run_with(cmd, None, git::LOCAL)
+    };
+    let mut out = list(&["config", "--list", "-z", "--show-scope"])?;
+    // Before 2.26 it does not say whose a setting is: all count as the repository's.
+    let scoped = out.ok;
+    if !scoped {
+        out = list(&["config", "--list", "-z"])?;
+    }
+    if !out.ok {
+        bail!("git config: {}", out.stderr.trim());
+    }
+    let mut parts = out.stdout.split(|b| *b == 0);
+    let mut all = Vec::new();
+    loop {
+        let own = match scoped {
+            true => match parts.next() {
+                Some(scope) => matches!(scope, b"local" | b"worktree"),
+                None => break,
+            },
+            false => true,
+        };
+        let Some(setting) = parts.next().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        let end = setting.iter().position(|b| *b == b'\n');
+        let (key, value) = setting.split_at(end.unwrap_or(setting.len()));
+        // A name that is changed in reading would not be the one turned off.
+        let Ok(key) = std::str::from_utf8(key) else {
+            bail!("a name in the git configuration is not UTF-8");
+        };
+        all.push(Setting {
+            own,
+            key: key.to_owned(),
+            value: String::from_utf8_lossy(value)
+                .trim_start_matches('\n')
+                .to_owned(),
+        });
+    }
+    Ok(all)
+}
+
+/// Whether git starts a program for this setting. Not the hooks: these are turned off, but for the
+/// user's own commit and push.
+fn starts(key: &str, value: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    match (section, name) {
+        _ if value.trim().is_empty() => false,
+        ("filter", "clean" | "smudge" | "process") => ![
+            "git-lfs clean -- %f",
+            "git-lfs clean %f",
+            "git-lfs smudge -- %f",
+            "git-lfs smudge %f",
+            "git-lfs smudge --skip -- %f",
+            "git-lfs filter-process",
+            "git-lfs filter-process --skip",
+        ]
+        .contains(&value),
+        // Git's own helpers have a plain name.
+        ("credential", "helper") => {
+            !["manager", "manager-core", "store", "cache", "osxkeychain", "libsecret", "wincred"]
+                .contains(&value)
+        }
+        ("diff", "command" | "textconv" | "external")
+        | ("merge", "driver")
+        | ("core", "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" | "editor")
+        | ("sequence", "editor")
+        | ("gpg", "program" | "defaultkeycommand")
+        | ("trailer", "command" | "cmd")
+        | ("remote", "uploadpack" | "receivepack" | "vcs")
+        // What git-lfs starts.
+        | ("lfs", "path" | "clean" | "smudge") => true,
+        // Addresses like `ext::program`.
+        ("protocol", "allow") => value != "never",
+        ("submodule", "update") => value.starts_with('!'),
+        _ => false,
+    }
+}
+
+/// The programs among `settings` of the repository of `cwd`. `None`: it names none.
+pub fn named(cwd: &Path, settings: &[Setting]) -> Option<Named> {
+    let own = settings
+        .iter()
+        .filter(|s| s.own && starts(&s.key, &s.value));
+    let lines: Vec<_> = own.map(|s| format!("{} = {}", s.key, s.value)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    // Every worktree of a repository has its settings.
+    let mut dirs = cwd.ancestors();
+    let git = dirs.find_map(|dir| {
+        let git = dir.join(".git");
+        git_folders(dir)
+            .map(|(_, common)| common)
+            .or_else(|| git.is_there().then_some(git))
+    });
+    let place = git.unwrap_or_else(|| cwd.to_path_buf());
+    let place = place.real_path().unwrap_or(place);
+    let what = [(
+        place.to_string_lossy().into_owned(),
+        lines.join("\0").into_bytes(),
+    )];
+    Some(Named {
+        id: format!("{ID}{}", hash_of(b"git", &what)),
+        lines,
+    })
+}
+
+fn allowed(id: &str) -> bool {
+    let yes = YES.lock().unwrap_or_else(|p| p.into_inner());
+    yes.as_ref().is_some_and(|yes| yes.contains(id))
+}
+
+/// The user has said yes to `id`.
+pub fn allow(id: &str) {
+    let mut yes = YES.lock().unwrap_or_else(|p| p.into_inner());
+    yes.get_or_insert_default().insert(id.to_owned());
+}
+
+pub fn forget(ids: &[String]) {
+    let mut yes = YES.lock().unwrap_or_else(|p| p.into_inner());
+    yes.get_or_insert_default().retain(|id| !ids.contains(id));
+}
+
+/// An error if git would start a program here that the user has not said yes to.
+pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
+    match named(cwd, settings).filter(|n| !allowed(&n.id)) {
+        None => Ok(()),
+        Some(n) => bail!(
+            "this repository's own git settings start a program ({}), so Bunshn does not run git \
+             here yet. Send a message in this project: it asks you first",
+            n.lines[0].split(" = ").next().unwrap_or_default()
+        ),
+    }
+}
+
+/// The repositories inside the checkout `cwd` that it records as links, submodules among them.
+fn inside(cwd: &Path) -> Result<Vec<PathBuf>> {
+    let top = git::run_git(cwd, &["rev-parse", "--show-toplevel"], git::LOCAL)?;
+    if !top.ok {
+        return Ok(Vec::new());
+    }
+    let top = PathBuf::from(top.text());
+    let links = links(&git::run_git(&top, &["ls-files", "-s", "-z"], git::LOCAL)?.stdout);
+    let dirs = links.into_iter().map(|l| top.join(l));
+    Ok(dirs
+        .filter(|d| near::symlink_metadata(d.join(".git")).is_ok())
+        .collect())
+}
+
+/// The links to other repositories in what `ls-files -s -z` says.
+pub fn links(list: &[u8]) -> Vec<String> {
+    let entries = list
+        .split(|b| *b == 0)
+        .filter(|e| e.starts_with(b"160000 "));
+    let paths = entries.filter_map(|e| Some(&e[e.iter().position(|b| *b == b'\t')? + 1..]));
+    paths
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+/// [`check`] for the repositories inside too: a commit or a stash has git look into them.
+pub fn check_inside(cwd: &Path) -> Result<()> {
+    for dir in inside(cwd)? {
+        check(&dir, &settings(&dir)?)?;
+    }
+    Ok(())
+}
+
+/// What git would start in `cwd` and in the repositories inside.
+fn find(cwd: &Path) -> Vec<Named> {
+    let of = |dir: &Path| named(dir, &settings(dir).ok()?);
+    let mut all: Vec<_> = of(cwd).into_iter().collect();
+    all.extend(inside(cwd).unwrap_or_default().iter().filter_map(|d| of(d)));
+    all
+}
+
+impl Core {
+    /// Whether the prompt `text` waits for the user's word on what git would start. The turn goes
+    /// on in `answer_skill`.
+    pub(crate) async fn asks_about_git(
+        &self,
+        ctx: &ThreadCtx,
+        turn_id: &TurnId,
+        text: &str,
+        once: &[String],
+    ) -> bool {
+        let cwd = PathBuf::from(&ctx.cwd);
+        let found = tokio::task::spawn_blocking(move || find(&cwd)).await;
+        let new = found.unwrap_or_default().into_iter().find(|n| {
+            !allowed(&n.id)
+                && lock(&self.store)
+                    .project_answer(&ctx.thread, &n.id)
+                    .is_none()
+        });
+        let Some(new) = new else {
+            return false;
+        };
+        let name = Path::new(&ctx.project_path).file_name();
+        let card = json!({
+            "Project": name.unwrap_or_default().to_string_lossy(),
+            "Git would start": new.lines.join("\n"),
+            "Good to know": "These are the repository's own git settings (.git/config). Git starts \
+                these programs as you, without asking, for example to show what has changed.\n\
+                Trust: git runs here for good, with exactly these settings. Only on the server's \
+                own computer.\n\
+                Load once: until the server restarts.\n\
+                Go on without: your prompt goes out all the same, but Bunshn shows no changes, \
+                branches or commits here. The agent may still run git itself.",
+            "always_allow": "Exactly these git settings, in this project",
+        });
+        let asked = Asked {
+            ctx: ctx.clone(),
+            turn_id: turn_id.clone(),
+            text: text.to_owned(),
+            once: once.to_vec(),
+            always: vec![new.id.clone()],
+            project: Some(new.id),
+            blocked: false,
+        };
+        let summary = new.lines.join("\n");
+        self.put_question(asked, PROJECT_ASK.to_owned(), summary, &card);
+        true
+    }
+}
+
+impl Store {
+    /// The yeses for good.
+    pub(crate) fn allow_git(&self) -> rusqlite::Result<()> {
+        for id in self.git_yeses(None)? {
+            allow(&id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn git_yeses(&self, project: Option<&str>) -> rusqlite::Result<Vec<String>> {
+        let sql = "SELECT hash FROM project_trust WHERE hash LIKE 'git:%'
+                   AND (?1 IS NULL OR project_id = ?1)";
+        let mut find = self.db().prepare(sql)?;
+        find.query_map([project], |r| r.get(0))?.collect()
+    }
+}

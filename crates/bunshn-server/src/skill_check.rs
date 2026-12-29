@@ -246,7 +246,7 @@ fn top_of(places: &Places, dir: &Path) -> PathBuf {
 }
 
 /// The Git folder of the worktree `dir`, and that of its main checkout.
-fn git_folders(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+pub fn git_folders(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let link = near::read_to_string(dir.join(".git")).ok()?;
     // Only to look on another computer tells it who the user is.
     let here = |path: &str| !crate::marketplaces::elsewhere(path);

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     Core,
     acp_adapter::{APPROVAL_JSON_MAX, approval_json},
+    git_trust,
     skill_check::{self, Found, Listed},
     skills,
     store::{Store, ThreadCtx, internal, lock, now_ms},
@@ -299,6 +300,9 @@ impl Core {
                 Some(id) => {
                     let loads = decision != ApprovalDecision::Deny;
                     store.answer_project(&asked.ctx.thread, id, loads);
+                    if loads && id.starts_with(git_trust::ID) {
+                        git_trust::allow(id);
+                    }
                     match always {
                         true => store.trust_project(project, id),
                         false => Ok(()),

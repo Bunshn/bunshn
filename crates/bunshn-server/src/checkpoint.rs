@@ -21,7 +21,7 @@ use bunshn_protocol::{
 };
 
 use crate::{
-    review,
+    near, review,
     store::{Store, ThreadCtx, Undo, bad, internal, lock},
 };
 
@@ -177,6 +177,7 @@ impl Repo {
 
     fn stage(&self) -> Result<String> {
         self.enter_nested()?;
+        self.leave_nested()?;
         // A file git cannot read (locked, permissions) must not sink the snapshot.
         let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
         if !add.ok {
@@ -201,6 +202,22 @@ impl Repo {
             .collect();
         let args = ["update-index", "--add", "--replace", "-z", "--index-info"];
         let out = self.git(&args, Some(entries.as_bytes()))?;
+        if !out.ok {
+            bail!("git update-index: {}", out.stderr.trim());
+        }
+        Ok(())
+    }
+
+    /// Take the links to repositories further down out of the index. `add` puts them back; one that
+    /// is there already it would look into, and git then runs what that repository's settings name.
+    fn leave_nested(&self) -> Result<()> {
+        let links = crate::git_trust::links(&self.git(&["ls-files", "-s", "-z"], None)?.stdout);
+        if links.is_empty() {
+            return Ok(());
+        }
+        let gone = links.iter().map(|l| format!("0 {}\t{l}\0", "0".repeat(40)));
+        let args = ["update-index", "-z", "--index-info"];
+        let out = self.git(&args, Some(gone.collect::<String>().as_bytes()))?;
         if !out.ok {
             bail!("git update-index: {}", out.stderr.trim());
         }
@@ -265,9 +282,9 @@ impl Repo {
 fn nested(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(std::fs::read_dir(dir)?
         .flatten()
-        .filter(|e| e.file_name() != ".git" && e.path().join(".git").exists())
-        // Not through a link: git does not follow one either.
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // Not through a link: git does not follow one either, and it can lead to another computer.
+        .filter(|e| e.file_name() != ".git" && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| near::symlink_metadata(e.path().join(".git")).is_ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect())
 }
@@ -457,7 +474,7 @@ impl Checkpoints {
             index: git_dir.join(format!("bunshn-index-{}", target.thread_id)),
             git_dir,
             work_tree: target.path.clone(),
-            quiet: crate::git::Quiet::of(&target.path)?,
+            quiet: crate::git::Quiet::unasked(&target.path)?,
         };
         if !repo.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.root)?;
@@ -1766,6 +1783,47 @@ mod tests {
         let left = std::fs::read_dir(data.join("checkpoints/p.git")).unwrap();
         let index = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().contains("index");
         assert!(!left.flatten().any(|e| index(&e)));
+    }
+
+    #[test]
+    fn a_snapshot_starts_nothing_that_a_repository_further_down_names() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (deep, marker) = (proj.join("a/b"), data.join("ran"));
+        let git = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir).args(args).envs(IDENT);
+            assert!(run(cmd, None).unwrap().ok, "{args:?}");
+        };
+        std::fs::create_dir_all(&deep).unwrap();
+        write(&proj, "x.txt", "one");
+        write(&deep, "y.txt", "one");
+        git(&deep, &["init", "-q"]);
+        git(&deep, &["add", "-A"]);
+        git(&deep, &["commit", "-qm", "x"]);
+        let clean = format!(
+            "echo ran > '{}'; cat",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        git(&deep, &["config", "filter.x.clean", &clean]);
+        write(&deep, ".gitattributes", "* filter=x\n");
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+            folders: Vec::new(),
+        };
+        // Of a file with another time and the same size git reads the content, through the filter.
+        for (turn, hours) in [("1", 1), ("2", 2), ("3", 3)] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(deep.join("y.txt"));
+            let then = std::time::SystemTime::now() - Duration::from_secs(3600 * hours);
+            file.unwrap().set_modified(then).unwrap();
+            snap(&cp, &t, turn);
+        }
+        assert!(!marker.exists());
     }
 
     /// A harness behind `cmd.exe` holds the pipes in a grandchild; the timeout must still end it.

@@ -21,6 +21,7 @@ mod files;
 mod folders;
 mod forge;
 mod git;
+mod git_trust;
 mod goal;
 mod goalcheck;
 mod grok;
@@ -518,6 +519,9 @@ impl Core {
             None => text,
         };
         self.snapshot_before(&ctx, &turn_id).await;
+        if self.asks_about_git(&ctx, &turn_id, &text, &once).await {
+            return Ok(());
+        }
         // After the snapshot, which can take long: a file could change meanwhile.
         if self
             .asks_about_project(&mut ctx, &turn_id, &text, &once)

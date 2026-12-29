@@ -315,6 +315,9 @@ impl Store {
     /// `Request::ForgetActionsTrust`: every version asks again, and so do the project's skills and
     /// the settings that it has for Claude.
     pub fn forget_trust(&mut self, project: &ProjectId) -> Result<Response, ProtoError> {
+        let mut git = self.git_yeses(Some(&project.0)).map_err(internal)?;
+        let ours = self.project_answers.keys().filter(|(of, ..)| of == project);
+        git.extend(ours.map(|(.., id)| id.clone()));
         self.mutate(|tx, events| {
             tx.execute(
                 "DELETE FROM actions_trust WHERE project_id = ?1",
@@ -329,6 +332,7 @@ impl Store {
             append(tx, events, Event::SharedActionsChanged { project_id })
         })?;
         self.project_answers.retain(|(of, ..), _| of != project);
+        crate::git_trust::forget(&git);
         Ok(Response::Ok)
     }
 }
