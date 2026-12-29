@@ -1750,6 +1750,15 @@ impl ProviderAdapter for OpenCodeHttp {
                 st.denied &= !deny;
                 st.pending.insert(approval_id.clone(), (sid, req));
                 lock(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            } else {
+                drop(st);
+                // Nobody else closes its card. The thread's status is another turn's by now.
+                let gone = Event::ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                    decision: ApprovalDecision::Deny,
+                    thread_id: thread_id.clone(),
+                };
+                self.emit(&thread_id, None, vec![gone]);
             }
             return Err(internal(format!("{e:#}")));
         }

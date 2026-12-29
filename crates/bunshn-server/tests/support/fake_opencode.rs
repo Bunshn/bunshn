@@ -519,6 +519,9 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 while !std::path::Path::new("go-on").exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+                if std::path::Path::new("reply-fails").exists() {
+                    return respond(&mut s, 500, &json!({"error": "gone"})).await;
+                }
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }

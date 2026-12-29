@@ -14665,6 +14665,32 @@ async fn a_late_approval_answer_does_not_leave_the_thread_working() {
         .await;
     let id = rig.thread.clone();
     assert_eq!(rig.snapshot_thread(&id).await.status, ThreadStatus::Idle);
+
+    // Telling the agent fails, after the turn: the card is closed all the same.
+    std::fs::remove_file(dir.join("go-on")).unwrap();
+    std::fs::write(dir.join("reply-fails"), "").unwrap();
+    rig.prompt("[write late]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.next_id += 1;
+    let answer = Request::AnswerApproval {
+        approval_id: approval_id(&req),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    let msg = ClientMsg::Request {
+        id: rig.next_id,
+        req: answer,
+    };
+    rig.tx.send(&msg).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+        .await;
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
+        .await;
+    assert!(rig.timeline().await.approvals.is_empty());
+    assert_eq!(rig.snapshot_thread(&id).await.status, ThreadStatus::Idle);
     server.shutdown().await;
 }
 
