@@ -426,6 +426,16 @@ impl Reading {
             return None;
         }
         let at = base.join(to);
+        if near::odd(to) {
+            let why = format!("Bunshn cannot tell where {} is: {}", word(to), near::ODD);
+            self.not_clear(file, &why);
+            if self.named.outside < OUTSIDE_MAX {
+                self.named.outside += 1;
+                let role = format!("{place}odd {to}");
+                self.covered.push((role, stamp(&at).into_bytes()));
+            }
+            return None;
+        }
         // `none/../x` is `x` for a harness that only looks at the words.
         let plain = plain(&at);
         let there = |p: &Path| !near::metadata(p).is_err_and(|e| missing(&e));
@@ -610,7 +620,11 @@ impl Reading {
             };
             let base = path.parent().unwrap_or(path);
             // Else it is from the net.
-            let here = || at.contains(['/', '\\', '.']) && base.join(at).is_there();
+            let here = || {
+                let path = base.join(at);
+                let there = path.is_there() || near::exact_metadata(&path).is_ok();
+                at.contains(['/', '\\', '.']) && there
+            };
             if !is_path && !name.contains("{env:") && !here() {
                 continue;
             }

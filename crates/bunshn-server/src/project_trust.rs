@@ -559,6 +559,18 @@ impl Reading {
                 self.block(&named, AWAY);
                 continue;
             }
+            if near::odd(&path) {
+                self.unclear = true;
+                self.note(
+                    &named,
+                    &format!("Bunshn cannot tell where it is: {}", near::ODD),
+                );
+                for at in marketplaces::places(&path, &folder, cwd) {
+                    let role = format!("marketplace {path} {} odd", at.nth);
+                    self.covered.push((role, stamp(&at.root).into_bytes()));
+                }
+                continue;
+            }
             let mut found = false;
             for at in marketplaces::places(&path, &folder, cwd) {
                 if near::metadata(&at.list).is_err_and(|e| missing(&e)) {
@@ -600,6 +612,18 @@ impl Reading {
                 for p in marketplaces::plugins(&list, &at.root) {
                     if p.elsewhere {
                         self.block(&format!("{named}: {}", escaped(p.name.as_ref())), AWAY);
+                    } else if p.odd {
+                        self.unclear = true;
+                        let name = word(p.name);
+                        let why = near::ODD;
+                        does.push(format!(
+                            "Bunshn cannot tell where the plugin {name} is: {why}"
+                        ));
+                        for (way, dir) in p.dirs.iter().enumerate() {
+                            let role = format!("{of}: {} {way} odd", p.name);
+                            self.covered.push((role, stamp(dir).into_bytes()));
+                        }
+                        continue;
                     } else if p.dirs.is_empty() {
                         self.unclear = true;
                         does.push(format!("Bunshn cannot find the plugin {}", word(p.name)));
@@ -684,6 +708,13 @@ impl Reading {
         let says: Vec<_> = p.entries.iter().chain([&manifest]).collect();
         for (part, sure) in marketplaces::parts(&says) {
             let at = dir.join(&part);
+            if near::odd(&part) {
+                if near::exact_metadata(&at).is_ok() || near::metadata(&at).is_ok() {
+                    let e = io::Error::other(near::ODD);
+                    self.unread(&at, place, &format!("{of}/{part}"), &e);
+                }
+                continue;
+            }
             let read = match near::metadata(&at) {
                 Err(e) if missing(&e) => continue,
                 Err(e) => Err(e),
@@ -1049,21 +1080,28 @@ fn agent(text: &str) -> (Vec<String>, bool) {
 
 /// The size and time of all that is in `dir`: shows that it changed where not all can be read.
 fn stamp(dir: &Path) -> String {
-    let meta = near::metadata(dir).ok().filter(fs::Metadata::is_file);
+    // Which of the two is loaded is not known.
+    match near::odd(dir) {
+        true => stamp_of(dir) + &stamp_of(&near::flat(dir)),
+        false => stamp_of(dir),
+    }
+}
+
+fn stamp_of(dir: &Path) -> String {
+    let meta = near::exact_metadata(dir).ok().filter(fs::Metadata::is_file);
     let meta = meta.map(|m| (false, m.len(), m.modified().ok()));
     let mut all = vec![(PathBuf::new(), meta)];
     let mut open = vec![(dir.to_path_buf(), 0)];
     while let Some((at, depth)) = open.pop() {
-        for e in near::read_dir(&at).into_iter().flatten().flatten() {
-            let path = e.path();
-            let meta = near::metadata(&path).ok();
+        for path in near::exact_dir(&at).into_iter().flatten() {
+            let meta = near::exact_metadata(&path).ok();
             let meta = meta.map(|m| (m.is_dir(), m.len(), m.modified().ok()));
             if meta.is_some_and(|(dir, ..)| dir) && depth < STAMP_DEPTH {
                 open.push((path.clone(), depth + 1));
             }
             let name = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
             if meta.is_none()
-                && let Some(to) = near::away(&path)
+                && let Some(to) = near::exact_away(&path)
             {
                 all.push((name.join(to), None));
             }
@@ -2006,6 +2044,171 @@ mod tests {
             write(&root, "own/SECRET/hooks/hooks.json", "{}");
             assert_eq!(id(&dir) == before, n == 0, "{n}: it is still in the hash");
         }
+    }
+
+    /// A folder whose name ends in a dot or a space, with one file. Only the form of a path that
+    /// `canonicalize` gives can name it, and nothing else would delete it.
+    #[cfg(windows)]
+    struct Odd {
+        dir: PathBuf,
+        file: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Odd {
+        fn new(parent: &Path, name: &str, file: &str, text: &str) -> Self {
+            let dir = parent.canonicalize().unwrap().join(name);
+            let file = dir.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, text).unwrap();
+            Self { dir, file }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Odd {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.file);
+            let dirs = self.file.ancestors().skip(1);
+            for dir in dirs.take_while(|d| d.starts_with(&self.dir)) {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+
+    /// Windows reads `a.` as `a`, but Claude has the plugin in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_whose_name_ends_in_a_dot_is_not_for_good() {
+        for (name, both) in [("a.", false), ("a.", true), ("a ", true)] {
+            let dir = temp_dir("trust-dot");
+            write(&dir, ".claude/skills/b/SKILL.md", "Hi");
+            if both {
+                write(&dir, ".claude/skills/a/.claude-plugin/plugin.json", "{}");
+            }
+            let odd = Odd::new(&dir.join(".claude/skills"), name, MANIFEST, HOOK);
+            let found = at(&dir).unwrap();
+            let said = found.describe("p").0.to_string();
+            assert!(!found.lasts, "{name:?} {both}: {said}");
+            assert!(!said.contains("Nothing here runs"), "{name:?}: {said}");
+            assert!(
+                said.contains("ends in a dot or a space"),
+                "{name:?}: {said}"
+            );
+            // Nor for the question about one skill.
+            let places = places(&dir);
+            let skill = crate::skill_check::look("a", &places, crate::skill_check::Listed::No);
+            assert!(!skill.is_empty() && skill.iter().all(|f| f.hash.is_none()));
+            // A yes for once is not one for what comes later.
+            assert_eq!(found.id, id(&dir));
+            fs::write(&odd.file, "{}").unwrap();
+            assert_ne!(found.id, id(&dir), "{name:?} {both}");
+        }
+    }
+
+    /// Bunshn would show `tools`, and the harness could take `tools.`.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_with_a_name_that_ends_in_a_dot_is_not_for_good() {
+        let list = |more: &str| format!(r#"{{"plugins": [{{"name": "x", {more}}}]}}"#);
+        let market = |path: &str| {
+            let source = json!({"source": "directory", "path": path});
+            json!({"extraKnownMarketplaces": {"m": {"source": source}}}).to_string()
+        };
+        let mk = "mk/.claude-plugin/marketplace.json";
+        let top = marketplaces::LIST;
+        let mut failed = Vec::new();
+        for (n, (settings, text, more, parent, file)) in [
+            (
+                "opencode.json",
+                r#"{"plugin": ["./tools./a.js"]}"#.to_owned(),
+                None,
+                "",
+                "a.js",
+            ),
+            (
+                "opencode.json",
+                r#"{"plugin": ["tools./a.js"]}"#.to_owned(),
+                None,
+                "",
+                "a.js",
+            ),
+            (
+                ".codex/config.toml",
+                r#"model_instructions_file = "../tools./a.md""#.to_owned(),
+                None,
+                "",
+                "a.md",
+            ),
+            (
+                ".agents/plugins.json",
+                r#"{"entries": [{"path": "tools."}]}"#.to_owned(),
+                None,
+                "",
+                "a.md",
+            ),
+            (".claude/settings.json", market("./tools."), None, "", top),
+            (
+                ".claude/settings.json",
+                market("./mk"),
+                Some((mk, list(r#""source": "./tools.""#))),
+                "mk",
+                "hooks/hooks.json",
+            ),
+            (
+                ".claude/settings.json",
+                market("./mk"),
+                Some((
+                    mk,
+                    r#"{"metadata": {"pluginRoot": "./tools."},
+                        "plugins": [{"name": "x", "source": "./x"}]}"#
+                        .to_owned(),
+                )),
+                "mk",
+                "x/hooks/hooks.json",
+            ),
+            (
+                ".claude/settings.json",
+                market("./"),
+                Some((top, list(r#""source": "./", "hooks": "./tools./h.json""#))),
+                "",
+                "h.json",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for both in [true, false] {
+                let dir = temp_dir("trust-dot-named");
+                write(&dir, settings, &text);
+                if let Some((file, text)) = &more {
+                    write(&dir, file, text);
+                }
+                let parent = dir.join(parent);
+                if both {
+                    write(
+                        &parent.join("tools"),
+                        file,
+                        r#"{"plugins": [], "x": "harmless"}"#,
+                    );
+                }
+                let odd = Odd::new(&parent, "tools.", file, HOOK);
+                let found = at(&dir).unwrap();
+                let said = found.describe("p").0.to_string();
+                let once = !found.lasts && !found.blocked;
+                let shown = said.contains("harmless");
+                let why = said.contains("ends in a dot or a space");
+                let same = found.id == id(&dir);
+                fs::write(&odd.file, "{}").unwrap();
+                let again = found.id != id(&dir);
+                if !(once && !shown && why && same && again) {
+                    failed.push(format!(
+                        "{n} {both}: once {once}, shown {shown}, why {why}, same {same}, again {again}"
+                    ));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// Windows signs the user in where it looks, and nobody was asked yet.

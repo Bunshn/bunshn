@@ -547,8 +547,15 @@ impl Search {
             if seen > BELOW_MAX {
                 return self.unclear(top, "The project has too many folders to find its file");
             }
-            let list = near::read_dir(&dir).into_iter().flatten().flatten();
-            for e in list.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            for e in near::read_dir(&dir).into_iter().flatten() {
+                let e = match e {
+                    Ok(e) if e.file_type().is_ok_and(|t| t.is_dir()) => e,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        self.unclear(&dir, format!("Not all of it can be read: {e}"));
+                        continue;
+                    }
+                };
                 match e.file_name().to_str() {
                     Some(".git") => {}
                     Some(".claude") if dir != top => self.claude_folder(&e.path()),

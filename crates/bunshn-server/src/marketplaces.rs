@@ -194,6 +194,8 @@ pub struct Offered<'a> {
     pub dirs: Vec<PathBuf>,
     /// See [`elsewhere`]. It was not looked for.
     pub elsewhere: bool,
+    /// See [`near::odd`]. `dirs` are then all that it could be.
+    pub odd: bool,
     pub entry: &'a Value,
 }
 
@@ -206,6 +208,7 @@ pub fn plugins<'a>(list: &'a Value, root: &Path) -> Vec<Offered<'a>> {
             continue;
         };
         let elsewhere = elsewhere(&source) || inner.is_some_and(elsewhere);
+        let odd = near::odd(&source) || inner.is_some_and(near::odd);
         let mut dirs = Vec::new();
         if !elsewhere {
             let mut roots = vec![root.to_path_buf()];
@@ -217,12 +220,13 @@ pub fn plugins<'a>(list: &'a Value, root: &Path) -> Vec<Offered<'a>> {
             roots.extend(drive);
             dirs.extend(roots.into_iter().map(|r| r.join(&source)));
             // One that is not looked at is told so when it is read.
-            dirs.retain(|d| d.is_a_dir() || near::away(d).is_some());
+            dirs.retain(|d| odd || d.is_a_dir() || near::away(d).is_some());
         }
         out.push(Offered {
             name: entry["name"].as_str().unwrap_or("?"),
             dirs,
             elsewhere,
+            odd,
             entry,
         });
     }
