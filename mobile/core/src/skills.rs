@@ -107,6 +107,14 @@ impl Core {
     /// Ask for the project's skills and keep them for `skills_page`. True while harnesses have
     /// yet to answer: ask again then. The computer holds that answer back a moment.
     pub async fn ask_skills(&self, project: String) -> Result<bool, CoreError> {
+        // An older server ends the connection on a request it does not know.
+        let announced = {
+            let me = lock(&self.inner);
+            me.lists_skills == Some(me.conn)
+        };
+        if !announced {
+            return Err(failed("Update Bunshn on your computer to see skills"));
+        }
         let project_id = ProjectId(project);
         let req = Request::ListSkills {
             project_id: project_id.clone(),
@@ -152,6 +160,7 @@ pub(crate) mod tests {
             provider,
             failed: failed.map(Into::into),
             waiting,
+            closed: false,
         }
     }
 
