@@ -321,6 +321,13 @@ fn main() {
                                 "sessionUpdate": "agent_message_chunk",
                                 "content": {"type": "text", "text": "so far"}}}}),
                         );
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": fake.session_id, "update": {
+                                "sessionUpdate": "tool_call", "toolCallId": "call_crash",
+                                "name": "run_command", "status": "in_progress",
+                                "kind": "execute", "title": "sleep 4"}}}),
+                        );
                         eprintln!("boom");
                         std::process::exit(1);
                     }
@@ -340,8 +347,8 @@ fn main() {
                                 {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
                                 {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
                             ],
-                            "toolCall": command_call("call_auto_read", "git status",
-                                json!({command_key(): "git status"}))
+                            "toolCall": command_call("call_auto_read", "ls -la",
+                                json!({command_key(): "ls -la"}))
                         }}));
                         if let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("client: {m}"));

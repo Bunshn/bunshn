@@ -593,7 +593,10 @@ class InstallStatus : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) = (context.applicationContext as App).update.answered(intent)
 }
 
-/** After an update, Android starts the process for this; `App.onCreate` brings the service back. */
+/**
+ * After an update or a restart of the phone, Android starts the process for this and the service
+ * comes back. `App.onCreate` asks for it too, but may run before Android allows it.
+ */
 class Replaced : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {}
+    override fun onReceive(context: Context, intent: Intent) = (context.applicationContext as App).keepLink()
 }

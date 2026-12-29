@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         app.visible = true
+        app.core.shown(true)
         app.core.wake()
         app.update.opened()
     }
@@ -103,6 +104,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         app.visible = false
         if (!isChangingConfigurations) {
+            app.core.shown(false)
             // Android mutes the mic of an app that is not on screen: keep what was said so far.
             if (!app.quick.up) app.dictation.finish(send = false)
             app.core.save()

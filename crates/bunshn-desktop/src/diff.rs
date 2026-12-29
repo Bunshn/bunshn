@@ -624,7 +624,8 @@ impl BunshnApp {
                         if app.diff.files != files {
                             app.diff.sel = None;
                         }
-                        app.diff.selected = app.diff.selected.min(files.len().saturating_sub(1));
+                        app.diff.selected =
+                            kept_selection(&app.diff.files, app.diff.selected, &files);
                         app.diff.files = files;
                         app.diff.scope = Some(scope);
                         app.diff.error = None;
@@ -700,18 +701,20 @@ impl BunshnApp {
         );
     }
 
-    /// Restore the selected file (both paths of a rename), one request at a time.
-    fn revert_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Restore a file (both paths of a rename), one request at a time. `path` is the one the
+    /// button was drawn for: nothing happens if the list no longer has it.
+    fn revert_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(f), Some(scope), Some(thread_id)) = (
-            self.diff.files.get(self.diff.selected),
+            self.diff.files.iter().find(|f| f.path == path),
             self.diff.scope.clone(),
             self.selected.clone(),
         ) else {
             return;
         };
+        let what = format!("All changes in {path}.");
         let mut paths = vec![f.path.clone()];
         paths.extend(f.old_path.clone());
-        self.sure_to_revert(window, cx, move |app, cx| {
+        self.sure_to_revert(what, window, cx, move |app, cx| {
             app.revert_paths(thread_id.clone(), scope.clone(), paths.clone(), cx)
         });
     }
@@ -720,6 +723,7 @@ impl BunshnApp {
     /// it, so ask first.
     fn sure_to_revert(
         &mut self,
+        what: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         revert: impl Fn(&mut Self, &mut Context<Self>) + 'static,
@@ -733,7 +737,7 @@ impl BunshnApp {
             let (app, revert) = (app.clone(), revert.clone());
             alert
                 .title("Discard these changes?")
-                .description("This cannot be undone.")
+                .description(format!("{what} This cannot be undone."))
                 .confirm()
                 .ok_text("Discard")
                 .ok_variant(ButtonVariant::Danger)
@@ -743,6 +747,26 @@ impl BunshnApp {
                     true
                 })
         });
+    }
+
+    /// Take back the hunk a button or menu was made for, wherever the list has it by now.
+    pub(crate) fn revert_drawn_hunk(
+        &mut self,
+        key: &(String, u32, u32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (path, old, new) = key;
+        let found = self.diff.files.iter().enumerate().find_map(|(i, f)| {
+            let mut hunks = f.hunks.iter();
+            let j = hunks.position(|h| (h.old_start, h.new_start) == (*old, *new))?;
+            (f.path == *path).then_some((i, j))
+        });
+        if let Some((i, j)) = found
+            && self.can_undo(i, j)
+        {
+            self.revert_hunk(i, j, window, cx);
+        }
     }
 
     /// Take one hunk back. The server refuses if its lines are not as they are shown.
@@ -764,6 +788,7 @@ impl BunshnApp {
             return;
         };
         let key = (f.path.clone(), hunk.old_start, hunk.new_start);
+        let what = format!("One change in {}.", f.path);
         let req = Request::RevertHunk {
             thread_id: thread_id.clone(),
             scope: scope.clone(),
@@ -771,7 +796,7 @@ impl BunshnApp {
             old_path: f.old_path.clone(),
             hunk,
         };
-        self.sure_to_revert(window, cx, move |app, cx| {
+        self.sure_to_revert(what, window, cx, move |app, cx| {
             let (key, id, scope) = (key.clone(), thread_id.clone(), scope.clone());
             app.request(req.clone(), cx, move |app, reply, cx| {
                 let failed = matches!(reply, Some(Err(_)));
@@ -1161,6 +1186,8 @@ impl BunshnApp {
         };
 
         let viewed = self.diff_turn();
+        let drawn = self.diff.files.get(self.diff.selected);
+        let drawn = drawn.map(|f| f.path.clone());
         let can_revert = self.idle()
             && self.diff.view != View::Stash
             && self
@@ -1203,7 +1230,11 @@ impl BunshnApp {
                     .icon(icon("undo-2"))
                     .label("Revert file")
                     .disabled(!can_revert)
-                    .on_click(cx.listener(|app, _, window, cx| app.revert_selected(window, cx))),
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if let Some(path) = &drawn {
+                            app.revert_file(path, window, cx);
+                        }
+                    })),
             )
             .when(by_turn, |d| {
                 d.child(
@@ -1507,7 +1538,9 @@ impl BunshnApp {
             .icon(icon("undo-2"))
             .tooltip("Revert hunk")
             .disabled(!self.idle())
-            .on_click(cx.listener(move |app, _, window, cx| app.revert_hunk(i, j, window, cx)));
+            .on_click(
+                cx.listener(move |app, _, window, cx| app.revert_drawn_hunk(&key, window, cx)),
+            );
         Some(undo.into_any_element())
     }
 
@@ -1913,10 +1946,55 @@ pub fn split_rows(lines: &[DiffLine]) -> Vec<(Option<usize>, Option<usize>)> {
     out
 }
 
+/// The row to select once `new` files replace `old`: the selected file's, also under a new name,
+/// else the row where it was.
+fn kept_selection(old: &[FileDiff], selected: usize, new: &[FileDiff]) -> usize {
+    let same = old.get(selected).and_then(|was| {
+        let at = |now: &FileDiff| now.path == was.path;
+        let renamed = |now: &FileDiff| now.old_path.as_ref() == Some(&was.path);
+        new.iter()
+            .position(at)
+            .or_else(|| new.iter().position(renamed))
+    });
+    same.unwrap_or_else(|| selected.min(new.len().saturating_sub(1)))
+}
+
 #[cfg(test)]
 mod tests {
     // Not the one of gpui-kit's glob import.
     use core::prelude::v1::test;
+
+    #[test]
+    fn selection_stays_on_its_file() {
+        use bunshn_protocol::{FileDiff, FileStatus};
+        let files = |paths: &[(&str, Option<&str>)]| -> Vec<FileDiff> {
+            paths
+                .iter()
+                .map(|(path, old)| FileDiff {
+                    path: (*path).into(),
+                    old_path: old.map(Into::into),
+                    status: FileStatus::Modified,
+                    additions: 0,
+                    deletions: 0,
+                    hunks: Vec::new(),
+                    truncated: false,
+                    binary: false,
+                })
+                .collect()
+        };
+        let old = files(&[("b", None), ("c", None)]);
+        for (new, want) in [
+            (files(&[("a", None), ("b", None), ("c", None)]), 2),
+            (files(&[("c", None)]), 0),
+            (files(&[("a", None), ("b", None), ("d", Some("c"))]), 2),
+            // Gone: the row where it was.
+            (files(&[("a", None), ("b", None)]), 1),
+            (files(&[("a", None)]), 0),
+            (files(&[]), 0),
+        ] {
+            assert_eq!(super::kept_selection(&old, 1, &new), want, "{new:?}");
+        }
+    }
 
     #[test]
     fn split_rows_pair_deletions_with_additions() {

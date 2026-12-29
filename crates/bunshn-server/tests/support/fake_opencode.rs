@@ -8,9 +8,16 @@
 //! - `[hang]`: runs until `/interrupt`
 //! - `[steer]`: runs until a message steers it, which comes just as the execution ends and starts
 //!   the next one, as OpenCode does
+//! - `[steer twice]`: takes one message, then a second one, and goes on for longer than the turn
+//!   waits for a message that OpenCode does not take
+//! - `[steer refused]`: the execution ends while a message is on its way, which is then refused
 //! - `[fail]`: the step fails with "model exploded"
 //! - `[crash]`: exits with "boom" on stderr
-//! - `[die]`: streams "working", then exits silently
+//! - `[die]`: starts a tool, streams "working", then exits silently
+//!
+//! `[late]` before a tag forgets a Stop that came before the prompt, and `[lost]` refuses the
+//! prompt. With a file `hold-prompt` a prompt is answered, and with `hold-commands` the command
+//! list, only once the file is gone. With `reply-fails` a held permission reply fails.
 //!
 //! A prompt of Bunshn's goal loop plays a round (`Fake::round`), and `run` as the first argument
 //! judges one (`common::judges`).
@@ -48,6 +55,8 @@ struct Fake {
     /// The id of a message that steers `[steer]`.
     steer: Mutex<String>,
     steered: Notify,
+    /// `[steer twice]` and `[steer refused]` said that the execution is over.
+    ended: Notify,
     late_reply: AtomicBool,
     /// Rounds of the goal so far.
     rounds: AtomicU64,
@@ -205,6 +214,7 @@ impl Fake {
             std::process::exit(1);
         }
         if text.contains("[die]") {
+            self.tool(s, "call_die");
             stream("working");
             // Let the event stream send it, so the process dies mid-turn.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -221,6 +231,46 @@ impl Fake {
                 "session.execution.interrupted",
                 json!({"sessionID": s, "reason": "user"}),
             );
+            return;
+        }
+        if text.contains("[steer refused]") {
+            say("working");
+            self.steered.notified().await;
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            self.ended.notify_one();
+            return;
+        }
+        if text.contains("[steer twice]") {
+            say("working");
+            let started = || {
+                self.emit("session.execution.started", json!({"sessionID": s}));
+                self.emit(
+                    "session.step.started",
+                    json!({"sessionID": s, "agent": "orchestrator"}),
+                );
+            };
+            let takes = |id: String| {
+                self.emit(
+                    "session.inbox.delivered",
+                    json!({"sessionID": s, "inboxID": id}),
+                );
+            };
+            // The first message comes as the execution ends, and starts the next one.
+            self.steered.notified().await;
+            let id = self.steer.lock().unwrap().clone();
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            started();
+            takes(id);
+            say("ONE");
+            // The second one waits, unread, for longer than the tests' `stop_grace`.
+            self.steered.notified().await;
+            let id = self.steer.lock().unwrap().clone();
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            started();
+            takes(id);
+            say("DONE");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
             return;
         }
         if text.contains("[steer]") {
@@ -319,6 +369,13 @@ impl Fake {
         if text.contains("[goes on]") {
             self.tool(s, "call_after");
         }
+    }
+}
+
+/// Wait for as long as the file `name` is there.
+async fn held(name: &str) {
+    while std::path::Path::new(name).exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -491,6 +548,24 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         }
         ("POST", ["session", id, "prompt"]) => {
             log(&format!("prompt {id} {body}"));
+            let text = body["text"].as_str().unwrap_or_default();
+            if body["delivery"] != "steer" {
+                held("hold-prompt").await;
+                if text.contains("[lost]") {
+                    return respond(&mut s, 500, &json!({"error": "lost"})).await;
+                }
+                if text.contains("[late]") {
+                    // A Stop that found nothing to stop.
+                    let stop = fake.interrupt.notified();
+                    let _ = tokio::time::timeout(std::time::Duration::ZERO, stop).await;
+                }
+            } else if text.contains("[refuse]") {
+                fake.steered.notify_one();
+                fake.ended.notified().await;
+                // The end of the execution is on another connection: let it arrive first.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                return respond(&mut s, 500, &json!({"error": "refused"})).await;
+            }
             respond(&mut s, 200, &json!({"data": {"id": "msg_u"}})).await;
             if body["delivery"] == "steer" {
                 *fake.steer.lock().unwrap() = body["id"].as_str().unwrap_or_default().to_owned();
@@ -519,12 +594,20 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 while !std::path::Path::new("go-on").exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+                if std::path::Path::new("reply-fails").exists() {
+                    return respond(&mut s, 500, &json!({"error": "gone"})).await;
+                }
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }
         ("GET", ["skill"]) if std::path::Path::new("no-list").exists() => {
             // It does not answer.
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        ("GET", ["command"]) if std::path::Path::new("hold-commands").exists() => {
+            log("commands");
+            held("hold-commands").await;
+            respond(&mut s, 200, &json!({"data": []})).await
         }
         ("GET", ["skill"] | ["command"]) => respond(&mut s, 200, &json!({"data": []})).await,
         _ => {
@@ -611,6 +694,7 @@ async fn main() {
         interrupt: Notify::new(),
         steer: Mutex::default(),
         steered: Notify::new(),
+        ended: Notify::new(),
     });
     while let Ok((stream, _)) = listener.accept().await {
         tokio::spawn(serve(fake.clone(), stream));

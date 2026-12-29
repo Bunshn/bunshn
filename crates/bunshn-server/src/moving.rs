@@ -14,7 +14,7 @@
 //! undoes or finishes what was cut off.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -198,8 +198,7 @@ impl Core {
     /// anything is sent to it.
     async fn let_go(&self, held: &Held, new: Option<ThreadId>) -> Result<(), ProtoError> {
         let ids = held.held.clone();
-        let queued = self.blocking_ok(move |store| {
-            let mut all = Vec::new();
+        let done = self.blocking_ok(move |store| {
             for id in &ids {
                 lock(store).release(id);
             }
@@ -213,14 +212,12 @@ impl Core {
             }
             for id in &ids {
                 refresh_all(store, id);
-                all.extend(lock(store).checkout_threads(id).unwrap_or_default());
             }
-            Ok(all.into_iter().map(|t| t.id).collect::<HashSet<_>>())
+            Ok(())
         });
-        // What was sent to these threads meanwhile is queued: nothing else sends it.
-        for id in queued.await? {
-            self.send_queued(&id).await;
-        }
+        done.await?;
+        // What was sent meanwhile is queued: nothing else sends it.
+        self.send_held_back(&held.held);
         Ok(())
     }
 

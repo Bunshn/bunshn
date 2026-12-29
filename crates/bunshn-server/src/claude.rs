@@ -88,6 +88,8 @@ struct SessionState {
     background: Vec<String>,
     /// The calls that started such agents. Each stays open until its agent ends.
     agent_calls: HashSet<String>,
+    /// The other calls that have no result yet.
+    tool_calls: HashSet<String>,
     /// Why Claude goes on by itself.
     woke: Option<String>,
     /// The conversation was compacted in this turn, to so many tokens if Claude said.
@@ -207,6 +209,17 @@ struct ThreadState {
     again: Option<bool>,
     /// Tools the user chose "allow always" for.
     always: HashSet<String>,
+    /// The mode in which they chose so: in another one nothing of it holds.
+    always_in: PermissionMode,
+}
+
+impl ThreadState {
+    /// The thread is in `mode` now.
+    fn in_mode(&mut self, mode: PermissionMode) {
+        if std::mem::replace(&mut self.always_in, mode) != mode {
+            self.always.clear();
+        }
+    }
 }
 
 struct Inner {
@@ -654,16 +667,15 @@ impl ClaudeAdapter {
             });
             return;
         }
-        // Its background agents ended with it.
-        let ended = st
-            .agent_calls
-            .drain()
-            .map(|call_id| Event::ToolCallFinished {
-                thread_id: s.thread_id.clone(),
-                call_id,
-                ok: false,
-                output_excerpt: String::new(),
-            });
+        // Its tools and background agents ended with it.
+        let mut open: Vec<String> = st.agent_calls.drain().collect();
+        open.extend(st.tool_calls.drain());
+        let ended = open.into_iter().map(|call_id| Event::ToolCallFinished {
+            thread_id: s.thread_id.clone(),
+            call_id,
+            ok: false,
+            output_excerpt: String::new(),
+        });
         let ended: Vec<_> = ended.collect();
         if !ended.is_empty() {
             self.emit(&s.thread_id, None, ended);
@@ -706,6 +718,17 @@ impl ClaudeAdapter {
             .filter(|_| error.as_deref().is_some_and(|e| e != "interrupted"))
             .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
+        // A call without a result by now gets none.
+        events.extend(
+            st.tool_calls
+                .drain()
+                .map(|call_id| Event::ToolCallFinished {
+                    thread_id: s.thread_id.clone(),
+                    call_id,
+                    ok: false,
+                    output_excerpt: String::new(),
+                }),
+        );
         // The process ended in the middle of a reply: keep what it said so far.
         let text = std::mem::take(&mut st.said);
         if !text.trim().is_empty() {
@@ -1174,6 +1197,8 @@ impl ClaudeAdapter {
                             }
                         }
                         Some("tool_use") => {
+                            let call_id = block["id"].as_str().unwrap_or_default().to_owned();
+                            s.state().tool_calls.insert(call_id);
                             if s.state().goal.is_some() {
                                 lock(&self.0.store).goal_progress(thread_id, 0, true);
                             }
@@ -1211,6 +1236,7 @@ impl ClaudeAdapter {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
                         let call_id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                        s.state().tool_calls.remove(&call_id);
                         if agent {
                             s.state().agent_calls.insert(call_id);
                             continue;
@@ -1330,6 +1356,11 @@ impl ClaudeAdapter {
                 card.extend(more);
             }
         }
+        if tool_name != ASK_USER
+            && let (Some(card), Some(covers)) = (card.as_object_mut(), covers(tool_name, input))
+        {
+            card.insert("always_allow".to_owned(), json!(covers));
+        }
         card
     }
 
@@ -1382,8 +1413,10 @@ impl ClaudeAdapter {
         };
         let decision = match (decision, always_key(&pending.tool_name, &pending.input)) {
             (ApprovalDecision::AllowAlways, Some(key)) => {
+                let mode = lock(&self.0.store).ctx(&thread_id)?.thread.permission_mode;
                 let mut threads = lock(&self.0.threads);
                 let thread = threads.entry(thread_id.clone()).or_default();
+                thread.in_mode(mode);
                 thread.always.insert(key);
                 decision
             }
@@ -1507,11 +1540,14 @@ impl ClaudeAdapter {
         if ok && !st.steers.is_empty() {
             st.replying = true;
             let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            let unread = st.steers.clone();
             let grace = lock(&self.0.store).stop_grace;
             tokio::spawn(async move {
                 tokio::time::sleep(grace).await;
                 let mut st = s.state();
-                if st.turn == turn && !st.steers.is_empty() && !st.interrupting {
+                // Only if none of those was read: else Claude went on, and a later reply ends it.
+                let ignored = unread.iter().all(|id| st.steers.contains(id));
+                if st.turn == turn && ignored && !st.interrupting {
                     st.steers.clear();
                     st.replying = false;
                     this.end_turn(&s, st, None);
@@ -1575,12 +1611,18 @@ impl ClaudeAdapter {
                 }
                 begin(&self.0.store, &s, ctx, turn_id, text);
             }
-            Err(e) => fail_turn(
-                &self.0.store,
-                &ctx.thread.id,
-                turn_id,
-                format!("failed to start claude: {e}"),
-            ),
+            Err(e) => {
+                // The next prompt carries it.
+                if let Some(note) = &ctx.rewind_note {
+                    lock(&self.0.store).keep_rewind_note(&ctx.thread.id, Some(note));
+                }
+                fail_turn(
+                    &self.0.store,
+                    &ctx.thread.id,
+                    turn_id,
+                    format!("failed to start claude: {e}"),
+                )
+            }
         }
     }
 }
@@ -1621,6 +1663,9 @@ impl ClaudeAdapter {
     /// new process, which the next turn starts.
     pub fn set_mode(&self, ctx: &ThreadCtx) {
         let mode = ctx.thread.permission_mode;
+        if let Some(t) = lock(&self.0.threads).get_mut(&ctx.thread.id) {
+            t.in_mode(mode);
+        }
         let word = match mode {
             PermissionMode::Default => "default",
             PermissionMode::AcceptEdits => "acceptEdits",
@@ -2034,10 +2079,10 @@ fn read_rule(dir: &str) -> String {
 
 /// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the
 /// whole call, so one approved command does not approve every later one. Another description or
-/// time limit does not make it another command. `None`: a skill is allowed once only, since a yes to
-/// one says nothing about the next.
+/// time limit does not make it another command. `None`: a skill or a plan is allowed once only, since
+/// a yes to one says nothing about the next.
 fn always_key(tool_name: &str, input: &Value) -> Option<String> {
-    if tool_name == "Skill" {
+    if ["Skill", "ExitPlanMode"].contains(&tool_name) {
         return None;
     }
     let mut call = input.clone();
@@ -2046,6 +2091,17 @@ fn always_key(tool_name: &str, input: &Value) -> Option<String> {
     };
     args.retain(|name, _| name != "description" && name != "timeout");
     Some(format!("{tool_name}\0{call}"))
+}
+
+/// What a yes for always covers, for the card.
+fn covers(tool_name: &str, input: &Value) -> Option<String> {
+    let what = match always_key(tool_name, input)?.contains('\0') {
+        true => "Exactly this command".to_owned(),
+        false => format!("Every later {tool_name}, whatever it is for"),
+    };
+    Some(format!(
+        "{what}, in this thread, until its permission mode changes or the server restarts"
+    ))
 }
 
 /// The answer to `mcp_status`: `{mcpServers: [{name, status, error?, tools?: [..]}]}`.
@@ -2261,5 +2317,21 @@ mod tests {
         let edit = always_key("Edit", &json!({"file_path": "a"}));
         assert_eq!(edit.as_deref(), Some("Edit"));
         assert_eq!(always_key("Skill", &json!({"skill": "a"})), None);
+        assert_eq!(always_key("ExitPlanMode", &json!({"plan": "a"})), None);
+        // The card says which it is.
+        let covers = |tool, input| covers(tool, &input).unwrap();
+        assert!(covers("Bash", json!({"command": "ls"})).starts_with("Exactly this command"));
+        assert!(covers("Edit", json!({"file_path": "a"})).starts_with("Every later Edit"));
+    }
+
+    #[test]
+    fn always_allow_ends_with_the_mode() {
+        let mut t = ThreadState::default();
+        t.in_mode(PermissionMode::Default);
+        t.always.insert("Edit".into());
+        t.in_mode(PermissionMode::Default);
+        assert_eq!(t.always.len(), 1);
+        t.in_mode(PermissionMode::Plan);
+        assert!(t.always.is_empty());
     }
 }

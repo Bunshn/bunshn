@@ -994,8 +994,9 @@ impl Inner {
         self.kept.now = false;
     }
 
-    /// Before an event is applied.
-    pub fn kept_event(&mut self, e: &Event) {
+    /// Before an event is applied. On a metered network only the chats that are open are fetched
+    /// after a turn; the others stay marked as old.
+    pub fn kept_event(&mut self, e: &Event, listener: &dyn Listener) {
         self.kept.blank = false;
         self.kept.write_soon();
         if let Event::ThreadUpdated(t) = e {
@@ -1027,6 +1028,7 @@ impl Inner {
             && self.kept.keeps()
             && (had || self.state.thread(id).is_some_and(own))
             && !self.kept.due.contains(id)
+            && (self.state.logs.contains_key(id) || listener.unmetered())
         {
             self.kept.due.push(id.clone());
         }

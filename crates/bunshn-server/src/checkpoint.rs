@@ -10,7 +10,11 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -21,7 +25,7 @@ use bunshn_protocol::{
 };
 
 use crate::{
-    review,
+    near, review,
     store::{Store, ThreadCtx, Undo, bad, internal, lock},
 };
 
@@ -74,14 +78,35 @@ impl Target {
     }
 }
 
+/// A turn of another thread since the one that is rewound: what it changed is not taken back.
+pub struct Beside {
+    /// The thread's title.
+    pub title: String,
+    pub before: String,
+    /// Without one: up to now.
+    pub after: Option<String>,
+    /// In the same work tree, not only in the project's other folders.
+    pub same_tree: bool,
+}
+
+/// What a rewind does in one work tree.
+struct Undoing {
+    repo: Repo,
+    commit: String,
+    restore: Vec<Vec<u8>>,
+    delete: Vec<Vec<u8>>,
+}
+
 pub struct Checkpoints {
     root: PathBuf,
     /// One lock per project: the shadow index is shared by all operations on it.
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    locks: Mutex<HashMap<String, Arc<Locks>>>,
 }
 
 pub(crate) struct Output {
     pub ok: bool,
+    /// `None`: a signal ended it.
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -147,7 +172,8 @@ impl Repo {
 
     /// Stage the whole work tree into the private index and write it as a tree.
     fn write_tree(&self) -> Result<String> {
-        self.unlock();
+        // Nobody else uses this index now: this one is of a git that was killed.
+        let _ = std::fs::remove_file(self.index.with_extension("lock"));
         self.stage().or_else(|e| {
             // An index can be broken, or name files that `maintain` dropped: start a new one.
             eprintln!("checkpoint: {e:#}");
@@ -158,6 +184,7 @@ impl Repo {
 
     fn stage(&self) -> Result<String> {
         self.enter_nested()?;
+        self.leave_nested()?;
         // A file git cannot read (locked, permissions) must not sink the snapshot.
         let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
         if !add.ok {
@@ -188,6 +215,26 @@ impl Repo {
         Ok(())
     }
 
+    /// Take the links to repositories further down out of the index. `add` puts them back; one that
+    /// is there already it would look into, and git then runs what that repository's settings name.
+    fn leave_nested(&self) -> Result<()> {
+        let list = self.git(&["ls-files", "-s", "-z"], None)?.stdout;
+        let links = crate::git_trust::links(&list);
+        if links.is_empty() {
+            return Ok(());
+        }
+        // As long as the ids of this repository.
+        let id = list.split(|b| *b == b' ').nth(1).map_or(40, <[u8]>::len);
+        let none = format!("0 {}\t", "0".repeat(id));
+        let gone = links.iter().map(|l| [none.as_bytes(), l, b"\0"].concat());
+        let args = ["update-index", "-z", "--index-info"];
+        let out = self.git(&args, Some(&gone.collect::<Vec<_>>().concat()))?;
+        if !out.ok {
+            bail!("git update-index: {}", out.stderr.trim());
+        }
+        Ok(())
+    }
+
     /// The snapshots of the project's other folders that belong to the one in `commit`, by path.
     fn folders_of(&self, commit: &str) -> Result<HashMap<String, String>> {
         let text = self.ok(&["cat-file", "commit", commit])?;
@@ -198,15 +245,71 @@ impl Repo {
             .collect())
     }
 
-    /// Remove the locks of a git that was killed, or lost its power: they would stop every later
-    /// one. Call with the project's lock held, so no git is at work here.
+    /// Remove what a git that was killed, or lost its power, left: the lock would stop every later
+    /// one, and a part of a pack can be as big as the user's repository. Call alone in the project,
+    /// so no git is at work here.
     fn unlock(&self) {
-        for lock in [
-            self.index.with_extension("lock"),
-            self.git_dir.join("packed-refs.lock"),
-        ] {
-            let _ = std::fs::remove_file(lock);
+        for name in ["packed-refs.lock", "packed-refs.new"] {
+            let _ = std::fs::remove_file(self.git_dir.join(name));
         }
+        let packs = std::fs::read_dir(self.git_dir.join("objects/pack"));
+        for file in packs.into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("tmp_") || name.starts_with(".tmp-") {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+
+    /// Those of `paths` that git ignored in the snapshot `commit`, by the rules of then: these are
+    /// laid out in a folder of their own. Call alone in the project.
+    fn ignored_in(&self, commit: &str, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+        let dir = self.git_dir.join("bunshn-rules");
+        let clear = || match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        clear()?;
+        let work_tree = dir.join("tree");
+        std::fs::create_dir_all(&work_tree)?;
+        let then = Repo {
+            git_dir: self.git_dir.clone(),
+            index: dir.join("index"),
+            work_tree,
+            quiet: self.quiet.clone(),
+        };
+        let list = then.git(&["ls-tree", "-r", "-z", "--name-only", commit], None)?;
+        if !list.ok {
+            bail!("git ls-tree: {}", list.stderr.trim());
+        }
+        let files = list.stdout.split(|b| *b == 0);
+        let rules = files.filter(|p| p.rsplit(|b| *b == b'/').next() == Some(b".gitignore"));
+        let rules: Vec<_> = rules.map(<[u8]>::to_vec).collect();
+        then.checkout(commit, &rules)?;
+        let args = ["check-ignore", "--no-index", "--stdin", "-z"];
+        let found = crate::git::ask_ignored(then.cmd(&args), paths);
+        let _ = clear();
+        found
+    }
+
+    /// Bring `paths` back from `commit`.
+    fn checkout(&self, commit: &str, paths: &[Vec<u8>]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<_> = paths.iter().map(|p| [p, &b"\0"[..]].concat()).collect();
+        let args = [
+            "checkout",
+            commit,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let out = self.git(&args, Some(&list.concat()))?;
+        if !out.ok {
+            bail!("git checkout: {}", out.stderr.trim());
+        }
+        Ok(())
     }
 
     /// Without a parent: a snapshot that led to another thread's would keep that thread's files
@@ -246,9 +349,9 @@ impl Repo {
 fn nested(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(std::fs::read_dir(dir)?
         .flatten()
-        .filter(|e| e.file_name() != ".git" && e.path().join(".git").exists())
-        // Not through a link: git does not follow one either.
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // Not through a link: git does not follow one either, and it can lead to another computer.
+        .filter(|e| e.file_name() != ".git" && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| near::symlink_metadata(e.path().join(".git")).is_ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect())
 }
@@ -282,6 +385,11 @@ fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
 /// when it is done in time, such as a credential daemon, stays.
 pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
     spawn_collect(cmd, stdin, timeout, true, drain)
+}
+
+/// [`run_with`] that also ends the command when `stop` says so.
+fn run_unless(cmd: Command, timeout: Duration, stop: &dyn Fn() -> bool) -> Result<Output> {
+    collect(cmd, None, timeout, true, drain, stop)
 }
 
 /// [`run_with`] for a command that can print more than is wanted: only the last `max` bytes.
@@ -335,11 +443,22 @@ fn drain(mut pipe: impl Read + Send + 'static, max: usize) -> mpsc::Receiver<Vec
 }
 
 fn spawn_collect(
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    keep: bool,
+    read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
+) -> Result<Output> {
+    collect(cmd, stdin, timeout, keep, read_out, &|| false)
+}
+
+fn collect(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     keep: bool,
     read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Output> {
     // On a busy computer it could be done before it is killed.
     if timeout.is_zero() {
@@ -378,7 +497,7 @@ fn spawn_collect(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if left().is_zero() {
+        if left().is_zero() || stop() {
             break None;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -396,6 +515,7 @@ fn spawn_collect(
     };
     Ok(Output {
         ok: status.success(),
+        code: status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -418,6 +538,38 @@ pub(crate) fn clean_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Snapshots of a project go on side by side: git takes new objects and refs from several at once.
+/// What takes some away, or changes a work tree, is alone.
+#[derive(Default)]
+struct Locks {
+    project: RwLock<()>,
+    /// One for the private indexes of each thread.
+    indexes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// How many wait for `project`: [`Checkpoints::maintain`] makes way for them.
+    waiting: AtomicUsize,
+}
+
+impl Locks {
+    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = self.project.read().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    fn alone(&self) -> RwLockWriteGuard<'_, ()> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = self.project.write().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    fn index(&self, thread_id: &str) -> Arc<Mutex<()>> {
+        let mut all = self.indexes.lock().unwrap_or_else(|p| p.into_inner());
+        all.entry(thread_id.to_owned()).or_default().clone()
+    }
+}
+
 impl Checkpoints {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -426,9 +578,19 @@ impl Checkpoints {
         }
     }
 
-    fn lock_for(&self, project_id: &str) -> Arc<Mutex<()>> {
+    fn locks_of(&self, project_id: &str) -> Arc<Locks> {
         let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.entry(project_id.to_owned()).or_default().clone()
+    }
+
+    /// Whether [`Self::repo`] has nothing to write.
+    fn is_ready(&self, target: &Target) -> bool {
+        let git_dir = self.root.join(format!("{}.git", target.project_id));
+        let read = |file: &str| std::fs::read_to_string(git_dir.join(file)).unwrap_or_default();
+        let known = read("objects/info/alternates");
+        git_dir.join("HEAD").exists()
+            && read("info/exclude") == EXCLUDE
+            && stores(target, &known) == known
     }
 
     /// The project's shadow repository, created on first use.
@@ -438,7 +600,7 @@ impl Checkpoints {
             index: git_dir.join(format!("bunshn-index-{}", target.thread_id)),
             git_dir,
             work_tree: target.path.clone(),
-            quiet: crate::git::Quiet::of(&target.path)?,
+            quiet: crate::git::Quiet::unasked(&target.path)?,
         };
         if !repo.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.root)?;
@@ -497,8 +659,8 @@ impl Checkpoints {
     /// Drop a deleted thread's checkpoint refs and private indexes. Its files go with the next
     /// [`Self::maintain`], which is due from now on.
     pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         let Some(repo) = self.existing(project_id, thread_id) else {
             return Ok(());
         };
@@ -529,8 +691,8 @@ impl Checkpoints {
 
     /// Delete a removed project's shadow repository.
     pub fn forget_project(&self, project_id: &str) -> Result<()> {
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         let git_dir = self.root.join(format!("{project_id}.git"));
         match std::fs::remove_dir_all(git_dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -538,24 +700,38 @@ impl Checkpoints {
         }
     }
 
-    /// At most once a day per project, and after a thread's deletion: copy the objects borrowed
+    /// At most once a day per project, and after a thread's deletion, while no turn runs in it
+    /// (`busy`): copy the objects borrowed
     /// from the user's repository into the shadow one (after a rebase and the user's own gc, old
     /// checkpoints would lose blobs), pack loose objects and the per-turn refs, and drop what no
-    /// snapshot needs. Slow on a big repository; run after a turn.
-    pub fn maintain(&self, project_id: &str) {
+    /// snapshot needs. Slow on a big repository; run after a turn. It stops when somebody waits for the
+    /// project, and starts anew after a later turn. After a week without, it runs to its end.
+    pub fn maintain(&self, project_id: &str, busy: bool) {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(project_id);
+        let _guard = locks.alone();
         // The project may have been removed since the turn ended.
         let Some(repo) = self.existing(project_id, "none") else {
             return;
         };
         let mark = repo.git_dir.join(MAINTAINED);
-        let recent = std::fs::metadata(&mark)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DAY));
-        if recent {
+        let last = std::fs::metadata(&mark).and_then(|m| m.modified()).ok();
+        // A time to come is from a clock that was wrong.
+        let last = last.filter(|t| t.elapsed().is_ok());
+        let age = last.and_then(|t| t.elapsed().ok());
+        // It stays due. Without a time the week begins.
+        let stay_due = || {
+            let due = last.unwrap_or_else(|| std::time::SystemTime::now() - DAY);
+            let mut file = std::fs::File::options();
+            let file = file.write(true).create(true).truncate(false).open(&mark);
+            let _ = file.and_then(|f| f.set_modified(due));
+        };
+        let overdue = age.is_some_and(|age| age > 7 * DAY);
+        if age.is_some_and(|age| age < DAY) {
             return;
+        }
+        if busy && !overdue {
+            return stay_due();
         }
         // Also if it fails: not again after every turn.
         let _ = std::fs::write(&mark, b"");
@@ -569,7 +745,14 @@ impl Checkpoints {
             &["prune", "--expire=now"],
             &["pack-refs", "--all"],
         ] {
-            match run_with(repo.cmd(args), None, Duration::from_secs(600)) {
+            // The last one is short, and leaves locks when it is killed.
+            let last = args[0] == "pack-refs";
+            let way = || !overdue && !last && locks.waiting.load(Ordering::SeqCst) > 0;
+            match run_unless(repo.cmd(args), Duration::from_secs(600), &way) {
+                Err(_) if way() => {
+                    repo.unlock();
+                    return stay_due();
+                }
                 Ok(out) if out.ok => {}
                 Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
                 Err(e) => return eprintln!("checkpoint: git {}: {e:#}", args[0]),
@@ -585,8 +768,19 @@ impl Checkpoints {
         turn_id: &TurnId,
         which: &str,
     ) -> Result<String> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let mut shared = locks.shared();
+        if !self.is_ready(target) {
+            drop(shared);
+            let alone = locks.alone();
+            self.repo(target)?;
+            drop(alone);
+            shared = locks.shared();
+        }
+        // The thread's index is one snapshot's at a time.
+        let index = locks.index(&target.thread_id);
+        let _mine = index.lock().unwrap_or_else(|p| p.into_inner());
+        let _shared = shared;
         let repo = self.repo(target)?;
         let mut message = format!("bunshn {} {} {which}", thread_id.0, turn_id.0);
         let folders = (0..target.folders.len())
@@ -645,6 +839,46 @@ impl Checkpoints {
         Ok(files)
     }
 
+    /// How many files, added and removed lines [`Self::diff`] would show, without making it.
+    fn count(&self, target: &Target, from: &str, to: &str) -> Result<(u32, u32, u32)> {
+        let repo = self.repo(target)?;
+        let mut pairs = vec![(from.to_owned(), to.to_owned())];
+        for (folder, to) in repo.folders_of(to)? {
+            pairs.extend(Self::first_with(&repo, &[from.to_owned()], &folder)?.map(|f| (f, to)));
+        }
+        let mut all = (0, 0, 0);
+        for (from, to) in pairs {
+            let args = [
+                "diff",
+                "-M",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+            ];
+            let out = repo.git(&[&args[..], &[&from, &to]].concat(), None)?;
+            if !out.ok {
+                bail!("git diff: {}", out.stderr.trim());
+            }
+            // `added TAB removed TAB path`; of a renamed file the path is empty, and its two names
+            // follow. A binary file has `-` for its numbers.
+            let mut parts = out.stdout.split(|b| *b == 0);
+            while let Some(entry) = parts.next().filter(|e| !e.is_empty()) {
+                let mut fields = entry.splitn(3, |b| *b == b'\t');
+                let mut number = || {
+                    let text = std::str::from_utf8(fields.next().unwrap_or_default());
+                    text.unwrap_or_default().parse().unwrap_or(0)
+                };
+                let (added, removed): (u32, u32) = (number(), number());
+                if fields.next().is_none_or(<[u8]>::is_empty) {
+                    parts.nth(1);
+                }
+                all = (all.0 + 1, all.1 + added, all.2 + removed);
+            }
+        }
+        Ok(all)
+    }
+
     /// The first snapshot of `folder` among those that belong to `commits`.
     fn first_with(repo: &Repo, commits: &[String], folder: &str) -> Result<Option<String>> {
         for c in commits {
@@ -694,8 +928,8 @@ impl Checkpoints {
     ) -> Result<()> {
         let folder = target.folder_of(path);
         let path = clean_path(folder.as_ref().map_or(path, |(_, rel)| rel))?;
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let first = from.first().context("no snapshot")?;
         let (n, repo, commit) = match folder {
             None => (0, self.repo(target)?, first.clone()),
@@ -714,6 +948,7 @@ impl Checkpoints {
             "--",
             &path,
         ])?;
+        not_through_link(&repo.work_tree, &path)?;
         repo.keep(thread_id, n)?;
         if then.is_empty() {
             remove_file(&repo.work_tree, &path)?;
@@ -746,8 +981,8 @@ impl Checkpoints {
             clean_path(of.as_ref().map_or(path, |(_, rel)| rel))
         };
         let (rel, old_rel) = (inside(path)?, inside(old_path)?);
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let first = from.first().context("no snapshot")?;
         let (n, repo, from, to) = match &folder {
             None => (0, self.repo(target)?, first.clone(), to.to_owned()),
@@ -789,8 +1024,8 @@ impl Checkpoints {
 
     /// Keep the thread's work tree as it is, about to be changed, see `Repo::keep`.
     pub fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         self.repo(target)?.keep(thread_id, 0).map(drop)
     }
 
@@ -802,8 +1037,8 @@ impl Checkpoints {
         thread_id: &ThreadId,
         paths: &[String],
     ) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let repo = self.repo(target)?;
         repo.write_tree()?;
         if !paths.is_empty() {
@@ -860,18 +1095,20 @@ impl Checkpoints {
 
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
     /// changed: they are restored or deleted. Other files, changed by the user or by other
-    /// threads in the same checkout, and ignored files are not touched. The state being
-    /// discarded is kept, see `Repo::keep`. In a folder that joined the project later, back to the
-    /// first of `turns` that has it.
+    /// threads in the same checkout, and ignored files are not touched. Refused, with nothing
+    /// changed, if a turn in `beside` changed one of them too: snapshots do not tell whose work a
+    /// file holds. The state being discarded is kept, see `Repo::keep`. In a folder that joined the
+    /// project later, back to the first of `turns` that has it.
     pub fn rewind(
         &self,
         target: &Target,
         thread_id: &ThreadId,
         commit: &str,
         turns: &[(String, Option<String>)],
+        beside: &[Beside],
     ) -> Result<()> {
-        let lock = self.lock_for(&target.project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let locks = self.locks_of(&target.project_id);
+        let _guard = locks.alone();
         let repo = self.repo(target)?;
         // All are kept before any is changed.
         let mut all = Vec::new();
@@ -891,25 +1128,45 @@ impl Checkpoints {
                 mine.push((before, after));
             }
             if let Some((commit, _)) = mine.first().cloned() {
+                let mut others = Vec::new();
+                for b in beside {
+                    let Some(before) = repo.folders_of(&b.before)?.remove(folder) else {
+                        continue;
+                    };
+                    let after = match &b.after {
+                        None => None,
+                        Some(after) => repo.folders_of(after)?.remove(folder),
+                    };
+                    others.push((b.title.as_str(), before, after));
+                }
                 let repo = self.folder_repo(target, n)?;
                 let now_tree = repo.keep(thread_id, n + 1)?;
-                all.push((repo, now_tree, commit, mine));
+                all.push(Self::undoing(repo, &now_tree, commit, &mine, &others)?);
             }
         }
+        let others: Vec<_> = (beside.iter().filter(|b| b.same_tree))
+            .map(|b| (b.title.as_str(), b.before.clone(), b.after.clone()))
+            .collect();
         let now_tree = repo.keep(thread_id, 0)?;
-        all.push((repo, now_tree, commit.to_owned(), turns.to_vec()));
-        for (repo, now_tree, commit, turns) in &all {
-            Self::rewind_tree(repo, now_tree, commit, turns)?;
-        }
-        Ok(())
+        all.push(Self::undoing(
+            repo,
+            &now_tree,
+            commit.to_owned(),
+            turns,
+            &others,
+        )?);
+        all.iter().try_for_each(Self::undo)
     }
 
-    fn rewind_tree(
-        repo: &Repo,
+    /// What to do to undo `turns`. An error if that would also undo what `others` (the thread's
+    /// title, before, after) did, or reach into another folder.
+    fn undoing(
+        repo: Repo,
         now_tree: &str,
-        commit: &str,
+        commit: String,
         turns: &[(String, Option<String>)],
-    ) -> Result<()> {
+        others: &[(&str, String, Option<String>)],
+    ) -> Result<Undoing> {
         let name_status = |from: &str, to: &str| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             let diff = repo.git(
                 &[
@@ -939,7 +1196,7 @@ impl Checkpoints {
             mine.extend(name_status(before, after)?.into_iter().map(|(_, p)| p));
         }
         let (mut restore, mut delete) = (Vec::new(), Vec::new());
-        for (status, path) in name_status(now_tree, commit)? {
+        for (status, path) in name_status(now_tree, &commit)? {
             if !mine.contains(&path) {
                 continue;
             }
@@ -950,35 +1207,74 @@ impl Checkpoints {
                 restore.push(path);
             }
         }
-        // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
-        if !restore.is_empty() {
-            let mut stdin = Vec::new();
-            for p in &restore {
-                stdin.extend_from_slice(p);
-                stdin.push(0);
-            }
-            let out = repo.git(
-                &[
-                    "checkout",
-                    commit,
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                Some(&stdin),
-            )?;
-            if !out.ok {
-                bail!("git checkout: {}", out.stderr.trim());
+        // A file that was ignored then, such as a `.env`, was there without being in the snapshot.
+        if !delete.is_empty() {
+            let ignored = repo.ignored_in(&commit, &delete)?;
+            delete.retain(|p| !ignored.contains(p));
+        }
+        for path in restore.iter().chain(&delete) {
+            not_through_link(&repo.work_tree, &String::from_utf8_lossy(path))?;
+        }
+        for (title, before, after) in others {
+            let after = after.as_deref().unwrap_or(now_tree);
+            let theirs = name_status(before, after)?.into_iter().map(|(_, p)| p);
+            let theirs: std::collections::HashSet<_> = theirs.collect();
+            let mut both = restore.iter().chain(&delete);
+            let mut both = both.by_ref().filter(|p| theirs.contains(*p));
+            if let Some(first) = both.next() {
+                let more = match both.count() {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                bail!(
+                    "\"{title}\" worked here too since then, and {}{more} may hold its changes; \
+                     nothing was rewound. Revert files one by one instead",
+                    String::from_utf8_lossy(first)
+                );
             }
         }
-        for path in &delete {
+        Ok(Undoing {
+            repo,
+            commit,
+            restore,
+            delete,
+        })
+    }
+
+    fn undo(all: &Undoing) -> Result<()> {
+        let Undoing {
+            repo,
+            commit,
+            restore,
+            delete,
+        } = all;
+        // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
+        repo.checkout(commit, restore)?;
+        for path in delete {
             remove_file(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
         Ok(())
     }
 }
 
+/// An error if `rel` is behind a link below `root`: it is a file of another folder then. Git goes
+/// through a junction on Windows, and so would a delete.
+pub(crate) fn not_through_link(root: &Path, rel: &str) -> Result<()> {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    let above = Path::new(rel).ancestors().skip(1);
+    let mut above = above.filter(|a| !a.as_os_str().is_empty());
+    if let Some(link) = above.find(|a| is_link(&root.join(a))) {
+        bail!(
+            "{} is a link to another folder now, so {rel} is left as it is",
+            link.display()
+        );
+    }
+    Ok(())
+}
+
 /// Delete a project file and any directories it leaves empty (never the project root).
 pub(crate) fn remove_file(root: &Path, rel: &str) -> Result<()> {
+    not_through_link(root, rel)?;
     let full = root.join(rel);
     match std::fs::remove_file(&full) {
         Ok(()) => {}
@@ -1336,8 +1632,9 @@ pub fn rewind(
     held(store, thread_id, || {
         let (target, commit, turns) = lock(store).rewind_target(thread_id, turn_id)?;
         check_branch(store, thread_id, Undo::From(turn_id))?;
-        cp.rewind(&target, thread_id, &commit, &turns)
-            .map_err(internal)?;
+        let beside = lock(store).worked_beside(thread_id, turn_id)?;
+        cp.rewind(&target, thread_id, &commit, &turns, &beside)
+            .map_err(refused)?;
         lock(store).finish_rewind(thread_id, turn_id)
     })?;
     Ok(Response::Ok)
@@ -1355,6 +1652,45 @@ pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) 
     match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
         Ok(commit) => lock(store).set_turn_before(turn_id, &commit, branch.as_deref()),
         Err(e) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
+    }
+}
+
+/// The snapshots after the turns that the last server left open. Now, as their agents ended with
+/// it: with none, a rewind would take the turn for what changed up to then.
+pub fn recover(store: &Mutex<Store>) {
+    let (cut_off, cp) = {
+        let mut s = lock(store);
+        (std::mem::take(&mut s.cut_off), s.checkpoints())
+    };
+    for (thread_id, turn_id) in cut_off {
+        let (target, before) = {
+            let s = lock(store);
+            let target = s.ctx(&thread_id).ok().map(|c| c.target());
+            (target, s.turn_before(&turn_id).flatten())
+        };
+        let Some((target, before)) = target.zip(before) else {
+            continue;
+        };
+        match cp.snapshot(&target, &thread_id, &turn_id, "after") {
+            Ok(after) => {
+                let stats = stats(&cp, &target, &before, &after);
+                if let Err(e) = lock(store).set_turn_after(&thread_id, &turn_id, &after, stats) {
+                    eprintln!("checkpoint: recording a cut-off turn: {}", e.message);
+                }
+            }
+            Err(e) => eprintln!("checkpoint: after a cut-off turn: {e:#}"),
+        }
+    }
+}
+
+/// Files changed, lines added and lines removed between two snapshots.
+fn stats(cp: &Checkpoints, target: &Target, before: &str, after: &str) -> (u32, u32, u32) {
+    match cp.count(target, before, after) {
+        Ok(counted) => counted,
+        Err(e) => {
+            eprintln!("checkpoint: summarising turn: {e:#}");
+            (0, 0, 0)
+        }
     }
 }
 
@@ -1432,16 +1768,7 @@ fn finish_turn(
     if let (Some(cp), Some(target), Some(before)) = (&cp, &target, &before) {
         match cp.snapshot(target, thread_id, &turn_id, "after") {
             Ok(commit) => {
-                match cp.diff(target, std::slice::from_ref(before), &commit) {
-                    Ok(files) => {
-                        stats = (
-                            files.len() as u32,
-                            files.iter().map(|f| f.additions).sum(),
-                            files.iter().map(|f| f.deletions).sum(),
-                        );
-                    }
-                    Err(e) => eprintln!("checkpoint: summarising turn: {e:#}"),
-                }
+                stats = self::stats(cp, target, before, &commit);
                 after = Some(commit);
             }
             Err(e) => eprintln!("checkpoint: after snapshot failed: {e:#}"),
@@ -1468,7 +1795,8 @@ fn finish_turn(
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {
-        cp.maintain(&target.project_id);
+        let busy = lock(store).works_in(&target.project_id);
+        cp.maintain(&target.project_id, busy);
     }
 }
 
@@ -1616,7 +1944,7 @@ mod tests {
         assert!(cp.revert_file(&t, &th, from_ref(&a), &up).is_err());
 
         write(&web, "mine.txt", "by the user\n");
-        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b)), (c, Some(d))])
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b)), (c, Some(d))], &[])
             .unwrap();
         for (file, text) in [
             (proj.join("app/main.rs"), "one\n"),
@@ -1634,6 +1962,47 @@ mod tests {
         let left = std::fs::read_dir(data.join("checkpoints/p.git")).unwrap();
         let index = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().contains("index");
         assert!(!left.flatten().any(|e| index(&e)));
+    }
+
+    #[test]
+    fn a_snapshot_starts_nothing_that_a_repository_further_down_names() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (deep, marker) = (proj.join("a/b"), data.join("ran"));
+        let git = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir).args(args).envs(IDENT);
+            assert!(run(cmd, None).unwrap().ok, "{args:?}");
+        };
+        std::fs::create_dir_all(&deep).unwrap();
+        write(&proj, "x.txt", "one");
+        write(&deep, "y.txt", "one");
+        git(&deep, &["init", "-q"]);
+        git(&deep, &["add", "-A"]);
+        git(&deep, &["commit", "-qm", "x"]);
+        let clean = format!(
+            "echo ran > '{}'; cat",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        git(&deep, &["config", "filter.x.clean", &clean]);
+        write(&deep, ".gitattributes", "* filter=x\n");
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+            folders: Vec::new(),
+        };
+        // Of a file with another time and the same size git reads the content, through the filter.
+        for (turn, hours) in [("1", 1), ("2", 2), ("3", 3)] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(deep.join("y.txt"));
+            let then = std::time::SystemTime::now() - Duration::from_secs(3600 * hours);
+            file.unwrap().set_modified(then).unwrap();
+            snap(&cp, &t, turn);
+        }
+        assert!(!marker.exists());
     }
 
     /// A harness behind `cmd.exe` holds the pipes in a grandchild; the timeout must still end it.
@@ -1891,7 +2260,7 @@ mod tests {
             write(&proj, "kept.txt", "kept text\n");
             write(&proj, ".env", "KEY=first\n");
             let first = snap("gone", "a");
-            cp.maintain("p");
+            cp.maintain("p", false);
             write(&proj, ".env", "KEY=second\n");
             snap("gone", "b");
             std::fs::remove_file(proj.join(".env")).unwrap();
@@ -1906,7 +2275,7 @@ mod tests {
             assert!(all_objects(&data).contains("KEY=first"));
 
             cp.forget_thread("p", "gone").unwrap();
-            cp.maintain("p");
+            cp.maintain("p", false);
             let left = all_objects(&data);
             assert!(!left.contains("KEY="), "chained: {chained}");
             assert!(left.contains("kept text"));
@@ -1941,7 +2310,7 @@ mod tests {
             .open(proj.join("a.txt"));
         file.unwrap().set_modified(hour_ago).unwrap();
         cp.repo(&t).unwrap().ok(&["add", "-A"]).unwrap();
-        cp.maintain("p");
+        cp.maintain("p", false);
         let a = snap(&cp, &t, "a");
         let files = cp.repo(&t).unwrap().ok(&["ls-tree", "--name-only", &a]);
         assert_eq!(files.unwrap(), "a.txt");
@@ -1964,7 +2333,7 @@ mod tests {
         };
         snap(&cp, &t, "a");
         cp.forget_project("p").unwrap();
-        cp.maintain("p");
+        cp.maintain("p", false);
         assert!(!data.join("checkpoints/p.git").exists());
     }
 
@@ -1984,7 +2353,7 @@ mod tests {
             folders: Vec::new(),
         };
         let a = snap(&cp, &t, "a");
-        cp.maintain("p");
+        cp.maintain("p", false);
         assert!(data.join("checkpoints/p.git/bunshn-maintained").exists());
         // The user's objects go (as after a rebase and gc): the checkpoint still reads.
         std::fs::remove_dir_all(proj.join(".git")).unwrap();
@@ -2060,6 +2429,7 @@ mod tests {
             &ThreadId("th".into()),
             &a,
             &[(a.clone(), Some(b.clone()))],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -2173,8 +2543,14 @@ mod tests {
 ",
         );
         std::fs::remove_file(proj.join("gone.txt")).unwrap();
-        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b.clone())), (b, Some(c))])
-            .unwrap();
+        cp.rewind(
+            &t,
+            &th,
+            &a,
+            &[(a.clone(), Some(b.clone())), (b, Some(c))],
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
             "v1
@@ -2192,6 +2568,149 @@ mod tests {
             "ignored
 "
         );
+    }
+
+    fn target(proj: &Path) -> Target {
+        Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.to_owned(),
+            project_path: proj.to_owned(),
+            folders: Vec::new(),
+        }
+    }
+
+    /// It was there before the turn too, only not in the snapshot.
+    #[test]
+    fn a_rewind_does_not_delete_what_was_ignored_then() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        write(&proj, ".gitignore", ".env\n");
+        write(&proj, ".env", "KEY=1\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, ".gitignore", "\n");
+        write(&proj, "new.txt", "new\n");
+        let b = snap(&cp, &t, "b");
+        cp.rewind(&t, &ThreadId("th".into()), &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert!(proj.join(".env").exists() && !proj.join("new.txt").exists());
+        let ignore = std::fs::read_to_string(proj.join(".gitignore")).unwrap();
+        assert_eq!(ignore, ".env\n");
+
+        // Nor because of a rule that came since.
+        write(&proj, "sub/.env", "KEY=2\n");
+        let a = snap(&cp, &t, "c");
+        write(&proj, "sub/.gitignore", "!.env\n");
+        let b = snap(&cp, &t, "d");
+        cp.rewind(&t, &ThreadId("th".into()), &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert!(proj.join("sub/.env").exists() && !proj.join("sub/.gitignore").exists());
+        assert!(!data.join("checkpoints/p.git/bunshn-rules").exists());
+    }
+
+    /// What the user did after a turn was cut off is not that turn's work, be it before the server
+    /// was back or after.
+    #[test]
+    fn a_rewind_of_a_cut_off_turn_keeps_later_edits() {
+        use bunshn_protocol::Request;
+        for next_turn in [false, true] {
+            let (data, proj) = (tmp("data"), tmp("proj"));
+            let db = data.join("t.db");
+            let mut s = Store::open(&db).unwrap();
+            let path = proj.to_string_lossy().into_owned();
+            let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let id = p.default_thread_id;
+            let store = Mutex::new(s);
+            let (ctx, turn) = lock(&store).begin_turn(&id, "go").unwrap();
+            snapshot_before(&store, &ctx, &turn);
+            write(&proj, "agent.txt", "x\n");
+            drop(store);
+
+            let store = Mutex::new(Store::open(&db).unwrap());
+            if next_turn {
+                // As in a database from before `recover`: only the next turn tells.
+                lock(&store).cut_off.clear();
+                let (ctx, turn) = lock(&store).begin_turn(&id, "more").unwrap();
+                snapshot_before(&store, &ctx, &turn);
+                let end = Event::TurnCompleted {
+                    thread_id: id.clone(),
+                    turn_id: turn.clone(),
+                    ok: true,
+                    error: None,
+                    usage: None,
+                };
+                let idle = Some(ThreadStatus::Idle);
+                let done = lock(&store).finish_turn(
+                    &id,
+                    &turn,
+                    true,
+                    None,
+                    (0, 0, 0),
+                    None,
+                    idle,
+                    vec![end],
+                );
+                done.unwrap();
+                let cp = lock(&store).checkpoints();
+                let after = cp.snapshot(&ctx.target(), &id, &turn, "after").unwrap();
+                let set = lock(&store).set_turn_after(&id, &turn, &after, (0, 0, 0));
+                set.unwrap();
+                // Too late for the turn before.
+                let first = lock(&store).turns(&id).unwrap()[0].turn_id.clone();
+                let set = lock(&store).set_turn_after(&id, &first, &after, (0, 0, 0));
+                set.unwrap();
+                assert!(!lock(&store).turns(&id).unwrap()[0].has_checkpoint);
+            } else {
+                recover(&store);
+                assert!(lock(&store).turns(&id).unwrap()[0].has_checkpoint);
+            }
+            write(&proj, "user.txt", "mine\n");
+            let cp = lock(&store).checkpoints();
+            rewind(&store, &cp, &id, &turn).unwrap();
+            assert!(!proj.join("agent.txt").exists());
+            assert!(proj.join("user.txt").exists(), "next turn: {next_turn}");
+        }
+    }
+
+    /// A folder that became a link has the files of another folder.
+    #[test]
+    fn a_revert_and_a_rewind_stay_out_of_a_linked_folder() {
+        let (data, proj, outside) = (tmp("data"), tmp("proj"), tmp("outside"));
+        let (cp, t, th) = (
+            Checkpoints::new(&data),
+            target(&proj),
+            ThreadId("th".into()),
+        );
+        write(&proj, "old/x", "was\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, "new/x", "made\n");
+        write(&proj, "old/x", "changed\n");
+        let b = snap(&cp, &t, "b");
+        write(&outside, "x", "not ours\n");
+        for dir in ["old", "new"] {
+            std::fs::remove_dir_all(proj.join(dir)).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, proj.join(dir)).unwrap();
+            #[cfg(windows)]
+            assert!(
+                Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(proj.join(dir))
+                    .arg(&outside)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        for path in ["old/x", "new/x"] {
+            assert!(cp.revert_file(&t, &th, from_ref(&a), path).is_err());
+        }
+        let _ = cp.rewind(&t, &th, &a, &[(a.clone(), Some(b)), (a.clone(), None)], &[]);
+        let left = std::fs::read_to_string(outside.join("x")).unwrap();
+        assert_eq!(left, "not ours\n");
     }
 
     #[test]
@@ -2240,5 +2759,111 @@ mod tests {
             f.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
             MAX_FILE_LINES
         );
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_no_other_threads() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(&proj, "a.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        let t = target(&proj);
+        snap(&cp, &t, "a");
+        let locks = cp.locks_of("p");
+        let _others = locks.shared();
+        let _index = locks.index("other");
+        let _busy = _index.lock().unwrap();
+        snap(&cp, &t, "b");
+    }
+
+    #[test]
+    fn tidying_makes_way() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(&proj, "a.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        snap(&cp, &target(&proj), "a");
+        let git_dir = data.join("checkpoints/p.git");
+        let (mark, packs) = (git_dir.join(MAINTAINED), git_dir.join("objects/pack"));
+        let packed = || std::fs::read_dir(&packs).unwrap().count() > 0;
+        let aged = |days: u64| {
+            let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            let file = std::fs::File::options().write(true).open(&mark).unwrap();
+            file.set_modified(then).unwrap();
+        };
+        let age = || {
+            let at = std::fs::metadata(&mark).unwrap().modified().unwrap();
+            at.elapsed().unwrap().as_secs() / (24 * 60 * 60)
+        };
+        // Not while a turn runs. It is due as soon as none does.
+        cp.maintain("p", true);
+        assert_eq!(age(), 1);
+        std::fs::remove_file(&mark).unwrap();
+        cp.maintain("p", true);
+        assert!(!packed());
+        // Nor while somebody waits; it stays due.
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::write(packs.join("tmp_pack_x"), "a part").unwrap();
+        let locks = cp.locks_of("p");
+        locks.waiting.fetch_add(1, Ordering::SeqCst);
+        cp.maintain("p", false);
+        assert!(!packed() && age() == 1);
+        locks.waiting.fetch_sub(1, Ordering::SeqCst);
+        // The clock was wrong, and a git was killed.
+        let file = std::fs::File::options().write(true).open(&mark).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(9999);
+        file.set_modified(later).unwrap();
+        std::fs::write(git_dir.join("packed-refs.new"), "").unwrap();
+        cp.maintain("p", false);
+        assert!(packed() && git_dir.join("packed-refs").exists());
+        // After a week it does it all the same.
+        write(&proj, "a.txt", "two\n");
+        snap(&cp, &target(&proj), "b");
+        let before = std::fs::read_dir(&packs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name());
+        let before: Vec<_> = before.collect();
+        aged(8);
+        locks.waiting.fetch_add(1, Ordering::SeqCst);
+        cp.maintain("p", true);
+        let after = std::fs::read_dir(&packs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name());
+        assert_ne!(before, after.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_turn_counts_what_its_diff_shows() {
+        let (data, proj, more) = (tmp("data"), tmp("proj"), tmp("more"));
+        let text = "a line\n".repeat(20);
+        for (file, text) in [
+            ("old.txt", &*text),
+            ("gone.txt", "x\ny\n"),
+            ("b.bin", "\0a"),
+        ] {
+            write(&proj, file, text);
+        }
+        write(&more, "m.txt", "one\n");
+        let cp = Checkpoints::new(&data);
+        let mut t = target(&proj);
+        t.folders = vec![more.to_string_lossy().into_owned()];
+        let a = snap(&cp, &t, "a");
+        std::fs::remove_file(proj.join("old.txt")).unwrap();
+        std::fs::remove_file(proj.join("gone.txt")).unwrap();
+        write(&proj, "new name.txt", &format!("{text}more\n"));
+        write(&proj, "b.bin", "\0b");
+        write(&proj, "\u{e4}.txt", "no end");
+        write(&more, "m.txt", "two\nthree\n");
+        let b = snap(&cp, &t, "b");
+        let files = cp.diff(&t, std::slice::from_ref(&a), &b).unwrap();
+        assert!(files.iter().any(|f| f.old_path.is_some()));
+        let sum = |of: fn(&FileDiff) -> u32| files.iter().map(of).sum::<u32>();
+        let shown = (
+            files.len() as u32,
+            sum(|f| f.additions),
+            sum(|f| f.deletions),
+        );
+        assert_eq!(cp.count(&t, &a, &b).unwrap(), shown);
+        assert_eq!(shown, (5, 4, 3));
     }
 }

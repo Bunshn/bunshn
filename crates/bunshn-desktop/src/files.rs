@@ -11,8 +11,8 @@ use bunshn_client::edit::plain;
 use bunshn_client::review::Comment;
 use bunshn_client::words::shorten;
 use bunshn_protocol::{
-    CodeSymbol, DirEntry, DirtyStatus, FileText, LspDiagnostic, Request, Response, Severity,
-    ShownPlace, ThreadId,
+    CodeSymbol, DirEntry, DirtyStatus, FileText, LANGUAGE_SERVERS_OFF, LspDiagnostic, Request,
+    Response, Severity, ShownPlace, ThreadId,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
@@ -33,6 +33,30 @@ fn no_pictures(md: &str) -> String {
     // `<image>` counts as `<img>`; `< img` is plain text.
     for (i, _) in out.to_ascii_lowercase().rmatch_indices("<im") {
         out.insert(i + 1, ' ');
+    }
+    out
+}
+
+/// `text` as Markdown that shows it as it is, line breaks kept: gpui-kit's diagnostic popover
+/// draws a message as Markdown.
+fn as_markdown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, line) in text.trim_end().lines().enumerate() {
+        if i > 0 {
+            // A hard line break.
+            out.push_str("\\\n");
+        }
+        let words = line.trim_start_matches([' ', '\t']);
+        // As references, so that an indent is neither dropped nor makes a code block.
+        for c in line[..line.len() - words.len()].chars() {
+            out.push_str(if c == '\t' { "&#9;" } else { "&#32;" });
+        }
+        for c in words.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
     }
     out
 }
@@ -104,7 +128,7 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
     };
     let mut out = Diagnostic::new(
         Position::new(d.line, d.column)..Position::new(d.end_line, d.end_column),
-        d.message.clone(),
+        as_markdown(&d.message),
     )
     .with_severity(severity);
     out.source = d.source.clone().map(Into::into);
@@ -1106,6 +1130,28 @@ impl BunshnApp {
         });
     }
 
+    fn allow_language_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.files.view();
+        let Some((id, path)) =
+            view.and_then(|v| Some((self.files.owner(v)?.clone(), v.path.clone())))
+        else {
+            return;
+        };
+        let req = Request::AllowLanguageServers {
+            thread_id: id.clone(),
+        };
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(_)) => app.check_file(id, path, window, cx),
+            Some(Err(e)) => {
+                if let Some(v) = app.viewing(&id, &path) {
+                    v.lsp_note = Some(e);
+                    cx.notify();
+                }
+            }
+            None => {}
+        });
+    }
+
     /// The viewed file's definitions, for the outline.
     fn outline_fetch(&mut self, id: ThreadId, path: String, cx: &mut Context<Self>) {
         let req = Request::CodeOutline {
@@ -1697,7 +1743,7 @@ impl BunshnApp {
             .flex_nowrap()
             .child(tabs)
             .when_some(view.filter(|_| !drawn), |d, v| {
-                d.child(language_note(&pal, v))
+                d.child(language_note(&pal, v, cx))
                     .child(self.render_wrap_toggle(cx))
             })
             .when(!drawn && view.is_some_and(|v| v.editor.is_some()), |d| {
@@ -1903,13 +1949,26 @@ fn severity_color(pal: &Palette, s: Severity) -> Hsla {
 
 /// That the file is still being checked, or that nothing can check it. The problems themselves
 /// are listed under the file. Always as wide, so the tabs beside it stay where they are.
-fn language_note(pal: &Palette, v: &Viewing) -> impl IntoElement {
+fn language_note(pal: &Palette, v: &Viewing, cx: &mut Context<BunshnApp>) -> impl IntoElement {
     let size = crate::theme::glyph::MD;
     let slot = div().id("lsp-note").flex_none().size(px(size));
     match &v.lsp_note {
         _ if v.checking => slot
             .child(crate::sidebar::spinner(pal, size))
             .tooltip(crate::panel::tip("Checking for problems".into())),
+        Some(why) if why.starts_with(LANGUAGE_SERVERS_OFF) => slot
+            .cursor_pointer()
+            .child(
+                icon("unplug")
+                    .with_size(Size::Size(px(size)))
+                    .text_color(pal.muted_fg),
+            )
+            .tooltip(crate::panel::tip(
+                "Errors and hints are off: a language server can run this project's code. Click \
+                 to turn them on for this project."
+                    .into(),
+            ))
+            .on_click(cx.listener(|app, _, window, cx| app.allow_language_servers(window, cx))),
         Some(why) => slot
             .child(
                 icon("unplug")
@@ -1988,6 +2047,52 @@ mod tests {
 
     use super::{Kind, Markup, heading};
     use crate::settings::PanelTab;
+
+    #[test]
+    fn a_diagnostic_message_shows_as_written() {
+        use markdown::mdast::Node;
+        // What gpui-kit's popover parses with.
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+        fn shown(node: &Node, out: &mut String) {
+            match node {
+                Node::Text(t) => out.push_str(&t.value),
+                Node::Break(_) => out.push('\n'),
+                Node::Root(_) | Node::Paragraph(_) => {
+                    for child in node.children().into_iter().flatten() {
+                        shown(child, out);
+                    }
+                }
+                other => panic!("not plain text: {other:?}"),
+            }
+        }
+        for message in [
+            "expected `Array<string>`, found **_none_**",
+            "![a](https://example.com/a.png) <img src=a.png> <b>b</b> <!-- c -->",
+            "[a](https://example.com) [a][b]\n[b]: https://example.com",
+            "<https://example.com> <a@example.com>",
+            "see https://example.com/a_b, www.example.com or a@example.com",
+            "mailto:a@example.com xmpp:a@example.com",
+            "&lt; &amp; &#35; a\\b \\",
+            "```\n~~~\ncode\n```",
+            "# a\n- b\n+ c\n* d\n1. e\n2) f\n> g\n- [ ] h\n---\n===",
+            "a | b\n--|--\n1 | 2",
+            "$a$ and $$b$$ ~~c~~ [^1]",
+            "a\n    indented\n\ttab\n\nafter an empty line  \nlast",
+            "    starts indented",
+        ] {
+            let md = super::as_markdown(message);
+            let root = markdown::to_mdast(&md, &options).expect("markdown");
+            let mut out = String::new();
+            for (i, block) in root.children().into_iter().flatten().enumerate() {
+                assert_eq!(i, 0, "one paragraph: {message:?}");
+                shown(block, &mut out);
+            }
+            assert_eq!(out, message, "{md:?}");
+        }
+        assert_eq!(super::as_markdown("a\r\nb\n"), "a\\\nb");
+    }
 
     #[gpui_kit::test]
     fn markup_opens_drawn_until_its_kind_is_turned_off(cx: &mut gpui_kit::TestAppContext) {

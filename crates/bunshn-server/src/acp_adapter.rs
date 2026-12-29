@@ -690,12 +690,20 @@ impl AcpAdapter {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        // The agent does not get the prompt: the note about a rewind waits for the next one.
+        let keep_note = || {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+        };
         if interrupted {
+            keep_note();
             return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
+                keep_note();
                 let msg = format!("failed to start {}: {e}", self.0.spec.name);
                 fail_turn(&self.0.store, &thread_id, turn_id, msg);
                 return;
@@ -907,26 +915,20 @@ impl AcpAdapter {
         });
         let mut st = s.state();
         st.steers.clear();
-        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
-        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
-        let turn = st.turn.take();
-        if let Some(turn_id) = turn {
+        if st.turn.is_some() {
             let tail = s.proc().stderr_tail();
             let tail = tail.trim();
-            events.push(Event::TurnCompleted {
-                thread_id: s.thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(if std::mem::take(&mut st.interrupting) {
-                    "interrupted".to_owned()
-                } else if tail.is_empty() {
-                    format!("{} exited", self.0.spec.name)
-                } else {
-                    format!("{} exited: {tail}", self.0.spec.name)
-                }),
-                usage: None,
-            });
+            let message = if tail.is_empty() {
+                format!("{} exited", self.0.spec.name)
+            } else {
+                format!("{} exited: {tail}", self.0.spec.name)
+            };
+            // No answer came to report usage.
+            st.used = None;
+            return self.finish_turn_locked(s, st, Err(RpcError { code: -1, message }));
         }
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         drop(st);
         if !events.is_empty() {
             self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);

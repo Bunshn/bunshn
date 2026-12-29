@@ -139,6 +139,7 @@ pub fn top(cwd: &Path) -> Result<PathBuf> {
 /// that, and stays where it is; one that git links to and that has changes is an error if
 /// `strict`, as nothing here could keep them.
 fn changes(root: &Path, strict: bool) -> Result<Vec<Entry>> {
+    crate::git_trust::check_inside(root)?;
     let args = [
         "status",
         "--porcelain=v2",

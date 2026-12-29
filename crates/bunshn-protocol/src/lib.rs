@@ -2645,7 +2645,17 @@ pub enum Request {
     NotTyped {
         texts: Vec<String>,
     },
+    /// Let language servers run in the thread's project, which can run its code (build scripts,
+    /// plugins). Until then `LspDiagnostics` and `LspHover` fail with `LANGUAGE_SERVERS_OFF`.
+    /// From the server's own machine only; `ForgetActionsTrust` takes it back. Responds `Ok`
+    /// (appended, v40).
+    AllowLanguageServers {
+        thread_id: ThreadId,
+    },
 }
+
+/// How the error begins where the user has not let language servers run in the project.
+pub const LANGUAGE_SERVERS_OFF: &str = "language servers are off in this project";
 
 /// Where `Request::MoveThread` goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3167,6 +3177,7 @@ impl Request {
             | Request::SettleThread { thread_id, .. }
             | Request::LspDiagnostics { thread_id, .. }
             | Request::LspHover { thread_id, .. }
+            | Request::AllowLanguageServers { thread_id }
             | Request::CodeOutline { thread_id, .. }
             | Request::CodeSearch { thread_id, .. }
             | Request::CodeMap { thread_id }

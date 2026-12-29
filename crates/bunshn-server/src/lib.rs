@@ -21,6 +21,7 @@ mod files;
 mod folders;
 mod forge;
 mod git;
+mod git_trust;
 mod goal;
 mod goalcheck;
 mod grok;
@@ -270,11 +271,14 @@ impl Core {
     ) -> Result<Response, ProtoError> {
         if res.is_ok() {
             let store = self.store.clone();
-            let refresh = move || workspace::refresh_quiet(&store, &id);
+            let of = id.clone();
+            let refresh = move || workspace::refresh_quiet(&store, &of);
             tokio::task::spawn_blocking(refresh)
                 .await
                 .map_err(internal)?;
         }
+        // The checkout was held for it (`checkpoint::held`).
+        self.send_held_back(&[id]);
         res
     }
 
@@ -344,11 +348,20 @@ impl Core {
         let compact = provider::is_compact(&text);
         if compact {
             let ctx = lock(&self.store).ctx(&thread_id)?;
-            if ctx.thread.provider == Provider::Grok {
-                return Err(crate::store::bad("Grok cannot compact from here"));
-            }
-            if ctx.session_id.is_none() {
-                return Err(crate::store::bad("there is nothing to compact yet"));
+            let why = if ctx.thread.provider == Provider::Grok {
+                Some("Grok cannot compact from here")
+            } else if ctx.session_id.is_none() {
+                Some("there is nothing to compact yet")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                // Waiting cures neither: from the queue it goes, and the chat says why.
+                if matches!(keep, IfRestarting::PutBack(..)) {
+                    let why = format!("The conversation was not compacted: {why}");
+                    return lock(&self.store).note(&thread_id, why);
+                }
+                return Err(crate::store::bad(why));
             }
         }
         // A prompt of the user closes the questions that wait (`Store::begin`). No other may: it
@@ -518,6 +531,9 @@ impl Core {
             None => text,
         };
         self.snapshot_before(&ctx, &turn_id).await;
+        if self.asks_about_git(&ctx, &turn_id, &text, &once).await {
+            return Ok(());
+        }
         // After the snapshot, which can take long: a file could change meanwhile.
         if self
             .asks_about_project(&mut ctx, &turn_id, &text, &once)
@@ -887,6 +903,7 @@ impl Core {
             }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
+                self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let d = self
                     .lsp
@@ -898,12 +915,20 @@ impl Core {
                     pending: d.pending,
                 })
             }
+            // Only from `serve_connection`, which knows who asks.
+            Request::AllowLanguageServers { thread_id } => {
+                let mut store = lock(&self.store);
+                let project = store.ctx(&thread_id)?.thread.project_id;
+                store.trust_project(&project, lsp::YES)?;
+                Ok(Response::Ok)
+            }
             Request::LspHover {
                 thread_id,
                 path,
                 line,
                 column,
             } => {
+                self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let text = self.lsp.hover(&root, &path, line, column).await;
                 text.map(Response::Text).map_err(crate::store::bad)
@@ -1543,8 +1568,12 @@ impl Core {
                 self.after_revert(id, res).await
             }
             Request::RewindToTurn { thread_id, turn_id } => {
-                self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
-                    .await
+                let id = thread_id.clone();
+                let res = self
+                    .blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
+                    .await;
+                self.send_held_back(&[id]);
+                res
             }
             req @ Request::SetAgentLimits { .. } => {
                 let mut store = lock(&self.store);
@@ -1578,35 +1607,38 @@ impl Core {
             | Request::ForgeSignInPoll { .. }
             | Request::ForgeSetToken { .. }
             | Request::ForgeSignOut { .. }) => {
-                // A terminal keeps its old directory; end it when the workspace moves.
+                // A terminal keeps its old directory; end it when the workspace moves (a removal
+                // does that itself).
                 let moved = match &req {
-                    Request::CreateWorktree { thread_id, .. }
-                    | Request::RemoveWorktree { thread_id, .. } => Some(thread_id.clone()),
+                    Request::CreateWorktree { thread_id, .. } => Some(thread_id.clone()),
                     _ => None,
                 };
-                let made = matches!(req, Request::CreateWorktree { .. });
                 let res = self.git_request(req).await;
                 if let (Some(id), Ok(_)) = (moved, &res) {
                     self.terminals.close(&id);
                     self.shared.close(&id);
                     // Only now: its commands are not among those just ended.
-                    if made {
-                        self.blocking_ok(move |store| {
-                            setup::begin(store, &id).map(|()| Response::Ok)
-                        })
+                    self.blocking_ok(move |store| setup::begin(store, &id).map(|()| Response::Ok))
                         .await?;
-                    }
                 }
                 res
             }
             other => {
-                let archiving = match &other {
+                // Threads that are archived or settled, and whether it is the first.
+                let (leaving, archiving) = match &other {
                     Request::ArchiveThread {
                         thread_id,
                         archived: true,
-                    } => lock(&self.store).subtree(thread_id)?,
-                    _ => Vec::new(),
+                    } => (lock(&self.store).subtree(thread_id)?, true),
+                    Request::SettleThread {
+                        thread_id,
+                        settled: true,
+                    } => (lock(&self.store).subtree(thread_id)?, false),
+                    _ => (Vec::new(), false),
                 };
+                let leaving: Vec<_> = leaving.into_iter().map(ThreadId).collect();
+                // Their plans after a usage limit are dropped with it.
+                let waited = self.waiting_reports(&leaving);
                 // A thread that gets another harness; the agent it had must not stay.
                 let switched = match &other {
                     Request::SetThreadProvider {
@@ -1627,6 +1659,13 @@ impl Core {
                     _ => None,
                 };
                 let had_tools = allowed.as_ref().and_then(|id| self.has_tools(id));
+                let restored = match &other {
+                    Request::ArchiveThread {
+                        thread_id,
+                        archived: false,
+                    } => Some(thread_id.clone()),
+                    _ => None,
+                };
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
@@ -1638,10 +1677,20 @@ impl Core {
                     }
                     _ => {}
                 }
-                if !archiving.is_empty() && res.is_ok() {
-                    let gone: Vec<_> = archiving.into_iter().map(ThreadId).collect();
-                    self.report_left(&gone).await;
-                    self.end_archived_sessions().await;
+                if !leaving.is_empty() && res.is_ok() {
+                    let mut due = waited;
+                    if archiving {
+                        due.extend(self.held_reports(&leaving));
+                    }
+                    self.report_left(&leaving, due).await;
+                    if archiving {
+                        self.end_archived_sessions().await;
+                    }
+                }
+                // What waited in the queue while it was archived goes now.
+                if let Some(id) = restored.filter(|_| res.is_ok()) {
+                    let ids = lock(&self.store).subtree(&id)?;
+                    self.send_held_back(&ids.into_iter().map(ThreadId).collect::<Vec<_>>());
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
                     self.end_session(&id).await;
@@ -1944,17 +1993,33 @@ impl Core {
             tokio::task::spawn_blocking(move || match branches::settle(&store, &doomed, fate) {
                 Ok(()) => Ok(doomed),
                 Err(e) => {
+                    let beside = lock(&store).beside(&doomed);
                     lock(&store).release_doomed(&doomed);
-                    Err(e)
+                    Err((e, beside))
                 }
             });
-        self.delete(settled.await.map_err(internal)??).await
+        match settled.await.map_err(internal)? {
+            Ok(doomed) => self.delete(doomed).await,
+            Err((e, beside)) => {
+                self.send_held_back(&beside);
+                Err(e)
+            }
+        }
     }
 
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
     /// branches) and, with no project, their folder, then their rows and checkpoints. The project
     /// folder itself is never touched.
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
+        // Asked now: deleted threads cannot be looked up afterwards.
+        let beside = lock(&self.store).beside(&doomed);
+        let done = self.delete_doomed(doomed).await;
+        // Their checkouts were held, whether the deletion went through or not.
+        self.send_held_back(&beside);
+        done
+    }
+
+    async fn delete_doomed(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         let mut ending = Vec::new();
         for id in &doomed.ids {
             self.terminals.close(id);
@@ -1967,7 +2032,9 @@ impl Core {
             lock(&self.store).release_doomed(&doomed);
             return Err(e);
         }
-        let told = self.report_left(&doomed.ids).await;
+        let mut due = self.held_reports(&doomed.ids);
+        due.extend(self.waiting_reports(&doomed.ids));
+        let told = self.report_left(&doomed.ids, due).await;
         let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
         for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;
@@ -2017,7 +2084,8 @@ impl Core {
                     // Can take minutes in a big project; the answer does not wait for it.
                     std::thread::spawn(move || {
                         for (project, _) in &doomed.checkpoints {
-                            cp.maintain(project);
+                            let busy = lock(&store).works_in(project);
+                            cp.maintain(project, busy);
                         }
                     });
                     forgot
@@ -2272,6 +2340,8 @@ impl Server {
                 moving::recover(&store);
                 branches::recover(&store);
                 rebase::sweep(&store);
+                // A big checkout takes a while; it has its lock before a client can prompt.
+                std::thread::spawn(move || checkpoint::recover(&store));
             })
             .await?;
         }
@@ -2385,6 +2455,7 @@ impl Server {
             });
         }
         search::tend(Arc::downgrade(&core.store));
+        core.reschedule();
         tokio::spawn(automation::run(core.clone()));
         tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
@@ -2563,7 +2634,9 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
 fn trusts(req: &Request) -> bool {
     matches!(
         req,
-        Request::TrustActions { .. } | Request::ForgetActionsTrust { .. }
+        Request::TrustActions { .. }
+            | Request::ForgetActionsTrust { .. }
+            | Request::AllowLanguageServers { .. }
     )
 }
 

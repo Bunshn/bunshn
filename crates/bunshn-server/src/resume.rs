@@ -232,6 +232,15 @@ impl Store {
             .is_some_and(|s| s.resume_at.is_some())
     }
 
+    /// The turn that a limit stopped, of a thread that was to go on by itself: its parent has
+    /// not heard of it. Ask before the plan is dropped.
+    pub fn unreported_wait(&self, thread: &ThreadId) -> Option<TurnId> {
+        let turn = self.last_finished_turn(thread)?;
+        let sql = "SELECT 1 FROM turns WHERE turn_id = ?1 AND report_due = 1 AND ok = 0";
+        let due = self.db().query_row(sql, [&turn.0], |_| Ok(()));
+        (self.resume_planned(thread) && due.is_ok()).then_some(turn)
+    }
+
     pub fn limit_stops(&self) -> Result<Vec<LimitStop>, ProtoError> {
         self.stops_where("open = 1")
     }

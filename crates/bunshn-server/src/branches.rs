@@ -147,10 +147,8 @@ impl Core {
             Ok((done.map_err(git_err), held))
         });
         let (res, held): (_, Vec<ThreadId>) = done.await?;
-        // What was sent to a thread of this checkout meanwhile is queued: nothing else sends it.
-        for id in held {
-            self.send_queued(&id).await;
-        }
+        // What was sent meanwhile is queued: nothing else sends it.
+        self.send_held_back(&held);
         res
     }
 }
@@ -243,15 +241,32 @@ fn ignored_in_the_way(root: &Path, new: &BTreeSet<String>) -> Result<Vec<String>
         let found = std::fs::symlink_metadata(root.join(path)).is_ok();
         file_above
             .or(found.then_some(path))
-            .map(|p| format!("{p}\0"))
+            .map(|p| p.as_bytes().to_vec())
     };
-    let ask: String = new.iter().filter_map(|p| there(p)).collect();
+    let ask: Vec<_> = new.iter().filter_map(|p| there(p)).collect();
     if ask.is_empty() {
         return Ok(Vec::new());
     }
-    let args = ["check-ignore", "--stdin", "-z"];
-    let out = git::run_git_in(root, &args, Some(ask.as_bytes()), LOCAL)?;
-    Ok(git::paths(&out.stdout))
+    let mut files = git::ignored(root, &ask)?;
+    // A file in place of a folder: git deletes what it ignores there.
+    let is_dir = |p: &&String| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir());
+    for dir in new.iter().filter(is_dir) {
+        let args = [
+            "ls-files",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "-z",
+            "--",
+            dir,
+        ];
+        let out = git::run_git(root, &args, LOCAL)?;
+        if !out.ok {
+            bail!("git ls-files: {}", out.stderr.trim());
+        }
+        files.extend(git::paths(&out.stdout));
+    }
+    Ok(files)
 }
 
 pub(crate) fn refuse_ignored(root: &Path, old: &str, new: &str) -> Result<()> {
@@ -310,6 +325,7 @@ impl Place<'_> {
 
     pub fn switch(&self, to: SwitchTo, stash: bool) -> Result<SyncOutcome> {
         let root = &self.root;
+        crate::git_trust::check_inside(root)?;
         let here = git::current_branch(root);
         let head = commit_of(root, "HEAD");
         let (name, target, args) = match to {

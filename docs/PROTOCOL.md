@@ -347,6 +347,7 @@ Here and in `Diff`, `RevertFile` and `FilesReverted`, a path is relative to the 
 |---|---|---|
 | `FindFiles{to, query, limit}` | `Paths` | none. Files and folders (ending in `/`) of the workspace that a message box (`MessageTo`) writes for, best match for `query` first: by name, then path, then letters in order. At most 200. For `@` completion (v13) |
 | `ListDir{thread_id, path}` | `Dir` | none |
+| `AllowLanguageServers{thread_id}` | `Ok` | none. Language servers may run in the thread's project. Until then `LspDiagnostics` and `LspHover` fail with an error that begins with `LANGUAGE_SERVERS_OFF`. Only from the server's own machine; `ForgetActionsTrust` takes it back (v40) |
 | `ReadFile{thread_id, path}` | `File` | none. `FileText.version` names exactly these contents, for `WriteFile`; `None` for what cannot be edited: cut off, binary or not UTF-8 (v29) |
 | `WriteFile{thread_id, path, base, text}` | `Written`: `Saved{version}`, `Changed(FileText)` or `Gone` | `FileChanged` when saved. The user edited the file. Written only while the file still is the version `base`; else nothing is, and the answer has what is there now. `base: None` makes a file that must not be there. `text` has `\n` line ends; the file keeps its own line ends, byte order mark and rights. At most 1 MiB, nothing in a `.git`, no way out of the project's folders. The agents of the checkout hear of it once with their next prompt; they have no tool for it (v29) |
 | `BrowseFolders{path}` | `Folders` | none |

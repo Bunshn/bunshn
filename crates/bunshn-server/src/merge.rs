@@ -31,7 +31,7 @@ use crate::{
         Place, commit_of, contains, count, differing, drop_stash, files, find, plain,
         refuse_ignored,
     },
-    checkpoint::{MAX_OUTPUT, Target, remove_file},
+    checkpoint::{MAX_OUTPUT, Target, not_through_link, remove_file},
     git::{self, LOCAL},
     rebase,
     stash::{self, Vault},
@@ -271,8 +271,15 @@ impl Copies {
         Ok(serde_json::from_slice(&list)?)
     }
 
+    /// An error if one of the files is behind a link now: it would be another folder's.
+    fn reachable(&self, root: &Path) -> Result<()> {
+        let list = self.list()?;
+        list.iter().try_for_each(|(p, _)| not_through_link(root, p))
+    }
+
     /// Put back what is different now, but not the files in `not`. Gives the files it wrote.
     pub(crate) fn put_back(&self, root: &Path, not: &HashSet<String>) -> Result<Vec<String>> {
+        self.reachable(root)?;
         let list = self.list()?;
         let list: Vec<_> = list.iter().filter(|(p, _)| !not.contains(p)).collect();
         // First, as a new file can be where a folder was.
@@ -1720,6 +1727,7 @@ impl Place<'_> {
             forget(self.store, &self.ctx, root, m)?;
             bail!("the merge was ended outside Bunshn; nothing was undone");
         }
+        self.copies(m).reachable(root)?;
         self.keep_files(m)?;
         let mut m = m.clone();
         m.is(Phase::Undoing);

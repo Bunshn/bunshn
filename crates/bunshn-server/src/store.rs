@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::acp_adapter::truncate;
 use crate::attachments;
 use crate::automation::{IdleLimits, MAX_AUTO_TURNS};
-use crate::checkpoint::{Checkpoints, Range, Target};
+use crate::checkpoint::{Beside, Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::{Beyond, ChildSetup, Facts, Limits, Plan, effort_word, own_effort};
 use crate::merge::{Merging, Phase};
@@ -119,6 +119,8 @@ pub struct Store {
     pub(crate) kept_models: crate::models::Kept,
     /// Suggested prompts that came before the end of their turn was recorded.
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
+    /// The turns the last server left open, for `checkpoint::recover`.
+    pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -815,6 +817,7 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
              CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
              CREATE INDEX IF NOT EXISTS tool_calls_page ON tool_calls(thread_id, after_message_id);
+             CREATE INDEX IF NOT EXISTS tool_calls_started ON tool_calls(thread_id, started_at);
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         crate::search::set_up(&db)?;
@@ -864,9 +867,11 @@ impl Store {
             limits_read: Vec::new(),
             kept_models: Default::default(),
             suggested_early: Default::default(),
+            cut_off: Vec::new(),
         };
         store.recover()?;
         store.load_models();
+        store.allow_git()?;
         Ok(store)
     }
 
@@ -882,6 +887,14 @@ impl Store {
             .db
             .prepare("SELECT id FROM threads WHERE status != 0")?
             .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.cut_off = self
+            .db
+            .prepare(
+                "SELECT thread_id, turn_id FROM turns
+                 WHERE finished_at IS NULL AND before_commit IS NOT NULL ORDER BY rowid",
+            )?
+            .query_map([], |r| Ok((ThreadId(r.get(0)?), TurnId(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             // A turn that was cut off asks nothing.
@@ -928,6 +941,8 @@ impl Store {
                 [now_ms()],
             )
             .map_err(internal)?;
+            // The counter of the queue starts above what an older version put there.
+            next_queue_seq(tx).map_err(internal)?;
             for (project_id, name) in missing {
                 let thread = insert_thread(
                     tx,
@@ -1761,6 +1776,7 @@ impl Store {
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
             | Request::LspHover { .. }
+            | Request::AllowLanguageServers { .. }
             | Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
             | Request::Search { .. }
@@ -3830,12 +3846,93 @@ impl Store {
             .1
             .clone()
             .ok_or_else(|| bad("no checkpoint for this turn"))?;
-        let live = turns[at..]
-            .iter()
-            .filter(|t| !t.3)
-            .filter_map(|t| Some((t.1.clone()?, t.2.clone())))
+        // A turn that was cut off can lack its end. It was over when the next one began: what came
+        // in between is not its work.
+        let next = |n: usize| turns[n + 1..].iter().find_map(|t| t.1.clone());
+        let live = (at..turns.len())
+            .filter(|n| !turns[*n].3)
+            .filter_map(|n| {
+                let (_, before, after, _) = &turns[n];
+                Some((before.clone()?, after.clone().or_else(|| next(n))))
+            })
             .collect();
         Ok((self.target(thread_id)?, commit, live))
+    }
+
+    /// The turns of the project's other threads that were at work since `turn_id` began and may
+    /// have changed files. Oldest first.
+    pub fn worked_beside(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Vec<Beside>, ProtoError> {
+        let found: Vec<(TurnId, Beside)> = self
+            .db
+            .prepare(
+                "SELECT u.turn_id, o.title, u.before_commit,
+                        COALESCE(u.after_commit, (SELECT n.before_commit FROM turns n
+                            WHERE n.thread_id = u.thread_id AND n.rowid > u.rowid
+                            AND n.before_commit IS NOT NULL ORDER BY n.rowid LIMIT 1)),
+                        o.workspace_path IS t.workspace_path
+                 FROM threads t
+                 JOIN threads o ON o.project_id = t.project_id AND o.id <> t.id
+                 JOIN turns u ON u.thread_id = o.id
+                 WHERE t.id = ?1 AND u.reverted = 0 AND u.before_commit IS NOT NULL
+                    AND (u.after_commit IS NULL OR u.files_changed > 0)
+                    AND (u.finished_at IS NULL OR u.finished_at >=
+                        (SELECT started_at FROM turns WHERE turn_id = ?2))
+                 ORDER BY u.rowid",
+            )
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0, &turn_id.0], |r| {
+                    let beside = Beside {
+                        title: r.get(1)?,
+                        before: r.get(2)?,
+                        after: r.get(3)?,
+                        same_tree: r.get(4)?,
+                    };
+                    Ok((TurnId(r.get(0)?), beside))
+                })?
+                .collect()
+            })
+            .map_err(internal)?;
+        let wrote = |(turn, beside)| self.may_have_written(&turn).then_some(beside);
+        Ok(found.into_iter().filter_map(wrote).collect())
+    }
+
+    /// What `checkpoint::recover` found out about a turn that was cut off.
+    pub fn set_turn_after(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        after: &str,
+        (files, adds, dels): (u32, u32, u32),
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            // Once the next turn has begun, its changes are in this snapshot too.
+            let set = tx.execute(
+                "UPDATE turns SET after_commit = ?2, files_changed = ?3, additions = ?4,
+                                  deletions = ?5
+                 WHERE turn_id = ?1 AND after_commit IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM turns l
+                     WHERE l.thread_id = turns.thread_id AND l.rowid > turns.rowid)",
+                params![turn_id.0, after, files, adds, dels],
+            );
+            if set.map_err(internal)? == 0 {
+                return Ok(());
+            }
+            let turn = tx
+                .query_row(
+                    "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit,
+                            reverted, files_changed, additions, deletions, usage
+                     FROM turns WHERE turn_id = ?1",
+                    [&turn_id.0],
+                    |r| turn_row(r, thread_id.clone()),
+                )
+                .map_err(internal)?;
+            let thread_id = thread_id.clone();
+            record(tx, events, Event::TurnCheckpointed { thread_id, turn })
+        })
     }
 
     /// For a thread that is idle or only waits with questions, has not changed since `before` and whose agent waits for no
@@ -3864,6 +3961,15 @@ impl Store {
             |r| r.get(0),
         );
         first.ok()
+    }
+
+    /// Whether a turn runs in the project.
+    pub fn works_in(&self, project: &str) -> bool {
+        let sql = "SELECT EXISTS(SELECT 1 FROM threads t JOIN turns u ON u.thread_id = t.id
+                   WHERE t.project_id = ?1 AND u.finished_at IS NULL)";
+        self.db
+            .query_row(sql, [project], |r| r.get(0))
+            .unwrap_or(true)
     }
 
     /// When the thread called its first tool since `start`.
@@ -5207,6 +5313,18 @@ impl Store {
         Ok(doomed)
     }
 
+    /// The threads of the projects whose threads are doomed, those included.
+    pub fn beside(&self, doomed: &Doomed) -> Vec<ThreadId> {
+        let threads = self.threads().unwrap_or_default();
+        let projects: HashSet<_> = (threads.iter().filter(|t| doomed.ids.contains(&t.id)))
+            .map(|t| &t.project_id)
+            .collect();
+        (threads.iter())
+            .filter(|t| projects.contains(&t.project_id))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     pub fn release_doomed(&mut self, doomed: &Doomed) {
         for id in &doomed.ids {
             self.held.remove(id);
@@ -6285,9 +6403,11 @@ impl Store {
             self.judge(thread, written, text, None, true)?;
         }
         self.mutate(|tx, events| {
+            let seq = next_queue_seq(tx).map_err(internal)?;
             tx.execute(
-                "INSERT INTO prompt_queue(thread_id, text, user, written) VALUES (?1, ?2, ?3, ?4)",
-                params![thread.0, text, user, written],
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, written)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![seq, thread.0, text, user, written],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -6537,10 +6657,13 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// Threads with prompts waiting.
+    /// Threads with prompts waiting, but for the archived ones: those stay at rest.
     pub fn queued_threads(&self) -> Result<Vec<ThreadId>, ProtoError> {
         self.db
-            .prepare("SELECT DISTINCT thread_id FROM prompt_queue")
+            .prepare(
+                "SELECT DISTINCT thread_id FROM prompt_queue
+                 WHERE thread_id NOT IN (SELECT id FROM threads WHERE archived)",
+            )
             .and_then(|mut s| {
                 s.query_map([], |r| Ok(ThreadId(r.get(0)?)))?
                     .collect::<rusqlite::Result<_>>()
@@ -7165,6 +7288,21 @@ pub(crate) fn queue_front(
     insert_first(tx, events, thread, None, text, user, queued)
 }
 
+/// A number for a new queued prompt, never used before: SQLite would give the one of a last row
+/// that went again, and the order and the ids of the queue go by it. Kept in `config`.
+fn next_queue_seq(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "INSERT INTO config(key, value) VALUES ('queue_seq', 1 + MAX(
+             COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'queue_seq'), 0),
+             COALESCE((SELECT MAX(seq) FROM prompt_queue), 0),
+             COALESCE((SELECT MAX(ord) FROM prompt_queue), 0)))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         RETURNING CAST(value AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn insert_first(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
@@ -7174,6 +7312,11 @@ fn insert_first(
     user: bool,
     queued: Queued,
 ) -> Result<(), ProtoError> {
+    // A popped prompt that is put back keeps its number: nobody else got it since.
+    let id = match id {
+        Some(id) => id,
+        None => next_queue_seq(tx).map_err(internal)?,
+    };
     tx.execute(
         "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, written, ord)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6,
@@ -7590,6 +7733,17 @@ mod tests {
                 .unwrap();
         // 1 is NORMAL, which is safe from corruption only with WAL.
         assert_eq!((mode.as_str(), sync), ("wal", 1));
+    }
+
+    /// The idle check asks every 20 seconds for each thread whose agent is there.
+    #[test]
+    fn the_first_tool_call_since_a_time_uses_an_index() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let sql = "EXPLAIN QUERY PLAN SELECT MIN(started_at) FROM tool_calls
+                   WHERE thread_id = ?1 AND started_at >= ?2";
+        let plan: String = s.db.query_row(sql, params!["t", 0], |r| r.get(3)).unwrap();
+        assert!(plan.contains("tool_calls_started"), "{plan}");
     }
 
     /// A page of a long thread reads only its own tool calls.
@@ -9077,6 +9231,32 @@ mod tests {
         assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 1);
         s.begin_turn(&t.id, "again").unwrap();
         assert!(!s.ctx(&t.id).unwrap().thread.archived);
+    }
+
+    /// A number that SQLite would give again breaks the order after a move, and loses a popped
+    /// prompt that is put back.
+    #[test]
+    fn a_queue_number_is_never_used_again() {
+        let dir = crate::temp::temp_dir("store");
+        let a = ThreadId("a".into());
+        {
+            let s = Store::open(&dir.join("t.db")).unwrap();
+            // As an older version left it: no counter.
+            let old = "INSERT INTO prompt_queue(thread_id, text, ord) VALUES ('a', 'old', 7)";
+            s.db.execute(old, []).unwrap();
+            s.db.execute("DELETE FROM config WHERE key = 'queue_seq'", [])
+                .unwrap();
+        }
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let (old, queued) = s.pop_prompt(&a, false).unwrap().unwrap();
+        s.queue_prompt(&a, "new", false).unwrap();
+        let new = s.first_queued(&a).unwrap();
+        assert!(new > 7 && new > old.id, "{new}");
+        s.requeue(&old, queued).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap().unwrap().0, old);
+        assert_eq!(s.pop_prompt(&a, false).unwrap().unwrap().0.id, new);
+        s.queue_first(&a, "first", false, false, 0).unwrap();
+        assert!(s.first_queued(&a).unwrap() > new);
     }
 
     #[test]

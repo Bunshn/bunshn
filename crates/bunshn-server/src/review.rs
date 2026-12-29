@@ -15,7 +15,9 @@ use anyhow::{Context, Result, bail};
 use bunshn_protocol::{CommitFile, DiffLineKind, DiffScope, FileDiff, Hunk};
 
 use crate::{
-    checkpoint::{MAX_OUTPUT, MAX_TOTAL_BYTES, Output, parse_diff, remove_file, run_with},
+    checkpoint::{
+        MAX_OUTPUT, MAX_TOTAL_BYTES, Output, not_through_link, parse_diff, remove_file, run_with,
+    },
     git::{self, LOCAL, NETWORK},
 };
 
@@ -359,6 +361,7 @@ fn in_tree(cwd: &Path, tree: &str, rel: &str) -> Result<bool> {
 
 /// Put `rel` back as it is in the scope's base; take it away if it is not there.
 pub(crate) fn revert_file(cwd: &Path, scope: &DiffScope, rel: &str) -> Result<()> {
+    not_through_link(cwd, rel)?;
     let base = base(cwd, scope)?;
     if in_tree(cwd, &base, rel)? {
         let source = format!("--source={base}");
@@ -435,6 +438,7 @@ pub(crate) fn commit_hunks(cwd: &Path, message: &str, files: &[CommitFile]) -> R
     }
     let started = exists(cwd, "HEAD");
     let aside = Aside::new(cwd)?;
+    crate::git_trust::check_inside(cwd)?;
     let from = [
         "read-tree",
         if started { "--reset" } else { "--empty" },

@@ -22,7 +22,7 @@ Upgrading GPUI: copy the new version from `~/.cargo/registry/src/*/gpui-pre-wind
 
 ## gpui-pre-linux 0.3.15
 
-GPUI's Linux backend, patched for the same window zoom. An open window takes a changed zoom at the
+GPUI's Linux backend, patched for the same window zoom and for links. An open window takes a changed zoom at the
 start of its next frame: it keeps its size on the screen, and its size in GPUI's pixels changes.
 
 Changes (search for "Bunshn patch"):
@@ -39,12 +39,14 @@ Changes (search for "Bunshn patch"):
   none) stay unzoomed.
 - `src/linux/wayland/client.rs`: pointer, scroll and drag places come through `from_surface()`;
   displays are measured in zoomed pixels.
+- `src/linux/platform.rs`: `open_url` opens only http and https, as on Windows. A file Bunshn wrote
+  itself is opened with `open_with_system`.
 
 Upgrading GPUI: as above.
 
 ## gpui-pre-macos 0.3.15
 
-GPUI's macOS backend, patched for the same window zoom. AppKit counts in points and knows nothing of
+GPUI's macOS backend, patched for the same window zoom and for links. AppKit counts in points and knows nothing of
 the zoom; `src/zoom.rs` has the sums, which `bunshn-desktop`'s tests run on every OS.
 
 Changes (search for "Bunshn patch"):
@@ -56,6 +58,7 @@ Changes (search for "Bunshn patch"):
   kept in full screen stay in points. The traffic lights keep their size and move with the header.
   The smallest window size, the place a window opens at and the displays are without the zoom.
 - `src/events.rs`: places come through `convert_mouse_position`; precise scrolling is in zoomed pixels.
+- `src/platform.rs`: `open_url` opens only http and https, as on Windows.
 
 Upgrading GPUI: as above.
 

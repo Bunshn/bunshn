@@ -63,33 +63,27 @@ pub fn upward<'a>(threads: &'a [Thread], t: &'a Thread) -> impl Iterator<Item = 
 }
 
 /// Whether a command surely only reads in its folder, so that Auto need not ask where no reviewer
-/// does the judging. What is not plain words (quotes, pipes, redirects, variables) is not sure.
+/// does the judging. What is not plain words (quotes, pipes, redirects, variables, lists) is not
+/// sure, and neither is `git`, which starts whatever programs the repository's settings name.
 pub fn only_reads(command: &str) -> bool {
-    let plain = |c: char| c.is_ascii_alphanumeric() || " _./\\-=,+~".contains(c);
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _./\\-=+".contains(c);
     if !command.chars().all(plain) {
         return false;
     }
+    // A shell drops a backslash: `\.\./x` is `../x`. On Windows it is in most paths.
+    if command.contains(if cfg!(windows) { "\\." } else { "\\" }) {
+        return false;
+    }
     let mut words = command.split(' ').filter(|w| !w.is_empty());
-    let known = match words.next() {
-        Some("git") => matches!(words.next(), Some("status" | "diff" | "log" | "show")),
-        Some(w) => ["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg"].contains(&w),
-        None => false,
-    };
+    let known = ["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg"];
+    let known = words.next().is_some_and(|w| known.contains(&w));
     // Options that write a file or run a program, and what is outside of the folder.
     let risky = |w: &str| {
-        [
-            "--output",
-            "--ext-diff",
-            "--textconv",
-            "--pre",
-            "--hostname-bin",
-        ]
-        .iter()
-        .any(|o| w.starts_with(o))
-            || w.contains("..")
-            || w.starts_with(['/', '\\', '~'])
-            || w.contains("=/")
-            || w.contains("=~")
+        ["--pre", "--hostname-bin"].iter().any(|o| w.starts_with(o))
+            || ["..", "\\\\", "=/", "=\\"].iter().any(|o| w.contains(o))
+            || w.starts_with(['/', '\\'])
+            // A path that is written onto its option.
+            || w.starts_with('-') && w.contains(['/', '\\'])
     };
     known && !words.any(risky)
 }
@@ -580,9 +574,9 @@ pub(crate) mod tests {
     #[test]
     fn only_plain_reading_commands_pass() {
         for yes in [
-            "git status --short",
             "ls -la src",
-            "git show HEAD~1",
+            "head -n 5 src/a.rs",
+            "rg --max-count=3 foo src",
             "rg -n foo src/a.rs",
         ] {
             assert!(only_reads(yes), "{yes}");
@@ -591,6 +585,16 @@ pub(crate) mod tests {
             "",
             "rm -rf x",
             "git push",
+            "git status",
+            "git diff",
+            "cat a,b",
+            r"cat a,\\host\share\x",
+            r"cat a\\b",
+            r"rg --file=\x y",
+            "grep -f/etc/passwd x",
+            r"grep -f\x y",
+            r"cat \.\./secret",
+            r"cat a/.\./.\./secret",
             "git -c a=b status",
             "ls; rm x",
             "ls\nrm x",

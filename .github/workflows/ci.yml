@@ -153,6 +153,15 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$HOME/.cargo/bin" --strip-components=1 "$name/cargo-deny"
       - run: sh .githooks/check-deps
+      # A fault that became known today is no fault of this change, so it only shows here.
+      - name: Known faults in dependencies
+        if: always()
+        continue-on-error: true
+        run: |
+          ours=0
+          cargo deny --log-level warn check advisories || ours=1
+          cargo deny --manifest-path mobile/Cargo.toml --log-level warn check advisories || ours=1
+          exit $ours
 
   # The one check the "main" ruleset requires. It always runs, because GitHub counts a skipped check as passed.
   # A job may be skipped only where `changes` said it is not needed.

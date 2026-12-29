@@ -429,6 +429,8 @@ struct Inner {
     work_open: bunshn_client::workers::Opened,
     /// The open chat is on the screen.
     looking: bool,
+    /// The app is not on the screen at all: no text and no output has to come.
+    hidden: bool,
     /// Counts the places that agents have shown.
     pointed: u32,
     /// `save` will run within a second.
@@ -557,7 +559,7 @@ impl Inner {
     }
 
     /// Have the computer send the text of the chats that are loaded and the output of the terminal
-    /// that is looked at, and nothing of the others.
+    /// that is looked at, and nothing of the others. Nothing at all while the app is `hidden`.
     fn follow(&mut self) {
         if self.state.conn != Link::Online {
             return;
@@ -565,7 +567,10 @@ impl Inner {
         let mut threads: Vec<_> = self.state.logs.keys().cloned().collect();
         threads.sort_by(|a, b| a.0.cmp(&b.0));
         let terminals = self.state.commands.follows();
-        let wanted = (threads, terminals);
+        let wanted = match self.hidden {
+            true => Default::default(),
+            false => (threads, terminals),
+        };
         if self.followed.as_ref() != Some(&wanted) {
             self.followed = Some(wanted.clone());
             let (threads, terminals) = wanted;
@@ -1356,7 +1361,7 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
-                me.kept_event(&e);
+                me.kept_event(&e, listener.as_ref());
                 me.state.git_heard(&e);
                 if let Some(live) = me.live.get_mut(computer) {
                     live.note(&e, &me.state);
@@ -1864,6 +1869,30 @@ impl Core {
             net.wake();
         }
         me.watches.values().for_each(Watch::wake);
+    }
+
+    /// Whether the app is on the screen at all. While it is not, the computer sends no text and no
+    /// output; a chat that was at work then is read again on the way back.
+    pub fn shown(&self, on: bool) {
+        let mut me = lock(&self.inner);
+        if me.hidden != on {
+            return;
+        }
+        me.hidden = !on;
+        if on {
+            me.follow();
+            me.commands_back();
+            me.load(true);
+        } else {
+            let State { threads, logs, .. } = &mut me.state;
+            for t in threads.iter().filter(|t| t.status != ThreadStatus::Idle) {
+                if let Some(log) = logs.get_mut(&t.id) {
+                    log.current = false;
+                }
+            }
+            me.state.commands.pause();
+            me.follow();
+        }
     }
 
     /// Whether the open chat is on the screen: not while the app shows its settings, say, or is
@@ -4332,8 +4361,49 @@ mod tests {
         phone.hear(gone());
         phone.hear(NetMsg::Online(None, vec![]));
         assert_eq!(follows(), [["a", "k"]]);
+        // With the app closed no text and no output has to come.
+        core.watch_command("a".into(), None);
+        // What was followed and which chats were asked for, since the last look.
+        let looked = || {
+            let (mut followed, mut chats) = (vec![], vec![]);
+            while let Ok((id, r)) = phone.requests.try_recv() {
+                match r {
+                    Request::Follow { threads, terminals } => {
+                        let threads = threads.into_iter().map(|t| t.0).collect::<Vec<_>>();
+                        followed.push((threads, terminals.len()));
+                    }
+                    Request::GetTimelinePage { thread_id, .. } => {
+                        chats.push(thread_id.0);
+                        phone.hear(NetMsg::Response(id, Ok(page(vec![]))));
+                    }
+                    _ => {}
+                }
+            }
+            (followed, chats)
+        };
+        let all = || vec!["a".to_owned(), "k".to_owned()];
+        phone.hear(turns("a", ThreadStatus::Working));
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(looked().0.last(), Some(&(all(), 1)));
+        core.shown(false);
+        assert_eq!(looked().0, [(vec![], 0)]);
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(looked().0, [(vec![], 0)]);
+        core.shown(true);
+        assert_eq!(looked().0, [(all(), 1)]);
+        // It finishes while the app is closed: what was streamed of it did not come.
+        core.shown(false);
+        phone.hear(turns("a", ThreadStatus::Idle));
+        looked();
+        core.shown(true);
+        let (followed, chats) = looked();
+        assert_eq!(followed, [(all(), 1)]);
+        assert!(chats.contains(&"a".to_owned()), "{chats:?}");
+        core.leave_commands();
         core.leave();
-        assert_eq!(follows(), [none]);
+        assert_eq!(looked().0.last(), Some(&(vec![], 0)));
     }
 
     #[test]

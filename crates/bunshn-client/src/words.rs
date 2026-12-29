@@ -562,6 +562,13 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Changing settings of",
             s("project"),
         ),
+        LANGUAGE_SERVER => (
+            "square-terminal",
+            "Run a language server in this project?",
+            "Ran a language server",
+            "Running a language server",
+            String::new(),
+        ),
         "remove_project" => (
             "folder-minus",
             "Remove a project, with its threads?",
@@ -1050,6 +1057,10 @@ fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
     rest.remove(*key).map(|v| plain(&v))
 }
 
+/// The question whether a language server may run, which runs the project's own code. It is asked
+/// like that about one of Bunshn's tools.
+pub const LANGUAGE_SERVER: &str = "language_server";
+
 /// How the tool name of the question about a project's skill or command begins; its name follows.
 pub const SKILL_ASK: &str = "the project's /";
 
@@ -1073,8 +1084,10 @@ pub fn may_load(input_json: &str) -> bool {
 pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
     match name.starts_with(SKILL_ASK) {
         true => own && input_json.contains(r#""always_allow":"#),
-        // Claude starts one by itself: each is asked about.
-        false => name != "Skill",
+        // The server takes this one only from there.
+        false if own_tool(name) == Some(LANGUAGE_SERVER) => own,
+        // Claude starts one by itself, and each plan is another: each is asked about.
+        false => name != "Skill" && name != "ExitPlanMode",
     }
 }
 

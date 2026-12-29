@@ -9,7 +9,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use bunshn_client::words::SKILL_ASK;
+use bunshn_client::words::{LANGUAGE_SERVER, SKILL_ASK};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, Event, ProjectId, ProtoError, Provider, Request, ThreadId,
     ThreadStatus, TurnId,
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     Core,
     acp_adapter::{APPROVAL_JSON_MAX, approval_json},
+    git_trust,
     skill_check::{self, Found, Listed},
     skills,
     store::{Store, ThreadCtx, internal, lock, now_ms},
@@ -259,10 +260,11 @@ impl Core {
         asks.insert(approval_id, asked);
     }
 
-    /// Whether `req` would trust a skill or a project's settings for good.
+    /// Whether `req` would trust a skill, a project's settings or its language servers for good.
     pub(crate) fn trusts_a_skill(&self, req: &Request) -> bool {
         matches!(req, Request::AnswerApproval { approval_id, decision: ApprovalDecision::AllowAlways, .. }
-            if lock(&self.skill_asks).contains_key(approval_id))
+            if lock(&self.skill_asks).contains_key(approval_id)
+                || self.shared.asks_about(approval_id, LANGUAGE_SERVER))
     }
 
     /// The user's answer. `None`: it is about neither a skill nor a project's settings.
@@ -299,6 +301,9 @@ impl Core {
                 Some(id) => {
                     let loads = decision != ApprovalDecision::Deny;
                     store.answer_project(&asked.ctx.thread, id, loads);
+                    if loads && id.starts_with(git_trust::ID) {
+                        git_trust::allow(id);
+                    }
                     match always {
                         true => store.trust_project(project, id),
                         false => Ok(()),

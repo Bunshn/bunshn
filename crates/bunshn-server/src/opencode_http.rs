@@ -79,6 +79,10 @@ struct St {
     waits: bool,
     /// Messages that steer the turn and that the agent has not read yet, by their id.
     steers: Vec<String>,
+    /// The execution is over and the turn waits for a steer to start the next one: which of the
+    /// `ends` this is.
+    over: Option<u64>,
+    ends: u64,
     /// The turn compacts the conversation.
     compacting: bool,
     /// The turn works on this goal.
@@ -949,12 +953,20 @@ impl OpenCodeHttp {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        // Until the agent has the prompt, the note about a rewind waits for one that reaches it.
+        let keep_note = || {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+        };
         if interrupted {
+            keep_note();
             return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let s = match started {
             Ok(s) => s,
             Err(e) => {
+                keep_note();
                 fail_turn(
                     &self.0.store,
                     &thread_id,
@@ -969,6 +981,7 @@ impl OpenCodeHttp {
             st.turn = Some(turn_id.clone());
             st.stepped = false;
             st.steers.clear();
+            st.over = None;
             st.compacting = is_compact(&text);
             st.error = None;
             (st.limit, st.waits) = (false, false);
@@ -987,9 +1000,33 @@ impl OpenCodeHttp {
         } else {
             prompt_body(&s, &ctx, &sid, text).await
         };
-        if let Err(e) = s.call("POST", &path, Some(&body)).await {
-            s.state().turn = None;
-            fail_turn(&self.0.store, &thread_id, turn_id, format!("{e:#}"));
+        // Stopped before the agent had the prompt: it does not get it.
+        {
+            let st = s.state();
+            if st.interrupting {
+                keep_note();
+                return self.finish_locked(&s, st, "interrupted", None, false);
+            }
+        }
+        let sent = s.call("POST", &path, Some(&body)).await;
+        let again = {
+            let st = s.state();
+            // Stop, or the server's end, may have ended the turn meanwhile.
+            if st.turn.as_ref() != Some(&turn_id) {
+                return;
+            }
+            if let Err(e) = sent {
+                keep_note();
+                return self.finish_locked(&s, st, "failed", Some(format!("{e:#}")), false);
+            }
+            st.interrupting
+        };
+        // The interrupt may have come before the prompt, with nothing to stop.
+        if again {
+            let path = format!("/api/session/{sid}/interrupt");
+            if let Err(e) = s.call("POST", &path, None).await {
+                eprintln!("{NAME}: interrupt: {e:#}");
+            }
         }
     }
 
@@ -1089,7 +1126,19 @@ impl OpenCodeHttp {
         if outcome == "succeeded" && self.check_round(s) {
             return;
         }
-        let mut st = s.state();
+        let st = s.state();
+        self.finish_locked(s, st, outcome, reason, true);
+    }
+
+    /// End the open turn, if any. Without `spent`, the turn reports no usage.
+    fn finish_locked(
+        &self,
+        s: &Session,
+        mut st: std::sync::MutexGuard<'_, St>,
+        outcome: &str,
+        reason: Option<String>,
+        spent: bool,
+    ) {
         let Some(turn_id) = st.turn.take() else {
             return;
         };
@@ -1143,7 +1192,7 @@ impl OpenCodeHttp {
             turn_id,
             ok,
             error,
-            usage: Some(usage),
+            usage: spent.then_some(usage),
         });
         // Which limit, and when it resets, its account says.
         if std::mem::take(&mut st.limit) && !ok && !interrupted {
@@ -1168,24 +1217,19 @@ impl OpenCodeHttp {
             }
         });
         let mut st = s.state();
+        if st.turn.is_some() {
+            let tail = lock(&s.stderr).trim().to_owned();
+            let why = if tail.is_empty() {
+                format!("{NAME} exited")
+            } else {
+                format!("{NAME} exited: {tail}")
+            };
+            // Not what a step failed with before the server ended.
+            st.error = None;
+            return self.finish_locked(s, st, "failed", Some(why), false);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
-        if let Some(turn_id) = st.turn.take() {
-            let tail = lock(&s.stderr).trim().to_owned();
-            events.push(Event::TurnCompleted {
-                thread_id: s.thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(if std::mem::take(&mut st.interrupting) {
-                    "interrupted".to_owned()
-                } else if tail.is_empty() {
-                    format!("{NAME} exited")
-                } else {
-                    format!("{NAME} exited: {tail}")
-                }),
-                usage: None,
-            });
-        }
         drop(st);
         if !events.is_empty() {
             self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
@@ -1356,10 +1400,12 @@ impl OpenCodeHttp {
                 st.context = Some(input + n(&t["output"]));
             }
             "session.inbox.delivered" if is_root => {
+                st.over = None;
                 st.steers.retain(|id| d["inboxID"] != **id);
             }
             "session.step.started" if is_root => {
                 st.stepped = true;
+                st.over = None;
                 st.limit = false;
                 if std::mem::take(&mut st.waits) {
                     events.push(Event::LimitStopChanged {
@@ -1438,12 +1484,17 @@ impl OpenCodeHttp {
                 // A message that came just as it ended starts it again. Should it ever not, the
                 // turn still ends.
                 if !st.steers.is_empty() && !st.interrupting {
+                    st.ends += 1;
+                    st.over = Some(st.ends);
+                    let over = st.over;
                     let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
                     let grace = lock(&self.0.store).stop_grace;
                     tokio::spawn(async move {
                         tokio::time::sleep(grace).await;
-                        let st = s.state();
-                        if st.turn == turn && !st.steers.is_empty() {
+                        let mut st = s.state();
+                        // Only for this end: a step or a taken steer since then went on.
+                        if st.turn == turn && st.over == over && !st.interrupting {
+                            st.over = None;
                             drop(st);
                             this.finish_turn(&s, "succeeded", None);
                         }
@@ -1652,10 +1703,18 @@ impl ProviderAdapter for OpenCodeHttp {
             }
             st.steers.push(id.clone());
         }
+        let turn = s.state().turn.clone();
         let sent = s.call("POST", &path, Some(&body)).await;
         if let Err(e) = &sent {
             eprintln!("{NAME}: steering: {e:#}");
-            s.state().steers.retain(|x| *x != id);
+            let mut st = s.state();
+            st.steers.retain(|x| *x != id);
+            // The execution ended and only waited for this one.
+            if st.turn == turn && st.steers.is_empty() && !st.interrupting && st.over.is_some() {
+                st.over = None;
+                drop(st);
+                self.finish_turn(&s, "succeeded", None);
+            }
         }
         sent.is_ok()
     }
@@ -1750,6 +1809,15 @@ impl ProviderAdapter for OpenCodeHttp {
                 st.denied &= !deny;
                 st.pending.insert(approval_id.clone(), (sid, req));
                 lock(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            } else {
+                drop(st);
+                // Nobody else closes its card. The thread's status is another turn's by now.
+                let gone = Event::ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                    decision: ApprovalDecision::Deny,
+                    thread_id: thread_id.clone(),
+                };
+                self.emit(&thread_id, None, vec![gone]);
             }
             return Err(internal(format!("{e:#}")));
         }

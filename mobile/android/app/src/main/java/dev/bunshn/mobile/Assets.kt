@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -38,6 +39,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,9 +66,11 @@ import java.io.ByteArrayOutputStream
 import java.net.URL
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.PadBlock
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.filePage
@@ -97,9 +101,14 @@ object Peek {
 private val MARKDOWN = Regex("\\.(md|markdown)$", RegexOption.IGNORE_CASE)
 private val IMAGE = Regex("\\.(png|jpe?g|gif|webp|bmp|svg)$", RegexOption.IGNORE_CASE)
 
-/** Decoded images by thread and source, 48 MiB at most. */
-private val bitmaps = object : LruCache<String, Bitmap>(48 shl 20) {
-    override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+/** A decoded image, and when it was loaded. */
+private class Cached(val bitmap: Bitmap) {
+    val at = SystemClock.elapsedRealtime()
+}
+
+/** By thread and source, 48 MiB at most. */
+private val bitmaps = object : LruCache<String, Cached>(48 shl 20) {
+    override fun sizeOf(key: String, value: Cached) = value.bitmap.byteCount
 }
 
 private fun isWeb(src: String) = src.startsWith("http://") || src.startsWith("https://")
@@ -147,20 +156,24 @@ fun Links(content: @Composable () -> Unit) {
 
 private fun key(src: String, most: Int) = "${Peek.thread}\n$most\n$src"
 
-/** `most`: the pixels of its longest side, about. */
-private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
+/** A file of the workspace that was loaded a while ago: an agent may have drawn it anew. */
+private fun old(src: String, key: String) = !src.startsWith(DRAWN) && !src.startsWith(ATTACHED) && !isWeb(src) &&
+    bitmaps.get(key)?.let { SystemClock.elapsedRealtime() - it.at > 5_000 } == true
+
+/** `most`: the pixels of its longest side, about. `again`: not the one that is cached. */
+private suspend fun load(app: App, src: String, most: Int = 2400, again: Boolean = false): Bitmap {
     // Not kept: it is drawn anew for another theme.
     if (src.startsWith(DRAWN)) return withContext(Dispatchers.Default) {
         val png = (app.core.picture(src.removePrefix(DRAWN)) as? Picture.Ready)?.png ?: error("Not drawn yet")
         BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("Not an image the phone can draw")
     }
     val key = key(src, most)
-    bitmaps.get(key)?.let { return it }
+    if (!again) bitmaps.get(key)?.let { return it.bitmap }
     if (src.startsWith(ATTACHED)) {
         val bytes = app.core.attachment(src.removePrefix(ATTACHED).substringBefore('\n'))
         // A photo as it comes from a camera may lie on its side.
         val photo = withContext(Dispatchers.Default) { runCatching { photo(bytes, most) }.getOrNull() }
-        return (photo ?: error("Not an image the phone can draw")).also { bitmaps.put(key, it) }
+        return (photo ?: error("Not an image the phone can draw")).also { bitmaps.put(key, Cached(it)) }
     }
     val bytes = if (isWeb(src)) withContext(Dispatchers.IO) { download(src) } else app.core.image(src)
     val bitmap = withContext(Dispatchers.Default) {
@@ -173,7 +186,7 @@ private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
         }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, fit)
     } ?: error("Not an image the phone can draw")
-    bitmaps.put(key, bitmap)
+    bitmaps.put(key, Cached(bitmap))
     return bitmap
 }
 
@@ -196,19 +209,37 @@ private fun download(src: String): ByteArray {
     }
 }
 
-/** The image of `src` (null while loading) and why it failed. */
+/**
+ * The image of `src` (null while loading) and why it failed. A failed one is tried once more each
+ * time the link comes back, and when `tries` goes up.
+ */
 @Composable
-fun image(app: App, src: String, most: Int = 2400): Pair<Bitmap?, String?> {
-    var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))) }
+fun image(app: App, src: String, most: Int = 2400, tries: Int = 0): Pair<Bitmap?, String?> {
+    var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))?.bitmap) }
     var error by remember(src) { mutableStateOf<String?>(null) }
-    LaunchedEffect(src) {
+    LaunchedEffect(src, tries) {
+        error = null
         if (bitmap == null) {
+            while (bitmap == null) {
+                try {
+                    bitmap = load(app, src, most)
+                    error = null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = why(e)
+                    // Both wait for news of the core: nothing is polled.
+                    app.version.first { app.core.link() != Link.Online }
+                    app.version.first { app.core.link() == Link.Online }
+                }
+            }
+        } else if (old(src, key(src, most))) {
             try {
-                bitmap = load(app, src, most)
+                bitmap = load(app, src, most, again = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = why(e)
+                // The old one stays.
             }
         }
     }
@@ -250,8 +281,14 @@ fun Offer(what: String, action: String, onClick: () -> Unit) = Frame(Modifier.fi
 /** An image in the chat; a tap zooms it. */
 @Composable
 private fun Drawn(app: App, src: String) {
-    val (bitmap, error) = image(app, src)
-    Frame(Modifier.fillMaxWidth(), onClick = if (bitmap != null) ({ Peek.image = src }) else null) {
+    var tries by remember(src) { mutableIntStateOf(0) }
+    val (bitmap, error) = image(app, src, tries = tries)
+    val tap = when {
+        bitmap != null -> { -> Peek.image = src }
+        error != null -> { -> tries += 1 }
+        else -> null
+    }
+    Frame(Modifier.fillMaxWidth(), onClick = tap) {
         when {
             bitmap != null -> Image(
                 bitmap.asImageBitmap(), name(src), Modifier.fillMaxWidth(),
@@ -345,9 +382,10 @@ fun Titled(title: String, onClose: () -> Unit, content: @Composable () -> Unit) 
 /** Pinch to zoom, drag to pan, double tap for 3x and back. */
 @Composable
 private fun Zoom(app: App, src: String) {
-    val (bitmap, error) = image(app, src)
+    var tries by remember(src) { mutableIntStateOf(0) }
+    val (bitmap, error) = image(app, src, tries = tries)
     if (bitmap == null) {
-        Text(error ?: "Loading…", Modifier.padding(16.dp))
+        Text(error ?: "Loading…", Modifier.clickable(enabled = error != null) { tries++ }.padding(16.dp))
         return
     }
     var scale by remember { mutableFloatStateOf(1f) }

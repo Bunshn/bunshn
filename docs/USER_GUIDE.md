@@ -331,7 +331,7 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 | You do | Result |
 |---|---|
 | Enter (composer empty) or "Allow once" | allow this call |
-| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends) |
+| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
 | Esc (in the chat or composer) or "Deny" | deny |
 | Type a reply, then Enter | deny, and send your reply to the agent as feedback |
 
@@ -377,6 +377,15 @@ ones with `$` too until you say yes. If only Claude's settings cannot be read, t
 theirs once. Codex also needs your yes to a project's hooks in Codex itself. Antigravity cannot
 start without the project's settings: there, "Go on without" ends the turn and your prompt is not sent.
 Its skills and rules in the project are neither shown nor checked.
+
+A card like it asks when a repository's own git settings name a program that git would start. Without
+a yes Bunshn runs no git there: no changes, branches or commits are shown, but your prompt goes out.
+Git LFS and git's own credential helpers do not ask.
+
+**Language servers** find errors and show hints, but can run the project's own code. An agent that
+wants one asks you on a card. In Files, click the unplugged icon to turn them on for the project. A
+thread with full access does not ask. "Ask again" in Settings > Projects takes back both this and the
+git answer.
 
 ## The chat
 

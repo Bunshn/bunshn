@@ -140,6 +140,8 @@ fn snapshot(ids: &[&str]) -> Snapshot {
 /// The app starts, as `connect` does it.
 pub fn start(dir: PathBuf) -> Phone {
     let phone = Phone::start(dir);
+    // On Wi-Fi: on mobile data finished chats are not fetched.
+    *phone.told.6.lock().unwrap() = true;
     phone.keeps();
     lock(&phone.core.inner).take_here();
     phone
@@ -293,6 +295,27 @@ fn a_thread_that_ends_its_turn_is_kept_without_being_opened() {
     phone.core.open("b".into());
     phone.settled();
     assert_eq!(phone.says(), ["done b"]);
+}
+
+#[test]
+fn on_mobile_data_only_the_open_chat_is_fetched_after_its_turn() {
+    let phone = read(&["b"]);
+    *phone.told.6.lock().unwrap() = false;
+    phone.core.open("a".into());
+    phone.settled();
+    phone.answered("old a");
+    phone.event(11, ended("b"));
+    phone.event(12, ended("a"));
+    phone.fetch();
+    assert_eq!(phone.answered("new"), ["a"]);
+    // The copy of the other one is not taken for up to date: it is asked for again.
+    let phone = start(phone.stop());
+    phone.at(12, 12);
+    phone.hear(NetMsg::Online(None, vec![]));
+    phone.core.open("b".into());
+    phone.settled();
+    assert_eq!(phone.says(), ["old b"]);
+    assert_eq!(phone.answered("new b"), ["b"]);
 }
 
 #[test]

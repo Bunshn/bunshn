@@ -814,6 +814,9 @@ impl CodexAdapter {
         let (proc, codex_thread) = match crate::provider::start(stopped, opened).await {
             Ok(v) => v,
             Err(e) => {
+                if let Some(note) = &ctx.rewind_note {
+                    lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+                }
                 let interrupted = self.run(&thread_id, |r| {
                     r.starting = false;
                     std::mem::take(&mut r.interrupt_requested)
@@ -851,6 +854,9 @@ impl CodexAdapter {
             r.interrupting
         });
         if interrupted {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
             self.finish(&thread_id, "interrupted", None);
             return;
         }
@@ -1421,6 +1427,11 @@ impl CodexAdapter {
         };
         for t in threads {
             self.finish(&t, "failed", Some(msg.clone()));
+        }
+        // What it had left running ended with it, also in threads that were idle.
+        let mut runs = lock(&self.0.runs);
+        for r in runs.values_mut().filter(|r| r.generation == generation) {
+            r.left.clear();
         }
     }
 

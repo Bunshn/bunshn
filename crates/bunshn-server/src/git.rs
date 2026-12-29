@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
-use crate::checkpoint::{Output, run_with, system_curl};
+use crate::{
+    checkpoint::{Output, run_with, system_curl},
+    git_trust,
+};
 
 pub(crate) const LOCAL: Duration = Duration::from_secs(60);
 pub(crate) const NETWORK: Duration = Duration::from_secs(120);
@@ -20,6 +23,19 @@ const MAX_DIRTY: usize = 5000;
 
 pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
+    // A look at what has changed does not go into the repositories inside, whose settings can name
+    // programs too. The option also holds against a `.gitmodules`.
+    let mut settings = 0;
+    while args.get(settings) == Some(&"-c") {
+        settings += 2;
+    }
+    let looks = args
+        .get(settings)
+        .is_some_and(|a| ["status", "diff"].contains(a));
+    let looks = looks.then_some(settings);
+    let at = looks.map_or(0, |n| n + 1);
+    let apart = looks.map(|_| "--ignore-submodules=dirty");
+    let args = [&args[..at], apart.as_slice(), &args[at..]].concat();
     cmd.args([
         "-c",
         "core.quotepath=false",
@@ -61,10 +77,46 @@ pub(crate) fn run_git_in(
     if inert || reads_symbolic_ref(args) {
         return run_with(command(cwd, args), stdin, timeout);
     }
-    let quiet = Quiet::of(cwd)?;
+    // Where the repository is can always be told.
+    let quiet = match args {
+        [
+            "rev-parse",
+            "--show-toplevel" | "--path-format=absolute" | "--git-path" | "--is-inside-work-tree",
+            ..,
+        ] => Quiet::unasked(cwd)?,
+        _ => Quiet::of(cwd)?,
+    };
     let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
     quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
     run_with(cmd, stdin, timeout)
+}
+
+/// `check-ignore` for [`ignored`]. It knows no literal paths, and fails where they are asked for; a
+/// path that starts with `./` is none of git's patterns.
+pub(crate) fn ask_ignored(mut cmd: Command, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+    cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    let ask = paths.iter().map(|p| [b"./", &p[..], b"\0"].concat());
+    let out = run_with(cmd, Some(&ask.collect::<Vec<_>>().concat()), LOCAL)?;
+    // 1: it found none.
+    if !matches!(out.code, Some(0 | 1)) {
+        bail!("git check-ignore: {}", out.stderr.trim());
+    }
+    let found = out.stdout.split(|b| *b == 0);
+    Ok(found
+        .filter_map(|p| p.strip_prefix(b"./"))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Those of `paths`, from the top of the checkout `root`, that git ignores and does not track.
+pub(crate) fn ignored(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<String>> {
+    let quiet = Quiet::of(root)?;
+    let args = ["check-ignore", "--stdin", "-z"];
+    let mut cmd = command(root, &[&quiet.args()[..], &args].concat());
+    quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+    let found = ask_ignored(cmd, paths)?;
+    let text = |p: Vec<u8>| String::from_utf8_lossy(&p).into_owned();
+    Ok(found.into_iter().map(text).collect())
 }
 
 /// `symbolic-ref` with one name and no option that writes: it reads.
@@ -672,6 +724,9 @@ pub fn commit(cwd: &Path, message: &str, paths: Option<&[String]>) -> Result<Str
     if message.trim().is_empty() {
         bail!("commit message is empty");
     }
+    // The user's commit runs hooks as it always did, but no other program unasked.
+    Quiet::of(cwd)?;
+    git_trust::check_inside(cwd)?;
     let mut add = vec!["add", "-A"];
     match paths {
         None => {}
@@ -787,25 +842,29 @@ pub(crate) struct Quiet {
 }
 
 impl Quiet {
+    /// An error where git would start a program that the user has not said yes to
+    /// (`git_trust.rs`).
     pub(crate) fn of(cwd: &Path) -> Result<Self> {
+        let settings = git_trust::settings(cwd)?;
+        git_trust::check(cwd, &settings)?;
+        Self::with(&settings)
+    }
+
+    /// The same without that question: for what starts no such program, and for a repository of
+    /// Bunshn's own.
+    pub(crate) fn unasked(cwd: &Path) -> Result<Self> {
+        Self::with(&git_trust::settings(cwd)?)
+    }
+
+    fn with(settings: &[git_trust::Setting]) -> Result<Self> {
         // A path below a file exists on no system. An empty value would mean the root folder,
         // and `/dev/null` is an ordinary path on Windows.
         let exe = std::env::current_exe()?;
-        let listed = [
-            "config",
-            "--name-only",
-            "--get-regexp",
-            r"^hook\..*\.event$",
-        ];
-        // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.
-        let mut list = command(cwd, &listed);
-        list.env("LC_ALL", "C");
-        let out = run_with(list, None, LOCAL)?;
-        // A name that is changed in reading would not be the one turned off.
-        let named = std::str::from_utf8(&out.stdout)
-            .map_err(|_| anyhow!("a hook in the git configuration has a name that is not UTF-8"))?
-            .lines()
-            .map(|key| key.strip_suffix(".event").unwrap_or(key).to_owned())
+        let keys = settings.iter().map(|s| s.key.as_str());
+        let named = keys
+            .filter(|key| key.starts_with("hook."))
+            .filter_map(|key| key.strip_suffix(".event"))
+            .map(str::to_owned)
             .collect();
         Ok(Self {
             hooks_path: format!("core.hooksPath={}/none", exe.display()),
@@ -814,8 +873,16 @@ impl Quiet {
     }
 
     /// What goes before git's command.
-    pub(crate) fn args(&self) -> [&str; 2] {
-        ["-c", &self.hooks_path]
+    pub(crate) fn args(&self) -> [&str; 6] {
+        // The hooks and programs that a submodule names are its own settings.
+        let apart = [
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "diff.ignoreSubmodules=dirty",
+        ];
+        let [a, b, c, d] = apart;
+        ["-c", &self.hooks_path, a, b, c, d]
     }
 
     /// Turn the named hooks off. Not with `-c`, which would read a name from its first `=` on as
@@ -905,8 +972,13 @@ fn merge_ref(
     if !conflicts.is_empty() {
         return Ok(MergeOutcome::Conflicts(conflicts));
     }
-    let before = fingerprint(cwd)?;
     let old = ok(cwd, &["rev-parse", "HEAD"])?;
+    // Git writes over a file it ignores without a word. What it is going to write is in the merged
+    // tree; before 2.38 it cannot tell, and all of the other branch counts.
+    let tree = ok(cwd, &["merge-tree", "--write-tree", "HEAD", full]);
+    let new = tree.as_deref().unwrap_or(full);
+    crate::branches::refuse_ignored(&crate::stash::top(cwd)?, &old, new)?;
+    let before = fingerprint(cwd)?;
     // The full ref, so that a tag of the same name is not taken; git would put all of it into
     // its message.
     let message = format!("Merge {what} into {into}");
@@ -992,11 +1064,19 @@ pub fn push(cwd: &Path) -> Result<()> {
     } else {
         vec!["push", "-u", remote, &branch]
     };
+    may_push(cwd)?;
     let out = run_hooked(cwd, &args, NETWORK).map_err(|e| anyhow!("git push: {e:#}"))?;
     if !out.ok {
         bail!("git push: {}", out.stderr.trim());
     }
     Ok(())
+}
+
+/// An error where a push would start a program that the user has not said yes to. It can go into the
+/// repositories inside.
+fn may_push(cwd: &Path) -> Result<()> {
+    Quiet::of(cwd)?;
+    git_trust::check_inside(cwd)
 }
 
 /// Put `head` on the branch `theirs` (its full name) of `remote`, in place of the commit `expect`
@@ -1011,6 +1091,7 @@ pub(crate) fn push_over(
 ) -> Result<Output> {
     let lease = format!("--force-with-lease={theirs}:{expect}");
     let what = format!("{head}:{theirs}");
+    may_push(cwd)?;
     run_hooked(cwd, &["push", &lease, "--", remote, &what], timeout)
 }
 
@@ -1398,6 +1479,208 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         }
     }
 
+    /// The user's yes to what the repository names.
+    fn say_yes(repo: &Path) {
+        let settings = git_trust::settings(repo).unwrap();
+        git_trust::allow(&git_trust::named(repo, &settings).unwrap().id);
+    }
+
+    /// Have the repository in `dir` start a program that leaves `marker`.
+    fn filter(dir: &Path, marker: &Path) {
+        std::fs::write(dir.join(".gitattributes"), "* filter=x\n").unwrap();
+        let clean = format!(
+            "echo ran > '{}'; cat",
+            crate::files::slashed(&marker.to_string_lossy())
+        );
+        // `config` is always allowed.
+        assert!(
+            run_git(dir, &["config", "filter.x.clean", &clean], LOCAL)
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[test]
+    fn a_program_of_the_repositorys_own_settings_waits_for_a_yes() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        // Those that a tool sets up in many repositories are known.
+        for (key, value) in [
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("credential.helper", "store"),
+            ("alias.x", "!x"),
+        ] {
+            ok(&repo, &["config", key, value]).unwrap();
+        }
+        ok(&repo, &["status"]).unwrap();
+        filter(&repo, &marker);
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        for args in [
+            &["status"][..],
+            &["diff"],
+            &["rev-parse", "HEAD"],
+            &["add", "-A"],
+        ] {
+            let e = ok(&repo, args).unwrap_err().to_string();
+            assert!(e.contains("(filter.x.clean)"), "{e}");
+        }
+        assert!(commit(&repo, "x", None).is_err() && !marker.exists());
+        assert!(is_repo_root(&repo) && is_repo(&repo));
+
+        let now = || {
+            git_trust::named(&repo, &git_trust::settings(&repo).unwrap())
+                .unwrap()
+                .id
+        };
+        let id = now();
+        git_trust::allow(&id);
+        ok(&repo, &["add", "-A"]).unwrap();
+        assert!(marker.exists());
+        // The yes was to these settings.
+        ok(&repo, &["config", "core.sshCommand", "other"]).unwrap();
+        assert!(now() != id && ok(&repo, &["status"]).is_err());
+        ok(&repo, &["config", "--unset", "core.sshCommand"]).unwrap();
+        ok(&repo, &["status"]).unwrap();
+        git_trust::forget(&[id]);
+        assert!(ok(&repo, &["status"]).is_err());
+    }
+
+    #[test]
+    fn a_look_leaves_the_repositories_inside_alone() {
+        let (dir, repo) = repo();
+        let (sub, marker) = (repo.join("a/sub"), dir.join("ran"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "one").unwrap();
+        let me = [
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let rules = "[submodule \"s\"]\n\tpath = a/sub\n\turl = x\n\tignore = none\n";
+        std::fs::write(repo.join(".gitmodules"), rules).unwrap();
+        for at in [&sub, &repo] {
+            ok(at, &["init", "-q"]).unwrap();
+            ok(at, &["add", "."]).unwrap();
+            ok(at, &[&me[..], &["commit", "-qm", "x"]].concat()).unwrap();
+        }
+        filter(&sub, &marker);
+        std::fs::write(sub.join("a.txt"), "two").unwrap();
+        ok(&repo, &["status"]).unwrap();
+        ok(&repo, &["diff", "HEAD"]).unwrap();
+        assert!(!marker.exists());
+        // These would look into it.
+        std::fs::write(repo.join("b.txt"), "x").unwrap();
+        let part = bunshn_protocol::CommitFile {
+            path: "b.txt".into(),
+            hunks: None,
+        };
+        ok(&repo, &["remote", "add", "origin", "../none"]).unwrap();
+        for (what, done) in [
+            ("commit", commit(&repo, "x", None).map(drop)),
+            ("part", crate::review::commit_hunks(&repo, "x", &[part])),
+            ("stash", crate::stash::changed(&repo).map(drop)),
+            ("push", push(&repo).map(drop)),
+        ] {
+            let e = done.expect_err(what).to_string();
+            assert!(e.contains("(filter.x.clean)"), "{what}: {e}");
+        }
+        assert!(!marker.exists());
+        // Also one further down.
+        ok(&sub, &["config", "--unset", "filter.x.clean"]).unwrap();
+        let (inner, marker) = (sub.join("in"), dir.join("ran too"));
+        std::fs::create_dir(&inner).unwrap();
+        ok(&inner, &["init", "-q"]).unwrap();
+        ok(
+            &inner,
+            &[&me[..], &["commit", "-qm", "x", "--allow-empty"]].concat(),
+        )
+        .unwrap();
+        ok(&sub, &["add", "in"]).unwrap();
+        git_trust::check_inside(&repo).unwrap();
+        filter(&inner, &marker);
+        assert!(git_trust::check_inside(&repo).is_err());
+    }
+
+    /// Only the command itself is one that looks.
+    #[test]
+    fn a_branch_may_be_called_diff() {
+        let (_dir, repo) = repo();
+        ok(&repo, &["branch", "diff"]).unwrap();
+        ok(&repo, &["-c", "color.ui=never", "checkout", "-q", "diff"]).unwrap();
+        assert_eq!(current_branch(&repo).as_deref(), Some("diff"));
+        ok(&repo, &["-c", "color.ui=never", "diff"]).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_folder_spares_what_is_ignored_in_it() {
+        let (_dir, repo) = repo();
+        let refused = || {
+            let new = std::collections::BTreeSet::from(["d".to_owned()]);
+            crate::branches::refuse_ignored_of(&repo, &new)
+        };
+        std::fs::create_dir_all(repo.join("d/e")).unwrap();
+        std::fs::write(repo.join("d/e/keys.txt"), "mine").unwrap();
+        refused().unwrap();
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), "keys.txt\n").unwrap();
+        let e = refused().unwrap_err().to_string();
+        assert!(e.starts_with("d/e/keys.txt"), "{e}");
+    }
+
+    #[test]
+    fn a_submodule_runs_no_hook_of_its_own() {
+        let (dir, repo) = repo();
+        let (other, marker) = (dir.join("other"), dir.join("ran"));
+        ok(&repo, &["clone", "-q", ".", "../other"]).unwrap();
+        let me = [
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let commit = |at: &Path, text: &str| {
+            std::fs::write(at.join("a.txt"), text).unwrap();
+            ok(at, &["add", "."]).unwrap();
+            ok(at, &[&me[..], &["commit", "-qm", text]].concat()).unwrap();
+        };
+        commit(&other, "one");
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            "../other",
+            "sub",
+        ];
+        let url = crate::files::slashed(&other.to_string_lossy());
+        ok(&repo, &add.map(|a| if a == "../other" { &*url } else { a })).unwrap();
+        commit(&repo, "one");
+        commit(&repo.join("sub"), "two");
+        commit(&repo, "two");
+        let run = format!(
+            "echo ran > '{}'",
+            crate::files::slashed(&marker.to_string_lossy())
+        );
+        for (key, value) in [
+            ("hook.h.command", &*run),
+            ("hook.h.event", "reference-transaction"),
+        ] {
+            ok(&repo.join("sub"), &["config", key, value]).unwrap();
+        }
+        ok(&repo, &["config", "submodule.recurse", "true"]).unwrap();
+        ok(&repo, &["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+        assert!(!marker.exists());
+        // It does run where nothing stops it.
+        let open = command(&repo, &["reset", "-q", "--hard", "ORIG_HEAD"]);
+        assert!(run_with(open, None, LOCAL).unwrap().ok && marker.exists());
+    }
+
     /// Such a name cannot be turned off, so nothing runs.
     #[test]
     fn a_hook_name_that_is_not_utf8_is_refused() {
@@ -1407,6 +1690,12 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         text.extend_from_slice(b"[hook \"a\xffb\"]\n\tevent = post-merge\n");
         std::fs::write(&config, text).unwrap();
         assert!(Quiet::of(&repo).is_err());
+        // Another one does no harm.
+        let text = String::from_utf8_lossy(&std::fs::read(&config).unwrap()).into_owned();
+        let mut text = text.as_bytes()[..text.find("[hook").unwrap()].to_vec();
+        text.extend_from_slice(b"[branch \"a\xffb\"]\n\tremote = origin\n");
+        std::fs::write(&config, text).unwrap();
+        Quiet::of(&repo).unwrap();
     }
 
     /// Git that is killed leaves its lock on the index, which then stops the user's own commands.
@@ -1419,6 +1708,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         run(&["config", "commit.gpgsign", "false"]);
         run(&["config", "filter.slow.clean", "cat"]);
         run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
+        say_yes(&repo);
         let main = current_branch(&repo).unwrap();
         run(&["checkout", "-qb", "child"]);
         std::fs::write(repo.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
@@ -1438,6 +1728,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let root = dir.join("trees");
         let run = |args: &[&str]| ok(&repo, args).unwrap();
         run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
+        say_yes(&repo);
         std::fs::write(repo.join(".gitattributes"), ".gitignore filter=slow\n").unwrap();
         run(&["add", ".gitattributes"]);
         let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
