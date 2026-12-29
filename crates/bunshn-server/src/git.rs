@@ -51,27 +51,14 @@ pub(crate) fn run_git_in(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output> {
-    // These run no hook as they are called here: they update no ref, no index and no working
-    // tree. A ref update runs one, so `update-ref` is not among them; nor is a command that
-    // reads trees or files, for which a partial clone fetches, and that updates refs.
-    let inert = [
-        "rev-parse",
-        "config",
-        "check-ref-format",
-        "ls-files",
-        "merge-base",
-        "remote",
-        "for-each-ref",
-        "rev-list",
-        "check-ignore",
-        "var",
-    ];
-    // `rev:path` and `^{tree}` read a tree.
-    let reads_tree = args.first() == Some(&"rev-parse")
-        && args
-            .iter()
-            .any(|a| a.contains(':') || a.contains("^{tree}"));
-    if args.first().is_some_and(|a| inert.contains(a)) && !reads_tree || reads_symbolic_ref(args) {
+    // These run no hook as they are called here: they update no ref, index or working tree, and
+    // read no object. A partial clone fetches a missing object, which updates refs, so whatever
+    // may read one is not among them. `config` must be: [`Quiet::of`] calls it.
+    let inert = matches!(
+        args,
+        ["config" | "check-ref-format" | "var", ..] | ["remote"]
+    );
+    if inert || reads_symbolic_ref(args) {
         return run_with(command(cwd, args), stdin, timeout);
     }
     let quiet = Quiet::of(cwd)?;
@@ -1346,12 +1333,17 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     /// A missing file or tree makes git fetch, which updates refs.
     #[test]
     fn a_fetch_on_demand_runs_no_hook() {
+        // `later` is a commit made after the clone.
         for (filter, args) in [
             (
                 "blob:none",
                 &["merge-tree", "--write-tree", "origin/main", "origin/side"][..],
             ),
             ("tree:0", &["rev-parse", "origin/side:a.txt"][..]),
+            (
+                "blob:none",
+                &["rev-parse", "--verify", "later^{commit}"][..],
+            ),
         ] {
             let (dir, source) = repo();
             let run = |args: &[&str]| ok(&source, args).unwrap();
@@ -1359,6 +1351,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             run(&["config", "user.email", "t@example.com"]);
             run(&["config", "commit.gpgsign", "false"]);
             run(&["config", "uploadpack.allowFilter", "true"]);
+            run(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
             run(&["branch", "-M", "main"]);
             let commit = |text: &str| {
                 std::fs::write(source.join("a.txt"), text).unwrap();
@@ -1373,20 +1366,31 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
 
             let from = format!("file://{}", source.to_string_lossy().replace('\\', "/"));
             let filter = format!("--filter={filter}");
-            let clone = ["clone", "-q", "--no-checkout", &filter, &from, "clone"];
-            ok(&dir, &clone).unwrap();
-            let clone = dir.join("clone");
             let marker = dir.join("ran");
-            let hook = clone.join(".git/hooks/reference-transaction");
             let to = marker.to_string_lossy().replace('\\', "/");
-            std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(&hook, mode).unwrap();
-            }
-            run_git(&clone, args, LOCAL).unwrap();
+            // Two clones: the hook must run in the open one, or this proves nothing.
+            let [open, quiet] = ["open", "quiet"].map(|name| {
+                let clone = ["clone", "-q", "--no-checkout", &filter, &from, name];
+                ok(&dir, &clone).unwrap();
+                let clone = dir.join(name);
+                let hook = clone.join(".git/hooks/reference-transaction");
+                std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::Permissions::from_mode(0o755);
+                    std::fs::set_permissions(&hook, mode).unwrap();
+                }
+                clone
+            });
+            commit("later\n");
+            let later = run(&["rev-parse", "HEAD"]);
+            let args: Vec<String> = args.iter().map(|a| a.replace("later", &later)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+            assert!(run_with(command(&open, &args), None, LOCAL).unwrap().ok);
+            std::fs::remove_file(&marker).expect("the hook ran unblocked");
+            assert!(run_git(&quiet, &args, LOCAL).unwrap().ok);
             assert!(!marker.exists(), "{args:?}");
         }
     }

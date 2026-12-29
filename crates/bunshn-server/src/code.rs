@@ -282,30 +282,9 @@ fn nesting(node: tree_sitter::Node) -> u32 {
 fn list_files(root: &Path, source: bool) -> Vec<String> {
     let max = if source { MAX_FILES } else { MAX_PATHS };
     let keep = |p: &str| !source || Lang::of(p).is_some();
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            // A program the configuration names to watch files, which may be one in the project.
-            "-c",
-            "core.fsmonitor=false",
-            "ls-files",
-            "-co",
-            "--exclude-standard",
-            "-z",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    if let Ok(out) = cmd.output()
-        && out.status.success()
+    let args = ["ls-files", "-co", "--exclude-standard", "-z"];
+    if let Ok(out) = crate::git::run_git(root, &args, crate::git::LOCAL)
+        && out.ok
     {
         return out
             .stdout
