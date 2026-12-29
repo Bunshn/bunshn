@@ -2008,6 +2008,44 @@ mod tests {
         }
     }
 
+    /// Windows reads `a.` as `a`, but Claude has the plugin in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_whose_name_ends_in_a_dot_is_not_for_good() {
+        /// Only this form of a path can name it, and nothing else would delete it.
+        struct Odd(PathBuf);
+        impl Drop for Odd {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join(".claude-plugin/plugin.json"));
+                let _ = fs::remove_dir(self.0.join(".claude-plugin"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        for (name, both) in [("a.", false), ("a.", true), ("a ", true)] {
+            let dir = temp_dir("trust-dot");
+            write(&dir, ".claude/skills/b/SKILL.md", "Hi");
+            if both {
+                write(&dir, ".claude/skills/a/.claude-plugin/plugin.json", "{}");
+            }
+            let skills = dir.join(".claude/skills").canonicalize().unwrap();
+            let odd = Odd(skills.join(name));
+            fs::create_dir_all(odd.0.join(".claude-plugin")).unwrap();
+            fs::write(odd.0.join(".claude-plugin/plugin.json"), HOOK).unwrap();
+            let found = at(&dir).unwrap();
+            let said = found.describe("p").0.to_string();
+            assert!(!found.lasts, "{name:?} {both}: {said}");
+            assert!(!said.contains("Nothing here runs"), "{name:?}: {said}");
+            assert!(
+                said.contains("ends in a dot or a space"),
+                "{name:?}: {said}"
+            );
+            // Nor for the question about one skill.
+            let places = places(&dir);
+            let skill = crate::skill_check::look("a", &places, crate::skill_check::Listed::No);
+            assert!(!skill.is_empty() && skill.iter().all(|f| f.hash.is_none()));
+        }
+    }
+
     /// Windows signs the user in where it looks, and nobody was asked yet.
     #[cfg(windows)]
     #[test]

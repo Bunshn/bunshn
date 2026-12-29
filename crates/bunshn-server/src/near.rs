@@ -222,11 +222,17 @@ impl Entry {
     }
 }
 
+/// One whose name ends in a dot or a space is an error on Windows.
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
     let dir = path.as_ref().to_path_buf();
     let list = fs::read_dir(check(&dir)?)?;
     Ok(list.map(move |entry| {
         let entry = entry?;
+        // Windows would open another one by this name, or none.
+        let odd = entry.file_name().to_string_lossy().ends_with(['.', ' ']);
+        if cfg!(windows) && odd {
+            return Err(io::Error::other("a name in it ends in a dot or a space"));
+        }
         let path = dir.join(entry.file_name());
         Ok(Entry { path, entry })
     }))
@@ -261,7 +267,7 @@ impl Near for Path {
         metadata(self).is_ok_and(|m| m.is_file())
     }
     fn is_there(&self) -> bool {
-        away(self).is_some() || self.exists()
+        away(self).is_some() || metadata(self).is_ok()
     }
 }
 
