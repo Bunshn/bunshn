@@ -2629,12 +2629,16 @@ async fn provider_failures_complete_the_turn() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_with(&data, Some(dir.join("no-such-claude"))).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    // The note about a rewind waits for a prompt that reaches an agent.
+    let note = "files are back";
+    set_rewind_note(&data, &rig.thread, note);
     rig.prompt("hi").await;
     let done = rig.wait_idle_after_turn().await;
     let Event::TurnCompleted { ok, error, .. } = done else {
         unreachable!()
     };
     assert!(!ok && error.unwrap().contains("failed to start claude"));
+    assert_eq!(rewind_note(&data, &rig.thread).as_deref(), Some(note));
     server.shutdown().await;
 
     // The process dies mid-turn.

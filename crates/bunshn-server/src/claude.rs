@@ -1611,12 +1611,18 @@ impl ClaudeAdapter {
                 }
                 begin(&self.0.store, &s, ctx, turn_id, text);
             }
-            Err(e) => fail_turn(
-                &self.0.store,
-                &ctx.thread.id,
-                turn_id,
-                format!("failed to start claude: {e}"),
-            ),
+            Err(e) => {
+                // The next prompt carries it.
+                if let Some(note) = &ctx.rewind_note {
+                    lock(&self.0.store).keep_rewind_note(&ctx.thread.id, Some(note));
+                }
+                fail_turn(
+                    &self.0.store,
+                    &ctx.thread.id,
+                    turn_id,
+                    format!("failed to start claude: {e}"),
+                )
+            }
         }
     }
 }
