@@ -88,24 +88,36 @@ fn hooks_path() -> Result<String> {
 }
 
 /// Whether git fails, rather than answers otherwise, when an object that it needs is not here.
-/// Not so what reads ignore or attribute files (`status`, `ls-files`, `cat-file --filters`),
-/// which it silently does without, nor `cat-file --batch`, `ls-tree` with sizes, or
-/// `for-each-ref` that leaves out a ref whose history it cannot walk.
+/// Not so what reads ignore, attribute or mailmap files, which it silently does without: `status`,
+/// `ls-files`, `--cherry-pick` and more. So only the options that callers use are taken.
 fn reads_only(args: &[&str]) -> bool {
-    let has = |options: &[&str]| {
-        args.iter()
-            .any(|a| options.iter().any(|o| a.starts_with(o)))
+    let only = |rest: &[&str], known: &[&str]| {
+        rest.iter()
+            .all(|a| !a.starts_with('-') || known.contains(a))
     };
     match args {
-        ["for-each-ref", ..] => !has(&["--contains", "--no-contains", "--merged", "--no-merged"]),
-        ["ls-tree", ..] => !has(&["-l", "--long", "--format"]),
-        ["rev-parse" | "merge-base" | "rev-list", ..] => true,
+        ["rev-parse" | "merge-base", ..] => true,
+        ["rev-list", rest @ ..] => only(rest, &["--count", "--reverse", "--not", "--remotes"]),
+        ["ls-tree", rest @ ..] => only(rest, &["-r", "-z", "--full-tree", "--name-only", "--"]),
+        // Its formats are open: all but the one that reads the mailmap.
+        ["for-each-ref", rest @ ..] => rest.iter().all(|a| {
+            !a.starts_with('-')
+                || *a == "--sort=-committerdate"
+                || a.starts_with("--format=") && !a.contains("mailmap")
+        }),
         [
             "cat-file",
             "-e" | "-t" | "-s" | "-p" | "blob" | "commit" | "tree",
-            ..,
+            _,
         ] => true,
-        ["diff-tree", rest @ ..] => rest.contains(&"--name-only"),
+        ["diff-tree", rest @ ..] => {
+            rest.contains(&"--name-only")
+                && rest.iter().all(|a| {
+                    !a.starts_with('-')
+                        || ["-r", "-z", "--no-renames", "--name-only", "--"].contains(a)
+                        || a.starts_with("--diff-filter=")
+                })
+        }
         _ => false,
     }
 }
@@ -1463,6 +1475,11 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             &["for-each-ref", "--contains=HEAD"],
             &["for-each-ref", "--merged", "HEAD"],
             &["ls-tree", "-l", "HEAD"],
+            &["rev-list", "--cherry-pick", "a...b"],
+            &["rev-list", "--format=%aN", "HEAD"],
+            &["cat-file", "commit", "HEAD", "--use-mailmap"],
+            &["cat-file", "-p", "--use-mailmap", "HEAD"],
+            &["for-each-ref", "--format=%(authorname:mailmap)"],
             &["diff-tree", "-p", "HEAD"],
             &["update-ref", "-d", "refs/heads/a"],
         ] {
@@ -1487,6 +1504,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         ok(repo, &["config", "hook.named.event", event]).unwrap();
     }
 
+    /// Two things see to it: no optional index write, and the hooks turned off.
     #[test]
     fn a_status_runs_no_hook() {
         let (dir, repo) = repo();
@@ -1579,6 +1597,64 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             assert!(run_with(open, None, LOCAL).unwrap().ok);
             assert!(marker.exists(), "included: {included}");
         }
+    }
+
+    /// Telling equal commits apart reads attribute files, which git does without when they are
+    /// not here and it may not fetch them.
+    #[test]
+    fn a_missing_attribute_file_drops_no_commit() {
+        let (dir, source) = repo();
+        let run = |args: &[&str]| ok(&source, args).unwrap();
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "uploadpack.allowFilter", "true"]);
+        run(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        run(&["branch", "-M", "main"]);
+        std::fs::create_dir(source.join("d")).unwrap();
+        let commit = |name: &str, text: &str| {
+            std::fs::write(source.join(name), text).unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-qm", "x"]);
+        };
+        let lines = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n9\n{last}\n");
+        commit("d/f.txt", &lines("1", "10"));
+        run(&["switch", "-qc", "ours"]);
+        commit("d/f.txt", &lines("1", "same"));
+        run(&["switch", "-q", "main"]);
+        commit("d/f.txt", &lines("other", "10"));
+        commit("d/f.txt", &lines("other", "same"));
+
+        let from = format!("file://{}", source.to_string_lossy().replace('\\', "/"));
+        let clone = [
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &from,
+            "c",
+        ];
+        ok(&dir, &clone).unwrap();
+        let clone = dir.join("c");
+        ok(&clone, &["config", "attr.tree", "origin/main"]).unwrap();
+        let all = command(&clone, &["log", "-p", "--all"]);
+        assert!(run_with(all, None, LOCAL).unwrap().ok);
+        commit(".gitattributes", "d/*.txt -diff\n");
+        let fetch = command(&clone, &["fetch", "-q"]);
+        assert!(run_with(fetch, None, LOCAL).unwrap().ok);
+
+        let args = [
+            "rev-list",
+            "--right-only",
+            "--cherry-pick",
+            "origin/main...origin/ours",
+        ];
+        assert_eq!(
+            ok(&clone, &args).unwrap(),
+            run(&["rev-parse", "ours"]),
+            "the commit was taken for one that main has"
+        );
     }
 
     /// Such a name cannot be turned off, so nothing runs.
