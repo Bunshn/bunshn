@@ -578,31 +578,31 @@ impl BunshnApp {
 
     /// `takes`: its message gets the keyboard.
     fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
-        // The dialog's own focus: what it has as it is first drawn.
-        let own = std::cell::OnceCell::new();
+        let focus = std::cell::Cell::new(takes);
         let msg = view.read(cx).msg.clone();
+        let opened = view.clone();
         window.open_dialog(cx, move |d, window, cx| {
-            let own = own.get_or_init(|| {
-                let own = window.focused(cx);
-                if takes {
-                    msg.update(cx, |i, cx| i.focus(window, cx));
-                }
-                own
-            });
-            let own = own.clone();
+            if focus.replace(false) {
+                msg.update(cx, |i, cx| i.focus(window, cx));
+            }
             let enter = view.clone();
             d.title("Commit")
                 .w(px(560.))
                 .on_ok(move |_, window, cx| {
                     // Else the close button has the keyboard: the controls of the body take
                     // Enter themselves (`COMMIT_CONTEXT`).
-                    if window.focused(cx) == own {
-                        enter.update(cx, |v, cx| v.enter(window, cx));
-                    }
+                    enter.update(cx, |v, cx| {
+                        if window.focused(cx) == v.own {
+                            v.enter(window, cx);
+                        }
+                    });
                     false
                 })
                 .child(view.clone())
         });
+        // Read now: `open_beside` puts the keyboard back before the dialog is first drawn.
+        let own = window.focused(cx);
+        opened.update(cx, |v, _| v.own = own);
     }
 
     pub(crate) fn commit_view(
@@ -797,6 +797,8 @@ pub(crate) struct CommitView {
     error: Option<String>,
     /// What the changed files were in the way of.
     then: Option<Then>,
+    /// The focus of the dialog itself, outside every control in it.
+    own: Option<FocusHandle>,
 }
 
 enum Then {
@@ -841,6 +843,7 @@ impl CommitView {
             busy: false,
             error: None,
             then: None,
+            own: None,
         }
     }
 
@@ -1623,13 +1626,12 @@ mod tests {
 mod drawn_tests {
     use bunshn_protocol::{DirtyFile, DirtyStatus, Request, Response, ThreadId};
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, FocusHandle, TestAppContext, VisualTestContext};
+    use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 
     use super::CommitView;
     use crate::BunshnApp;
 
     /// The commit dialog of a thread with one changed file, open, the keyboard in its message.
-    /// Also the focus of the dialog itself.
     #[allow(clippy::type_complexity)]
     fn commit_dialog(
         remote: bool,
@@ -1637,7 +1639,7 @@ mod drawn_tests {
     ) -> (
         Entity<CommitView>,
         impl FnMut(&mut VisualTestContext) -> Vec<&'static str>,
-        FocusHandle,
+        Entity<BunshnApp>,
         &mut VisualTestContext,
     ) {
         cx.update(|cx| {
@@ -1657,7 +1659,7 @@ mod drawn_tests {
         let app = made.unwrap();
         let here = ThreadId("t1".into());
         let (cmds, asked) = async_channel::unbounded();
-        let (view, dialog) = app.update_in(cx, |app, window, cx| {
+        let view = app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
             app.projects = vec![crate::drawn::project("p", "t1")];
             app.threads = vec![crate::drawn::working(1)];
@@ -1680,7 +1682,7 @@ mod drawn_tests {
             app.git.insert(here.clone(), status);
             let view = app.commit_view(here.clone(), window, cx).unwrap();
             BunshnApp::show_commit(view.clone(), true, window, cx);
-            (view, window.focused(cx).unwrap())
+            view
         });
         // The commits and pushes sent so far; each is answered with success.
         let sent = move |cx: &mut VisualTestContext| {
@@ -1693,17 +1695,26 @@ mod drawn_tests {
                 match &cmd.req {
                     Request::Commit { .. } => out.push("commit"),
                     Request::Push { .. } => out.push("push"),
+                    Request::GenerateCommitMessage { .. } => out.push("generate"),
                     _ => {}
                 }
                 let _ = cmd.reply.try_send(Ok(Response::Ok));
             }
         };
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        (view, sent, dialog, cx)
+        (view, sent, app, cx)
     }
 
     fn open(cx: &mut VisualTestContext) -> bool {
         cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// The keyboard leaves the message for the dialog itself.
+    fn focus_the_dialog(view: &Entity<CommitView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            view.read(cx).own.clone().unwrap().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
     }
 
     fn text(view: &Entity<CommitView>, cx: &mut VisualTestContext) -> String {
@@ -1742,12 +1753,9 @@ mod drawn_tests {
 
     #[gpui_kit::test]
     fn enter_outside_the_message_commits_and_pushes(cx: &mut TestAppContext) {
-        let (_, mut sent, dialog, cx) = commit_dialog(true, cx);
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
         cx.simulate_input("m");
-        cx.update(|window, cx| {
-            dialog.focus(window, cx);
-            window.draw(cx).clear(cx);
-        });
+        focus_the_dialog(&view, cx);
         cx.simulate_keystrokes("enter");
         assert_eq!(sent(cx), ["commit", "push"]);
     }
@@ -1761,6 +1769,31 @@ mod drawn_tests {
             prefer_character_input: false,
         });
         cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    }
+
+    /// An answer opens the dialog while the user writes in the chat: the keyboard stays there.
+    #[gpui_kit::test]
+    fn enter_in_a_dialog_opened_beside_the_writing(cx: &mut TestAppContext) {
+        let (view, _, app, cx) = commit_dialog(true, cx);
+        app.update_in(cx, |app, window, cx| {
+            window.close_all_dialogs(cx);
+            app.input.focus_handle(cx).focus(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // As `commit_then_move` does.
+        app.update_in(cx, |app, window, cx| {
+            app.open_beside(window, cx, |window, cx| {
+                BunshnApp::show_commit(view.clone(), false, window, cx)
+            })
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(app.read(cx).input.focus_handle(cx).is_focused(window));
+        });
+        focus_the_dialog(&view, cx);
+        cx.simulate_keystrokes("enter");
+        // No message: the error shows that Enter got through.
+        assert!(cx.update(|_, cx| view.read(cx).error.is_some()));
     }
 
     /// `tabs` moves on from the message: Generate, the file, Cancel, Commit, Commit & push, close.
@@ -1804,12 +1837,11 @@ mod drawn_tests {
 
     #[gpui_kit::test]
     fn enter_on_generate_does_not_commit(cx: &mut TestAppContext) {
-        assert_eq!(enter_on_focused(1, cx), (vec![], true, true));
+        assert_eq!(enter_on_focused(1, cx), (vec!["generate"], true, true));
     }
 
     #[gpui_kit::test]
     fn enter_on_the_close_button_does_not_commit(cx: &mut TestAppContext) {
-        let (got, _, _) = enter_on_focused(6, cx);
-        assert_eq!(got, Vec::<&str>::new());
+        assert_eq!(enter_on_focused(6, cx), (vec![], true, true));
     }
 }
