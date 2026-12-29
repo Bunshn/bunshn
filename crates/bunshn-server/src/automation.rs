@@ -495,10 +495,12 @@ impl Core {
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)
                 .await
             {
-                // `/clear` starts no turn, nor may `/goal`, so the one behind it goes now.
+                // `/clear` starts no turn, nor may `/goal` or a refused `/compact`, so the one
+                // behind it goes now.
                 Ok(())
                     if crate::commands::is_clear(&next.text)
-                        || bunshn_client::goals::command(&next.text).is_some()
+                        || (bunshn_client::goals::command(&next.text).is_some()
+                            || crate::provider::is_compact(&next.text))
                             && (lock(&self.store).ctx(thread_id))
                                 .is_ok_and(|c| c.thread.status == ThreadStatus::Idle) =>
                 {

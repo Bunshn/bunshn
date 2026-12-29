@@ -348,11 +348,20 @@ impl Core {
         let compact = provider::is_compact(&text);
         if compact {
             let ctx = lock(&self.store).ctx(&thread_id)?;
-            if ctx.thread.provider == Provider::Grok {
-                return Err(crate::store::bad("Grok cannot compact from here"));
-            }
-            if ctx.session_id.is_none() {
-                return Err(crate::store::bad("there is nothing to compact yet"));
+            let why = if ctx.thread.provider == Provider::Grok {
+                Some("Grok cannot compact from here")
+            } else if ctx.session_id.is_none() {
+                Some("there is nothing to compact yet")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                // Waiting cures neither: from the queue it goes, and the chat says why.
+                if matches!(keep, IfRestarting::PutBack(..)) {
+                    let why = format!("The conversation was not compacted: {why}");
+                    return lock(&self.store).note(&thread_id, why);
+                }
+                return Err(crate::store::bad(why));
             }
         }
         // A prompt of the user closes the questions that wait (`Store::begin`). No other may: it

@@ -26832,3 +26832,33 @@ async fn what_was_queued_goes_after_a_rewind_revert_or_worktree_removal() {
     queued_is_sent(&mut rig, &tree, "after the removal [text]").await;
     server.shutdown().await;
 }
+
+/// At start, a queued `/compact` that cannot run goes with a note, and what stands behind it
+/// runs. An archived thread stays at rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_drops_a_refused_compact_and_leaves_archived_queues() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let archived = new_thread(&mut rig, "Archived").await;
+    let fresh = new_thread(&mut rig, "Fresh").await;
+    rig.call(Request::ArchiveThread {
+        thread_id: archived.clone(),
+        archived: true,
+    })
+    .await;
+    drop(rig);
+    server.shutdown().await;
+    put_in_queue(&data, &archived, "not now [text]");
+    put_in_queue(&data, &fresh, "/compact");
+    put_in_queue(&data, &fresh, "behind it [text]");
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, fresh.clone()).await;
+    queued_is_sent(&mut rig, &fresh, "behind it [text]").await;
+    let said = rig.timeline().await.messages;
+    let why = "The conversation was not compacted";
+    assert!(said.iter().any(|m| m.text.starts_with(why)), "{said:?}");
+    assert!(prompts_of(&mut rig, &archived).await.is_empty());
+    server.shutdown().await;
+}

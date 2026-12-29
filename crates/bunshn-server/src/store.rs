@@ -6639,10 +6639,13 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// Threads with prompts waiting.
+    /// Threads with prompts waiting, but for the archived ones: those stay at rest.
     pub fn queued_threads(&self) -> Result<Vec<ThreadId>, ProtoError> {
         self.db
-            .prepare("SELECT DISTINCT thread_id FROM prompt_queue")
+            .prepare(
+                "SELECT DISTINCT thread_id FROM prompt_queue
+                 WHERE thread_id NOT IN (SELECT id FROM threads WHERE archived)",
+            )
             .and_then(|mut s| {
                 s.query_map([], |r| Ok(ThreadId(r.get(0)?)))?
                     .collect::<rusqlite::Result<_>>()
