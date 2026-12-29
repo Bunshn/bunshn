@@ -1361,7 +1361,7 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
-                me.kept_event(&e);
+                me.kept_event(&e, listener.as_ref());
                 me.state.git_heard(&e);
                 if let Some(live) = me.live.get_mut(computer) {
                     live.note(&e, &me.state);
