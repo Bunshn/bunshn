@@ -49,7 +49,7 @@ jobs:
   # The systems a release is built on (release.yml).
   lint:
     needs: changes
-    if: needs.changes.outputs.packages != ''
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +75,7 @@ jobs:
   # Linux does.
   test:
     needs: changes
-    if: needs.changes.outputs.packages != ''
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
@@ -145,8 +145,8 @@ jobs:
         run: echo "::warning title=Re-run::This is attempt $GITHUB_RUN_ATTEMPT. A check that failed before and passes now is flaky until shown otherwise."
       - run: |
           jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
-            .changes.outputs as $o | (if ($o.packages // "") == "" then "false" else "true" end) as $crates
-            | .changes.result == "success" and .deps.result == "success"
+            .changes.outputs as $o | (if $o.packages == "none" then "false" else "true" end) as $crates
+            | .changes.result == "success" and .deps.result == "success" and ($o.packages // "") != ""
             and (.lint | ran($crates)) and (.test | ran($crates)) and (.install | ran($o.install)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}

@@ -2,17 +2,20 @@
 //
 // pull_request: the crates whose files changed against the base, and those that depend on them.
 // push: nothing, if this very tree has passed; else what changed since the last commit that passed.
-// Anything else, the label `full-ci`, or any doubt: everything.
+// Anything else, the label `full-ci`, a red weekly run, or any doubt: everything.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const ALL = "all";
 
-/** Each crate with the crates it depends on, by the `path =` lines of its Cargo.toml. */
+/** The crates of this repo that a Cargo.toml depends on, however it says so. */
+export const named = (toml) =>
+  [...toml.matchAll(/^[ \t]*(?:\[[^\]\n]*dependencies\.)?(bunshn-[a-z0-9-]+)[ \t]*[=.\]]|package[ \t]*=[ \t]*["'](bunshn-[a-z0-9-]+)["']/gm)].map((m) => m[1] ?? m[2]);
+
+/** Each crate with the crates it depends on. */
 export function dependencies(root) {
-  const names = (file) =>
-    [...readFileSync(file, "utf8").matchAll(/path\s*=\s*"(?:\.\.\/)+(?:crates\/)?(bunshn-[a-z0-9-]+)"/g)].map((m) => m[1]);
+  const names = (file) => named(readFileSync(file, "utf8"));
   const crates = {};
   for (const name of readdirSync(`${root}/crates`)) {
     if (existsSync(`${root}/crates/${name}/Cargo.toml`)) crates[name] = names(`${root}/crates/${name}/Cargo.toml`);
@@ -28,17 +31,19 @@ export function affected(files, { crates, mobile }) {
   for (const f of files) {
     const crate = /^crates\/([^/]+)\/(.*)$/.exec(f);
     if (crate) {
-      if (!(crate[1] in crates)) return ALL;
+      // A manifest can turn features of shared dependencies on or off for the other crates too.
+      if (!(crate[1] in crates) || crate[2] === "Cargo.toml") return ALL;
       if (/^(CLAUDE|README)\.md$/.test(crate[2])) continue;
       changed.add(crate[1]);
-      if (f === "crates/bunshn-update/update-keys.txt") install = true;
+      // The installers' test reads the keys, and the packages take the icons.
+      if (f === "crates/bunshn-update/update-keys.txt" || f.startsWith("crates/bunshn-desktop/assets/icon/")) install = true;
     } else if (f.startsWith("mobile/")) {
       if (!f.endsWith(".md")) phone = true;
     } else if (/^(packaging\/|scripts\/(install|update-test)[^/]*$)/.test(f)) {
       install = true;
     } else if (
       // Read by no test of a pull request; the `changes` and `deps` jobs, which always run, check some.
-      !/^(docs\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices|affected|affected\.test)\.(ps1|sh|mjs)$)/.test(f)
+      !/^(docs\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices)\.(ps1|sh|mjs)$)/.test(f)
     ) {
       return ALL;
     }
@@ -72,7 +77,8 @@ export function outputs(result, event) {
         ]
       : [{ os: windows, part: "all", args: "" }];
   return {
-    packages: !run ? "" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
+    // Never empty: GitHub drops an empty output, which would look like a lost one.
+    packages: !run ? "none" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
     tests: JSON.stringify({ include: [...onWindows, linux] }),
     install: String(all || result.install),
     // On a push, release.yml calls mobile.yml itself.
@@ -96,8 +102,21 @@ const isAncestor = (sha) => {
 const passed = (run) =>
   api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === "ci / check" && j.conclusion === "success");
 
+/** Whether the last weekly run found what the runs of pushes let through. */
+function weeklyRed() {
+  try {
+    const [last] = api("actions/workflows/weekly.yml/runs?status=completed&per_page=1").workflow_runs;
+    return Boolean(last) && last.conclusion !== "success";
+  } catch (error) {
+    // GitHub does not know the workflow until it is on main.
+    if (String(error.stderr).includes("HTTP 404")) return false;
+    throw error;
+  }
+}
+
 /** For a push: what has not passed yet. */
 function sinceLastPass(deps) {
+  if (weeklyRed()) throw new Error("the last weekly run failed; run weekly.yml again once it is mended");
   const tree = git("rev-parse", "HEAD^{tree}");
   const pushes = (query) => api(`actions/workflows/release.yml/runs?event=push&per_page=50${query}`).workflow_runs;
   // This tree has passed already, on dev or main.
@@ -111,12 +130,13 @@ function sinceLastPass(deps) {
   const last = pushes(`&branch=${branch}`).find((r) => isAncestor(r.head_sha) && passed(r));
   if (!last) throw new Error("no earlier commit that passed");
   // A pull request that passed with this tree, against that commit. Its run's name has the merge commit
-  // that was tested (ci.yml run-name). Not from a fork, whose workflow may say anything.
+  // that was tested (ci.yml run-name). A workflow can give its run any name, so: not from a fork, and
+  // only the run of a head that is part of this push and a parent of the commit it names.
   for (const run of api("actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=50").workflow_runs) {
     const merge = /^#\d+ @([0-9a-f]{40}) /.exec(run.display_title)?.[1];
-    if (!merge || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY) continue;
+    if (!merge || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY || !isAncestor(run.head_sha)) continue;
     const commit = api(`git/commits/${merge}`);
-    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha) {
+    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha && commit.parents[1]?.sha === run.head_sha) {
       console.error(`this tree passed in pull request run ${run.id}`);
       return { crates: [], mobile: false, install: false };
     }
