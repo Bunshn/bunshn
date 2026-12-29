@@ -3005,7 +3005,7 @@ impl Store {
         };
         let words = match gone {
             true => None,
-            false => Some(self.judge(thread_id, written, &text, Some(id))?),
+            false => Some(self.judge(thread_id, written, &text, Some(id), true)?),
         };
         self.db
             .execute(
@@ -3024,13 +3024,15 @@ impl Store {
     }
 
     /// The user's own words of `text`, which they wrote to `thread_id` at `written`. Judged once,
-    /// when it arrives: what is forgotten later changes nothing. `marked`: its own message.
+    /// when it arrives: what is forgotten later changes nothing. `marked`: its own message. `sent`:
+    /// a client sends it now, rather than edits one that waits.
     fn judge(
         &self,
         thread_id: &ThreadId,
         written: i64,
         text: &str,
         marked: Option<i64>,
+        sent: bool,
     ) -> Result<String, ProtoError> {
         let sql = "SELECT words FROM judged WHERE thread_id = ?1 AND written = ?2 AND text = ?3";
         let key = params![thread_id.0, written, text];
@@ -3042,9 +3044,12 @@ impl Store {
         let names = self.model_names();
         let needles = names.needles(&typed);
         // Too much was pasted to be noted: this message grants nothing.
-        let sql = "DELETE FROM config WHERE key = ?1";
-        let refused = self.db.execute(sql, [PASTE_REFUSED]).map_err(internal)? > 0;
-        let words = match refused || needles.is_empty() {
+        let sql = "SELECT COUNT(*) FROM config WHERE key = ?1";
+        let refused: i64 = self
+            .db
+            .query_row(sql, [PASTE_REFUSED], |r| r.get(0))
+            .map_err(internal)?;
+        let words = match refused > 0 || needles.is_empty() {
             true => String::new(),
             false => match self.not_typed(thread_id, marked, &needles)? {
                 Some(sources) => crate::stated::own(&typed, sources, &names).0,
@@ -3054,6 +3059,15 @@ impl Store {
         let sql = "INSERT INTO judged(thread_id, written, text, words) VALUES (?1, ?2, ?3, ?4)";
         let row = params![thread_id.0, written, text, words];
         self.db.execute(sql, row).map_err(internal)?;
+        // What was pasted into this message has had its say.
+        if sent {
+            let sql = "DELETE FROM config WHERE key = ?1";
+            self.db.execute(sql, [PASTE_REFUSED]).map_err(internal)?;
+            let sql = "DELETE FROM offered
+                       WHERE pasted AND length(trim(text, char(9, 10, 13, 32))) < ?1";
+            let short = crate::stated::SHORT_PASTE as i64;
+            self.db.execute(sql, [short]).map_err(internal)?;
+        }
         Ok(words)
     }
 
@@ -6267,7 +6281,7 @@ impl Store {
     ) -> Result<(), ProtoError> {
         let written = now_ms();
         if user {
-            self.judge(thread, written, text, None)?;
+            self.judge(thread, written, text, None, true)?;
         }
         self.mutate(|tx, events| {
             tx.execute(
@@ -6298,7 +6312,7 @@ impl Store {
     ) -> Result<(), ProtoError> {
         let queued = Queued { answer, written };
         if user && !answer {
-            self.judge(thread, written, text, None)?;
+            self.judge(thread, written, text, None, true)?;
         }
         self.put_first(thread, None, text, user, queued)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
@@ -6353,7 +6367,7 @@ impl Store {
         let text = bunshn_protocol::with_attachments(&files, &text);
         let queued = queued_as(&self.db, id).map_err(internal)?;
         if !queued.answer {
-            self.judge(thread, queued.written, &text, None)?;
+            self.judge(thread, queued.written, &text, None, false)?;
         }
         self.mutate(|tx, events| {
             tx.execute(
@@ -7915,8 +7929,9 @@ mod tests {
         s.handle(Request::NotTyped { texts }).unwrap();
         typed(&mut s, &a, "give it to Codex");
         assert!(!codex_stated(&s, &a));
+        // A short one counts for that message only.
         typed(&mut s, &main, "give it to Codex");
-        assert!(!codex_stated(&s, &main));
+        assert!(codex_stated(&s, &main));
         let many = vec![String::new(); 65];
         assert!(s.handle(Request::NotTyped { texts: many }).is_err());
         let long = vec!["x".repeat((1 << 20) + 1)];
@@ -7999,6 +8014,25 @@ mod tests {
             assert_eq!(ctx.session_id.is_some(), stays, "{model:?}");
             assert_eq!(ctx.thread.handoff.is_some(), !stays, "{model:?}");
         }
+    }
+
+    #[test]
+    fn a_short_paste_counts_for_the_next_message_only() {
+        let (mut s, _, [main, ..]) = a_family("short-paste");
+        let paste = |s: &mut Store, text: &str| {
+            let texts = vec![text.to_owned()];
+            s.handle(Request::NotTyped { texts }).unwrap();
+        };
+        paste(&mut s, "Codex");
+        typed(&mut s, &main, "give it to Codex");
+        assert!(!codex_stated(&s, &main));
+        typed(&mut s, &main, "use Codex for the review");
+        assert!(codex_stated(&s, &main));
+        // Only as a word of its own.
+        let (mut s, _, [main, ..]) = a_family("short-paste-word");
+        paste(&mut s, "e");
+        typed(&mut s, &main, "use Codex for the review");
+        assert!(codex_stated(&s, &main));
     }
 
     #[test]

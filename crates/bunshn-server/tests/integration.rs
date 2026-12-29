@@ -933,6 +933,11 @@ async fn streamed_text_turn() {
     let (_t, mut r, w) = connect(server.pairing(), Some(0)).await.unwrap();
     assert!(w.snapshot.is_none());
     let mut late = Vec::new();
+    let runs = r.recv().await.unwrap();
+    assert!(matches!(
+        runs,
+        ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))
+    ));
     while late.len() < w.seq as usize {
         match r.recv().await.unwrap() {
             ServerMsg::Event { seq, event } => late.push((seq, event)),
@@ -7934,6 +7939,25 @@ async fn an_agents_new_project_starts_with_its_own_settings() {
         shown["beyond"],
         json!([{"setting": "permission_mode", "wanted": "default", "own": "plan"}])
     );
+    server.shutdown().await;
+}
+
+/// A client hears what the server takes before anything that could let it send a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_defaults_come_right_after_the_welcome() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (_tx, mut rx, w) = welcome(server.pairing(), Some(0)).await;
+    assert!(w.snapshot.is_none() && w.seq > 0, "a replay");
+    let first = rx.recv().await.unwrap();
+    assert!(
+        matches!(first, ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))),
+        "{first:?}"
+    );
+    assert!(matches!(rx.recv().await.unwrap(), ServerMsg::Event { .. }));
     server.shutdown().await;
 }
 

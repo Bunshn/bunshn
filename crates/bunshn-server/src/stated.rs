@@ -38,6 +38,8 @@ pub enum Kind {
 
 /// What stands for what is not the user's own, so that nothing is next to what it is not.
 const BLANK: char = '\u{a6}';
+/// A pasted text of fewer characters counts only for the next message.
+pub const SHORT_PASTE: usize = 40;
 /// A run of so many words is taken from where they also stand.
 const RUN: usize = 5;
 /// The most sentences of others that one message is compared with. What names a harness or a
@@ -104,6 +106,19 @@ const BY: [&str; 5] = ["with", "on", "to", "via", "through"];
 const OBJECTS: [&str; 5] = ["it", "this", "that", "them", "everything"];
 /// What may stand before a verb in its clause.
 const LEAD: [&str; 8] = ["please", "then", "and", "ok", "okay", "now", "so", "also"];
+/// What may follow a name that a verb asks for: else the name describes what comes after, or is
+/// only where something is.
+const FOLLOWS: [&str; 15] = [
+    "for", "to", "on", "and", "or", "with", "via", "through", "instead", "please", "now", "again",
+    "then", "when", "if",
+];
+/// What may follow a name after "let": what it is to do.
+const LET_DOES: [&str; 12] = [
+    "do", "check", "review", "handle", "build", "write", "run", "fix", "take", "try", "test",
+    "look",
+];
+/// A sentence about one of these says what they do.
+const OTHERS: [&str; 6] = ["we", "they", "he", "she", "it", "users"];
 /// After one of these a sentence says how something is, and asks for nothing.
 const SAYS_HOW: [&str; 9] = [
     "is", "are", "was", "were", "has", "have", "had", "fails", "failed",
@@ -182,6 +197,8 @@ enum Token {
     Comma,
     /// ";" or ":", which a clause can begin after.
     Stop,
+    /// Where something was that is not the user's own.
+    Blank,
     /// Any other mark: nothing across it is next to the other.
     Break,
 }
@@ -196,6 +213,10 @@ fn tokens(chars: &[char]) -> Vec<Token> {
             continue;
         }
         if !chunk.is_empty() {
+            // A bracket that opens a word is punctuation, as one that stands alone is.
+            if chunk.first() == Some(&'[') {
+                out.push(Token::Break);
+            }
             let word = words(&chunk).pop();
             // A dash or colon by itself, or at the end of a word, parts what is beside it.
             let mark = match &word {
@@ -214,6 +235,8 @@ fn tokens(chars: &[char]) -> Vec<Token> {
             out.push(Token::Comma);
         } else if c == ';' {
             out.push(Token::Stop);
+        } else if c == BLANK {
+            out.push(Token::Blank);
         } else if !c.is_whitespace() && !matches!(c, '*' | '_') {
             out.push(Token::Break);
         }
@@ -552,6 +575,32 @@ impl Names {
             })
     }
 
+    /// Whether what follows the name that ends at `to`, and the further names of its list, leaves
+    /// it the thing that is asked for, not a word that describes another.
+    fn ends_well(&self, tokens: &[Token], to: usize, after_let: bool) -> bool {
+        let at = |i: usize| word(tokens.get(i));
+        let mut i = to;
+        while tokens.get(i) == Some(&Token::Comma) || matches!(at(i), Some("and" | "or")) {
+            let mut next = i + 1;
+            while at(next).is_some_and(|w| ["a", "an", "the", "and", "or"].contains(&w)) {
+                next += 1;
+            }
+            let names = next;
+            while at(next).is_some_and(|w| self.a_name(w)) {
+                next += 1;
+            }
+            if next == names {
+                break;
+            }
+            i = next;
+        }
+        match at(i) {
+            Some(w) if after_let => LET_DOES.contains(&w),
+            Some(w) => WORKERS.contains(&w) || FOLLOWS.contains(&w),
+            None => !after_let && tokens.get(i) != Some(&Token::Blank),
+        }
+    }
+
     /// Whether the name at `from..to` stands where a verb asks for it: right after a verb of
     /// [`DIRECT`], or led to by a word of [`BY`] after one of [`INDIRECT`]. The verb begins a
     /// clause. Only articles, "to", the harness and a list of other names may stand between it
@@ -577,7 +626,8 @@ impl Names {
             };
             if direct(tokens, i) && begins(tokens, i) || BY.contains(&w) && led(tokens, i, to) {
                 // "use Opus, and Codex for Windows is broken" asks for one of them.
-                return !(crossed && says_how(&tokens[to..]));
+                return !(crossed && says_how(&tokens[to..]))
+                    && self.ends_well(tokens, to, w == "let");
             }
             if w == "with" && i > 0 && at(i - 1) == Some("go") {
                 continue;
@@ -623,8 +673,13 @@ impl Names {
         let part = tokens[start - 1] == Token::Comma
             || word(tokens.get(start)).is_some_and(|w| w == "and");
         part && (0..start).any(|i| {
-            word(tokens.get(i)).is_some_and(|w| self.a_name(w))
-                && self.asked_by_verb(tokens, (i, i + 1))
+            word(tokens.get(i)).is_some_and(|w| self.a_name(w)) && {
+                let mut end = i + 1;
+                while word(tokens.get(end)).is_some_and(|w| self.a_name(w)) {
+                    end += 1;
+                }
+                self.asked_by_verb(tokens, (i, end))
+            }
         })
     }
 
@@ -699,14 +754,16 @@ impl Names {
         ];
         let other = matches!(w(0), Some("actually" | "instead" | "rather" | "wait"))
             && words.iter().any(|w| self.a_name(w));
-        no || next
-            && (never.iter().any(|n| start.starts_with(n))
-                || other
-                // "don't.", "not that one", "wait, don't"; "carry on, no rush" is none.
-                || words.len() <= 4
-                    && negated(&owned).is_some_and(|at| {
-                        at == 0 || matches!(w(0), Some("wait" | "actually" | "but" | "oh"))
-                    }))
+        // "don't.", "not that one", "wait, don't": a no with nothing else that it could be about.
+        // "Don't commit yet." and "No tests needed." are about something.
+        let filler = [
+            "no", "nope", "don't", "dont", "not", "that", "one", "wait", "actually", "oh", "but",
+            "rather", "thanks", "sorry", "instead",
+        ];
+        let bare =
+            negated(&owned).is_some() && words.iter().all(|w| filler.contains(w) || self.a_name(w));
+        no && (bare || !self.named(&owned).is_empty())
+            || next && (bare || other || never.iter().any(|n| start.starts_with(n)))
     }
 }
 
@@ -832,8 +889,16 @@ fn sentences(chars: &[char]) -> Vec<(usize, usize)> {
             let word: String = (chars[from..i].iter().rev())
                 .take_while(|c| c.is_alphabetic())
                 .collect();
+            // The number of a list item, at the start of its line.
+            let line = chars[..i]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map_or(0, |n| n + 1);
+            let mut before = chars[line..i].iter().skip_while(|c| c.is_whitespace());
+            let number =
+                before.next().is_some_and(char::is_ascii_digit) && before.all(char::is_ascii_digit);
             // "e.g.", "i.e.", "etc.", "vs."
-            *c != '.' || !(word.chars().count() == 1 || word == "cte" || word == "sv")
+            *c != '.' || !(number || word.chars().count() == 1 || word == "cte" || word == "sv")
         };
         let empty_line = *c == '\n'
             && (chars[i + 1..]
@@ -932,10 +997,22 @@ pub fn own(
         if whole.is_empty() {
             continue;
         }
-        if source.kind == Kind::Pasted || whole.chars().count() >= 40 {
+        let short = whole.chars().count() < SHORT_PASTE;
+        if source.kind == Kind::Pasted || !short {
             for piece in [whole.to_owned(), whole.replace("\r\n", "\n")] {
                 let length = piece.chars().count();
                 for (at, _) in text.match_indices(&piece) {
+                    // A short one goes only as words of its own: "s" is not in every word.
+                    let inside = |a: Option<char>, b: Option<char>| {
+                        a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric)
+                    };
+                    let after = &text[at + piece.len()..];
+                    if short
+                        && (inside(text[..at].chars().next_back(), piece.chars().next())
+                            || inside(piece.chars().next_back(), after.chars().next()))
+                    {
+                        continue;
+                    }
                     let from = text[..at].chars().count();
                     blank(&mut own[from..from + length]);
                 }
@@ -1002,12 +1079,22 @@ pub fn verdict(said: &[Said], wanted: Wanted<'_>, names: &Names) -> Option<bool>
         let own: Vec<char> = said.own.chars().collect();
         // A list under a "don't" keeps it, and one under "Use these:" asks.
         let (mut no_list, mut asked_list) = (false, false);
+        // A number in the middle of a line is a sentence by itself.
+        let mut after_number = false;
         for (from, to) in sentences(&all) {
             let mut sentence = &all[from..to];
             let item = bullet(sentence);
+            let numbered = after_number
+                || sentence[..item.unwrap_or(0)]
+                    .iter()
+                    .any(char::is_ascii_digit);
             sentence = &sentence[item.unwrap_or(0)..];
             let whole = words(sentence);
             if whole.is_empty() {
+                continue;
+            }
+            after_number = whole.len() == 1 && whole[0].chars().all(|c| c.is_ascii_digit());
+            if after_number {
                 continue;
             }
             let start = from + item.unwrap_or(0);
@@ -1051,7 +1138,13 @@ pub fn verdict(said: &[Said], wanted: Wanted<'_>, names: &Names) -> Option<bool>
                 }
                 continue;
             }
-            if said.gone || question || taken {
+            // "1. Choose Codex 2. Click Save": a step of what somebody is to click.
+            let step = numbered
+                && !whole.iter().any(|w| w == "for")
+                && (whole.iter().any(|w| w == "choose" || w == "pick")
+                    || whole.windows(2).any(|w| w[0] == "switch" && w[1] == "to"));
+            let about_others = OTHERS.contains(&whole[0].as_str());
+            if said.gone || question || taken || step || about_others {
                 continue;
             }
             if names.grants(wanted, &tokens(mine), item.is_some() && asked_list) {
@@ -1544,5 +1637,66 @@ mod tests {
             Claude,
             Some("sonnet")
         ));
+    }
+
+    #[test]
+    fn a_name_in_passing_asks_for_nothing() {
+        for (text, harness, model) in [
+            ("We build and use Codex adapters", Codex, None),
+            ("use the Codex parser as an example", Codex, None),
+            ("Let Codex threads show a badge", Codex, None),
+            (
+                "Use Opus and Sonnet icons in the list",
+                Claude,
+                Some("opus"),
+            ),
+            (
+                "Use Opus and Sonnet icons in the list",
+                Claude,
+                Some("sonnet"),
+            ),
+            ("They open the app and use Codex", Codex, None),
+            ("pick Codex in the menu, then save", Codex, None),
+            ("1. Choose Codex 2. Click Save", Codex, None),
+            ("1. Choose Codex\n2. Click Save", Codex, None),
+            ("Steps:\n1) switch to Codex\n2) save", Codex, None),
+            ("Don't do these:\n1. use Opus", Claude, Some("opus")),
+        ] {
+            assert!(!says(&[text], harness, model), "{text:?} {model:?}");
+        }
+        for (text, harness, model) in [
+            ("let Claude Code do it", Claude, None),
+            ("use Codex.", Codex, None),
+            ("use Codex and test it", Codex, None),
+            ("use Opus, Sonnet and Haiku for this", Claude, Some("opus")),
+            ("1. use Codex for the review", Codex, None),
+            ("use Sonnet 5.5 please", Claude, Some("sonnet")),
+            ("use Codex [see below]", Codex, None),
+        ] {
+            assert!(says(&[text], harness, model), "{text:?} {model:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_bare_no_takes_back_without_a_name() {
+        let opus = |later: &str| says(&["use Opus", later], Claude, Some("opus"));
+        for later in [
+            "Don't commit yet.",
+            "No tests needed.",
+            "No, the bug is elsewhere.",
+        ] {
+            assert!(opus(later), "{later}");
+        }
+        for later in [
+            "no",
+            "don't",
+            "Not that one.",
+            "wait, don't",
+            "No, Sonnet.",
+            "No, wait.",
+            "No, use Sonnet.",
+        ] {
+            assert!(!opus(later), "{later}");
+        }
     }
 }

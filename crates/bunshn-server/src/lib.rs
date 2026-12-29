@@ -2673,6 +2673,12 @@ async fn serve_connection(
         },
     )
     .await?;
+    // Before anything that could let the client send: it says what the server takes, so that
+    // what was pasted can be named with the first prompt. A client that does not know it skips it.
+    let runs = lock(&core.store).run_defaults();
+    let runs = runs.map_err(|e| anyhow::anyhow!(e.message))?;
+    let runs = ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(runs));
+    write_frame(&mut send, &runs).await?;
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
@@ -2681,10 +2687,6 @@ async fn serve_connection(
     write_frame(&mut send, &limits).await?;
     let skills = ServerMsg::Ephemeral(EphemeralEvent::ListsSkills);
     write_frame(&mut send, &skills).await?;
-    let runs = lock(&core.store).run_defaults();
-    let runs = runs.map_err(|e| anyhow::anyhow!(e.message))?;
-    let runs = ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(runs));
-    write_frame(&mut send, &runs).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
