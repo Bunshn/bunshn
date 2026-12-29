@@ -2427,6 +2427,7 @@ impl Server {
             });
         }
         search::tend(Arc::downgrade(&core.store));
+        core.reschedule();
         tokio::spawn(automation::run(core.clone()));
         tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());

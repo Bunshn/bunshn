@@ -11029,6 +11029,27 @@ fn automation(
     }))
 }
 
+/// A time trigger that was left enabled without a next run gets one when the server starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_weekly_automation_without_a_next_run_is_scheduled_at_start() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let weekly = bunshn_protocol::Trigger::Daily { minute: 0, days: 1 };
+    let req = automation(&rig, "go", weekly, rig.thread.clone());
+    rig.call(req).await;
+    drop(rig);
+    server.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let stop = "UPDATE automations SET json = json_set(json, '$.next_run', NULL)";
+    assert_eq!(db.execute(stop, []).unwrap(), 1);
+    drop(db);
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = connect(server.pairing(), None).await.unwrap();
+    assert!(w.snapshot.unwrap().automations[0].next_run.is_some());
+    server.shutdown().await;
+}
+
 /// A client gives a new automation an id of its own: saved again after a lost answer, it is one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_automation_saved_twice_with_its_own_id_is_one() {

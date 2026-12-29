@@ -539,9 +539,30 @@ impl Core {
                 .map(|t| t.id.clone())
                 .collect()
         };
-        for id in waiting {
-            // Boxed: `handle` holds this future, and sending is a big one.
-            Box::pin(self.go_on(&id)).await;
+        let Some(core) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        tokio::spawn(async move {
+            for id in waiting {
+                core.go_on(&id).await;
+            }
+        });
+    }
+
+    /// Give the enabled time triggers that have no next run one: an old fault left weekly ones
+    /// without, and `tick` skips those.
+    pub(crate) fn reschedule(&self) {
+        let now = now_ms();
+        let mut st = lock(&self.store);
+        for mut a in st.automations().unwrap_or_default() {
+            if a.enabled && a.next_run.is_none() {
+                a.next_run = next_run(&a.trigger, now);
+                if a.next_run.is_some()
+                    && let Err(e) = st.put_automation(a)
+                {
+                    eprintln!("automation: scheduling it again: {}", e.message);
+                }
+            }
         }
     }
 
