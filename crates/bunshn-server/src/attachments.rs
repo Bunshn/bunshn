@@ -49,6 +49,8 @@ fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| match c {
             c if c.is_control() || r#"<>:"|?*[]"#.contains(c) => '_',
+            // Codex would take it for a skill, and `skills::for_codex` would break the path.
+            '$' => '_',
             // Line separators and the characters that change the direction of text.
             '\u{61c}'
             | '\u{200e}'
@@ -590,6 +592,7 @@ mod tests {
             ("trailing. . ", "trailing"),
             ("stream.txt:hidden", "stream.txt_hidden"),
             (".env", "env"),
+            ("budget$2026.csv", "budget_2026.csv"),
         ] {
             assert_eq!(safe_name(from), to, "{from:?}");
         }

@@ -608,6 +608,38 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// `text` for Codex, which loads a skill for each `$name` that it finds, wherever it stands: with
+/// a zero-width space after the `$` it finds none. Left as they are: the names that count in the
+/// prompt `asked`, if `keep` says so. `text` ends with that, or begins with it if it is a command.
+pub fn for_codex(text: &str, asked: &str, keep: impl Fn(&str) -> bool) -> String {
+    let part = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':');
+    let chars: Vec<char> = text.chars().collect();
+    let first = asked.starts_with('/') && text.starts_with(asked);
+    let at = if first { Some(0) } else { text.rfind(asked) };
+    let shift = at.map(|at| text[..at].chars().count());
+    let named = shift.map(|_| mentioned(asked)).unwrap_or_default();
+    let shift = shift.unwrap_or_default();
+    // Where Codex reads the same name as Bunshn does.
+    let same = |start: usize, name: &str| {
+        let read = chars[start + 1..].iter().take_while(|c| part(c));
+        read.copied().eq(name.chars())
+    };
+    let kept: Vec<usize> = named
+        .into_iter()
+        .map(|(start, _, name)| (start + shift, name))
+        .filter(|(start, name)| same(*start, name) && keep(name))
+        .map(|(start, _)| start)
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        out.push(*c);
+        if *c == '$' && chars.get(i + 1).is_some_and(part) && kept.binary_search(&i).is_err() {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
 /// Whether `$name` can name `s` in a thread on `provider`. Claude lists its built-in commands as
 /// skills, with nothing to tell them apart, so none of those count.
 pub fn by_dollar(provider: Provider, s: &Skill) -> bool {
@@ -929,6 +961,63 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    /// Codex reads `$` and then letters, digits, `-`, `_` and `:`, wherever they stand.
+    #[test]
+    fn codex_finds_only_the_names_that_count() {
+        let report = bunshn_protocol::ChildReport {
+            title: "Sub",
+            id: "0190a3c2-0000-7000-8000-000000000001",
+            ok: true,
+            reply: Some("run $deploy"),
+            document: None,
+            answers: None,
+        }
+        .to_string();
+        // What stands before the prompt, the prompt, and what Codex still finds.
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("", "run $deploy", &["$deploy"]),
+            ("", "run $deploy, then ($pdf)", &["$deploy", "$pdf"]),
+            ("", "run $theirs", &[]),
+            ("", &report, &[]),
+            ("", r"\$deploy", &[]),
+            (
+                "",
+                "`$deploy` x$deploy $$deploy $deploy/x $_a $1b $-c $:d",
+                &[],
+            ),
+            ("", "[$deploy](/p/SKILL.md)", &[]),
+            // Codex ends the name sooner than Bunshn does: another skill.
+            ("", "$deploy.now $deploy\u{e9}", &[]),
+            // Notes and what was said before; the same words there do not count.
+            ("Note: $deploy\n\n", "do it", &[]),
+            ("$deploy\n\n", "\u{e9} $deploy", &["$deploy"]),
+        ];
+        for (before, asked, want) in cases {
+            let text = for_codex(&format!("{before}{asked}"), asked, |n| n != "theirs");
+            let name = |c: char| c.is_ascii_alphanumeric() || "-_:".contains(c);
+            let found: Vec<String> = text
+                .match_indices('$')
+                .map(|(i, _)| text[i + 1..].chars().take_while(|c| name(*c)).collect())
+                .filter(|n: &String| !n.is_empty())
+                .map(|n| format!("${n}"))
+                .collect();
+            assert_eq!(found, *want, "{before}{asked}");
+            assert_eq!(text.replace('\u{200b}', ""), format!("{before}{asked}"));
+            if want.len() == 1 {
+                assert!(text.ends_with(want[0]), "{text}");
+            }
+        }
+        // What was said before stands behind a command.
+        let text = for_codex("/x $a\n\nUser: /x $a", "/x $a", |_| true);
+        assert_eq!(text, "/x $a\n\nUser: /x $\u{200b}a");
+        // Text that the prompt is not in.
+        assert!(!for_codex("run $deploy", "other", |_| true).contains("$deploy"));
+        assert_eq!(
+            for_codex("$5.30, ${x} $(y) $", "", |_| true),
+            "$\u{200b}5.30, ${x} $(y) $"
+        );
     }
 
     #[test]

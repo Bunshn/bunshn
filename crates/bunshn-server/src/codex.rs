@@ -36,6 +36,28 @@ const LEFT_MAX: usize = 160;
 /// How long the app-server may take to answer what needs no model.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A skill for a turn, of Codex's `skills/list`.
+struct Skill {
+    name: String,
+    path: String,
+    /// Whoever wrote the project wrote it, or Codex does not say whose it is.
+    project: bool,
+}
+
+fn turn_skills(list: &Value) -> Vec<Skill> {
+    let folders = list["data"].as_array().into_iter().flatten();
+    let rows = folders.flat_map(|d| d["skills"].as_array().into_iter().flatten());
+    rows.filter(|s| s["enabled"].as_bool().unwrap_or(true))
+        .filter_map(|s| {
+            Some(Skill {
+                name: s["name"].as_str()?.to_owned(),
+                path: s["path"].as_str()?.to_owned(),
+                project: !matches!(s["scope"].as_str(), Some("user" | "system" | "admin")),
+            })
+        })
+        .collect()
+}
+
 const AGENTS_DELETED: &str = "Sub-agents with more access than the permission mode allows were \
     ended, and their conversations deleted.";
 
@@ -408,14 +430,6 @@ impl CodexAdapter {
         Ok(parse_model_list(&list))
     }
 
-    /// Enabled skills for `cwd` with their `SKILL.md` paths (`skills/list`).
-    pub async fn list_skills(
-        &self,
-        cwd: &str,
-    ) -> anyhow::Result<Vec<(bunshn_protocol::CommandInfo, String)>> {
-        Ok(crate::commands::parse_codex(&self.skills(cwd).await?))
-    }
-
     /// `skills/list` for `cwd` as it is.
     pub async fn skills(&self, cwd: &str) -> anyhow::Result<Value> {
         self.ask("skills/list", json!({"cwds": [cwd]})).await
@@ -660,7 +674,7 @@ impl CodexAdapter {
             ctx.cwd
         );
         let item = json!({"type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": text}]});
+            "content": [{"type": "input_text", "text": unnamed(&text)}]});
         let p = json!({"threadId": codex_thread, "items": [item]});
         // It could compact as soon as it has them, which takes the note away.
         let sending = format!("sending {codex_thread}");
@@ -842,7 +856,7 @@ impl CodexAdapter {
         let armed = lock(&self.0.store).arm_goal(thread_id, true);
         let set = async {
             armed.map_err(|e| e.message)?;
-            let p = json!({"threadId": codex, "objective": goal.text, "tokenBudget": goal.tokens,
+            let p = json!({"threadId": codex, "objective": unnamed(&goal.text), "tokenBudget": goal.tokens,
                 "status": "active", "origin": "user"});
             let set = proc.rpc.request("thread/goal/set", p).await;
             set.map_err(|e| format!("Codex did not take the goal: {}", e.message))?;
@@ -1005,7 +1019,7 @@ impl CodexAdapter {
     fn goal_updated(&self, thread_id: &ThreadId, goal: &Value) {
         let status = goal["status"].as_str().unwrap_or_default();
         let ours = |run: &crate::goal::GoalRun| {
-            goal["objective"].as_str().map(str::trim) == Some(run.text.trim())
+            goal["objective"].as_str().map(str::trim) == Some(unnamed(&run.text).trim())
                 && goal["tokenBudget"].as_u64() == Some(run.tokens)
         };
         let (mine, over) = self.run(thread_id, |r| {
@@ -1029,8 +1043,9 @@ impl CodexAdapter {
         }
         // Late news of the goal that just ended.
         let known = lock(&self.0.store).goal(thread_id);
-        if known.is_some_and(|k| goal["objective"].as_str().map(str::trim) == Some(k.text.trim()))
-            && self.run(thread_id, |r| r.goal.is_none())
+        if known.is_some_and(|k| {
+            goal["objective"].as_str().map(str::trim) == Some(unnamed(&k.text).trim())
+        }) && self.run(thread_id, |r| r.goal.is_none())
         {
             return self.end_goal(thread_id, false);
         }
@@ -1039,21 +1054,42 @@ impl CodexAdapter {
         self.end_goal(thread_id, false);
     }
 
-    /// `text` as the input of a turn, with the images and skills it names.
+    /// `text` as the input of a turn, with the images and skills it names. Without the user's yes
+    /// to the project's settings (`Run::open`) none of the project's skills is among them.
     async fn input(&self, ctx: &ThreadCtx, text: &str) -> Vec<Value> {
+        let named = crate::skills::mentioned(&ctx.asked);
+        let list = match named.is_empty() {
+            true => None,
+            // Read anew: a skill can have come since Codex last looked.
+            false => {
+                let p = json!({"cwds": [ctx.cwd], "forceReload": true});
+                let list = self.ask("skills/list", p);
+                let list = tokio::time::timeout(crate::DOLLAR_WAIT, list).await;
+                list.ok().and_then(Result::ok).map(|l| turn_skills(&l))
+            }
+        };
+        // A yes that is taken back stops the turn first ([`Self::end_open`]).
+        let trusted = self.run(&ctx.thread.id, |r| r.open.is_some() && !r.interrupting);
+        let own = |name: &str| list.iter().flatten().any(|s| !s.project && s.name == name);
+        let project = |name: &str| list.iter().flatten().any(|s| s.project && s.name == name);
+        // Codex cannot be left to choose by the name between the user's and the project's. One that
+        // it does not list could be the project's too, since a moment ago.
+        let keep = |name: &str| match trusted {
+            true => list.is_some() && !(project(name) && own(name)),
+            false => own(name) && !project(name),
+        };
+        let text = crate::skills::for_codex(text, &ctx.asked, keep);
         let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
         // Codex reads files anywhere in every sandbox, so attachments need no grant.
         for image in crate::attachments::images(&ctx.attachments, &ctx.asked) {
             input.push(json!({"type": "localImage", "path": image.path}));
         }
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
-        let named = crate::skills::mentioned(&ctx.asked);
-        if !named.is_empty() {
-            let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
-            for (_, _, name) in named {
-                if let Some((c, path)) = skills.iter().find(|(c, _)| c.name == name) {
-                    input.push(json!({"type": "skill", "name": c.name, "path": path}));
-                }
+        for (_, _, name) in named {
+            let mut same = list.iter().flatten().filter(|s| s.name == name);
+            let own = same.clone().find(|s| !s.project);
+            if let Some(s) = own.or_else(|| same.next().filter(|_| trusted)) {
+                input.push(json!({"type": "skill", "name": s.name, "path": s.path}));
             }
         }
         input
@@ -2237,6 +2273,11 @@ fn plan(steps: &Value) -> Vec<PlanEntry> {
             },
         })
         .collect()
+}
+
+/// A text of others for Codex: no `$name` in it is a skill.
+fn unnamed(text: &str) -> String {
+    crate::skills::for_codex(text, text, |_| false)
 }
 
 impl ProviderAdapter for CodexAdapter {

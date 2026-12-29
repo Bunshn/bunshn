@@ -265,6 +265,9 @@ pub fn one_shot(
     full: &str,
     timeout: Duration,
 ) -> Result<String, ProtoError> {
+    // Codex would load a skill for each `$name` in what it is only to rewrite or sum up.
+    let unnamed = (p == Provider::Codex).then(|| crate::skills::for_codex(full, "", |_| false));
+    let full = unnamed.as_deref().unwrap_or(full);
     let dir = folder(dir).map_err(|e| bad(e.to_string()))?;
     let cwd = if p == Provider::Antigravity {
         prepare_antigravity_dir(&dir).map_err(|e| bad(e.to_string()))?
@@ -321,7 +324,10 @@ pub fn one_shot(
         (Provider::Antigravity, None) => parse_antigravity_stream(&o.text())?,
         (_, None) => o.text(),
     };
-    let text = clean(&raw);
+    let mut text = clean(&raw);
+    if p == Provider::Codex {
+        text = text.replace("$\u{200b}", "$");
+    }
     if text.is_empty() {
         return Err(bad("the harness returned no text"));
     }

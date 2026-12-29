@@ -63,7 +63,7 @@ On Windows the model mostly writes files with shell commands (`Set-Content`), no
 - Effort: `turn/start.effort` gets `low`, `medium` or `high`; Bunshn's `XHigh` and `Max` both send `xhigh`.
 - Agents: none. `ListAgents` answers an empty list.
 - Plan mode is only the permission mapping above (no approvals, read-only sandbox); `collaborationMode` is not used. `turn/plan/updated` gives `PlanUpdated`.
-- Skills: `ListCommands` uses `skills/list {cwds}`; a `$name` mention of a known skill adds a `skill` input to the turn.
+- Skills: `ListCommands` uses `skills/list {cwds}`; a `$name` mention of a known skill adds a `skill` input to the turn. Codex also looks for `$name` in the text by itself, in code and quotes too, so Bunshn puts a zero-width space after each `$` whose name does not count (`skills::for_codex`). Skills with the scope `repo` count only once the thread has the user's yes to the project's settings; of two with the same name the user's own is taken, by its path.
 
 ## Approvals
 

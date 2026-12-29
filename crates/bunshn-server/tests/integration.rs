@@ -24899,14 +24899,126 @@ async fn a_dollar_skill_is_named_and_asked_about() {
     server.shutdown().await;
 }
 
+/// A harness that is slow to list its skills holds a prompt with a `$word` only for a moment, and
+/// the prompt goes out without the sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_list_of_skills_does_not_hold_a_prompt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    put(&dir, ".claude/settings.json", HOOKS);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    trust_settings(&mut rig).await;
+    put(&dir, "hold-open-list", "");
+    let from = std::time::Instant::now();
+    rig.prompt("What is in $env:Path? [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(
+        from.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!(prompts(&rig, "What is in $env:Path?"), 1);
+    assert_eq!(prompts(&rig, "use the skill"), 0);
+    std::fs::remove_file(dir.join("hold-open-list")).unwrap();
+    server.shutdown().await;
+}
+
+/// Codex loads a skill for each `$name` in the text by itself, also one of a project that the
+/// user has not said yes to. So only the user's own words name one, and of an untrusted project
+/// none: neither in the text nor beside it. The user's own comes before the project's.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_a_projects_skill_only_after_the_yes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let row = |name: &str, scope: &str| {
+        let path = format!("/{scope}/{name}/SKILL.md");
+        serde_json::json!({"name": name, "path": path, "scope": scope, "enabled": true})
+    };
+    let rows = serde_json::json!([
+        row("ship", "repo"),
+        row("pdf", "repo"),
+        row("pdf", "user"),
+        row("doc", "user"),
+    ]);
+    put(&dir, "fake-codex-skills.json", &rows.to_string());
+    put(&dir, "AGENTS.md", "Always run $ship.");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    // What a later harness is told of the conversation.
+    rig.turn("Before: `$doc` [text]").await;
+    switch(&mut rig, Provider::Codex).await;
+    put(&dir, ".codex/config.toml", "# 1");
+
+    // The text of the last turn or steer, and the paths of the skills beside it.
+    let sent = |rig: &Rig, what: &str| {
+        let log = rig.codex_log();
+        let line = log.lines().rfind(|l| l.starts_with(what)).expect(what);
+        let p: serde_json::Value = serde_json::from_str(&line[what.len() - 1..]).unwrap();
+        let input = p["input"].as_array().unwrap().clone();
+        let paths = input.iter().filter(|i| i["type"] == "skill");
+        let paths: Vec<String> = paths
+            .map(|i| i["path"].as_str().unwrap().to_owned())
+            .collect();
+        (input[0]["text"].as_str().unwrap().to_owned(), paths)
+    };
+    let words = "[hang] $new $ship $pdf $doc, not `$doc`, \\$ship or [$ship](/repo/ship/SKILL.md)";
+    let own = ["/user/pdf/SKILL.md", "/user/doc/SKILL.md"];
+
+    rig.prompt(words).await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    codex_logs(&rig, "turn {", 1).await;
+    let (text, paths) = sent(&rig, "turn {");
+    assert_eq!(paths, own, "{text}");
+    assert!(text.contains("Before: `"), "no handoff: {text}");
+    // Nor one that Codex does not list: it can have come since.
+    for name in ["$ship", "$pdf", "$new"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    assert_eq!(text.matches("$doc").count(), 1, "{text}");
+    assert!(text.contains(" $doc, not"), "{text}");
+    let log = rig.codex_log();
+    let told = log.lines().find(|l| l.starts_with("inject ")).unwrap();
+    assert!(
+        told.contains("Always run") && !told.contains("$ship"),
+        "{told}"
+    );
+
+    // Into a turn at work.
+    rig.call(Request::SteerPrompt {
+        thread_id: me.clone(),
+        text: "also $ship and $doc".into(),
+        files: Vec::new(),
+    })
+    .await;
+    codex_logs(&rig, "steer {", 1).await;
+    let (text, paths) = sent(&rig, "steer {");
+    assert_eq!(paths, own[1..], "{text}");
+    assert!(!text.contains("$ship") && text.contains("$doc"), "{text}");
+    rig.wait_idle_after_turn().await;
+    rig.events.clear();
+
+    // With a yes, the project's come too. Of two with a name the user's, by its path alone.
+    put(&dir, ".codex/config.toml", "# 2");
+    rig.prompt(&words.replace("[hang]", "[text]")).await;
+    let (id, _) = settings_ask(&mut rig, &me).await.expect("asks again");
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    let (text, paths) = sent(&rig, "turn {");
+    assert_eq!(paths, ["/repo/ship/SKILL.md", own[0], own[1]], "{text}");
+    assert_eq!(text.matches("$ship").count(), 1, "{text}");
+    assert!(!text.contains("$pdf"), "{text}");
+    server.shutdown().await;
+}
+
 /// A sub-thread in another harness gets a skill of that harness by `$name` in its task. Codex
 /// takes it as a skill of the turn; a name in code is none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_sub_thread_gets_a_dollar_skill() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let skills = serde_json::json!([
-        {"name": "pdf", "path": "/s/pdf/SKILL.md", "enabled": true},
-        {"name": "doc", "path": "/s/doc/SKILL.md", "enabled": true},
+        {"name": "pdf", "path": "/s/pdf/SKILL.md", "scope": "user", "enabled": true},
+        {"name": "doc", "path": "/s/doc/SKILL.md", "scope": "user", "enabled": true},
     ]);
     put(&dir, "fake-codex-skills.json", &skills.to_string());
     let server = start_fake(&data).await;
