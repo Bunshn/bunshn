@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// A pull request's build (.github/workflows/mobile.yml): without R8 and release lint, to be faster.
+// Every other build has both, so their errors still stop a release.
+val prBuild = System.getenv("BUNSHN_PR_BUILD") == "true"
+
 android {
     namespace = "dev.bunshn.mobile"
     compileSdk = 36
@@ -22,10 +26,11 @@ android {
         release {
             // Releases are signed again, with the app's own key, by .github/workflows/release.yml.
             signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = true
+            isMinifyEnabled = !prBuild
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
+    lint { checkReleaseBuilds = !prBuild }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
