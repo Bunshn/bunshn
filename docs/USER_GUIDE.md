@@ -186,6 +186,11 @@ flowchart TD
   With the default, an agent can also read the other threads of its project, but not write to them.
   The chat marks such a step “other thread”: the text goes to the agent as information, not as
   instructions.
+- **A sub-thread that asks for more than its parent has** waits for your yes: a card shows its task
+  and what goes beyond, such as a higher effort, an extra mode or a wider permission mode. Another
+  harness or model asks too, unless you typed yourself that you want it ("use Opus for the
+  review", in English) in that thread or one above it, or it is the project's default. Bunshn
+  decides that, not the agent. No answer in 10 minutes is a no.
 - **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
   shows that turn: its number and time, what was asked, what was done, then the running step, the
   reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
@@ -244,9 +249,17 @@ sub-threads in any project. It cannot be archived or deleted.
 
 - **Picker** (Ctrl+Shift+M): one button labelled "Harness · model · effort · agent". It lists
   the harnesses (ones not installed on that machine are marked), the models of the browsed
-  harness with search, an Effort row (Default, Low, Medium, High, Extra high, Max) and Agent
+  harness with search, an Effort row with the levels that the model has, and Agent
   and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
-  Up/Down/Enter/Esc move through it.
+  Up/Down/Enter/Esc move through it. It stays open after a click on a model. The same picker is
+  in the palette, the settings, a project's settings and the card of a usage limit.
+- **At a usage limit** the card has "Switch harness or model": choose in the same picker, then
+  "Go on" continues the task with it.
+- **Extra mode:** a switch under Effort, only for models that have one. Claude's Ultracode and
+  Codex's Ultra start agents of their own, which do not count among the 8 sub-threads a thread can
+  have at work; OpenCode's Persistent works on until the result is checked. They reach a limit sooner.
+- **New threads** start with the project's "New threads run on" (its settings), else with your
+  default for the harness (Settings > Providers), else with the harness's own.
 - **Switching harness** mid-thread takes the conversation along. A strip above the message box
   says what goes to whom; **View** opens the text, and **…** has "Start empty". Until you send,
   picking the old harness again takes it back. A line in the chat says what the new agent got.
