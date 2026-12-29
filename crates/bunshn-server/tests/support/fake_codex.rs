@@ -466,6 +466,13 @@ fn main() {
             "skills/list" => {
                 // The rows of the folder's own file.
                 let cwd = PathBuf::from(p["cwds"][0].as_str().unwrap_or("."));
+                log(&cwd.to_string_lossy(), "asked for skills");
+                if cwd.join("no-list").exists() {
+                    continue;
+                }
+                while cwd.join("hold-list").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 let rows = std::fs::read_to_string(cwd.join("fake-codex-skills.json"));
                 let rows: serde_json::Value = rows
                     .ok()
