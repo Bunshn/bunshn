@@ -250,8 +250,9 @@ struct BunshnApp {
     last_provider: Provider,
     /// What was pasted into each message box and is not sent (`NotTyped`).
     pasted: std::collections::HashMap<MessageTo, Vec<String>>,
-    /// The extra switch of new threads that are not sent, where the user set it.
-    draft_extras: std::collections::HashMap<MessageTo, bool>,
+    /// Texts that came from storage or another device: what of them is still in a box is not
+    /// typed either.
+    came: std::collections::HashMap<MessageTo, Vec<String>>,
     settings: Settings,
     data_dir: PathBuf,
     /// A failed `desktop.json` read or write waiting to be shown, and whether this failure run
@@ -793,7 +794,7 @@ impl BunshnApp {
             draft: None,
             last_provider: Provider::ClaudeCode,
             pasted: Default::default(),
-            draft_extras: Default::default(),
+            came: Default::default(),
             side_list: ListState::new(0, ListAlignment::Top, px(300.)),
             tl_list: {
                 let list = ListState::new(0, ListAlignment::Top, px(600.));
@@ -1472,7 +1473,10 @@ impl BunshnApp {
         if !self.threads.iter().any(|x| x.id == id) {
             self.threads.push(t);
         }
-        self.draft_extras.remove(&u.to);
+        if self.settings.draft_extras.contains(&u.to) {
+            self.settings.draft_extras.retain(|to| *to != u.to);
+            self.write_settings();
+        }
         if !self.starts_here(u) {
             return;
         }
@@ -1586,7 +1590,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
-                    (e.runs, e.lists) = Default::default();
+                    (e.runs, e.lists, e.failed) = Default::default();
                 }
             }
             NetEvent::Token(new) => {
@@ -2020,6 +2024,7 @@ fn start_env(
         defaults: Vec::new(),
         runs: Default::default(),
         lists: Vec::new(),
+        failed: Vec::new(),
         limits: Vec::new(),
         auto_resume: false,
         goal_cap: Default::default(),

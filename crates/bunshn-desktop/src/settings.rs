@@ -443,6 +443,8 @@ pub struct Settings {
     pub default_efforts: HashMap<String, bunshn_protocol::Effort>,
     /// Harness keys whose own extra mode new threads start with.
     pub default_extras: HashSet<String>,
+    /// The unsent new threads whose extra switch is on; for any other it is off.
+    pub draft_extras: Vec<bunshn_protocol::MessageTo>,
     /// Remote environments (Local is implicit).
     pub environments: Vec<crate::env::EnvConfig>,
     /// Terminal drawer height in px.
@@ -552,6 +554,7 @@ impl Default for Settings {
             default_models: HashMap::new(),
             default_efforts: HashMap::new(),
             default_extras: HashSet::new(),
+            draft_extras: Vec::new(),
             environments: Vec::new(),
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,

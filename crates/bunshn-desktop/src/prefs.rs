@@ -2241,8 +2241,8 @@ impl BunshnApp {
     /// The effort of sub-threads that agents start: each server keeps its own, one that says so.
     fn child_effort_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         const CHOICES: [(&str, ChildEffort); 2] = [
-            ("The model's default", ChildEffort::ModelDefault),
-            ("Same effort as the parent", ChildEffort::Parent),
+            ("The model's default effort", ChildEffort::ModelDefault),
+            ("The parent's effort", ChildEffort::Parent),
         ];
         let known = self.envs.iter().filter(|e| e.connected());
         let known = known.filter_map(|e| Some((e, e.runs.get()?.children)));

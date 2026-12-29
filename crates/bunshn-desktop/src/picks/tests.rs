@@ -1,8 +1,9 @@
 use bunshn_protocol::{
-    Effort, EffortLevel, EphemeralEvent, ExtraMode, HarnessInfo, HarnessModel, MessageTo,
-    ProjectId, Provider, Request, Response, RunDefaults, RunsWith, Thread, ThreadId, ThreadStatus,
+    ChildOf, Effort, EffortLevel, EphemeralEvent, ExtraMode, HarnessInfo, HarnessModel, MessageTo,
+    PermissionMode, ProjectId, Provider, QueuedPrompt, Request, Response, RunDefaults, RunsWith,
+    Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
 };
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{ClipboardItem, Entity, TestAppContext, VisualTestContext};
 
 use super::{MAX_PASTED, pasted_bounded};
 use crate::drawn::{app, project, working};
@@ -123,6 +124,7 @@ fn sent(
                         | Request::ListModels { .. }
                         | Request::GetTimeline { .. }
                         | Request::MarkRead { .. }
+                        | Request::ListAgents { .. }
                 );
                 if !noise {
                     all.push(cmd.req);
@@ -465,4 +467,190 @@ fn a_project_default_is_kept_and_cleared_on_its_server(cx: &mut TestAppContext) 
         ),
         "{got:?}"
     );
+}
+
+/// What a message box holds when it comes from storage or another device.
+fn from_elsewhere(app: &Entity<BunshnApp>, to: MessageTo, text: &str, cx: &mut VisualTestContext) {
+    let u = Unsent {
+        text: text.into(),
+        ..Unsent::nothing(to)
+    };
+    app.update_in(cx, |app, window, cx| {
+        app.unsent_changed(u, true, window, cx)
+    });
+}
+
+fn send_and_see(app: &Entity<BunshnApp>, asked: &Asked, cx: &mut VisualTestContext) -> Vec<String> {
+    app.update_in(cx, |app, window, cx| app.send(window, cx));
+    let got = sent(asked, cx, |_| Some(Response::Ok));
+    match &got[..] {
+        [Request::NotTyped { texts }, Request::SendPrompt { .. }] => texts.clone(),
+        [Request::SendPrompt { .. }] => Vec::new(),
+        _ => panic!("{got:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn a_switch_that_is_not_known_is_off(cx: &mut TestAppContext) {
+    let (app, cx, _asked) = setup(cx);
+    app.update(cx, |app, _| {
+        app.settings
+            .default_models
+            .insert("claude".into(), "big".into());
+        app.settings.default_extras.insert("claude".into());
+    });
+    hear(&app, 0, RunDefaults::default(), cx);
+    let to = MessageTo::New(ProjectId("p".into()));
+    let kept = |cx: &mut VisualTestContext| {
+        app.update(cx, |app, _| {
+            serde_json::to_value(&app.settings).unwrap()["draft_extras"].to_string()
+        })
+    };
+    let start = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| {
+            app.start_draft(ProjectId("p".into()), window, cx)
+        });
+    };
+    // As after a restart: the text is there, what was set for it is not known.
+    let u = Unsent {
+        text: "hi".into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: Some("big".into()),
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: false,
+            base: None,
+        }),
+        ..Unsent::nothing(to.clone())
+    };
+    app.update(cx, |app, _| app.unsent.texts.insert(to.clone(), u));
+    start(cx);
+    assert!(!draft(&app, cx).extra);
+    // What is set is kept on this computer.
+    app.update(cx, |app, cx| app.set_extra(true, cx));
+    assert!(kept(cx).contains("\"p\""), "{}", kept(cx));
+    app.update(cx, |app, cx| app.set_extra(false, cx));
+    assert!(!kept(cx).contains("\"p\""), "{}", kept(cx));
+}
+
+#[gpui_kit::test]
+fn what_comes_back_is_not_typed_until_replaced(cx: &mut TestAppContext) {
+    let (app, cx, asked) = setup(cx);
+    hear(&app, 0, RunDefaults::default(), cx);
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    // As it is typed on another device.
+    from_elsewhere(&app, to.clone(), "use", cx);
+    from_elsewhere(&app, to.clone(), "use Opus", cx);
+    type_in(&app, "use Opus, and test", cx);
+    assert_eq!(send_and_see(&app, &asked, cx), ["use Opus"]);
+    // Emptied: what follows is the user's.
+    from_elsewhere(&app, to.clone(), "use Fable", cx);
+    type_in(&app, "", cx);
+    app.update(cx, |app, cx| app.save_unsent(cx));
+    type_in(&app, "use Fable", cx);
+    assert!(send_and_see(&app, &asked, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn what_was_stored_is_not_typed(cx: &mut TestAppContext) {
+    use bunshn_client::here::{Here, Store, Text};
+    let (app, cx, asked) = setup(cx);
+    hear(&app, 0, RunDefaults::default(), cx);
+    let dir = std::env::temp_dir().join(format!("bunshn-d20-{}", std::process::id()));
+    let to = MessageTo::Child(ChildOf::Side(ThreadId("t1".into())));
+    let now = Unsent {
+        text: "use Opus".into(),
+        ..Unsent::nothing(to.clone())
+    };
+    let here = Here {
+        texts: vec![Text {
+            env: "local".into(),
+            had: Unsent::nothing(to.clone()),
+            now,
+        }],
+        files: Vec::new(),
+    };
+    let store = Store::open(&dir).store.unwrap();
+    store.write(1, &here, &[]);
+    drop(store);
+    app.update(cx, |app, _| {
+        app.load_unsent(&dir);
+        assert_eq!(app.came[&to], ["use Opus"]);
+    });
+    drop(asked);
+}
+
+#[gpui_kit::test]
+fn a_paste_into_a_waiting_prompt_is_told(cx: &mut TestAppContext) {
+    let (app, cx, asked) = setup(cx);
+    hear(&app, 0, RunDefaults::default(), cx);
+    let id = ThreadId("t1".into());
+    app.update_in(cx, |app, window, cx| {
+        app.threads[0].status = ThreadStatus::Working;
+        let p = |n: i64| QueuedPrompt {
+            thread_id: id.clone(),
+            id: n,
+            text: "old".into(),
+            user: true,
+        };
+        app.queue_changed(id.clone(), vec![p(1), p(2)], window, cx);
+        app.edit_queued(p(2), window, cx);
+    });
+    cx.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string("use Opus".into()));
+    #[cfg(target_os = "macos")]
+    cx.simulate_keystrokes("cmd-v");
+    #[cfg(not(target_os = "macos"))]
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    app.update_in(cx, |app, window, cx| app.save_queued(window, cx));
+    let got = sent(&asked, cx, |_| Some(Response::Ok));
+    let [
+        Request::NotTyped { texts },
+        Request::EditQueuedPrompt { text, .. },
+    ] = &got[..]
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!(texts, &["use Opus"]);
+    assert!(text.contains("use Opus"), "{text}");
+}
+
+#[gpui_kit::test]
+fn a_failed_list_is_asked_again_when_the_picker_opens(cx: &mut TestAppContext) {
+    let (app, cx, asked) = setup(cx);
+    hear(&app, 0, RunDefaults::default(), cx);
+    let lists = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let mut n = 0;
+        while let Ok(cmd) = asked.try_recv() {
+            if let Request::HarnessModels {
+                provider: Provider::ClaudeCode,
+            } = cmd.req
+            {
+                n += 1;
+                let _ = cmd.reply.try_send(Err("no".into()));
+            } else {
+                std::mem::forget(cmd.reply);
+            }
+        }
+        cx.run_until_parked();
+        n
+    };
+    let open = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| app.open_model_pick(window, cx));
+    };
+    open(cx);
+    assert_eq!(lists(cx), 1);
+    open(cx);
+    assert_eq!(lists(cx), 0, "not within 30 s");
+    app.update(cx, |app, _| {
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        app.envs[0].failed.iter_mut().for_each(|f| f.1 = long_ago);
+    });
+    cx.run_until_parked();
+    assert_eq!(lists(cx), 0, "not by itself");
+    open(cx);
+    assert_eq!(lists(cx), 1);
 }

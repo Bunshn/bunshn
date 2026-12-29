@@ -2,7 +2,10 @@
 //! models that say which of them a model has, the defaults new threads start with, and what was
 //! pasted into a message box.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use async_channel::{Receiver, Sender};
 use bunshn_client::choices::{effort_label, effort_parts, harness_key};
@@ -15,6 +18,9 @@ use gpui_kit::{AppContext as _, Context};
 use crate::BunshnApp;
 use crate::env::Env;
 use crate::net::{Cmd, Reply};
+
+/// How long a list that did not come is not asked for again.
+const RETRY: Duration = Duration::from_secs(30);
 
 /// What one `NotTyped` takes: so many texts, and so many bytes in all.
 pub(crate) const MAX_PASTED: (usize, usize) = (64, 1 << 20);
@@ -50,6 +56,18 @@ impl Env {
     pub(crate) fn list(&self, p: Provider) -> Option<&[HarnessModel]> {
         let (_, list) = self.lists.iter().find(|(x, _)| *x == p)?;
         list.as_deref()
+    }
+
+    /// Forget the lists that did not come a while ago, so that they are asked for again.
+    pub(crate) fn retry_lists(&mut self) {
+        let lists = &mut self.lists;
+        self.failed.retain(|(p, when)| {
+            let wait = when.elapsed() < RETRY;
+            if !wait {
+                lists.retain(|(x, _)| x != p);
+            }
+            wait
+        });
     }
 
     /// What is known of a model; `None` for `id` is the harness's default one.
@@ -127,17 +145,21 @@ impl BunshnApp {
         };
         e.lists.push((p, None));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Response::HarnessModels(list))) = rx.recv().await {
-                this.update(cx, |app, cx| {
-                    let slot = app.env_mut(&env_id);
-                    let slot = slot.and_then(|e| e.lists.iter_mut().find(|(x, _)| *x == p));
-                    if let Some(slot) = slot {
-                        slot.1 = Some(list);
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
+            let answer = rx.recv().await;
+            this.update(cx, |app, cx| {
+                let Some(e) = app.env_mut(&env_id) else {
+                    return;
+                };
+                let Ok(Ok(Response::HarnessModels(list))) = answer else {
+                    e.failed.push((p, Instant::now()));
+                    return;
+                };
+                if let Some(slot) = e.lists.iter_mut().find(|(x, _)| *x == p) {
+                    slot.1 = Some(list);
+                    cx.notify();
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -219,13 +241,26 @@ impl BunshnApp {
         }
         if let Some(d) = &mut self.draft {
             d.extra = on;
-            let to = d.to();
-            self.draft_extras.insert(to, on);
+            self.keep_extra();
             cx.notify();
         } else if let Some(t) = self.selected_thread() {
             let thread_id = t.id.clone();
             self.fire(Request::SetThreadExtra { thread_id, on }, cx);
         }
+    }
+
+    /// Keep the open draft's switch on this computer, for a start after this one.
+    pub(crate) fn keep_extra(&mut self) {
+        let Some(d) = &self.draft else { return };
+        let (to, on) = (d.to(), d.extra);
+        if self.settings.draft_extras.contains(&to) == on {
+            return;
+        }
+        match on {
+            true => self.settings.draft_extras.push(to),
+            false => self.settings.draft_extras.retain(|t| *t != to),
+        }
+        self.write_settings();
     }
 
     /// Give a thread another harness, then your defaults for it.
@@ -274,6 +309,20 @@ impl BunshnApp {
         *texts = pasted_bounded(std::mem::take(texts));
     }
 
+    /// A box got `text` from storage or from another device, which does not say what of it was
+    /// pasted: none of it counts as typed.
+    pub(crate) fn came_back(&mut self, to: &MessageTo, text: &str) {
+        let (typed, _) = bunshn_client::review::split(text);
+        if typed.trim().is_empty() {
+            return;
+        }
+        let texts = self.came.entry(to.clone()).or_default();
+        // Typed there a moment further: the longer text says it all.
+        texts.retain(|t| !typed.starts_with(t.as_str()));
+        texts.push(typed);
+        *texts = pasted_bounded(std::mem::take(texts));
+    }
+
     /// Tell the server what was pasted into the box of `to`, before the message goes.
     pub(crate) fn tell_pasted(&mut self, to: &MessageTo, cx: &mut Context<Self>) {
         let project = match to {
@@ -289,9 +338,12 @@ impl BunshnApp {
         if self.env_of_project(&project).runs.get().is_none() {
             return;
         }
-        let Some(texts) = self.pasted.remove(to) else {
+        let mut texts = self.pasted.remove(to).unwrap_or_default();
+        texts.extend(self.came.remove(to).unwrap_or_default());
+        if texts.is_empty() {
             return;
-        };
+        }
+        let texts = pasted_bounded(texts);
         let env = self.env_of_project(&project);
         let rx = env.dispatch(Request::NotTyped {
             texts: texts.clone(),
@@ -337,7 +389,7 @@ impl BunshnApp {
         let draft = self.draft.as_ref().filter(|d| d.to() == u.to);
         let want = match draft {
             Some(d) => d.extra,
-            None => self.draft_extras.get(&u.to).copied().unwrap_or_default(),
+            None => self.settings.draft_extras.contains(&u.to),
         };
         let inherited =
             parent.is_some_and(|p| p.provider == setup.provider && self.thread_extra(p));

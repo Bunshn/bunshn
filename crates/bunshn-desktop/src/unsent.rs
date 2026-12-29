@@ -130,11 +130,8 @@ impl BunshnApp {
         if !u.is_empty() || self.has_attached(&u.to) {
             let s = u.setup.as_ref();
             if let (Some(d), Some(s)) = (&mut self.draft, s) {
-                // The switch is not saved with the text: what was set here, else none for
-                // another model than the one offered.
-                let same = (d.provider, &d.model) == (s.provider, &s.model);
-                let set = self.draft_extras.get(&u.to).copied();
-                d.extra = set.unwrap_or(d.extra && same);
+                // The switch is not saved with the text: on only where this computer knows it.
+                d.extra = self.settings.draft_extras.contains(&u.to);
                 (d.provider, d.mode, d.effort) = (s.provider, s.permission_mode, s.effort);
                 d.model.clone_from(&s.model);
             }
@@ -219,6 +216,10 @@ impl BunshnApp {
             for text in self.pasted.remove(&old).unwrap_or_default() {
                 self.remember_paste(&to, text);
             }
+            for text in self.came.remove(&old).unwrap_or_default() {
+                self.came_back(&to, &text);
+            }
+            self.settings.draft_extras.retain(|t| *t != old);
         }
         let old = self.unsent.to.replace(to);
         if let Some(old) = old.filter(|old| *old != there.to) {
@@ -312,6 +313,7 @@ impl BunshnApp {
             self.unsent.saved.restore(t.had.clone());
             self.put_files(to, t.now.files.clone());
             self.unsent.texts.insert(to.clone(), t.now.clone());
+            self.came_back(to, &t.now.text);
         }
         for f in &here.files {
             self.unsent.homes.insert(f.to.clone(), f.env.clone());
@@ -380,6 +382,10 @@ impl BunshnApp {
         }
         let waiting = |r: &Receiver<Reply>| r.is_empty() && !r.is_closed();
         self.unsent.replies.retain(waiting);
+        // A box that was emptied: what is typed there next is the user's.
+        let emptied = |to: &&MessageTo| self.typed(to, cx).text.is_empty();
+        let gone: Vec<MessageTo> = self.came.keys().filter(emptied).cloned().collect();
+        gone.iter().for_each(|to| drop(self.came.remove(to)));
         for to in self.boxes() {
             if !self.unsent_env(&to).is_some_and(|e| e.connected()) {
                 continue;
@@ -433,7 +439,9 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let now = self.typed_all(&theirs.to, cx);
+        let text = theirs.text.clone();
         if let Some(mut u) = self.unsent.saved.arrived(&now, theirs, apart) {
+            self.came_back(&u.to, &text);
             u.text = self.review.leave_out_draft(&u.to, u.text, cx);
             let card = match &u.to {
                 MessageTo::Answer(_, id) => self.has_question(id),

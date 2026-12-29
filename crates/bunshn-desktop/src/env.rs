@@ -149,6 +149,8 @@ pub struct Env {
         bunshn_protocol::Provider,
         Option<Vec<bunshn_protocol::HarnessModel>>,
     )>,
+    /// The lists that did not come, and when: asked again when a picker is opened later.
+    pub failed: Vec<(bunshn_protocol::Provider, std::time::Instant)>,
     /// The last reading of each harness's plan there.
     pub limits: Vec<bunshn_client::limits::Reading>,
     /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).

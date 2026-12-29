@@ -688,8 +688,8 @@ impl BunshnApp {
                 if let Some(d) = &mut self.draft {
                     (d.provider, d.model, d.effort, d.extra) =
                         (provider, mine.model, mine.effort, mine.extra);
-                    self.draft_extras.remove(&d.to());
                 }
+                self.keep_extra();
                 self.last_provider = provider;
                 self.sync_selects(window, cx);
                 cx.notify();
@@ -744,6 +744,7 @@ impl BunshnApp {
         // Its repository has other branches.
         self.set_new_worktree(self.ws.new_worktree, window, cx);
         self.readdress(to, window, cx);
+        self.keep_extra();
     }
 
     /// Providers the composer offers: enabled in Settings, plus `keep` (a thread's current one).
@@ -822,6 +823,7 @@ impl BunshnApp {
         self.diagrams.clear(cx);
         self.ws = Default::default();
         self.put_setup(&typed, window, cx);
+        self.keep_extra();
         self.fetch_git(cx);
         self.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();

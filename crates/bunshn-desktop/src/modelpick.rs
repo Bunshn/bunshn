@@ -409,6 +409,10 @@ impl BunshnApp {
 
     fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.pick.open = Some(target);
+        let env = self.target_env(target).cfg.id.clone();
+        if let Some(e) = self.env_mut(&env) {
+            e.retry_lists();
+        }
         // Which of them have no room.
         if let (PickTarget::View, Some(view)) = (target, self.cview()) {
             let env = self.env_of_project(&view.project_id).cfg.id.clone();
