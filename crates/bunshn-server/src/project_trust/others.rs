@@ -5,7 +5,8 @@
 //! - **OpenCode** takes `opencode.json(c)` and `.opencode` of the folder and all above it.
 //!   [`OPENCODE_CLOSED`] leaves them out, and its `AGENTS.md` with them.
 //! - **Codex** takes `.codex` from the repository's root down, and hooks of the main checkout of a
-//!   worktree. It gets Bunshn's word on the folders with each thread ([`codex_trust`]); without
+//!   worktree. It lists the skills in `.agents/skills` in any case; Bunshn lets a prompt name one
+//!   only after the yes (`codex.rs`). It gets Bunshn's word on the folders with each thread ([`codex_trust`]); without
 //!   one, bypass has it write its own "trusted" into the user's settings.
 //! - **Antigravity** has no way to start without them (docs only): it does not start.
 
@@ -37,6 +38,15 @@ pub(super) struct Named {
     outside: usize,
     seen: Vec<PathBuf>,
 }
+
+/// What Codex does with `.agents/skills`.
+const CODEX_SKILLS: &str = "Can load these skills. A skill is text that the agent then follows, \
+    with files and scripts that the text can have it use. Nothing of a skill runs just because \
+    Codex starts, as far as Bunshn knows";
+
+/// Said of skills in the place of what is said of all that runs.
+const A_SKILL: &str = "A skill is loaded when you name it, or when the agent finds that it fits. \
+    The agent then follows it with the access of its thread.\n";
 
 const OPENCODE_FILES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 const ANTIGRAVITY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
@@ -107,7 +117,9 @@ pub struct CodexSkills {
 
 /// The skills on disk for a Codex in `cwd`: it can list an older state than it has when it reads a
 /// prompt. Without `cwd` only the user's own.
-pub fn codex_skills(cwd: Option<&Path>) -> CodexSkills {
+///
+/// `with_own`: the user's too, which can be many.
+pub fn codex_skills(cwd: Option<&Path>, with_own: bool) -> CodexSkills {
     near::opened(cwd.map(Path::to_path_buf), || {
         let home = crate::shared::home();
         let mut own = vec![home.join(".agents"), home.join(".codex")];
@@ -120,7 +132,11 @@ pub fn codex_skills(cwd: Option<&Path>) -> CodexSkills {
         }
         project.retain(|d| !real_own.contains(&real(d)));
         CodexSkills {
-            own: skill_names(own),
+            own: if with_own {
+                skill_names(own)
+            } else {
+                Default::default()
+            },
             project: skill_names(project),
         }
     })
@@ -244,7 +260,16 @@ impl Reading {
                 self.codex_files(&folder, place);
             }
         }
-        if self.took(Provider::Codex, &mut out) {
+        let settings = self.took(Provider::Codex, &mut out);
+        let others = out.len();
+        for (place, dir) in &dirs {
+            self.root = root_of(&places.cwd, dir);
+            if theirs(&dir.join(".agents")) {
+                self.codex_skills(&dir.join(".agents/skills"), place);
+            }
+        }
+        let skills = self.took(Provider::Codex, &mut out);
+        if settings || skills {
             loads.push(Provider::Codex);
         }
 
@@ -259,11 +284,28 @@ impl Reading {
                 self.antigravity_personal(&dir, place, &own);
             }
         }
+        let all = out.len();
         if self.took(Provider::Antigravity, &mut out) {
             loads.push(Provider::Antigravity);
         }
+        self.only_skills = skills && others == 0 && out.len() == all;
         self.files = claudes;
         (out, loads)
+    }
+
+    /// Cover the folder `skills`, if there is a skill in it or if that cannot be told.
+    fn codex_skills(&mut self, skills: &Path, place: &str) {
+        let before = (self.files.len(), self.covered.len(), self.unclear);
+        let files = self.whole(skills, place, ".agents/skills", CODEX_SKILLS, &[]);
+        let is_skill = |f: &PathBuf| {
+            let name = f.file_name().unwrap_or_default();
+            name.eq_ignore_ascii_case("SKILL.md")
+        };
+        if !files.is_empty() && !files.iter().any(is_skill) {
+            self.files.truncate(before.0);
+            self.covered.truncate(before.1);
+            self.unclear = before.2;
+        }
     }
 
     /// The folders of `dir` that Antigravity takes. `of`: what `dir` is in the project.
@@ -904,8 +946,15 @@ impl Found {
         } else {
             if claude {
                 know += "It is the same for the others, but for what is said here.\n";
+                if self.only_skills {
+                    know += A_SKILL;
+                }
             } else {
-                know += "This came with the project. The agents do it as you, without asking.\n";
+                know += "This came with the project. ";
+                know += match self.only_skills {
+                    true => A_SKILL,
+                    false => "The agents do it as you, without asking.\n",
+                };
                 know += &CLAUDE_UNCHECKED.replace("Claude", "an agent");
                 know += "\nTrust: loads this content in this project for good. Only on the server's \
                          own computer, and only if all of it is shown here. Settings > Projects \
@@ -916,7 +965,8 @@ impl Found {
             }
             if others.contains(&Provider::Antigravity) {
                 know += "Of Antigravity, the project's skills and rules are neither shown nor \
-                         checked: if they change, you are not asked again.\n";
+                         checked, and you are not asked again if they change. Only the skills in \
+                         .agents/skills of this folder and those above it are shown and checked.\n";
             }
             let mut covers = others.clone();
             covers.extend(claude.then_some(Provider::ClaudeCode));
@@ -935,9 +985,10 @@ impl Found {
                     }
                     Provider::Codex => {
                         "\nIf you go on without, Codex runs without the project's settings, tool \
-                         servers, hooks and agents. Codex still gets the project's AGENTS.md, the \
-                         names and descriptions of the project's skills, and all of one that you \
-                         name with $."
+                         servers, hooks and agents. Codex still gets the project's AGENTS.md and \
+                         the names and descriptions of the project's skills. Bunshn does not give \
+                         it one that you name with $, but Codex can open and follow a skill by \
+                         itself."
                     }
                     Provider::Antigravity => {
                         "\nAntigravity cannot start without them. If you go on without, the turn \
@@ -1719,10 +1770,7 @@ mod tests {
             ("OpenCode", "OpenCode still gets the project's AGENTS.md"),
             ("Codex", "Codex runs without the project's settings"),
             ("Codex", "Codex still gets the project's AGENTS.md"),
-            (
-                "Codex",
-                "names and descriptions of the project's skills, and all of one that you name with $",
-            ),
+            ("Codex", "but Codex can open and follow a skill by itself"),
             ("Antigravity", "Antigravity cannot start without them"),
             ("Antigravity", "your prompt is not sent"),
         ];
@@ -1759,10 +1807,46 @@ mod tests {
     #[test]
     fn skills_alone_ask_only_where_they_would_be_missing() {
         let dir = temp_dir("others-skills");
-        write(&dir, ".agents/skills/x/SKILL.md", "x");
+        // No skill: nothing that Codex would load.
+        fs::create_dir_all(dir.join(".agents/skills/empty")).unwrap();
+        write(&dir, ".agents/skills/readme.md", "x");
+        assert!(at(&dir).is_none_or(|f| !f.loads.contains(&Provider::Codex)));
+        // Each file of a skill is shown, and a change of it asks again.
+        for file in ["SKILL.md", "scripts/run.sh"] {
+            covered(&dir, &format!(".agents/skills/x/{file}"));
+        }
         let found = at(&dir).unwrap();
-        assert_eq!(found.loads, [Provider::OpenCode]);
-        assert!(found.describe("p").0["OpenCode would"].is_string());
+        assert_eq!(found.loads, [Provider::OpenCode, Provider::Codex]);
+        let (card, whole) = found.describe("p");
+        assert!(whole && card["OpenCode would"].is_string());
+        let would = card["Codex would"].as_str().unwrap();
+        assert!(would.contains(".agents/skills: Can load"), "{would}");
+        let know = card["Good to know"].as_str().unwrap();
+        // That is said of what runs by itself.
+        assert!(!know.contains("without asking"), "{know}");
+        for says in ["with the access of its thread", "Trust:", "Load once:"] {
+            assert!(know.contains(says), "{says}: {know}");
+        }
+        // Not where something runs too.
+        write(&dir, ".codex/config.toml", "# x");
+        let card = at(&dir).unwrap().describe("p").0;
+        let know = card["Good to know"].as_str().unwrap();
+        assert!(know.contains("without asking"), "{know}");
+        // Beside Claude's card, which says that of Claude.
+        fs::remove_file(dir.join(".codex/config.toml")).unwrap();
+        write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);
+        let card = at(&dir).unwrap().describe("p").0;
+        let know = card["Good to know"].as_str().unwrap();
+        assert!(know.contains("with the access of its thread"), "{know}");
+        // In a folder above.
+        let dir = temp_dir("others-skills-above");
+        write(&dir, ".agents/skills/x/SKILL.md", "x");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let found = at(&dir.join("sub")).unwrap();
+        assert!(found.lasts && found.loads.contains(&Provider::Codex));
+        // What is no text cannot be shown.
+        fs::write(dir.join(".agents/skills/x/a.bin"), [0xff, 0xfe]).unwrap();
+        assert!(!at(&dir).unwrap().lasts);
         // Claude's own card stays as it is.
         let dir = temp_dir("others-claude");
         write(&dir, ".mcp.json", r#"{"mcpServers": {"x": {}}}"#);
@@ -1776,10 +1860,10 @@ mod tests {
         let named = "---\ndescription: x\nname: \"other\"\n---\nname: text";
         write(&dir, "sub/.codex/skills/deep/er/SKILL.md", named);
         write(&dir, ".agents/skills/none/readme.md", "name: none");
-        let mut found = codex_skills(Some(&dir.join("sub"))).project;
+        let mut found = codex_skills(Some(&dir.join("sub")), false).project;
         found.sort();
         assert_eq!(found, ["er", "other", "ship"]);
-        assert!(codex_skills(None).project.is_empty());
+        assert!(codex_skills(None, true).project.is_empty());
         // However it is written, and behind another one.
         for yaml in [
             "metadata:\n  name: decoy\nname: ship",

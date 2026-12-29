@@ -814,7 +814,23 @@ impl CodexAdapter {
         let skills = self.skills_for(&ctx.cwd, &all).await;
         // Now: a short turn can be over before Codex has its goal.
         let goal = skills.unnamed(goal.unwrap_or_default());
-        let (input, held) = self.input(&ctx, &text, &skills);
+        let same = self.same_skills(&ctx, &skills).await;
+        // Stopped meanwhile, or its yes was taken back: Codex may have closed the thread already.
+        let (mine, stopped) = self.run(&thread_id, |r| {
+            (r.turn.as_ref() == Some(&turn_id), r.interrupting)
+        });
+        if !mine {
+            return;
+        }
+        if stopped {
+            // The next prompt carries it. Without one, a file edited meanwhile may have left its own.
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+            self.finish_turn(&thread_id, Some(&turn_id), "interrupted", None);
+            return;
+        }
+        let (input, held) = self.input(&ctx, &text, &skills, same);
         self.note_held(&ctx, &held);
         let mut p = json!({
             "threadId": codex_thread,
@@ -1102,20 +1118,42 @@ impl CodexAdapter {
         let list = list.ok().and_then(Result::ok);
         // After it, for what came meanwhile.
         let dir = std::path::PathBuf::from(cwd);
-        let disk = move || project_trust::codex_skills(Some(&dir));
+        // Of the user's own Codex's list says enough.
+        let with_own = list.is_none();
+        let disk = move || project_trust::codex_skills(Some(&dir), with_own);
         Skills {
             list: list.map(|l| turn_skills(&l)).unwrap_or_default(),
             disk: tokio::task::spawn_blocking(disk).await.unwrap_or_default(),
         }
     }
 
+    /// Whether the project still has what the user said yes to, if the prompt names a skill of it:
+    /// it can have changed since the turn began.
+    async fn same_skills(&self, ctx: &ThreadCtx, skills: &Skills) -> bool {
+        let named = crate::skills::mentioned(&ctx.asked);
+        if !named.iter().any(|(_, _, name)| skills.project(name)) {
+            return true;
+        }
+        let yes = self.run(&ctx.thread.id, |r| r.open.as_ref().map(|o| o.0.clone()));
+        yes.is_some() && project_trust::look(&self.0.store, ctx).await.open == yes
+    }
+
     /// `text` as the input of a turn, with the images and skills it names, and the names of those
-    /// that are held back: without the user's yes to the project's settings (`Run::open`) none of
-    /// the project's skills goes along.
-    fn input(&self, ctx: &ThreadCtx, text: &str, skills: &Skills) -> (Vec<Value>, Vec<String>) {
+    /// that are held back: none of the project's skills goes along without the user's yes
+    /// (`Run::open`) to what is there now (`same`).
+    fn input(
+        &self,
+        ctx: &ThreadCtx,
+        text: &str,
+        skills: &Skills,
+        same: bool,
+    ) -> (Vec<Value>, Vec<String>) {
         // A yes that is taken back stops the turn first ([`Self::end_open`]).
         let (open, runs) = self.run(&ctx.thread.id, |r| {
-            (r.open.is_some(), r.turn.is_some() && !r.interrupting)
+            (
+                r.open.is_some() && same,
+                r.turn.is_some() && !r.interrupting,
+            )
         });
         let trusted = open && runs;
         // Codex cannot be left to choose by the name between the user's and the project's.
@@ -1149,10 +1187,15 @@ impl CodexAdapter {
         }
         let names: Vec<String> = held.iter().map(|n| format!("${n}")).collect();
         let why = match ctx.thread.tools {
-            Some(_) => "In a thread with limited tools Codex gets none of the project's skills.",
+            Some(_) => {
+                "In a thread with limited tools Bunshn gives Codex none of the project's skills. \
+                 Codex knows the skill's name and description, and can still open it by itself."
+            }
             None => {
-                "Codex gets a project's skills only after your yes to the project's settings, and \
-                 Bunshn asks for that only if the project has a .codex folder."
+                "Bunshn gives Codex a project's skills only after your yes to what is in the \
+                 project now. It asks before a prompt that starts a turn; after a no, use Settings \
+                 > Projects > Ask again. Codex knows the skill's name and description, and can \
+                 still open it by itself."
             }
         };
         let note = format!("Not loaded: {}. {why}", names.join(", "));
@@ -2359,7 +2402,8 @@ impl ProviderAdapter for CodexAdapter {
             return false;
         };
         let skills = self.skills_for(&ctx.cwd, text).await;
-        let (input, held) = self.input(ctx, text, &skills);
+        let same = self.same_skills(ctx, &skills).await;
+        let (input, held) = self.input(ctx, text, &skills, same);
         // Codex refuses it once that turn is over.
         let p = json!({"threadId": thread, "expectedTurnId": turn, "input": input});
         let sent = proc.rpc.request("turn/steer", p).await.is_ok();
