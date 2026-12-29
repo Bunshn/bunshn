@@ -36,6 +36,8 @@ pub enum PickTarget {
     Default(Provider),
     /// The settings of the unfolded project: what its new threads run on.
     Project,
+    /// The limit card: what the stopped thread goes on with (`limitstop.rs`).
+    GoOn,
 }
 
 pub struct PickState {
@@ -298,6 +300,10 @@ impl BunshnApp {
                 Some(r) => (r.provider, r.model.clone(), r.effort),
                 None => (self.last_provider, None, None),
             },
+            PickTarget::GoOn => match self.go_pick() {
+                Some(g) => (g.runs.provider, g.runs.model.clone(), g.runs.effort),
+                None => (Provider::ClaudeCode, None, None),
+            },
         }
     }
 
@@ -307,6 +313,7 @@ impl BunshnApp {
             PickTarget::Dictation => false,
             PickTarget::Default(p) => self.user_runs(p).extra,
             PickTarget::Project => self.target_runs().is_some_and(|r| r.extra),
+            PickTarget::GoOn => self.go_pick().is_some_and(|g| g.runs.extra),
         }
     }
 
@@ -318,7 +325,7 @@ impl BunshnApp {
     /// The computer whose models the target runs on.
     fn target_env(&self, target: PickTarget) -> &crate::env::Env {
         let project = match target {
-            PickTarget::View => self.cview().map(|v| v.project_id),
+            PickTarget::View | PickTarget::GoOn => self.cview().map(|v| v.project_id),
             PickTarget::Project => self.open_project.clone(),
             // Dictation rewrites on this computer.
             PickTarget::Dictation | PickTarget::Default(_) => None,
@@ -358,6 +365,7 @@ impl BunshnApp {
     ) {
         match target {
             PickTarget::View => return self.set_effort(effort, cx),
+            PickTarget::GoOn => return self.set_go_effort(effort, cx),
             PickTarget::Dictation => self.settings.dictation.effort = effort,
             PickTarget::Default(p) => {
                 let key = crate::providers::key(p).to_owned();
@@ -379,6 +387,7 @@ impl BunshnApp {
     fn set_target_extra(&mut self, target: PickTarget, on: bool, cx: &mut Context<Self>) {
         match target {
             PickTarget::View => return self.set_extra(on, cx),
+            PickTarget::GoOn => return self.set_go_extra(on, cx),
             PickTarget::Dictation => return,
             PickTarget::Default(p) => {
                 let key = crate::providers::key(p).to_owned();
@@ -400,14 +409,19 @@ impl BunshnApp {
     /// The search box in the window of this picker.
     fn pick_search(&self, target: PickTarget) -> &Entity<InputState> {
         match target {
-            PickTarget::View => &self.pick.search,
+            PickTarget::View | PickTarget::GoOn => &self.pick.search,
             PickTarget::Dictation | PickTarget::Default(_) | PickTarget::Project => {
                 &self.prefs.pick
             }
         }
     }
 
-    fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reset_pick(
+        &mut self,
+        target: PickTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pick.open = Some(target);
         let env = self.target_env(target).cfg.id.clone();
         if let Some(e) = self.env_mut(&env) {
@@ -419,6 +433,9 @@ impl BunshnApp {
             for (_, p) in self.enabled_providers(Some(view.provider)) {
                 self.limits_ask(&env, p, false, true, cx);
             }
+        }
+        if target == PickTarget::GoOn {
+            self.start_go_pick(cx);
         }
         self.pick.browse = None;
         self.pick.cursor = None;
@@ -476,6 +493,17 @@ impl BunshnApp {
                 let browse = self.pick.browse.unwrap_or(own);
                 match row {
                     Some(PickRow::Harness(p)) => self.pick.browse = Some(p),
+                    Some(PickRow::Model(id)) if target == PickTarget::GoOn => {
+                        // Enter again on the picked one goes on.
+                        let picked = |g: &crate::limitstop::GoPick| {
+                            g.runs.provider == browse && g.runs.model == id
+                        };
+                        if self.go_pick().is_some_and(picked) {
+                            self.go_on_picked(cx);
+                        } else {
+                            self.pick_go(browse, id, cx);
+                        }
+                    }
                     Some(PickRow::Model(id)) => {
                         self.pick.open = None;
                         if target == PickTarget::View {
@@ -491,7 +519,7 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn pick_popover(
+    pub(crate) fn pick_popover(
         &self,
         target: PickTarget,
         trigger: Button,
@@ -503,7 +531,11 @@ impl BunshnApp {
         let toggle = app.clone();
         Popover::new(SharedString::from(format!("pick-pop-{target:?}")))
             .anchor(anchor)
-            .open(self.pick.open == Some(target))
+            // The card's picker is of one thread.
+            .open(
+                self.pick.open == Some(target)
+                    && (target != PickTarget::GoOn || self.go_pick().is_some()),
+            )
             .on_open_change(move |open, window, cx| {
                 let open = *open;
                 toggle.update(cx, |a, cx| {
@@ -584,7 +616,7 @@ impl BunshnApp {
                 let runs = had.unwrap_or_else(|| self.user_runs(p));
                 return self.set_project_runs(Some(RunsWith { model, ..runs }), cx);
             }
-            PickTarget::View => return,
+            PickTarget::View | PickTarget::GoOn => return,
         }
         self.save_settings();
     }
@@ -597,12 +629,13 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let view = self.cview();
-        if target == PickTarget::View && view.is_none() {
+        let go = target == PickTarget::GoOn;
+        if (target == PickTarget::View && view.is_none()) || (go && self.go_pick().is_none()) {
             return div().into_any_element();
         }
         let in_view = target == PickTarget::View;
         let (own, model_now, effort) = self.target_values(target);
-        let live = !in_view || self.connected();
+        let live = !(in_view || go) || self.connected();
         let working = in_view
             && view
                 .as_ref()
@@ -657,13 +690,20 @@ impl BunshnApp {
                 .when(missing, |d| d.text_color(pal.muted_fg).opacity(0.6))
                 .child(icon(crate::providers::glyph(p)).with_size(Size::Size(px(theme::glyph::MD))))
                 .child(div().flex_1().min_w_0().truncate().child(name))
-                .children(self.full_until(env, p).map(|s| {
-                    div()
-                        .flex_none()
-                        .text_size(px(theme::text::XS))
-                        .text_color(pal.error_fg)
-                        .child(s)
-                }))
+                // On the card, how much room each has; elsewhere only that it is full.
+                .children(
+                    match go {
+                        true => (!missing).then(|| self.room(&env_id, p)),
+                        false => self.full_until(env, p).map(|s| (s, true)),
+                    }
+                    .map(|(s, full)| {
+                        div()
+                            .flex_none()
+                            .text_size(px(theme::text::XS))
+                            .text_color(if full { pal.error_fg } else { pal.muted_fg })
+                            .child(s)
+                    }),
+                )
                 .when(p == own && !unset, |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(pal.primary))
                 })
@@ -684,6 +724,8 @@ impl BunshnApp {
         // harness's list if known, else built in.
         let models: Vec<(String, Option<String>)> = match &view {
             Some(v) if in_view && browse == own => self.model_choices(v),
+            // The stopped thread's own list, which its project can add to.
+            Some(v) if go && browse == v.provider => self.model_choices(v),
             _ => {
                 let default = self
                     .settings
@@ -731,7 +773,9 @@ impl BunshnApp {
                     .when(live, |d| {
                         d.on_click(cx.listener(move |a, _, window, cx| {
                             // It stays open, for the effort.
-                            if target == PickTarget::View {
+                            if target == PickTarget::GoOn {
+                                a.pick_go(browse, id.clone(), cx);
+                            } else if target == PickTarget::View {
                                 a.pick_harness_model(browse, id.clone(), window, cx);
                             } else {
                                 a.pick_setting(target, browse, id.clone(), cx);
@@ -762,6 +806,8 @@ impl BunshnApp {
         let extra = match target {
             PickTarget::View => self.extra_switch(),
             PickTarget::Dictation => None,
+            // A side chat only reads.
+            PickTarget::GoOn if self.side_now() => None,
             _ => info.and_then(|m| m.extra.clone()),
         }
         .filter(|_| picked_here);
@@ -821,6 +867,16 @@ impl BunshnApp {
                         })),
                 )
         });
+        let goes = go.then(|| {
+            div().flex().justify_end().child(
+                Button::new("pick-go")
+                    .label("Go on")
+                    .primary()
+                    .small()
+                    .disabled(!live || self.going_on())
+                    .on_click(cx.listener(|a, _, _, cx| a.go_on_picked(cx))),
+            )
+        });
         self.pick.rows = rows;
         let agents = (in_view && browse == own)
             .then(|| self.thread_agents())
@@ -836,6 +892,8 @@ impl BunshnApp {
         let below = has_row || extra.is_some() || !agents.is_empty();
 
         let w = if harnesses.is_empty() { 340. } else { 520. };
+        // Room for "full until 17:05" beside a name.
+        let column = if go { 220. } else { 170. };
         let has_harnesses = !harnesses.is_empty();
         div()
             .flex()
@@ -866,7 +924,7 @@ impl BunshnApp {
                             div()
                                 .id("pick-harnesses")
                                 .flex_none()
-                                .w(px(170.))
+                                .w(px(column))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -972,6 +1030,7 @@ impl BunshnApp {
                         ),
                 )
             })
+            .children(goes)
             .into_any_element()
     }
 }
