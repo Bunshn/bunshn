@@ -9,7 +9,10 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde_json::Value;
 
-use crate::skill_check::{MANIFEST, main_checkout, shown};
+use crate::{
+    near::{self, Near as _},
+    skill_check::{MANIFEST, main_checkout, shown},
+};
 
 const FOLDER: &str = ".claude-plugin";
 pub const LIST: &str = ".claude-plugin/marketplace.json";
@@ -76,6 +79,17 @@ pub fn paths(settings: &Value) -> Vec<String> {
     paths.filter_map(|(_, m)| local(&m["source"])).collect()
 }
 
+/// Whether the user's `settings` have the marketplace `name` at `path`. Claude notes one of a
+/// project elsewhere, but not here.
+pub fn added(settings: &Value, name: &str, path: &str) -> bool {
+    let at = local(&settings["extraKnownMarketplaces"][name]["source"]);
+    let real = |p: &str| {
+        let sure = !elsewhere(p) && Path::new(p).is_absolute();
+        sure.then(|| Path::new(p).real_path().ok())?
+    };
+    at.is_some_and(|at| real(&at).is_some_and(|at| real(path) == Some(at)))
+}
+
 /// The marketplaces that the plugins which some settings turn on are of.
 pub fn enabled(settings: &Value) -> Vec<String> {
     let all = settings["enabledPlugins"].as_object();
@@ -116,7 +130,7 @@ fn from(path: &str) -> (PathBuf, Option<PathBuf>) {
 
 /// `path` without links, as it was if there is no such place on this computer.
 fn real(path: &Path) -> PathBuf {
-    let real = path.canonicalize().map(|p| PathBuf::from(shown(&p)));
+    let real = path.real_path().map(|p| PathBuf::from(shown(&p)));
     real.ok()
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| path.to_path_buf())
@@ -135,7 +149,7 @@ pub fn places(path: &str, folder: &Path, cwd: &Path) -> Vec<Place> {
         real(cwd),
     ] {
         let mut dirs = vec![start.as_path()];
-        if let Some(top) = start.ancestors().position(|d| d.join(".git").exists()) {
+        if let Some(top) = start.ancestors().position(|d| d.join(".git").is_there()) {
             dirs = start.ancestors().take(top + 1).collect();
         }
         let top = dirs[dirs.len() - 1];
@@ -153,7 +167,7 @@ pub fn places(path: &str, folder: &Path, cwd: &Path) -> Vec<Place> {
     let place = |main: bool| {
         move |(nth, from): (usize, PathBuf)| {
             let at = from.join(path);
-            let (list, root) = match at.is_file() {
+            let (list, root) = match at.is_a_file() {
                 true => {
                     let dir = at.parent().unwrap_or(&at);
                     let up = dir.parent().filter(|_| dir.ends_with(FOLDER));
@@ -202,7 +216,8 @@ pub fn plugins<'a>(list: &'a Value, root: &Path) -> Vec<Offered<'a>> {
             let (source, drive) = from(&source);
             roots.extend(drive);
             dirs.extend(roots.into_iter().map(|r| r.join(&source)));
-            dirs.retain(|d| d.is_dir());
+            // One that is not looked at is told so when it is read.
+            dirs.retain(|d| d.is_a_dir() || near::away(d).is_some());
         }
         out.push(Offered {
             name: entry["name"].as_str().unwrap_or("?"),

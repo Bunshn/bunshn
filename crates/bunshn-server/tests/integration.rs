@@ -11084,6 +11084,20 @@ fn run_id(said: &str) -> u64 {
     id.unwrap_or_else(|| panic!("{said}"))
 }
 
+/// `said` of a command, read again until it is `there`: on a busy computer a shell takes long.
+async fn read_until(mcp: &mut Mcp, mut said: String, there: impl Fn(&str) -> bool) -> String {
+    for _ in 0..600 {
+        if there(&said) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        said = mcp
+            .say("read_command", serde_json::json!({"id": run_id(&said)}))
+            .await;
+    }
+    said
+}
+
 /// What an agent wants to run on a terminal runs only as the user or the thread's permission mode
 /// allows it. The server asks, whatever the harness thinks of the tool.
 #[tokio::test(flavor = "multi_thread")]
@@ -11174,14 +11188,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     assert!(other.contains("did not run: your turn ended"), "{other}");
     rig.wait_idle_after_turn().await;
     // The shell may take longer to start than the call waited: read on until it has printed.
-    let mut said = said;
-    for _ in 0..600 {
-        if said.ends_with("\n\ntwo") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        said = mcp.say("read_command", json!({"id": run_id(&said)})).await;
-    }
+    let said = read_until(&mut mcp, said, |said| said.ends_with("\n\ntwo")).await;
     assert!(
         said.contains(" runs, since ") && said.ends_with("\n\ntwo"),
         "{said}"
@@ -11211,7 +11218,9 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     let said = mcp.say("run_command", run("echo three")).await;
     assert!(said.contains("plan mode"), "{said}");
     mode(PermissionMode::BypassPermissions).await;
+    let ended = |said: &str| said.contains("exit code ");
     let said = mcp.say("run_command", run("echo three")).await;
+    let said = read_until(&mut mcp, said, ended).await;
     assert!(
         said.contains("exit code 0") && said.ends_with("\n\nthree"),
         "{said}"
@@ -11223,6 +11232,7 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     };
     for (command, code) in [(fails, "exit code 3:"), ("cat nowhere # x", "exit code 1:")] {
         let said = mcp.say("run_command", run(command)).await;
+        let said = read_until(&mut mcp, said, ended).await;
         assert!(said.contains(code), "{said}");
     }
     let said = mcp.say("show", json!({"command": 1})).await;
@@ -11281,6 +11291,7 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
             json!({"command": command, "wait_seconds": 2}),
         )
         .await;
+    let said = read_until(&mut mcp, said, |said| said.contains("\nready")).await;
     let id = run_id(&said);
     let get = Request::GetRuns {
         thread_id: me.clone(),

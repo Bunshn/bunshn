@@ -12,6 +12,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::near::{self, Near as _};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -33,6 +34,8 @@ const SETTING_MAX: usize = 500;
 /// Said of what a link leads to.
 pub const NOT_SHOWN: &str =
     "Some of it is outside the project, or its name is odd. That is not shown";
+
+const ELSEWHERE: &str = "A link leads to another computer or a device, where Bunshn does not look";
 
 /// Settings that give a skill nothing it would have to ask for.
 const HARMLESS: [&str; 20] = [
@@ -106,6 +109,15 @@ pub struct Places {
     pub own: Vec<PathBuf>,
 }
 
+impl Places {
+    /// Those that the user has chosen, wherever they are.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        let folders = self.folders.iter().map(PathBuf::from);
+        let own = self.own.iter().cloned();
+        folders.chain(own).chain([self.cwd.clone()]).collect()
+    }
+}
+
 /// How the running Claude lists a command.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Listed {
@@ -143,6 +155,10 @@ pub fn listed(skills: &Value, name: &str) -> Listed {
 
 /// Every file of the project that `/name` could be and that wants something.
 pub fn look(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
+    near::opened(places.dirs(), || search(name, places, listed))
+}
+
+fn search(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
     let mut search = Search::new(name);
     for dir in roots(name, places) {
         // Of `/apps/web:deploy` the project is above that folder.
@@ -166,7 +182,7 @@ pub fn look(name: &str, places: &Places, listed: Listed) -> Vec<Found> {
 /// The folders whose `.claude` Claude reads, and some more.
 pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let real = places.cwd.canonicalize().ok();
+    let real = places.cwd.real_path().ok();
     for cwd in [Some(places.cwd.clone()), real].into_iter().flatten() {
         for dir in cwd.ancestors() {
             // A worktree without skills gets those of the main checkout.
@@ -186,10 +202,10 @@ pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
             roots.extend(below);
         }
     }
-    let own = places.own.iter().filter_map(|d| d.canonicalize().ok());
+    let own = places.own.iter().filter_map(|d| d.real_path().ok());
     let mut seen: Vec<PathBuf> = own.collect();
     roots.retain(|r| {
-        let Ok(real) = r.join(".claude").canonicalize() else {
+        let Ok(real) = r.join(".claude").real_path() else {
             // Not there, or not to be read, which the search tells apart.
             return true;
         };
@@ -203,14 +219,14 @@ pub fn roots(name: &str, places: &Places) -> Vec<PathBuf> {
 /// The nearest folder that `dir` is in, or is, of those that Claude goes by: the opened one, those
 /// above it, their main checkouts and the additional ones.
 fn top_of(places: &Places, dir: &Path) -> PathBuf {
-    let real = places.cwd.canonicalize().ok();
+    let real = places.cwd.real_path().ok();
     let cwds = [Some(&places.cwd), real.as_ref()].into_iter().flatten();
     let above = cwds.flat_map(|cwd| cwd.ancestors());
     let mains = above.clone().filter_map(main_checkout);
     let folders = places.folders.iter().map(PathBuf::from);
     let all = above.map(Path::to_path_buf).chain(mains).chain(folders);
     // `/P/web:x` can be the same folder as `p/web`.
-    let real = |p: &Path| p.canonicalize().ok();
+    let real = |p: &Path| p.real_path().ok();
     let on_the_way: Vec<_> = dir.ancestors().filter_map(real).collect();
     let all = all.filter(|top| real(top).is_some_and(|top| on_the_way.contains(&top)));
     all.max_by_key(|top| top.components().count())
@@ -219,14 +235,14 @@ fn top_of(places: &Places, dir: &Path) -> PathBuf {
 
 /// The Git folder of the worktree `dir`, and that of its main checkout.
 fn git_folders(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let link = std::fs::read_to_string(dir.join(".git")).ok()?;
+    let link = near::read_to_string(dir.join(".git")).ok()?;
     // Only to look on another computer tells it who the user is.
     let here = |path: &str| !crate::marketplaces::elsewhere(path);
     let git = link.trim().strip_prefix("gitdir:")?.trim();
     let git = dir.join(Some(git).filter(|g| here(g))?);
-    let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+    let common = near::read_to_string(git.join("commondir")).ok()?;
     let common = Some(common).filter(|c| here(c))?;
-    let common = git.join(common.trim()).canonicalize().ok()?;
+    let common = git.join(common.trim()).real_path().ok()?;
     Some((git, common))
 }
 
@@ -240,21 +256,33 @@ pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
 /// the user's as their main checkout; what is there is then not the project's to show.
 pub fn true_main_checkout(dir: &Path) -> Option<PathBuf> {
     let (git, common) = git_folders(dir)?;
-    let git = git.canonicalize().ok()?;
-    let back = std::fs::read_to_string(git.join("gitdir")).ok()?;
+    let git = git.real_path().ok()?;
+    let back = near::read_to_string(git.join("gitdir")).ok()?;
     let back = Some(back.trim()).filter(|b| !crate::marketplaces::elsewhere(b))?;
-    let back = git.join(back).canonicalize().ok()?;
-    let itself = back == dir.join(".git").canonicalize().ok()?;
+    let back = git.join(back).real_path().ok()?;
+    let itself = back == dir.join(".git").real_path().ok()?;
     // As Git makes them. Any folder can be called "worktrees".
     let gits = common.ends_with(".git") && git.parent() == Some(&common.join("worktrees"));
     (itself && gits).then(|| common.parent().map(Path::to_path_buf))?
 }
 
+/// Git's folders of the repositories that `dir` is in, the nearest first. All worktrees of one have
+/// the same.
+pub fn repositories(dir: &Path) -> Vec<PathBuf> {
+    let real = dir.real_path().unwrap_or_else(|_| dir.to_path_buf());
+    let of = |dir: &Path| {
+        let git = dir.join(".git");
+        let common = git_folders(dir).map(|(_, common)| common);
+        common.or_else(|| git.real_path().ok())
+    };
+    real.ancestors().filter_map(of).collect()
+}
+
 /// The folder that what is shown of `dir` has to be in, without links: `dir` itself, or the main
 /// checkout that it is in, if that one knows of `cwd`.
 pub fn root_of(cwd: &Path, dir: &Path) -> Option<PathBuf> {
-    let root = dir.canonicalize().ok()?;
-    let real = cwd.canonicalize().ok();
+    let root = dir.real_path().ok()?;
+    let real = cwd.real_path().ok();
     let cwds = || [Some(cwd), real.as_deref()].into_iter().flatten();
     if cwds().any(|c| c.starts_with(dir)) {
         return Some(root);
@@ -271,7 +299,7 @@ pub fn root_of(cwd: &Path, dir: &Path) -> Option<PathBuf> {
 
 /// Whether `path` is in `root`, wherever links lead. What cannot be found is not.
 pub fn inside(root: Option<&PathBuf>, path: &Path) -> bool {
-    let real = path.canonicalize().ok();
+    let real = path.real_path().ok();
     real.is_some_and(|p| root.is_some_and(|root| p.starts_with(root)))
 }
 
@@ -342,7 +370,7 @@ impl Search {
     /// asked about as a whole.
     fn plugin(&mut self, dir: &Path) {
         let mark = dir.join(".claude-plugin");
-        if std::fs::symlink_metadata(&mark).is_err_and(|e| gone(&e)) {
+        if near::symlink_metadata(&mark).is_err_and(|e| gone(&e)) {
             return;
         }
         let files = match rest_of(dir, dir) {
@@ -405,7 +433,10 @@ impl Search {
                 continue;
             };
             // Follows links.
-            if path.is_dir() {
+            if near::away(&path).is_some() {
+                // It could be a folder with any name in it.
+                self.unclear(&path, ELSEWHERE);
+            } else if path.is_a_dir() {
                 match depth < DEPTH_MAX {
                     true => self.commands(&path, depth + 1),
                     false => self.unclear(&path, "Its folders are too deep to look through"),
@@ -420,7 +451,7 @@ impl Search {
 
     /// What is in `dir`; nothing if there is no such folder.
     fn entries(&mut self, dir: &Path) -> Vec<PathBuf> {
-        let read = std::fs::read_dir(dir).and_then(|list| {
+        let read = near::read_dir(dir).and_then(|list| {
             let list = list.take(ENTRIES_MAX + 1).map(|e| e.map(|e| e.path()));
             list.collect::<io::Result<Vec<_>>>()
         });
@@ -446,8 +477,10 @@ impl Search {
             Ok(bytes) => bytes,
             Err(e) if gone(&e) => return,
             Err(e) => {
-                // Claude cannot read another name out of it either.
-                if named {
+                // Claude cannot read another name out of it either, unless Bunshn did not try.
+                if near::away(file).is_some() {
+                    self.unclear(file, ELSEWHERE);
+                } else if named {
                     self.unclear(file, format!("It cannot be read: {e}"));
                 }
                 return;
@@ -514,7 +547,7 @@ impl Search {
             if seen > BELOW_MAX {
                 return self.unclear(top, "The project has too many folders to find its file");
             }
-            let list = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+            let list = near::read_dir(&dir).into_iter().flatten().flatten();
             for e in list.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
                 match e.file_name().to_str() {
                     Some(".git") => {}
@@ -535,13 +568,11 @@ pub fn gone(e: &io::Error) -> bool {
 
 pub fn read_file(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     // Opening a pipe would wait for ever.
-    if !std::fs::metadata(file)?.is_file() {
+    if !near::metadata(file)?.is_file() {
         return Err(io::Error::other("it is not a file"));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(max)
-        .read_to_end(&mut bytes)?;
+    near::open(file)?.take(max).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -552,7 +583,7 @@ pub fn rest_of(dir: &Path, main: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut open = vec![(dir.to_path_buf(), String::new(), 0)];
     let mut entries = 0;
     while let Some((at, prefix, depth)) = open.pop() {
-        for e in std::fs::read_dir(at)? {
+        for e in near::read_dir(at)? {
             let e = e?;
             entries += 1;
             if entries > FILES_MAX || depth > DEPTH_MAX {
@@ -560,7 +591,7 @@ pub fn rest_of(dir: &Path, main: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
             }
             let (path, name) = (e.path(), e.file_name());
             let name = format!("{prefix}{}", escaped(&name));
-            if path.is_dir() {
+            if path.is_a_dir() {
                 open.push((path, format!("{name}/"), depth + 1));
             } else if path != main {
                 let one = read_file(&path, BYTES_MAX + 1)?;
@@ -794,6 +825,40 @@ pub(crate) mod tests {
                 .output()
                 .unwrap();
             assert!(made.status.success());
+        }
+    }
+
+    /// A link to a share that is not there: looking gives "os error 67".
+    #[cfg(windows)]
+    pub(crate) fn share_link(at: &Path, dir: bool) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let to = r"\\localhost\no-such-share\x";
+        match dir {
+            true => std::os::windows::fs::symlink_dir(to, at).unwrap(),
+            false => std::os::windows::fs::symlink_file(to, at).unwrap(),
+        }
+    }
+
+    /// Windows signs the user in where it looks.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_not_followed() {
+        for (at, is_dir) in [
+            (".claude", true),
+            (".claude/skills", true),
+            (".claude/skills/x", true),
+            (".claude/skills/x/SKILL.md", false),
+            (".claude/skills/x/.claude-plugin", true),
+            (".claude/commands/x", true),
+            (".claude/commands/x.md", false),
+        ] {
+            let dir = temp_dir("skill-share");
+            share_link(&dir.join(at), is_dir);
+            let found = look("x", &places(&dir), Listed::No);
+            let said = format!("{found:?}");
+            assert!(said.contains("another computer"), "{at}: {said}");
+            assert!(!said.contains("os error"), "{at}: {said}");
+            assert!(found.iter().all(|f| f.hash.is_none()), "{at}");
         }
     }
 
