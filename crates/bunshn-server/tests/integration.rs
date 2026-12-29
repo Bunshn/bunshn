@@ -6285,16 +6285,20 @@ async fn worktrees_of_one_project_do_not_interfere() {
 
     // A clean worktree is removed without force, and its branch is deleted.
     let c = rig.new_thread("Scratch").await;
-    let (wc, _) = rig.worktree(&c, None).await;
-    assert_eq!(
-        rig.call(Request::RemoveWorktree {
-            thread_id: c.clone(),
-            delete_branch: true,
-            force: false
-        })
-        .await,
-        Response::Ok
-    );
+    let (wc, on) = rig.worktree(&c, None).await;
+    let remove = Request::RemoveWorktree {
+        thread_id: c.clone(),
+        delete_branch: true,
+        force: false,
+    };
+    // Not with commits that no branch has.
+    git_in(&wc, &["checkout", "-q", "--detach"]);
+    commit_file(&wc, "loose.txt", "loose\n");
+    let refused = rig.try_call(remove.clone()).await.unwrap_err();
+    assert!(refused.message.contains("on no branch"), "{refused:?}");
+    assert!(wc.join("loose.txt").exists());
+    git_in(&wc, &["checkout", "-q", &on]);
+    assert_eq!(rig.call(remove).await, Response::Ok);
     assert!(!wc.exists());
     assert_eq!(git_in(&dir, &["branch", "--list", "bunshn/scratch"]), "");
     server.shutdown().await;

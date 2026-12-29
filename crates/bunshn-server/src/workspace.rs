@@ -931,7 +931,17 @@ fn check_removable(
         return Err(bad("another thread works in this worktree"));
     }
     if !force && Path::new(&ctx.cwd).join(".git").exists() {
-        let status = git::status(Path::new(&ctx.cwd), true).map_err(git_err)?;
+        let cwd = Path::new(&ctx.cwd);
+        let loose = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
+        if git::current_branch(cwd).is_none()
+            && let n @ 1.. = crate::branches::count(cwd, &loose).map_err(git_err)?
+        {
+            return Err(bad(format!(
+                "the worktree has {n} commit(s) that are on no branch; make a branch of them or \
+                 force removal"
+            )));
+        }
+        let status = git::status(cwd, true).map_err(git_err)?;
         if !status.dirty_files.is_empty() {
             return Err(bad(format!(
                 "the worktree has {} uncommitted change(s); commit them or force removal",
