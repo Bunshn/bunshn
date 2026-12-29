@@ -26753,7 +26753,8 @@ async fn a_projects_git_settings_wait_for_the_user() {
     let marker = data.join("ran");
     init_repo(&dir);
     put(&dir, ".gitattributes", "* filter=x\n");
-    put(&dir, "a.txt", "two");
+    // As long as before: git has to read it to see the change.
+    put(&dir, "a.txt", "two\n");
     let clean = format!(
         "echo ran > '{}'; cat",
         marker.to_string_lossy().replace('\\', "/")
