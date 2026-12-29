@@ -2131,23 +2131,33 @@ async fn a_steer_leaves_an_open_approval_open() {
         let req = steer(&rig, text);
         assert_eq!(rig.call(req).await, Response::Ok);
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Ok only means the message is on its way: wait until Claude has both.
+    let got = |log: &str, text: &str| {
+        (log.lines()).any(|l| l.starts_with("meanwhile: ") && l.contains(text))
+    };
+    let there = async {
+        while !["yes", "no, go left"]
+            .iter()
+            .all(|t| got(&rig.fake_log(), t))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    // The limit only ends a test that hangs.
+    let there = tokio::time::timeout(Duration::from_secs(60), there).await;
+    assert!(there.is_ok(), "{}", rig.fake_log());
     let tl = rig.timeline().await;
     let steered = |m: &&bunshn_protocol::Message| m.message_id.as_deref() == Some(STEERED);
     let texts: Vec<_> = (tl.messages.iter().filter(steered))
         .map(|m| m.text.as_str())
         .collect();
     assert_eq!(texts, ["yes", "no, go left"]);
-    // Claude has both as messages, and no answer.
+    // Claude got them as messages, and no answer.
     let resolved =
         |rig: &Rig| (rig.events.iter()).any(|(_, e)| matches!(e, Event::ApprovalResolved { .. }));
     assert!(!resolved(&rig));
     let log = rig.fake_log();
     assert!(!log.contains("control_response: "), "{log}");
-    for text in ["yes", "no, go left"] {
-        let sent = |l: &str| l.starts_with("meanwhile: ") && l.contains(text);
-        assert!(log.lines().any(sent), "{log}");
-    }
 
     rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
         .await;
