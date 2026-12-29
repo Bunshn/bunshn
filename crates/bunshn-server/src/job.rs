@@ -5,10 +5,11 @@
 //! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
 //! command that a harness gives a group of its own is not in it.
 //!
-//! An agent's tree (`contain_agent`) runs at the priority set (`set_priority`), so agents do not
-//! starve the rest of the machine. A command an agent asks Bunshn to run is at normal priority
-//! (`contain_pty_command`): held back, it may take minutes to start on a busy machine. What an agent
-//! starts itself is in its tree. Every other tree keeps the server's own priority.
+//! An agent's tree (`contain_agent`) runs at the priority set (`set_priority`): by default the
+//! server's own, or lower where the user chose that, so agents do not starve the rest of the
+//! machine. A command an agent asks Bunshn to run is at normal priority (`contain_pty_command`):
+//! held back, it may take minutes to start on a busy machine. What an agent starts itself is in its
+//! tree. Every other tree keeps the server's own priority.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -17,17 +18,22 @@ use bunshn_protocol::AgentPriority;
 use crate::store::now_ms;
 
 /// The CPU priority of the processes of agent trees made from now on (`set_priority`).
-static PRIORITY: AtomicU8 = AtomicU8::new(AgentPriority::BelowNormal as u8);
+static PRIORITY: AtomicU8 = AtomicU8::new(AgentPriority::Normal as u8);
 
 pub fn set_priority(priority: AgentPriority) {
     PRIORITY.store(priority as u8, Ordering::Relaxed);
 }
 
 fn priority() -> AgentPriority {
-    match PRIORITY.load(Ordering::Relaxed) {
-        0 => AgentPriority::Normal,
+    from_u8(PRIORITY.load(Ordering::Relaxed))
+}
+
+/// The priority stored as `value` in [`PRIORITY`].
+fn from_u8(value: u8) -> AgentPriority {
+    match value {
+        1 => AgentPriority::BelowNormal,
         2 => AgentPriority::Low,
-        _ => AgentPriority::BelowNormal,
+        _ => AgentPriority::Normal,
     }
 }
 
@@ -94,7 +100,7 @@ pub fn prepare_agent(cmd: &mut tokio::process::Command) {
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle(), false, false);
+    return new(child.raw_handle(), false, None);
     #[cfg(unix)]
     Tree {
         group: child.id(),
@@ -106,7 +112,7 @@ pub fn contain(child: &tokio::process::Child) -> Tree {
 /// [`contain`] for an agent: it and what it starts run at the priority set.
 pub fn contain_agent(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle(), false, true);
+    return new(child.raw_handle(), false, Some(priority()));
     // `prepare_agent` set it.
     #[cfg(unix)]
     contain(child)
@@ -127,7 +133,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
     return new(
         Some(std::os::windows::io::AsRawHandle::as_raw_handle(child)),
         keep,
-        false,
+        None,
     );
     #[cfg(unix)]
     Tree {
@@ -141,7 +147,7 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
 /// in any terminal.
 pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
     #[cfg(windows)]
-    return new(child.as_raw_handle(), true, false);
+    return new(child.as_raw_handle(), true, None);
     #[cfg(unix)]
     Tree {
         // It leads a session of its own, and so a group.
@@ -165,8 +171,13 @@ pub fn contain_pty_command(child: &(dyn portable_pty::Child + Send + Sync)) -> T
     tree
 }
 
+/// `agent` is the priority of an agent's tree; other trees have none.
 #[cfg(windows)]
-fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) -> Tree {
+fn new(
+    child: Option<std::os::windows::io::RawHandle>,
+    keep: bool,
+    agent: Option<AgentPriority>,
+) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
@@ -191,7 +202,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool, agent: bool) 
             if !keep {
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             }
-            let class = match agent.then(priority) {
+            let class = match agent {
                 None | Some(AgentPriority::Normal) => None,
                 Some(AgentPriority::BelowNormal) => Some(BELOW_NORMAL_PRIORITY_CLASS),
                 Some(AgentPriority::Low) => Some(IDLE_PRIORITY_CLASS),
@@ -582,6 +593,8 @@ mod tests {
 mod tests {
     use std::time::Duration;
 
+    use bunshn_protocol::AgentPriority;
+
     use crate::store::now_ms;
 
     /// A shell a command left running counts, and so does a program without its parent. What
@@ -686,15 +699,23 @@ mod tests {
         }
     }
 
-    /// An agent and what it starts run below normal, so they do not starve the machine. What
+    /// An agent and what it starts run at the priority chosen: at normal, the server's own. What
     /// the server or the user starts keeps the server's own priority.
     #[tokio::test]
     async fn only_agents_run_below_normal() {
         use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
         // Normal, unless the tests themselves run in an agent's tree.
         let own = class(std::process::id());
-        for c in classes(super::contain_agent).await {
+        // Passed to `new`, not set: the setting is global, and tests run side by side.
+        let below: fn(&tokio::process::Child) -> super::Tree =
+            |c| super::new(c.raw_handle(), false, Some(AgentPriority::BelowNormal));
+        for c in classes(below).await {
             assert_eq!(c, BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        let normal: fn(&tokio::process::Child) -> super::Tree =
+            |c| super::new(c.raw_handle(), false, Some(AgentPriority::Normal));
+        for c in classes(normal).await {
+            assert_eq!(c, own);
         }
         // A server's git call, and one that may leave something running.
         for c in classes(super::contain).await {
@@ -780,5 +801,92 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the grandchild still runs");
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use bunshn_protocol::AgentPriority::{BelowNormal, Low, Normal};
+
+    /// A child started as an agent is has the priority set, as the OS reports it.
+    #[cfg(any(windows, unix))]
+    #[tokio::test]
+    async fn an_agent_is_started_at_the_priority_set() {
+        const ALONE: &str = "BUNSHN_PRIORITY_TEST";
+        // The setting is global, and other tests set it too: run in a process of its own.
+        if std::env::var_os(ALONE).is_none() {
+            let name = "job::priority_tests::an_agent_is_started_at_the_priority_set";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let own = os_priority(std::process::id());
+        for set in [Normal, BelowNormal, Low] {
+            super::set_priority(set);
+            #[cfg(windows)]
+            let (mut cmd, want) = {
+                use windows_sys::Win32::System::Threading::{
+                    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+                };
+                let mut cmd = tokio::process::Command::new("cmd");
+                cmd.args(["/c", "pause"]);
+                let want = match set {
+                    Normal => own,
+                    BelowNormal => BELOW_NORMAL_PRIORITY_CLASS as i32,
+                    Low => IDLE_PRIORITY_CLASS as i32,
+                };
+                (cmd, want)
+            };
+            // A nice value, added to the server's and at most 19.
+            #[cfg(unix)]
+            let (mut cmd, want) = {
+                let mut cmd = tokio::process::Command::new("sleep");
+                cmd.arg("30");
+                let added = match set {
+                    Normal => 0,
+                    BelowNormal => 10,
+                    Low => 19,
+                };
+                (cmd, (own + added).min(19))
+            };
+            cmd.stdin(std::process::Stdio::piped()).kill_on_drop(true);
+            super::prepare_agent(&mut cmd);
+            let child = cmd.spawn().unwrap();
+            let _tree = super::contain_agent(&child);
+            assert_eq!(os_priority(child.id().unwrap()), want, "{set:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn os_priority(id: u32) -> i32 {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain Win32 calls on a handle we own.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            let class = GetPriorityClass(process);
+            CloseHandle(process);
+            class as i32
+        }
+    }
+
+    #[cfg(unix)]
+    fn os_priority(id: u32) -> i32 {
+        // SAFETY: only reads the priority of a process.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, id as _) }
+    }
+
+    #[test]
+    fn each_priority_is_read_back_as_set() {
+        for p in [Normal, BelowNormal, Low] {
+            assert_eq!(super::from_u8(p as u8), p);
+        }
     }
 }
