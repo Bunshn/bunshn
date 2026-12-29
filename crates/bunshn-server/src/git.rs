@@ -61,12 +61,50 @@ pub(crate) fn run_git_in(
     if inert || reads_symbolic_ref(args) {
         return run_with(command(cwd, args), stdin, timeout);
     }
+    // What only reads needs no list of the named hooks while git may not fetch: with no ref, index
+    // or file written, none can start. A failure may be an object that is not here, so it is run
+    // again the long way. Git older than the variable (2.45) has no named hooks.
+    if reads_only(args) {
+        let off = ["-c", &hooks_path()?];
+        let mut cmd = command(cwd, &[&off[..], args].concat());
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+        let out = run_with(cmd, stdin, timeout)?;
+        if out.ok {
+            return Ok(out);
+        }
+    }
     let quiet = Quiet::of(cwd)?;
     let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
     quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
     run_with(cmd, stdin, timeout)
 }
 
+/// `core.hooksPath=…`, for `-c`: where no hook is.
+fn hooks_path() -> Result<String> {
+    // A path below a file exists on no system. An empty value would mean the root folder,
+    // and `/dev/null` is an ordinary path on Windows.
+    let exe = std::env::current_exe()?;
+    Ok(format!("core.hooksPath={}/none", exe.display()))
+}
+
+/// Whether git fails, rather than answers otherwise, when an object that it needs is not here.
+/// Not so what reads ignore or attribute files (`status`, `ls-files`, `cat-file --filters`),
+/// which it silently does without, nor `cat-file --batch`.
+fn reads_only(args: &[&str]) -> bool {
+    match args {
+        [
+            "rev-parse" | "for-each-ref" | "merge-base" | "rev-list" | "ls-tree",
+            ..,
+        ] => true,
+        [
+            "cat-file",
+            "-e" | "-t" | "-s" | "-p" | "blob" | "commit" | "tree",
+            ..,
+        ] => true,
+        ["diff-tree", rest @ ..] => rest.contains(&"--name-only"),
+        _ => false,
+    }
+}
 /// `symbolic-ref` with one name and no option that writes: it reads.
 fn reads_symbolic_ref(args: &[&str]) -> bool {
     let [command, rest @ ..] = args else {
@@ -788,9 +826,6 @@ pub(crate) struct Quiet {
 
 impl Quiet {
     pub(crate) fn of(cwd: &Path) -> Result<Self> {
-        // A path below a file exists on no system. An empty value would mean the root folder,
-        // and `/dev/null` is an ordinary path on Windows.
-        let exe = std::env::current_exe()?;
         let listed = [
             "config",
             "--name-only",
@@ -805,7 +840,7 @@ impl Quiet {
             .map(|key| key.strip_suffix(".event").unwrap_or(key).to_owned())
             .collect();
         Ok(Self {
-            hooks_path: format!("core.hooksPath={}/none", exe.display()),
+            hooks_path: hooks_path()?,
             named,
         })
     }
@@ -1340,6 +1375,8 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
                 &["merge-tree", "--write-tree", "origin/main", "origin/side"][..],
             ),
             ("tree:0", &["rev-parse", "origin/side:a.txt"][..]),
+            ("blob:none", &["log", "-p", "-1", "origin/side"][..]),
+            ("blob:none", &["cat-file", "-p", "origin/side:a.txt"][..]),
             (
                 "blob:none",
                 &["rev-parse", "--verify", "later^{commit}"][..],
@@ -1381,6 +1418,9 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
                     let mode = std::fs::Permissions::from_mode(0o755);
                     std::fs::set_permissions(&hook, mode).unwrap();
                 }
+                if has_named_hooks(&clone) {
+                    name_hook(&clone, "reference-transaction", &dir.join("named"));
+                }
                 clone
             });
             commit("later\n");
@@ -1390,8 +1430,147 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
 
             assert!(run_with(command(&open, &args), None, LOCAL).unwrap().ok);
             std::fs::remove_file(&marker).expect("the hook ran unblocked");
+            let named = dir.join("named");
+            if has_named_hooks(&open) {
+                std::fs::remove_file(&named).expect("the named hook ran unblocked");
+            }
             assert!(run_git(&quiet, &args, LOCAL).unwrap().ok);
-            assert!(!marker.exists(), "{args:?}");
+            assert!(!marker.exists() && !named.exists(), "{args:?}");
+        }
+    }
+
+    /// Major and minor of what `git version` prints.
+    fn version_of(text: &str) -> (u32, u32) {
+        let mut parts = text
+            .split([' ', '.'])
+            .skip(2)
+            .map(|n| n.parse().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+    }
+
+    #[test]
+    fn what_does_without_a_missing_file_keeps_the_lookup() {
+        for args in [
+            &["status"][..],
+            &["ls-files"],
+            &["check-ignore", "a"],
+            &["cat-file", "--filters", "HEAD:a"],
+            &["cat-file", "--batch"],
+            &["diff-tree", "-p", "HEAD"],
+            &["update-ref", "-d", "refs/heads/a"],
+        ] {
+            assert!(!reads_only(args), "{args:?}");
+        }
+    }
+    /// Says so where git is too old to have them.
+    fn has_named_hooks(repo: &Path) -> bool {
+        let version = ok(repo, &["version"]).unwrap();
+        let has = version_of(&version) >= (2, 54);
+        if !has {
+            eprintln!("skipped: {version} has no named hooks");
+        }
+        has
+    }
+
+    /// A hook in `repo`'s configuration that writes `marker` at `event`.
+    fn name_hook(repo: &Path, event: &str, marker: &Path) {
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let command = format!("echo ran > '{to}'");
+        ok(repo, &["config", "hook.named.command", &command]).unwrap();
+        ok(repo, &["config", "hook.named.event", event]).unwrap();
+    }
+
+    #[test]
+    fn a_status_runs_no_hook() {
+        let (dir, repo) = repo();
+        let (filed, named) = (dir.join("filed"), dir.join("named"));
+        let to = filed.to_string_lossy().replace('\\', "/");
+        let hook = repo.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let has_named = has_named_hooks(&repo);
+        if has_named {
+            name_hook(&repo, "post-index-change", &named);
+        }
+        // The index no longer matches the file's time.
+        let stale = |ago: u64| {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(repo.join(".gitignore"))
+                .unwrap();
+            let then = std::time::SystemTime::now() - Duration::from_secs(ago);
+            file.set_modified(then).unwrap();
+        };
+        stale(3600);
+        let mut open = command(&repo, &["status"]);
+        open.env("GIT_OPTIONAL_LOCKS", "1");
+        assert!(run_with(open, None, LOCAL).unwrap().ok);
+        std::fs::remove_file(&filed).expect("the hook ran unblocked");
+        if has_named {
+            std::fs::remove_file(&named).expect("the named hook ran unblocked");
+        }
+        stale(7200);
+        status(&repo, false).unwrap();
+        assert!(!filed.exists() && !named.exists());
+    }
+
+    /// Named in the configuration itself, or in a tracked file that it includes.
+    #[test]
+    fn a_hook_named_between_two_merges_never_runs() {
+        for included in [false, true] {
+            let (dir, repo) = repo();
+            if !has_named_hooks(&repo) {
+                return;
+            }
+            let run = |args: &[&str]| ok(&repo, args).unwrap();
+            run(&["config", "user.name", "T"]);
+            run(&["config", "user.email", "t@example.com"]);
+            run(&["config", "commit.gpgsign", "false"]);
+            let commit = |name: &str, text: &str| {
+                std::fs::write(repo.join(name), text).unwrap();
+                run(&["add", name]);
+                run(&["commit", "-qm", name]);
+            };
+            run(&["config", "include.path", "../hooks.cfg"]);
+            commit("hooks.cfg", "");
+            let main = current_branch(&repo).unwrap();
+            run(&["switch", "-qc", "child"]);
+            let child = |name: &str| {
+                run(&["switch", "-q", "child"]);
+                commit(name, "c\n");
+                run(&["switch", "-q", &main]);
+            };
+            child("one");
+            let merged = || {
+                let outcome = merge(&repo, "child").unwrap();
+                assert!(
+                    matches!(outcome, MergeOutcome::Merged { .. }),
+                    "{outcome:?}"
+                );
+            };
+            merged();
+            let marker = dir.join("ran");
+            if included {
+                let to = marker.to_string_lossy().replace('\\', "/");
+                let text = format!(
+                    "[hook \"named\"]\n\tcommand = echo ran > '{to}'\n\tevent = post-merge\n"
+                );
+                commit("hooks.cfg", &text);
+            } else {
+                name_hook(&repo, "post-merge", &marker);
+            }
+            child("two");
+            merged();
+            assert!(!marker.exists(), "included: {included}");
+            // It does run at a merge that nothing turns it off for.
+            child("three");
+            let open = command(&repo, &["merge", "-q", "--no-edit", "child"]);
+            assert!(run_with(open, None, LOCAL).unwrap().ok);
+            assert!(marker.exists(), "included: {included}");
         }
     }
 
