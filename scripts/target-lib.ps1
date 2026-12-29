@@ -1,0 +1,51 @@
+# Shared by target-cap.ps1 and new-worktree.ps1: which checkouts there are, how big a target dir is,
+# and whether someone is using it.
+
+function Get-Checkouts {
+    $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
+    if ($LASTEXITCODE -or -not $common) { throw 'not a git checkout' }
+    $main = [IO.Path]::GetFullPath((Split-Path $common))
+    $list = git -C $main worktree list --porcelain
+    # Without the list, every worktree would look like one that is gone.
+    if ($LASTEXITCODE -or -not $list) { throw 'git worktree list failed' }
+    [pscustomobject]@{
+        Main      = $main
+        Parent    = Split-Path $main
+        Worktrees = @($list | Where-Object { $_ -like 'worktree *' } |
+            ForEach-Object { [IO.Path]::GetFullPath($_.Substring(9)) } | Where-Object { $_ -ne $main })
+    }
+}
+
+function Test-Link($path) {
+    [bool]((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+# Size, last write and whether it holds a link. Links are not followed.
+function Measure-Target($path) {
+    $bytes = 0L; $links = $false
+    $newest = (Get-Item -LiteralPath $path -Force).LastWriteTimeUtc
+    foreach ($i in Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue) {
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $links = $true; continue }
+        if (-not $i.PSIsContainer) { $bytes += $i.Length }
+        if ($i.LastWriteTimeUtc -gt $newest) { $newest = $i.LastWriteTimeUtc }
+    }
+    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Newest = $newest; Links = $links }
+}
+
+# Why the target dir is in use, or nothing. A build holds cargo's lock; rustc, build scripts and
+# tests name the dir in their command line.
+function Get-Use($target) {
+    $needle = $target.Replace('/', '\').TrimEnd('\') + '\'
+    foreach ($p in Get-CimInstance Win32_Process -ErrorAction Stop) {
+        if ($p.ProcessId -eq $PID) { continue }
+        foreach ($s in $p.ExecutablePath, $p.CommandLine) {
+            if ($s -and $s.Replace('/', '\').Contains($needle, [StringComparison]::OrdinalIgnoreCase)) {
+                return "process $($p.Name) ($($p.ProcessId))"
+            }
+        }
+    }
+    foreach ($lock in Get-ChildItem -LiteralPath $target -Recurse -Depth 3 -File -Force -Filter '.cargo*lock' -ErrorAction SilentlyContinue) {
+        try { [IO.File]::Open($lock.FullName, 'Open', 'ReadWrite', 'None').Dispose() }
+        catch { return "locked $($lock.Name)" }
+    }
+}

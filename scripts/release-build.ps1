@@ -9,6 +9,7 @@ $flags = @(
     "--remap-path-prefix=$HOME=~"
 )
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f  # a folder name may have spaces
+$env:CARGO_INCREMENTAL = '0'  # a worktree's own config may turn it on (scripts/new-worktree.ps1)
 # The same for the C and C++ code in crates; MSVC does not write full paths into it.
 if (-not $IsWindows) { $env:CFLAGS = $env:CXXFLAGS = "-ffile-prefix-map=$HOME=~" }
 Set-Location (Join-Path $PSScriptRoot '..')

@@ -47,7 +47,7 @@ What to run
 - **Before review:** the tests of the modules you changed (`cargo test -p CRATE --lib MODULE::`), your new tests and the smoke set ("Commands").
 - **The full suite of the crate, once, before review:** if the change touches permissions, storage, protocol, or a path that every prompt takes (`run_turn`, `steer`, the adapters' `send_turn`). Such a change can break tests that have nothing to do with it.
 - **Everything:** GitHub, in the weekly run, and at a push for what changed ("Dev flow" 6). Nobody runs it locally.
-- Report the command and how many tests ran. "0 passed" is not a pass: the shared `target/` can hold another worktree's build. Then `touch` the crate's sources and run again.
+- Report the command and how many tests ran. "0 passed" is not a pass: check the filter. Never copy a test binary or a fake harness elsewhere to run it: your worktree's `target/` is yours alone.
 
 Which tests to write
 - One test per rule, at the lowest level that can fail: a table of cases for logic, one integration test per path and not per case.
@@ -104,7 +104,8 @@ cargo test -p bunshn-server --test integration NAME
 cargo test -p bunshn-server --test integration -- end_to_end streamed_text round_trips turns_ user_queue_runs_in_order a_restart_does   # the smoke set
 cargo test --workspace                             # the full run: GitHub does it; builds the whole desktop
 cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # own data and a free port, never 7878: the installed Bunshn has it
-CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
+CARGO_TARGET_DIR=target-ui cargo run -p bunshn-desktop   # from the checkout's root; pwsh: set $env:CARGO_TARGET_DIR first
+pwsh -File scripts/test-all.ps1                    # the full run here: fmt, clippy, build, nextest, counts per suite (-Package CRATE)
 pwsh -File scripts/check.ps1                       # optional, to look into a red run: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
@@ -123,7 +124,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 - `anyhow` in binaries; `thiserror` if a library needs an error type.
 - Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, ISC, Unlicense, OFL for fonts) for everything linked or bundled, including assets a crate embeds; no GPL, MPL, EPL or other copyleft, no proprietary parts. Build-only crates (proc-macros, build scripts) are exempt. `deny.toml` (cargo-deny, run by the `.githooks` hooks) and `scripts/release-notices.ps1` check crates; neither sees a crate's embedded assets. Bunshn is `MIT OR Apache-2.0`.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
-- Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. A worktree outside the main checkout needs the main `target/`, through a machine-local `.cargo/config.toml` in a parent folder or `CARGO_TARGET_DIR`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.
+- Build output (it once filled the disk): every checkout builds into its own `target/` (and `target-ui/`, only to run the app you use, so rebuilds are not blocked by Windows locking the running exe). Never share one between checkouts: no `CARGO_TARGET_DIR` or `target-dir` that points outside your own, and no other target dir. Make a worktree with `pwsh -File scripts/new-worktree.ps1 NAME -Branch feat/NAME` (beside the main checkout, its `target/` copied from a warm one, incremental dev builds; release scripts and CI are not incremental). About 10 GB each; `pwsh -File scripts/target-cap.ps1` (`-DryRun` to look) removes the targets of worktrees that are gone and, over its cap, the longest unused.
 
 ## Done means
 
