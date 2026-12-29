@@ -519,6 +519,7 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }
+        ("GET", ["skill"] | ["command"]) => respond(&mut s, 200, &json!({"data": []})).await,
         _ => {
             respond(
                 &mut s,

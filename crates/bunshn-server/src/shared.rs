@@ -464,6 +464,7 @@ impl Link {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             job::prepare(&mut cmd);
+            job::skip_current_dir(&mut cmd);
             let mut child = cmd
                 .spawn()
                 .map_err(|e| other(format!("{program} could not start: {e}")))?;

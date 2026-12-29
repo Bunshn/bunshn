@@ -748,7 +748,8 @@ impl BunshnApp {
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::VoiceProgress(_)
             | EphemeralEvent::RestartToUpdate
-            | EphemeralEvent::AgentLimits(_) => return,
+            | EphemeralEvent::AgentLimits(_)
+            | EphemeralEvent::ListsSkills => return,
         }
         cx.notify();
     }

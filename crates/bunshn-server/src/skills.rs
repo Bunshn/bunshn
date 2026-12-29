@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use bunshn_protocol::Provider;
+use bunshn_protocol::{
+    Provider, SkillFrom, SkillInfo, SkillList, SkillState, SkillUse, SkillsAsked,
+};
 use serde_json::Value;
 
 use crate::store::provider_name;
@@ -126,7 +128,7 @@ pub fn opencode(res: &Value, dir: &str, home: &Path) -> Option<Vec<Skill>> {
         // `skill://…`: it comes with OpenCode or a plugin and is no file.
         let path = text(&s["path"]).filter(|p| !p.starts_with("skill://"));
         let origin = match &path {
-            Some(p) => prefix(&name).unwrap_or_else(|| by_path(p, dir, home)),
+            Some(p) => by_path_or_name(&name, p, dir, home),
             None => prefix(&name).unwrap_or(Origin::BuiltIn),
         };
         Some(Skill {
@@ -148,7 +150,10 @@ pub fn grok(res: &Value, dir: &str, home: &Path) -> Option<Vec<Skill>> {
         let path = text(&s["source"]["path"]);
         let origin = match s["source"]["type"].as_str() {
             Some("bundled") => Some(Origin::BuiltIn),
-            _ => prefix(&name).or_else(|| Some(by_path(path.as_deref()?, dir, home))),
+            _ => match &path {
+                Some(p) => Some(by_path_or_name(&name, p, dir, home)),
+                None => prefix(&name),
+            },
         };
         Some(Skill {
             aliases: Vec::new(),
@@ -202,6 +207,14 @@ fn by_path(path: &str, dir: &str, home: &Path) -> Origin {
     match project && owner != home {
         true => Origin::Project,
         false => Origin::You,
+    }
+}
+
+/// A project's skill stays the project's, whatever it calls itself.
+fn by_path_or_name(name: &str, path: &str, dir: &str, home: &Path) -> Origin {
+    match by_path(path, dir, home) {
+        Origin::Project => Origin::Project,
+        other => prefix(name).unwrap_or(other),
     }
 }
 
@@ -404,6 +417,65 @@ pub fn find(answers: &[(Provider, Answer)], me: Provider, query: &str) -> String
     out
 }
 
+/// Skills in one `SkillList`, and characters of a path in it: it has to fit a frame.
+const LIST_MAX: usize = 3000;
+const PATH_MAX: usize = 1000;
+
+/// The same list for a person (Settings > Skills). `waiting`: who has not answered yet. `closed`:
+/// who was asked without the project's own files.
+pub fn list(
+    answers: &[(Provider, Answer)],
+    waiting: &[Provider],
+    closed: &[Provider],
+) -> SkillList {
+    let mut skills: Vec<SkillInfo> = join(answers)
+        .into_iter()
+        .map(|e| {
+            let mut uses: Vec<SkillUse> = Vec::new();
+            for (provider, on) in e.uses {
+                if !uses.iter().any(|u| u.provider == provider) {
+                    let state = if on { SkillState::On } else { SkillState::Off };
+                    uses.push(SkillUse { provider, state });
+                }
+            }
+            let about = e.skill.about.as_deref().map(|a| clean(a, ABOUT_MAX));
+            SkillInfo {
+                name: clean(&e.skill.name, NAME_MAX),
+                about: about.filter(|a| !a.is_empty()),
+                from: match e.skill.origin {
+                    Some(Origin::Project) => SkillFrom::Project,
+                    Some(Origin::You | Origin::Synced) => SkillFrom::You,
+                    Some(Origin::Plugin(p)) => SkillFrom::Plugin(clean(&p, NAME_MAX)),
+                    Some(Origin::BuiltIn) => SkillFrom::BuiltIn,
+                    None => SkillFrom::Unknown,
+                },
+                // Left out rather than changed: it would name another file.
+                path: e.skill.path.filter(|p| {
+                    let seen = |c: char| !c.is_control() && !crate::notes::unseen(c);
+                    p.len() <= PATH_MAX && p.chars().all(seen)
+                }),
+                uses,
+            }
+        })
+        .collect();
+    skills.sort_by_cached_key(|s| s.name.to_lowercase());
+    skills.truncate(LIST_MAX);
+    let asked = answers.iter().map(|(provider, answer)| {
+        let waiting = waiting.contains(provider);
+        let why = answer.as_ref().err().filter(|_| !waiting);
+        SkillsAsked {
+            provider: *provider,
+            failed: why.map(|w| clean(w, NAME_MAX * 2)),
+            waiting,
+            closed: closed.contains(provider),
+        }
+    });
+    SkillList {
+        skills,
+        asked: asked.collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +561,51 @@ mod tests {
         assert!(said.contains("Usable in this thread: no, Codex does not list it."));
         let said = find(&saved(), Antigravity, "blender-export");
         assert!(said.contains("not known, as Antigravity did not answer"));
+    }
+
+    #[test]
+    fn the_page_gets_the_same_list() {
+        let got = list(&saved(), &[Grok], &[ClaudeCode]);
+        let of = |name: &'static str| got.skills.iter().filter(move |s| s.name == name);
+        let shared = of("blender-export").next().unwrap();
+        assert_eq!(shared.from, SkillFrom::You);
+        let on = |provider| SkillUse {
+            provider,
+            state: SkillState::On,
+        };
+        assert_eq!(shared.uses, [on(ClaudeCode), on(OpenCode)]);
+        assert_eq!(of("simplify").count(), 2);
+        assert_eq!(of("horror").next().unwrap().uses[0].state, SkillState::Off);
+        let names: Vec<_> = got.skills.iter().map(|s| s.name.to_lowercase()).collect();
+        assert!(names.is_sorted(), "{names:?}");
+        let who = |p| got.asked.iter().find(|a| a.provider == p).unwrap();
+        assert!(who(Grok).waiting && who(Grok).failed.is_none());
+        assert!(who(ClaudeCode).closed && !who(Codex).closed);
+        assert_eq!(who(Antigravity).failed.as_deref(), Some("not installed"));
+    }
+
+    #[test]
+    fn a_path_that_would_not_show_as_it_is_is_left_out() {
+        let skills = json!({"skills": [
+            {"name": "a", "source": {"path": "/s/\u{202e}dm.LLIKS/SKILL.md"}},
+            {"name": "b", "source": {"path": "/s/b\nc/SKILL.md"}},
+            {"name": "c", "source": {"path": "/my skills/c/SKILL.md"}},
+        ]});
+        let skills = grok(&skills, DIR, Path::new(HOME)).ok_or_else(String::new);
+        let got = list(&[(Grok, skills)], &[], &[]);
+        let paths: Vec<_> = got.skills.iter().map(|s| s.path.as_deref()).collect();
+        assert_eq!(paths, [None, None, Some("/my skills/c/SKILL.md")]);
+    }
+
+    #[test]
+    fn a_projects_skill_named_like_a_plugins_stays_the_projects() {
+        let at = r"D:\work\app\.grok\skills\x\SKILL.md";
+        let named = json!({"skills": [{"name": "plugin:skill", "source": {"path": at}}]});
+        let from = |s: Option<Vec<Skill>>| s.unwrap()[0].origin.clone();
+        let home = Path::new(HOME);
+        assert_eq!(from(grok(&named, DIR, home)), Some(Origin::Project));
+        let named = json!({"data": [{"id": "plugin:skill", "path": at}]});
+        assert_eq!(from(opencode(&named, DIR, home)), Some(Origin::Project));
     }
 
     #[test]

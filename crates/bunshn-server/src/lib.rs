@@ -106,6 +106,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HELLO: u32 = 4096;
 const MAX_STRANGERS: usize = 64;
 
+/// How long `ListSkills` waits for the harnesses before it answers without the others.
+const SKILLS_WAIT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -1094,19 +1097,7 @@ impl Core {
                 project_id,
                 provider,
             } => {
-                let dir = {
-                    let store = lock(&self.store);
-                    let p = store.projects()?.into_iter().find(|p| p.id == project_id);
-                    let p = p.ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
-                    match p.path.is_empty() {
-                        true => store
-                            .data_dir()
-                            .join("threads")
-                            .to_string_lossy()
-                            .into_owned(),
-                        false => p.path,
-                    }
-                };
+                let dir = self.listed_dir(&project_id)?;
                 let listed = self
                     .listing(provider, &project_id, dir)
                     .await
@@ -1117,6 +1108,13 @@ impl Core {
                 let mut list = listed.commands;
                 commands::add_own(provider, &mut list);
                 Ok(Response::Commands(list))
+            }
+            Request::ListSkills { project_id, again } => {
+                let dir = self.listed_dir(&project_id)?;
+                if again {
+                    self.commands.forget_dir(&dir);
+                }
+                Ok(Response::Skills(self.skill_list(&project_id, &dir).await))
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
@@ -1576,6 +1574,71 @@ impl Core {
         }
     }
 
+    /// The folder a project's harnesses are asked in.
+    fn listed_dir(&self, project: &bunshn_protocol::ProjectId) -> Result<String, ProtoError> {
+        let store = lock(&self.store);
+        let p = store.projects()?.into_iter().find(|p| p.id == *project);
+        let p = p.ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+        Ok(match p.path.is_empty() {
+            true => store
+                .data_dir()
+                .join("threads")
+                .to_string_lossy()
+                .into_owned(),
+            false => p.path,
+        })
+    }
+
+    /// The skills of the harnesses that have answered in [`SKILLS_WAIT`]. The others are asked on:
+    /// what they say is kept for the next request.
+    async fn skill_list(
+        &self,
+        project: &bunshn_protocol::ProjectId,
+        dir: &str,
+    ) -> bunshn_protocol::SkillList {
+        let until = tokio::time::Instant::now() + SKILLS_WAIT;
+        let ask = async |p: Provider| {
+            let bin = match self.bin(p) {
+                Ok(bin) => bin,
+                Err(e) => return (p, Err(e.message), false, false),
+            };
+            let gate = self.commands.gate(p, dir);
+            let due = self.commands.cached(p, dir).is_none_or(|(_, stale)| stale);
+            if due && let Ok(probing) = gate.clone().try_lock_owned() {
+                let (cache, codex) = (self.commands.clone(), self.codex.clone());
+                let mut withdrawn = cache.withdrawn(p);
+                // Each harness's own yes, and after `withdrawn`: one taken back meanwhile counts.
+                let (open, held) = self.asks_project(p, project, dir).await;
+                let dir = dir.to_owned();
+                tokio::spawn(async move {
+                    let _probing = probing;
+                    let probe = commands::probe(p, &bin, &dir, (open, held), &codex);
+                    if let Some(res) = withdrawn.unless(probe).await {
+                        cache.store_new(p, &dir, &res, &withdrawn);
+                    }
+                });
+            }
+            // Held while someone asks the harness.
+            let answered = tokio::time::timeout_at(until, gate.lock()).await.is_ok();
+            match self.commands.cached(p, dir) {
+                Some((l, _)) => (p, l.failed.map_or(Ok(l.skills), Err), !answered, l.closed),
+                None => (p, Ok(Vec::new()), true, false),
+            }
+        };
+        let all: [_; 5] = tokio::join!(
+            ask(Provider::ClaudeCode),
+            ask(Provider::Codex),
+            ask(Provider::OpenCode),
+            ask(Provider::Grok),
+            ask(Provider::Antigravity),
+        )
+        .into();
+        let waiting: Vec<_> = all.iter().filter(|a| a.2).map(|a| a.0).collect();
+        let closed: Vec<_> = all.iter().filter(|a| a.3).map(|a| a.0).collect();
+        let answers = all.map(|(p, answer, ..)| (p, answer));
+        skills::list(&answers, &waiting, &closed)
+    }
+
     /// The harness's completions (and Claude's models and agents) in `dir`, from cache at once;
     /// an old list is refreshed in the background.
     async fn listing(
@@ -1591,10 +1654,10 @@ impl Core {
             if stale && let Ok(probing) = gate.try_lock_owned() {
                 let (cache, codex) = (self.commands.clone(), self.codex.clone());
                 let mut withdrawn = cache.withdrawn(provider);
-                let open = self.lists_project(provider, project, &dir).await;
+                let (open, held) = self.asks_project(provider, project, &dir).await;
                 tokio::spawn(async move {
                     let _probing = probing;
-                    let probe = commands::probe(provider, &bin, &dir, open, &codex);
+                    let probe = commands::probe(provider, &bin, &dir, (open, held), &codex);
                     if let Some(res) = withdrawn.unless(probe).await {
                         cache.store_new(provider, &dir, &res, &withdrawn);
                     }
@@ -1621,8 +1684,8 @@ impl Core {
         }
         loop {
             let mut withdrawn = self.commands.withdrawn(provider);
-            let open = self.lists_project(provider, project, dir).await;
-            let probe = commands::probe(provider, bin, dir, open, &self.codex);
+            let (open, held) = self.asks_project(provider, project, dir).await;
+            let probe = commands::probe(provider, bin, dir, (open, held), &self.codex);
             if let Some(res) = withdrawn.unless(probe).await {
                 // A failure too, so waiters and repeat asks don't probe again until it is old.
                 self.commands.store_new(provider, dir, &res, &withdrawn);
@@ -2414,6 +2477,8 @@ async fn serve_connection(
     let limits = lock(&core.store).agent_limits();
     let limits = ServerMsg::Ephemeral(EphemeralEvent::AgentLimits(limits));
     write_frame(&mut send, &limits).await?;
+    let skills = ServerMsg::Ephemeral(EphemeralEvent::ListsSkills);
+    write_frame(&mut send, &skills).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2613,7 +2678,8 @@ impl Follows {
             | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::PlanLimitsChanged(_)
             | EphemeralEvent::VoiceProgress(_)
-            | EphemeralEvent::AgentLimits(_) => true,
+            | EphemeralEvent::AgentLimits(_)
+            | EphemeralEvent::ListsSkills => true,
         }
     }
 }
@@ -2668,6 +2734,7 @@ fn lane(req: &Request) -> Lane {
         | Request::SetSharedTool { .. }
         | Request::FindSharedTools
         | Request::ListCommands { .. }
+        | Request::ListSkills { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
         | Request::PlanLimits { .. }

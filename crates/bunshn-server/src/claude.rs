@@ -408,6 +408,7 @@ impl ClaudeAdapter {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         crate::job::prepare_agent(&mut cmd);
+        crate::job::skip_current_dir(&mut cmd);
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");

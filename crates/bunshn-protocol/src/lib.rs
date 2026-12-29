@@ -586,6 +586,65 @@ pub struct HarnessInfo {
     pub version: Option<String>,
 }
 
+/// `SkillsAsked::failed` of a harness that the server's computer does not have.
+pub const NOT_INSTALLED: &str = "not installed";
+
+/// The skills the harnesses have in one folder (see `Request::ListSkills`). Names and descriptions
+/// are written by whoever made the skill.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillList {
+    /// By name. The same file in two harnesses is one entry, the same name in two places two.
+    pub skills: Vec<SkillInfo>,
+    pub asked: Vec<SkillsAsked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsAsked {
+    pub provider: Provider,
+    /// Why it did not answer.
+    pub failed: Option<String>,
+    /// It has not answered yet.
+    pub waiting: bool,
+    /// It leaves out what waits for the user's trust in the project.
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub about: Option<String>,
+    pub from: SkillFrom,
+    /// Its `SKILL.md`, on the server's computer.
+    pub path: Option<String>,
+    /// The harnesses that list it.
+    pub uses: Vec<SkillUse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUse {
+    pub provider: Provider,
+    pub state: SkillState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillFrom {
+    Project,
+    You,
+    Plugin(String),
+    BuiltIn,
+    Shared,
+    /// The harness does not say.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillState {
+    On,
+    Off,
+    /// For the user's yes.
+    Waits,
+}
+
 /// A model a harness offers (see `Request::ListModels`). `id` is what `Thread.model` holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -2539,6 +2598,15 @@ pub enum Request {
         warm: Option<u32>,
         priority: Option<AgentPriority>,
     },
+    /// The skills of every harness for a project's folder (appended, v40). Responds `Skills` within
+    /// a second or so; while a harness in `SkillList::asked` is `waiting`, ask again for the rest.
+    /// Send only to a server that announced it (`EphemeralEvent::ListsSkills`).
+    ListSkills {
+        project_id: ProjectId,
+        /// Do not use the kept lists: for the first ask only. With it on the asks for the rest,
+        /// every one starts the harnesses again.
+        again: bool,
+    },
 }
 
 /// Where `Request::MoveThread` goes.
@@ -3151,6 +3219,7 @@ impl Request {
             | Request::CancelVoiceDownload
             | Request::RemoveVoice
             | Request::ListCommands { .. }
+            | Request::ListSkills { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::RemoveProjectStashed { .. }
@@ -3350,6 +3419,7 @@ pub enum Response {
     /// Appended, v40.
     MovePreview(MovePreview),
     AgentLimits(AgentLimits),
+    Skills(SkillList),
 }
 
 /// What one file of a project offers as actions.
@@ -3851,6 +3921,8 @@ pub enum EphemeralEvent {
     /// Sent once on each connection, so a client knows this server has these settings and may
     /// ask for and change them. Older clients skip it.
     AgentLimits(AgentLimits),
+    /// Sent once on each connection: this server answers `Request::ListSkills`.
+    ListsSkills,
 }
 
 /// The files that `Request::Speak` needs for one voice.
