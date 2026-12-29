@@ -132,6 +132,13 @@ impl Inner {
         self.request(req, Pending::Helpers(thread_id));
     }
 
+    /// The app is on the screen again: nothing was told of the helpers meanwhile.
+    pub fn helpers_back(&mut self) {
+        self.state.helpers.listed = None;
+        self.ask_helper();
+        self.list_helpers();
+    }
+
     /// Ask for what is new of the helper on screen, and of the one it was opened from.
     pub fn ask_helper(&mut self) {
         self.ask_view(0);

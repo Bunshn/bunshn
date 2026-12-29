@@ -223,6 +223,17 @@ fn nothing_is_asked_in_the_background() {
     assert_eq!(asked(&phone).len(), 1);
 }
 
+/// Nothing is followed while the app is closed, so what changed then is asked for.
+#[test]
+fn helpers_are_asked_for_again_as_the_app_comes_back() {
+    let phone = phone(true, &["h"]);
+    assert_eq!(asked(&phone).len(), 1);
+    phone.core.shown(false);
+    phone.core.shown(true);
+    let again = asked(&phone);
+    assert!(matches!(&again[..], [(_, Request::GetHelpers { .. })]));
+}
+
 #[test]
 fn back_from_a_helper_of_a_helper_goes_up_one() {
     let phone = phone(true, &["h"]);

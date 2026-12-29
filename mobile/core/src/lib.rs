@@ -1915,6 +1915,7 @@ impl Core {
             me.follow();
             me.commands_back();
             me.load(true);
+            me.helpers_back();
         } else {
             let State { threads, logs, .. } = &mut me.state;
             for t in threads.iter().filter(|t| t.status != ThreadStatus::Idle) {

@@ -672,8 +672,10 @@ impl ClaudeAdapter {
         // Its tools and background agents ended with it.
         let mut open: Vec<String> = st.agent_calls.drain().collect();
         open.extend(st.tool_calls.drain());
-        // Helpers have steps of their own to end, and say that they were stopped.
-        let gone = lock(&self.0.store).helpers_gone(&s.thread_id, |_| false);
+        // Helpers have steps of their own to end, and say that they were stopped. Not those of a
+        // process that took this one's place.
+        let gone =
+            lock(&self.0.store).helpers_gone(&s.thread_id, |id| !open.iter().any(|o| o == id));
         open.retain(|id| !gone.contains(id));
         let ended = open.into_iter().map(|call_id| Event::ToolCallFinished {
             thread_id: s.thread_id.clone(),
@@ -724,7 +726,7 @@ impl ClaudeAdapter {
             .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
         // Its helpers end with the turn; background agents work on.
-        let gone = lock(&self.0.store).helpers_gone(&s.thread_id, |id| st.agent_calls.contains(id));
+        let gone = lock(&self.0.store).helpers_gone(&s.thread_id, |id| !st.tool_calls.contains(id));
         st.tool_calls.retain(|id| !gone.contains(id));
         // A call without a result by now gets none.
         events.extend(
