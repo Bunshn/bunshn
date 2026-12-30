@@ -147,6 +147,10 @@ They cannot sign. Installed desktops, `install.ps1` and `install.sh` take only w
 download by hand checks nothing. `gh attestation verify` (below) does. An old release that is marked
 "latest" is still signed, so a first install would take it.
 
+To remove a release or tag that you did not make (admin): look at it first (`gh release view TAG`),
+then `gh release delete TAG --yes`. Delete the tag only if it is not yours either:
+`git push --delete origin TAG`, and `git tag -d TAG` where it was fetched.
+
 Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
 workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
 `Cargo.lock`, `build.rs` files and the Gradle files under `mobile/android`.
