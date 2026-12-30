@@ -44,7 +44,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    fn matches(self, t: &Thread) -> bool {
+    pub(crate) fn matches(self, t: &Thread) -> bool {
         let s = t.status;
         match self {
             // A settled one is back in its place while it asks.

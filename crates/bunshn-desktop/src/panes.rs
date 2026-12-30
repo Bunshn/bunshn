@@ -2,6 +2,7 @@
 //! dock. Where each goes is `places_grid.rs`; this keeps that tree and the dock alike, saves it per
 //! chat, and draws each panel as a view of its own.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::msgbox::Seat;
 use crate::places_grid::{LEAST, Node, grid};
 use crate::settings::PanelTab;
-use crate::sidebar::icon;
+use crate::sidebar::{Filter, icon};
 use crate::theme::{palette, text};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, helpers};
@@ -77,6 +78,28 @@ struct TextDraw {
     pending: bool,
     chat: bool,
     panes: HashSet<Key>,
+}
+
+/// What the menu of the Threads tab lists: each row with its depth, then the finished ones.
+#[derive(Default)]
+pub(crate) struct MenuRows<'a> {
+    pub shown: Vec<(usize, &'a Thread)>,
+    pub finished: Vec<&'a Thread>,
+    pub needs: usize,
+    pub working: usize,
+}
+
+/// A row of the menu with those under it: its depth, where it sorts, and the rows.
+type Tree<'a> = (usize, (u8, Reverse<i64>), Vec<(usize, &'a Thread)>);
+
+/// The button of the menu says what is active, what needs the user before what works.
+fn threads_label(needs: usize, working: usize) -> String {
+    match (needs, working) {
+        (0, 0) => "Threads".into(),
+        (0, n) => format!("Threads {n} working"),
+        (1, _) => "Threads 1 needs you".into(),
+        (n, _) => format!("Threads {n} need you"),
+    }
 }
 
 #[derive(Default)]
@@ -1089,7 +1112,8 @@ impl BunshnApp {
     /// The Threads tab: the menu of all threads under the chat, then the panels.
     pub(crate) fn render_threads_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let count = self.threads_below().len();
+        let rows = self.menu_rows();
+        let label = threads_label(rows.needs, rows.working);
         let app = cx.entity();
         let bar = div()
             .flex()
@@ -1101,11 +1125,13 @@ impl BunshnApp {
             .border_color(pal.border)
             .child(
                 Button::new("threads-menu")
-                    .label(format!("Threads {count}"))
+                    .label(label)
                     .ghost()
                     .small()
                     .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, cx| Self::threads_menu(&app, menu, cx)),
+                    .dropdown_menu(move |menu, window, cx| {
+                        Self::threads_menu(&app, menu, window, cx)
+                    }),
             );
         let hears = cx.entity();
         let room = canvas(
@@ -1176,45 +1202,111 @@ impl BunshnApp {
     fn threads_menu(
         app: &Entity<Self>,
         menu: gpui_kit::component::menu::PopupMenu,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
     ) -> gpui_kit::component::menu::PopupMenu {
         let its = app.read(cx);
         let now = crate::timeline::now_ms();
+        let rows = its.menu_rows();
         let mut menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
-        for (depth, t) in its.threads_below() {
-            let w = its.thread_worker(t);
-            let (title, time, read) = (t.title.clone(), w.time(now), t.unread_at.is_none());
-            let (state, id, app) = (w.state, t.id.clone(), app.clone());
-            let shown = its.kids.panes.has(&t.id);
-            let item = PopupMenuItem::element(move |_, cx| {
-                let pal = palette(cx);
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(depth as f32 * 14.))
-                    .child(crate::workers::state_mark(state, read, &pal))
-                    .child(div().max_w(px(240.)).truncate().child(title.clone()))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(time.clone()),
-                    )
-            })
-            .checked(shown)
-            .on_click(move |_, window, cx| {
-                app.update(cx, |app, cx| app.open_kid_panel(id.clone(), window, cx));
+        if rows.shown.is_empty() {
+            menu = menu.item(PopupMenuItem::label("Nothing working or recently finished"));
+        }
+        for (depth, t) in rows.shown {
+            menu = menu.item(its.menu_row(app, depth, t, now));
+        }
+        if !rows.finished.is_empty() {
+            let label = format!("Finished ({})", rows.finished.len());
+            let app = app.clone();
+            menu = menu.submenu(label, window, cx, move |mut menu, _, cx| {
+                menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
+                let its = app.read(cx);
+                for t in its.menu_rows().finished {
+                    menu = menu.item(its.menu_row(&app, 0, t, now));
+                }
+                menu
             });
-            menu = menu.item(item);
         }
         let app = app.clone();
         menu.separator()
             .item(PopupMenuItem::new("Tidy").on_click(move |_, window, cx| {
                 app.update(cx, |app, cx| app.tidy_panes(window, cx));
             }))
+    }
+
+    /// The menu's rows: threads that need the user, then working ones, then the rest with the
+    /// newest activity first, each with those under it. Of the finished ones only the last 5 and
+    /// those with a panel show; the settled and the older ones are behind one row.
+    pub(crate) fn menu_rows(&self) -> MenuRows<'_> {
+        let below = self.threads_below();
+        let mut idle: Vec<&Thread> = (below.iter().map(|(_, t)| *t))
+            .filter(|t| Filter::Idle.matches(t))
+            .collect();
+        idle.sort_by_key(|t| Reverse(t.updated_at));
+        let recent: HashSet<&ThreadId> = idle.iter().take(5).map(|t| &t.id).collect();
+        let mut rows = MenuRows::default();
+        // From the last up, so that what is under a thread is done before it.
+        let mut trees: Vec<Tree> = Vec::new();
+        for (depth, t) in below.into_iter().rev() {
+            let from = trees
+                .iter()
+                .rposition(|x| x.0 <= depth)
+                .map_or(0, |i| i + 1);
+            let mut under = trees.split_off(from);
+            under.sort_by_key(|x| x.1);
+            let rank = if Filter::NeedsYou.matches(t) {
+                rows.needs += 1;
+                0
+            } else if Filter::Working.matches(t) {
+                rows.working += 1;
+                1
+            } else {
+                2
+            };
+            let keep = rank < 2 || recent.contains(&t.id) || self.kids.panes.has(&t.id);
+            if !keep && under.is_empty() {
+                rows.finished.push(t);
+                continue;
+            }
+            let own = (rank, Reverse(t.updated_at));
+            let place = under.iter().map(|x| x.1).fold(own, Ord::min);
+            let mut tree = vec![(depth, t)];
+            tree.extend(under.into_iter().flat_map(|x| x.2));
+            trees.push((depth, place, tree));
+        }
+        trees.sort_by_key(|x| x.1);
+        rows.shown = trees.into_iter().flat_map(|x| x.2).collect();
+        rows.finished.sort_by_key(|t| Reverse(t.updated_at));
+        rows
+    }
+
+    fn menu_row(&self, app: &Entity<Self>, depth: usize, t: &Thread, now: i64) -> PopupMenuItem {
+        let w = self.thread_worker(t);
+        let (title, time, read) = (t.title.clone(), w.time(now), t.unread_at.is_none());
+        let (state, id, app) = (w.state, t.id.clone(), app.clone());
+        let shown = self.kids.panes.has(&t.id);
+        PopupMenuItem::element(move |_, cx| {
+            let pal = palette(cx);
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(depth as f32 * 14.))
+                .child(crate::workers::state_mark(state, read, &pal))
+                .child(div().max_w(px(240.)).truncate().child(title.clone()))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(time.clone()),
+                )
+        })
+        .checked(shown)
+        .on_click(move |_, window, cx| {
+            app.update(cx, |app, cx| app.open_kid_panel(id.clone(), window, cx));
+        })
     }
 
     /// A panel: its thread's chat, then a box to message it. Of an agent, its steps alone.
