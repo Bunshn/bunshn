@@ -957,6 +957,8 @@ fn remove_worktree(
     crate::setup::halt(store, thread_id)?;
     lock(store).take_back_waiting(thread_id)?;
     let switched = lock(store).switched(thread_id)?;
+    let cp = lock(store).checkpoints();
+    cp.make_way(&ctx.thread.project_id.0);
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),
         Path::new(path),

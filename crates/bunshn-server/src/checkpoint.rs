@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, TryLockResult,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -31,6 +31,14 @@ use crate::{
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a prompt waits for the snapshot before its turn.
+pub const BEFORE_LIMIT: Duration = Duration::from_secs(5);
+/// How long the end of a turn, and with it the queue, waits for the snapshot after it.
+const AFTER_LIMIT: Duration = Duration::from_secs(15);
+/// How long a snapshot goes on that came too late for its turn, see [`Limit::late`].
+const WARM_LIMIT: Duration = Duration::from_secs(600);
+/// How long none goes on in a folder where that was not enough: each would read it all again.
+const WARM_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// Git output kept per command; the rest is discarded.
 pub(crate) const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// What snapshots leave out: `.git` (without a slash, so a worktree's `.git` file too), and the
@@ -98,6 +106,41 @@ struct Undoing {
     delete: Vec<Vec<u8>>,
 }
 
+/// How long a snapshot may take.
+#[derive(Debug, Clone, Copy)]
+pub struct Limit {
+    /// Its turn waits for it until then.
+    pub by: Instant,
+    /// How long it goes on after that. It is no use to its turn then, as the agent may be changing
+    /// files, but the index it leaves makes the next one fast.
+    pub late: Duration,
+}
+
+impl Limit {
+    fn within(time: Duration) -> Self {
+        Self {
+            by: Instant::now() + time,
+            late: Duration::ZERO,
+        }
+    }
+
+    fn end(&self) -> Instant {
+        self.by + self.late
+    }
+}
+
+/// A command or a lock took longer than it may.
+#[derive(Debug)]
+struct TimedOut(u64);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command timed out after {}s", self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 pub struct Checkpoints {
     root: PathBuf,
     /// One lock per project: the shadow index is shared by all operations on it.
@@ -124,11 +167,21 @@ struct Repo {
     index: PathBuf,
     /// No hook runs for a snapshot or a rewind.
     quiet: crate::git::Quiet,
+    /// Of the snapshot at work. Without one each command has [`GIT_TIMEOUT`].
+    limit: Option<(Limit, Arc<Locks>)>,
 }
 
 impl Repo {
     fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
-        run(self.cmd(args), stdin)
+        let cmd = self.cmd(args);
+        let Some((limit, locks)) = &self.limit else {
+            return run(cmd, stdin);
+        };
+        let left = limit.end().saturating_duration_since(Instant::now());
+        // A late one makes way for what needs the project alone.
+        let stop = || Instant::now() >= limit.by && locks.wanted.load(Ordering::SeqCst) > 0;
+        // Not kept: a git that outlives the server would work on the index beside the next one's.
+        collect(cmd, stdin, left, false, drain, &stop)
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -146,6 +199,9 @@ impl Repo {
             "commit.gpgsign=false",
             "-c",
             "gc.auto=0",
+            // Without the hash `is_whole` knows nothing.
+            "-c",
+            "index.skipHash=false",
         ])
         .args(self.quiet.args())
         .args(args)
@@ -174,8 +230,20 @@ impl Repo {
     /// Stage the whole work tree into the private index and write it as a tree.
     fn write_tree(&self) -> Result<String> {
         // Nobody else uses this index now: this one is of a git that was killed.
-        let _ = std::fs::remove_file(self.index.with_extension("lock"));
+        let lock = self.index.with_extension("lock");
+        let _ = std::fs::remove_file(&lock);
+        if lock.exists() {
+            bail!("another git still works on the index");
+        }
+        if self.index.exists() && !is_whole(&self.index) {
+            eprintln!("checkpoint: the index is damaged; starting a new one");
+            std::fs::remove_file(&self.index)?;
+        }
         self.stage().or_else(|e| {
+            // Nothing is wrong with the index, and the next snapshot needs it to be faster.
+            if e.is::<TimedOut>() {
+                return Err(e);
+            }
             // An index can be broken, or name files that `maintain` dropped: start a new one.
             eprintln!("checkpoint: {e:#}");
             let _ = std::fs::remove_file(&self.index);
@@ -188,6 +256,10 @@ impl Repo {
         self.leave_nested()?;
         // A file git cannot read (locked, permissions) must not sink the snapshot.
         let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
+        // Only 1 is that. After any other the index is not of now, and `write-tree` would take it.
+        if !matches!(add.code, Some(0 | 1)) {
+            bail!("git add: {}", add.stderr.trim());
+        }
         if !add.ok {
             eprintln!("checkpoint: git add: {}", add.stderr.trim());
         }
@@ -279,6 +351,7 @@ impl Repo {
             index: dir.join("index"),
             work_tree,
             quiet: self.quiet.clone(),
+            limit: None,
         };
         let list = then.git(&["ls-tree", "-r", "-z", "--name-only", commit], None)?;
         if !list.ok {
@@ -344,6 +417,22 @@ impl Repo {
         self.ok(&["update-ref", &reference, &saved])?;
         Ok(tree)
     }
+}
+
+/// Whether the index ends with the hash of all that stands before it. Git does not look, and from
+/// one that lost its end it can write a tree without some of the files.
+fn is_whole(index: &Path) -> bool {
+    use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
+    let Ok(all) = std::fs::read(index) else {
+        return false;
+    };
+    // The second is of a user whose new repositories use SHA-256.
+    [&SHA1_FOR_LEGACY_USE_ONLY, &SHA256]
+        .into_iter()
+        .any(|hash| {
+            let at = all.len().checked_sub(hash.output_len());
+            at.is_some_and(|at| digest(hash, &all[..at]).as_ref() == &all[at..])
+        })
 }
 
 /// The names of the repositories right inside `dir`.
@@ -463,7 +552,7 @@ fn collect(
 ) -> Result<Output> {
     // On a busy computer it could be done before it is killed.
     if timeout.is_zero() {
-        bail!("command timed out after 0s");
+        return Err(TimedOut(0).into());
     }
     #[cfg(windows)]
     {
@@ -512,7 +601,7 @@ fn collect(
         tree.kill();
         let _ = child.kill();
         let _ = child.wait();
-        bail!("command timed out after {}s", timeout.as_secs());
+        return Err(TimedOut(timeout.as_secs()).into());
     };
     Ok(Output {
         ok: status.success(),
@@ -548,19 +637,57 @@ struct Locks {
     indexes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// How many wait for `project`: [`Checkpoints::maintain`] makes way for them.
     waiting: AtomicUsize,
+    /// How many of them want it alone: a late snapshot makes way for those ([`Repo::git`]).
+    wanted: AtomicUsize,
+    /// The work trees that a late snapshot did not get through, and when it gave up.
+    gave_up: Mutex<HashMap<PathBuf, Instant>>,
+}
+
+/// The guard, unless another has the lock.
+fn taken<G>(tried: TryLockResult<G>) -> Option<G> {
+    match tried {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Try for a lock until `by`. The locks of the standard library cannot wait for a time.
+fn lock_by<G>(by: Instant, tried: impl Fn() -> TryLockResult<G>) -> Result<G> {
+    loop {
+        if let Some(guard) = taken(tried()) {
+            return Ok(guard);
+        }
+        if Instant::now() >= by {
+            return Err(anyhow::Error::new(TimedOut(0)).context("the checkpoints are in use"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Locks {
-    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+    fn shared(&self, by: Instant) -> Result<RwLockReadGuard<'_, ()>> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let guard = self.project.read().unwrap_or_else(|p| p.into_inner());
+        let guard = lock_by(by, || self.project.try_read());
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         guard
     }
 
     fn alone(&self) -> RwLockWriteGuard<'_, ()> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.wanted.fetch_add(1, Ordering::SeqCst);
         let guard = self.project.write().unwrap_or_else(|p| p.into_inner());
+        self.wanted.fetch_sub(1, Ordering::SeqCst);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// [`Self::alone`], or an error after `by`.
+    fn alone_by(&self, by: Instant) -> Result<RwLockWriteGuard<'_, ()>> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.wanted.fetch_add(1, Ordering::SeqCst);
+        let guard = lock_by(by, || self.project.try_write());
+        self.wanted.fetch_sub(1, Ordering::SeqCst);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         guard
     }
@@ -584,6 +711,23 @@ impl Checkpoints {
         locks.entry(project_id.to_owned()).or_default().clone()
     }
 
+    /// End the late snapshots in the project: Windows deletes no folder that a git works in. No turn
+    /// may begin meanwhile in the one that is to go.
+    pub fn make_way(&self, project_id: &str) {
+        let by = Instant::now() + AFTER_LIMIT;
+        drop(self.locks_of(project_id).alone_by(by));
+    }
+
+    /// How long a snapshot of `target` may go on that comes too late.
+    fn late(&self, target: &Target) -> Duration {
+        let locks = self.locks_of(&target.project_id);
+        let gave_up = locks.gave_up.lock().unwrap_or_else(|p| p.into_inner());
+        match gave_up.get(&target.path) {
+            Some(at) if at.elapsed() < WARM_AGAIN => Duration::ZERO,
+            _ => WARM_LIMIT,
+        }
+    }
+
     /// Whether [`Self::repo`] has nothing to write.
     fn is_ready(&self, target: &Target) -> bool {
         let git_dir = self.root.join(format!("{}.git", target.project_id));
@@ -602,6 +746,7 @@ impl Checkpoints {
             git_dir,
             work_tree: target.path.clone(),
             quiet: crate::git::Quiet::unasked(&target.path)?,
+            limit: None,
         };
         if !repo.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.root)?;
@@ -640,6 +785,7 @@ impl Checkpoints {
             work_tree: PathBuf::from(folder),
             git_dir: main.git_dir,
             quiet: main.quiet,
+            limit: None,
         })
     }
 
@@ -654,6 +800,7 @@ impl Checkpoints {
             work_tree: git_dir.clone(),
             quiet: crate::git::Quiet::of(&git_dir).ok()?,
             git_dir,
+            limit: None,
         })
     }
 
@@ -710,7 +857,10 @@ impl Checkpoints {
     pub fn maintain(&self, project_id: &str, busy: bool) {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         let locks = self.locks_of(project_id);
-        let _guard = locks.alone();
+        // It does not wait: a late snapshot can take minutes, and all others would wait behind this.
+        let Some(_guard) = taken(locks.project.try_write()) else {
+            return;
+        };
         // The project may have been removed since the turn ended.
         let Some(repo) = self.existing(project_id, "none") else {
             return;
@@ -761,31 +911,55 @@ impl Checkpoints {
         }
     }
 
-    /// Record the work tree as a commit under `refs/bunshn/<thread>/<turn>/<which>`.
+    /// Record the work tree as a commit under `refs/bunshn/<thread>/<turn>/<which>`. One that comes
+    /// after `limit.by` has its ref all the same: without it `maintain` would drop files that the
+    /// index names.
     pub fn snapshot(
         &self,
         target: &Target,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         which: &str,
+        limit: Limit,
+    ) -> Result<String> {
+        let done = self.record(target, thread_id, turn_id, which, limit);
+        if !limit.late.is_zero() && Instant::now() >= limit.end() && done.is_err() {
+            let locks = self.locks_of(&target.project_id);
+            let mut gave_up = locks.gave_up.lock().unwrap_or_else(|p| p.into_inner());
+            gave_up.insert(target.path.clone(), Instant::now());
+        }
+        done
+    }
+
+    fn record(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        which: &str,
+        limit: Limit,
     ) -> Result<String> {
         let locks = self.locks_of(&target.project_id);
-        let mut shared = locks.shared();
+        let mut shared = locks.shared(limit.by)?;
         if !self.is_ready(target) {
             drop(shared);
-            let alone = locks.alone();
+            let alone = locks.alone_by(limit.by)?;
             self.repo(target)?;
             drop(alone);
-            shared = locks.shared();
+            shared = locks.shared(limit.by)?;
         }
-        // The thread's index is one snapshot's at a time.
+        // The thread's index is one snapshot's at a time. Only a late one keeps it for long.
         let index = locks.index(&target.thread_id);
-        let _mine = index.lock().unwrap_or_else(|p| p.into_inner());
+        let _mine = lock_by(limit.by, || index.try_lock())?;
         let _shared = shared;
-        let repo = self.repo(target)?;
+        let limited = |repo: Repo| Repo {
+            limit: Some((limit, locks.clone())),
+            ..repo
+        };
+        let repo = limited(self.repo(target)?);
         let mut message = format!("bunshn {} {} {which}", thread_id.0, turn_id.0);
         let folders = (0..target.folders.len())
-            .map(|n| self.folder_repo(target, n))
+            .map(|n| self.folder_repo(target, n).map(limited))
             .collect::<Result<Vec<_>>>()?;
         // All at once: each has an index and refs of its own, and the turn waits for them.
         let (tree, taken) = std::thread::scope(|s| {
@@ -807,6 +981,8 @@ impl Checkpoints {
             // One that fails must not cost the others their snapshot.
             match taken.unwrap_or_else(|_| Err(anyhow::anyhow!("the snapshot panicked"))) {
                 Ok(commit) => message += &format!("\n{FOLDER}{commit} {folder}"),
+                // A rewind would pass over what the turn did there.
+                Err(e) if e.is::<TimedOut>() => return Err(e),
                 Err(e) => eprintln!("checkpoint: {folder}: {e:#}"),
             }
         }
@@ -841,8 +1017,15 @@ impl Checkpoints {
     }
 
     /// How many files, added and removed lines [`Self::diff`] would show, without making it.
-    fn count(&self, target: &Target, from: &str, to: &str) -> Result<(u32, u32, u32)> {
-        let repo = self.repo(target)?;
+    fn count(
+        &self,
+        target: &Target,
+        from: &str,
+        to: &str,
+        limit: Limit,
+    ) -> Result<(u32, u32, u32)> {
+        let mut repo = self.repo(target)?;
+        repo.limit = Some((limit, self.locks_of(&target.project_id)));
         let mut pairs = vec![(from.to_owned(), to.to_owned())];
         for (folder, to) in repo.folders_of(to)? {
             pairs.extend(Self::first_with(&repo, &[from.to_owned()], &folder)?.map(|f| (f, to)));
@@ -1641,16 +1824,23 @@ pub fn rewind(
     Ok(Response::Ok)
 }
 
-/// Snapshot the work tree as it is before the turn. A failure is logged and the turn runs without
-/// a checkpoint.
-pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) {
+/// Snapshot the work tree as it is before the turn, whose agent starts at `by` at the latest. A
+/// failure is logged and the turn runs without a checkpoint, as it does if this takes longer: the
+/// agent may have changed files by then.
+pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId, by: Instant) {
     // It only reads: what changes in the folder meanwhile is its parent's work.
     if ctx.thread.origin == Some(bunshn_protocol::ThreadOrigin::Side) {
         return;
     }
     let cp = lock(store).checkpoints();
     let branch = crate::git::current_branch(Path::new(&ctx.cwd));
-    match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
+    let target = ctx.target();
+    let late = cp.late(&target);
+    let limit = Limit { by, late };
+    match cp.snapshot(&target, &ctx.thread.id, turn_id, "before", limit) {
+        Ok(_) if Instant::now() >= by => {
+            eprintln!("checkpoint: before snapshot came too late; the turn has no checkpoint");
+        }
         Ok(commit) => lock(store).set_turn_before(turn_id, &commit, branch.as_deref()),
         Err(e) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
     }
@@ -1672,9 +1862,8 @@ pub fn recover(store: &Mutex<Store>) {
         let Some((target, before)) = target.zip(before) else {
             continue;
         };
-        match cp.snapshot(&target, &thread_id, &turn_id, "after") {
-            Ok(after) => {
-                let stats = stats(&cp, &target, &before, &after);
+        match snapshot_after(&cp, &target, &thread_id, &turn_id, &before, GIT_TIMEOUT) {
+            Ok((after, stats)) => {
                 if let Err(e) = lock(store).set_turn_after(&thread_id, &turn_id, &after, stats) {
                     eprintln!("checkpoint: recording a cut-off turn: {}", e.message);
                 }
@@ -1684,15 +1873,20 @@ pub fn recover(store: &Mutex<Store>) {
     }
 }
 
-/// Files changed, lines added and lines removed between two snapshots.
-fn stats(cp: &Checkpoints, target: &Target, before: &str, after: &str) -> (u32, u32, u32) {
-    match cp.count(target, before, after) {
-        Ok(counted) => counted,
-        Err(e) => {
-            eprintln!("checkpoint: summarising turn: {e:#}");
-            (0, 0, 0)
-        }
-    }
+/// Snapshot the work tree as it is after the turn. Also the files changed, lines added and lines
+/// removed since `before`: a turn that wrongly says it changed none would be passed over by a rewind.
+fn snapshot_after(
+    cp: &Checkpoints,
+    target: &Target,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+    before: &str,
+    time: Duration,
+) -> Result<(String, (u32, u32, u32))> {
+    let limit = Limit::within(time);
+    let after = cp.snapshot(target, thread_id, turn_id, "after", limit)?;
+    let stats = cp.count(target, before, &after, limit)?;
+    Ok((after, stats))
 }
 
 /// Persist provider events for a thread. A `TurnCompleted` among them is held back until the
@@ -1767,9 +1961,9 @@ fn finish_turn(
     let mut after = None;
     let mut stats = (0, 0, 0);
     if let (Some(cp), Some(target), Some(before)) = (&cp, &target, &before) {
-        match cp.snapshot(target, thread_id, &turn_id, "after") {
-            Ok(commit) => {
-                stats = self::stats(cp, target, before, &commit);
+        match snapshot_after(cp, target, thread_id, &turn_id, before, AFTER_LIMIT) {
+            Ok((commit, counted)) => {
+                stats = counted;
                 after = Some(commit);
             }
             Err(e) => eprintln!("checkpoint: after snapshot failed: {e:#}"),
@@ -1813,9 +2007,28 @@ mod tests {
         assert!(Path::new(system_curl().unwrap().get_program()).is_absolute());
     }
 
+    fn try_snap(cp: &Checkpoints, t: &Target, which: &str, limit: Limit) -> Result<String> {
+        let turn = TurnId(which.into());
+        cp.snapshot(t, &ThreadId("th".into()), &turn, which, limit)
+    }
+
     fn snap(cp: &Checkpoints, t: &Target, which: &str) -> String {
-        cp.snapshot(t, &ThreadId("th".into()), &TurnId(which.into()), which)
-            .unwrap()
+        try_snap(cp, t, which, Limit::within(GIT_TIMEOUT)).unwrap()
+    }
+
+    /// Every new `.slow` file keeps a snapshot in the repository `shadow` busy for `secs`.
+    fn slow_files(shadow: &Path, secs: u32) {
+        write(shadow, "info/attributes", "*.slow filter=slow\n");
+        let config = shadow.join("config");
+        let had = std::fs::read_to_string(&config).unwrap();
+        let slow = format!("[filter \"slow\"]\n\tclean = \"sleep {secs}; cat\"\n");
+        std::fs::write(config, had + &slow).unwrap();
+    }
+
+    fn names(cp: &Checkpoints, t: &Target, commit: &str) -> Vec<String> {
+        let list = cp.repo(t).unwrap();
+        let list = list.ok(&["ls-tree", "-r", "--name-only", commit]).unwrap();
+        list.lines().map(str::to_owned).collect()
     }
 
     fn write(root: &Path, rel: &str, text: &str) {
@@ -2256,7 +2469,9 @@ mod tests {
             };
             let snap = |thread: &str, turn: &str| {
                 let (id, turn) = (ThreadId(thread.into()), TurnId(turn.into()));
-                cp.snapshot(&of(thread), &id, &turn, "after").unwrap()
+                let limit = Limit::within(GIT_TIMEOUT);
+                cp.snapshot(&of(thread), &id, &turn, "after", limit)
+                    .unwrap()
             };
             write(&proj, "kept.txt", "kept text\n");
             write(&proj, ".env", "KEY=first\n");
@@ -2625,7 +2840,7 @@ mod tests {
             let id = p.default_thread_id;
             let store = Mutex::new(s);
             let (ctx, turn) = lock(&store).begin_turn(&id, "go").unwrap();
-            snapshot_before(&store, &ctx, &turn);
+            snapshot_before(&store, &ctx, &turn, Instant::now() + GIT_TIMEOUT);
             write(&proj, "agent.txt", "x\n");
             drop(store);
 
@@ -2634,7 +2849,7 @@ mod tests {
                 // As in a database from before `recover`: only the next turn tells.
                 lock(&store).cut_off.clear();
                 let (ctx, turn) = lock(&store).begin_turn(&id, "more").unwrap();
-                snapshot_before(&store, &ctx, &turn);
+                snapshot_before(&store, &ctx, &turn, Instant::now() + GIT_TIMEOUT);
                 let end = Event::TurnCompleted {
                     thread_id: id.clone(),
                     turn_id: turn.clone(),
@@ -2655,7 +2870,9 @@ mod tests {
                 );
                 done.unwrap();
                 let cp = lock(&store).checkpoints();
-                let after = cp.snapshot(&ctx.target(), &id, &turn, "after").unwrap();
+                let limit = Limit::within(GIT_TIMEOUT);
+                let after = cp.snapshot(&ctx.target(), &id, &turn, "after", limit);
+                let after = after.unwrap();
                 let set = lock(&store).set_turn_after(&id, &turn, &after, (0, 0, 0));
                 set.unwrap();
                 // Too late for the turn before.
@@ -2770,10 +2987,134 @@ mod tests {
         let t = target(&proj);
         snap(&cp, &t, "a");
         let locks = cp.locks_of("p");
-        let _others = locks.shared();
+        let _others = locks.shared(Instant::now()).unwrap();
         let _index = locks.index("other");
         let _busy = _index.lock().unwrap();
         snap(&cp, &t, "b");
+    }
+
+    #[test]
+    fn a_late_snapshot_is_no_before_but_makes_the_next_one_fast() {
+        use bunshn_protocol::Request;
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(&proj, "a.txt", "one\n");
+        let mut s = Store::open(&data.join("t.db")).unwrap();
+        let path = proj.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let id = p.default_thread_id;
+        let (ctx, turn) = s.begin_turn(&id, "go").unwrap();
+        let store = Mutex::new(s);
+        let cp = lock(&store).checkpoints();
+        slow_files(&cp.repo(&ctx.target()).unwrap().git_dir, 4);
+        write(&proj, "b.slow", "two\n");
+        let begun = Instant::now();
+        snapshot_before(&store, &ctx, &turn, begun + Duration::from_secs(1));
+        assert!(begun.elapsed() >= Duration::from_secs(4), "it was slow");
+        assert_eq!(lock(&store).turn_before(&turn), Some(None));
+
+        // The index is warm: git does not read the file again, which would fail now.
+        let config = cp.repo(&ctx.target()).unwrap().git_dir.join("config");
+        let had = std::fs::read_to_string(&config).unwrap();
+        let fails = "[filter \"slow\"]\n\tclean = false\n\trequired\n";
+        std::fs::write(config, had + fails).unwrap();
+        let limit = Limit::within(GIT_TIMEOUT);
+        let next = cp.snapshot(&ctx.target(), &id, &TurnId("next".into()), "before", limit);
+        assert_eq!(
+            names(&cp, &ctx.target(), &next.unwrap()),
+            ["a.txt", "b.slow"]
+        );
+    }
+
+    #[test]
+    fn a_late_snapshot_makes_way_and_shares_its_index_with_none() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "a");
+        slow_files(&data.join("checkpoints/p.git"), 20);
+        write(&proj, "b.slow", "two\n");
+        let limit = Limit {
+            by: Instant::now() + Duration::from_secs(1),
+            late: WARM_LIMIT,
+        };
+        std::thread::scope(|s| {
+            let late = s.spawn(|| try_snap(&cp, &t, "late", limit));
+            let locks = cp.locks_of("p");
+            let index = locks.index("th");
+            while taken(index.try_lock()).is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let begun = Instant::now();
+            let second = try_snap(&cp, &t, "second", Limit::within(Duration::from_secs(2)));
+            assert!(second.unwrap_err().is::<TimedOut>());
+            // Tidying does not wait for it, a rewind ends it.
+            cp.maintain("p", false);
+            drop(locks.alone());
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            assert!(late.join().unwrap().unwrap_err().is::<TimedOut>());
+        });
+    }
+
+    /// Else every message would start another long read of a folder that is too big for one.
+    #[test]
+    fn a_folder_that_took_too_long_is_left_alone_for_a_while() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "a");
+        assert_eq!(cp.late(&t), WARM_LIMIT);
+        slow_files(&data.join("checkpoints/p.git"), 20);
+        write(&proj, "b.slow", "two\n");
+        // Too late for its turn, but no long read was given up.
+        let short = Limit::within(Duration::from_secs(1));
+        assert!(try_snap(&cp, &t, "b", short).is_err());
+        assert_eq!(cp.late(&t), WARM_LIMIT);
+        let late = Duration::from_secs(1);
+        assert!(try_snap(&cp, &t, "c", Limit { late, ..short }).is_err());
+        assert_eq!(cp.late(&t), Duration::ZERO);
+        // A worktree of the same project is another folder.
+        let path = proj.join("other");
+        assert_eq!(cp.late(&Target { path, ..t }), WARM_LIMIT);
+    }
+
+    #[test]
+    fn a_timeout_keeps_the_index() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "a");
+        let index = data.join("checkpoints/p.git/bunshn-index-th");
+        let had = std::fs::read(&index).unwrap();
+        slow_files(&data.join("checkpoints/p.git"), 20);
+        write(&proj, "b.slow", "two\n");
+        let slow = try_snap(&cp, &t, "b", Limit::within(Duration::from_secs(2)));
+        assert!(slow.unwrap_err().is::<TimedOut>());
+        assert!(std::fs::read(&index).unwrap() == had);
+        std::fs::remove_file(data.join("checkpoints/p.git/info/attributes")).unwrap();
+        // The git that was killed left its lock.
+        assert_eq!(names(&cp, &t, &snap(&cp, &t, "c")), ["a.txt", "b.slow"]);
+    }
+
+    /// Git writes a tree without some of the files from an index that lost its end.
+    #[test]
+    fn a_damaged_index_leaves_no_file_out() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        for n in 10..70 {
+            write(&proj, &format!("f{n}"), &format!("{n}\n"));
+        }
+        let all = names(&cp, &t, &snap(&cp, &t, "a"));
+        assert_eq!(all.len(), 60);
+        let index = data.join("checkpoints/p.git/bunshn-index-th");
+        let whole = std::fs::read(&index).unwrap();
+        let len = whole.len();
+        for cut in [0, 10, 500, len / 2, len - 30, len - 1] {
+            std::fs::write(&index, &whole[..cut]).unwrap();
+            std::fs::write(index.with_extension("lock"), &whole[..len / 3]).unwrap();
+            assert_eq!(names(&cp, &t, &snap(&cp, &t, "b")), all, "cut at {cut}");
+        }
     }
 
     #[test]
@@ -2864,7 +3205,8 @@ mod tests {
             sum(|f| f.additions),
             sum(|f| f.deletions),
         );
-        assert_eq!(cp.count(&t, &a, &b).unwrap(), shown);
+        let limit = Limit::within(GIT_TIMEOUT);
+        assert_eq!(cp.count(&t, &a, &b, limit).unwrap(), shown);
         assert_eq!(shown, (5, 4, 3));
     }
 }

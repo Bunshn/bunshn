@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Your message no longer waits for a big project folder: the agent starts after 5 seconds at most, and that turn may then have no diff or rewind.
 - In a sub-thread, click the main thread's name in the header to open it. (computer)
 - The spinner that shows an agent is working now uses much less battery. (phone)
 - A sub-thread's reply to your agent's follow-up is no longer lost when an earlier report arrives at the same moment.

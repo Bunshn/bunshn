@@ -764,16 +764,14 @@ impl ClaudeAdapter {
 
     /// Claude works although no turn is open: a timer went off, a command it left running ended.
     /// Open one, so the thread shows it. The store refuses while the last turn is still being
-    /// recorded; the next line of the reply tries again.
+    /// recorded; the next line of the reply tries again. It has no checkpoint: Claude is at work
+    /// already, and a snapshot could hold some of what it changes.
     fn own_turn(&self, s: &Session, mut st: std::sync::MutexGuard<'_, SessionState>, why: &str) {
         let why = format!("[Bunshn] {}", st.woke.as_deref().unwrap_or(why));
         let begun = lock(&self.0.store).begin_own_turn(&s.thread_id, &why);
-        let Ok((ctx, turn_id)) = begun else {
-            return;
-        };
-        st.open(turn_id.clone());
-        let store = self.0.store.clone();
-        std::thread::spawn(move || crate::checkpoint::snapshot_before(&store, &ctx, &turn_id));
+        if let Ok((_, turn_id)) = begun {
+            st.open(turn_id);
+        }
     }
 
     /// A prompt may wait for the thread's turn to end. One that is only open for background agents

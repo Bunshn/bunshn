@@ -593,7 +593,12 @@ flowchart LR
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
   turns. The conversation is kept. Bunshn refuses, and says why, if another thread changed one of
   those files since, or a background helper may have after the turn that started it; also while
-  such a helper is still at work.
+  such a helper is still at work, and across a turn that has no checkpoint but may have changed
+  files.
+- **Turns without a checkpoint:** a message waits 5 seconds at most for the checkpoint before it,
+  and the end of a turn 15 seconds for the one after it. In a very big folder a turn can so have no
+  diff and no rewind; Bunshn goes on reading the folder, so that later turns have them again. Nor
+  does a turn have them that Claude began by itself, as it was at work already.
 - **Several folders or repositories:** the diff, revert and rewind cover all of them. Files in
   another folder are listed under its name.
 

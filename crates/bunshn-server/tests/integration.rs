@@ -3851,6 +3851,14 @@ async fn claudes_own_replies_are_turns() {
         texts.collect::<Vec<_>>(),
         ["[behind]", "PING", "pong", "(done)"]
     );
+
+    // Claude was at work before a snapshot could be taken: none may pass for the one before.
+    let (pid, turns) = (rig.project.id.0.clone(), rig.turns().await);
+    let snapshots = |n: usize| {
+        let of = format!("refs/bunshn/{}/{}/", rig.thread.0, turns[n].turn_id.0);
+        shadow_refs(&data, &pid, &of).lines().count()
+    };
+    assert_eq!([0, 1, 2].map(snapshots), [2, 0, 2]);
     server.shutdown().await;
 }
 
@@ -5794,6 +5802,113 @@ async fn checkpoints_diff_revert_and_rewind() {
     rig.thread = mine;
     rig.call(revert).await;
     assert!(!dir.join("again.txt").exists());
+    server.shutdown().await;
+}
+
+/// Git needs `secs` for each new `.slow` file in a snapshot of the project.
+fn slow_files(data: &Path, project: &str, secs: u32) {
+    let shadow = data.join("checkpoints").join(format!("{project}.git"));
+    std::fs::write(shadow.join("info/attributes"), "*.slow filter=slow\n").unwrap();
+    let config = std::fs::read_to_string(shadow.join("config")).unwrap();
+    let slow = format!("[filter \"slow\"]\n\tclean = \"sleep {secs}; cat\"\n");
+    std::fs::write(shadow.join("config"), config + &slow).unwrap();
+}
+
+/// A folder that takes long to record holds up neither the agent nor the end of the turn, and no
+/// diff or rewind goes by a snapshot that came too late.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_folder_holds_up_no_message() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let one = rig.turn("[fs write keep.txt=one] [tool]").await;
+    assert!(one.has_checkpoint);
+
+    let pid = rig.project.id.0.clone();
+    slow_files(&data, &pid, 20);
+    std::fs::write(dir.join("a.slow"), "big\n").unwrap();
+
+    let sent = std::time::Instant::now();
+    rig.prompt("[fs write keep.txt=two] [tool]").await;
+    while read(&dir, "keep.txt").trim() != "two" {
+        assert!(sent.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let started = sent.elapsed();
+    println!("the agent had the message after {started:?}");
+    assert!(started < Duration::from_secs(10), "{started:?}");
+    rig.wait_idle_after_turn().await;
+    rig.settle().await;
+    let two = rig.turns().await.remove(1);
+    assert!(!two.has_checkpoint);
+    let of_two = Request::GetDiff {
+        thread_id: rig.thread.clone(),
+        scope: DiffScope::Turn(two.turn_id.clone()),
+    };
+    assert!(rig.try_call(of_two).await.is_err());
+    let refused = rig.rewind(&one).await.unwrap_err();
+    assert!(refused.contains("turn 2"), "{refused}");
+    assert_eq!(read(&dir, "keep.txt").trim(), "two");
+
+    // The late snapshot goes on, so the next turn has a checkpoint again.
+    let late = format!("refs/bunshn/{}/{}/", rig.thread.0, two.turn_id.0);
+    let begun = std::time::Instant::now();
+    while shadow_refs(&data, &pid, &late).is_empty() {
+        assert!(begun.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let three = rig.turn("[fs write keep.txt=three] [tool]").await;
+    assert!(three.has_checkpoint);
+    let diff = rig.diff(DiffScope::Turn(three.turn_id.clone())).await;
+    let paths: Vec<_> = diff.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["keep.txt"]);
+    rig.rewind(&three).await.unwrap();
+    assert_eq!(read(&dir, "keep.txt").trim(), "two");
+
+    // Slow only at the end.
+    let four = rig
+        .turn("[fs write b.slow=x; write keep.txt=four] [tool]")
+        .await;
+    assert!(!four.has_checkpoint);
+    let refused = rig.rewind(&four).await.unwrap_err();
+    assert!(refused.contains("turn 4"), "{refused}");
+    assert_eq!(read(&dir, "keep.txt").trim(), "four");
+    server.shutdown().await;
+}
+
+/// A snapshot that came too late still reads a thread's folder after the turn. On Windows nobody can
+/// delete a folder that a program works in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_snapshot_does_not_keep_a_worktree() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mut late = Vec::new();
+    for title in ["Removed", "Deleted"] {
+        let t = rig.new_thread(title).await;
+        let (wt, _) = rig.worktree(&t, None).await;
+        turn_in(&mut rig, &t, &wt, "[text]").await;
+        late.push((t, wt));
+    }
+    slow_files(&data, &rig.project.id.0, 120);
+    for (n, (t, wt)) in late.iter().enumerate() {
+        std::fs::write(wt.join("a.slow"), "big\n").unwrap();
+        turn_in(&mut rig, t, wt, "[text]").await;
+        let thread_id = t.clone();
+        let (delete_branch, force) = (false, true);
+        rig.call(match n {
+            0 => Request::RemoveWorktree {
+                thread_id,
+                delete_branch,
+                force,
+            },
+            _ => Request::DeleteThread { thread_id },
+        })
+        .await;
+        assert!(!wt.exists(), "{n}");
+    }
     server.shutdown().await;
 }
 
