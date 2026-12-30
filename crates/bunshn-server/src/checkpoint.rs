@@ -35,8 +35,10 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BEFORE_LIMIT: Duration = Duration::from_secs(5);
 /// How long the end of a turn, and with it the queue, waits for the snapshot after it.
 const AFTER_LIMIT: Duration = Duration::from_secs(15);
-/// How long a snapshot goes on that came too late for its turn, see [`Limit::warm`].
+/// How long a snapshot goes on that came too late for its turn, see [`Limit::late`].
 const WARM_LIMIT: Duration = Duration::from_secs(600);
+/// How long none goes on in a folder where that was not enough: each would read it all again.
+const WARM_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// Git output kept per command; the rest is discarded.
 pub(crate) const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// What snapshots leave out: `.git` (without a slash, so a worktree's `.git` file too), and the
@@ -109,24 +111,21 @@ struct Undoing {
 pub struct Limit {
     /// Its turn waits for it until then.
     pub by: Instant,
-    /// Whether it goes on after that. It is no use to its turn then, as the agent may be changing
+    /// How long it goes on after that. It is no use to its turn then, as the agent may be changing
     /// files, but the index it leaves makes the next one fast.
-    pub warm: bool,
+    pub late: Duration,
 }
 
 impl Limit {
     fn within(time: Duration) -> Self {
         Self {
             by: Instant::now() + time,
-            warm: false,
+            late: Duration::ZERO,
         }
     }
 
     fn end(&self) -> Instant {
-        match self.warm {
-            true => self.by + WARM_LIMIT,
-            false => self.by,
-        }
+        self.by + self.late
     }
 }
 
@@ -640,6 +639,8 @@ struct Locks {
     waiting: AtomicUsize,
     /// How many of them want it alone: a late snapshot makes way for those ([`Repo::git`]).
     wanted: AtomicUsize,
+    /// The work trees that a late snapshot did not get through, and when it gave up.
+    gave_up: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 /// The guard, unless another has the lock.
@@ -715,6 +716,16 @@ impl Checkpoints {
     pub fn make_way(&self, project_id: &str) {
         let by = Instant::now() + AFTER_LIMIT;
         drop(self.locks_of(project_id).alone_by(by));
+    }
+
+    /// How long a snapshot of `target` may go on that comes too late.
+    fn late(&self, target: &Target) -> Duration {
+        let locks = self.locks_of(&target.project_id);
+        let gave_up = locks.gave_up.lock().unwrap_or_else(|p| p.into_inner());
+        match gave_up.get(&target.path) {
+            Some(at) if at.elapsed() < WARM_AGAIN => Duration::ZERO,
+            _ => WARM_LIMIT,
+        }
     }
 
     /// Whether [`Self::repo`] has nothing to write.
@@ -904,6 +915,23 @@ impl Checkpoints {
     /// after `limit.by` has its ref all the same: without it `maintain` would drop files that the
     /// index names.
     pub fn snapshot(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        which: &str,
+        limit: Limit,
+    ) -> Result<String> {
+        let done = self.record(target, thread_id, turn_id, which, limit);
+        if !limit.late.is_zero() && Instant::now() >= limit.end() && done.is_err() {
+            let locks = self.locks_of(&target.project_id);
+            let mut gave_up = locks.gave_up.lock().unwrap_or_else(|p| p.into_inner());
+            gave_up.insert(target.path.clone(), Instant::now());
+        }
+        done
+    }
+
+    fn record(
         &self,
         target: &Target,
         thread_id: &ThreadId,
@@ -1806,8 +1834,10 @@ pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId, 
     }
     let cp = lock(store).checkpoints();
     let branch = crate::git::current_branch(Path::new(&ctx.cwd));
-    let limit = Limit { by, warm: true };
-    match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before", limit) {
+    let target = ctx.target();
+    let late = cp.late(&target);
+    let limit = Limit { by, late };
+    match cp.snapshot(&target, &ctx.thread.id, turn_id, "before", limit) {
         Ok(_) if Instant::now() >= by => {
             eprintln!("checkpoint: before snapshot came too late; the turn has no checkpoint");
         }
@@ -3007,7 +3037,7 @@ mod tests {
         write(&proj, "b.slow", "two\n");
         let limit = Limit {
             by: Instant::now() + Duration::from_secs(1),
-            warm: true,
+            late: WARM_LIMIT,
         };
         std::thread::scope(|s| {
             let late = s.spawn(|| try_snap(&cp, &t, "late", limit));
@@ -3025,6 +3055,28 @@ mod tests {
             assert!(begun.elapsed() < Duration::from_secs(10));
             assert!(late.join().unwrap().unwrap_err().is::<TimedOut>());
         });
+    }
+
+    /// Else every message would start another long read of a folder that is too big for one.
+    #[test]
+    fn a_folder_that_took_too_long_is_left_alone_for_a_while() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "a");
+        assert_eq!(cp.late(&t), WARM_LIMIT);
+        slow_files(&data.join("checkpoints/p.git"), 20);
+        write(&proj, "b.slow", "two\n");
+        // Too late for its turn, but no long read was given up.
+        let short = Limit::within(Duration::from_secs(1));
+        assert!(try_snap(&cp, &t, "b", short).is_err());
+        assert_eq!(cp.late(&t), WARM_LIMIT);
+        let late = Duration::from_secs(1);
+        assert!(try_snap(&cp, &t, "c", Limit { late, ..short }).is_err());
+        assert_eq!(cp.late(&t), Duration::ZERO);
+        // A worktree of the same project is another folder.
+        let path = proj.join("other");
+        assert_eq!(cp.late(&Target { path, ..t }), WARM_LIMIT);
     }
 
     #[test]
