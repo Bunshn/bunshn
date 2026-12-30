@@ -3014,13 +3014,13 @@ mod tests {
         assert!(begun.elapsed() >= Duration::from_secs(4), "it was slow");
         assert_eq!(lock(&store).turn_before(&turn), Some(None));
 
-        let begun = Instant::now();
+        // The index is warm: git does not read the file again, which would fail now.
+        let config = cp.repo(&ctx.target()).unwrap().git_dir.join("config");
+        let had = std::fs::read_to_string(&config).unwrap();
+        let fails = "[filter \"slow\"]\n\tclean = false\n\trequired\n";
+        std::fs::write(config, had + fails).unwrap();
         let limit = Limit::within(GIT_TIMEOUT);
         let next = cp.snapshot(&ctx.target(), &id, &TurnId("next".into()), "before", limit);
-        assert!(
-            begun.elapsed() < Duration::from_secs(4),
-            "the index is warm"
-        );
         assert_eq!(
             names(&cp, &ctx.target(), &next.unwrap()),
             ["a.txt", "b.slow"]
