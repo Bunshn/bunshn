@@ -148,8 +148,8 @@ download by hand checks nothing. `gh attestation verify` (below) does. An old re
 "latest" is still signed, so a first install would take it.
 
 To remove a release or tag that you did not make (admin): look at it first (`gh release view TAG`),
-then `gh release delete TAG --yes`, `git push --delete origin TAG`, and `git tag -d TAG` where it was
-fetched.
+then `gh release delete TAG --yes`. Delete the tag only if it is not yours either:
+`git push --delete origin TAG`, and `git tag -d TAG` where it was fetched.
 
 Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
 workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
