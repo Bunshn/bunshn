@@ -22,27 +22,40 @@ export function older(tags, version) {
     .map(([tag]) => tag);
 }
 
-function main(version) {
+const run = (...a) => execFileSync("gh", a, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+const apkName = (tag) => `bunshn-mobile-${tag.slice(TAG.mobile.length)}-arm64.apk`;
+
+export function main(version, gh = run) {
   const repo = process.env.GITHUB_REPOSITORY ?? "Bunshn/bunshn";
-  const gh = (...a) => execFileSync("gh", a, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
   const tags = gh(
     "api", "--paginate", `repos/${repo}/releases?per_page=100`,
-    "--jq", '.[] | select((.draft | not) and any(.assets[]; .name | endswith("-arm64.apk"))) | .tag_name',
-  ).split("\n");
+    "--jq", ".[] | select(.draft | not) | [.tag_name, .assets[].name] | @tsv",
+  )
+    .split("\n")
+    .map((line) => line.trim().split("\t"))
+    .filter(([tag, ...assets]) => assets.includes(apkName(tag)))
+    .map(([tag]) => tag);
   const branch = version.includes("-dev.") ? "dev" : "main";
-  for (const tag of older(tags, version)) {
-    const name = `bunshn-mobile-${tag.slice(TAG.mobile.length)}-arm64.apk`;
+  const candidates = older(tags, version);
+  for (const tag of candidates) {
+    const name = apkName(tag);
     const apk = `previous/${name}`;
     gh("release", "download", tag, "-R", repo, "-p", name, "-D", "previous", "--clobber");
     try {
-      gh("attestation", "verify", apk, "-R", repo, "--signer-workflow", `${repo}/.github/workflows/release.yml`, "--source-ref", `refs/heads/${branch}`);
+      const found = JSON.parse(
+        gh("attestation", "verify", apk, "-R", repo, "--signer-workflow", `${repo}/.github/workflows/release.yml`, "--source-ref", `refs/heads/${branch}`, "--format", "json"),
+      );
+      // The check above is of the content only: the name says which version was attested.
+      if (!found.some((r) => r.verificationResult.statement.subject.some((s) => s.name === name)))
+        throw new Error(`not attested as ${name}`);
       console.log(`over: ${tag}`);
       return;
-    } catch {
-      console.log(`::warning::${tag} is passed over: the release workflow did not attest its APK from ${branch}`);
-      rmSync(apk);
+    } catch (e) {
+      console.log(`::warning::${tag} is passed over: its APK could not be verified as attested from ${branch} (${e.message.split("\n")[0]})`);
+      rmSync(apk, { force: true });
     }
   }
+  if (candidates.length) throw new Error(`no release before ${version} could be verified`);
   console.log("over: nothing");
 }
 
