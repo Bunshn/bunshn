@@ -27419,3 +27419,138 @@ async fn codex_ends_the_agents_that_its_exit_ends() {
     assert_eq!(agent_b(rig.timeline().await), gone);
     server.shutdown().await;
 }
+
+/// A script of the chat runs by a press of the user, also in plan mode, in the shell its kind
+/// names and exactly as written: quotes, `$` and backslashes over several lines.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_the_user_plays_runs_unchanged_in_its_shell() {
+    use bunshn_protocol::{Run, RunOp, ScriptShell};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::Plan,
+    })
+    .await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let play = |shell, script: &str| Request::RunScript {
+        thread_id: me.clone(),
+        shell,
+        script: script.to_owned(),
+    };
+    let started = |r: Response| -> Run {
+        let Response::Runs(mut runs) = r else {
+            panic!("{r:?}")
+        };
+        runs.pop().unwrap()
+    };
+
+    let posix = concat!(
+        "v='a \"b\" \\n $HOME'\n",
+        "printf '%s\\n' \"$v\"\n",
+        "w=\"x\\\\y\"; echo \"[$w] $((6*7))\"\n",
+        "exit 3",
+    );
+    let powershell = concat!(
+        "$v = 'a \"b\" \\n $HOME'\n",
+        "Write-Output $v\n",
+        "Write-Output \"[x\\y] $(6*7)\"\n",
+        "exit 3",
+    );
+    let batch = concat!(
+        "@echo off\n",
+        "set \"v=a \"b\" \\n $HOME\"\n",
+        "echo %v%\n",
+        "echo [x\\y] 42\n",
+        "exit /b 3",
+    );
+    let mut cases = vec![
+        (ScriptShell::Bash, posix),
+        (ScriptShell::Sh, posix),
+        (ScriptShell::PowerShell, powershell),
+    ];
+    if cfg!(windows) {
+        cases.push((ScriptShell::Cmd, batch));
+    } else {
+        let none = rig.try_call(play(ScriptShell::Cmd, batch)).await;
+        assert!(
+            format!("{none:?}").contains("cmd is not installed"),
+            "{none:?}"
+        );
+    }
+    for (shell, script) in cases {
+        let id = started(rig.call(play(shell, script)).await).id;
+        let said = mcp
+            .say("read_command", json!({"id": id, "wait_seconds": 120}))
+            .await;
+        assert!(
+            said.contains("(a script the user ran) ended")
+                && said.contains("with exit code 3")
+                && said.contains("\na \"b\" \\n $HOME")
+                && said.contains("\n[x\\y] 42"),
+            "{shell:?}: {said}"
+        );
+    }
+
+    // Windows has one `bash.exe` that is not Git Bash: WSL's.
+    if cfg!(windows) {
+        let id = started(rig.call(play(ScriptShell::Bash, "uname -s")).await).id;
+        let said = mcp
+            .say("read_command", json!({"id": id, "wait_seconds": 120}))
+            .await;
+        assert!(said.contains("\nMINGW"), "{said}");
+    }
+
+    // A failing last command is a failure, also without `exit`.
+    let id = started(
+        rig.call(play(ScriptShell::PowerShell, "Get-Item no-such-thing"))
+            .await,
+    )
+    .id;
+    let said = mcp
+        .say("read_command", json!({"id": id, "wait_seconds": 120}))
+        .await;
+    assert!(said.contains("with exit code 1"), "{said}");
+
+    // While it runs, a second press gives the same run; it can be typed in and stopped.
+    let script = "read x\necho \"got $x\"\nsleep 600";
+    let first = started(rig.call(play(ScriptShell::Bash, script)).await);
+    let again = started(rig.call(play(ScriptShell::Bash, script)).await);
+    assert_eq!((again.id, again.ended_at), (first.id, None));
+    assert_eq!(again.action.as_deref(), Some("bash script"));
+    let op = |op| Request::Run {
+        thread_id: me.clone(),
+        id: first.id,
+        op,
+    };
+    rig.call(op(RunOp::Input(b"hi\r".to_vec()))).await;
+    let said = mcp.say("read_command", json!({"id": first.id})).await;
+    read_until(&mut mcp, said, |said| said.contains("\ngot hi")).await;
+    rig.call(op(RunOp::Stop)).await;
+    let said = mcp
+        .say("read_command", json!({"id": first.id, "wait_seconds": 120}))
+        .await;
+    assert!(said.contains("the user stopped it"), "{said}");
+    // Pressed again once over, it takes the place of its last run.
+    let next = started(rig.call(play(ScriptShell::Bash, "true")).await);
+    let after = started(rig.call(play(ScriptShell::Bash, "true")).await);
+    assert!(after.id >= next.id);
+    let get = Request::GetRuns {
+        thread_id: me.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get).await else {
+        panic!()
+    };
+    assert_eq!(runs.iter().filter(|r| r.command == "true").count(), 1);
+
+    let long = "#".repeat(bunshn_protocol::SCRIPT_MAX + 1);
+    for bad in ["", "a\0b", &long] {
+        assert!(rig.try_call(play(ScriptShell::Bash, bad)).await.is_err());
+    }
+    server.shutdown().await;
+}

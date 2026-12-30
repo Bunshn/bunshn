@@ -542,7 +542,9 @@ impl BunshnApp {
             let workspace = self.image_workspace().map(Rc::<Path>::from);
             let message = prepared.prepare(body, workspace.as_ref(), false);
             let id = format!("report-body-{key}");
-            let text = self.rich_text(id.clone(), message.markdown(body), &pal, cx);
+            // Its blocks run where it was written.
+            let of = kid.map(|t| &t.id);
+            let text = self.rich_text(id.clone(), message.markdown(body), of, &pal, cx);
             if !panel {
                 self.mark_message(&id, key, message.markdown(body), cx);
             }

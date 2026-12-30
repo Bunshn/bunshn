@@ -482,6 +482,17 @@ impl Commands {
         self.screens.drain(..over);
     }
 
+    /// A script that the user just started, which may not have been told of yet.
+    pub fn started(&mut self, thread: &ThreadId, run: Run) {
+        if self.of.as_ref() == Some(thread)
+            && let Some(runs) = &mut self.runs
+            && !runs.iter().any(|r| r.id == run.id)
+        {
+            runs.push(run);
+            self.drew();
+        }
+    }
+
     pub fn listed(&mut self, thread: &ThreadId, reply: Result<Response, ProtoError>) {
         if let Ok(Response::Runs(runs)) = reply
             && self.of.as_ref() == Some(thread)

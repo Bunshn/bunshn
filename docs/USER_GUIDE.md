@@ -646,6 +646,21 @@ on a terminal that you both see.
 A command goes on after the agent's turn. It ends when you archive or delete the thread, or when
 the server stops.
 
+### Run a script from the chat
+
+A finished reply's code block labelled `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`,
+`cmd`, `bat` or `console` has a play button beside Copy. A press runs the block in a tab of the
+terminal drawer, in the thread's folder, on the computer the thread runs on. You can type in it and
+stop it; the button says running, done or failed with the exit code.
+
+- It runs in the shell the label names: on Windows `bash`, `sh`, `shell` and `zsh` in Git Bash. A
+  shell that is not installed is not replaced by another.
+- Of a `console` block only the lines that begin with a prompt run.
+- Bunshn asks first if the text has hidden characters, which it writes out, or a placeholder such
+  as `<name>`. The phone always asks.
+- It is your own act: the thread's permission mode does not limit it, and the agent is not told. An
+  agent cannot press it.
+
 ## Overview
 
 Ctrl+Shift+O (or the chart button in the sidebar) replaces the chat with an overview of every

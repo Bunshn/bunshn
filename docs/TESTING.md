@@ -225,6 +225,11 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
 
+### Play on shell blocks
+
+- [ ] A reply with `bash`, `powershell`, `console` and `rust` blocks: all but `rust` get a play button, none while the reply streams. A press opens a tab with the output, and the button says done or failed (code). Stop works, and typing into a `read`.
+- [ ] A block with a zero-width or bidirectional character, or `<name>`, asks first and shows it. The phone asks before every run.
+
 ### 14. Dictation (Windows and Linux)
 
 - [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.

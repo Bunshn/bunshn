@@ -154,7 +154,7 @@ impl BunshnApp {
 
     /// The terminal of an action that has started. It takes the keyboard unless the user went
     /// elsewhere, and does not come in front of one that they type in.
-    fn show_started(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_started(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.term_focus.is_focused(window) && self.term_at().is_none_or(|(_, at)| at != id) {
             self.offers.run = Some(id);
             return cx.notify();
@@ -224,6 +224,9 @@ impl BunshnApp {
     /// The drawer's button for an action that has ended.
     pub(crate) fn again_button(&self, run: &Run, cx: &mut Context<Self>) -> Option<Button> {
         let name = run.action.clone()?;
+        // A script of the chat is no saved action: its own text runs again.
+        let script = bunshn_client::script::script_of_run(run);
+        let thread = self.selected.clone()?;
         Some(
             Button::new("action-again")
                 .icon(icon("rotate-ccw"))
@@ -231,8 +234,9 @@ impl BunshnApp {
                 .xsmall()
                 .disabled(!self.connected())
                 .tooltip("Run again")
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.run_action(&name, window, cx);
+                .on_click(cx.listener(move |app, _, window, cx| match &script {
+                    Some(s) => app.run_script(thread.clone(), s.clone(), window, cx),
+                    None => app.run_action(&name, window, cx),
                 })),
         )
     }
@@ -245,6 +249,7 @@ impl BunshnApp {
         });
         let failed = self.runs_here().iter().filter(|r| {
             r.action.is_some()
+                && !r.is_script()
                 && !r.setup
                 && r.code.is_some_and(|c| c != 0)
                 && r.ended_at >= wrote.or(Some(i64::MIN))

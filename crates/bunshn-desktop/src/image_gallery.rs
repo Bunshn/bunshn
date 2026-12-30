@@ -405,14 +405,14 @@ impl BunshnApp {
     ) -> AnyElement {
         let body = message.markdown(text);
         if message.tiles.is_empty() {
-            return self.rich_text(id, body, pal, cx);
+            return self.rich_text(id, body, self.selected.as_ref(), pal, cx);
         }
         div()
             .flex()
             .flex_col()
             .gap_2()
             .when(!body.trim().is_empty(), |d| {
-                d.child(self.rich_text(id.clone(), body, pal, cx))
+                d.child(self.rich_text(id.clone(), body, self.selected.as_ref(), pal, cx))
             })
             .child(self.image_grid(format!("{id}-images"), &message.tiles, visibility, pal, cx))
             .into_any_element()
