@@ -3893,9 +3893,9 @@ impl Store {
             .1
             .clone()
             .ok_or_else(|| bad("no checkpoint for this turn"))?;
-        // A turn that was cut off can lack its end. It was over when the next one began: what came
-        // in between is not its work.
-        let next = |n: usize| turns[n + 1..].iter().find_map(|t| t.1.clone());
+        // A turn that was cut off can lack its end. It was over when the next one began, and only
+        // that one's snapshot will do: a later one also has what the user did after it.
+        let next = |n: usize| turns.get(n + 1).and_then(|t| t.1.clone());
         let mut live = Vec::new();
         for (n, (id, before, after, reverted)) in turns.iter().enumerate().skip(at) {
             if *reverted {
@@ -7973,6 +7973,31 @@ mod tests {
                 false => assert!(beside.is_ok(), "{case}"),
             }
         }
+    }
+
+    /// What the user did after the turn that followed a cut-off one is not taken back with it.
+    #[test]
+    fn a_cut_off_turn_ends_at_the_very_next_one() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        // Cut off; without a checkpoint, it only read; whole.
+        for (n, before, after) in [
+            (1, Some("b1"), None),
+            (2, None, None),
+            (3, Some("b3"), Some("a3")),
+        ] {
+            let sql = "INSERT INTO turns(turn_id, thread_id, started_at, finished_at,
+                       before_commit, after_commit) VALUES (?1, ?2, ?3, ?3 + 5, ?4, ?5)";
+            let row = params![format!("{n}"), t.0, n * 10, before, after];
+            s.db.execute(sql, row).unwrap();
+        }
+        let live = s.rewind_target(&t, &TurnId("1".into())).unwrap().2;
+        assert_eq!(live, [("b3".to_owned(), Some("a3".to_owned()))]);
     }
 
     #[test]
