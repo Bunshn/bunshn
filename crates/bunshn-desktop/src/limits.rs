@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::msgbox::Seat;
 use crate::{
     BunshnApp,
     composer::CView,
@@ -193,9 +194,9 @@ impl Limits {
 
 impl BunshnApp {
     /// The harness and model of the thread or draft on screen, for its limits.
-    fn limits_model(&self, view: &CView) -> (Option<String>, Option<String>) {
+    fn limits_model(&self, view: &CView, seat: &Seat) -> (Option<String>, Option<String>) {
         if view.model.is_some() {
-            return (view.model.clone(), Some(self.model_display(view)));
+            return (view.model.clone(), Some(self.model_display(view, seat)));
         }
         let env = self.env_of_project(&view.project_id);
         let known = env.defaults.iter().find(|(p, ..)| *p == view.provider);
@@ -204,10 +205,15 @@ impl BunshnApp {
             .map_or((None, None), |m| (Some(m.id.clone()), Some(m.name.clone())))
     }
 
-    fn with_ring<R>(&self, view: &CView, f: impl FnOnce(Option<&Reading>, Ring, Model) -> R) -> R {
+    fn with_ring<R>(
+        &self,
+        view: &CView,
+        seat: &Seat,
+        f: impl FnOnce(Option<&Reading>, Ring, Model) -> R,
+    ) -> R {
         let env = self.env_of_project(&view.project_id);
         let reading = env.reading(view.provider);
-        let (id, name) = self.limits_model(view);
+        let (id, name) = self.limits_model(view, seat);
         let model = Model {
             id: id.as_deref(),
             name: name.as_deref(),
@@ -404,13 +410,13 @@ impl BunshnApp {
     }
 
     /// The width that the marks take: ring, name and context bar.
-    pub(crate) fn marks_width(&self, view: &CView) -> [f32; 3] {
-        let name = self.with_ring(view, |_, ring, _| match ring {
+    pub(crate) fn marks_width(&self, view: &CView, seat: &Seat) -> [f32; 3] {
+        let name = self.with_ring(view, seat, |_, ring, _| match ring {
             Ring::Limit(w) => limits::label(w).chars().count() as f32 * 7. + 6.,
             Ring::NoLimit => 56.,
             Ring::Unknown(_) => 0.,
         });
-        let bar = if self.context_share().is_some() {
+        let bar = if self.context_share(seat).is_some() {
             24.
         } else {
             0.
@@ -418,20 +424,24 @@ impl BunshnApp {
         [30., name, bar]
     }
 
-    fn context_share(&self) -> Option<(u64, u64)> {
-        let t = self.selected.as_ref().filter(|_| self.draft.is_none())?;
-        self.context_use(t)
+    fn context_share(&self, seat: &Seat) -> Option<(u64, u64)> {
+        self.context_use(&self.seat_thread(seat)?.id)
     }
 
     /// The context bar and the limit ring, left of the microphone.
     pub(crate) fn render_marks(
         &self,
         view: &CView,
+        seat: &Seat,
         name: bool,
         context: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.limits_seen(view, cx);
+        // What is asked for is what the main box shows; a panel's box asks when it is used.
+        let main = *seat == Seat::Main;
+        if main {
+            self.limits_seen(view, cx);
+        }
         let pal = palette(cx);
         let spot = |id: &'static str| {
             div()
@@ -444,33 +454,41 @@ impl BunshnApp {
                 .rounded(px(6.))
                 .text_size(px(text::SM))
         };
-        let context = self.context_share().filter(|_| context).map(|(used, all)| {
-            let part = (used as f32 / all as f32).clamp(0., 1.);
-            let fill = match part {
-                p if p > 0.85 => pal.error_fg,
-                p if p > 0.6 => pal.warning_fg,
-                _ => pal.muted_fg,
-            };
-            let tip = format!("Context: {} of {}", crate::tokens(used), crate::tokens(all));
-            spot("context-mark")
-                .cursor_pointer()
-                .hover(|s| s.bg(pal.accent.opacity(0.5)))
-                .tooltip(crate::panel::tip(tip))
-                .on_click(cx.listener(|app, _, window, cx| app.open_card("context", window, cx)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_end()
-                        .w(px(7.))
-                        .h(px(glyph::MD))
-                        .rounded(px(2.))
-                        .overflow_hidden()
-                        .bg(pal.input)
-                        .child(div().w_full().h(relative(part)).bg(fill)),
-                )
-        });
-        let (mark, label, tone) = self.with_ring(view, |_, says, _| match says {
+        let context = self
+            .context_share(seat)
+            .filter(|_| context)
+            .map(|(used, all)| {
+                let part = (used as f32 / all as f32).clamp(0., 1.);
+                let fill = match part {
+                    p if p > 0.85 => pal.error_fg,
+                    p if p > 0.6 => pal.warning_fg,
+                    _ => pal.muted_fg,
+                };
+                let tip = format!("Context: {} of {}", crate::tokens(used), crate::tokens(all));
+                spot("context-mark")
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                    .tooltip(crate::panel::tip(tip))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        // The Session tab is the open thread's.
+                        if main {
+                            app.open_card("context", window, cx)
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .w(px(7.))
+                            .h(px(glyph::MD))
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .bg(pal.input)
+                            .child(div().w_full().h(relative(part)).bg(fill)),
+                    )
+            });
+        let (mark, label, tone) = self.with_ring(view, seat, |_, says, _| match says {
             Ring::Limit(w) => {
                 let level = limits::level(w);
                 let on = colour(level, &pal);
@@ -499,13 +517,14 @@ impl BunshnApp {
             .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
             .hover(|s| s.bg(pal.accent.opacity(0.5)))
             // A new thread has no Session tab yet.
-            .when(!view.draft, |d| {
+            .when(main && !view.draft, |d| {
                 d.cursor_pointer()
                     .on_click(cx.listener(|app, _, window, cx| app.open_card("usage", window, cx)))
             })
             .child(mark)
             .children(label.filter(|_| name));
         let app = cx.entity();
+        let of = seat.clone();
         div().flex().items_center().children(context).child(
             HoverCard::new("limit-details")
                 .anchor(Anchor::BottomRight)
@@ -514,8 +533,8 @@ impl BunshnApp {
                 .p(px(0.))
                 .trigger(ring)
                 .content(move |_, _, cx| {
-                    app.update(cx, |app, cx| match app.cview() {
-                        Some(view) => app.render_limits(&view, false, cx),
+                    app.update(cx, |app, cx| match app.cview_of(&of) {
+                        Some(view) => app.render_limits(&view, &of, false, cx),
                         None => div().into_any_element(),
                     })
                 }),
@@ -526,6 +545,7 @@ impl BunshnApp {
     pub(crate) fn render_limits(
         &self,
         view: &CView,
+        seat: &Seat,
         card: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -537,7 +557,7 @@ impl BunshnApp {
             view.provider,
         );
         let asking = self.limits.asking.contains(&key);
-        self.with_ring(view, |reading, says, model| {
+        self.with_ring(view, seat, |reading, says, model| {
             let limits = reading.map(|r| &r.limits);
             let age = reading.and_then(|r| r.age(at));
             let head = div()
@@ -724,7 +744,7 @@ impl BunshnApp {
 
     /// What the folded Usage card says of the plan.
     pub(crate) fn plan_summary(&self, view: &CView) -> Option<String> {
-        self.with_ring(view, |_, ring, _| match ring {
+        self.with_ring(view, &Seat::Main, |_, ring, _| match ring {
             Ring::Limit(w) => Some(format!("{} {}", w.short, limits::percent(w))),
             _ => None,
         })
@@ -815,7 +835,7 @@ mod tests {
         assert!(!again && start);
         let says = |app: &BunshnApp| {
             let view = app.cview().unwrap();
-            app.with_ring(&view, |_, r, _| match r {
+            app.with_ring(&view, &crate::msgbox::Seat::Main, |_, r, _| match r {
                 Ring::Limit(w) => limits::label(w),
                 other => format!("{other:?}"),
             })

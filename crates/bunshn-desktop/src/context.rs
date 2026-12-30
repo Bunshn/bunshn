@@ -209,7 +209,7 @@ impl BunshnApp {
         }
         let cost = self.render_cost(t, cx);
         if let Some(view) = self.cview() {
-            let plan = self.render_limits(&view, true, cx);
+            let plan = self.render_limits(&view, &crate::msgbox::Seat::Main, true, cx);
             let summary = [cost.as_ref().map(|c| c.0.clone()), self.plan_summary(&view)];
             let summary: Vec<String> = summary.into_iter().flatten().collect();
             let body = div()

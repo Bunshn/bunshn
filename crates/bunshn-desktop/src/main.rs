@@ -57,6 +57,7 @@ mod memory;
 mod menus;
 mod modelpick;
 mod moving;
+mod msgbox;
 mod net;
 mod notes;
 mod notify;
@@ -113,6 +114,7 @@ mod windows;
 mod workers;
 mod zoom;
 
+use crate::msgbox::{MsgBox, Seat};
 use crate::windows::{KeepWindow as _, UpdateAt as _};
 use std::{
     collections::{HashMap, HashSet},
@@ -120,7 +122,6 @@ use std::{
 };
 
 use async_channel::Sender;
-use bunshn_client::choices::{MODES, mode_name, mode_named};
 use bunshn_client::words::tokens;
 use bunshn_client::workers::Kind;
 use bunshn_protocol::{
@@ -185,6 +186,8 @@ impl Draft {
 }
 
 struct BunshnApp {
+    /// The open chat's message box; `input` is its text area.
+    main_box: MsgBox,
     /// Local first, then the remote ones in `settings.environments` order.
     envs: Vec<env::Env>,
     /// Which environment each project lives in.
@@ -241,22 +244,17 @@ struct BunshnApp {
     attached: attach::Attachments,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
-    mode_sel: Entity<Choice>,
     /// The harness, model, effort and agent picker.
     pick: modelpick::PickState,
     /// Agents per thread from `ListAgents`, with the harness they were listed for.
     agents: HashMap<ThreadId, composer::Agents>,
-    agents_loading: Option<ThreadId>,
+    agents_loading: std::collections::HashSet<ThreadId>,
     /// Models per thread from `ListModels`.
     models: HashMap<ThreadId, composer::Models>,
-    models_loading: Option<ThreadId>,
+    models_loading: std::collections::HashSet<ThreadId>,
     /// Composer completions per project and harness (`ListCommands`).
     cmds: HashMap<(ProjectId, &'static str), Vec<bunshn_protocol::CommandInfo>>,
     cmds_loading: HashSet<(ProjectId, &'static str)>,
-    found: Option<complete::Found>,
-    /// The `/`, `$` or `@` word being completed in the composer.
-    complete: Option<complete::Complete>,
-    complete_scroll: ScrollHandle,
     draft: Option<Draft>,
     last_provider: Provider,
     /// What was pasted into each message box and is not sent (`NotTyped`).
@@ -461,33 +459,8 @@ impl BunshnApp {
     ) -> Self {
         let linked_images = cx.new(|_| linked_image::Cache::default());
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .placeholder(flow::PLACEHOLDER)
-                .submit_on_enter(true)
-        });
-        cx.subscribe_at(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::Change = ev {
-                this.suggestion_typed_over(cx);
-                this.complete_typed(cx);
-                this.limits_look(cx);
-            }
-            match ev {
-                // Meant for what is shown large.
-                InputEvent::PressEnter { .. } if this.viewer_over(window.window_handle()) => {}
-                InputEvent::PressEnter {
-                    shift: false,
-                    secondary: false,
-                } => this.enter(window, cx),
-                InputEvent::PressEnter {
-                    shift: false,
-                    secondary: true,
-                } => this.send_as(true, window, cx),
-                _ => {}
-            }
-        })
-        .detach();
+        let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
+        let input = main_box.input.clone();
         let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
         cx.subscribe_at(
             &host_sel,
@@ -500,7 +473,6 @@ impl BunshnApp {
         )
         .detach();
         let project_sel = choice(opts([]), window, cx);
-        let mode_sel = choice(opts(MODES.map(|(l, _)| l)), window, cx);
         cx.subscribe_at(
             &project_sel,
             window,
@@ -510,14 +482,6 @@ impl BunshnApp {
                 }
             },
         )
-        .detach();
-        cx.subscribe_at(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some(m) = this.cview().and_then(|c| mode_named(c.provider, v))
-            {
-                this.set_options(None, Some(m), cx);
-            }
-        })
         .detach();
         let group_sel = choice(opts(Group::ALL.map(Group::label)), window, cx);
         group_sel.update(cx, |s, cx| {
@@ -656,6 +620,7 @@ impl BunshnApp {
         let unsent_dir = data_dir.clone();
         let pair_phone = pairphone::PairPhone::new(settings.listen_public);
         let mut app = Self {
+            main_box,
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
@@ -799,15 +764,11 @@ impl BunshnApp {
             project_sel,
             pick: modelpick::PickState::new(window, cx),
             agents: HashMap::new(),
-            agents_loading: None,
+            agents_loading: Default::default(),
             models: HashMap::new(),
-            models_loading: None,
+            models_loading: Default::default(),
             cmds: HashMap::new(),
             cmds_loading: HashSet::new(),
-            found: None,
-            complete: None,
-            complete_scroll: ScrollHandle::new(),
-            mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
             pasted: Default::default(),
@@ -1192,16 +1153,11 @@ impl BunshnApp {
                 s.set_selected_value(p, window, cx);
             }
         });
-        self.sync_models(window, cx);
-        self.sync_agents(window, cx);
+        self.sync_models(&Seat::Main, window, cx);
+        self.sync_agents(&Seat::Main, window, cx);
         // Warm the composer completions before the first `/`, `@` or `$`.
-        self.fetch_commands(false, cx);
-        let mode = SharedString::from(mode_name(v.provider, v.mode));
-        let modes = opts(MODES.map(|(_, m)| mode_name(v.provider, m)));
-        self.mode_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(modes), window, cx);
-            s.set_selected_value(&mode, window, cx)
-        });
+        self.fetch_commands(&Seat::Main, false, cx);
+        self.sync_box_mode(&Seat::Main, window, cx);
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
         let hosts: Vec<composer::Opt> = self
             .envs
@@ -1363,6 +1319,14 @@ impl BunshnApp {
         let ready = !self.cview().is_some_and(|v| v.starting());
         if let Some(to) = self.unsent.to.clone().filter(|_| ready) {
             self.send_typed(&to, other, window, cx);
+        }
+    }
+
+    /// The send button and Ctrl+Enter of a box.
+    fn send_from(&mut self, seat: &Seat, other: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match seat {
+            Seat::Main => self.send_as(other, window, cx),
+            Seat::Panel(id) => self.send_typed(&MessageTo::Thread(id.clone()), other, window, cx),
         }
     }
 
@@ -1657,8 +1621,8 @@ impl BunshnApp {
                     self.code_sync(cx);
                     self.pad_sync(window, cx);
                     self.runs_sync(cx);
-                    self.sync_agents(window, cx);
-                    self.sync_models(window, cx);
+                    self.sync_agents(&Seat::Main, window, cx);
+                    self.sync_models(&Seat::Main, window, cx);
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.terminals_back(&env_id, cx);
@@ -2136,7 +2100,8 @@ impl Render for BunshnApp {
         // Drawn with it, this window draws again when it changes.
         self.chat_text.read(cx);
         self.mark_read(window, cx);
-        self.sync_placeholder(window, cx);
+        self.sync_placeholder(&Seat::Main, window, cx);
+        self.sync_panel_box(window, cx);
         self.goal_sync(window, cx);
         // The git status, the messages and the agent's state come after the thread was opened.
         if self.ws_places() != self.ws_items {
@@ -2290,7 +2255,7 @@ impl Render for BunshnApp {
                             .w_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .children(self.render_active(window, cx))
-                            .child(self.render_composer(&view, cx)),
+                            .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )
                 .when(self.term_open && !view.draft, |d| {
@@ -2586,7 +2551,10 @@ impl BunshnApp {
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::MoveTool => self.move_tool(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
-            Key::Dictate => self.toggle_dictation(window, cx),
+            Key::Dictate => {
+                let seat = self.keyboard_seat(window, cx);
+                self.toggle_dictation(&seat, window, cx)
+            }
             Key::ReadAloud => self.read_last(cx),
             Key::ZoomIn => self.zoom_step(1, cx),
             Key::ZoomOut => self.zoom_step(-1, cx),
@@ -2600,11 +2568,9 @@ impl BunshnApp {
                 }
             }
             Key::Stop => {
-                if self
-                    .selected_thread()
-                    .is_some_and(|t| t.status != ThreadStatus::Idle)
-                {
-                    self.interrupt(cx);
+                let seat = self.keyboard_seat(window, cx);
+                if (self.seat_thread(&seat)).is_some_and(|t| t.status != ThreadStatus::Idle) {
+                    self.interrupt(&seat, cx);
                 }
             }
             Key::PickModel => self.open_model_pick(window, cx),

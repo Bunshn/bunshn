@@ -408,7 +408,14 @@ impl BunshnApp {
             .label("Switch harness or model")
             .dropdown_caret(true)
             .disabled(!live);
-        let pick = self.pick_popover(PickTarget::GoOn, trigger, 260., Anchor::BottomLeft, cx);
+        let pick = self.pick_popover(
+            PickTarget::GoOn,
+            &crate::msgbox::Seat::Main,
+            trigger,
+            260.,
+            Anchor::BottomLeft,
+            cx,
+        );
         div()
             .debug_selector(|| "go-on-pick".into())
             .child(pick)

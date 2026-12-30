@@ -276,15 +276,34 @@ impl BunshnApp {
         self.review.put(&to, list);
     }
 
+    /// Whether the comment being written is `to`'s and has the keyboard.
+    pub(crate) fn commenting_on(&self, to: &MessageTo, window: &Window, cx: &App) -> bool {
+        (self.review.draft.as_ref())
+            .is_some_and(|d| d.to == *to && d.input.focus_handle(cx).is_focused(window))
+    }
+
     fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = self.review.draft.as_ref().map(|d| d.to.clone());
         self.keep_comment(cx);
-        self.leave_comment(window, cx);
+        self.after_comment(to, window, cx);
     }
 
     fn leave_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.review.draft = None;
+        let to = self.review.draft.take().map(|d| d.to);
+        self.after_comment(to, window, cx);
+    }
+
+    fn after_comment(
+        &mut self,
+        to: Option<MessageTo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.in_main_window(window) {
-            self.input.update(cx, |i, cx| i.focus(window, cx));
+            match to {
+                Some(to) => self.focus_box(&to, window, cx),
+                None => self.input.update(cx, |i, cx| i.focus(window, cx)),
+            }
         } else {
             window.blur(cx);
         }

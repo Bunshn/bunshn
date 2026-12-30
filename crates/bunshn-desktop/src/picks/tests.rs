@@ -1,3 +1,4 @@
+use crate::msgbox::Seat;
 use bunshn_protocol::{
     ChildOf, Effort, EffortLevel, EphemeralEvent, ExtraMode, HarnessInfo, HarnessModel, MessageTo,
     PermissionMode, ProjectId, Provider, QueuedPrompt, Request, Response, RunDefaults, RunsWith,
@@ -213,9 +214,9 @@ fn an_older_server_is_sent_nothing_new(cx: &mut TestAppContext) {
     app.update(cx, |app, cx| {
         let env = app.envs[0].cfg.id.clone();
         app.fetch_list(&env, Provider::ClaudeCode, cx);
-        app.set_extra(true, cx);
+        app.set_extra(&Seat::Main, true, cx);
         app.remember_paste(&MessageTo::Thread(ThreadId("t1".into())), "Opus".into());
-        assert!(app.extra_switch().is_none());
+        assert!(app.extra_switch(&Seat::Main).is_none());
     });
     type_in(&app, "Opus", cx);
     app.update_in(cx, |app, window, cx| app.send(window, cx));
@@ -250,7 +251,7 @@ fn a_new_thread_starts_with_the_projects_default_else_yours(cx: &mut TestAppCont
     assert_eq!(draft(&app, cx), runs("big", Some(Effort::High), true));
     // The model picked last is not remembered.
     app.update(cx, |app, cx| {
-        app.set_options(Some(Some("high".into())), None, cx)
+        app.set_options(&Seat::Main, Some(Some("high".into())), None, cx)
     });
     start(cx);
     assert_eq!(draft(&app, cx).model.as_deref(), Some("big"));
@@ -284,7 +285,7 @@ fn the_button_says_what_will_run(cx: &mut TestAppContext) {
         app.update(cx, |app, _| {
             app.threads[0].model = Some(model);
             app.threads[0].effort = effort;
-            app.pick_label(&app.cview().unwrap())
+            app.pick_label(&app.cview().unwrap(), &Seat::Main)
         })
     };
     let l = |rest: &str| format!("Claude Code \u{b7} {rest}");
@@ -316,12 +317,12 @@ fn the_switch_shows_only_for_a_model_that_has_the_mode(cx: &mut TestAppContext) 
         let model = model.to_owned();
         app.update(cx, |app, _| {
             app.threads[0].model = Some(model);
-            app.extra_switch().is_some()
+            app.extra_switch(&Seat::Main).is_some()
         })
     };
     assert!(shown("big", cx));
     assert!(!shown("none", cx) && !shown("unlisted", cx));
-    app.update(cx, |app, cx| app.set_extra(true, cx));
+    app.update(cx, |app, cx| app.set_extra(&Seat::Main, true, cx));
     let want = Request::SetThreadExtra {
         thread_id: ThreadId("t1".into()),
         on: true,
@@ -404,8 +405,8 @@ fn a_new_thread_has_its_switch_before_the_first_prompt(cx: &mut TestAppContext) 
     hear(&app, 0, RunDefaults::default(), cx);
     app.update_in(cx, |app, window, cx| {
         app.start_draft(ProjectId("p".into()), window, cx);
-        app.set_effort(Some(Effort::High), cx);
-        app.set_extra(true, cx);
+        app.set_effort(&Seat::Main, Some(Effort::High), cx);
+        app.set_extra(&Seat::Main, true, cx);
     });
     type_in(&app, "build it", cx);
     app.update_in(cx, |app, window, cx| app.send(window, cx));
@@ -457,7 +458,7 @@ fn a_new_harness_gets_your_defaults(cx: &mut TestAppContext) {
             .default_efforts
             .insert("codex".into(), Effort::Low);
         app.settings.default_extras.insert("codex".into());
-        app.set_harness(Provider::Codex, window, cx);
+        app.set_harness(&Seat::Main, Provider::Codex, window, cx);
     });
     let got = sent(&asked, cx, |_| Some(Response::Ok));
     assert!(
@@ -559,9 +560,9 @@ fn a_switch_that_is_not_known_is_off(cx: &mut TestAppContext) {
     start(cx);
     assert!(!draft(&app, cx).extra);
     // What is set is kept on this computer.
-    app.update(cx, |app, cx| app.set_extra(true, cx));
+    app.update(cx, |app, cx| app.set_extra(&Seat::Main, true, cx));
     assert!(kept(cx).contains("\"p\""), "{}", kept(cx));
-    app.update(cx, |app, cx| app.set_extra(false, cx));
+    app.update(cx, |app, cx| app.set_extra(&Seat::Main, false, cx));
     assert!(!kept(cx).contains("\"p\""), "{}", kept(cx));
 }
 

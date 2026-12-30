@@ -2,6 +2,9 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- A sub-thread in the side panel now has the full message box. (computer)
+- OpenCode now asks before it uses the web or works outside your project.
+- Windows no longer shows error boxes when a program Bunshn starts cannot run. (computer)
 - After an update, Bunshn now tells you what is new.
 - Press play on a shell script in a reply to run it.
 - Open one of an agent's helpers to see what it is doing, live.

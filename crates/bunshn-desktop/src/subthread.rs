@@ -12,18 +12,17 @@ use bunshn_protocol::{
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{InputEvent, Textarea, TextareaState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
+use crate::msgbox::{MsgBox, Seat};
 use crate::reports::{Latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::{Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
-use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
@@ -40,7 +39,7 @@ pub(crate) struct Kids {
     pub helper: Option<crate::helpers::Pane>,
     pub opened: u64,
     /// A message box per sub-thread opened there, so a draft stays with its sub-thread.
-    pub inputs: HashMap<ThreadId, Entity<TextareaState>>,
+    pub boxes: HashMap<ThreadId, MsgBox>,
     /// The panel's rows: the sub-thread's items, its streaming reply, then the working spinner or
     /// why its turn failed.
     pub list: ListState,
@@ -55,7 +54,7 @@ impl Default for Kids {
             panel: None,
             helper: None,
             opened: 0,
-            inputs: HashMap::new(),
+            boxes: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
         }
     }
@@ -318,7 +317,11 @@ impl BunshnApp {
                 app.open_kid_panel(id, window, cx)
             });
         }
-        if !self.kids.inputs.contains_key(&id) {
+        // Another sub-thread would take the box away from the recorder.
+        if self.kids.panel.as_ref() != Some(&id) && self.panel_dictating(window, cx) {
+            return;
+        }
+        if !self.kids.boxes.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
             let left = self.unsent.texts.remove(&to);
             let (typed, comments) = split(&left.map(|u| u.text).unwrap_or_default());
@@ -328,30 +331,9 @@ impl BunshnApp {
                 true => "Ask on in this side chat",
                 false => "Message this sub-thread",
             };
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 6)
-                    .placeholder(says)
-                    .submit_on_enter(true)
-                    .default_value(typed)
-            });
-            cx.subscribe_at(
-                &input,
-                window,
-                move |app, _, ev: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter {
-                        shift: false,
-                        secondary,
-                    } = ev
-                        // Else it is meant for what is shown large.
-                        && !app.viewer_over(window.window_handle())
-                    {
-                        app.send_typed(&to, *secondary, window, cx);
-                    }
-                },
-            )
-            .detach();
-            self.kids.inputs.insert(id.clone(), input);
+            let seat = Seat::Panel(id.clone());
+            let mine = MsgBox::new(seat, says, typed, window, cx);
+            self.kids.boxes.insert(id.clone(), mine);
         }
         self.kids.panel = Some(id);
         self.kids.helper = None;
@@ -363,7 +345,7 @@ impl BunshnApp {
 
     /// The side panel's sub-thread tab: its chat, then a box to message it. Of a helper, its
     /// steps and messages alone.
-    pub(crate) fn render_kid_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_kid_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let helper = self.helper_shown();
         let Some(t) = helper.map(|(_, t)| t).or_else(|| self.kid_in_panel()) else {
@@ -376,11 +358,6 @@ impl BunshnApp {
                 more.then_some("Earlier messages are in the sub-thread")
             }
         };
-        let queued = match helper {
-            Some(_) => None,
-            None => self.render_queued(&t.id, cx),
-        };
-        let input = self.kids.inputs.get(&t.id).filter(|_| helper.is_none());
         div()
             .flex()
             .flex_col()
@@ -405,22 +382,36 @@ impl BunshnApp {
                 .min_h_0()
                 .pt_4(),
             )
-            .children(queued.map(|q| q.flex_none().px_3().pt_2()))
-            .when_some(input.cloned(), |d, input| {
+            // A helper takes no messages.
+            .when(helper.is_some(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "kid-read-only".into())
+                        .flex_none()
+                        .px_4()
+                        .py_3()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Read only"),
+                )
+            })
+            .when(helper.is_none(), |d| {
+                let seat = Seat::Panel(t.id.clone());
                 let to = MessageTo::Thread(t.id.clone());
-                let area = self.paste_area(Some(to.clone()), Textarea::new(&input), cx);
-                let card = div()
-                    .debug_selector(|| "kid-box".into())
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .p_3()
-                    .children(self.render_comment_editor(&to, cx))
-                    .children(self.render_chips(&to, cx))
-                    .children(self.render_comments(&to, cx))
-                    .child(area);
-                d.child(self.drop_area(Some(to), card, cx))
+                let view = self.cview_of(&seat);
+                d.child(
+                    div()
+                        // Its buttons and popups are not the main box's.
+                        .id(("kid-composer", hash(&t.id.0) as usize))
+                        .debug_selector(|| "kid-box".into())
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p_3()
+                        .children(self.render_comment_editor(&to, cx))
+                        .children(view.map(|v| self.render_composer(&v, &seat, width, cx))),
+                )
             })
             .into_any_element()
     }

@@ -17,6 +17,7 @@ use gpui_kit::{AppContext as _, Context};
 
 use crate::BunshnApp;
 use crate::env::Env;
+use crate::msgbox::Seat;
 use crate::net::{Cmd, Reply};
 
 /// How long a list that did not come is not asked for again.
@@ -188,44 +189,46 @@ impl BunshnApp {
     }
 
     /// The switch of the draft or the open thread.
-    pub(crate) fn extra_now(&self) -> bool {
+    pub(crate) fn extra_now(&self, seat: &Seat) -> bool {
         match &self.draft {
-            Some(d) => d.extra,
-            None => self.selected_thread().is_some_and(|t| self.thread_extra(t)),
+            Some(d) if *seat == Seat::Main => d.extra,
+            _ => self.seat_thread(seat).is_some_and(|t| self.thread_extra(t)),
         }
     }
 
     /// A side chat only reads: it has no extra mode.
-    pub(crate) fn side_now(&self) -> bool {
+    pub(crate) fn side_now(&self, seat: &Seat) -> bool {
         match &self.draft {
-            Some(d) => matches!(d.child, Some(ChildOf::Side(_))),
-            None => self.selected_thread().is_some_and(crate::flow::is_side),
+            Some(d) if *seat == Seat::Main => matches!(d.child, Some(ChildOf::Side(_))),
+            _ => self.seat_thread(seat).is_some_and(crate::flow::is_side),
         }
     }
 
     /// The extra mode the composer offers: that of the model, where the server knows of it.
-    pub(crate) fn extra_switch(&self) -> Option<ExtraMode> {
-        let view = self.cview()?;
+    pub(crate) fn extra_switch(&self, seat: &Seat) -> Option<ExtraMode> {
+        let view = self.cview_of(seat)?;
         let env = self.env_of_project(&view.project_id);
-        env.runs.get().filter(|_| !self.side_now())?;
+        env.runs.get().filter(|_| !self.side_now(seat))?;
         env.model(view.provider, view.model.as_deref())?
             .extra
             .clone()
     }
 
-    pub(crate) fn set_extra(&mut self, on: bool, cx: &mut Context<Self>) {
-        let announced = self.cview().is_some_and(|v| {
+    pub(crate) fn set_extra(&mut self, seat: &Seat, on: bool, cx: &mut Context<Self>) {
+        let announced = self.cview_of(seat).is_some_and(|v| {
             let env = self.env_of_project(&v.project_id);
             env.runs.get().is_some()
         });
         if !announced {
             return;
         }
-        if let Some(d) = &mut self.draft {
+        if *seat == Seat::Main
+            && let Some(d) = &mut self.draft
+        {
             d.extra = on;
             self.keep_extra();
             cx.notify();
-        } else if let Some(t) = self.selected_thread() {
+        } else if let Some(t) = self.seat_thread(seat) {
             let thread_id = t.id.clone();
             self.fire(Request::SetThreadExtra { thread_id, on }, cx);
         }

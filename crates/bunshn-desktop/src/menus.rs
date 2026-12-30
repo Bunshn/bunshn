@@ -127,13 +127,13 @@ pub(crate) fn thread_menu(
                         app.child_draft(ChildOf::Spawn(spawn.clone()), None, window, cx)
                     },
                 )
-                .disabled(a.dictating()),
+                .disabled(a.dictating_main()),
             )
             .item(
                 entry(app, "Fork thread", "git-fork", move |app, window, cx| {
                     app.child_draft(ChildOf::Fork(fork.clone(), None), None, window, cx)
                 })
-                .disabled(a.dictating()),
+                .disabled(a.dictating_main()),
             );
     }
     // In a flat list no row stands for the project.

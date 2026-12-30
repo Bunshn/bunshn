@@ -489,6 +489,9 @@ impl BunshnApp {
             self.clear_preview();
         }
         if tab == PanelTab::Thread {
+            if self.panel_dictating(window, cx) {
+                return;
+            }
             self.kids.panel = None;
             self.kids.helper = None;
         }
@@ -664,7 +667,7 @@ impl BunshnApp {
         let pal = palette(cx);
         match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
-            _ if tab == PanelTab::Thread => self.render_kid_panel(cx),
+            _ if tab == PanelTab::Thread => self.render_kid_panel(width, cx),
             _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
             _ if tab == PanelTab::Log => self.render_log_tab(cx),
             None => div()
