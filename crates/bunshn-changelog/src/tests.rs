@@ -52,6 +52,7 @@ Speaks protocol 40; phone, desktop and server need the same one.
 ### Features
 
 * **chat:** run a `shell` block ([35f9078](https://github.com/Bunshn/bunshn/commit/35f9)), closes [#38](https://x) [#39](https://y)
+* **server:** inner work ([abcdef1](https://github.com/x))
 * scratchpad ([#38](https://github.com/Bunshn/bunshn/issues/38)) ([ce608f3](https://github.com/x))
 
 ### Bug Fixes
@@ -120,11 +121,8 @@ fn hostile_text_stays_short_plain_lines() {
 #[test]
 fn several_skipped_versions_show_newest_first_and_older_on_request() {
     let dir = Dir::new("skipped");
-    start(&dir.0, "0.5.0-dev.2", false);
-    assert_eq!(
-        start(&dir.0, "0.5.0-dev.10", true).as_deref(),
-        Some("0.5.0-dev.10")
-    );
+    begin(&dir, "0.5.0-dev.2", false);
+    start(&dir.0, Product::Desktop, "0.5.0-dev.10", true);
     let list = page(&[
         ("v0.5.0-dev.9", ""),
         ("v0.5.0-dev.11", BODY),
@@ -185,19 +183,60 @@ fn stable_and_test_builds_and_the_phone_are_kept_apart() {
     assert!(!v.entries[0].release.is_empty());
 }
 
+fn begin(dir: &Dir, current: &str, ran_before: bool) -> Tell {
+    start(&dir.0, Product::Desktop, current, ran_before);
+    tell(&dir.0, Product::Desktop, current)
+}
+
+/// As if the version before had `n` sentences fewer.
+fn fewer(dir: &Dir, n: usize) {
+    let mut notes = Notes::load(&dir.0);
+    notes.had = Some(whats_new::entries(Product::Desktop).len() - n);
+    notes.save(&dir.0).unwrap();
+}
+
 #[test]
 fn updated_is_said_once_and_not_on_a_first_install() {
     let dir = Dir::new("once");
-    assert_eq!(start(&dir.0, "0.5.0", false), None);
-    assert_eq!(start(&dir.0, "0.5.0", true), None);
-    assert_eq!(start(&dir.0, "0.6.0", true).as_deref(), Some("0.6.0"));
-    assert_eq!(start(&dir.0, "0.6.0", true), None);
+    assert_eq!(begin(&dir, "0.5.0", false), Tell::No);
+    assert_eq!(begin(&dir, "0.5.0", true), Tell::No);
+    start(&dir.0, Product::Desktop, "0.6.0", true);
+    fewer(&dir, 1);
+    assert_eq!(tell(&dir.0, Product::Desktop, "0.6.0"), Tell::Yes);
+    assert_eq!(begin(&dir, "0.6.0", true), Tell::No);
     // Back to an older one, as an undone update does: nothing to say.
-    assert_eq!(start(&dir.0, "0.5.0", true), None);
-    assert_eq!(start(&dir.0, "0.0.0-dev", true), None);
+    assert_eq!(begin(&dir, "0.5.0", true), Tell::No);
+    assert_eq!(begin(&dir, "0.0.0-dev", true), Tell::No);
     // The first version that keeps notes, on a computer that had Bunshn before.
     let dir = Dir::new("older-user");
-    assert_eq!(start(&dir.0, "0.6.0", true).as_deref(), Some("0.6.0"));
+    assert_eq!(begin(&dir, "0.6.0", true), Tell::Yes);
+}
+
+#[test]
+fn without_a_new_sentence_only_a_release_with_something_new_is_said() {
+    let inner = "### Bug Fixes\n* inner\n";
+    for (body, said) in [(inner, Tell::No), (BODY, Tell::Yes)] {
+        let dir = Dir::new("quiet");
+        begin(&dir, "0.5.0", false);
+        assert_eq!(begin(&dir, "0.5.2", true), Tell::Ask);
+        let list = page(&[("v0.5.2", inner), ("v0.5.1", body), ("v0.5.0", BODY)]);
+        store(&dir.0, Product::Desktop, "0.5.2", None, &[list], 1).unwrap();
+        assert_eq!(tell(&dir.0, Product::Desktop, "0.5.2"), said);
+        assert_eq!(tell(&dir.0, Product::Desktop, "0.5.2"), Tell::No);
+    }
+}
+
+#[test]
+fn new_for_you_is_what_was_added_or_else_the_latest_few() {
+    let dir = Dir::new("fresh");
+    let all = whats_new::entries(Product::Desktop);
+    let fresh = |dir: &Dir| view(&dir.0, Product::Desktop, "0.6.0", None, 0).fresh;
+    // Nothing noted yet, and a first install.
+    assert_eq!(fresh(&dir), all[..LATEST]);
+    start(&dir.0, Product::Desktop, "0.6.0", false);
+    assert_eq!(fresh(&dir), all[..LATEST]);
+    fewer(&dir, 2);
+    assert_eq!(fresh(&dir), all[..2]);
 }
 
 #[test]

@@ -2817,7 +2817,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     std::thread::spawn(browser::clear_old);
     // Before anything writes it: a first install is not an update.
-    let updated = whatsnew::updated(&dir);
+    whatsnew::note_start(&dir);
     let settings = Settings::load(&dir);
     net::set_listen_public(settings.listen_public);
     let program = application().with_assets(theme::Assets);
@@ -2839,7 +2839,7 @@ fn main() {
         windows::open(windows::MAIN, None, options, cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
             view.update(cx, |app, cx| app.start_updates(cx));
-            view.update(cx, |app, _| app.news.updated = updated);
+            view.update(cx, |app, cx| app.tell_updated(cx));
             let weak = view.downgrade();
             let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]

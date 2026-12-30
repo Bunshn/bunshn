@@ -381,9 +381,12 @@ end green with the warning "Update not tested". Any other refusal fails it.
 
 ## What's new
 
-Desktop and phone show the release notes (`crates/bunshn-changelog`): the lines under Features ("New"),
+Desktop and phone begin with "New for you": the sentences of `crates/bunshn-changelog/src/whats_new.md`,
+written by hand with each change a user notices and built into the program. Below it they show the
+release notes: the lines under Features ("New"),
 Bug Fixes ("Fixed") and Performance Improvements ("Faster") of the releases of their line. Nothing
-else of the text is shown, and no link from it. The notes are not signed: they are only text on a
+else of the text is shown, no line of an inner scope (`server`, `scripts`, `ci`, `test`, `docs`), and
+no link from it. The notes are not signed: they are only text on a
 page, and the updaters never read them. They are asked for when the page is opened, at most every
 6 hours (once more when an update turns up that is not kept yet), and kept in `notes.json` in the
 data folder.

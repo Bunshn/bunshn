@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bunshn_changelog::{self as changelog, Entry, NOTHING, PAGES, Product, View};
+use bunshn_changelog::{self as changelog, Entry, NOTHING, PAGES, Product, Tell, View};
 use bunshn_update::{CURRENT, Limited, Source};
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
@@ -14,7 +14,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::prefs::{Page, card};
+use crate::prefs::{Page, card, heading};
+use crate::sidebar::icon;
 use crate::theme::{Palette, text};
 use crate::windows::KeepWindow as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,6 +27,8 @@ const MORE: usize = 10;
 pub struct News {
     /// The version to say "Updated to" for.
     pub(crate) updated: Option<String>,
+    /// "All changes" is unfolded.
+    all: bool,
     /// How many older versions are on the page.
     older: usize,
     /// What is on the page, and for which offered update.
@@ -40,13 +43,15 @@ impl News {
     pub(crate) fn close(&mut self) {
         self.view = None;
         self.looked = None;
+        self.all = false;
         self.older = 0;
     }
 }
 
-/// At the start: the version to say "Updated to" for.
-pub(crate) fn updated(dir: &Path) -> Option<String> {
-    changelog::start(dir, CURRENT, dir.join("desktop.json").exists())
+/// At the start, before anything writes the settings: note which version runs.
+pub(crate) fn note_start(dir: &Path) {
+    let ran_before = dir.join("desktop.json").exists();
+    changelog::start(dir, Product::Desktop, CURRENT, ran_before);
 }
 
 fn now() -> u64 {
@@ -78,6 +83,30 @@ async fn fetch(source: Source, dir: PathBuf, offered: Option<String>) {
 }
 
 impl BunshnApp {
+    /// Decide on the notice after an update. It may take the release notes, which are then asked
+    /// for while the app goes on.
+    pub(crate) fn tell_updated(&mut self, cx: &mut Context<Self>) {
+        let dir = self.data_dir.clone();
+        match changelog::tell(&dir, Product::Desktop, CURRENT) {
+            Tell::Yes => self.news.updated = Some(CURRENT.to_owned()),
+            Tell::Ask if changelog::due(&dir, CURRENT, None, now()) => {
+                let get = fetch(Source::real(), dir.clone(), None);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().spawn(get).await;
+                    if changelog::tell(&dir, Product::Desktop, CURRENT) == Tell::Yes {
+                        this.update(cx, |app, cx| {
+                            app.news.updated = Some(CURRENT.to_owned());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn open_whats_new(&mut self, cx: &mut Context<Self>) {
         self.news.close();
         self.open_settings(Page::WhatsNew, cx);
@@ -134,7 +163,7 @@ impl BunshnApp {
 
     pub(crate) fn page_whats_new(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let offered = self.updates.offered().map(|v| v.to_string());
-        self.read_notes(offered, cx);
+        self.read_notes(offered.clone(), cx);
         let Some((_, view)) = &self.news.view else {
             return div().into_any_element();
         };
@@ -145,11 +174,38 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(t)
         };
-        let message = view.message.clone().map(|m| match self.news.fetching {
+        let all = self.news.all;
+        // What an offered update brings is not folded away.
+        let message = view.message.clone().filter(|_| all || offered.is_some());
+        let message = message.map(|m| match self.news.fetching {
             Some(_) => "Getting the notes from GitHub…".to_owned(),
             None => m,
         });
-        let older = (view.older > 0).then(|| {
+        let fresh = card(
+            pal,
+            vec![
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .children(view.fresh.iter().map(|line| bullet(line)))
+                    .into_any_element(),
+            ],
+        );
+        let entry = |(i, e): (usize, &Entry)| version(pal, i, e);
+        let numbered = || view.entries.iter().enumerate();
+        let fold = Button::new("all-changes")
+            .label("All changes")
+            .icon(icon(if all { "chevron-down" } else { "chevron-right" }))
+            .ghost()
+            .small()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.news.all = !app.news.all;
+                cx.notify();
+            }));
+        let older = (all && view.older > 0).then(|| {
             div().mt(px(16.)).flex().child(
                 Button::new("older-versions")
                     .label("Show older versions")
@@ -164,16 +220,24 @@ impl BunshnApp {
         div()
             .flex()
             .flex_col()
+            .child(heading("New for you", pal))
+            .child(fresh)
             .children(message.map(note))
-            .children(
-                view.entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| version(pal, i, e)),
-            )
+            .children(numbered().filter(|(_, e)| e.coming).map(entry))
+            .child(div().mt(px(22.)).flex().child(fold))
+            .children(numbered().filter(|(_, e)| all && !e.coming).map(entry))
             .children(older)
             .into_any_element()
     }
+}
+
+fn bullet(line: &str) -> Div {
+    div()
+        .flex()
+        .gap(px(8.))
+        .text_size(px(text::MD))
+        .child("•")
+        .child(div().flex_1().min_w_0().child(line.to_owned()))
 }
 
 fn version(pal: &Palette, i: usize, entry: &Entry) -> Div {
@@ -205,14 +269,7 @@ fn version(pal: &Palette, i: usize, entry: &Entry) -> Div {
             .flex_col()
             .gap(px(4.))
             .child(small(heading).font_weight(FontWeight::MEDIUM))
-            .children(lines.iter().map(|line| {
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .text_size(px(text::MD))
-                    .child("•")
-                    .child(div().flex_1().min_w_0().child(line.clone()))
-            }))
+            .children(lines.iter().map(|line| bullet(line)))
             .into_any_element()
     });
     let mut body: Vec<AnyElement> = groups.collect();

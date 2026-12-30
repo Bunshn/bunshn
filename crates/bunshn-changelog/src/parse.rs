@@ -10,6 +10,11 @@ use crate::{Product, Release};
 const BODY: usize = 64 << 10;
 const LINES: usize = 100;
 const LINE: usize = 300;
+/// Commit scopes whose lines are not for users. (`desktop` and `mobile` are taken out before the
+/// notes are written.)
+const INNER: [&str; 8] = [
+    "server", "scripts", "ci", "test", "tests", "docs", "build", "chore",
+];
 
 /// The version of a published release of `product`.
 pub(crate) fn version_of(release: &Value, product: Product) -> Option<Version> {
@@ -63,6 +68,10 @@ pub(crate) fn body(text: &str) -> Release {
             .into_iter()
             .nth(heading)
             .expect("three headings");
+        let scope = text.strip_prefix("**").and_then(|t| t.split_once(":**"));
+        if scope.is_some_and(|(scope, _)| INNER.contains(&scope)) {
+            return;
+        }
         let line = clean(&text);
         if !line.is_empty() && lines.len() < LINES {
             lines.push(line);

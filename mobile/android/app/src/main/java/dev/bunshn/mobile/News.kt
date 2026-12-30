@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,13 +36,16 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.thread
 import uniffi.bunshn_mobile_core.NoteEntry
+import uniffi.bunshn_mobile_core.NotesTell
 import uniffi.bunshn_mobile_core.notesDue
 import uniffi.bunshn_mobile_core.notesMore
 import uniffi.bunshn_mobile_core.notesPage
 import uniffi.bunshn_mobile_core.notesRefused
 import uniffi.bunshn_mobile_core.notesStart
 import uniffi.bunshn_mobile_core.notesStore
+import uniffi.bunshn_mobile_core.notesTell
 
 /** Older versions that one press adds. */
 private const val MORE = 10
@@ -60,8 +64,17 @@ class News(private val app: App) {
     /** At the start of the app, which may be in the background: the notice waits until it is seen. */
     fun start() {
         val info = app.packageManager.getPackageInfo(app.packageName, 0)
-        val before = info.firstInstallTime != info.lastUpdateTime
-        notesStart(dir, app.update.installed, before)?.let { put(it) }
+        val installed = app.update.installed
+        notesStart(dir, installed, info.firstInstallTime != info.lastUpdateTime)
+        when (notesTell(dir, installed)) {
+            NotesTell.YES -> put(installed)
+            // It depends on the release notes.
+            NotesTell.ASK -> thread {
+                fetch(null)
+                if (notesTell(dir, installed) == NotesTell.YES) put(installed)
+            }
+            NotesTell.NO -> {}
+        }
     }
 
     private fun put(version: String?) {
@@ -106,6 +119,7 @@ class News(private val app: App) {
         val offered = app.update.offered
         var more by remember { mutableIntStateOf(0) }
         var fetching by remember { mutableStateOf(true) }
+        var all by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(offered) {
             fetching = true
             withContext(Dispatchers.IO) { fetch(offered) }
@@ -121,15 +135,40 @@ class News(private val app: App) {
             )
         }) { inner ->
             LazyColumn(Modifier.padding(inner).fillMaxSize().padding(horizontal = 18.dp)) {
-                page.message?.let {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("New for you", style = MaterialTheme.typography.titleMedium)
+                        for (line in page.fresh) Bullet(line)
+                    }
+                }
+                // What an offered update brings is not folded away.
+                page.message?.takeIf { all || offered != null }?.let {
                     item { Faint(if (fetching) "Getting the notes from GitHub\u2026" else it) }
                 }
-                items(page.entries) { Version(it) }
-                if (page.older > 0u) item {
-                    TextButton({ more += MORE }) { Text("Show older versions") }
+                items(page.entries.filter { it.coming }) { Version(it) }
+                item {
+                    TextButton({ all = !all }, Modifier.padding(top = 10.dp)) {
+                        Icon(
+                            painterResource(if (all) R.drawable.chevron_down else R.drawable.chevron_right),
+                            null, Modifier.size(15.dp),
+                        )
+                        Text("All changes")
+                    }
+                }
+                if (all) {
+                    items(page.entries.filter { !it.coming }) { Version(it) }
+                    if (page.older > 0u) item {
+                        TextButton({ more += MORE }) { Text("Show older versions") }
+                    }
                 }
             }
         }
+    }
+
+    @Composable
+    private fun Bullet(line: String) = Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("\u2022")
+        Text(line, style = MaterialTheme.typography.bodyMedium)
     }
 
     @Composable
@@ -146,10 +185,7 @@ class News(private val app: App) {
             }
             for (group in entry.groups) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(group.heading, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
-                for (line in group.lines) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("\u2022")
-                    Text(line, style = MaterialTheme.typography.bodyMedium)
-                }
+                for (line in group.lines) Bullet(line)
             }
             entry.nothing?.let { Faint(it) }
             TextButton({

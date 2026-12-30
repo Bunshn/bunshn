@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use bunshn_changelog::{self as changelog, NOTHING, Product};
+use bunshn_changelog::{self as changelog, NOTHING, Product, Tell};
 
 /// A heading and its lines.
 #[derive(uniffi::Record, Debug, PartialEq)]
@@ -27,16 +27,35 @@ pub struct NoteEntry {
 
 #[derive(uniffi::Record, Debug, PartialEq)]
 pub struct NotesPage {
+    /// "New for you".
+    pub fresh: Vec<String>,
     pub entries: Vec<NoteEntry>,
     pub older: u32,
     pub message: Option<String>,
 }
 
-/// The version to say "Updated to" for, once. `updated`: Android says the app was installed over
-/// an older one.
+/// At the start of the app. `updated`: Android says the app was installed over an older one.
 #[uniffi::export]
-pub fn notes_start(dir: String, installed: String, updated: bool) -> Option<String> {
-    changelog::start(Path::new(&dir), &installed, updated)
+pub fn notes_start(dir: String, installed: String, updated: bool) {
+    changelog::start(Path::new(&dir), Product::Phone, &installed, updated);
+}
+
+/// Whether to say "Updated to".
+#[derive(uniffi::Enum, Debug, PartialEq)]
+pub enum NotesTell {
+    Yes,
+    No,
+    /// Ask GitHub first, then ask here again.
+    Ask,
+}
+
+#[uniffi::export]
+pub fn notes_tell(dir: String, installed: String) -> NotesTell {
+    match changelog::tell(Path::new(&dir), Product::Phone, &installed) {
+        Tell::Yes => NotesTell::Yes,
+        Tell::No => NotesTell::No,
+        Tell::Ask => NotesTell::Ask,
+    }
 }
 
 /// Whether GitHub should be asked now. `now`: milliseconds since 1970, here and below.
@@ -103,6 +122,7 @@ pub fn notes_page(dir: String, installed: String, offered: Option<String>, more:
         url: e.url,
     });
     NotesPage {
+        fresh: view.fresh.into_iter().map(str::to_owned).collect(),
         entries: entries.collect(),
         older: view.older as u32,
         message: view.message,

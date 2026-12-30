@@ -132,7 +132,8 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 
 1. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
 2. The tests that "What to run" asks for pass; the change has its failing-first test, its proof, or both ("Dev flow").
-3. A shipped feature gets one line in `docs/STATUS.md`.
+3. A shipped feature gets one line in `docs/STATUS.md`. What a user notices also gets one plain sentence at the top of
+   `crates/bunshn-changelog/src/whats_new.md`; the apps show it after the update.
 4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`).
 
 ## Branches and releases

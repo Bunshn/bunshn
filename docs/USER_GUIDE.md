@@ -726,10 +726,13 @@ A check asks GitHub for the list of releases, and says nothing about you or your
 
 ### What's new
 
-After an update a notice says which version you have now. **What's new** there, in Settings > General
-beside the version, in the Settings page of that name and in the command palette lists the changes since the version you had, newest
-first; **Show older versions** goes further back. While an update is offered, the page shows what it
-brings. What was read is kept, so the page opens without a connection.
+After an update that brought something new, a notice says which version you have now; an update with
+only fixes inside says nothing. **What's new** there, in Settings > General beside the version, in
+the Settings page of that name and in the command palette opens the page. It begins with **New for
+you**, a few plain sentences about what changed since the version you had. **All changes** lists the
+releases, newest first, and **Show older versions** goes further back. While an update is offered,
+the page also shows what it brings. New for you is part of the program; the release list is read from
+GitHub and kept, so it opens without a connection. On the phone, **What's new** is in Settings.
 
 ### Reading replies aloud
 

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 mod parse;
 #[cfg(test)]
 mod tests;
+mod whats_new;
 
 const REPO: &str = "https://github.com/Bunshn/bunshn";
 const FILE: &str = "notes.json";
@@ -21,6 +22,8 @@ const EVERY: u64 = 6 * 60 * 60;
 /// Releases on a page of GitHub's list, and the most pages of one look.
 pub const PAGE: usize = 100;
 pub const PAGES: u32 = 5;
+/// Sentences under "New for you" when none is new.
+const LATEST: usize = 5;
 /// Versions that are kept.
 const KEPT: usize = 100;
 pub const NOTHING: &str = "Nothing new for you in this version.";
@@ -85,6 +88,12 @@ struct Notes {
     sought: String,
     /// Newest first.
     releases: Vec<Release>,
+    /// How many sentences the version that ran last has (`whats_new.md`).
+    listed: Option<usize>,
+    /// How many the version before it had; `None`: it kept no count.
+    had: Option<usize>,
+    /// The update is not said yet, nor found to have nothing to say.
+    tell: bool,
 }
 
 impl Notes {
@@ -108,6 +117,13 @@ impl Notes {
         fs::rename(tmp, dir.join(FILE))
     }
 
+    /// The sentences added since the version before.
+    fn unseen(&self, product: Product) -> Vec<&'static str> {
+        let mut all = whats_new::entries(product);
+        all.truncate(all.len().saturating_sub(self.had.unwrap_or(0)));
+        all
+    }
+
     fn has(&self, version: Version) -> bool {
         let version = version.to_string();
         self.releases.iter().any(|r| r.version == version)
@@ -123,14 +139,15 @@ fn newest_first(a: Version, b: Version) -> Ordering {
     }
 }
 
-/// At the start of the app. The version to say "Updated to" for: once per version, and not on a
-/// first install. `ran_before`: this app has been used here, which decides for the first version
-/// that keeps notes.
-pub fn start(dir: &Path, current: &str, ran_before: bool) -> Option<String> {
-    let now = Version::parse(current)?;
+/// At the start of the app: note which version runs. `ran_before`: this app has been used here,
+/// which decides for the first version that keeps notes.
+pub fn start(dir: &Path, product: Product, current: &str, ran_before: bool) {
+    let Some(now) = Version::parse(current) else {
+        return;
+    };
     let mut notes = Notes::load(dir);
     if notes.seen == current {
-        return None;
+        return;
     }
     let (updated, since) = match Version::parse(&notes.seen) {
         None => (ran_before, None),
@@ -138,11 +155,59 @@ pub fn start(dir: &Path, current: &str, ran_before: bool) -> Option<String> {
         // Another line, installed by hand.
         Some(before) => (now.is_dev() != before.is_dev(), None),
     };
+    let listed = whats_new::entries(product).len();
+    // A first install has nothing to compare with.
+    notes.had = if notes.seen.is_empty() && !ran_before {
+        Some(listed)
+    } else {
+        notes.listed
+    };
+    notes.listed = Some(listed);
     notes.seen = current.to_owned();
     notes.since = since.map(|v| v.to_string()).unwrap_or_default();
+    notes.tell = updated;
+    let _ = notes.save(dir);
+}
+
+/// Whether to say "Updated to" now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tell {
+    Yes,
+    No,
+    /// It depends on the release notes, which are not here yet.
+    Ask,
+}
+
+/// Once per version, and only if there is something to read: a new sentence, or a release since
+/// the version before with something under New.
+pub fn tell(dir: &Path, product: Product, current: &str) -> Tell {
+    let Some(now) = Version::parse(current) else {
+        return Tell::No;
+    };
+    let mut notes = Notes::load(dir);
+    if !notes.tell || notes.seen != current {
+        return Tell::No;
+    }
+    let mut yes = !notes.unseen(product).is_empty();
+    if !yes {
+        if !notes.has(now) {
+            return Tell::Ask;
+        }
+        let since = Version::parse(&notes.since);
+        yes = notes.releases.iter().any(|r| {
+            Version::parse(&r.version).is_some_and(|v| {
+                let recent = since.map_or(v == now, |s| v.follows(s) && !v.follows(now));
+                recent && !r.new.is_empty()
+            })
+        });
+    }
+    notes.tell = false;
     // What cannot be remembered is not said, or it would be said at every start.
-    notes.save(dir).ok()?;
-    updated.then(|| current.to_owned())
+    if notes.save(dir).is_ok() && yes {
+        Tell::Yes
+    } else {
+        Tell::No
+    }
 }
 
 /// The version that GitHub should be asked about now, if it should be: at most every few hours,
@@ -245,7 +310,9 @@ pub struct Entry {
 /// The page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct View {
-    /// Newest first.
+    /// "New for you": the sentences added since the version before, or else the latest few.
+    pub fresh: Vec<&'static str>,
+    /// The releases, newest first.
     pub entries: Vec<Entry>,
     /// How many older versions can be asked for.
     pub older: usize,
@@ -262,8 +329,14 @@ pub fn view(
     offered: Option<&str>,
     more: usize,
 ) -> View {
+    let latest = || {
+        let mut all = whats_new::entries(product);
+        all.truncate(LATEST);
+        all
+    };
     let Some(current) = Version::parse(current) else {
         return View {
+            fresh: latest(),
             message: Some("A build of your own has no release notes.".to_owned()),
             ..View::default()
         };
@@ -274,7 +347,14 @@ pub fn view(
         .filter(|v| v.follows(current));
     let top = offered.unwrap_or(current);
     let since = Version::parse(&notes.since).filter(|v| current.follows(*v));
-    let mut view = View::default();
+    let mut fresh = notes.unseen(product);
+    if notes.listed.is_none() || fresh.is_empty() {
+        fresh = latest();
+    }
+    let mut view = View {
+        fresh,
+        ..View::default()
+    };
     let mut rest = Vec::new();
     for release in notes.releases {
         let Some(v) = Version::parse(&release.version) else {
