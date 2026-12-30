@@ -174,6 +174,12 @@ fn main() {
         "env: {}",
         std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default()
     ));
+    let watch = [
+        "OPENCODE_FILEWATCHER_DISABLE",
+        "OPENCODE_DISABLE_FILEWATCHER",
+    ];
+    let watch = watch.map(|name| std::env::var(name).unwrap_or_default());
+    log(&format!("watch off: {}", watch.join(",")));
     let closed = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
     let closed =
         closed("OPENCODE_CONFIG_PROJECT_DISABLE") && closed("OPENCODE_DISABLE_PROJECT_CONFIG");

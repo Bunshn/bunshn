@@ -92,9 +92,9 @@ pub fn mode_label(mode: PermissionMode) -> &'static str {
 
 /// `name` of [`MODES`] as the pickers show it, which says where a harness does more in that mode.
 pub fn mode_name(p: Provider, mode: PermissionMode) -> &'static str {
-    match mode_note(p, mode) {
-        Some(_) => "Default (edits files)",
-        None => mode_label(mode),
+    match (p, mode) {
+        (Provider::Antigravity, PermissionMode::Default) => "Default (edits files)",
+        _ => mode_label(mode),
     }
 }
 
@@ -110,6 +110,10 @@ pub fn mode_note(p: Provider, mode: PermissionMode) -> Option<&'static str> {
         (Provider::Antigravity, PermissionMode::Default) => {
             Some("Antigravity edits workspace files without asking in Default mode.")
         }
+        (Provider::OpenCode, m) if m != PermissionMode::BypassPermissions => Some(
+            "Tools of your OpenCode plugins and tool servers ask first. What a plugin does \
+             outside its tools does not ask.",
+        ),
         _ => None,
     }
 }
@@ -464,6 +468,11 @@ mod tests {
         assert!(mode_note(Provider::Antigravity, PermissionMode::Default).is_some());
         assert!(mode_note(Provider::Antigravity, PermissionMode::Plan).is_none());
         assert!(mode_note(Provider::ClaudeCode, PermissionMode::Default).is_none());
+        for (_, m) in MODES {
+            let noted = mode_note(Provider::OpenCode, m).is_some();
+            assert_eq!(noted, m != PermissionMode::BypassPermissions);
+            assert_eq!(mode_name(Provider::OpenCode, m), mode_label(m));
+        }
         let name = |p| mode_name(p, PermissionMode::Default);
         assert!(name(Provider::Antigravity).contains("edits files"));
         assert_eq!(name(Provider::ClaudeCode), "Default");

@@ -52,8 +52,36 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     } else {
         "ask"
     };
-    let mut permission = json!({"edit": edit, "bash": bash, "bunshn_*": bunshn,
-        "external_directory": folder_rules(ctx)});
+    let bypass = ctx.thread.permission_mode == PermissionMode::BypassPermissions;
+    // ACP cannot tell whether the check of plugins' tools is in force (`opencode_asks.rs`), so
+    // outside Bypass the user's plugins are left out, and a tool that is not OpenCode's own asks.
+    // The order counts: the last rule that fits wins.
+    let mut permission = if bypass {
+        json!({})
+    } else {
+        let mut own = json!({"*": "ask"});
+        // As OpenCode has it for its own agents.
+        own["read"] = json!({"*": "allow", "*.env": "ask", "*.env.*": "ask",
+            "*.env.example": "allow"});
+        for tool in [
+            "glob",
+            "grep",
+            "list",
+            "question",
+            "skill",
+            "subagent",
+            "todowrite",
+            "cancel",
+            "execute",
+        ] {
+            own[tool] = json!("allow");
+        }
+        own
+    };
+    for (action, rule) in [("edit", edit), ("bash", bash), ("bunshn_*", bunshn)] {
+        permission[action] = json!(rule);
+    }
+    permission["external_directory"] = folder_rules(ctx);
     let mut ruled = serde_json::Map::new();
     for (action, resource, effect) in session_rules(ctx, &[]) {
         ruled.entry(action).or_insert_with(|| json!({}))[resource] = json!(effect);
@@ -72,13 +100,21 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     for (action, rules) in &ruled {
         permission[action] = rules.clone();
     }
-    let config = json!({
+    let mut config = json!({
         "permission": permission,
         // Rules of an agent come after those for all.
         "agent": {"build": {"disable": false, "permission": ruled}, "plan": {"permission": ruled}},
         "plugins": REMOVED_PLUGINS,
     });
-    vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
+    let mut env = Vec::new();
+    if !bypass {
+        let plugins = ["-*", "opencode.*"].into_iter().chain(REMOVED_PLUGINS);
+        config["plugins"] = plugins.collect();
+        let watch = crate::opencode_asks::NO_WATCH.map(|(k, v)| (k.to_owned(), v.to_owned()));
+        env.extend(watch);
+    }
+    env.push(("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string()));
+    env
 }
 
 /// OpenCode's plugins with tools for what Bunshn does itself (sessions, worktrees, automations),
@@ -122,7 +158,13 @@ pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
     let mut add = |action: &str, resource: &str, effect| {
         rules.push((action.to_owned(), resource.to_owned(), effect));
     };
-    for own in ["opencode_session_*", "opencode_worktree_*", "automation_*"] {
+    for own in [
+        "opencode_session_*",
+        "opencode_worktree_*",
+        "automation_*",
+        // Scripts may not call OpenCode's own server API.
+        "opencode_api",
+    ] {
         add(own, "*", "deny");
     }
     if !may_web {
@@ -264,6 +306,14 @@ impl OpenCode {
         match self {
             Self::Http(a) => a.list_agents(ctx).await,
             Self::Acp(a) => a.list_agents(ctx).await,
+        }
+    }
+
+    /// See [`crate::opencode_http::OpenCodeHttp::asked_outside_turn`].
+    pub fn asked_outside_turn(&self, approval_id: &ApprovalId) -> Option<ThreadId> {
+        match self {
+            Self::Http(a) => a.asked_outside_turn(approval_id),
+            Self::Acp(_) => None,
         }
     }
 

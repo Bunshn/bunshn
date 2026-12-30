@@ -16,9 +16,10 @@ opencode serve --hostname 127.0.0.1 --port 0
 ```
 
 - It picks a free port itself and is ready when stdout prints `… listening on http://127.0.0.1:<port>`, where Bunshn reads it (checked on 2.6.7). The whole start, session included, may take 120 s (`provider::start`).
-- `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*"}, "plugins": [...], "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permissions follow the thread's mode (table below); `mcp` is left out when the thread's agent access is Off.
+- `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*", "external_directory", "bunshn_asks"}, "plugins": [...], "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permissions follow the thread's mode (table below); `mcp` is left out when the thread's agent access is Off.
 - Plugins load after the server listens. `/api/agent` first returns the built-ins (`build, general, explore, plan`), and ~0.7 s later the plugin agents, which may replace `build`. Bunshn polls `GET /api/plugin` until it is non-empty and no plugin's `state.status` is loading, then lists agents.
 - **Project settings** (2.6.7, tried): `OPENCODE_CONFIG_PROJECT_DISABLE=1` leaves out `opencode.json(c)`, `.opencode`, project skills and `AGENTS.md`, of the folder and all above it; `OPENCODE_DISABLE_PROJECT_CONFIG=1` is the older name and counts only if the first is not set, so Bunshn sets both. Neither is in the docs. `AGENTS.md` (or `CLAUDE.md` where there is none) then goes along as a file in `instructions`, which adds to the user's own.
+- Outside Bypass OpenCode also gets `OPENCODE_FILEWATCHER_DISABLE=1` and `OPENCODE_DISABLE_FILEWATCHER=1` (older name): settings and plugins that change during a turn then count from the next start, where Bunshn looks at a project's settings again (`project_trust.rs`).
 - **Restart triggers:** a change of model, permission mode (also a server started for Bypass whose thread has left it), effort, picked agent or the project's other folders (`permission.external_directory`: `{"C:/dir/*": "allow"}`) kills the server at the next turn; the new one resumes the session.
 - If the event stream ends, Bunshn kills the server (no turn could finish without events).
 - A thread with limits (`Thread.tools`) runs the agent `bunshn-limited`, defined in that config: its rules come last, so they win over the user's (checked on 2.6.5).
@@ -37,9 +38,25 @@ opencode serve --hostname 127.0.0.1 --port 0
 - The rules follow the settings of the thread's main agent: what it denies for everything stays denied, for its subagents too, and what it allows by exception asks. A subagent whose own settings deny more than the main agent's asks instead of refusing. A thread with no web (`Thread.tools`) gets `deny`.
 - After a thread in Bypass changes to Plan by itself, the running turn keeps the rules of Bypass.
 - Outside the project, these need no ask: the project's other folders, the thread's attachments, `~/.opencode/plan`, and OpenCode's own temporary folder and saved tool output.
-- **OpenCode's own tools** for sessions, worktrees and automations are not loaded (`plugins: ["-opencode.tools", "-opencode.tool.automation", …]` in the inline config; the session also denies `opencode_session_*`, `opencode_worktree_*` and `automation_*`). Bunshn has its own for all three, and theirs would not show in the timeline. With them go `opencode.session.rename`/`move` and the model list tool. Outside Bypass `opencode_artifact_*` is denied too.
+- **OpenCode's own tools** for sessions, worktrees and automations are not loaded (`plugins: ["-opencode.tools", "-opencode.tool.automation", …]` in the inline config; the session also denies `opencode_session_*`, `opencode_worktree_*` and `automation_*`). Bunshn has its own for all three, and theirs would not show in the timeline. In every mode `opencode_api` is denied, in the config and in the session: scripts may not call OpenCode's own server API, as Bunshn manages sessions and worktrees itself. With them go `opencode.session.rename`/`move` and the model list tool. Outside Bypass `opencode_artifact_*` is denied too.
 - **Code mode** (the script tool `execute`): a call in a script meets the same rules and cards. The timeline shows the script, not each call.
-- Tools that the user's own plugins and MCP servers add are not covered: they follow their own rules.
+- Tools that plugins and the user's own MCP servers add ask first, except in Bypass (next section).
+
+## Tools of plugins and tool servers
+
+Code: `opencode_asks.rs`; the plugin Bunshn brings along is in `opencode_asks/`.
+
+- **The record:** before every start outside Bypass, Bunshn writes the plugin to `<data>/opencode-asks/` and starts an `opencode serve` of its own with OpenCode's built-in plugins and this one only (empty config and working folders under `<data>/opencode-asks-record/`, no project settings; 15 s at most). The plugin writes down what OpenCode's own tools look like, and the process is ended. No record counts as no check. Checked with 2.7.0.
+- **The check:** the real start names the plugin last in `plugins`, with that record. A tool is taken as OpenCode's own if it matches the record. Every other tool, and OpenCode's own that are not on the plugin's quiet list, asks before it runs and also from inside itself. Bunshn's own and shared tools go their usual way. The ask has the action `bunshn_asks` and names the tool.
+- **A rule besides:** outside Bypass `bunshn_asks` is `ask` in the inline config and in the rules of the session.
+- **Confirmed before the session is opened:** `GET /api/plugin` must list `bunshn.asks`, active, from that folder, with only built-in plugins after it (waits up to 15 s).
+- **Fallback:** if it is not in force, OpenCode is used only when there is no plugin but the built-in ones and `GET /api/mcp` lists no server but `bunshn`. An error or an empty answer does not count. Otherwise the start fails with "Bunshn's check for tools of plugins and tool servers did not load in OpenCode, …".
+- **While it runs:** on `plugin.updated` Bunshn looks again. A check that failed or is no longer last counts at once, one that the list does not show gets 5 s. If it is lost, the server is ended and a running turn fails with the same sentence.
+- **The card:** "Use {tool} from {OpenCode / the tool server NAME / the plugin NAME / a plugin (A, B) / a plugin}?", with the tool's input (a very long one is cut). A yes is sent as `once`. A no ends the run. A card whose question OpenCode has settled itself (`permission.replied`, or a reply that it does not find) closes.
+- **Outside a turn:** a subagent can ask after the turn has ended. Its open cards stay when the turn ends, also when a no to the session ends it, and the thread shows that it needs you; what the session itself asks closes with the turn. Every permission question of a known subagent gets a card then (the check's, shell, edit, web), with the same automatic answers as during a turn. Once the last card is gone the thread is idle again, and what was queued is sent, also when the server ended by itself. A question of the check from a session that Bunshn does not know is answered no.
+- **Stop:** every open question of the thread is answered no, also without a running turn and for those that come in while it stops; nothing that was queued starts because of it. The cost cap of a goal counts as Stop.
+- **Always:** Bunshn remembers the permission mode, origin and tool for the thread, subagents included, until the mode changes or Bunshn's server restarts.
+- **What stays open:** what a plugin does outside its tools (hooks, commands, background work) runs with OpenCode's own rights and is not asked about. A plugin that answers OpenCode's permission questions itself is not stopped from doing so.
 
 ## Requests (all with header `x-opencode-directory: <workspace, forward slashes>`)
 
@@ -47,7 +64,8 @@ opencode serve --hostname 127.0.0.1 --port 0
 |---|---|
 | Agents | `GET /api/agent` → `data[{id, name, description?, mode: primary\|subagent\|all, hidden}]` |
 | Models | `GET /api/model` → `data[{id, providerID, name, enabled, limit.context, variants[{id}]}]` (Bunshn id `providerID/id`) |
-| Plugins | `GET /api/plugin` → `data[{id, state.status}]` |
+| Plugins | `GET /api/plugin` → `data[{id, source{type, path?, target?}, state.status}]`, in load order; event `plugin.updated` |
+| Tool servers | `GET /api/mcp` → `data[{name, status{status, error?}}]` |
 | New session | `POST /api/session {title, agent?, model?{providerID, id, variant?}, location{directory}}` → `data{id: ses_…, agent, model}` |
 | Resume | `GET /api/session/{id}` |
 | Rules | `PATCH /api/session/{id} {permissions}`; subagents' sessions: `GET /api/session?parentID={id}` |
@@ -68,7 +86,7 @@ opencode serve --hostname 127.0.0.1 --port 0
 
 ## Events: `GET /api/event` (SSE, chunked)
 
-Each event is a line `data: {id, type, data, location?, durable?}`, with `: heartbeat` lines between events. Events can arrive twice, so they are de-duplicated by `id` (last 512 kept). A subagent runs in a child session (`session.created` with `parentID`); its tools and permission requests are shown, but its text is not. Events outside a running turn are ignored.
+Each event is a line `data: {id, type, data, location?, durable?}`, with `: heartbeat` lines between events. Events can arrive twice, so they are de-duplicated by `id` (last 512 kept). A subagent runs in a child session (`session.created` with `parentID`); its tools and permission requests are shown, but its text is not. Events outside a running turn are ignored, but for permission questions of subagents and of the check of plugins' tools.
 
 | Event | Bunshn |
 |---|---|
@@ -90,7 +108,7 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 
 ## Approvals
 
-Allow once → `once`, Always → `always`, Deny → `reject`. A web card names the address or the search. **`always` lasts:** OpenCode stores a rule for the whole project, for good, made of the patterns in `save` (for `git status --short` it may be `git status *`), so the card shows them (`always_allow` in `input_json`). **A typed deny reply goes in `message`.** A rejected permission ends the run with `session.execution.interrupted`; Bunshn reports the turn as completed (ok), not interrupted. If the reply POST fails, the approval stays pending so the user can answer again.
+Allow once → `once`, Always → `always`, Deny → `reject` (for tools of plugins and tool servers see "Tools of plugins and tool servers"). A web card names the address or the search. **`always` lasts:** OpenCode stores a rule for the whole project, for good, made of the patterns in `save` (for `git status --short` it may be `git status *`), so the card shows them (`always_allow` in `input_json`). **A typed deny reply goes in `message`.** A rejected permission ends the run with `session.execution.interrupted`; Bunshn reports the turn as completed (ok), not interrupted. If the reply POST fails, the approval stays pending so the user can answer again.
 
 Questions: none (OpenCode has no question request here).
 

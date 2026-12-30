@@ -2801,8 +2801,22 @@ async fn opencode_over_acp_asks_before_the_web() {
         assert_eq!(rules["websearch"], "ask", "{config}");
         assert_eq!(rules["external_directory"]["*"], "ask", "{config}");
         assert_eq!(rules["automation_*"], "deny", "{config}");
+        assert_eq!(rules["opencode_api"], "deny", "{config}");
     }
-    assert_eq!(config["plugins"][0], "-opencode.tools", "{config}");
+    // Without the check: the user's plugins are left out, and any other tool asks. The last rule
+    // that fits counts, so that one comes first.
+    let first = config["permission"].as_object().unwrap().iter().next();
+    assert_eq!(first, Some((&"*".to_owned(), &"ask".into())), "{config}");
+    assert_eq!(config["permission"]["read"]["*.env"], "ask", "{config}");
+    assert_eq!(config["permission"]["edit"], "ask", "{config}");
+    let plugins: Vec<_> = config["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .collect();
+    assert_eq!(plugins, ["-*", "opencode.*", "-opencode.tools"], "{config}");
+    assert!(log.contains("watch off: 1,1"), "{log}");
     server.shutdown().await;
 }
 
@@ -9786,6 +9800,356 @@ async fn one_server_per_data_dir() {
 
 // ---- OpenCode through its HTTP API, against the fake server (tests/support/fake_opencode.rs) ----
 
+const NOT_IN_FORCE: &str = "Bunshn's check for tools of plugins and tool servers did not load \
+    in OpenCode, so nothing was started. Update OpenCode, turn its plugins and tool servers off, \
+    or use Bypass.";
+
+/// The config and the file watcher switches of the last OpenCode that was started.
+fn http_started(rig: &Rig) -> (serde_json::Value, String) {
+    let log = http_log(rig);
+    let last = |start: &str| log.lines().rev().find_map(|l| l.strip_prefix(start));
+    let config = serde_json::from_str(last("config: ").expect("started")).unwrap();
+    (config, last("watch off: ").expect("started").to_owned())
+}
+
+/// A tool of a plugin or tool server asks, with a card of its own. "Always" is Bunshn's to keep,
+/// for this tool from there in this permission mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_tools_of_plugins_ask() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join("foreign-plugin"), "").unwrap();
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let card = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    rig.prompt("[asks]").await;
+    for (name, tool, answer) in [
+        (
+            "poke from the plugin far-tools",
+            "poke",
+            ApprovalDecision::AllowAlways,
+        ),
+        (
+            "mine_poke from the tool server mine",
+            "mine_poke",
+            ApprovalDecision::AllowOnce,
+        ),
+        ("apply from OpenCode", "apply", ApprovalDecision::AllowOnce),
+    ] {
+        let new = |e: &Event| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == name);
+        let asked = rig.wait_event(new).await;
+        let Event::ApprovalRequested {
+            tool_name,
+            input_json,
+            ..
+        } = &asked
+        else {
+            unreachable!()
+        };
+        assert_eq!(tool_name, name);
+        let input: serde_json::Value = serde_json::from_str(input_json).unwrap();
+        assert_eq!(input["input"], serde_json::json!({"a": tool}));
+        assert!(input["always_allow"].is_string(), "{input}");
+        rig.answer(&approval_id(&asked), answer, None).await;
+    }
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    // Also the one from the script and the subagent's: no card, and never OpenCode's "always".
+    assert_eq!(rig.count(card), 3);
+    // Our own replies, of which OpenCode tells too, closed nothing more.
+    let resolved = |e: &Event| matches!(e, Event::ApprovalResolved { .. });
+    assert_eq!(rig.count(resolved), 3);
+    let log = http_log(&rig);
+    assert_eq!(log.matches(r#""once""#).count(), 5, "{log}");
+    assert!(!log.contains(r#""always""#), "{log}");
+    let (config, watch) = http_started(&rig);
+    let last = config["plugins"].as_array().unwrap().last().unwrap();
+    let check = data.join("opencode-asks");
+    assert_eq!(
+        Path::new(last["package"].as_str().unwrap()),
+        check,
+        "{config}"
+    );
+    // What the start before it recorded.
+    let own = serde_json::json!({"read": "h1", "shell": "h2"});
+    assert_eq!(last["options"]["own"], own, "{config}");
+    assert_eq!(config["permission"]["bunshn_asks"], "ask", "{config}");
+    assert_eq!(config["permission"]["opencode_api"], "deny", "{config}");
+    let rules = http_rules(&rig, "ses_fake1");
+    assert_eq!(rules.last().unwrap(), "bunshn_asks * ask", "{rules:?}");
+    let base = data.join("opencode-asks-record");
+    let record = std::fs::read_to_string(base.join("work/fake-opencode.log")).unwrap();
+    for line in [
+        r#""plugins":["-*","opencode.*",{"package":"#,
+        "record: empty config folder true, own config false",
+        "project: closed",
+        "watch off: 1,1",
+    ] {
+        assert!(record.contains(line), "{line}: {record}");
+    }
+    // Each record is removed once it is read.
+    let files = std::fs::read_dir(&base).unwrap().count();
+    assert_eq!(files, 2);
+    assert!(check.join("index.js").is_file() && check.join("package.json").is_file());
+    assert_eq!(watch, "1,1");
+
+    set_mode(&mut rig, PermissionMode::AcceptEdits).await;
+    rig.prompt("[asks]").await;
+    let asked = rig.wait_event(card).await;
+    rig.answer(&approval_id(&asked), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_idle_after_turn().await;
+    server.shutdown().await;
+}
+
+/// Without the check OpenCode starts only where there is nothing for it to ask about, or in
+/// Bypass, and a server that loses it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_needs_its_check() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let file = |name: &str| dir.join(name);
+    let refused = (false, Some(NOT_IN_FORCE.to_owned()));
+    std::fs::write(file("foreign-plugin"), "").unwrap();
+    rig.prompt("[asks lost]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), refused);
+
+    // It failed: a tool server of the user's, then a plugin, is enough to start nothing.
+    for name in ["foreign-plugin", "no-tool-servers"] {
+        rig.prompt("hello").await;
+        let done = rig.wait_idle_after_turn().await;
+        assert_eq!(completed(&done), refused, "{name}");
+        match name {
+            "foreign-plugin" => std::fs::remove_file(file(name)).unwrap(),
+            _ => std::fs::write(file(name), "").unwrap(),
+        }
+    }
+    assert_eq!(http_log(&rig).matches("\nprompt ").count(), 1);
+    // There is neither.
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // No record of OpenCode's own tools: the same as no check.
+    let work = data.join("opencode-asks-record/work");
+    std::fs::write(work.join("record-fails"), "").unwrap();
+    std::fs::remove_file(file("asks-failed")).unwrap();
+    std::fs::write(file("foreign-plugin"), "").unwrap();
+    set_mode(&mut rig, PermissionMode::AcceptEdits).await;
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), refused);
+    set_mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let (config, watch) = http_started(&rig);
+    assert!(!config.to_string().contains("opencode-asks"), "{config}");
+    assert!(!config.to_string().contains("bunshn_asks"), "{config}");
+    assert_eq!(config["permission"]["opencode_api"], "deny", "{config}");
+    let rules = http_rules(&rig, "ses_fake1");
+    assert!(
+        rules.iter().any(|r| r == "opencode_api * deny"),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|r| r.starts_with("bunshn_asks")),
+        "{rules:?}"
+    );
+    assert_eq!(watch, ",");
+    server.shutdown().await;
+}
+
+/// A question of the check that OpenCode settles itself, one from a session that nobody knows,
+/// one with a very long input, and one that comes when no turn runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_questions_out_of_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let logged = async |rig: &Rig, what: &str| {
+        let there = async {
+            while !http_log(rig).contains(what) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let there = tokio::time::timeout(Duration::from_secs(30), there).await;
+        assert!(there.is_ok(), "{what}: {}", http_log(rig));
+    };
+    let card = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let closed = |e: &Event| matches!(e, Event::ApprovalResolved { .. });
+    rig.prompt("[asks settled]").await;
+    rig.wait_event(card).await;
+    std::fs::write(dir.join("go-settle"), "").unwrap();
+    rig.wait_event(closed).await;
+    // The turn still runs.
+    assert_eq!(rig.count(|e| matches!(e, Event::TurnCompleted { .. })), 0);
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    rig.wait_idle_after_turn().await;
+    std::fs::remove_file(dir.join("go-settle")).unwrap();
+
+    rig.prompt("[asks stray]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.count(card), 0);
+    let log = http_log(&rig);
+    assert!(
+        log.contains(r#"reply ses_stray per_stray "reject""#),
+        "{log}"
+    );
+
+    rig.prompt("[asks big]").await;
+    let asked = rig.wait_event(card).await;
+    let Event::ApprovalRequested { input_json, .. } = &asked else {
+        unreachable!()
+    };
+    let input: serde_json::Value = serde_json::from_str(input_json).unwrap();
+    assert!(input["always_allow"].is_string());
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    rig.wait_idle_after_turn().await;
+    // Stop says no in OpenCode too.
+    logged(&rig, r#"per_big "reject""#).await;
+
+    rig.prompt("[asks later]").await;
+    rig.wait_idle_after_turn().await;
+    let asked = rig.wait_event(card).await;
+    let thread_id = rig.thread.clone();
+    let text = "queued".to_owned();
+    rig.call(Request::QueuePrompt { thread_id, text }).await;
+    rig.events.clear();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    // Idle again, so what was queued goes.
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = http_log(&rig);
+    assert!(log.contains(r#"reply ses_later per_later "once""#), "{log}");
+    assert!(log.contains(r#""text":"queued""#), "{log}");
+
+    // What a subagent asks stays open when the turn ends, what the session asks does not.
+    let waits =
+        |e: &Event| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou);
+    let of_subagent = |e: &Event| matches!(e, Event::ApprovalRequested { input_json, .. } if input_json.contains("subagent"));
+    let ended = |e: &Event| matches!(e, Event::TurnCompleted { .. });
+    rig.prompt("[asks kept]").await;
+    rig.wait_event(ended).await;
+    rig.wait_event(waits).await;
+    let open = rig.timeline().await.approvals;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].input_json.contains("subagent"));
+    let first = open[0].approval_id.clone();
+    rig.answer(&first, ApprovalDecision::AllowOnce, None).await;
+    logged(&rig, r#"reply ses_bg per_bg "once""#).await;
+    rig.timeline().await;
+    assert_eq!(rig.status(), Some(ThreadStatus::Idle));
+
+    // Stop, when no turn runs: a no, and what was queued stays queued.
+    rig.prompt("[asks kept]").await;
+    rig.wait_event(ended).await;
+    rig.wait_event(waits).await;
+    let thread_id = rig.thread.clone();
+    let text = "held".to_owned();
+    rig.call(Request::QueuePrompt { thread_id, text }).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    logged(&rig, r#"reply ses_bg per_bg "reject""#).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = rig.timeline().await;
+    assert!(now.approvals.is_empty());
+    assert_eq!(rig.status(), Some(ThreadStatus::Idle));
+    assert!(!http_log(&rig).contains(r#""text":"held""#));
+
+    // OpenCode settles the last card itself: what was queued goes.
+    rig.prompt("[asks gone]").await;
+    rig.wait_event(ended).await;
+    rig.wait_event(of_subagent).await;
+    assert!(!http_log(&rig).contains(r#""text":"held""#));
+    rig.events.clear();
+    std::fs::write(dir.join("go-settle"), "").unwrap();
+    logged(&rig, r#""text":"held""#).await;
+    rig.wait_idle_after_turn().await;
+
+    // A reply that fails leaves the card, one that finds nothing does not.
+    rig.prompt("[asks gone]").await;
+    rig.wait_event(ended).await;
+    let asked = rig.wait_event(of_subagent).await;
+    let answer = Request::AnswerApproval {
+        approval_id: approval_id(&asked),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    std::fs::write(dir.join("reply-broken"), "").unwrap();
+    let failed = rig.try_call(answer.clone()).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(rig.timeline().await.approvals.len(), 1);
+    std::fs::remove_file(dir.join("reply-broken")).unwrap();
+    std::fs::write(dir.join("reply-gone"), "").unwrap();
+    assert_eq!(rig.call(answer).await, Response::Ok);
+    let now = rig.timeline().await;
+    assert!(now.approvals.is_empty());
+    assert_eq!(rig.status(), Some(ThreadStatus::Idle));
+
+    // With its server gone, nothing stays open.
+    std::fs::remove_file(dir.join("reply-gone")).unwrap();
+    rig.prompt("[asks die]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // A no to the session ends its run. What a subagent asks stays open.
+    rig.prompt("[asks denied]").await;
+    let of_session = |e: &Event| matches!(e, Event::ApprovalRequested { input_json, .. } if !input_json.contains("subagent"));
+    let asked = rig.wait_event(of_session).await;
+    rig.answer(&approval_id(&asked), ApprovalDecision::Deny, None)
+        .await;
+    rig.wait_event(ended).await;
+    let open = rig.timeline().await.approvals;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].input_json.contains("subagent"));
+    assert_eq!(rig.status(), Some(ThreadStatus::NeedsYou));
+    rig.answer(&open[0].approval_id, ApprovalDecision::Deny, None)
+        .await;
+
+    // What comes in after Stop gets a no as well.
+    rig.prompt("[asks after stop]").await;
+    let working =
+        |e: &Event| matches!(e, Event::MessageAppended { text, .. } if text.contains("working"));
+    rig.wait_event(working).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    rig.wait_idle_after_turn().await;
+    logged(&rig, r#"reply ses_bg per_after "reject""#).await;
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // Any question of a subagent, and the mode answers it as during a turn.
+    set_mode(&mut rig, PermissionMode::Auto).await;
+    rig.prompt("[asks shell]").await;
+    rig.wait_event(ended).await;
+    logged(&rig, r#"reply ses_bg per_reads "once""#).await;
+    let writes = |e: &Event| matches!(e, Event::ApprovalRequested { input_json, .. } if input_json.contains("rm after"));
+    rig.wait_event(writes).await;
+    let open = rig.timeline().await.approvals;
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert_eq!(rig.status(), Some(ThreadStatus::NeedsYou));
+    for card in open {
+        rig.answer(&card.approval_id, ApprovalDecision::AllowOnce, None)
+            .await;
+    }
+
+    // A server that ends by itself with a card open: what was queued goes.
+    rig.prompt("[asks orphan]").await;
+    rig.wait_event(ended).await;
+    rig.wait_event(of_subagent).await;
+    let thread_id = rig.thread.clone();
+    let text = "orphaned".to_owned();
+    rig.call(Request::QueuePrompt { thread_id, text }).await;
+    assert!(!http_log(&rig).contains(r#""text":"orphaned""#));
+    std::fs::write(dir.join("die"), "").unwrap();
+    logged(&rig, r#""text":"orphaned""#).await;
+    server.shutdown().await;
+}
+
 async fn start_http(data: &Path) -> Server {
     Server::start(Config {
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
@@ -9881,7 +10245,9 @@ async fn opencode_http_asks_before_the_web_and_outside_the_project() {
     for web in ["webfetch * deny", "websearch * deny"] {
         assert!(rules.iter().any(|r| r == web), "{rules:?}");
     }
-    assert!(!rules.iter().any(|r| r.ends_with(" ask")), "{rules:?}");
+    // Only the check's own.
+    let asks: Vec<_> = rules.iter().filter(|r| r.ends_with(" ask")).collect();
+    assert_eq!(asks, ["bunshn_asks * ask"], "{rules:?}");
 
     // What the user's own settings deny stays denied.
     std::fs::write(rig.dir.join("agent-denies-web"), "").unwrap();
