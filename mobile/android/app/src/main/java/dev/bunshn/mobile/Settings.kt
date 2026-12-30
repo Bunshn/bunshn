@@ -189,6 +189,9 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
 
             Gap()
             Setting("Version ${app.update.installed}", hint = app.update.line()) { app.update.Button() }
+            Setting("What's new", Modifier.clickable { app.news.open = true }) {
+                Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(15.dp))
+            }
             Toggle("Update automatically", prefs.autoUpdate, "Off: it only says when there is one") {
                 prefs.autoUpdate = it
                 if (it) app.update.carryOn()

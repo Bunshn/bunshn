@@ -1,0 +1,12 @@
+[package]
+name = "bunshn-changelog"
+description = "What's new: the release notes as the desktop and the phone show them"
+version.workspace = true
+license.workspace = true
+publish = false
+edition = "2024"
+
+[dependencies]
+bunshn-protocol = { path = "../bunshn-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

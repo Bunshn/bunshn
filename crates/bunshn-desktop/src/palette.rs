@@ -51,6 +51,7 @@ enum Act {
     AddProject,
     AddEnvironment,
     Share,
+    WhatsNew,
     Pick(Mode),
     /// An agent by its name, as the composer's agent select picks it.
     SetAgent(String),
@@ -688,6 +689,7 @@ impl BunshnApp {
                     Right::None,
                     Act::Share,
                 );
+                cmd("What's new", "sparkles", Right::None, Act::WhatsNew);
                 cmd(
                     "Open settings",
                     "settings",
@@ -1005,6 +1007,7 @@ impl BunshnApp {
                 self.open_add_env(window, cx);
             }
             Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
+            Act::WhatsNew => self.open_whats_new(cx),
             Act::SetAgent(name) => self.pick_agent(&name, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),

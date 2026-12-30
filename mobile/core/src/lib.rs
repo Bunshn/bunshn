@@ -23,6 +23,7 @@ mod log;
 mod memory;
 mod model;
 mod net;
+mod news;
 mod pads;
 mod places;
 mod play;

@@ -132,6 +132,7 @@ fun ThreadsScreen(
             ) {
                 LinkNote(app, link)
                 update?.let { UpdateLine(app, it) }
+                app.news.Notice()
                 if (link != Link.OldApp) app.update.Notice()
                 ErrorNote(error)
                 Row(

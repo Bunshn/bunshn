@@ -45,8 +45,8 @@ product. The largest change to the product since its last release decides:
 | `docs:`, `test:`, `ci:`, `chore:`, `refactor:` | no release | no release |
 
 Breaking means a `PROTOCOL_VERSION` bump (old phones and servers stop working), or anything that drops data or settings. Append-only protocol
-additions are not breaking. The commit's first line becomes a line of the release notes, so write it
-for users. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.mjs`.
+additions are not breaking. The commit's first line becomes a line of the release notes, and users
+read it inside the app ("What's new"), so say there what changes for them, in plain words. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.mjs`.
 
 ## Which product a commit releases
 
@@ -57,7 +57,7 @@ for users. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.m
 | only `mobile/` | phone app |
 | anything else, not shared | desktop |
 | `mobile/` and desktop files | both, with the same line; split the commit if it should differ |
-| `crates/bunshn-protocol`, `crates/bunshn-client` | both |
+| `crates/bunshn-protocol`, `crates/bunshn-client`, `crates/bunshn-changelog` | both |
 | any, with scope `(desktop)` or `(mobile)` | only that one; the scope is left out of the note |
 | a shared crate and breaking (`!`) | both, whatever the scope |
 
@@ -378,6 +378,15 @@ end green with the warning "Update not tested". Any other refusal fails it.
   never see it. Keep the tag, so that its number is not used again. `--draft=false` brings it back.
 - **Already downloaded or installed:** installs never go back. Revert or fix on `dev` and push: the
   next `-dev.N` replaces it. A build that cannot update itself has to be installed by hand.
+
+## What's new
+
+Desktop and phone show the release notes (`crates/bunshn-changelog`): the lines under Features ("New"),
+Bug Fixes ("Fixed") and Performance Improvements ("Faster") of the releases of their line. Nothing
+else of the text is shown, and no link from it. The notes are not signed: they are only text on a
+page, and the updaters never read them. They are asked for when the page is opened, at most every
+6 hours (once more when an update turns up that is not kept yet), and kept in `notes.json` in the
+data folder.
 
 ## Phone app
 

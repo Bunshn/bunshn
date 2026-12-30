@@ -11,7 +11,8 @@ test("a change runs its crate and what depends on it", () => {
   const cases = [
     ["crates/bunshn-desktop/src/main.rs", crates("desktop"), false],
     ["crates/bunshn-server/tests/fixtures/codex/handshake.json", crates("server"), false],
-    ["crates/bunshn-protocol/src/lib.rs", crates("client", "desktop", "protocol", "server", "update"), true],
+    ["crates/bunshn-protocol/src/lib.rs", crates("changelog", "client", "desktop", "protocol", "server", "update"), true],
+    ["crates/bunshn-changelog/src/lib.rs", crates("changelog", "desktop"), true],
     ["crates/bunshn-client/src/lib.rs", crates("client", "desktop", "server"), true],
     ["crates/bunshn-update/src/lib.rs", crates("desktop", "server", "update"), false],
     ["crates/bunshn-dictate/src/lib.rs", crates("desktop", "dictate", "server"), false],

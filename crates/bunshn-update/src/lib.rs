@@ -299,6 +299,14 @@ impl Source {
         String::from_utf8(list).context("the list is not text")
     }
 
+    /// A page of the releases with their notes, for "What's new" (`bunshn-changelog`). It asks
+    /// as a look does; nothing of it is read here.
+    pub async fn releases(&self, page: u32) -> Result<Vec<u8>> {
+        let api = self.feed.clone().unwrap_or_else(|| API.to_owned());
+        let url = format!("{api}/releases?per_page=100&page={page}");
+        limited::get(curl(&url, self.feed.is_some())?, 0).await
+    }
+
     /// The protocol of `v`, if its signed list says.
     pub async fn protocol(&self, v: Version) -> Result<Option<u32>> {
         signed_protocol(&self.list(v).await?, &self.keys, v)

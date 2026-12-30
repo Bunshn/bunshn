@@ -54,6 +54,7 @@ class App : Application(), Listener {
     lateinit var core: Core
     lateinit var prefs: Prefs
     lateinit var update: AppUpdate
+    lateinit var news: News
     lateinit var live: Live
     lateinit var widgets: Widgets
 
@@ -286,6 +287,8 @@ class App : Application(), Listener {
             },
         )
         update = AppUpdate(this)
+        news = News(this)
+        news.start()
         // Copies that an ended app left behind; a photo may still be being taken.
         scope.launch(Dispatchers.IO) {
             val old = System.currentTimeMillis() - 24 * 3600_000L

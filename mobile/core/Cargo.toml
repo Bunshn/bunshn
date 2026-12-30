@@ -18,6 +18,7 @@ anyhow = "1"
 # Colours shared by every Bunshn app and site.
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
 # Shared with the desktop and server, from the code beside this folder.
+bunshn-changelog = { path = "../../crates/bunshn-changelog" }
 bunshn-client = { path = "../../crates/bunshn-client", features = ["smol"] }
 bunshn-protocol = { path = "../../crates/bunshn-protocol" }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }

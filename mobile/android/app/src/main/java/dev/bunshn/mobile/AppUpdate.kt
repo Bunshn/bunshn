@@ -15,6 +15,7 @@ import android.provider.Settings
 import android.text.format.DateFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -275,19 +276,37 @@ class AppUpdate(private val app: App) {
         return updateAgain(its, now, EVERY.toULong(), limited().toUInt(), random)?.toLong()
     }
 
+    /** A page (from 1) of GitHub's list of releases. */
+    private fun page(page: Int): String {
+        val connection = open(updateReleasesUrl(page.toUInt(), updateFeed(app)), 0)
+        if (connection.responseCode != 200) {
+            limit(connection)?.let { throw Limited(it) }
+            throw IllegalStateException("GitHub answered ${connection.responseCode}")
+        }
+        return connection.inputStream.use { String(it.readNBytesUpTo(4 shl 20)) }
+    }
+
+    /** For "What's new": the pages for as long as `more` wants the next, or null at GitHub's limit. */
+    fun releases(more: (String) -> Boolean): List<String>? = try {
+        val pages = mutableListOf<String>()
+        for (page in 1..PAGES) {
+            val text = page(page)
+            pages.add(text)
+            if (!more(text)) break
+        }
+        pages
+    } catch (e: Limited) {
+        null
+    }
+
+    /** The newer version that is out. */
+    val offered get() = offer?.version?.takeIf { looks && updateFollows(it, installed) }
+
     private fun newest(): Offer? {
         val feed = updateFeed(app)
         var best: Offer? = null
         for (page in 1..PAGES) {
-            val connection = open(updateReleasesUrl(page.toUInt(), feed), 0)
-            if (connection.responseCode != 200) {
-                limit(connection)?.let { throw Limited(it) }
-                throw IllegalStateException("GitHub answered ${connection.responseCode}")
-            }
-            val text = connection.inputStream.use { input ->
-                val bytes = input.readNBytesUpTo(4 shl 20)
-                String(bytes)
-            }
+            val text = page(page)
             val found = updateFind(installed, text, feed, refused().toList())
             val its = found.offer
             if (its != null && best.let { it == null || updateFollows(its.version, it.version) }) best = its
@@ -567,7 +586,10 @@ class AppUpdate(private val app: App) {
     @Composable
     fun Notice() {
         val version = ready?.takeIf { it != put } ?: return
-        Note(R.drawable.smartphone, "$version is ready") {
+        Note(
+            R.drawable.smartphone, "$version is ready", under = "Tap to see what's new",
+            modifier = Modifier.clickable { app.news.open = true },
+        ) {
             TextButton({ install() }) { Text("Install") }
             IconButton({ dismiss() }, Modifier.size(32.dp)) {
                 Icon(painterResource(R.drawable.x), "Dismiss", Modifier.size(16.dp))

@@ -107,6 +107,7 @@ mod unsent;
 mod update;
 mod updater;
 mod viewer;
+mod whatsnew;
 mod window_place;
 mod windows;
 mod workers;
@@ -419,6 +420,7 @@ struct BunshnApp {
     dictation: dictate::Dictation,
     aloud: aloud::Aloud,
     updates: updater::Updates,
+    news: whatsnew::News,
     /// Whether Bunshn may quit is being asked.
     #[cfg(any(target_os = "macos", test))]
     quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
@@ -730,6 +732,7 @@ impl BunshnApp {
             dictation: Default::default(),
             aloud: Default::default(),
             updates: Default::default(),
+            news: Default::default(),
             #[cfg(any(target_os = "macos", test))]
             quit_asked: Default::default(),
             server_updates: Default::default(),
@@ -2139,6 +2142,7 @@ impl Render for BunshnApp {
         if self.ws_places() != self.ws_items {
             self.sync_places(window, cx);
         }
+        self.say_updated(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();
@@ -2812,6 +2816,8 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(browser::clear_old);
+    // Before anything writes it: a first install is not an update.
+    let updated = whatsnew::updated(&dir);
     let settings = Settings::load(&dir);
     net::set_listen_public(settings.listen_public);
     let program = application().with_assets(theme::Assets);
@@ -2833,6 +2839,7 @@ fn main() {
         windows::open(windows::MAIN, None, options, cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
             view.update(cx, |app, cx| app.start_updates(cx));
+            view.update(cx, |app, _| app.news.updated = updated);
             let weak = view.downgrade();
             let _ = app.set(weak.clone());
             #[cfg(target_os = "macos")]

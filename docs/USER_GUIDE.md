@@ -706,6 +706,7 @@ Ctrl+, opens settings. Esc closes them.
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
 | Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine, encrypted where it has a keychain |
 | Advanced | versions, data folder, reset desktop settings |
+| What's new | [the changes of each version](#whats-new) |
 
 Desktop settings are saved in `desktop.json` in the data folder.
 
@@ -722,6 +723,13 @@ be in Applications; if macOS does not let it replace itself, Settings has a line
 
 Turn it off with **Update automatically**: then only **Look now** checks.
 A check asks GitHub for the list of releases, and says nothing about you or your projects.
+
+### What's new
+
+After an update a notice says which version you have now. **What's new** there, in Settings > General
+beside the version, in the Settings page of that name and in the command palette lists the changes since the version you had, newest
+first; **Show older versions** goes further back. While an update is offered, the page shows what it
+brings. What was read is kept, so the page opens without a connection.
 
 ### Reading replies aloud
 
