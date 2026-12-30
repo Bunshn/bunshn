@@ -248,7 +248,8 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
     };
     let folders = crate::opencode::folder_rules(ctx);
     let mut c = json!({"permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn,
-        "external_directory": folders}});
+        "external_directory": folders},
+        "plugins": crate::opencode::REMOVED_PLUGINS});
     if let Some(tools) = ctx.thread.tools.as_deref() {
         let mut agent = limited(tools, ctx.thread.permission_mode, bunshn);
         agent["permission"]["external_directory"] = folders;
@@ -758,6 +759,10 @@ impl OpenCodeHttp {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("opencode returned no session id"))?
             .to_owned();
+        // Before any prompt: without them it does not start.
+        self.rule(session, ctx, &session_id, opened["agent"].as_str())
+            .await
+            .map_err(|e| anyhow::anyhow!("could not set what it may do: {e:#}"))?;
         {
             let mut st = session.state();
             st.session_id = Some(session_id.clone());
@@ -776,6 +781,56 @@ impl OpenCodeHttp {
         }
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id, &ctx.cwd) {
             eprintln!("{NAME}: failed to store session id: {e}");
+        }
+        Ok(())
+    }
+
+    /// Put the thread's rules on its session and on those of its subagents, which keep what
+    /// they were made with (see `opencode::session_rules`).
+    async fn rule(
+        &self,
+        session: &Session,
+        ctx: &ThreadCtx,
+        id: &str,
+        agent: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let agents = session.call("GET", "/api/agent", None).await?;
+        let permissions = agents["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| agent.is_none_or(|id| a["id"] == id))
+            .and_then(|a| a["permissions"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let rules: Vec<Value> = crate::opencode::session_rules(ctx, &permissions)
+            .into_iter()
+            .map(|(action, resource, effect)| {
+                json!({"action": action, "resource": resource, "effect": effect})
+            })
+            .collect();
+        let body = json!({"permissions": rules});
+        // The session, then its subagents and theirs.
+        let mut ids = vec![id.to_owned()];
+        let mut done = 0;
+        while let Some(id) = ids.get(done).cloned() {
+            done += 1;
+            session
+                .call("PATCH", &format!("/api/session/{id}"), Some(&body))
+                .await?;
+            let children = format!("/api/session?parentID={id}&limit=1000");
+            let children = session.call("GET", &children, None).await?;
+            let children = children["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["parentID"] == id.as_str())
+                .filter_map(|s| s["id"].as_str());
+            for child in children {
+                if !ids.iter().any(|x| x == child) {
+                    ids.push(child.to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -899,6 +954,9 @@ impl OpenCodeHttp {
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
                 && s.state().mode == ctx.thread.permission_mode
+                // Started for Bypass: what it was told then asks nothing.
+                && (s.state().base == PermissionMode::BypassPermissions)
+                    == (ctx.thread.permission_mode == PermissionMode::BypassPermissions)
                 && s.effort == ctx.thread.effort
                 && s.extra == extra
                 && s.picked == ctx.thread.agent

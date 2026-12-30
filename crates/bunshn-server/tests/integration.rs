@@ -2783,6 +2783,29 @@ async fn opencode_streamed_and_tool_turns() {
     server.shutdown().await;
 }
 
+/// Over ACP there are no rules per session: the config has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_over_acp_asks_before_the_web() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.turn("hello").await;
+    let log = rig.acp_log();
+    let env = log.lines().find_map(|l| l.strip_prefix("env: ")).unwrap();
+    let config: serde_json::Value = serde_json::from_str(env).unwrap();
+    for rules in [
+        &config["permission"],
+        &config["agent"]["build"]["permission"],
+    ] {
+        assert_eq!(rules["webfetch"], "ask", "{config}");
+        assert_eq!(rules["websearch"], "ask", "{config}");
+        assert_eq!(rules["external_directory"]["*"], "ask", "{config}");
+        assert_eq!(rules["automation_*"], "deny", "{config}");
+    }
+    assert_eq!(config["plugins"][0], "-opencode.tools", "{config}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opencode_approvals() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -9775,6 +9798,148 @@ async fn start_http(data: &Path) -> Server {
 
 fn http_log(rig: &Rig) -> String {
     std::fs::read_to_string(rig.dir.join("fake-opencode.log")).unwrap_or_default()
+}
+
+/// What the last `patch` of session `id` set, as `action resource effect` lines.
+fn http_rules(rig: &Rig, id: &str) -> Vec<String> {
+    let log = http_log(rig);
+    let start = format!("patch {id} ");
+    let last = log.lines().rev().find_map(|l| l.strip_prefix(&start));
+    let rules: Vec<serde_json::Value> = serde_json::from_str(last.expect("rules set")).unwrap();
+    let word = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap().to_owned();
+    rules
+        .iter()
+        .map(|r| {
+            let (a, to) = (word(r, "action"), word(r, "resource"));
+            format!("{a} {to} {}", word(r, "effect"))
+        })
+        .collect()
+}
+
+async fn set_mode(rig: &mut Rig, permission_mode: PermissionMode) {
+    let req = Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: None,
+        permission_mode,
+    };
+    assert_eq!(rig.call(req).await, Response::Ok);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_asks_before_the_web_and_outside_the_project() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    use PermissionMode::{AcceptEdits, Auto, BypassPermissions, Default, Plan};
+    for mode in [Default, AcceptEdits, Plan, Auto, BypassPermissions] {
+        set_mode(&mut rig, mode).await;
+        rig.turn("hello").await;
+        let rules = http_rules(&rig, "ses_fake1");
+        let has = |r: &str| rules.iter().any(|x| x == r);
+        for own in ["opencode_session_*", "opencode_worktree_*", "automation_*"] {
+            assert!(has(&format!("{own} * deny")), "{mode:?} {rules:?}");
+        }
+        for action in [
+            "webfetch",
+            "websearch",
+            "external_directory",
+            "generate_image",
+            "generate_video",
+        ] {
+            let asks = has(&format!("{action} * ask"));
+            assert_eq!(asks, mode != BypassPermissions, "{mode:?} {rules:?}");
+        }
+        // A subagent's session from before gets them too, and no other one.
+        assert_eq!(http_rules(&rig, "ses_child"), rules);
+        assert!(!http_log(&rig).contains("patch ses_other"));
+    }
+    // OpenCode's tools for itself are not loaded at all.
+    assert!(http_log(&rig).contains(r#""-opencode.tools""#));
+
+    // A side chat has no tools, so no web either: not even a yes gets it there.
+    let ask = Request::StartThread(Unsent {
+        to: MessageTo::Child(ChildOf::Side(rig.thread.clone())),
+        text: "hello".into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::OpenCode,
+            model: None,
+            permission_mode: BypassPermissions,
+            effort: None,
+            worktree: false,
+            base: None,
+        }),
+        files: Vec::new(),
+    });
+    let Response::Thread(side) = rig.call(ask).await else {
+        panic!("expected thread")
+    };
+    rig.wait_event(
+        |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == side.id),
+    )
+    .await;
+    let rules = http_rules(&rig, "ses_fake2");
+    for web in ["webfetch * deny", "websearch * deny"] {
+        assert!(rules.iter().any(|r| r == web), "{rules:?}");
+    }
+    assert!(!rules.iter().any(|r| r.ends_with(" ask")), "{rules:?}");
+
+    // What the user's own settings deny stays denied.
+    std::fs::write(rig.dir.join("agent-denies-web"), "").unwrap();
+    set_mode(&mut rig, Default).await;
+    rig.turn("hello").await;
+    let rules = http_rules(&rig, "ses_fake1");
+    let at = |r: &str| rules.iter().position(|x| x == r);
+    // Denied for all, so for its subagents too; what it allows by exception asks.
+    assert!(at("webfetch * ask").is_none(), "{rules:?}");
+    let denied = at("webfetch * deny");
+    assert!(denied.is_some(), "{rules:?}");
+    assert!(
+        at("webfetch https://yes.example/* ask") > denied,
+        "{rules:?}"
+    );
+    let kept = at("websearch https://no.example/* deny");
+    assert!(kept > at("websearch * ask"), "{rules:?}");
+
+    // Bunshn's own folders do not lift what the user's settings deny there.
+    for (file, denied) in [("agent-denies-part", "D:/no/*"), ("agent-denies-all", "*")] {
+        std::fs::write(rig.dir.join(file), "").unwrap();
+        set_mode(&mut rig, if denied == "*" { Default } else { AcceptEdits }).await;
+        rig.turn("hello").await;
+        let rules = http_rules(&rig, "ses_fake1");
+        let outside: Vec<&String> = rules
+            .iter()
+            .filter(|r| r.starts_with("external_directory "))
+            .collect();
+        let last = outside.last().unwrap().as_str();
+        assert_eq!(
+            last,
+            format!("external_directory {denied} deny"),
+            "{rules:?}"
+        );
+        if denied == "*" {
+            assert_eq!(outside.len(), 1, "{rules:?}");
+        }
+        std::fs::remove_file(rig.dir.join(file)).unwrap();
+    }
+
+    // A thread in Bypass whose OpenCode changed to Plan asks again from the next turn on.
+    std::fs::remove_file(rig.dir.join("agent-denies-web")).unwrap();
+    set_mode(&mut rig, BypassPermissions).await;
+    rig.turn("[to plan]").await;
+    assert_eq!(thread_now(&rig).await.permission_mode, Plan);
+    rig.turn("hello").await;
+    let rules = http_rules(&rig, "ses_fake1");
+    assert!(rules.iter().any(|r| r == "webfetch * ask"), "{rules:?}");
+
+    // Without its rules it gets no prompt.
+    std::fs::write(rig.dir.join("patch-fails"), "").unwrap();
+    set_mode(&mut rig, AcceptEdits).await;
+    let sent = http_log(&rig).matches("prompt ses_").count();
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(!completed(&done).0, "{done:?}");
+    assert_eq!(http_log(&rig).matches("prompt ses_").count(), sent);
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

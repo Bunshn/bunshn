@@ -1,13 +1,14 @@
 //! OpenCode: the HTTP adapter (`opencode_http.rs`) by default, or `opencode acp` through the
 //! generic ACP adapter.
 
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 use bunshn_protocol::{ApprovalDecision, ApprovalId, PermissionMode, ProtoError, ThreadId, TurnId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     acp_adapter::{AcpSpec, resolve_program},
+    limits::permits,
     provider::{Before, Left, ProviderAdapter},
     store::ThreadCtx,
 };
@@ -51,22 +52,166 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     } else {
         "ask"
     };
+    let mut permission = json!({"edit": edit, "bash": bash, "bunshn_*": bunshn,
+        "external_directory": folder_rules(ctx)});
+    let mut ruled = serde_json::Map::new();
+    for (action, resource, effect) in session_rules(ctx, &[]) {
+        ruled.entry(action).or_insert_with(|| json!({}))[resource] = json!(effect);
+    }
+    // It takes some actions, the web's among them, with one word only, and drops an agent's block
+    // over any other form.
+    for rules in ruled.values_mut() {
+        if let Some(all) = rules
+            .as_object()
+            .filter(|r| r.len() == 1)
+            .and_then(|r| r.get("*"))
+        {
+            *rules = all.clone();
+        }
+    }
+    for (action, rules) in &ruled {
+        permission[action] = rules.clone();
+    }
     let config = json!({
-        "permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn,
-            "external_directory": folder_rules(ctx)},
-        "agent": {"build": {"disable": false}},
+        "permission": permission,
+        // Rules of an agent come after those for all.
+        "agent": {"build": {"disable": false, "permission": ruled}, "plan": {"permission": ruled}},
+        "plugins": REMOVED_PLUGINS,
     });
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
+}
+
+/// OpenCode's plugins with tools for what Bunshn does itself (sessions, worktrees, automations),
+/// which the timeline would not show. The inline config is applied last, so this holds against the
+/// user's and the project's settings.
+pub const REMOVED_PLUGINS: [&str; 5] = [
+    "-opencode.tools",
+    "-opencode.tool.automation",
+    "-opencode.tool.cross-session",
+    "-opencode.tool.session-interrupt",
+    "-opencode.tool.session-search",
+];
+
+/// A permission rule of OpenCode: action, resource, effect. The last one that fits counts.
+pub type Rule = (String, String, &'static str);
+
+/// Whether `action` fits the action of a rule, as OpenCode matches them: `*` for any text, `?`
+/// for one character, and on Windows without regard to case.
+fn fits_action(pattern: &str, action: &str) -> bool {
+    fn fits(p: &[u8], t: &[u8]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some((b'*', rest)) => (0..=t.len()).any(|at| fits(rest, &t[at..])),
+            Some((&c, rest)) => t.split_first().is_some_and(|(&d, t)| {
+                let same = c == b'?' || c == d || (cfg!(windows) && c.eq_ignore_ascii_case(&d));
+                same && fits(rest, t)
+            }),
+        }
+    }
+    fits(pattern.as_bytes(), action.as_bytes())
+}
+
+/// What a thread's session may not do, or not without asking, whatever the settings of the
+/// user or the project allow. `agent` is the permissions of the agent it runs: these rules come
+/// after them, so what they deny for all stays denied, for its subagents too, and what they
+/// allow by exception asks.
+pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
+    let tools = ctx.thread.tools.as_deref();
+    let may_web = permits(tools, "web");
+    let mut rules = Vec::new();
+    let mut add = |action: &str, resource: &str, effect| {
+        rules.push((action.to_owned(), resource.to_owned(), effect));
+    };
+    for own in ["opencode_session_*", "opencode_worktree_*", "automation_*"] {
+        add(own, "*", "deny");
+    }
+    if !may_web {
+        add("webfetch", "*", "deny");
+        add("websearch", "*", "deny");
+    }
+    if ctx.thread.permission_mode == PermissionMode::BypassPermissions {
+        return rules;
+    }
+    // Its tools do not ask.
+    add("opencode_artifact_*", "*", "deny");
+    for action in [
+        "webfetch",
+        "websearch",
+        "external_directory",
+        "generate_image",
+        "generate_video",
+    ] {
+        let web = action.starts_with("web");
+        // A thread with limits has only what `limited` names.
+        if (web && !may_web) || (!web && tools.is_some()) {
+            continue;
+        }
+        let own: Vec<&Value> = agent
+            .iter()
+            .filter(|r| r["action"].as_str().is_some_and(|p| fits_action(p, action)))
+            .collect();
+        // The last rule for everything, and the exceptions that came after it.
+        let all = own.iter().rposition(|r| r["resource"] == "*");
+        let denied = tools.is_none() && all.is_some_and(|at| own[at]["effect"] == "deny");
+        add(action, "*", if denied { "deny" } else { "ask" });
+        // Before the agent's exceptions, which can deny something in them.
+        let folders = match action {
+            "external_directory" if !denied => outside_folders(ctx),
+            _ => Vec::new(),
+        };
+        for folder in &folders {
+            add(action, folder, "allow");
+        }
+        // A limited agent's are only Bunshn's own folders.
+        let after = all.map_or(0, |at| at + 1);
+        for r in own[after..].iter().filter(|_| tools.is_none()) {
+            let Some(resource) = r["resource"].as_str() else {
+                continue;
+            };
+            let effect = if r["effect"] == "deny" { "deny" } else { "ask" };
+            // Bunshn's config names its folders there too.
+            if effect == "ask" && folders.iter().any(|f| f == resource) {
+                continue;
+            }
+            add(action, resource, effect);
+        }
+    }
+    rules
+}
+
+/// What is outside the project and still the thread's to work in: its other folders and
+/// attachments, the plans of OpenCode's plan agent, and the temporary folder and saved output
+/// that OpenCode tells its agent to use.
+fn outside_folders(ctx: &ThreadCtx) -> Vec<String> {
+    let home = crate::shared::home();
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let own = [
+        home.join(".opencode/plan"),
+        data.join("opencode/tool-output"),
+        std::env::temp_dir().join("opencode"),
+    ];
+    let own = own.map(|p| p.to_string_lossy().into_owned());
+    ctx.extra_folders()
+        .into_iter()
+        .chain([ctx.attachments.clone()])
+        .chain(own)
+        .map(pattern)
+        .collect()
+}
+
+/// Everything in the folder, as OpenCode writes a rule for it.
+fn pattern(folder: String) -> String {
+    let folder = folder.replace('\\', "/");
+    format!("{}/*", folder.trim_end_matches('/'))
 }
 
 /// Leave to work in the project's other folders and in the thread's attachments
 /// (`external_directory`; what may be edited there stays with the `edit` permission). `*` goes
 /// past `/`.
 pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
-    let rule = |f: String| {
-        let f = f.replace('\\', "/");
-        (format!("{}/*", f.trim_end_matches('/')), json!("allow"))
-    };
+    let rule = |f: String| (pattern(f), json!("allow"));
     ctx.extra_folders()
         .into_iter()
         .chain([ctx.attachments.clone()])
