@@ -69,6 +69,7 @@ mod picker;
 mod picks;
 mod place;
 mod plans;
+mod play;
 mod prefs;
 mod preview;
 mod projects;
@@ -214,6 +215,8 @@ struct BunshnApp {
     helpers_asked: std::collections::HashSet<ThreadId>,
     /// The environments whose server answers about helpers.
     helper_servers: std::collections::HashSet<env::EnvId>,
+    /// Servers that run a script of the chat (`EphemeralEvent::RunsScripts`).
+    script_servers: std::collections::HashSet<env::EnvId>,
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
@@ -773,6 +776,7 @@ impl BunshnApp {
             helpers: Default::default(),
             helpers_asked: Default::default(),
             helper_servers: Default::default(),
+            script_servers: Default::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
             work_open: Default::default(),
@@ -1600,6 +1604,7 @@ impl BunshnApp {
                 self.agent_limits.remove(&env_id);
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
+                self.script_servers.remove(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                     (e.runs, e.lists, e.failed) = Default::default();
@@ -1622,6 +1627,7 @@ impl BunshnApp {
                 }
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
+                    self.script_servers.remove(&env_id);
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
@@ -1721,6 +1727,10 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 self.helpers_shown_by(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
+                self.script_servers.insert(env_id);
+                cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
                 return self.helper_changed(thread_id, helper, cx);

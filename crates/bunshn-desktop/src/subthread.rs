@@ -522,7 +522,7 @@ impl BunshnApp {
         let small = px(crate::theme::text::SM);
         let row = match (tl.items.get(ix), &tl.live) {
             (None, Some(live)) if ix == tl.items.len() => self
-                .chat_markdown("kidp-live", &live.text, &pal, cx)
+                .chat_markdown("kidp-live", &live.text, None, &pal, cx)
                 .into_any_element(),
             (None, _) if helper.is_some() => self.render_helper_end(&pal),
             (None, _) => match &tl.turn_error {
@@ -600,7 +600,8 @@ impl BunshnApp {
                     ),
                     None => format!("kidp-{key}"),
                 };
-                self.chat_markdown(&md, text, &pal, cx).into_any_element()
+                self.chat_markdown(&md, text, Some(&t.id), &pal, cx)
+                    .into_any_element()
             }
             (
                 Some(Item::Msg {

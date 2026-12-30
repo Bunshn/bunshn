@@ -494,6 +494,7 @@ fun CodeBlock(code: String, language: String?, style: TextStyle, palette: String
                 language.orEmpty(), Modifier.weight(1f), color = colours.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
+            LocalPlay.current?.invoke(language.orEmpty(), code)
             Copy(code)
         }
         Text(

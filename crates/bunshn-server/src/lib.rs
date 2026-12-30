@@ -56,6 +56,7 @@ mod repo_actions;
 mod resume;
 mod review;
 mod runs;
+mod scripts;
 mod search;
 mod setup;
 mod shared;
@@ -1425,6 +1426,18 @@ impl Core {
                 })
                 .await
             }
+            Request::RunScript {
+                thread_id,
+                shell,
+                script,
+            } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |_| {
+                    let run = runs.begin_script(&thread_id, shell, &script)?;
+                    Ok(Response::Runs(vec![run]))
+                })
+                .await
+            }
             Request::PrepareRunFix { thread_id, id } => {
                 let runs = self.terminals.runs.clone();
                 self.blocking_ok(move |store| actions::prepare_fix(store, &runs, &thread_id, id))
@@ -2763,6 +2776,8 @@ async fn serve_connection(
     write_frame(&mut send, &skills).await?;
     let helpers = ServerMsg::Ephemeral(EphemeralEvent::ShowsHelpers);
     write_frame(&mut send, &helpers).await?;
+    let scripts = ServerMsg::Ephemeral(EphemeralEvent::RunsScripts);
+    write_frame(&mut send, &scripts).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2966,6 +2981,7 @@ impl Follows {
             | EphemeralEvent::AgentLimits(_)
             | EphemeralEvent::ListsSkills
             | EphemeralEvent::ShowsHelpers
+            | EphemeralEvent::RunsScripts
             | EphemeralEvent::RunDefaults(_) => true,
         }
     }
@@ -3043,6 +3059,7 @@ fn lane(req: &Request) -> Lane {
         | Request::PrepareCheckFix { .. }
         | Request::SuggestActions { .. }
         | Request::RunAction { .. }
+        | Request::RunScript { .. }
         | Request::PrepareRunFix { .. }
         | Request::SkipSetup { .. }
         | Request::RetrySetup { .. }

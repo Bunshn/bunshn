@@ -1174,7 +1174,9 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .border_color(pal.border)
         .rounded(px(8.))
         .px(px(12.))
-        .py(px(8.))
+        // The corner with Copy and play must not cover the first line.
+        .pt(px(32.))
+        .pb(px(8.))
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size()));
     TextViewStyle {
@@ -1206,22 +1208,30 @@ pub(crate) fn styled(view: TextView, pal: &theme::Palette) -> TextView {
         .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
         .style(md_style(pal))
         .inline_code_style(inline)
-        .code_block_actions(|cb, _, cx| {
-            let code = cb.code();
-            let pal = palette(cx);
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(crate::theme::text::XS))
-                .text_color(pal.muted_fg)
-                .children(cb.lang().filter(|l| !l.is_empty()).map(|l| div().child(l)))
-                .child(
-                    Clipboard::new(ElementId::Name(format!("copy-{}", hash(&code)).into()))
-                        .value(code)
-                        .tooltip("Copy"),
-                )
-        })
+        .code_block_actions(|cb, _, cx| block_tools(cb.lang(), cb.code(), None, cx))
+}
+
+/// The corner of a code block: its language, `play` (`play.rs`) and Copy.
+pub(crate) fn block_tools(
+    lang: Option<SharedString>,
+    code: SharedString,
+    play: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let pal = palette(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(crate::theme::text::XS))
+        .text_color(pal.muted_fg)
+        .children(lang.filter(|l| !l.is_empty()).map(|l| div().child(l)))
+        .children(play)
+        .child(
+            Clipboard::new(ElementId::Name(format!("copy-{}", hash(&code)).into()))
+                .value(code)
+                .tooltip("Copy"),
+        )
 }
 
 /// A message's clock time, shown while the message is hovered (it keeps its space, so nothing
@@ -1490,7 +1500,9 @@ impl BunshnApp {
                     )
                     .child({
                         let message = prepared.prepare(body, image_workspace().as_ref(), false);
-                        self.rich_text(format!("note{}", a.key), message.markdown(body), &pal, cx)
+                        let (id, body) = (format!("note{}", a.key), message.markdown(body));
+                        // A child's script would run here, in its parent: no play.
+                        self.rich_text(id, body, None, &pal, cx)
                     })
                     .into_any_element(),
                 Some(Item::HandedOver { info, .. }) => match &self.selected {
@@ -1587,7 +1599,13 @@ impl BunshnApp {
             Row::Live => match &self.tl.live {
                 // Image markup is prepared after completion, once the full message is available.
                 Some(live) => self
-                    .chat_markdown(&format!("live-{}", live.message_id), &live.text, &pal, cx)
+                    .chat_markdown(
+                        &format!("live-{}", live.message_id),
+                        &live.text,
+                        None,
+                        &pal,
+                        cx,
+                    )
                     .stream_fade(!theme::reduce_motion())
                     .into_any_element(),
                 None => div().into_any_element(),

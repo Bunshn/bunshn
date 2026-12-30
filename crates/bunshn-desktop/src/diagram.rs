@@ -462,6 +462,7 @@ impl BunshnApp {
         &self,
         id: String,
         text: &str,
+        play: Option<&bunshn_protocol::ThreadId>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -470,13 +471,15 @@ impl BunshnApp {
             .iter()
             .any(|s| matches!(s, Segment::Diagram { .. }))
         {
-            return self.chat_markdown(&id, text, pal, cx).into_any_element();
+            return self
+                .chat_markdown(&id, text, play, pal, cx)
+                .into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(10.));
         for (i, seg) in segments.into_iter().enumerate() {
             col = col.child(match seg {
                 Segment::Text(t) => self
-                    .chat_markdown(&format!("{id}-{i}"), t, pal, cx)
+                    .chat_markdown(&format!("{id}-{i}"), t, play, pal, cx)
                     .into_any_element(),
                 Segment::Diagram { kind, lang, src } => {
                     let id = format!("{id}-{i}");

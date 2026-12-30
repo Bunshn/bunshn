@@ -67,6 +67,8 @@ pub enum Item {
         files: Vec<String>,
         /// Said along the way of a turn that is over: grey.
         past: bool,
+        /// Still being written: its code cannot be run yet.
+        live: bool,
     },
     /// An HTML page the agent wrote.
     Html {
@@ -622,6 +624,7 @@ impl State {
                         images: r.images,
                         files: r.files,
                         past: false,
+                        live: false,
                     }
                 }
             },

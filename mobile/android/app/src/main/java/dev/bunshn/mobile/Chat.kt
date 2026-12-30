@@ -135,6 +135,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var step by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
     // The command and the page that are open, or `ANY`.
     var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
+    // Another thread than this chat's, when a script of its report was run.
+    var commandsOf by rememberSaveable(chat.key) { mutableStateOf("") }
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var work by rememberSaveable(chat.key) { mutableStateOf(false) }
     // From the row of the finished ones in the thread list.
@@ -151,6 +153,14 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             is Spot.Page -> pad = spot.id
             else -> {}
         }
+    }
+    val ran = { thread: String, run: Long ->
+        commandsOf = thread
+        commands = run
+    }
+    // What the play buttons say of the last runs.
+    LaunchedEffect(chat.threadId, link, commands == null) {
+        if (commands == null && chat.threadId.isNotEmpty()) core.readCommands(chat.threadId)
     }
     val go = { spot: Spot ->
         when (spot) {
@@ -288,12 +298,18 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc) { diff = Triple(it.turnId, it.title, null) }, { sight = it }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc, chat.threadId, ran) { diff = Triple(it.turnId, it.title, null) }, { sight = it }, Modifier.padding(inner))
         }
     }
     diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
     LaunchedEffect(diff) { if (diff != null) error = "" }
-    commands?.let { Commands(app, chat, it, online, version) { commands = null } }
+    commands?.let {
+        val of = if (commandsOf.isEmpty()) chat else chat.copy(threadId = commandsOf)
+        Commands(app, of, it, online, version) {
+            commands = null
+            commandsOf = ""
+        }
+    }
     pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
     if (work) WorkSheet(app, version, open) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
@@ -307,7 +323,7 @@ private val ALL = Triple("", "Changes", null)
  * `away`. */
 private class Look(
     val away: String, val step: (String) -> Unit, val go: (Spot) -> Unit, val worker: (Worker) -> Unit, val doc: (Doc) -> Unit,
-    val changed: (Item.Changed) -> Unit,
+    val thread: String, val ran: (String, Long) -> Unit, val changed: (Item.Changed) -> Unit,
 )
 
 @Composable
@@ -572,10 +588,17 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         }
 
         is Item.Report -> ReportHead(item.card, look.away, look.doc, onFold)
-        is Item.ReportBody -> ReportRest(app, item.body, look.away, look.doc) { onFold(false) }
+        // A sub-thread's blocks run in that thread's folder.
+        is Item.ReportBody -> Playable(app, item.body.threadId.orEmpty(), online, version, look.ran) {
+            ReportRest(app, item.body, look.away, look.doc) { onFold(false) }
+        }
 
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (item.text.isNotBlank()) Reply(item.text, app.prefs, item.past)
+            if (item.text.isNotBlank()) {
+                // Not while it is still being written.
+                if (item.live) Reply(item.text, app.prefs, item.past)
+                else Playable(app, look.thread, online, version, look.ran) { Reply(item.text, app.prefs, item.past) }
+            }
             Attached(app, item.images, item.files)
         }
 

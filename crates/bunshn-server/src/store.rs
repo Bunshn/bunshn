@@ -1841,6 +1841,7 @@ impl Store {
             | Request::MarkPullRequestReady { .. }
             | Request::SuggestActions { .. }
             | Request::RunAction { .. }
+            | Request::RunScript { .. }
             | Request::PrepareRunFix { .. }
             | Request::SkipSetup { .. }
             | Request::RetrySetup { .. }
@@ -5758,14 +5759,8 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// The action `name` that can run in the thread's folder now: the user's own, else the
-    /// repository's from this one `reading` of its file, if the user trusts exactly that.
-    pub fn action(
-        &self,
-        thread_id: &ThreadId,
-        name: &str,
-        reading: Option<&(ProjectId, PathBuf, crate::repo_actions::Reading)>,
-    ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
+    /// The thread, if the user may start something in its workspace now.
+    pub fn may_run(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
         let ctx = self.ctx(thread_id)?;
         if ctx.thread.archived {
             return Err(bad("this thread is archived"));
@@ -5774,6 +5769,18 @@ impl Store {
         if self.held.iter().any(same) {
             return Err(bad("the checkout is being changed"));
         }
+        Ok(ctx)
+    }
+
+    /// The action `name` that can run in the thread's folder now: the user's own, else the
+    /// repository's from this one `reading` of its file, if the user trusts exactly that.
+    pub fn action(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        reading: Option<&(ProjectId, PathBuf, crate::repo_actions::Reading)>,
+    ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
+        let ctx = self.may_run(thread_id)?;
         let its = |a: &ProjectAction| crate::actions::same_name(&a.name, name);
         if let Some(own) = self.actions(thread_id).into_iter().find(its) {
             return Ok((ctx, own));

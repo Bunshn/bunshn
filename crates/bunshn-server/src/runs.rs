@@ -24,7 +24,7 @@ use alacritty_terminal::{
 use anyhow::Result;
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProjectAction, ProtoError,
-    Response, Run, RunOp, ThreadId, ThreadStatus,
+    Response, Run, RunOp, SCRIPT_MAX, ScriptShell, ThreadId, ThreadStatus,
 };
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ use crate::{
     actions,
     job::{self, Ending, Tree},
     repo_actions,
+    scripts::{self, Script},
     store::{Store, ThreadCtx, bad, internal, lock, now_ms},
     terminal::{self, Pty, Scroll},
 };
@@ -148,6 +149,8 @@ pub struct Entry {
     cwd: String,
     /// More variables for it.
     env: Vec<(&'static str, String)>,
+    /// It is a script that the user ran from the chat.
+    script: Option<Script>,
     approval: ApprovalId,
     phase: watch::Sender<Phase>,
     live: Mutex<Live>,
@@ -165,9 +168,10 @@ impl Entry {
         command: &str,
         action: Option<String>,
         setup: bool,
+        script: Option<Script>,
         phase: Phase,
     ) -> Arc<Self> {
-        let env = match action {
+        let env = match action.as_ref().filter(|_| script.is_none()) {
             Some(_) => vec![
                 ("BUNSHN_PROJECT_DIR", ctx.project_path),
                 ("BUNSHN_WORKSPACE_DIR", ctx.cwd.clone()),
@@ -178,6 +182,7 @@ impl Entry {
             thread: ctx.thread.id,
             cwd: ctx.cwd,
             env,
+            script,
             approval: ApprovalId(uuid::Uuid::now_v7().to_string()),
             phase: watch::channel(phase).0,
             live: Mutex::new(Live {
@@ -279,6 +284,7 @@ impl Entry {
             }
         };
         let what = match &l.run.action {
+            _ if self.script.is_some() => " (a script the user ran)".to_owned(),
             Some(name) => format!(" (the user's action {name})"),
             None => String::new(),
         };
@@ -341,15 +347,17 @@ pub struct Runs {
     all: Arc<Mutex<All>>,
 }
 
+/// By itself PowerShell says 1 for every program that fails.
+pub(crate) const POWERSHELL_EXIT: &str =
+    "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
+
 /// `command` in the shell that the user's terminal has, without their own settings for it: the
 /// harnesses run their commands like that too.
 fn in_shell(command: &str) -> CommandBuilder {
     let (shell, name) = shell();
     let mut cmd = CommandBuilder::new(shell);
     if name.contains("PowerShell") {
-        // By itself it says 1 for every program that fails.
-        let code = "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
-        let command = format!("{command}\n{code}");
+        let command = format!("{command}\n{POWERSHELL_EXIT}");
         cmd.args(["-NoLogo", "-NoProfile", "-Command", &command]);
     } else {
         cmd.args(["-c", command]);
@@ -440,7 +448,9 @@ impl Runs {
             || all.always.contains(&(thread.clone(), command.to_owned()));
         let mine = all.threads.entry(thread.clone()).or_default();
         let going = || mine.iter().filter(|e| e.going());
-        if let Some(e) = going().find(|e| lock(&e.live).run.command == command) {
+        // Not a script of the user: it may run in another shell, and was not allowed to the agent.
+        let same = |e: &&Arc<Entry>| e.script.is_none() && lock(&e.live).run.command == command;
+        if let Some(e) = going().find(same) {
             return Ok(e.clone());
         }
         if going().count() >= RUNNING_MAX {
@@ -449,7 +459,7 @@ impl Runs {
             ));
         }
         let phase = if allowed { Phase::Runs } else { Phase::Asks };
-        let entry = Entry::new(ctx, id, command, None, false, phase);
+        let entry = Entry::new(ctx, id, command, None, false, None, phase);
         self.list_new(mine, &entry);
         drop(all);
         if allowed {
@@ -515,6 +525,9 @@ impl Runs {
         let mine = all.threads.entry(thread.clone()).or_default();
         let going = || mine.iter().filter(|e| e.going());
         let same = |e: &&Arc<Entry>| {
+            if e.script.is_some() {
+                return false;
+            }
             let l = lock(&e.live);
             let its = l.run.action.as_deref();
             its.is_some_and(|n| actions::same_name(n, name))
@@ -537,7 +550,8 @@ impl Runs {
         if let Some(old) = mine.iter().position(|e| same(&e)) {
             self.drop_from_lists(&mine.remove(old));
         }
-        let entry = Entry::new(ctx, 0, &action.run, Some(action.name), setup, Phase::Runs);
+        let (run, name) = (&action.run, Some(action.name));
+        let entry = Entry::new(ctx, 0, run, name, setup, None, Phase::Runs);
         self.list_new(mine, &entry);
         all.last_id = head.max(all.last_id + 1);
         lock(&entry.live).run.id = all.last_id;
@@ -548,6 +562,57 @@ impl Runs {
             return Err(bad(why));
         }
         Ok(entry)
+    }
+
+    /// Run a script that the user pressed play on, whatever the thread's permission mode: it is
+    /// their own act. One that goes on already is not started again.
+    pub fn begin_script(
+        &self,
+        thread: &ThreadId,
+        shell: ScriptShell,
+        script: &str,
+    ) -> Result<Run, ProtoError> {
+        if script.trim().is_empty() || script.len() > SCRIPT_MAX || script.contains('\0') {
+            return Err(bad(
+                "this script cannot be run: it is empty, too long or not text",
+            ));
+        }
+        let program = scripts::find(shell).map_err(bad)?;
+        let mut all = lock(&self.all);
+        let (ctx, head) = {
+            let st = lock(&self.store);
+            (st.may_run(thread)?, st.head().map_err(internal)?)
+        };
+        let mine = all.threads.entry(thread.clone()).or_default();
+        let same = |e: &&Arc<Entry>| {
+            e.script.as_ref().is_some_and(|s| s.shell == shell)
+                && lock(&e.live).run.command == script
+        };
+        if let Some(e) = mine.iter().filter(|e| e.going()).find(same) {
+            return Ok(e.run());
+        }
+        if mine.iter().filter(|e| e.going()).count() >= RUNNING_MAX {
+            return Err(bad(format!(
+                "{RUNNING_MAX} commands of this thread run already; stop one first"
+            )));
+        }
+        // Its last run gives way to this one.
+        if let Some(old) = mine.iter().position(|e| same(&e)) {
+            self.drop_from_lists(&mine.remove(old));
+        }
+        let name = Some(shell.run_name().to_owned());
+        let source = Script { shell, program };
+        let entry = Entry::new(ctx, 0, script, name, false, Some(source), Phase::Runs);
+        self.list_new(mine, &entry);
+        all.last_id = head.max(all.last_id + 1);
+        lock(&entry.live).run.id = all.last_id;
+        drop(all);
+        if let Err(e) = self.try_start(&entry) {
+            let why = format!("it could not start: {e:#}");
+            entry.refuse(why.clone());
+            return Err(bad(why));
+        }
+        Ok(entry.run())
     }
 
     /// Put a new command on its thread's list, and the oldest that have ended off it.
@@ -609,7 +674,14 @@ impl Runs {
     fn try_start(&self, entry: &Arc<Entry>) -> Result<()> {
         // Its output waits for this lock until there is a screen.
         let mut l = lock(&entry.live);
-        let mut cmd = in_shell(&l.run.command);
+        // The file goes when the command has ended, or does not start.
+        let (mut cmd, file) = match &entry.script {
+            Some(s) => {
+                let (cmd, file) = s.command(&l.run.command)?;
+                (cmd, Some(file))
+            }
+            None => (in_shell(&l.run.command), None),
+        };
         cmd.cwd(&entry.cwd);
         for (name, value) in &entry.env {
             cmd.env(name, value);
@@ -667,6 +739,7 @@ impl Runs {
             // command left running may keep it open.
             drop(pty);
             let _ = written.recv_timeout(STOP_GRACE);
+            drop(file);
             let mut l = lock(&e.live);
             l.run.code = code.filter(|_| !l.stopped);
             l.run.ended_at = Some(now_ms());

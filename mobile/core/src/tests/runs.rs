@@ -502,3 +502,41 @@ fn an_update_that_goes_on_and_on_is_not_held_back() {
     }
     assert!(phone.text().iter().any(|l| l.contains("xxx")));
 }
+
+#[test]
+fn a_script_is_played_only_where_the_computer_can_and_as_written() {
+    use crate::play::PlayState;
+    use bunshn_protocol::ScriptShell;
+    let phone = Phone::with_runs(vec![]);
+    let button = |lang: &str| {
+        phone
+            .core
+            .play("a".into(), lang.into(), "echo \u{202e}x".into())
+    };
+    assert_eq!(button("bash"), None, "an older computer");
+    phone.hear(NetMsg::Ephemeral(EphemeralEvent::RunsScripts));
+    assert_eq!(button("rust"), None);
+    let play = button("bash").unwrap();
+    assert_eq!(play.shown, "echo \u{27e8}U+202E\u{27e9}x");
+    assert_eq!(play.state, PlayState::Ready);
+
+    let serve = async {
+        let (id, req) = phone.requests.recv().await.unwrap();
+        let mut script = run(9, "echo \u{202e}x");
+        script.action = Some("bash script".into());
+        phone.hear(NetMsg::Response(id, Ok(Response::Runs(vec![script]))));
+        req
+    };
+    let start = phone
+        .core
+        .run_script("a".into(), "bash".into(), "echo \u{202e}x\n".into());
+    let (id, asked) = smol::block_on(smol::future::zip(start, serve));
+    assert_eq!(id.unwrap(), 9);
+    let sent = Request::RunScript {
+        thread_id: tid("a"),
+        shell: ScriptShell::Bash,
+        script: "echo \u{202e}x".into(),
+    };
+    assert_eq!(asked, sent);
+    assert_eq!(button("bash").unwrap().state, PlayState::Running { run: 9 });
+}

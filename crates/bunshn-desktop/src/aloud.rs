@@ -601,6 +601,7 @@ impl BunshnApp {
             let text = self.rich_text(
                 format!("read{key}-{i}"),
                 body[w[0]..w[1]].trim_end(),
+                self.selected.as_ref(),
                 pal,
                 cx,
             );

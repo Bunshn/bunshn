@@ -10,7 +10,7 @@ use std::{
 use bunshn_client::words::hides;
 use bunshn_protocol::{
     FileAt, MAX_ACTION_NAME, MAX_ACTION_RUN, MAX_ACTIONS, MAX_CHECK_LOG, ProjectAction, ProjectId,
-    ProtoError, Response, Run, SuggestedActions, UnsentFile,
+    ProtoError, Response, Run, ScriptShell, SuggestedActions, UnsentFile,
 };
 use serde_json::Value;
 
@@ -49,6 +49,13 @@ pub fn checked(actions: Vec<ProjectAction>) -> Result<Vec<ProjectAction>, String
             return Err(format!(
                 "a command has at most {MAX_ACTION_RUN} characters: {name}"
             ));
+        }
+        // These mark the runs of the scripts of the chat.
+        if ScriptShell::ALL
+            .iter()
+            .any(|s| same_name(s.run_name(), &name))
+        {
+            return Err(format!("an action cannot be called {name}"));
         }
         if out.iter().any(|o| same_name(&o.name, &name)) {
             return Err(format!("two actions are called {name}"));
@@ -287,6 +294,7 @@ mod tests {
             vec![action("a", "x\ty")],
             vec![action("a", "npm ci\u{202e}")],
             vec![action("a\u{200b}", "x")],
+            vec![action("Bash script", "x")],
             vec![action("Test", "x"), action("test", "y")],
             vec![action(&"n".repeat(MAX_ACTION_NAME + 1), "x")],
             vec![action("a", &"r".repeat(MAX_ACTION_RUN + 1))],

@@ -429,6 +429,7 @@ impl Inner {
                 images: Vec::new(),
                 files: Vec::new(),
                 past: false,
+                live: true,
             },
             What::Card(_, item) => Item::clone(item),
             What::Ask(a) => Item::Asks {

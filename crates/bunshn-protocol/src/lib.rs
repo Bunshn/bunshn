@@ -2667,6 +2667,53 @@ pub enum Request {
         call_id: String,
         after: u64,
     },
+    /// The user pressed play on a script in the chat: run `script` with `shell`, on a terminal of
+    /// its own in the thread's workspace. Only a press by the user sends it; no tool of an agent
+    /// does. The permission mode does not limit it, and the agent is not told. The same script
+    /// that still runs is not started again. Responds `Runs` with its run (appended, v40). Send
+    /// only to a server that announced `EphemeralEvent::RunsScripts`.
+    RunScript {
+        thread_id: ThreadId,
+        shell: ScriptShell,
+        /// At most `SCRIPT_MAX` bytes.
+        script: String,
+    },
+}
+
+/// The most bytes of a script (`Request::RunScript`).
+pub const SCRIPT_MAX: usize = 64 * 1024;
+
+/// The kind of shell a script from the chat runs in; never another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScriptShell {
+    Bash,
+    Sh,
+    Zsh,
+    PowerShell,
+    Cmd,
+}
+
+impl ScriptShell {
+    pub const ALL: [Self; 5] = [Self::Bash, Self::Sh, Self::Zsh, Self::PowerShell, Self::Cmd];
+
+    /// `Run::action` of a script, which tells it apart from the agent's commands.
+    pub fn run_name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash script",
+            Self::Sh => "sh script",
+            Self::Zsh => "zsh script",
+            Self::PowerShell => "PowerShell script",
+            Self::Cmd => "cmd script",
+        }
+    }
+}
+
+impl Run {
+    /// It is a script that the user ran from the chat.
+    pub fn is_script(&self) -> bool {
+        let name = self.action.as_deref();
+        ScriptShell::ALL.iter().any(|s| name == Some(s.run_name()))
+    }
 }
 
 /// What a helper did last.
@@ -3279,7 +3326,8 @@ impl Request {
             | Request::GoOnWith { thread_id, .. }
             | Request::SetThreadExtra { thread_id, .. }
             | Request::GetHelpers { thread_id }
-            | Request::GetHelper { thread_id, .. } => Some(thread_id),
+            | Request::GetHelper { thread_id, .. }
+            | Request::RunScript { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -4039,6 +4087,9 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         helper: HelperNow,
     },
+    /// Sent once on each connection: this server answers `Request::RunScript`. Older clients
+    /// skip it (appended, v40).
+    RunsScripts,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

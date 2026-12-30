@@ -831,6 +831,8 @@ impl BunshnApp {
         &self,
         id: &str,
         text: &str,
+        // The thread that its shell blocks run in; `None` while it is being written.
+        play: Option<&ThreadId>,
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> TextView {
@@ -850,7 +852,8 @@ impl BunshnApp {
             "" => theme::SERIF,
             name => name,
         };
-        self.linked(TextView::new(&state), None, pal, cx)
+        let view = self.linked(TextView::new(&state), None, pal, cx);
+        self.playable(view, play, cx)
             .font_family(SharedString::from(font.to_owned()))
             .plugin(crate::math::Math::inline())
             .plugin(crate::math::Math::block())

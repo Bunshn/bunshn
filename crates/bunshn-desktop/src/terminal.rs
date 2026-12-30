@@ -751,6 +751,7 @@ impl BunshnApp {
             | EphemeralEvent::AgentLimits(_)
             | EphemeralEvent::ListsSkills
             | EphemeralEvent::ShowsHelpers
+            | EphemeralEvent::RunsScripts
             | EphemeralEvent::HelperChanged { .. }
             | EphemeralEvent::RunDefaults(_) => return,
         }
@@ -1064,6 +1065,7 @@ impl BunshnApp {
             Some(run) if over.is_none() => Some(self.stop_run_button(run, cx).label("Stop")),
             Some(run) => self.again_button(run, cx),
         };
+        let act = act.map(|act| div().debug_selector(|| "run-again".into()).child(act));
         let header = div()
             .flex()
             .items_center()

@@ -25,6 +25,7 @@ mod model;
 mod net;
 mod pads;
 mod places;
+mod play;
 mod quick;
 mod reports;
 mod review;
@@ -413,6 +414,8 @@ struct Inner {
     conn: u64,
     /// The connection whose server announced that it answers `Request::ListSkills`.
     lists_skills: Option<u64>,
+    /// The connection whose server announced `RunsScripts`.
+    runs_scripts: Option<u64>,
     /// A pairing code is not swapped for a token yet.
     trying: bool,
     /// This connection has had a new token.
@@ -1307,6 +1310,7 @@ fn on_net(
             }
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
+                me.runs_scripts = None;
                 me.state.helpers.offline();
                 me.state.commands.pause();
                 me.pads_away();
@@ -1394,6 +1398,7 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 me.state.helpers.shows = Some(conn);
                 me.ask_helper();
@@ -5132,7 +5137,14 @@ pub(crate) mod tests {
             message_id: Some("m".into()),
         }));
         assert_eq!(chat.items.len(), 6);
-        assert_eq!(phone.chat().items, chat.items);
+        // Only now can its code be run.
+        let mut done = chat.items;
+        for shown in &mut done {
+            if let Item::Assistant { live, .. } = &mut shown.item {
+                assert!(std::mem::take(live));
+            }
+        }
+        assert_eq!(phone.chat().items, done);
     }
 
     #[test]
