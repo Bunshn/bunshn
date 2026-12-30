@@ -655,7 +655,8 @@ stop it; the button says running, done or failed with the exit code.
 
 - It runs in the shell the label names: on Windows `bash`, `sh`, `shell` and `zsh` in Git Bash. A
   shell that is not installed is not replaced by another.
-- Of a `console` block only the lines that begin with a prompt run.
+- Of a `console` block only the lines that begin with a prompt run. A block with a command that
+  goes on over more than one line has no button.
 - Bunshn asks first if the text has hidden characters, which it writes out, or a placeholder such
   as `<name>`. The phone always asks.
 - It is your own act: the thread's permission mode does not limit it, and the agent is not told. An
