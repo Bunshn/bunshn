@@ -30,7 +30,7 @@ use crate::{Core, CoreError, Inner, Link, Listener, Pending, Reply, failed, lock
 /// The longest wait between attempts to connect to a computer that is not on screen, in seconds:
 /// one that is off, or out of reach, must not cost battery. Coming back to the app or to a network
 /// tries at once.
-const MOST: u64 = 600;
+pub(crate) const MOST: u64 = 600;
 /// How long an answer from a notification may take. Android gives its receiver ten seconds.
 const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 

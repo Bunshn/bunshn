@@ -12,6 +12,7 @@ import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -282,7 +283,22 @@ class App : Application(), Listener {
         onConfigurationChanged(resources.configuration)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = core.network(true)
+                // Behind a VPN the default network stays when the phone changes networks: only this tells.
+                private var carried: List<Boolean>? = null
+
+                override fun onAvailable(network: Network) {
+                    carried = null
+                    core.network(true)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val now = listOf(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+                        .map(caps::hasTransport) + caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    // Signal strength comes this way too, all the time.
+                    if (carried != null && carried != now) core.network(true)
+                    carried = now
+                }
+
                 override fun onLost(network: Network) = core.network(false)
             },
         )

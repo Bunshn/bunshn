@@ -7020,6 +7020,28 @@ pub(crate) mod tests {
         assert!(!told("patch", serde_json::json!({"path": "a", "diff": ""})).allow);
     }
 
+    /// The app on screen and a new network reach every computer; several of them in a row are one.
+    #[test]
+    fn opening_the_app_and_a_new_network_end_every_wait() {
+        let (phone, [_, b]) = two();
+        let core = &phone.core;
+        let (net, _requests, used) = Net::queue();
+        let (other, _others, watched) = Net::queue();
+        {
+            let mut me = lock(&core.inner);
+            me.net = Some(net);
+            me.watches.insert(b, Watch::new(other, 7));
+        }
+        let signals: [&dyn Fn(); 2] = [&|| core.wake(), &|| core.network(true)];
+        for signal in signals {
+            (0..5).for_each(|_| signal());
+            for woken in [&used, &watched] {
+                assert!(woken.try_recv().is_ok());
+                assert!(woken.try_recv().is_err());
+            }
+        }
+    }
+
     #[test]
     fn a_computer_that_is_not_in_use_keeps_little() {
         let (phone, [_, b]) = two();

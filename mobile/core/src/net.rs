@@ -53,7 +53,7 @@ const PART: usize = 128 << 10;
 const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 
 /// The longest wait between attempts to connect to the computer in use, in seconds.
-pub const MOST: u64 = 60;
+pub const MOST: u64 = 300;
 
 /// The other end did not answer: connect again at once.
 #[derive(Debug)]
@@ -428,9 +428,33 @@ mod tests {
 
     #[test]
     fn each_wait_is_longer_up_to_a_limit() {
-        let waits = |most| -> Vec<_> { (0..8).map(|n| back_off(n, most)).collect() };
-        assert_eq!(waits(MOST), [2, 4, 8, 16, 32, 60, 60, 60]);
-        assert_eq!(waits(100), [2, 4, 8, 16, 32, 64, 100, 100]);
+        let off = Link::Offline { why: "".into() };
+        let waits = |most| -> Vec<_> { (0..11).map(|n| wait(&off, n, 0, most).unwrap()).collect() };
+        // The computer on screen, and one that is not.
+        assert_eq!(waits(MOST), [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]);
+        let others = waits(crate::watch::MOST);
+        assert_eq!(others, [2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600]);
+    }
+
+    #[test]
+    fn being_woken_starts_the_waits_afresh() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let net = Net::start(
+            nowhere(),
+            || None,
+            Default::default(),
+            MOST,
+            0,
+            move |msg| tx.send(msg).unwrap(),
+        );
+        let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
+        assert!(next(10).is_ok());
+        // Two seconds on; the one after that would be four.
+        assert!(next(3).is_ok());
+        net.wake();
+        assert!(next(1).is_ok());
+        // Two again, not eight.
+        assert!(next(3).is_ok());
     }
 
     #[test]
