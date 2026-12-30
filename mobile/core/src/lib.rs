@@ -1021,7 +1021,14 @@ fn connect(
     };
     let token = saved_token(&inner, &me.computer);
     let down = me.down.clone();
-    me.net = Some(Net::start(pairing, token, down, me.kept.heard, sink));
+    me.net = Some(Net::start(
+        pairing,
+        token,
+        down,
+        net::MOST,
+        me.kept.heard,
+        sink,
+    ));
     watch_others(&inner, &listener, &dir, me);
 }
 
