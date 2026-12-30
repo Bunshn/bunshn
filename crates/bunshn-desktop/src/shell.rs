@@ -82,74 +82,92 @@ impl BunshnApp {
         let rightmost = !self.settings.places.dock_open();
         // The title, the chips and the space after them all drag the window: with the space alone,
         // a long title left nothing to drag by.
-        let named = chrome::drag_region(div())
-            .flex()
-            // The project's and the branch's button follow the chips; the space then comes after them.
-            .when(opens.is_none() && branch.is_none(), |d| d.flex_1())
-            .h_full()
-            .min_w_0()
-            // Not while renaming: it would cut the field's focus ring.
-            .when(!self.renaming, |d| d.overflow_hidden())
-            .items_center()
-            .gap_2()
-            .when_some(parent, |d, p| {
-                d.child(
-                    div()
-                        .truncate()
-                        .max_w(px(160.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.muted_fg)
-                        .child(p.title.clone()),
-                )
-                .child(div().text_color(pal.muted_fg).child("›"))
-            })
-            .when_some(thread.and_then(|t| t.origin), |d, o| {
-                d.child(
-                    icon(match o {
-                        ThreadOrigin::Fork => "git-fork",
-                        ThreadOrigin::Spawn | ThreadOrigin::Agent => "split",
-                        ThreadOrigin::Side => "message-circle",
-                    })
-                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                    .text_color(pal.foreground),
-                )
-            })
-            .child(if self.renaming && thread.is_some() {
-                div()
-                    // A press in here is for the text, not for the window.
-                    .occlude()
-                    .w(px(320.))
-                    .child(Input::new(&self.rename_input).small())
-                    .into_any_element()
-            } else {
-                div()
-                    .id("thread-title")
-                    .debug_selector(|| "thread-title".into())
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(thread.is_some(), |d| {
-                        d.tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
-                                .build(window, cx)
+        let named =
+            chrome::drag_region(div())
+                .flex()
+                // The project's and the branch's button follow the chips; the space then comes after them.
+                .when(opens.is_none() && branch.is_none(), |d| d.flex_1())
+                .h_full()
+                .min_w_0()
+                // Not while renaming: it would cut the field's focus ring.
+                .when(!self.renaming, |d| d.overflow_hidden())
+                .items_center()
+                .gap_2()
+                .when_some(parent, |d, p| {
+                    let (id, full) = (p.id.clone(), p.title.clone());
+                    let mut name = div();
+                    // As the window gets narrow, this name gives way before the title does.
+                    name.style().flex_shrink = Some(1000.);
+                    d.child(
+                        name.id("header-parent")
+                            .debug_selector(|| "header-parent".into())
+                            // A press in here is for the link, not for the window.
+                            .occlude()
+                            .truncate()
+                            .max_w(px(160.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted_fg)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(pal.foreground))
+                            .tooltip(move |window, cx| {
+                                let text = format!("Open {full}");
+                                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select(id.clone(), window, cx)
+                            }))
+                            .child(p.title.clone()),
+                    )
+                    .child(div().text_color(pal.muted_fg).child("›"))
+                })
+                .when_some(thread.and_then(|t| t.origin), |d, o| {
+                    d.child(
+                        icon(match o {
+                            ThreadOrigin::Fork => "git-fork",
+                            ThreadOrigin::Spawn | ThreadOrigin::Agent => "split",
+                            ThreadOrigin::Side => "message-circle",
                         })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, ev: &MouseDownEvent, window, cx| {
-                                if ev.click_count == 2 {
-                                    // Left to the system, it would maximise the window.
-                                    cx.stop_propagation();
-                                    app.start_rename(window, cx);
-                                }
-                            }),
-                        )
-                    })
-                    .child(title)
-                    .into_any_element()
-            })
-            // Same chip as project and branch, so the header row reads as one set.
-            .when(default_tag, |d| d.child(chip(None, "default".into())))
-            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                        .text_color(pal.foreground),
+                    )
+                })
+                .child(if self.renaming && thread.is_some() {
+                    div()
+                        // A press in here is for the text, not for the window.
+                        .occlude()
+                        .w(px(320.))
+                        .child(Input::new(&self.rename_input).small())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("thread-title")
+                        .debug_selector(|| "thread-title".into())
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(thread.is_some(), |d| {
+                            d.tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
+                                    .build(window, cx)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count == 2 {
+                                        // Left to the system, it would maximise the window.
+                                        cx.stop_propagation();
+                                        app.start_rename(window, cx);
+                                    }
+                                }),
+                            )
+                        })
+                        .child(title)
+                        .into_any_element()
+                })
+                // Same chip as project and branch, so the header row reads as one set.
+                .when(default_tag, |d| d.child(chip(None, "default".into())))
+                .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
         // Both beside the drag area: a press in there is the title bar's.
         let branch = branch.map(|b| {
             let glyph = "git-branch";

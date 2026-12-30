@@ -1026,6 +1026,44 @@ fn the_window_can_be_dragged_with_and_without_a_thread(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_click_on_the_parents_name_opens_it_and_does_not_drag(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let parent = Thread {
+        title: "A long parent title ".repeat(10),
+        ..working(0)
+    };
+    let child = Thread {
+        parent_id: Some(parent.id.clone()),
+        title: "Review the change".into(),
+        ..working(1)
+    };
+    app.update(cx, |app, cx| {
+        app.selected = Some(child.id.clone());
+        app.threads = vec![parent.clone(), child];
+        cx.notify();
+    });
+    let mut widths = |w: f32| {
+        cx.simulate_resize(gpui_kit::size(px(w), px(700.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        ["header-parent", "thread-title"].map(|name| cx.debug_bounds(name).unwrap().size.width)
+    };
+    // As the window gets narrow, the parent's name is cut before the title is.
+    let [name, title] = widths(1600.);
+    let narrow = (6..16)
+        .rev()
+        .map(|n| widths(n as f32 * 100.))
+        .find(|w| w[0] < name - px(40.))
+        .expect("the name gets shorter");
+    assert!(title - narrow[1] < px(1.), "the title is cut first");
+    widths(1600.);
+    let at = cx.debug_bounds("header-parent").unwrap().center();
+    assert!(!press(cx, at, 1), "the press must not drag the window");
+    cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    app.read_with(cx, |app, _| assert_eq!(app.selected, Some(parent.id)));
+}
+
+#[gpui_kit::test]
 fn a_working_agent_does_not_rebuild_the_window(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update(cx, |app, cx| {
