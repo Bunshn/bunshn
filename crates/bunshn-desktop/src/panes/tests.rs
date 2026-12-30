@@ -487,3 +487,58 @@ fn opening_a_panel_while_another_is_enlarged_ends(cx: &mut TestAppContext) {
     draw(cx);
     app.update(cx, |app, cx| assert_eq!(app.panes_in_sight(cx), [key(5)]));
 }
+
+#[gpui_kit::test]
+fn the_menu_lists_the_active_first_and_folds_the_finished(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 2, 800.);
+    app.update(cx, |app, _| {
+        let done = |n: i64| {
+            let mut t = kid(n);
+            t.status = ThreadStatus::Idle;
+            t.updated_at = n;
+            t
+        };
+        // Beside the two with a panel, which now are done: seven finished, one of them settled,
+        // one that works and one that asks.
+        for t in &mut app.threads[1..] {
+            t.status = ThreadStatus::Idle;
+            t.updated_at = 0;
+        }
+        app.threads.extend((10..17).map(done));
+        app.threads.last_mut().unwrap().settled_at = Some(1);
+        let mut asks = kid(20);
+        asks.status = ThreadStatus::NeedsYou;
+        // The one that asks is under a finished one, which comes up with it.
+        asks.parent_id = Some(tid(10));
+        app.threads.extend([kid(30), asks]);
+
+        let rows = app.menu_rows();
+        let shown: Vec<_> = rows.shown.iter().map(|(d, t)| (*d, t.id.clone())).collect();
+        let want = [
+            (0, 10),
+            (1, 20),
+            (0, 30),
+            (0, 15),
+            (0, 14),
+            (0, 13),
+            (0, 12),
+            (0, 11),
+        ];
+        let open = [(0, 3), (0, 2)];
+        let ids = |of: &[(usize, i64)]| of.iter().map(|(d, n)| (*d, tid(*n))).collect::<Vec<_>>();
+        assert_eq!(shown[..8], ids(&want));
+        assert_eq!(shown.len(), 10);
+        assert!(ids(&open).iter().all(|o| shown[8..].contains(o)));
+        assert_eq!(
+            rows.finished
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            [tid(16)]
+        );
+        assert_eq!((rows.needs, rows.working), (1, 1));
+    });
+    assert_eq!(super::threads_label(0, 0), "Threads");
+    assert_eq!(super::threads_label(0, 2), "Threads 2 working");
+    assert_eq!(super::threads_label(1, 2), "Threads 1 needs you");
+}

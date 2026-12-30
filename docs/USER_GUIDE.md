@@ -457,8 +457,10 @@ The "+" menu also toggles the terminal and has a Git submenu.
 - A sub-thread that the open chat starts opens its panel by itself. That never switches tabs, opens
   a hidden tool panel or takes the keyboard. Helpers and sub-threads of sub-threads open when you
   click them.
-- **Threads N** lists every sub-thread below the chat: pick one to open or show its panel. **Tidy**
-  puts the even grid back.
+- **Threads** lists the sub-threads below the chat: those that need you first, then the working ones,
+  then the last 5 that finished and those with a panel. Settled and older ones are under **Finished**.
+  The button says how many need you or work. Pick a thread to open or show its panel. **Tidy** puts
+  the even grid back.
 - Drag a panel's title to another edge to split, or to the middle to make tabs; drag the dividers to
   resize. No panel gets smaller than 360 by 280: where there is no room it becomes a tab, and in a
   narrower tool panel only the one you used last shows.
