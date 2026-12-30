@@ -203,11 +203,15 @@ flowchart TD
   second after it comes up. In the sidebar a dot marks a thread that asks, and a ring with a number
   the threads and projects above it. To see requests only in the thread that asks and on its
   parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
-- **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
-  message box. The arrows on the card open the sub-thread in full.
+- **Side panel:** click a card to open the sub-thread's chat beside the parent. The arrows on
+  the card open the sub-thread in full.
+- **Its message box** is the same as the open chat's: attach, `/`, `@`, `$`, harness, model,
+  effort and mode, queue, steer, stop, voice and limits, all on the sub-thread; the open chat's
+  box stays as it is. Where to run (machine, worktree and branch), the goal and the suggested
+  prompt stay with the open chat. One box records your voice at a time: finish before closing it.
 - **Helpers** are agents that Claude Code or Codex starts by itself. The row of one says what it
   does now; click it to read its steps and messages in the side panel, also after it has ended. You
-  cannot write to a helper. Of a long one, only the latest steps are kept. With the other agents, the
+  cannot write to a helper, and its view says **Read only**. Of a long one, only the latest steps are kept. With the other agents, the
   row opens in place with what the helper was asked and what it answered.
 - **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
   neither read nor settled. **N finished** below them opens the list of all.
