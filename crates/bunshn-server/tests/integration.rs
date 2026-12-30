@@ -9889,13 +9889,29 @@ async fn opencode_http_asks_before_the_web_and_outside_the_project() {
     rig.turn("hello").await;
     let rules = http_rules(&rig, "ses_fake1");
     let at = |r: &str| rules.iter().position(|x| x == r);
+    // Denied for all, so for its subagents too; what it allows by exception asks.
     assert!(at("webfetch * ask").is_none(), "{rules:?}");
+    let denied = at("webfetch * deny");
+    assert!(denied.is_some(), "{rules:?}");
+    assert!(
+        at("webfetch https://yes.example/* ask") > denied,
+        "{rules:?}"
+    );
     let kept = at("websearch https://no.example/* deny");
     assert!(kept > at("websearch * ask"), "{rules:?}");
 
+    // A thread in Bypass whose OpenCode changed to Plan asks again from the next turn on.
+    std::fs::remove_file(rig.dir.join("agent-denies-web")).unwrap();
+    set_mode(&mut rig, BypassPermissions).await;
+    rig.turn("[to plan]").await;
+    assert_eq!(thread_now(&rig).await.permission_mode, Plan);
+    rig.turn("hello").await;
+    let rules = http_rules(&rig, "ses_fake1");
+    assert!(rules.iter().any(|r| r == "webfetch * ask"), "{rules:?}");
+
     // Without its rules it gets no prompt.
     std::fs::write(rig.dir.join("patch-fails"), "").unwrap();
-    set_mode(&mut rig, Plan).await;
+    set_mode(&mut rig, AcceptEdits).await;
     let sent = http_log(&rig).matches("prompt ses_").count();
     rig.prompt("hello").await;
     let done = rig.wait_idle_after_turn().await;

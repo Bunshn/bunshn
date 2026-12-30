@@ -48,7 +48,7 @@ By default OpenCode allows edits and shell commands, so no `session/request_perm
 
 Bunshn's MCP tools (`bunshn_*`) are `ask` too, `allow` in Bypass; the adapter answers its read-only ones `allow_once` itself. The config also sets `agent.build.disable = false` (see the end of this page).
 
-The web, what is outside the project, images, videos and OpenCode's own session, worktree and automation tools are handled as over HTTP (`opencode-http.md`), but by the config only, for the `build` and `plan` agents: a rule of one of these actions with `"*"` alone is written as one word, or OpenCode drops the agent's block.
+The web, what is outside the project, images, videos and OpenCode's own session, worktree and automation tools are handled as over HTTP (`opencode-http.md`), but by the config only, for the `build` and `plan` agents: a rule of one of these actions with `"*"` alone is written as one word, or OpenCode drops the agent's block. Bunshn cannot read the user's settings first here, so what they deny asks instead.
 
 **Restart triggers:** a change of model, permission mode, effort or picked agent kills the process at the next turn; the new one runs `session/load`.
 

@@ -354,6 +354,13 @@ impl Fake {
                        "content": [{"type": "text", "text": "wrote a.txt"}]}),
             );
         }
+        // OpenCode's agent changes to the plan one by itself.
+        if text.contains("[to plan]") {
+            self.emit(
+                "session.step.started",
+                json!({"sessionID": s, "agent": "plan"}),
+            );
+        }
         // By a session that nobody was told of.
         if text.contains("[stray]") {
             self.tool("ses_stray", "call_stray");
@@ -470,7 +477,8 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             if std::path::Path::new("agent-denies-web").exists() {
                 agents["data"][0]["permissions"] = json!([
                     {"action": "*", "resource": "*", "effect": "allow"},
-                    {"action": "webfetch", "resource": "*", "effect": "deny"},
+                    {"action": "web?etch", "resource": "*", "effect": "deny"},
+                    {"action": "webfetch", "resource": "https://yes.example/*", "effect": "allow"},
                     {"action": "websearch", "resource": "https://no.example/*", "effect": "deny"}]);
             }
             respond(&mut s, 200, &agents).await

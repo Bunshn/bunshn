@@ -95,17 +95,26 @@ pub const REMOVED_PLUGINS: [&str; 5] = [
 /// A permission rule of OpenCode: action, resource, effect. The last one that fits counts.
 pub type Rule = (String, String, &'static str);
 
-/// Whether `action` fits the action of a rule, which may end in `*`.
+/// Whether `action` fits the action of a rule, as OpenCode matches them: `*` for any text, `?`
+/// for one character, and on Windows without regard to case.
 fn fits_action(pattern: &str, action: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(start) => action.starts_with(start),
-        None => pattern == action,
+    fn fits(p: &[u8], t: &[u8]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some((b'*', rest)) => (0..=t.len()).any(|at| fits(rest, &t[at..])),
+            Some((&c, rest)) => t.split_first().is_some_and(|(&d, t)| {
+                let same = c == b'?' || c == d || (cfg!(windows) && c.eq_ignore_ascii_case(&d));
+                same && fits(rest, t)
+            }),
+        }
     }
+    fits(pattern.as_bytes(), action.as_bytes())
 }
 
 /// What a thread's session may not do, or not without asking, whatever the settings of the
 /// user or the project allow. `agent` is the permissions of the agent it runs: these rules come
-/// after them, so nothing is asked that they deny.
+/// after them, so what they deny for all stays denied, for its subagents too, and what they
+/// allow by exception asks.
 pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
     let tools = ctx.thread.tools.as_deref();
     let may_web = permits(tools, "web");
@@ -137,24 +146,27 @@ pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
         if (web && !may_web) || (!web && tools.is_some()) {
             continue;
         }
-        let own = || {
-            agent
-                .iter()
-                .filter(|r| r["action"].as_str().is_some_and(|p| fits_action(p, action)))
-        };
-        let for_all = own().rfind(|r| r["resource"] == "*");
-        if tools.is_none() && for_all.is_some_and(|r| r["effect"] == "deny") {
-            continue;
+        let own: Vec<&Value> = agent
+            .iter()
+            .filter(|r| r["action"].as_str().is_some_and(|p| fits_action(p, action)))
+            .collect();
+        // The last rule for everything, and the exceptions that came after it.
+        let all = own.iter().rposition(|r| r["resource"] == "*");
+        let denied = tools.is_none() && all.is_some_and(|at| own[at]["effect"] == "deny");
+        add(action, "*", if denied { "deny" } else { "ask" });
+        // A limited agent's are only Bunshn's own folders.
+        let after = all.map_or(0, |at| at + 1);
+        for r in own[after..].iter().filter(|_| tools.is_none()) {
+            let Some(resource) = r["resource"].as_str() else {
+                continue;
+            };
+            let effect = if r["effect"] == "deny" { "deny" } else { "ask" };
+            add(action, resource, effect);
         }
-        add(action, "*", "ask");
+        // Last: the agent's exceptions name these folders too.
         if action == "external_directory" {
             for folder in outside_folders(ctx) {
                 add(action, &folder, "allow");
-            }
-        }
-        for r in own().filter(|r| r["effect"] == "deny" && r["resource"] != "*") {
-            if let Some(resource) = r["resource"].as_str() {
-                add(action, resource, "deny");
             }
         }
     }

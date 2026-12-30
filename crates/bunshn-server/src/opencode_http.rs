@@ -954,6 +954,9 @@ impl OpenCodeHttp {
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
                 && s.state().mode == ctx.thread.permission_mode
+                // Started for Bypass: what it was told then asks nothing.
+                && (s.state().base == PermissionMode::BypassPermissions)
+                    == (ctx.thread.permission_mode == PermissionMode::BypassPermissions)
                 && s.effort == ctx.thread.effort
                 && s.extra == extra
                 && s.picked == ctx.thread.agent
