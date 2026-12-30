@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 
 const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 1 << 26 });
-const SHARED = /^crates\/bunshn-(protocol|client)\//;
+const SHARED = /^crates\/bunshn-(protocol|client|changelog)\//;
 
 export const SCOPE = /^(\w+)\((desktop|mobile)\)(!?:)/;
 export const TAG = { desktop: "v", mobile: "mobile-v" };

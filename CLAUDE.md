@@ -87,6 +87,7 @@ bunshn-desktop ──QUIC (or SSH stdio) / postcard frames──▶ bunshn-serve
 | `crates/bunshn-protocol` | wire types (`ClientMsg` / `ServerMsg` / `Request` / `Event`), `postcard` frames (`u32` LE length + bytes, max 16 MiB), `PROTOCOL_VERSION` |
 | `crates/bunshn-client` | runtime-agnostic QUIC client (quinn), cert pinned by SHA-256, token hello. Feature `smol` (desktop) or `tokio` (server, tests) |
 | `crates/bunshn-update` | update checks, download, swap and undo, shared by desktop and server |
+| `crates/bunshn-changelog` | "What's new": release notes into the page, shared by desktop and phone |
 | `crates/bunshn-server` | tokio + quinn server; SQLite state and event log; owns and spawns agent processes. Providers: `claude.rs`, `codex.rs`, `acp_adapter.rs` (ACP), `opencode_http.rs` |
 | `crates/bunshn-dictate` | local speech to text (Parakeet in plain Rust) |
 | `crates/bunshn-speak` | local text to speech (Kokoro in plain Rust) |
@@ -131,7 +132,8 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 
 1. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
 2. The tests that "What to run" asks for pass; the change has its failing-first test, its proof, or both ("Dev flow").
-3. A shipped feature gets one line in `docs/STATUS.md`.
+3. A shipped feature gets one line in `docs/STATUS.md`. What a user notices also gets one plain sentence at the top of
+   `crates/bunshn-changelog/src/whats_new.md`; the apps show it after the update.
 4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`).
 
 ## Branches and releases

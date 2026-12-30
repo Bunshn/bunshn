@@ -128,6 +128,18 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// The newer version that is out, for "What's new".
+    pub(crate) fn offered(&self) -> Option<Version> {
+        match &self.state {
+            State::Downloading(v)
+            | State::Ready(v)
+            | State::Stuck(v, _)
+            | State::Tell(v)
+            | State::Move(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn count(&mut self, found: &anyhow::Result<Option<Version>>) {
         let limited = matches!(found, Err(e) if e.is::<Limited>());
         self.limited = if limited { self.limited + 1 } else { 0 };
@@ -323,9 +335,14 @@ impl BunshnApp {
                     cx.write_to_clipboard(ClipboardItem::new_string(update::install_line(v)));
                 })
         });
+        let news = Button::new("update-news")
+            .label("What's new")
+            .small()
+            .on_click(cx.listener(|app, _, _, cx| app.open_whats_new(cx)));
         let buttons = div()
             .flex()
             .gap(px(8.))
+            .child(news)
             .children(copy)
             .child(button.small());
         let words = state.words();

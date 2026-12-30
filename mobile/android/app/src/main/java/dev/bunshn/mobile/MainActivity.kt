@@ -152,6 +152,7 @@ private fun Root(app: App) {
             search = false
             automations = false
             today = false
+            app.news.open = false
         }
     }
     // Back from a chat, the list is where it was.
@@ -167,6 +168,7 @@ private fun Root(app: App) {
     }
     when {
         app.pairing || link == Link.Unpaired -> PairScreen(app, version)
+        app.news.open -> app.news.Screen()
         settings -> SettingsScreen(app, version) { settings = false }
         chat != null -> ChatScreen(app, chat, link, version)
         // Back from a chat, what was found is still there.

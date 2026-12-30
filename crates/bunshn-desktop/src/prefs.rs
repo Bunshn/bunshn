@@ -47,10 +47,11 @@ pub enum Page {
     Environments,
     Git,
     Advanced,
+    WhatsNew,
 }
 
 impl Page {
-    const ALL: [Page; 13] = [
+    const ALL: [Page; 14] = [
         Page::General,
         Page::Appearance,
         Page::Projects,
@@ -64,6 +65,7 @@ impl Page {
         Page::Environments,
         Page::Git,
         Page::Advanced,
+        Page::WhatsNew,
     ];
 
     fn label(self) -> &'static str {
@@ -81,6 +83,7 @@ impl Page {
             Page::Environments => "Environments",
             Page::Git => "Git & worktrees",
             Page::Advanced => "Advanced",
+            Page::WhatsNew => "What's new",
         }
     }
 
@@ -99,6 +102,7 @@ impl Page {
             Page::Environments => "server",
             Page::Git => "git-branch",
             Page::Advanced => "sliders-horizontal",
+            Page::WhatsNew => "sparkles",
         }
     }
 }
@@ -598,6 +602,7 @@ impl BunshnApp {
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.limits_asked = false;
+        self.news.close();
         self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         self.prefs.memory.asked = false;
@@ -676,6 +681,7 @@ impl BunshnApp {
                     app.prefs.memory.asked = false;
                     app.prefs.skills.asked = false;
                     app.prefs.suggests_asked = false;
+                    app.news.close();
                     match p {
                         Page::Environments => app.look_at_servers(cx),
                         Page::Voice => app.voice_look(cx),
@@ -731,6 +737,7 @@ impl BunshnApp {
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
             Page::Advanced => self.page_advanced(&pal, window, cx),
+            Page::WhatsNew => self.page_whats_new(&pal, cx),
         };
         let reset = (self.page == Page::Keybindings)
             .then(|| self.render_reset_keys(cx))

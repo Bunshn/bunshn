@@ -22,6 +22,7 @@ ring = "0.17.14"
 bunshn-client = { path = "../bunshn-client", features = ["smol", "hosts"] }
 bunshn-protocol = { path = "../bunshn-protocol" }
 bunshn-dictate = { path = "../bunshn-dictate" }
+bunshn-changelog = { path = "../bunshn-changelog" }
 bunshn-update = { path = "../bunshn-update" }
 # Palettes, fonts, radii and logo, shared with the website.
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }

@@ -105,9 +105,10 @@ fun Ring(count: UInt, number: Boolean = true) {
 @Composable
 fun Note(
     icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, under: String = "",
+    modifier: Modifier = Modifier,
     act: @Composable () -> Unit = {},
 ) = Surface(
-    Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
+    modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
 ) {
     Row(
