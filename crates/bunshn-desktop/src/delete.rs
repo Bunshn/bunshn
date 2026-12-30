@@ -122,7 +122,7 @@ impl BunshnApp {
             .map(|t| t.project_id.clone());
         self.threads.retain(|t| &t.id != id);
         self.helpers.forget(id);
-        self.forget_gone_threads();
+        self.forget_gone_threads(cx);
         if self.unsent.to.as_ref().and_then(|to| to.thread()) == Some(id) {
             self.select_fallback(project, window, cx);
         }
@@ -138,7 +138,7 @@ impl BunshnApp {
         self.projects.retain(|p| &p.id != id);
         self.threads.retain(|t| &t.project_id != id);
         self.stashes.retain(|s| &s.project_id != id);
-        self.forget_gone_threads();
+        self.forget_gone_threads(cx);
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
         self.settings.collapsed_projects.remove(id);
@@ -150,16 +150,17 @@ impl BunshnApp {
     }
 
     /// Drop what is kept per thread for threads that no longer exist.
-    fn forget_gone_threads(&mut self) {
+    fn forget_gone_threads(&mut self, cx: &mut Context<Self>) {
+        if let crate::msgbox::Seat::Panel(id) = &self.dictation.seat
+            && !self.threads.iter().any(|t| t.id == *id)
+        {
+            self.drop_dictation(cx);
+            self.dictation.seat = Default::default();
+        }
         let live: HashSet<&ThreadId> = self.threads.iter().map(|t| &t.id).collect();
         let live = |id: &ThreadId| live.contains(id);
         self.terms.retain(|(id, _), _| live(id));
-        if let crate::msgbox::Seat::Panel(id) = &self.dictation.seat
-            && !live(id)
-        {
-            self.dictation.seat = Default::default();
-            self.dictation.phase = crate::dictate::Phase::Idle;
-        }
+        self.kids.boxes.retain(|id, _| live(id));
         self.kids.helper = self.kids.helper.take().filter(|p| live(&p.open.thread));
         self.term_front.retain(|id, _| live(id));
         self.runs.retain(|id, _| live(id));

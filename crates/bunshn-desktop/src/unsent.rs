@@ -196,6 +196,12 @@ impl BunshnApp {
             window.push_notification(note.id::<Dictation>(), cx);
             return None;
         }
+        // A panel's recording goes with its thread to the main box.
+        if self.dictating()
+            && matches!((&self.dictation.seat, &to), (Seat::Panel(a), MessageTo::Thread(b)) if a == b)
+        {
+            self.dictation.seat = Seat::Main;
+        }
         // A comment that is being written stays with its thread.
         self.keep_comment(cx);
         let left = self.unsent.to.as_ref().map(|old| self.in_box(old, cx));

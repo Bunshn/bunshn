@@ -12,7 +12,6 @@ use bunshn_protocol::{
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::Textarea,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -318,6 +317,10 @@ impl BunshnApp {
                 app.open_kid_panel(id, window, cx)
             });
         }
+        // Another sub-thread would take the box away from the recorder.
+        if self.kids.panel.as_ref() != Some(&id) && self.panel_dictating(window, cx) {
+            return;
+        }
         if !self.kids.boxes.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
             let left = self.unsent.texts.remove(&to);
@@ -342,7 +345,7 @@ impl BunshnApp {
 
     /// The side panel's sub-thread tab: its chat, then a box to message it. Of a helper, its
     /// steps and messages alone.
-    pub(crate) fn render_kid_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_kid_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let helper = self.helper_shown();
         let Some(t) = helper.map(|(_, t)| t).or_else(|| self.kid_in_panel()) else {
@@ -355,12 +358,6 @@ impl BunshnApp {
                 more.then_some("Earlier messages are in the sub-thread")
             }
         };
-        let queued = match helper {
-            Some(_) => None,
-            None => self.render_queued(&t.id, cx),
-        };
-        let input = (self.kids.boxes.get(&t.id)).filter(|_| helper.is_none());
-        let input = input.map(|b| &b.input);
         div()
             .flex()
             .flex_col()
@@ -385,22 +382,36 @@ impl BunshnApp {
                 .min_h_0()
                 .pt_4(),
             )
-            .children(queued.map(|q| q.flex_none().px_3().pt_2()))
-            .when_some(input.cloned(), |d, input| {
+            // A helper takes no messages.
+            .when(helper.is_some(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "kid-read-only".into())
+                        .flex_none()
+                        .px_4()
+                        .py_3()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Read only"),
+                )
+            })
+            .when(helper.is_none(), |d| {
+                let seat = Seat::Panel(t.id.clone());
                 let to = MessageTo::Thread(t.id.clone());
-                let area = self.paste_area(Some(to.clone()), Textarea::new(&input), cx);
-                let card = div()
-                    .debug_selector(|| "kid-box".into())
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .p_3()
-                    .children(self.render_comment_editor(&to, cx))
-                    .children(self.render_chips(&to, cx))
-                    .children(self.render_comments(&to, cx))
-                    .child(area);
-                d.child(self.drop_area(Some(to), card, cx))
+                let view = self.cview_of(&seat);
+                d.child(
+                    div()
+                        // Its buttons and popups are not the main box's.
+                        .id(("kid-composer", hash(&t.id.0) as usize))
+                        .debug_selector(|| "kid-box".into())
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p_3()
+                        .children(self.render_comment_editor(&to, cx))
+                        .children(view.map(|v| self.render_composer(&v, &seat, width, cx))),
+                )
             })
             .into_any_element()
     }

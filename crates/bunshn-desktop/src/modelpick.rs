@@ -233,10 +233,13 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let env_id = self.env_of_project(&view.project_id).cfg.id.clone();
-        self.ask_default(&env_id, view.provider, cx);
-        // The label needs the model's levels only where something is set.
-        if self.effort_now(seat).is_some() || self.extra_now(seat) {
-            self.ask_list(&env_id, view.provider, cx);
+        // A panel's box asks once it is used (`ask_box_lists`): drawing it starts no harness.
+        if *seat == Seat::Main {
+            self.ask_default(&env_id, view.provider, cx);
+            // The label needs the model's levels only where something is set.
+            if self.effort_now(seat).is_some() || self.extra_now(seat) {
+                self.ask_list(&env_id, view.provider, cx);
+            }
         }
         let label = self.pick_label(view, seat);
         let glyph = crate::providers::glyph(view.provider);
@@ -574,6 +577,9 @@ impl BunshnApp {
                     if open {
                         a.pick.seat = of.clone();
                         a.reset_pick(target, window, cx);
+                        if target == PickTarget::View && of != Seat::Main {
+                            a.ask_box_lists(&of, window, cx);
+                        }
                     } else if a.pick.open == Some(target) {
                         a.pick.open = None;
                     }

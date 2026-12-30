@@ -142,6 +142,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.panel_dictating(window, cx) {
+            return;
+        }
         if !self.in_main_window(window) {
             return self.show_in_main(window, cx, |app, window, cx| {
                 app.open_helper(thread, call, window, cx)

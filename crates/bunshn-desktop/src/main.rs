@@ -2098,6 +2098,7 @@ impl Render for BunshnApp {
         self.chat_text.read(cx);
         self.mark_read(window, cx);
         self.sync_placeholder(&Seat::Main, window, cx);
+        self.sync_panel_box(window, cx);
         self.goal_sync(window, cx);
         // The git status, the messages and the agent's state come after the thread was opened.
         if self.ws_places() != self.ws_items {

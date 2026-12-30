@@ -32,7 +32,7 @@ pub(crate) const PLACEHOLDER: &str =
 pub(crate) struct Flow {
     /// The prompt that Up brought back: the key of its message, and its text.
     /// The queued prompt being edited, and its field.
-    editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
+    pub(crate) editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
     /// What the message box says while it is empty.
     /// It says nothing: there is room for a suggestion.
     pub(crate) blank: bool,
@@ -361,6 +361,9 @@ impl BunshnApp {
                     // Unless the user has moved on; its card is in the thread.
                     if app.selected == parent && app.view == View::Chat {
                         app.open_kid_panel(id, window, cx);
+                    } else if app.kids.panel == parent {
+                        let note = Notification::info("Side chat started under this sub-thread");
+                        window.push_notification(note, cx);
                     }
                     cx.notify();
                 }
@@ -674,8 +677,9 @@ impl BunshnApp {
             .border_color(pal.border)
             .bg(pal.card)
             .on_action(cx.listener(|app, _: &Escape, window, cx| {
-                app.flow.editing = None;
-                app.input.update(cx, |i, cx| i.focus(window, cx));
+                if let Some((p, _)) = app.flow.editing.take() {
+                    app.focus_box(&MessageTo::Thread(p.thread_id), window, cx);
+                }
                 cx.notify();
             }))
             .child(div().flex_1().min_w_0().child(area))
@@ -738,7 +742,7 @@ impl BunshnApp {
         let text = join(&text, &comments);
         let p = p.clone();
         self.flow.editing = None;
-        self.input.update(cx, |i, cx| i.focus(window, cx));
+        self.focus_box(&MessageTo::Thread(p.thread_id.clone()), window, cx);
         cx.notify();
         if same {
             return;

@@ -334,7 +334,12 @@ impl BunshnApp {
         self.dictation.phase = Phase::Polishing { heard, _task: task };
     }
 
-    fn insert_dictation(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn insert_dictation(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(input) = self.msg_box(&self.dictation.seat).map(|b| b.input.clone()) else {
             return;
         };
@@ -426,7 +431,10 @@ impl BunshnApp {
         let click = cx.listener(move |app, _, window, cx| app.toggle_dictation(&of, window, cx));
         let base = Button::new("dictate").small().rounded(px(999.));
         // There is one recorder, and another box has it.
-        if self.dictating() && self.dictation.seat != *seat {
+        // While it records out of sight, any microphone stops it.
+        let unseen = matches!(&self.dictation.seat, Seat::Panel(id) if !self.kid_beside(id))
+            && matches!(self.dictation.phase, Phase::Recording { .. });
+        if self.dictating() && self.dictation.seat != *seat && !unseen {
             return (base.ghost().icon(icon("mic")).disabled(true))
                 .tooltip("Dictating in another box")
                 .into_any_element();
