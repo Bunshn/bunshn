@@ -52,8 +52,10 @@ const CONNECT: Duration = Duration::from_secs(8);
 const PART: usize = 128 << 10;
 const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 
-/// The longest wait between attempts to connect to the computer in use, in seconds.
-pub const MOST: u64 = 60;
+/// The longest wait between attempts to connect, in seconds: a computer that is off must not cost
+/// battery, and an alert from one that is back must not be much later than this. Coming back to the
+/// app or to a network tries at once.
+const MOST: u64 = 300;
 
 /// The other end did not answer: connect again at once.
 #[derive(Debug)]
@@ -85,15 +87,13 @@ pub struct Net {
 }
 
 impl Net {
-    /// While `down`, the phone has no network and nothing is tried until a `wake`. `most`: the
-    /// longest wait, in seconds, between attempts to connect. `token`: the one that is saved, as
-    /// an earlier connection may get a new one when this one has begun. `heard`: the last event of
-    /// what the phone has saved of this computer, 0 without anything.
+    /// While `down`, the phone has no network and nothing is tried until a `wake`. `token`: the
+    /// one that is saved, as an earlier connection may get a new one when this one has begun.
+    /// `heard`: the last event of what the phone has saved of this computer, 0 without anything.
     pub fn start(
         pairing: Pairing,
         token: impl Fn() -> Option<String> + Send + 'static,
         down: Arc<AtomicBool>,
-        most: u64,
         heard: u64,
         sink: impl Fn(NetMsg) + Send + 'static,
     ) -> Self {
@@ -101,7 +101,7 @@ impl Net {
         net.at.heard.store(heard, Ordering::Relaxed);
         let at = net.at.clone();
         std::thread::spawn(move || {
-            smol::block_on(run(pairing, &token, rx, woken, &down, most, &at, &sink));
+            smol::block_on(run(pairing, &token, rx, woken, &down, &at, &sink));
         });
         net
     }
@@ -146,7 +146,6 @@ async fn run(
     requests: Receiver<(u64, Request)>,
     woken: Receiver<()>,
     down: &AtomicBool,
-    most: u64,
     at: &Position,
     sink: &dyn Fn(NetMsg),
 ) {
@@ -181,7 +180,7 @@ async fn run(
         } else {
             0
         };
-        let wait = wait(&link, tries, refused, most);
+        let wait = wait(&link, tries, refused);
         sink(NetMsg::Offline(link));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
@@ -210,8 +209,8 @@ fn renew(pairing: &mut Pairing, token: &dyn Fn() -> Option<String>) {
 
 /// The seconds until the next attempt after so many `tries`, the last ones `refused` as the computer
 /// did not know this phone; `None`: until the user is back.
-fn wait(link: &Link, tries: u32, refused: u32, most: u64) -> Option<u64> {
-    let wait = back_off(tries, most);
+fn wait(link: &Link, tries: u32, refused: u32) -> Option<u64> {
+    let wait = back_off(tries);
     match link {
         // It may have swapped the token at this moment. After a second time it will not know this
         // phone until the user pairs again.
@@ -241,9 +240,9 @@ async fn rest(
     smol::future::or(async { woken.recv().await.map(|()| true) }, over).await
 }
 
-/// The seconds to wait after so many failed `tries`: longer each time, up to `most`.
-fn back_off(tries: u32, most: u64) -> u64 {
-    (2 << tries.min(20)).min(most)
+/// The seconds to wait after so many failed `tries`: longer each time, up to `MOST`.
+fn back_off(tries: u32) -> u64 {
+    (2 << tries.min(20)).min(MOST)
 }
 
 /// `ClientMsg::Update` on a connection of its own, whatever protocol the computer speaks.
@@ -427,22 +426,42 @@ mod tests {
     }
 
     #[test]
-    fn each_wait_is_longer_up_to_a_limit() {
-        let waits = |most| -> Vec<_> { (0..8).map(|n| back_off(n, most)).collect() };
-        assert_eq!(waits(MOST), [2, 4, 8, 16, 32, 60, 60, 60]);
-        assert_eq!(waits(100), [2, 4, 8, 16, 32, 64, 100, 100]);
+    fn each_wait_is_longer_up_to_five_minutes() {
+        let off = Link::Offline { why: "".into() };
+        let waits: Vec<_> = (0..11).map(|n| wait(&off, n, 0).unwrap()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]);
+    }
+
+    #[test]
+    fn being_woken_starts_the_waits_afresh() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let net = Net::start(
+            nowhere(),
+            || None,
+            Default::default(),
+            0,
+            move |msg| tx.send(msg).unwrap(),
+        );
+        let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
+        assert!(next(10).is_ok());
+        // Two seconds on; the one after that would be four.
+        assert!(next(3).is_ok());
+        net.wake();
+        assert!(next(1).is_ok());
+        // Two again, not eight.
+        assert!(next(3).is_ok());
     }
 
     #[test]
     fn a_computer_that_does_not_know_the_phone_is_left_alone() {
         // Once more, also if it could not be reached before.
-        assert_eq!(wait(&Link::Unknown, 9, 1, MOST), Some(5));
-        assert_eq!(wait(&Link::Unknown, 0, 2, MOST), None);
+        assert_eq!(wait(&Link::Unknown, 9, 1), Some(5));
+        assert_eq!(wait(&Link::Unknown, 0, 2), None);
         // Another one at its address says nothing about the right one.
-        assert_eq!(wait(&Link::Other, 0, 0, MOST), Some(2));
-        assert_eq!(wait(&Link::Other, 9, 0, 600), Some(600));
-        assert_eq!(wait(&Link::OldComputer, 0, 0, 600), Some(30));
-        assert_eq!(wait(&Link::Offline { why: "".into() }, 0, 0, MOST), Some(2));
+        assert_eq!(wait(&Link::Other, 0, 0), Some(2));
+        assert_eq!(wait(&Link::Other, 9, 0), Some(MOST));
+        assert_eq!(wait(&Link::OldComputer, 0, 0), Some(30));
+        assert_eq!(wait(&Link::Offline { why: "".into() }, 0, 0), Some(2));
         let down = AtomicBool::new(false);
         let (net, _requests, woken) = Net::queue();
         let (rested, ()) = smol::block_on(smol::future::zip(rest(None, &woken, &down), async {
@@ -589,7 +608,7 @@ mod tests {
                 let _ = asked.send(());
                 Some("newer".to_owned())
             };
-            let net = Net::start(its, saved, Default::default(), MOST, 0, move |msg| {
+            let net = Net::start(its, saved, Default::default(), 0, move |msg| {
                 let _ = tx.send(msg);
             });
             rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -615,7 +634,6 @@ mod tests {
             nowhere(),
             || None,
             down.clone(),
-            MOST,
             0,
             move |msg| tx.send(msg).unwrap(),
         );
@@ -635,7 +653,6 @@ mod tests {
             nowhere(),
             || None,
             Default::default(),
-            MOST,
             0,
             move |msg| tx.send(msg).unwrap(),
         );

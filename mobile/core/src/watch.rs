@@ -27,10 +27,6 @@ use crate::model::State;
 use crate::net::{Net, NetMsg};
 use crate::{Core, CoreError, Inner, Link, Listener, Pending, Reply, failed, lock, saved_token};
 
-/// The longest wait between attempts to connect to a computer that is not on screen, in seconds:
-/// one that is off, or out of reach, must not cost battery. Coming back to the app or to a network
-/// tries at once.
-const MOST: u64 = 600;
 /// How long an answer from a notification may take. Android gives its receiver ten seconds.
 const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 
@@ -895,7 +891,7 @@ pub fn watch_others(
         let token = saved_token(inner, &id);
         let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
         let computer = id.clone();
-        let net = Net::start(pairing, token, me.down.clone(), MOST, 0, move |msg| {
+        let net = Net::start(pairing, token, me.down.clone(), 0, move |msg| {
             on_watch(&inner, &listener, &dir, no, &computer, msg)
         });
         me.watches.insert(id, Watch::new(net, no));
