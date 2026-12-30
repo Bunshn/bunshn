@@ -277,7 +277,10 @@ impl Entry {
             (Phase::Runs, _) if l.stopped => format!("is being stopped, after {secs} s"),
             (Phase::Runs, _) => format!("runs, since {secs} s"),
             (Phase::Ended, code) => {
-                let code = code.map(|c| format!(" with exit code {c}"));
+                let code = code.map(|c| match start_failure(c) {
+                    Some(why) => format!(" with exit code {c}: {why}"),
+                    None => format!(" with exit code {c}"),
+                });
                 let by = note.map(|n| format!("; {n}"));
                 let [code, by] = [code, by].map(Option::unwrap_or_default);
                 format!("ended after {secs} s{code}{by}")
@@ -350,6 +353,16 @@ pub struct Runs {
 /// By itself PowerShell says 1 for every program that fails.
 pub(crate) const POWERSHELL_EXIT: &str =
     "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
+
+/// Why Windows could not start a program, for the codes of which it shows no box here (see
+/// `no_error_boxes` in `main.rs`).
+fn start_failure(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC000_0135 if cfg!(windows) => Some("Windows could not start it, a DLL is missing"),
+        0xC000_0142 if cfg!(windows) => Some("Windows could not start it (0xc0000142)"),
+        _ => None,
+    }
+}
 
 /// `command` in the shell that the user's terminal has, without their own settings for it: the
 /// harnesses run their commands like that too.

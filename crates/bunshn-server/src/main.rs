@@ -31,12 +31,24 @@ fn main() -> Result<()> {
     take_signals();
     #[cfg(windows)]
     win_path::refresh();
+    #[cfg(windows)]
+    no_error_boxes();
     #[cfg(target_os = "macos")]
     shell_path::refresh();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// A program that cannot start, such as one whose console closes under it (0xc0000142) or that
+/// lacks a DLL, makes Windows wait for a click on an error box, which no agent can give. With this,
+/// it ends with that code at once. Everything the server starts inherits it.
+#[cfg(windows)]
+fn no_error_boxes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+    // SAFETY: only sets a flag of this process.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
 }
 
 /// A program starts with the signals blocked that its parent's thread had blocked, and hands that
