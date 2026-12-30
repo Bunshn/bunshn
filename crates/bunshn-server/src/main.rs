@@ -46,9 +46,11 @@ fn main() -> Result<()> {
 /// it ends with that code at once. Everything the server starts inherits it.
 #[cfg(windows)]
 fn no_error_boxes() {
-    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
-    // SAFETY: only sets a flag of this process.
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode,
+    };
+    // SAFETY: only reads and sets the flags of this process.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
 }
 
 /// A program starts with the signals blocked that its parent's thread had blocked, and hands that
