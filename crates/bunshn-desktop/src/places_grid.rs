@@ -319,7 +319,7 @@ pub fn grid<K: Clone + PartialEq>(
     let root = (n as f32).sqrt().ceil() as usize;
     // As near square as it gets, and wider where the rows run out.
     let columns = columns.min(root.max(n.div_ceil(rows)));
-    let cells = n.min(columns * rows);
+    let cells = n.min(columns.saturating_mul(rows));
     let lines: Vec<_> = panes[..cells]
         .chunks(columns)
         .map(|line| Node::split(true, line.iter().cloned().map(Node::one).collect()))
@@ -458,5 +458,35 @@ mod tests {
         let mut fixed = now.without(&1).unwrap();
         fixed.join(&0, 1, true);
         assert_eq!(drawn(&fixed), "0+1");
+    }
+
+    #[test]
+    fn placing_ends_for_any_size() {
+        let sizes = [
+            0.,
+            1.,
+            359.,
+            360.,
+            721.,
+            1e9,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let never = |_: &i32| false;
+        for (w, h) in sizes.iter().flat_map(|w| sizes.map(|h| (*w, h))) {
+            for n in 0..10 {
+                let panes: Vec<i32> = (0..n).collect();
+                let Some(mut tree) = grid(&panes, w, h, &never) else {
+                    continue;
+                };
+                let was = tree.clone();
+                tree.place(n, w, h, &never);
+                assert_eq!(tree.panes().len(), panes.len() + 1, "{w} x {h}");
+                tree.fits(w, h);
+                tree.clamped(w, h);
+                tree.crowded(&was, w, h);
+            }
+        }
     }
 }

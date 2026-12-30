@@ -1,3 +1,7 @@
+# A test that hangs is ended after 5 minutes instead of never; CI's profile has this too.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # CI runs the tests with cargo-nextest (ci.yml `test`). No retries: a test that fails once fails the job.
 [profile.ci]
 retries = 0

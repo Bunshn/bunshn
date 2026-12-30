@@ -471,3 +471,19 @@ fn an_enlarged_panel_survives_a_window_made_tiny(cx: &mut TestAppContext) {
         app.update(cx, |app, cx| assert!(!app.panes_in_sight(cx).is_empty()));
     }
 }
+
+#[gpui_kit::test]
+fn opening_a_panel_while_another_is_enlarged_ends(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 3, 800.);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("shift-escape");
+    draw(cx);
+    // One further down has no panel until it is asked for.
+    let mut nested = kid(5);
+    nested.parent_id = Some(tid(2));
+    hear(&app, cx, NetEvent::Event(Event::ThreadCreated(nested)));
+    app.update_in(cx, |app, window, cx| app.show_pane(tid(5), window, cx));
+    draw(cx);
+    app.update(cx, |app, cx| assert_eq!(app.panes_in_sight(cx), [key(5)]));
+}

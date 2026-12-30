@@ -95,6 +95,8 @@ pub(crate) struct Panes {
     size: Option<(f32, f32)>,
     /// One panel fills a room too small for the arrangement.
     crammed: bool,
+    /// The panel to enlarge, or none, once this update is over (`set_large`).
+    large: Option<Option<Key>>,
     /// The panels in sight when last looked.
     seen: Vec<Key>,
     text: TextDraw,
@@ -310,15 +312,9 @@ impl BunshnApp {
             .into_iter()
             .map(|(p, front)| p[front].clone())
             .collect();
-        let zoomed = panes.dock.as_ref().and_then(|d| {
-            let area = d.read(cx);
-            let zoomed = area.zoomed_group()?;
-            let layout = area.layout(DockPlacement::Center)?;
-            let of = |key: &Key| {
-                let view = &panes.get(key)?.view;
-                layout.find_panel_node(PanelId::from(view.entity_id()))
-            };
-            fronts.iter().find(|k| of(k) == Some(zoomed)).cloned()
+        let zoomed = self.zoomed(cx).and_then(|node| {
+            let of = |key: &Key| self.group_of(key, cx);
+            fronts.iter().find(|k| of(k) == Some(node)).cloned()
         });
         match zoomed {
             Some(one) => vec![one],
@@ -437,15 +433,12 @@ impl BunshnApp {
     /// Draw `tree` on the dock. A panel that was enlarged stays so.
     fn set_tree(&mut self, tree: Option<Node<Key>>, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.dock(window, cx);
-        let large = {
-            let area = dock.read(cx);
-            let zoomed = area.zoomed_group();
-            let layout = area.layout(DockPlacement::Center);
-            (self.kids.panes.open.iter()).find_map(|p| {
-                let node = layout?.find_panel_node(PanelId::from(p.view.entity_id()))?;
-                (Some(node) == zoomed).then(|| p.key.clone())
-            })
-        };
+        let zoomed = self.zoomed(cx);
+        let large = zoomed.and_then(|node| {
+            let open = self.kids.panes.open.iter();
+            let mut keys = open.map(|p| &p.key);
+            keys.find(|k| self.group_of(k, cx) == Some(node)).cloned()
+        });
         let layout = match &tree {
             // The root of the dock is a split.
             Some(tree @ Node::Tabs { .. }) => {
@@ -459,8 +452,8 @@ impl BunshnApp {
             area.set_center(layout, window, cx);
         });
         self.kids.panes.tree = tree;
-        if let Some(node) = large.and_then(|key| self.group_of(&key, cx)) {
-            dock.update(cx, |area, cx| area.set_zoomed_in(node, window, cx));
+        if large.is_some() {
+            self.set_large(large, window, cx);
         }
         cx.notify();
     }
@@ -632,16 +625,45 @@ impl BunshnApp {
         if let Some(tree) = &mut self.kids.panes.tree {
             show_in(tree, key);
         }
-        let zoomed = dock.read(cx).zoomed_group();
+        let zoomed = self.zoomed(cx);
         if zoomed.is_some() && zoomed != self.group_of(key, cx) {
-            let node = self.group_of(key, cx);
-            dock.update(cx, |area, cx| {
-                area.set_zoomed_out(window, cx);
-                if let Some(node) = node {
-                    area.set_zoomed_in(node, window, cx);
-                }
-            });
+            self.set_large(Some(key.clone()), window, cx);
         }
+    }
+
+    /// The group that fills the dock, or is about to.
+    fn zoomed(&self, cx: &App) -> Option<NodeId> {
+        match &self.kids.panes.large {
+            Some(large) => large.as_ref().and_then(|k| self.group_of(k, cx)),
+            None => self.kids.panes.dock.as_ref()?.read(cx).zoomed_group(),
+        }
+    }
+
+    /// Enlarge the group of `key`, or none. Only ever once an update: a zoom only queues an
+    /// event that the dock answers by zooming again, so two changes in one update undo each
+    /// other forever and the app hangs.
+    fn set_large(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kids.panes.large.replace(key).is_some() {
+            return;
+        }
+        let app = cx.entity();
+        window.defer(cx, move |window, cx| {
+            app.update(cx, |app, cx| {
+                let Some(key) = app.kids.panes.large.take() else {
+                    return;
+                };
+                let node = key.and_then(|k| app.group_of(&k, cx));
+                let Some(dock) = app.kids.panes.dock.clone() else {
+                    return;
+                };
+                dock.update(cx, |area, cx| match node {
+                    _ if area.zoomed_group() == node => {}
+                    Some(node) => area.set_zoomed_in(node, window, cx),
+                    None => area.set_zoomed_out(window, cx),
+                });
+                cx.notify();
+            });
+        });
     }
 
     /// The user asks for a sub-thread's panel: open it, or bring it to the front.
@@ -837,15 +859,10 @@ impl BunshnApp {
 
     /// Shift+Escape: the panel with the keyboard fills the dock, or goes back.
     pub(crate) fn enlarge_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dock) = self.kids.panes.dock.clone() else {
-            return;
-        };
-        if dock.read(cx).is_zoomed() {
-            dock.update(cx, |area, cx| area.set_zoomed_out(window, cx));
-        } else if let Some(node) =
-            (self.keyboard_pane(window, cx)).and_then(|k| self.group_of(&k, cx))
-        {
-            dock.update(cx, |area, cx| area.set_zoomed_in(node, window, cx));
+        if self.zoomed(cx).is_some() {
+            self.set_large(None, window, cx);
+        } else if let Some(key) = self.keyboard_pane(window, cx) {
+            self.set_large(Some(key), window, cx);
         }
         self.load_kids(cx);
         cx.notify();
