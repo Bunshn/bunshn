@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::keymap::OTHER_ENTER;
+use crate::msgbox::Seat;
 use crate::sidebar::icon;
 use crate::timeline::Item;
 use crate::windows::{KeepWindow as _, UpdateAt as _};
@@ -30,11 +31,9 @@ pub(crate) const PLACEHOLDER: &str =
 #[derive(Default)]
 pub(crate) struct Flow {
     /// The prompt that Up brought back: the key of its message, and its text.
-    recalled: Option<(u64, String)>,
     /// The queued prompt being edited, and its field.
     editing: Option<(QueuedPrompt, Entity<TextareaState>)>,
     /// What the message box says while it is empty.
-    placeholder: String,
     /// It says nothing: there is room for a suggestion.
     pub(crate) blank: bool,
     /// What each thread's harness thinks comes next (`suggest.rs`).
@@ -186,10 +185,16 @@ impl BunshnApp {
     }
 
     /// The button beside Stop: what a message does while the turn runs.
-    pub(crate) fn render_busy_send(&self, off: bool, cx: &mut Context<Self>) -> Option<Button> {
-        let id = self.selected.as_ref()?;
-        let typed = self.input.read(cx).value();
+    pub(crate) fn render_busy_send(
+        &self,
+        seat: &Seat,
+        off: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let id = &self.seat_thread(seat)?.id;
+        let typed = self.msg_box(seat)?.input.read(cx).value();
         let button = |glyph, label, tip: String| {
+            let seat = seat.clone();
             Button::new("queue")
                 .ghost()
                 .icon(icon(glyph))
@@ -197,7 +202,9 @@ impl BunshnApp {
                 .rounded(px(999.))
                 .tooltip(tip)
                 .disabled(off)
-                .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
+                .on_click(
+                    cx.listener(move |app, _, window, cx| app.send_from(&seat, false, window, cx)),
+                )
         };
         if side_question(&typed).is_some() {
             return Some(button("message-circle", "Side chat", "Enter".to_owned()));
@@ -205,7 +212,8 @@ impl BunshnApp {
         let does = self.busy_action(id, &typed, false)?;
         let other = self.busy_action(id, &typed, true)?;
         // While an approval waits, Enter answers it.
-        let enter = match self.tl.pending_approval().is_some() {
+        let asks = (self.seat_tl(seat)).is_some_and(|tl| tl.pending_approval().is_some());
+        let enter = match asks {
             true => does.label().to_owned(),
             false => "Enter".to_owned(),
         };
@@ -217,12 +225,18 @@ impl BunshnApp {
     }
 
     /// Say in the empty message box what Enter and Ctrl+Enter do while the turn runs.
-    pub(crate) fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_placeholder(
+        &mut self,
+        seat: &Seat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Enter answers an approval that waits.
-        let asks = self.draft.is_some() || self.tl.pending_approval().is_some();
-        let busy = self.selected.as_ref().filter(|_| !asks);
-        let acts = busy.and_then(|id| {
-            let act = |other| self.busy_action(id, "", other);
+        let asks = (*seat == Seat::Main && self.draft.is_some())
+            || (self.seat_tl(seat)).is_some_and(|tl| tl.pending_approval().is_some());
+        let busy = self.seat_thread(seat).filter(|_| !asks);
+        let acts = busy.and_then(|t| {
+            let act = |other| self.busy_action(&t.id, "", other);
             act(false).zip(act(true))
         });
         let says = match acts {
@@ -238,16 +252,26 @@ impl BunshnApp {
                 }
                 says
             }
+            None if *seat != Seat::Main => match self.seat_thread(seat).is_some_and(is_side) {
+                true => "Ask on in this side chat".to_owned(),
+                false => "Message this sub-thread".to_owned(),
+            },
             None if self.suggestion(cx).is_some() => String::new(),
             None => PLACEHOLDER.to_owned(),
         };
-        if self.flow.placeholder == says {
+        let Some(b) = self.msg_box_mut(seat) else {
+            return;
+        };
+        if b.placeholder == says {
             return;
         }
-        self.flow.placeholder.clone_from(&says);
-        let input = self.input.clone();
+        b.placeholder.clone_from(&says);
+        let input = b.input.clone();
+        let main = *seat == Seat::Main;
         cx.defer_at(window, move |app, window, cx| {
-            app.flow.blank = says.is_empty();
+            if main {
+                app.flow.blank = says.is_empty();
+            }
             input.update(cx, |i, cx| i.set_placeholder(says, window, cx));
             cx.notify();
         });
@@ -255,8 +279,8 @@ impl BunshnApp {
 
     // Side chats.
 
-    pub(crate) fn can_ask_aside(&self) -> bool {
-        self.draft.is_none() && self.selected_thread().is_some_and(|t| !is_side(t))
+    pub(crate) fn can_ask_aside(&self, seat: &Seat) -> bool {
+        self.seat_thread(seat).is_some_and(|t| !is_side(t))
     }
 
     /// The shortcut: ask what is typed in a side chat, or begin such a question.
@@ -363,20 +387,24 @@ impl BunshnApp {
     /// else is typed there, or the cursor has lines to go.
     pub(crate) fn recall(
         &mut self,
+        seat: &Seat,
         older: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         // Comments and files that wait are a draft too.
         let draft = |to: &MessageTo| !self.review.of(to).is_empty() || self.has_attached(to);
-        let Some(to) = self.unsent.to.clone().filter(|to| !draft(to)) else {
+        let Some(to) = self.seat_to(seat).filter(|to| !draft(to)) else {
             return false;
         };
         let (typed, cursor) = {
-            let i = self.input.read(cx);
+            let Some(b) = self.msg_box(seat) else {
+                return false;
+            };
+            let i = b.input.read(cx);
             (i.value().to_string(), i.cursor())
         };
-        let from = match &self.flow.recalled {
+        let from = match self.msg_box(seat).and_then(|b| b.recalled.as_ref()) {
             Some((key, text)) if *text == typed && !typed.is_empty() => Some(*key),
             _ if typed.is_empty() && older => None,
             _ => return false,
@@ -385,7 +413,8 @@ impl BunshnApp {
         if (if older { above } else { below }).contains('\n') {
             return false;
         }
-        match neighbour(&self.tl.items, from, older) {
+        let items = self.seat_tl(seat).map_or(&[][..], |tl| &tl.items);
+        match neighbour(items, from, older) {
             Some((key, text)) => {
                 self.put_typed(
                     Unsent {
@@ -395,12 +424,18 @@ impl BunshnApp {
                     window,
                     cx,
                 );
-                self.flow.recalled = Some((key, text));
+                if let Some(b) = self.msg_box_mut(seat) {
+                    b.recalled = Some((key, text));
+                }
             }
             // The page before has more of them.
-            None if older => self.load_earlier(cx),
+            None if older && *seat == Seat::Main => self.load_earlier(cx),
+            // A panel holds one page.
+            None if older => {}
             None => {
-                self.flow.recalled = None;
+                if let Some(b) = self.msg_box_mut(seat) {
+                    b.recalled = None;
+                }
                 self.put_typed(Unsent::nothing(to), window, cx);
             }
         }
@@ -753,6 +788,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
+    use crate::msgbox::Seat;
     use bunshn_protocol::{MessageTo, QueuedPrompt, Request, Role, ThreadId, ThreadStatus, Unsent};
     use gpui_kit::{App, AppContext as _, TestAppContext, Window};
 
@@ -914,9 +950,12 @@ mod tests {
                 said(Role::User, "two"),
             ];
             let typed = |app: &BunshnApp, cx: &App| app.input.read(cx).value().to_string();
-            assert!(!app.recall(false, window, cx), "nothing to go forward from");
+            assert!(
+                !app.recall(&Seat::Main, false, window, cx),
+                "nothing to go forward from"
+            );
             let mut walk = |older| {
-                assert!(app.recall(older, window, cx));
+                assert!(app.recall(&Seat::Main, older, window, cx));
                 typed(app, cx)
             };
             assert_eq!([walk(true), walk(true), walk(true)], ["two", "one", "one"]);
@@ -928,9 +967,9 @@ mod tests {
                 ..Unsent::nothing(to.clone())
             };
             app.put_typed(draft("mine"), window, cx);
-            assert!(!app.recall(true, window, cx));
+            assert!(!app.recall(&Seat::Main, true, window, cx));
             app.put_typed(draft(""), window, cx);
-            assert!(app.recall(true, window, cx));
+            assert!(app.recall(&Seat::Main, true, window, cx));
             let file = bunshn_protocol::UnsentFile {
                 at: bunshn_protocol::FileAt::Upload("one".into()),
                 name: "a.txt".into(),
@@ -942,10 +981,13 @@ mod tests {
                 ..draft("")
             };
             app.put_typed(attached, window, cx);
-            assert!(!app.recall(true, window, cx));
+            assert!(!app.recall(&Seat::Main, true, window, cx));
             assert_eq!(app.typed(&to, cx).files, files);
             app.put_typed(draft("two and more"), window, cx);
-            assert!(!app.recall(true, window, cx) && !app.recall(false, window, cx));
+            assert!(
+                !app.recall(&Seat::Main, true, window, cx)
+                    && !app.recall(&Seat::Main, false, window, cx)
+            );
             assert_eq!(typed(app, cx), "two and more");
         });
     }
@@ -999,13 +1041,13 @@ mod tests {
             app.tl.items = vec![sent("one"), sent(&said), sent(&commented("").0)];
             let typed = |app: &BunshnApp, cx: &App| app.input.read(cx).value().to_string();
             for want in ["two", "one"] {
-                assert!(app.recall(true, window, cx));
+                assert!(app.recall(&Seat::Main, true, window, cx));
                 assert_eq!(typed(app, cx), want);
                 assert!(app.review.of(&to).is_empty());
             }
             app.put_typed(Unsent::nothing(to.clone()), window, cx);
             app.review.put(&to, vec![c.clone()]);
-            assert!(!app.recall(true, window, cx));
+            assert!(!app.recall(&Seat::Main, true, window, cx));
             assert_eq!(app.review.of(&to), [c]);
         });
     }

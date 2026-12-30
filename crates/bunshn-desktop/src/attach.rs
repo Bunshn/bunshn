@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::linked_image::{self, Source};
+use crate::msgbox::Seat;
 use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon, theme::palette, timeline::Item};
 
@@ -282,15 +283,16 @@ impl BunshnApp {
     }
 
     /// The "+" of the composer: pick files of this computer.
-    pub(crate) fn attach_button(&self, live: bool, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn attach_button(&self, seat: &Seat, live: bool, cx: &mut Context<Self>) -> Button {
+        let seat = seat.clone();
         Button::new("attach")
             .ghost()
             .small()
             .icon(icon("plus"))
             .tooltip("Attach files")
             .disabled(!live)
-            .on_click(cx.listener(|app, _, window, cx| {
-                let Some(to) = app.unsent.to.clone() else {
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let Some(to) = app.seat_to(&seat) else {
                     return;
                 };
                 let picked = cx.prompt_for_paths(PathPromptOptions {

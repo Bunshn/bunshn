@@ -15,6 +15,7 @@ use bunshn_protocol::{
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
 use gpui_kit::{App, Context, Entity, Window};
 
+use crate::msgbox::Seat;
 use crate::{BunshnApp, dictate::Dictation, env, git::WsDraft, net::Reply};
 
 #[derive(Default)]
@@ -63,11 +64,7 @@ pub(crate) fn message(id: ThreadId, text: String) -> Unsent {
 impl BunshnApp {
     /// The message box that writes to `to`: the main one, or a sub-thread's in the side panel.
     fn box_for(&self, to: &MessageTo) -> Option<&Entity<TextareaState>> {
-        match to {
-            _ if self.unsent.to.as_ref() == Some(to) => Some(&self.input),
-            MessageTo::Thread(id) => self.kids.inputs.get(id),
-            _ => None,
-        }
+        Some(&self.msg_box(&self.seat_of(to)?)?.input)
     }
 
     /// What is typed and attached for a thread, on screen or not.
@@ -119,7 +116,7 @@ impl BunshnApp {
             provider: v.provider,
             model: v.model,
             permission_mode: v.mode,
-            effort: self.effort_now(),
+            effort: self.effort_now(&Seat::Main),
             worktree,
             base: self.ws.base.clone(),
         })
@@ -160,9 +157,11 @@ impl BunshnApp {
         self.unsent.texts.remove(&u.to);
         let (text, comments) = split(&u.text);
         self.review.put(&u.to, comments);
-        if self.unsent.to.as_ref() == Some(&u.to) {
-            // An open completion popup points into the old text.
-            self.complete = None;
+        // An open completion popup points into the old text.
+        if let Some(seat) = self.seat_of(&u.to)
+            && let Some(b) = self.msg_box_mut(&seat)
+        {
+            b.complete = None;
         }
         b.update(cx, |i, cx| {
             let end = text.len();
@@ -192,7 +191,7 @@ impl BunshnApp {
         if self.unsent.to.as_ref() == Some(&to) {
             return Some(next);
         }
-        if self.dictating() {
+        if self.dictating_main() {
             let note = Notification::info("Finish dictating to change thread");
             window.push_notification(note.id::<Dictation>(), cx);
             return None;
@@ -276,7 +275,7 @@ impl BunshnApp {
     /// Every message box that was open or has a text.
     pub(crate) fn boxes(&self) -> HashSet<MessageTo> {
         let u = &self.unsent;
-        let panel = self.kids.inputs.keys().cloned().map(MessageTo::Thread);
+        let panel = self.kids.boxes.keys().cloned().map(MessageTo::Thread);
         let texts = u.texts.keys().cloned();
         let files = self.boxes_with_files().cloned();
         panel

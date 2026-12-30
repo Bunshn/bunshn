@@ -12,18 +12,18 @@ use bunshn_protocol::{
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{InputEvent, Textarea, TextareaState},
+    input::Textarea,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
+use crate::msgbox::{MsgBox, Seat};
 use crate::reports::{Latest, placed};
 use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::{Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
-use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
@@ -40,7 +40,7 @@ pub(crate) struct Kids {
     pub helper: Option<crate::helpers::Pane>,
     pub opened: u64,
     /// A message box per sub-thread opened there, so a draft stays with its sub-thread.
-    pub inputs: HashMap<ThreadId, Entity<TextareaState>>,
+    pub boxes: HashMap<ThreadId, MsgBox>,
     /// The panel's rows: the sub-thread's items, its streaming reply, then the working spinner or
     /// why its turn failed.
     pub list: ListState,
@@ -55,7 +55,7 @@ impl Default for Kids {
             panel: None,
             helper: None,
             opened: 0,
-            inputs: HashMap::new(),
+            boxes: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
         }
     }
@@ -318,7 +318,7 @@ impl BunshnApp {
                 app.open_kid_panel(id, window, cx)
             });
         }
-        if !self.kids.inputs.contains_key(&id) {
+        if !self.kids.boxes.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
             let left = self.unsent.texts.remove(&to);
             let (typed, comments) = split(&left.map(|u| u.text).unwrap_or_default());
@@ -328,30 +328,9 @@ impl BunshnApp {
                 true => "Ask on in this side chat",
                 false => "Message this sub-thread",
             };
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 6)
-                    .placeholder(says)
-                    .submit_on_enter(true)
-                    .default_value(typed)
-            });
-            cx.subscribe_at(
-                &input,
-                window,
-                move |app, _, ev: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter {
-                        shift: false,
-                        secondary,
-                    } = ev
-                        // Else it is meant for what is shown large.
-                        && !app.viewer_over(window.window_handle())
-                    {
-                        app.send_typed(&to, *secondary, window, cx);
-                    }
-                },
-            )
-            .detach();
-            self.kids.inputs.insert(id.clone(), input);
+            let seat = Seat::Panel(id.clone());
+            let mine = MsgBox::new(seat, says, typed, window, cx);
+            self.kids.boxes.insert(id.clone(), mine);
         }
         self.kids.panel = Some(id);
         self.kids.helper = None;
@@ -380,7 +359,8 @@ impl BunshnApp {
             Some(_) => None,
             None => self.render_queued(&t.id, cx),
         };
-        let input = self.kids.inputs.get(&t.id).filter(|_| helper.is_none());
+        let input = (self.kids.boxes.get(&t.id)).filter(|_| helper.is_none());
+        let input = input.map(|b| &b.input);
         div()
             .flex()
             .flex_col()

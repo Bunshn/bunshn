@@ -23,7 +23,8 @@ use gpui_kit::*;
 
 use crate::branchmenu::Place;
 use crate::keymap::{Cmd, with_hint};
-use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
+use crate::msgbox::Seat;
+use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon};
 
 /// A thread's agents as the server listed them, and the harness they belong to.
 pub struct Agents {
@@ -123,18 +124,18 @@ impl CView {
 }
 
 impl BunshnApp {
-    /// The selected thread's agents, if its harness has some and they are listed.
-    pub(crate) fn thread_agents(&self) -> Option<&Agents> {
-        let t = self.selected_thread().filter(|_| self.draft.is_none())?;
+    /// The agents of a box's thread, if its harness has some and they are listed.
+    pub(crate) fn thread_agents(&self, seat: &Seat) -> Option<&Agents> {
+        let t = self.seat_thread(seat)?;
         self.agents
             .get(&t.id)
             .filter(|a| a.provider == t.provider && !a.list.is_empty())
     }
 
     /// The agent select's label: the picked agent, else the one the session runs.
-    pub(crate) fn agent_label(&self) -> Option<String> {
-        let a = self.thread_agents()?;
-        let t = self.selected_thread()?;
+    pub(crate) fn agent_label(&self, seat: &Seat) -> Option<String> {
+        let a = self.thread_agents(seat)?;
+        let t = self.seat_thread(seat)?;
         let id = t.agent.as_ref().or(a.current.as_ref());
         Some(
             match id.and_then(|id| a.list.iter().find(|x| &x.id == id)) {
@@ -145,14 +146,10 @@ impl BunshnApp {
         )
     }
 
-    /// Fill the agent select for the selected thread, asking the server for the list once per
+    /// Fill the agent select for a box's thread, asking the server for the list once per
     /// thread and harness (it starts the harness session if needed).
-    pub(crate) fn sync_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self
-            .selected_thread()
-            .filter(|_| self.draft.is_none())
-            .cloned()
-        else {
+    pub(crate) fn sync_agents(&mut self, seat: &Seat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.seat_thread(seat).cloned() else {
             return;
         };
         if !has_agents(t.provider) {
@@ -162,9 +159,10 @@ impl BunshnApp {
             .agents
             .get(&t.id)
             .is_some_and(|a| a.provider == t.provider);
-        if !fresh && self.agents_loading.as_ref() != Some(&t.id) && self.connected() {
-            self.agents_loading = Some(t.id.clone());
+        if !fresh && !self.agents_loading.contains(&t.id) && self.connected() {
+            self.agents_loading.insert(t.id.clone());
             let (id, provider) = (t.id.clone(), t.provider);
+            let seat = seat.clone();
             self.request_in(
                 Request::ListAgents {
                     thread_id: t.id.clone(),
@@ -172,9 +170,7 @@ impl BunshnApp {
                 window,
                 cx,
                 move |app, reply, window, cx| {
-                    if app.agents_loading.as_ref() == Some(&id) {
-                        app.agents_loading = None;
-                    }
+                    app.agents_loading.remove(&id);
                     if let Some(Ok(Response::Agents { agents, current })) = reply {
                         app.agents.insert(
                             id,
@@ -184,7 +180,7 @@ impl BunshnApp {
                                 current,
                             },
                         );
-                        app.sync_agents(window, cx);
+                        app.sync_agents(&seat, window, cx);
                         cx.notify();
                     }
                 },
@@ -194,9 +190,9 @@ impl BunshnApp {
 
     /// Model choices as `(label, model id)`: the harness's own list for a live thread when it
     /// has one, else the built-in list. The first entry is the harness default (`None`).
-    pub(crate) fn model_choices(&self, view: &CView) -> Vec<(String, Option<String>)> {
+    pub(crate) fn model_choices(&self, view: &CView, seat: &Seat) -> Vec<(String, Option<String>)> {
         let listed = self
-            .selected_thread()
+            .seat_thread(seat)
             .filter(|_| !view.draft)
             .and_then(|t| self.models.get(&t.id).filter(|m| m.provider == t.provider))
             .filter(|m| !m.list.is_empty());
@@ -213,42 +209,36 @@ impl BunshnApp {
     }
 
     /// The label of the view's model: its listed label, else the id.
-    pub(crate) fn model_display(&self, view: &CView) -> String {
-        self.model_choices(view)
+    pub(crate) fn model_display(&self, view: &CView, seat: &Seat) -> String {
+        self.model_choices(view, seat)
             .into_iter()
             .find(|(_, id)| *id == view.model)
             .map(|(l, _)| l)
             .unwrap_or_else(|| model_label(&view.model).to_owned())
     }
 
-    /// Ask the server for the selected thread's models once per thread and harness.
-    pub(crate) fn sync_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self
-            .selected_thread()
-            .filter(|_| self.draft.is_none())
-            .cloned()
-        else {
+    /// Ask the server for the models of a box's thread once per thread and harness.
+    pub(crate) fn sync_models(&mut self, seat: &Seat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.seat_thread(seat).cloned() else {
             return;
         };
         if self
             .models
             .get(&t.id)
             .is_some_and(|m| m.provider == t.provider)
-            || self.models_loading.as_ref() == Some(&t.id)
+            || self.models_loading.contains(&t.id)
             || !self.connected()
         {
             return;
         }
-        self.models_loading = Some(t.id.clone());
+        self.models_loading.insert(t.id.clone());
         let (id, provider) = (t.id.clone(), t.provider);
         self.request_in(
             Request::ListModels { thread_id: t.id },
             window,
             cx,
             move |app, reply, window, cx| {
-                if app.models_loading.as_ref() == Some(&id) {
-                    app.models_loading = None;
-                }
+                app.models_loading.remove(&id);
                 if let Some(Ok(Response::Models { models, .. })) = reply {
                     app.models.insert(
                         id,
@@ -265,12 +255,12 @@ impl BunshnApp {
     }
 
     /// Pick the thread's agent by its name in the select.
-    pub(crate) fn pick_agent(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(t) = self.selected_thread() else {
+    pub(crate) fn pick_agent(&mut self, seat: &Seat, name: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.seat_thread(seat) else {
             return;
         };
         let Some(id) = self
-            .thread_agents()
+            .thread_agents(seat)
             .and_then(|a| a.list.iter().find(|x| x.name == name))
             .map(|x| x.id.clone())
         else {
@@ -286,45 +276,29 @@ impl BunshnApp {
         self.fire(req, cx);
     }
 
+    /// What the main box edits.
     pub(crate) fn cview(&self) -> Option<CView> {
-        if let Some(d) = &self.draft {
-            let started = !self.tl.items.is_empty();
-            return Some(CView {
-                draft: true,
-                project_id: d.project_id.clone(),
-                provider: d.provider,
-                model: d.model.clone(),
-                mode: d.mode,
-                status: if started {
-                    ThreadStatus::Working
-                } else {
-                    ThreadStatus::Idle
-                },
-                started,
-                worktree: false,
-            });
-        }
-        let t = self.selected_thread()?;
-        Some(CView {
-            draft: false,
-            project_id: t.project_id.clone(),
-            provider: t.provider,
-            model: t.model.clone(),
-            mode: t.permission_mode,
-            status: t.status,
-            started: self.tl.items.iter().any(
-                |i| matches!(i, Item::Msg { role, .. } if *role != bunshn_protocol::Role::System),
-            ),
-            worktree: matches!(t.workspace, bunshn_protocol::Workspace::Worktree { .. }),
-        })
+        self.cview_of(&Seat::Main)
     }
 
-    pub(crate) fn render_composer(&self, view: &CView, cx: &mut Context<Self>) -> AnyElement {
+    /// The box of `seat`, `width` px wide with its margins. A panel's has no environment, project,
+    /// worktree and branch row, goal, takeover card, reading aloud, stash card or suggestion.
+    pub(crate) fn render_composer(
+        &self,
+        view: &CView,
+        seat: &Seat,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(b) = self.msg_box(seat) else {
+            return div().into_any_element();
+        };
+        let main = *seat == Seat::Main;
         let pal = crate::theme::palette(cx);
         let working = view.status == ThreadStatus::Working;
         let live = self.connected();
         let busy = view.status != ThreadStatus::Idle;
-        let to = self.unsent.to.clone();
+        let to = self.seat_to(seat);
         let uploading = to.as_ref().is_some_and(|to| self.uploading(to));
         let action = if working {
             Button::new("stop")
@@ -333,19 +307,25 @@ impl BunshnApp {
                 .rounded(px(10.))
                 .tooltip(with_hint("Stop", Cmd::Stop, cx))
                 .disabled(view.draft)
-                .on_click(cx.listener(|app, _, _, cx| app.interrupt(cx)))
+                .on_click(cx.listener({
+                    let seat = seat.clone();
+                    move |app, _, _, cx| app.interrupt(&seat, cx)
+                }))
         } else {
             Button::new("send")
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
                 .disabled(!live || busy || uploading)
-                .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
+                .on_click(cx.listener({
+                    let seat = seat.clone();
+                    move |app, _, window, cx| app.send_from(&seat, false, window, cx)
+                }))
         };
         // While a turn runs: what Enter does with a message.
         let off = !live || uploading;
         let queue = (busy && !view.draft)
-            .then(|| self.render_busy_send(off, cx))
+            .then(|| self.render_busy_send(seat, off, cx))
             .flatten();
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
         // Width follows the label so each caret sits right after its value.
@@ -380,21 +360,22 @@ impl BunshnApp {
                 )
         };
         // Harness, model, effort and agent share one picker button.
-        let pick_w = (fit(&self.pick_label(view)) + 8.).min(360.);
+        let pick_w = (fit(&self.pick_label(view, seat)) + 8.).min(360.);
         // Icon-only menus when the labelled selects would not fit in the composer card.
         let host_name = self.current_env().cfg.name.clone();
         // Environment and project are fixed once the thread exists: the header names the project.
-        let (show_host, show_project) = (!view.started, view.draft && !view.started);
-        let [ring_w, name_w, bar_w] = self.marks_width(view);
+        let show_host = main && !view.started;
+        let show_project = main && view.draft && !view.started;
+        let [ring_w, name_w, bar_w] = self.marks_width(view, seat);
         let needed = ring_w
             + if show_host { fit(&host_name) } else { 0. }
             + if show_project { fit(project) } else { 0. }
             + pick_w
             + fit(mode_name(view.provider, view.mode))
             + if queue.is_some() { 188. } else { 100. };
-        let card = self.chat_w - 24.;
+        let card = width - 24.;
         // Where it is narrow the ring's name goes first, then the context bar; the ring stays.
-        let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
+        let compact = crate::layout::composer_compact(width) || needed > card;
         let used = if compact {
             let menus = [true, show_host, show_project, true];
             let menus = menus.iter().filter(|m| **m).count() as f32 * 30.;
@@ -416,9 +397,12 @@ impl BunshnApp {
         };
         let pick_project: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_project(l, window, cx));
         let provider = view.provider;
-        let pick_mode: Rc<PickFn> = Rc::new(move |a, l, _, cx| {
-            if let Some(m) = mode_named(provider, l) {
-                a.set_options(None, Some(m), cx);
+        let pick_mode: Rc<PickFn> = Rc::new({
+            let seat = seat.clone();
+            move |a, l, _, cx| {
+                if let Some(m) = mode_named(provider, l) {
+                    a.set_options(&seat, None, Some(m), cx);
+                }
             }
         });
         let footer = if compact {
@@ -445,7 +429,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(live, cx))
+                .child(self.attach_button(seat, live, cx))
                 .when(show_host, |d| {
                     d.child(self.compact_menu(
                         "c-host",
@@ -469,7 +453,13 @@ impl BunshnApp {
                     ))
                 })
                 // The picker keeps its label: harness, model, effort and agent must stay readable.
-                .child(self.render_model_pick(view, false, (card - 260.).clamp(120., pick_w), cx))
+                .child(self.render_model_pick(
+                    view,
+                    seat,
+                    false,
+                    (card - 260.).clamp(120., pick_w),
+                    cx,
+                ))
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",
@@ -483,8 +473,8 @@ impl BunshnApp {
                     cx,
                 ))
                 .child(div().flex_1())
-                .child(self.render_marks(view, show_name, show_bar, cx))
-                .child(self.render_dictate(cx))
+                .child(self.render_marks(view, seat, show_name, show_bar, cx))
+                .child(self.render_dictate(seat, cx))
                 .children(queue)
                 .child(action)
         } else {
@@ -493,7 +483,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(live, cx))
+                .child(self.attach_button(seat, live, cx))
                 .when(show_host, |d| {
                     d.child(ghost(
                         "monitor",
@@ -510,13 +500,13 @@ impl BunshnApp {
                         Select::new(&self.project_sel).disabled(!live),
                     ))
                 })
-                .child(self.render_model_pick(view, false, pick_w, cx))
+                .child(self.render_model_pick(view, seat, false, pick_w, cx))
                 .child(
                     ghost(
                         "shield-check",
                         fit(mode_name(view.provider, view.mode)),
                         200.,
-                        Select::new(&self.mode_sel).disabled(!live || view.starting()),
+                        Select::new(&b.mode_sel).disabled(!live || view.starting()),
                     )
                     .id("mode-select")
                     .when_some(mode_note(view.provider, view.mode), |d, note| {
@@ -524,8 +514,8 @@ impl BunshnApp {
                     }),
                 )
                 .child(div().flex_1())
-                .child(self.render_marks(view, show_name, show_bar, cx))
-                .child(self.render_dictate(cx))
+                .child(self.render_marks(view, seat, show_name, show_bar, cx))
+                .child(self.render_dictate(seat, cx))
                 .children(queue)
                 .child(action)
         };
@@ -571,39 +561,37 @@ impl BunshnApp {
             .bg(pal.card)
             .border_1()
             .border_color(pal.border)
-            .children(self.render_complete(cx))
+            .children(self.render_complete(seat, cx))
             .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
             .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
                 div()
                     .relative()
                     .child(
-                        self.paste_area(to.clone(), Textarea::new(&self.input), cx)
+                        self.paste_area(to.clone(), Textarea::new(&b.input), cx)
                             .appearance(false)
                             .bordered(false)
                             .disabled(!live),
                     )
-                    .children(self.render_suggestion(&pal, cx)),
+                    .children(main.then(|| self.render_suggestion(&pal, cx)).flatten()),
             )
             .child(footer);
         let card = self.drop_area(to, card, cx);
+        let queued = self.seat_thread(seat).filter(|_| !view.draft);
+        let queued = queued.and_then(|t| self.render_queued(&t.id, cx));
+        let own = main.then_some(view);
         div()
             .flex()
             .flex_col()
             .gap(px(6.))
-            .children(self.render_stash_card(cx).filter(|_| !view.draft))
-            .children(
-                self.selected
-                    .as_ref()
-                    .filter(|_| !view.draft)
-                    .and_then(|id| self.render_queued(id, cx)),
-            )
-            .children(self.render_goal(cx))
-            .children((!view.draft).then(|| self.render_takeover(cx)).flatten())
-            .children(self.render_aloud(cx))
-            .child(self.complete_keys(card, cx))
+            .children(own.and_then(|v| self.render_stash_card(cx).filter(|_| !v.draft)))
+            .children(queued)
+            .children(own.and_then(|_| self.render_goal(cx)))
+            .children(own.and_then(|v| (!v.draft).then(|| self.render_takeover(cx)).flatten()))
+            .children(own.and_then(|_| self.render_aloud(cx)))
+            .child(self.complete_keys(seat, card, cx))
             // Without a project there is no checkout to choose.
-            .children(self.project(&view.project_id).map(|_| ws_row))
+            .children(own.and_then(|v| self.project(&v.project_id).map(|_| ws_row)))
             .into_any_element()
     }
 
@@ -641,8 +629,8 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.selected.clone() else {
+    pub(crate) fn interrupt(&mut self, seat: &Seat, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.seat_thread(seat).map(|t| t.id.clone()) else {
             return;
         };
         self.fire(Request::Interrupt { thread_id }, cx);
@@ -650,11 +638,14 @@ impl BunshnApp {
 
     pub(crate) fn set_options(
         &mut self,
+        seat: &Seat,
         model: Option<Option<String>>,
         mode: Option<PermissionMode>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(d) = &mut self.draft {
+        if *seat == Seat::Main
+            && let Some(d) = &mut self.draft
+        {
             if let Some(m) = model {
                 d.model = m;
             }
@@ -664,7 +655,7 @@ impl BunshnApp {
             cx.notify();
             return;
         }
-        let Some(thread) = self.selected_thread() else {
+        let Some(thread) = self.seat_thread(seat) else {
             return;
         };
         let req = Request::SetThreadOptions {
@@ -678,11 +669,14 @@ impl BunshnApp {
     /// Change the harness: of the draft, or of the thread from its next turn on.
     pub(crate) fn set_harness(
         &mut self,
+        seat: &Seat,
         provider: Provider,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(d) = &mut self.draft {
+        if *seat == Seat::Main
+            && let Some(d) = &mut self.draft
+        {
             if d.provider != provider {
                 let mine = self.user_runs(provider);
                 if let Some(d) = &mut self.draft {
@@ -696,7 +690,7 @@ impl BunshnApp {
             }
             return;
         }
-        let Some(thread) = self.selected_thread() else {
+        let Some(thread) = self.seat_thread(seat) else {
             return;
         };
         if thread.provider == provider {

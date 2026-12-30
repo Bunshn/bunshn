@@ -12,6 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::msgbox::Seat;
 use crate::{BunshnApp, sidebar::icon};
 
 /// The word being completed: byte range in the prompt, its sigil and what follows it.
@@ -91,36 +92,38 @@ impl Complete {
     }
 }
 
-fn cache_key(app: &BunshnApp) -> Option<(bunshn_protocol::ProjectId, &'static str)> {
-    let v = app.cview()?;
+fn cache_key(app: &BunshnApp, seat: &Seat) -> Option<(bunshn_protocol::ProjectId, &'static str)> {
+    let v = app.cview_of(seat)?;
     Some((v.project_id, crate::providers::key(v.provider)))
 }
 
 impl BunshnApp {
-    fn complete_items(&self, cx: &App) -> Option<(Vec<Hit>, bool)> {
-        let prompt = self.input.read(cx).value();
-        let c = self.complete.as_ref().filter(|c| c.fits(&prompt))?;
-        let key = cache_key(self)?;
+    fn complete_items(&self, seat: &Seat, cx: &App) -> Option<(Vec<Hit>, bool)> {
+        let b = self.msg_box(seat)?;
+        let prompt = b.input.read(cx).value();
+        let c = b.complete.as_ref().filter(|c| c.fits(&prompt))?;
+        let key = cache_key(self, seat)?;
         let list = self.cmds.get(&key);
         let loading = list.is_none() && self.cmds_loading.contains(&key);
         let list = matches(list.map_or(&[], |l| l), c.sigil, &c.query);
         let mut hits: Vec<Hit> = list.into_iter().map(Hit::command).collect();
-        if self.can_ask_aside() {
+        if self.can_ask_aside(seat) {
             // Ours, whatever the harness has by that name.
             let btw = crate::flow::btw();
             hits.retain(|h| h.text != btw.text);
             let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
             hits.splice(0..0, own.into_iter().map(Hit::command));
         }
-        if self.can_have_goal() {
+        // The goal is the main box's alone.
+        if *seat == Seat::Main && self.can_have_goal() {
             let goal = crate::goal::command();
             hits.retain(|h| h.label != goal.text);
             let own = matches(std::slice::from_ref(goal), c.sigil, &c.query);
             hits.splice(0..0, own.into_iter().map(Hit::command));
         }
         if c.sigil == '@'
-            && let Some(found) = &self.found
-            && self.unsent.to.as_ref() == Some(&found.to)
+            && let Some(found) = &b.found
+            && self.seat_to(seat).as_ref() == Some(&found.to)
         {
             hits.extend(found.hits(&c.query));
             hits.truncate(MAX);
@@ -129,9 +132,12 @@ impl BunshnApp {
     }
 
     /// The prompt changed: open, update or close the popup, fetching the list on first use.
-    pub(crate) fn complete_typed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn complete_typed(&mut self, seat: &Seat, cx: &mut Context<Self>) {
+        let Some(b) = self.msg_box(seat) else {
+            return;
+        };
         let (text, cursor) = {
-            let i = self.input.read(cx);
+            let i = b.input.read(cx);
             (i.value().to_string(), i.cursor())
         };
         let next = word_at(&text, cursor).map(|(start, sigil, q)| Complete {
@@ -141,24 +147,32 @@ impl BunshnApp {
             query: q.to_owned(),
             sel: 0,
         });
-        let same_word = matches!((&self.complete, &next),
+        let same_word = matches!((&b.complete, &next),
             (Some(a), Some(b)) if (a.start, a.sigil, &a.query) == (b.start, b.sigil, &b.query));
         // Opening the popup re-asks (the server answers from its cache and refreshes old lists).
-        let opened = self.complete.is_none() && next.is_some();
+        let opened = b.complete.is_none() && next.is_some();
+        let open = if same_word {
+            b.complete.is_some()
+        } else {
+            next.is_some()
+        };
         if !same_word {
-            self.complete = next;
-            self.find_files(cx);
+            if let Some(b) = self.msg_box_mut(seat) {
+                b.complete = next;
+            }
+            self.find_files(seat, cx);
             cx.notify();
         }
-        if self.complete.is_some() {
-            self.fetch_commands(opened, cx);
+        if open {
+            self.fetch_commands(seat, opened, cx);
         }
     }
 
     /// Ask for the files that fit the `@` word.
-    fn find_files(&mut self, cx: &mut Context<Self>) {
-        let word = self.complete.as_ref().filter(|c| c.sigil == '@');
-        let (Some(c), Some(to)) = (word, self.unsent.to.clone()) else {
+    fn find_files(&mut self, seat: &Seat, cx: &mut Context<Self>) {
+        let word = self.msg_box(seat).and_then(|b| b.complete.as_ref());
+        let word = word.filter(|c| c.sigil == '@');
+        let (Some(c), Some(to)) = (word, self.seat_to(seat)) else {
             return;
         };
         let query = c.query.clone();
@@ -167,12 +181,16 @@ impl BunshnApp {
             query: query.clone(),
             limit: MAX as u32,
         };
+        let seat = seat.clone();
         self.request(req, cx, move |app, reply, cx| {
+            let Some(b) = app.msg_box_mut(&seat) else {
+                return;
+            };
             // Another key was pressed since: its own answer comes.
-            let now = app.complete.as_ref().filter(|c| c.query == query);
+            let now = b.complete.as_ref().filter(|c| c.query == query);
             if let (Some(_), Some(Ok(Response::Paths(paths)))) = (now, reply) {
-                app.found = Some(Found { to, query, paths });
-                if let Some(c) = &mut app.complete {
+                b.found = Some(Found { to, query, paths });
+                if let Some(c) = &mut b.complete {
                     c.sel = 0;
                 }
                 cx.notify();
@@ -181,11 +199,11 @@ impl BunshnApp {
     }
 
     /// Ask for the view's list unless it is known (or `refresh`) or already asked for.
-    pub(crate) fn fetch_commands(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        let Some(key) = cache_key(self) else {
+    pub(crate) fn fetch_commands(&mut self, seat: &Seat, refresh: bool, cx: &mut Context<Self>) {
+        let Some(key) = cache_key(self, seat) else {
             return;
         };
-        let Some(v) = self.cview() else {
+        let Some(v) = self.cview_of(seat) else {
             return;
         };
         if (!refresh && self.cmds.contains_key(&key))
@@ -216,34 +234,47 @@ impl BunshnApp {
     }
 
     /// Replace the word with the picked item.
-    fn complete_accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn complete_accept(
+        &mut self,
+        seat: &Seat,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(text) = self
-            .complete_items(cx)
+            .complete_items(seat, cx)
             .and_then(|(l, _)| l.get(index).map(|i| i.text.clone()))
         else {
             return;
         };
-        let Some(c) = self.complete.take() else {
+        let Some(b) = self.msg_box_mut(seat) else {
             return;
         };
-        self.input.update(cx, |i, cx| {
+        let Some(c) = b.complete.take() else {
+            return;
+        };
+        let input = b.input.clone();
+        input.update(cx, |i, cx| {
             let value = i.value().to_string();
             let utf16 = |b: usize| value[..b].encode_utf16().count();
             let range = utf16(c.start)..utf16(c.end);
             i.replace_text_in_range(Some(range), &text, window, cx);
         });
-        self.complete = None;
+        if let Some(b) = self.msg_box_mut(seat) {
+            b.complete = None;
+        }
         cx.notify();
     }
 
     /// Popup keys; anything else goes on to the textarea.
-    fn complete_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.complete_items(cx).map_or(0, |(l, _)| l.len());
-        let Some(c) = self.complete.as_mut().filter(|_| n > 0) else {
+    fn complete_key(&mut self, seat: &Seat, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.complete_items(seat, cx).map_or(0, |(l, _)| l.len());
+        let word = self.msg_box_mut(seat).and_then(|b| b.complete.as_mut());
+        let Some(c) = word.filter(|_| n > 0) else {
             // Without a popup, the arrows bring back what was sent before.
             let sent = match key {
-                Key::Up => self.recall(true, window, cx),
-                Key::Down => self.recall(false, window, cx),
+                Key::Up => self.recall(seat, true, window, cx),
+                Key::Down => self.recall(seat, false, window, cx),
                 _ => false,
             };
             if sent {
@@ -254,51 +285,78 @@ impl BunshnApp {
         match key {
             Key::Up => c.sel = (c.sel + n - 1) % n,
             Key::Down => c.sel = (c.sel + 1) % n,
-            Key::Close => self.complete = None,
+            Key::Close => {
+                if let Some(b) = self.msg_box_mut(seat) {
+                    b.complete = None;
+                }
+            }
             Key::Accept => {
                 let sel = c.sel;
-                self.complete_accept(sel, window, cx);
+                self.complete_accept(seat, sel, window, cx);
             }
         }
-        if let Some(c) = &self.complete {
-            self.complete_scroll.scroll_to_item(c.sel);
+        if let Some(b) = self.msg_box(seat)
+            && let Some(c) = &b.complete
+        {
+            b.complete_scroll.scroll_to_item(c.sel);
         }
         cx.stop_propagation();
         cx.notify();
     }
 
     /// Wrap the textarea so the popup sees its keys first.
-    pub(crate) fn complete_keys(&self, el: Div, cx: &mut Context<Self>) -> Div {
-        el.capture_action(cx.listener(|a, _: &MoveUp, w, cx| a.complete_key(Key::Up, w, cx)))
-            .capture_action(cx.listener(|a, _: &MoveDown, w, cx| a.complete_key(Key::Down, w, cx)))
-            .capture_action(cx.listener(
-                |a, _: &Escape, w, cx| match a.suggestion_key(false, w, cx) {
+    pub(crate) fn complete_keys(&self, seat: &Seat, el: Div, cx: &mut Context<Self>) -> Div {
+        let key = |key: Key| {
+            let seat = seat.clone();
+            move |a: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                a.complete_key(&seat, key, w, cx)
+            }
+        };
+        let (up, down, close, accept, enter) = (
+            key(Key::Up),
+            key(Key::Down),
+            key(Key::Close),
+            key(Key::Accept),
+            key(Key::Accept),
+        );
+        // A suggested prompt is the main box's alone.
+        let main = *seat == Seat::Main;
+        el.capture_action(cx.listener(move |a, _: &MoveUp, w, cx| up(a, w, cx)))
+            .capture_action(cx.listener(move |a, _: &MoveDown, w, cx| down(a, w, cx)))
+            .capture_action(cx.listener(move |a, _: &Escape, w, cx| {
+                match main && a.suggestion_key(false, w, cx) {
                     true => cx.stop_propagation(),
-                    false => a.complete_key(Key::Close, w, cx),
-                },
-            ))
-            .capture_action(cx.listener(|a, _: &IndentInline, w, cx| {
-                match a.suggestion_key(true, w, cx) {
-                    true => cx.stop_propagation(),
-                    false => a.complete_key(Key::Accept, w, cx),
+                    false => close(a, w, cx),
                 }
             }))
-            .capture_action(cx.listener(|a, e: &Enter, w, cx| {
+            .capture_action(cx.listener(move |a, _: &IndentInline, w, cx| {
+                match main && a.suggestion_key(true, w, cx) {
+                    true => cx.stop_propagation(),
+                    false => accept(a, w, cx),
+                }
+            }))
+            .capture_action(cx.listener(move |a, e: &Enter, w, cx| {
                 if !e.shift && !e.secondary {
-                    a.complete_key(Key::Accept, w, cx)
+                    enter(a, w, cx)
                 }
             }))
     }
 
     /// The popup above the composer card, if a word is being completed.
-    pub(crate) fn render_complete(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (items, loading) = self.complete_items(cx)?;
-        let sel = self.complete.as_ref()?.sel;
+    pub(crate) fn render_complete(
+        &self,
+        seat: &Seat,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (items, loading) = self.complete_items(seat, cx)?;
+        let b = self.msg_box(seat)?;
+        let sel = b.complete.as_ref()?.sel;
         if items.is_empty() && !loading {
             return None;
         }
         let pal = crate::theme::palette(cx);
         let row = |i: usize, c: &Hit| {
+            let seat = seat.clone();
             div()
                 .id(i)
                 .flex()
@@ -313,7 +371,7 @@ impl BunshnApp {
                     MouseButton::Left,
                     cx.listener(move |a, _, w, cx| {
                         cx.stop_propagation();
-                        a.complete_accept(i, w, cx);
+                        a.complete_accept(&seat, i, w, cx);
                     }),
                 )
                 .child(
@@ -348,7 +406,7 @@ impl BunshnApp {
                 .id("complete-list")
                 .max_h(px(280.))
                 .overflow_y_scroll()
-                .track_scroll(&self.complete_scroll)
+                .track_scroll(&b.complete_scroll)
                 .children(items.iter().enumerate().map(|(i, c)| row(i, c)))
                 .into_any_element()
         };

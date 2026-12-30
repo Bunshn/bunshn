@@ -22,6 +22,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::composer::CView;
+use crate::msgbox::Seat;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 
@@ -41,6 +42,8 @@ pub enum PickTarget {
 }
 
 pub struct PickState {
+    /// The box whose picker is open, for [`PickTarget::View`].
+    pub seat: Seat,
     /// The picker whose popover is open.
     pub open: Option<PickTarget>,
     /// Harness whose models are listed; `None` is the view's own.
@@ -88,6 +91,7 @@ pub fn search(window: &mut Window, cx: &mut Context<BunshnApp>) -> Entity<InputS
 impl PickState {
     pub fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
         Self {
+            seat: Seat::Main,
             open: None,
             browse: None,
             search: search(window, cx),
@@ -101,42 +105,52 @@ impl PickState {
 
 impl BunshnApp {
     /// The view's effort level: the draft's or the thread's.
-    pub(crate) fn effort_now(&self) -> Option<Effort> {
+    pub(crate) fn effort_now(&self, seat: &Seat) -> Option<Effort> {
         match &self.draft {
-            Some(d) => d.effort,
-            None => self.selected_thread().and_then(|t| t.effort),
+            Some(d) if *seat == Seat::Main => d.effort,
+            _ => self.seat_thread(seat).and_then(|t| t.effort),
         }
     }
 
     /// "Claude Code · Opus 5.5 · Medium · build": what the picker button shows, with the
     /// harness defaults resolved so the label always says what will run.
-    pub(crate) fn pick_label(&self, view: &CView) -> String {
+    pub(crate) fn pick_label(&self, view: &CView, seat: &Seat) -> String {
         let env = self.env_of_project(&view.project_id);
         let model = match &view.model {
-            Some(_) => self.model_display(view),
+            Some(_) => self.model_display(view, seat),
             None => default_name(env, view.provider),
         };
         let mut parts = vec![crate::providers::label(view.provider).to_owned(), model];
-        let (model, effort) = (view.model.as_deref(), self.effort_now());
-        parts.extend(env.run_parts(view.provider, model, effort, self.extra_now()));
-        if let Some(a) = self.agent_label() {
+        let (model, effort) = (view.model.as_deref(), self.effort_now(seat));
+        parts.extend(env.run_parts(view.provider, model, effort, self.extra_now(seat)));
+        if let Some(a) = self.agent_label(seat) {
             parts.push(a);
         }
         parts.join(" · ")
     }
 
-    /// Something was said in the thread on screen, which another harness would not know.
-    pub(crate) fn begun(&self) -> bool {
-        self.draft.is_none() && !self.turns.is_empty()
+    /// Something was said in a box's thread, which another harness would not know.
+    pub(crate) fn begun(&self, seat: &Seat) -> bool {
+        match seat {
+            Seat::Main => self.draft.is_none() && !self.turns.is_empty(),
+            Seat::Panel(id) => self.kids.turns.get(id).is_some_and(|t| !t.is_empty()),
+        }
     }
 
-    pub(crate) fn set_effort(&mut self, effort: Option<Effort>, cx: &mut Context<Self>) {
-        if let Some(d) = &mut self.draft {
+    pub(crate) fn set_effort(
+        &mut self,
+        seat: &Seat,
+        effort: Option<Effort>,
+        cx: &mut Context<Self>,
+    ) {
+        if *seat == Seat::Main
+            && let Some(d) = &mut self.draft
+        {
             d.effort = effort;
             cx.notify();
             return;
         }
-        let Some(t) = self.selected_thread() else {
+        let Some(t) = self.seat_thread(seat) else {
             return;
         };
         if t.effort == effort {
@@ -190,18 +204,21 @@ impl BunshnApp {
     /// Pick `model` of `provider`: one request when the harness changes too.
     fn pick_harness_model(
         &mut self,
+        seat: &Seat,
         provider: Provider,
         model: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self.cview() else { return };
+        let Some(view) = self.cview_of(seat) else {
+            return;
+        };
         if provider == view.provider {
-            self.set_options(Some(model), None, cx);
-        } else if self.draft.is_some() {
-            self.set_harness(provider, window, cx);
-            self.set_options(Some(model), None, cx);
-        } else if let Some(t) = self.selected_thread() {
+            self.set_options(seat, Some(model), None, cx);
+        } else if view.draft {
+            self.set_harness(seat, provider, window, cx);
+            self.set_options(seat, Some(model), None, cx);
+        } else if let Some(t) = self.seat_thread(seat) {
             self.switch_thread(t.id.clone(), provider, model, cx);
         }
     }
@@ -210,6 +227,7 @@ impl BunshnApp {
     pub(crate) fn render_model_pick(
         &self,
         view: &CView,
+        seat: &Seat,
         compact: bool,
         width: f32,
         cx: &mut Context<Self>,
@@ -217,10 +235,10 @@ impl BunshnApp {
         let env_id = self.env_of_project(&view.project_id).cfg.id.clone();
         self.ask_default(&env_id, view.provider, cx);
         // The label needs the model's levels only where something is set.
-        if self.effort_now().is_some() || self.extra_now() {
+        if self.effort_now(seat).is_some() || self.extra_now(seat) {
             self.ask_list(&env_id, view.provider, cx);
         }
-        let label = self.pick_label(view);
+        let label = self.pick_label(view, seat);
         let glyph = crate::providers::glyph(view.provider);
         let trigger = if compact {
             Button::new("model-pick")
@@ -237,7 +255,14 @@ impl BunshnApp {
                 .dropdown_caret(true)
         }
         .disabled(!self.connected() || view.starting());
-        self.pick_popover(PickTarget::View, trigger, width, Anchor::BottomLeft, cx)
+        self.pick_popover(
+            PickTarget::View,
+            seat,
+            trigger,
+            width,
+            Anchor::BottomLeft,
+            cx,
+        )
     }
 
     /// A settings picker: a labelled button showing the target's choice.
@@ -278,14 +303,14 @@ impl BunshnApp {
             .w(px(width))
             .max_w_full()
             .dropdown_caret(true);
-        self.pick_popover(target, trigger, width, Anchor::TopRight, cx)
+        self.pick_popover(target, &Seat::Main, trigger, width, Anchor::TopRight, cx)
     }
 
     /// The target's harness, model and effort as they are now.
     fn target_values(&self, target: PickTarget) -> (Provider, Option<String>, Option<Effort>) {
         match target {
-            PickTarget::View => match self.cview() {
-                Some(v) => (v.provider, v.model, self.effort_now()),
+            PickTarget::View => match self.cview_of(&self.pick.seat) {
+                Some(v) => (v.provider, v.model, self.effort_now(&self.pick.seat)),
                 None => (Provider::ClaudeCode, None, None),
             },
             PickTarget::Dictation => {
@@ -309,7 +334,7 @@ impl BunshnApp {
 
     fn target_extra(&self, target: PickTarget) -> bool {
         match target {
-            PickTarget::View => self.extra_now(),
+            PickTarget::View => self.extra_now(&self.pick.seat),
             PickTarget::Dictation => false,
             PickTarget::Default(p) => self.user_runs(p).extra,
             PickTarget::Project => self.target_runs().is_some_and(|r| r.extra),
@@ -325,7 +350,8 @@ impl BunshnApp {
     /// The computer whose models the target runs on.
     fn target_env(&self, target: PickTarget) -> &crate::env::Env {
         let project = match target {
-            PickTarget::View | PickTarget::GoOn => self.cview().map(|v| v.project_id),
+            PickTarget::View => self.cview_of(&self.pick.seat).map(|v| v.project_id),
+            PickTarget::GoOn => self.cview().map(|v| v.project_id),
             PickTarget::Project => self.open_project.clone(),
             // Dictation rewrites on this computer.
             PickTarget::Dictation | PickTarget::Default(_) => None,
@@ -364,7 +390,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         match target {
-            PickTarget::View => return self.set_effort(effort, cx),
+            PickTarget::View => return self.set_effort(&self.pick.seat.clone(), effort, cx),
             PickTarget::GoOn => return self.set_go_effort(effort, cx),
             PickTarget::Dictation => self.settings.dictation.effort = effort,
             PickTarget::Default(p) => {
@@ -386,7 +412,7 @@ impl BunshnApp {
 
     fn set_target_extra(&mut self, target: PickTarget, on: bool, cx: &mut Context<Self>) {
         match target {
-            PickTarget::View => return self.set_extra(on, cx),
+            PickTarget::View => return self.set_extra(&self.pick.seat.clone(), on, cx),
             PickTarget::GoOn => return self.set_go_extra(on, cx),
             PickTarget::Dictation => return,
             PickTarget::Default(p) => {
@@ -428,7 +454,7 @@ impl BunshnApp {
             e.retry_lists();
         }
         // Which of them have no room.
-        if let (PickTarget::View, Some(view)) = (target, self.cview()) {
+        if let (PickTarget::View, Some(view)) = (target, self.cview_of(&self.pick.seat)) {
             let env = self.env_of_project(&view.project_id).cfg.id.clone();
             for (_, p) in self.enabled_providers(Some(view.provider)) {
                 self.limits_ask(&env, p, false, true, cx);
@@ -443,12 +469,14 @@ impl BunshnApp {
         search.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Open the composer's picker from the keyboard.
+    /// Open the picker of the box that has the keyboard.
     pub(crate) fn open_model_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cview().is_none() || !self.connected() {
+        let seat = self.keyboard_seat(window, cx);
+        if self.cview_of(&seat).is_none() || !self.connected() {
             return;
         }
         self.view = crate::View::Chat;
+        self.pick.seat = seat;
         self.reset_pick(PickTarget::View, window, cx);
         cx.notify();
     }
@@ -507,7 +535,8 @@ impl BunshnApp {
                     Some(PickRow::Model(id)) => {
                         self.pick.open = None;
                         if target == PickTarget::View {
-                            self.pick_harness_model(browse, id, window, cx);
+                            let seat = self.pick.seat.clone();
+                            self.pick_harness_model(&seat, browse, id, window, cx);
                         } else {
                             self.pick_setting(target, browse, id, cx);
                         }
@@ -522,6 +551,7 @@ impl BunshnApp {
     pub(crate) fn pick_popover(
         &self,
         target: PickTarget,
+        seat: &Seat,
         trigger: Button,
         width: f32,
         anchor: Anchor,
@@ -529,17 +559,20 @@ impl BunshnApp {
     ) -> AnyElement {
         let app = cx.entity();
         let toggle = app.clone();
+        let of = seat.clone();
         Popover::new(SharedString::from(format!("pick-pop-{target:?}")))
             .anchor(anchor)
             // The card's picker is of one thread.
             .open(
                 self.pick.open == Some(target)
+                    && (target != PickTarget::View || self.pick.seat == *seat)
                     && (target != PickTarget::GoOn || self.go_pick().is_some()),
             )
             .on_open_change(move |open, window, cx| {
                 let open = *open;
                 toggle.update(cx, |a, cx| {
                     if open {
+                        a.pick.seat = of.clone();
                         a.reset_pick(target, window, cx);
                     } else if a.pick.open == Some(target) {
                         a.pick.open = None;
@@ -628,7 +661,11 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let view = self.cview();
+        let seat = match target {
+            PickTarget::View => self.pick.seat.clone(),
+            _ => Seat::Main,
+        };
+        let view = self.cview_of(&seat);
         let go = target == PickTarget::GoOn;
         if (target == PickTarget::View && view.is_none()) || (go && self.go_pick().is_none()) {
             return div().into_any_element();
@@ -723,9 +760,9 @@ impl BunshnApp {
         // The browsed harness's models: the thread's own list in the composer, else the
         // harness's list if known, else built in.
         let models: Vec<(String, Option<String>)> = match &view {
-            Some(v) if in_view && browse == own => self.model_choices(v),
+            Some(v) if in_view && browse == own => self.model_choices(v, &seat),
             // The stopped thread's own list, which its project can add to.
-            Some(v) if go && browse == v.provider => self.model_choices(v),
+            Some(v) if go && browse == v.provider => self.model_choices(v, &seat),
             _ => {
                 let default = self
                     .settings
@@ -776,7 +813,8 @@ impl BunshnApp {
                             if target == PickTarget::GoOn {
                                 a.pick_go(browse, id.clone(), cx);
                             } else if target == PickTarget::View {
-                                a.pick_harness_model(browse, id.clone(), window, cx);
+                                let seat = a.pick.seat.clone();
+                                a.pick_harness_model(&seat, browse, id.clone(), window, cx);
                             } else {
                                 a.pick_setting(target, browse, id.clone(), cx);
                             }
@@ -787,7 +825,7 @@ impl BunshnApp {
             })
             .collect::<Vec<_>>();
         let empty = model_rows.is_empty();
-        let forgets = (in_view && browse != own && self.begun()).then(|| {
+        let forgets = (in_view && browse != own && self.begun(&seat)).then(|| {
             let name = crate::providers::label(browse);
             div()
                 .px(px(8.))
@@ -804,10 +842,10 @@ impl BunshnApp {
         let levels = info.and_then(|m| m.efforts.as_deref());
         let picked_here = browse == own && !unset;
         let extra = match target {
-            PickTarget::View => self.extra_switch(),
+            PickTarget::View => self.extra_switch(&seat),
             PickTarget::Dictation => None,
             // A side chat only reads.
-            PickTarget::GoOn if self.side_now() => None,
+            PickTarget::GoOn if self.side_now(&Seat::Main) => None,
             _ => info.and_then(|m| m.extra.clone()),
         }
         .filter(|_| picked_here);
@@ -879,7 +917,7 @@ impl BunshnApp {
         });
         self.pick.rows = rows;
         let agents = (in_view && browse == own)
-            .then(|| self.thread_agents())
+            .then(|| self.thread_agents(&seat))
             .flatten()
             .map(|a| {
                 a.list
@@ -888,7 +926,7 @@ impl BunshnApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let agent_now = self.agent_label();
+        let agent_now = self.agent_label(&seat);
         let below = has_row || extra.is_some() || !agents.is_empty();
 
         let w = if harnesses.is_empty() { 340. } else { 520. };
@@ -1011,7 +1049,8 @@ impl BunshnApp {
                                                 .selected(on)
                                                 .disabled(!live || working)
                                                 .on_click(cx.listener(move |a, _, _, cx| {
-                                                    a.pick_agent(&name, cx)
+                                                    let seat = a.pick.seat.clone();
+                                                    a.pick_agent(&seat, &name, cx)
                                                 }))
                                         })
                                         .collect();

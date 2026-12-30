@@ -279,9 +279,11 @@ impl BunshnApp {
         }
         // Live usage, else the last stored turn's (after a restart).
         let u = self.usage.get(thread).or_else(|| {
-            (self.selected.as_ref() == Some(thread))
-                .then(|| self.turns.iter().rev().find_map(|t| t.usage.as_ref()))
-                .flatten()
+            let turns = match self.selected.as_ref() == Some(thread) {
+                true => &self.turns,
+                false => self.kids.turns.get(thread)?,
+            };
+            turns.iter().rev().find_map(|t| t.usage.as_ref())
         })?;
         Some((u.context_used?, u.context_window.filter(|w| *w > 0)?))
     }

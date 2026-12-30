@@ -988,7 +988,9 @@ impl BunshnApp {
                     "New thread",
                     Some(Cmd::NewThread),
                 )
-                .when(self.dictating(), |d| d.cursor_not_allowed().opacity(0.4))
+                .when(self.dictating_main(), |d| {
+                    d.cursor_not_allowed().opacity(0.4)
+                })
                 .on_click(cx.listener(|app, _, window, cx| app.new_draft_here(window, cx))),
             )
             .child(
@@ -1209,7 +1211,7 @@ impl BunshnApp {
                             .icon(icon("plus"))
                             .ghost()
                             .xsmall()
-                            .disabled(self.dictating())
+                            .disabled(self.dictating_main())
                             .tooltip("New thread")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
@@ -1255,7 +1257,7 @@ impl BunshnApp {
         let (row_h, pad) = if two_lines { (44., 5.) } else { (30., 6.) };
         let selected = self.selected.as_ref() == Some(&t.id) || t.holds_selected;
         // The open thread cannot be changed while dictating.
-        let held = self.dictating() && !selected;
+        let held = self.dictating_main() && !selected;
         let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
@@ -1586,7 +1588,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = pal.accent.opacity(0.5);
-        let held = self.dictating() && self.selected.as_ref() != Some(of);
+        let held = self.dictating_main() && self.selected.as_ref() != Some(of);
         let of = of.clone();
         div()
             .id(("finished", ix))
@@ -1652,7 +1654,7 @@ impl BunshnApp {
             .w_full()
             .h(px(31.))
             .cursor_pointer()
-            .when(self.dictating() && !selected, |d| {
+            .when(self.dictating_main() && !selected, |d| {
                 d.cursor_not_allowed().opacity(0.4)
             })
             .tooltip(crate::panel::tip(format!("New {what}, not sent yet")))

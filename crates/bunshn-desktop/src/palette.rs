@@ -319,9 +319,9 @@ impl BunshnApp {
         let view = self.cview();
         match mode {
             Mode::Agents => {
-                let now = self.agent_label();
+                let now = self.agent_label(&crate::msgbox::Seat::Main);
                 let names: Vec<String> = self
-                    .thread_agents()
+                    .thread_agents(&crate::msgbox::Seat::Main)
                     .map(|a| a.list.iter().map(|x| x.name.clone()).collect())
                     .unwrap_or_default();
                 for name in names {
@@ -446,7 +446,7 @@ impl BunshnApp {
                     );
                     cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
-                    if self.can_ask_aside() {
+                    if self.can_ask_aside(&crate::msgbox::Seat::Main) {
                         cmd(
                             "Side chat about this thread",
                             "message-circle",
@@ -608,7 +608,7 @@ impl BunshnApp {
                         key(Cmd::PickModel),
                         Act::Run(Cmd::PickModel),
                     );
-                    if self.agent_label().is_some() {
+                    if self.agent_label(&crate::msgbox::Seat::Main).is_some() {
                         cmd("Switch agent…", "bot", Right::None, Act::Pick(Mode::Agents));
                     }
                 }
@@ -1005,7 +1005,7 @@ impl BunshnApp {
                 self.open_add_env(window, cx);
             }
             Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
-            Act::SetAgent(name) => self.pick_agent(&name, cx),
+            Act::SetAgent(name) => self.pick_agent(&crate::msgbox::Seat::Main, &name, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),
             Act::Archive(id, on) => self.archive(id, on, cx),

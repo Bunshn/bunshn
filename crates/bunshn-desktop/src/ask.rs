@@ -678,7 +678,7 @@ mod tests {
         });
         draw(cx);
         let boxes = app.read_with(cx, |app, _| {
-            [app.input.clone(), app.kids.inputs[&kid].clone()]
+            [app.input.clone(), app.kids.boxes[&kid].input.clone()]
         });
         for (at, input) in boxes.into_iter().enumerate() {
             for covered in [true, false] {

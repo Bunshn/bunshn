@@ -154,6 +154,12 @@ impl BunshnApp {
         let live: HashSet<&ThreadId> = self.threads.iter().map(|t| &t.id).collect();
         let live = |id: &ThreadId| live.contains(id);
         self.terms.retain(|(id, _), _| live(id));
+        if let crate::msgbox::Seat::Panel(id) = &self.dictation.seat
+            && !live(id)
+        {
+            self.dictation.seat = Default::default();
+            self.dictation.phase = crate::dictate::Phase::Idle;
+        }
         self.kids.helper = self.kids.helper.take().filter(|p| live(&p.open.thread));
         self.term_front.retain(|id, _| live(id));
         self.runs.retain(|id, _| live(id));
@@ -182,7 +188,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drop_dictation(cx);
+        if self.dictation.seat == crate::msgbox::Seat::Main {
+            self.drop_dictation(cx);
+        }
         let next = project
             .and_then(|p| self.projects.iter().find(|x| x.id == p))
             .and_then(|p| self.leading_thread(p))
