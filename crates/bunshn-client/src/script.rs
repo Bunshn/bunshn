@@ -35,10 +35,16 @@ pub fn script_of(lang: &str, code: &str) -> Option<Script> {
 fn prompted(code: &str) -> Option<(ScriptShell, String)> {
     let mut shell = None;
     let mut commands = Vec::new();
-    for line in code.split('\n') {
+    let mut lines = code.split('\n').peekable();
+    while let Some(line) = lines.next() {
         let Some((its, command)) = prompt(line) else {
             continue;
         };
+        // A command that goes on in the next line would take another one as its end.
+        let next = lines.peek().copied().unwrap_or_default();
+        if goes_on(its, command, next) {
+            return None;
+        }
         if shell.is_some_and(|s| s != its) {
             return None;
         }
@@ -49,6 +55,26 @@ fn prompted(code: &str) -> Option<(ScriptShell, String)> {
     }
     let shell = shell.filter(|_| !commands.is_empty())?;
     Some((shell, commands.join("\n")))
+}
+
+/// The command of a prompt line is not all of it: `next` belongs to it.
+fn goes_on(shell: ScriptShell, command: &str, next: &str) -> bool {
+    let mark = match shell {
+        ScriptShell::PowerShell => '`',
+        ScriptShell::Cmd => '^',
+        _ => '\\',
+    };
+    let heredoc = shell == ScriptShell::Bash && command.contains("<<") && !command.contains("<<<");
+    command.trim_end().ends_with(mark)
+        || heredoc
+        || next == ">"
+        || next.starts_with("> ")
+        || next.starts_with(">> ")
+}
+
+/// What stands before the `>` of a prompt is a folder, not a line of output that has a `>`.
+fn folder(path: &str) -> bool {
+    !path.ends_with([' ', '-']) && !path.contains(['<', '|', '"']) && path.matches(':').count() <= 1
 }
 
 /// The shell whose prompt `line` begins with, and what follows it.
@@ -64,13 +90,19 @@ fn prompt(line: &str) -> Option<(ScriptShell, &str)> {
     if let Some(rest) = line.strip_prefix("PS>") {
         return Some((ScriptShell::PowerShell, cut(rest)));
     }
-    if line.starts_with("PS ") {
-        let (_, rest) = line.split_once('>')?;
+    if let Some(at) = line.strip_prefix("PS ") {
+        let (path, rest) = at.split_once('>')?;
+        if !folder(path) {
+            return None;
+        }
         return Some((ScriptShell::PowerShell, cut(rest)));
     }
     let drive = line.as_bytes();
     if drive.len() > 3 && drive[0].is_ascii_alphabetic() && &drive[1..3] == b":\\" {
-        let (_, rest) = line.split_once('>')?;
+        let (path, rest) = line.split_once('>')?;
+        if !folder(path) {
+            return None;
+        }
         return Some((ScriptShell::Cmd, cut(rest)));
     }
     None
@@ -83,10 +115,10 @@ fn hidden(c: char) -> bool {
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+            | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// A word in angle brackets, such as `<name>` or `<your key>`.
+/// A word in angle brackets, such as `<name>`, `<your key>` or `<user@host>`.
 fn placeholder(text: &str) -> bool {
     text.split('<').skip(1).any(|after| {
         let Some((inside, _)) = after.split_once('>') else {
@@ -97,7 +129,7 @@ fn placeholder(text: &str) -> bool {
             && !inside.ends_with(' ')
             && inside
                 .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/' | '@' | ':'))
     })
 }
 
@@ -192,7 +224,7 @@ mod tests {
     #[test]
     fn a_console_block_runs_only_its_prompted_lines() {
         let run = |code| script_of("console", code).map(|s| (s.shell, s.text));
-        let bash = "$ echo $HOME\n/home/x\n$ ls\n a $ b\n> more";
+        let bash = "$ echo $HOME\n/home/x\n$ ls\n a $ b\n\n> more";
         assert_eq!(run(bash), Some((Bash, "echo $HOME\nls".into())));
         let ps = "PS> dir\nPS C:\\a b> echo 1>2\noutput";
         assert_eq!(run(ps), Some((PowerShell, "dir\necho 1>2".into())));
@@ -200,6 +232,18 @@ mod tests {
         assert_eq!(run("total 4\ndrwx"), None, "no prompt");
         assert_eq!(run("$ a\nPS> b"), None, "two shells");
         assert_eq!(run("$ \nPS C:\\"), None);
+        for code in [
+            "$ rm -rf build \\\n> --dry-run\n$ ls",
+            "$ rm -rf build \\\n  --dry-run",
+            "$ echo 'a\n> b'",
+            "$ cat <<EOF\nx\nEOF",
+            "PS> rm a `\n>> -WhatIf",
+            "C:\\a>del x ^\n/p",
+            "C:\\src\\a.exe -> C:\\dst\\a.exe",
+            "C:\\a.cpp(3): error: x > y",
+        ] {
+            assert_eq!(run(code), None, "{code}");
+        }
     }
 
     #[test]
@@ -211,6 +255,7 @@ mod tests {
             '\u{202e}',
             '\u{2066}',
             '\u{feff}',
+            '\u{fe0f}',
             '\u{e0041}',
         ] {
             let text = format!("echo a{c}b");
@@ -224,6 +269,9 @@ mod tests {
             "git checkout <branch>",
             "curl -H <your key>",
             "cd <path-to.repo>",
+            "cat <path/to/file>",
+            "ssh <user@host>",
+            "docker run <name:tag>",
         ] {
             assert!(doubtful(text), "{text}");
         }

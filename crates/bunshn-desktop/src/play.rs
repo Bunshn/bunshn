@@ -130,6 +130,8 @@ impl BunshnApp {
                 )
                 .child(text)
                 .confirm()
+                // Enter would run it even with Cancel focused.
+                .keyboard(false)
                 .ok_text("Run")
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {

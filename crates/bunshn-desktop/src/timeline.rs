@@ -1174,7 +1174,9 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .border_color(pal.border)
         .rounded(px(8.))
         .px(px(12.))
-        .py(px(8.))
+        // The corner with Copy and play must not cover the first line.
+        .pt(px(32.))
+        .pb(px(8.))
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size()));
     TextViewStyle {
@@ -1499,7 +1501,8 @@ impl BunshnApp {
                     .child({
                         let message = prepared.prepare(body, image_workspace().as_ref(), false);
                         let (id, body) = (format!("note{}", a.key), message.markdown(body));
-                        self.rich_text(id, body, self.selected.as_ref(), &pal, cx)
+                        // A child's script would run here, in its parent: no play.
+                        self.rich_text(id, body, None, &pal, cx)
                     })
                     .into_any_element(),
                 Some(Item::HandedOver { info, .. }) => match &self.selected {

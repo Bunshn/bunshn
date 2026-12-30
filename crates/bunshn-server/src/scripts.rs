@@ -65,7 +65,9 @@ impl Script {
             }
             // The file is UTF-8.
             ScriptShell::Cmd => {
-                cmd.args(["/d", "/c", "chcp", "65001", ">nul", "&", "call"]);
+                // By its full path: `cmd` looks in the thread's folder first.
+                let chcp = "%SystemRoot%\\System32\\chcp.com";
+                cmd.args(["/d", "/c", chcp, "65001", ">nul", "&", "call"]);
                 cmd.arg(&file.0);
             }
         }

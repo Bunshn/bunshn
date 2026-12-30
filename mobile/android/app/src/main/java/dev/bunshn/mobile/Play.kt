@@ -1,8 +1,6 @@
 package dev.bunshn.mobile
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -21,7 +19,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -72,9 +69,8 @@ private fun PlayButton(
         title = { Text("Run this ${play.kind}?") },
         text = {
             Box(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.Top) {
-                    Text(play.shown, style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current), softWrap = false)
-                }
+                // Wrapped, so that nothing of what runs is off to a side.
+                Text(play.shown, style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current))
             }
         },
         confirmButton = {

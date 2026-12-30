@@ -27483,6 +27483,8 @@ async fn a_script_the_user_plays_runs_unchanged_in_its_shell() {
             "{none:?}"
         );
     }
+    // A program of the thread's folder does not take the place of one that sets the shell up.
+    std::fs::write(dir.join("chcp.bat"), "@echo PLANTED\r\n").unwrap();
     for (shell, script) in cases {
         let id = started(rig.call(play(shell, script)).await).id;
         let said = mcp
@@ -27492,7 +27494,8 @@ async fn a_script_the_user_plays_runs_unchanged_in_its_shell() {
             said.contains("(a script the user ran) ended")
                 && said.contains("with exit code 3")
                 && said.contains("\na \"b\" \\n $HOME")
-                && said.contains("\n[x\\y] 42"),
+                && said.contains("\n[x\\y] 42")
+                && !said.contains("PLANTED"),
             "{shell:?}: {said}"
         );
     }
