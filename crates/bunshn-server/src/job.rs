@@ -699,6 +699,13 @@ mod tests {
         }
     }
 
+    /// End a shell on a terminal before the terminal closes: closing it on a shell that is still
+    /// starting makes Windows show an error box (0xc0000142).
+    fn end(child: &mut dyn portable_pty::Child) {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     /// An agent and what it starts run at the priority chosen: at normal, the server's own. What
     /// the server or the user starts keeps the server's own priority.
     #[tokio::test]
@@ -732,9 +739,10 @@ mod tests {
         std.wait().unwrap();
         // A terminal.
         let shell = portable_pty::CommandBuilder::new("cmd");
-        let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
+        let (_pty, mut child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
         let _tree = super::contain_pty(&*child);
         assert_eq!(class(child.process_id().unwrap()), own);
+        end(&mut *child);
     }
 
     /// A command an agent asked Bunshn to run is not held back like the agent, and may still
@@ -748,7 +756,7 @@ mod tests {
         // As above: an outer job may hold the tests themselves below normal.
         let own = class(std::process::id());
         let shell = portable_pty::CommandBuilder::new("cmd");
-        let (_pty, child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
+        let (_pty, mut child, _written) = crate::terminal::start(shell, 80, 24, |_| {}).unwrap();
         let _tree = super::contain_pty_command(&*child);
         let id = child.process_id().unwrap();
         let given = class(id);
@@ -760,6 +768,7 @@ mod tests {
             windows_sys::Win32::Foundation::CloseHandle(process);
         }
         assert_eq!(class(id), IDLE_PRIORITY_CLASS);
+        end(&mut *child);
     }
 
     /// A grandchild started through `cmd.exe` dies with the tree.
