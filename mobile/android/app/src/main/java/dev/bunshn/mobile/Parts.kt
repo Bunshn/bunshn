@@ -1,9 +1,11 @@
 package dev.bunshn.mobile
 
 import android.content.Context
+import android.os.SystemClock
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,14 +43,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -75,11 +83,32 @@ import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
 
-/** An agent is working. */
+/** An agent is working. It turns 10 times a second: a spinner that moves in every frame (60 a second)
+ * warms the phone. All of them turn in the same frame. */
 @Composable
-fun Spinner(size: Dp = 15.dp) = CircularProgressIndicator(
-    Modifier.semantics { contentDescription = "Working" }.size(size), strokeWidth = 2.dp,
-)
+fun Spinner(size: Dp = 15.dp) {
+    val colour = MaterialTheme.colorScheme.primary
+    var turn by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        // 0 while the phone's animations are removed: the arc then stands still.
+        val motion = coroutineContext[MotionDurationScale]
+        while (true) {
+            // Waits while the app is not on screen.
+            withFrameMillis { if (motion?.scaleFactor != 0f) turn = it / STEP % 12 * 30f }
+            delay(STEP - SystemClock.uptimeMillis() % STEP)
+        }
+    }
+    Canvas(Modifier.semantics { contentDescription = "Working" }.size(size)) {
+        val line = 2.dp.toPx()
+        // `turn` is read here, so a step draws again and composes nothing.
+        drawArc(
+            colour, turn, 270f, useCenter = false, topLeft = Offset(line / 2, line / 2),
+            size = Size(this.size.width - line, this.size.height - line), style = Stroke(line, cap = StrokeCap.Round),
+        )
+    }
+}
+
+private const val STEP = 100L
 
 /** An agent waits for the user. */
 @Composable
